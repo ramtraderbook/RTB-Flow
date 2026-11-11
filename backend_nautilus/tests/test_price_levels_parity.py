@@ -218,28 +218,34 @@ def test_real_day_parity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# C.3 — quarterly/daily NOT seeded (master parity I-E)
+# C.3 — every period seeded with calendar boundaries (issue #269; was I-E
+# "quarterly/daily NOT seeded", which left previous levels empty/partial)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not _KLINES_DATA_AVAILABLE, reason="Master klines data not available (no local data/ and no committed fixture)")
-def test_seed_quarterly_daily_excluded() -> None:
-    """quarterly and daily periods must NOT be initialized from klines (I-E)."""
+def test_seed_all_periods_calendar_boundaries() -> None:
+    """All periods get period_start from the replay day; daily starts empty
+    (its period begins at the replay day) and its previous level is the full
+    prior UTC day from the klines."""
+    from datetime import datetime, timezone
+
+    from backend_nautilus.data.klines_1d import aggregate_klines_1d
+    from backend_nautilus.indicators.general.price_levels import PERIODS, _current_period_start
+
     replay_start_ms = 1_773_100_800_000  # 2026-03-10 00:00:00 UTC
 
     registry = RegistryAdapter()
     actor = _make_actor(registry, replay_start_ms=replay_start_ms, data_dir=_KLINES_DATA_DIR)
+    ref = datetime.fromtimestamp(replay_start_ms / 1000, tz=timezone.utc)
+    for period in PERIODS:
+        assert actor._calc._period_start.get(period) == _current_period_start(period, ref), period
+    assert actor._calc._high["daily"] == 0.0, "daily current period starts at the replay day"
 
-    # After on_start() seeding, quarterly and daily _high/_low/_period_start
-    # should remain at initial values (0.0 and math.inf respectively)
-    import math
-    assert actor._calc._high["quarterly"] == 0.0, "quarterly should not be seeded"
-    assert actor._calc._high["daily"] == 0.0, "daily should not be seeded"
-    assert actor._calc._period_start.get("quarterly") is None, "quarterly period_start should be None"
-    assert actor._calc._period_start.get("daily") is None, "daily period_start should be None"
-
-    # annual, semiannual, monthly, weekly SHOULD be seeded (non-zero high)
-    for period in ("annual", "semiannual", "monthly", "weekly"):
-        assert actor._calc._high[period] > 0.0, f"{period} should be seeded with non-zero high"
+    klines = aggregate_klines_1d(_KLINES_DATA_DIR, replay_start_ms, max_days=800)
+    prior = [k for k in klines if k["timestamp"] == replay_start_ms - 86_400_000]
+    if prior:
+        assert actor._calc._prev_high["daily"] == prior[0]["high"]
+        assert actor._calc._prev_low["daily"] == prior[0]["low"]
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +299,9 @@ def test_breakout_signal_is_consumed_after_read() -> None:
     tracker = PriceLevelTracker()
     d1_ms = 1_773_014_400_000
     d2_ms = 1_773_100_800_000
+    # Issue #269: a previous level is published only when the period was observed
+    # from its start — seed the day before so D1 is tracked from 00:00.
+    tracker.seed_from_daily_klines([{"high": 110.0, "low": 90.0, "timestamp": d1_ms - 86_400_000}])
     tracker.update(100.0, d1_ms)
     tracker.update(120.0, d1_ms + 60_000)
     tracker.update(100.0, d2_ms)
@@ -423,8 +432,12 @@ def test_prev_low_becomes_none_across_rollover_of_never_seen_period() -> None:
     period occurrence (so _low was still math.inf at rollover time) must
     still emit None for price_prev_low, not leak the math.inf sentinel."""
     tracker = PriceLevelTracker()
+    d1_ms = 1_773_014_400_000
+    # Issue #269: a previous level is published only when the period was observed
+    # from its start — seed the day before so D1 is tracked from 00:00.
+    tracker.seed_from_daily_klines([{"high": 110.0, "low": 90.0, "timestamp": d1_ms - 86_400_000}])
     # First observation inside daily period D1.
-    tracker.update(68000.0, 1_773_014_400_000)  # 2026-01-06 00:00:00 UTC daily period start
+    tracker.update(68000.0, d1_ms)  # daily period start
 
     # Force a daily rollover by jumping to the next day. Weekly/monthly/etc.
     # will NOT roll over here (still same week/month), so their _low is still

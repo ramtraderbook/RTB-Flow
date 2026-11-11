@@ -41,7 +41,7 @@ from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
-from backend_nautilus.indicators.general.price_levels import PriceLevelTracker
+from backend_nautilus.indicators.general.price_levels import PERIODS, PriceLevelTracker
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -54,6 +54,10 @@ PRICE_LEVELS_PUBLISH_THROTTLE_MS: int = 250
 # Confirmation TF → BarType subscription (master BREAKOUT_CONFIRM_TF)
 # daily/weekly → 5m, monthly → 15m, quarterly/semiannual/annual → 1h
 _CONFIRM_BAR_TFS = ("5m", "15m", "1h")
+
+# Issue #269: the previous calendar year can start up to ~731 days before the
+# replay day; 800 closed days always cover it (fewer days -> "unavailable").
+_SEED_MAX_DAYS = 800
 
 _BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
@@ -117,8 +121,7 @@ class PriceLevelsActor(Actor):
 
     Klines seed (I-8, I-E):
     - aggregate_klines_1d() on_start() with replay_start_ms.
-    - Seeded: annual, semiannual, monthly, weekly.
-    - NOT seeded: quarterly, daily (master parity, built live from first trade).
+    - Seeded: all periods, calendar boundaries, previous period only when complete (#269).
     """
 
     def __init__(
@@ -150,20 +153,20 @@ class PriceLevelsActor(Actor):
     def _seed_from_klines(self) -> None:
         """Seed PriceLevelTracker from 1D klines (I-8, I-E).
 
-        Seeded periods: annual[-365:], semiannual[-180:], monthly[-30:], weekly[-7:]
-        NOT seeded: quarterly, daily (master parity — built live).
+        Issue #269: every period (daily..annual) is seeded with CALENDAR
+        boundaries from closed days only (aggregate_klines_1d excludes the
+        incomplete day, I-8): current period so far + the full previous period,
+        or "unavailable" when the previous period is not fully covered. Enough
+        history is loaded to cover the previous calendar year.
         """
         if self._replay_start_ms <= 0:
             return
-        klines_1d = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+        klines_1d = aggregate_klines_1d(self._data_dir, self._replay_start_ms, max_days=_SEED_MAX_DAYS)
         if not klines_1d:
             return
 
-        self._calc.initialize_from_klines("annual",      klines_1d[-365:])
-        self._calc.initialize_from_klines("semiannual",  klines_1d[-180:])
-        self._calc.initialize_from_klines("monthly",     klines_1d[-30:])
-        self._calc.initialize_from_klines("weekly",      klines_1d[-7:])
-        logger.info("PriceLevelsActor: seeded 4 periods from %d 1D klines", len(klines_1d))
+        self._calc.seed_from_daily_klines(klines_1d)
+        logger.info("PriceLevelsActor: seeded %d periods from %d 1D klines", len(PERIODS), len(klines_1d))
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 
 from backend_nautilus.indicators.errors import MissingSimTimeError
@@ -25,6 +25,8 @@ TAP_TOLERANCE_PCT = 0.0005
 
 # Cooldown de tap por período (segundos)
 TAP_COOLDOWN_S = 300
+
+_DAY_MS = 86_400_000
 
 
 def _current_period_start(period: str, now: datetime) -> datetime:
@@ -137,6 +139,9 @@ class PriceLevelTracker:
         # Previous period's high/low (para breakout detection)
         self._prev_high: dict[str, float] = {p: 0.0 for p in PERIODS}
         self._prev_low: dict[str, float] = {p: 0.0 for p in PERIODS}
+        # Issue #269: ¿el período actual se observó desde su primer día? Sólo
+        # entonces su high/low pasa a "anterior" en el rollover.
+        self._current_complete: dict[str, bool] = {p: False for p in PERIODS}
 
         self._current_price: float = 0.0
 
@@ -193,6 +198,87 @@ class PriceLevelTracker:
         ref_now = datetime.fromtimestamp(last_ts / 1000, tz=timezone.utc)
         self._period_start[period] = _current_period_start(period, ref_now)
 
+    def seed_from_daily_klines(self, klines: list[dict]) -> None:
+        """Siembra TODOS los períodos desde klines diarias CERRADAS (issue #269).
+
+        La referencia R es el día siguiente a la última kline (el día que empieza
+        a replayearse o a vivirse). Para cada período, con límites calendario UTC:
+
+        - período actual: max/min de los días cerrados dentro del período actual
+          (vacío si el período empieza en R; se completa con los trades);
+        - período anterior: max/min SOLO si están todos sus días; si falta alguno
+          queda no disponible (nunca un rango parcial).
+
+        El caller debe pasar únicamente días cerrados (sin la vela en formación).
+        """
+        if not klines:
+            return
+        by_day: dict[int, tuple[float, float]] = {}
+        for k in klines:
+            # "timestamp" (REST/aggregate_klines_1d) o "timestamp_ms" (caché SQLite legacy)
+            ts = int(k.get("timestamp") or k.get("timestamp_ms") or 0)
+            if ts <= 0:
+                raise MissingSimTimeError(
+                    "PriceLevelTracker.seed_from_daily_klines() requiere timestamps "
+                    "> 0 en cada kline — recibir 0/ausente indica klines de seed malformadas."
+                )
+            day = ts - ts % _DAY_MS
+            by_day[day] = (float(k["high"]), float(k["low"]))
+        ref_ms = max(by_day) + _DAY_MS
+        ref_dt = datetime.fromtimestamp(ref_ms / 1000, tz=timezone.utc)
+        for period in PERIODS:
+            cur_start = _current_period_start(period, ref_dt)
+            cur_ms = int(cur_start.timestamp() * 1000)
+            prev_start = _current_period_start(period, cur_start - timedelta(milliseconds=1))
+            prev_ms = int(prev_start.timestamp() * 1000)
+
+            cur_days = [d for d in by_day if cur_ms <= d < ref_ms]
+            if cur_days:
+                self._high[period] = max(by_day[d][0] for d in cur_days)
+                self._low[period] = min(by_day[d][1] for d in cur_days)
+            else:
+                self._high[period] = 0.0
+                self._low[period] = math.inf
+            self._current_complete[period] = len(cur_days) == (ref_ms - cur_ms) // _DAY_MS
+
+            prev_days = [d for d in by_day if prev_ms <= d < cur_ms]
+            if prev_days and len(prev_days) == (cur_ms - prev_ms) // _DAY_MS:
+                self._prev_high[period] = max(by_day[d][0] for d in prev_days)
+                self._prev_low[period] = min(by_day[d][1] for d in prev_days)
+            else:
+                self._prev_high[period] = 0.0
+                self._prev_low[period] = 0.0
+            self._period_start[period] = cur_start
+            self._breakout[f"{period}_high"].reset()
+            self._breakout[f"{period}_low"].reset()
+
+    def _roll_period(self, period: str, expected_start: datetime, price: float) -> None:
+        """Rollover de período: el anterior se publica sólo si se observó COMPLETO.
+
+        Completo = sembrado completo o acumulado desde su primer día, y además
+        inmediatamente anterior al nuevo período (un hueco mayor a un período,
+        p.ej. proceso detenido varios días, deja el anterior no disponible).
+        """
+        stored = self._period_start.get(period)
+        immediate_prev = _current_period_start(period, expected_start - timedelta(milliseconds=1))
+        if stored is not None and stored == immediate_prev and self._current_complete[period]:
+            self._prev_high[period] = self._high[period]
+            self._prev_low[period] = self._low[period]
+        else:
+            self._prev_high[period] = 0.0
+            self._prev_low[period] = 0.0
+        # El nuevo período se observa desde su inicio sólo si veníamos siguiéndolo
+        # sin huecos; en el primer trade sin seed empieza a mitad de período.
+        self._current_complete[period] = stored is not None and stored == immediate_prev
+
+        self._high[period] = price
+        self._low[period] = price
+        self._period_start[period] = expected_start
+
+        # Reset breakout state machine para este período
+        self._breakout[f"{period}_high"].reset()
+        self._breakout[f"{period}_low"].reset()
+
     def update(self, price: float, ts_ms: float) -> dict:
         """Actualiza con precio actual y retorna indicadores.
 
@@ -218,18 +304,7 @@ class PriceLevelTracker:
                 # UTC date advanced (see `_last_checked_date` comment above).
                 expected_start = _current_period_start(period, now)
                 if self._period_start.get(period) != expected_start:
-                    # Nuevo período: guardar el high/low actual como prev antes de reiniciar
-                    self._prev_high[period] = self._high[period]
-                    self._prev_low[period] = self._low[period]
-
-                    # Reiniciar high/low para el nuevo período
-                    self._high[period] = price
-                    self._low[period] = price
-                    self._period_start[period] = expected_start
-
-                    # Reset breakout state machine para este período
-                    self._breakout[f"{period}_high"].reset()
-                    self._breakout[f"{period}_low"].reset()
+                    self._roll_period(period, expected_start, price)
 
         for period in PERIODS:
             if price > self._high[period]:

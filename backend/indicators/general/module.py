@@ -202,18 +202,20 @@ class GeneralModule(BaseIndicatorModule):
         - VP 6M y 1Y (vía update_from_klines_1d)
         """
         try:
-            klines_raw = await self._rest.get_klines(interval="1d", limit=365)
-            klines = self._parse_klines(klines_raw)
+            # Issue #269: 1000 días para cubrir el año calendario anterior completo
+            # en PriceLevels. El resto de consumidores sigue recibiendo los
+            # mismos últimos 365 de siempre.
+            klines_raw = await self._rest.get_klines(interval="1d", limit=1000)
+            klines_all = self._parse_klines(klines_raw)
+            klines = klines_all[-365:]
 
             if klines:
                 # Guardar en caché para reuse en _load_vp_klines_1h si falla
                 self._cached_klines_1d = klines
 
                 self.vwap.initialize_from_klines(klines)
-                self.price_levels.initialize_from_klines("annual",      klines)
-                self.price_levels.initialize_from_klines("semiannual",  klines[-180:])
-                self.price_levels.initialize_from_klines("monthly",     klines[-30:])
-                self.price_levels.initialize_from_klines("weekly",      klines[-7:])
+                # Sólo días CERRADOS: Binance devuelve la vela del día en formación al final.
+                self.price_levels.seed_from_daily_klines(klines_all[:-1])
 
                 # Alimentar VP con klines 1D (para perfiles 6M y 1Y)
                 self.volume_profile.update_from_klines_1d(klines)
@@ -356,10 +358,9 @@ class GeneralModule(BaseIndicatorModule):
                 return
 
             self.vwap.initialize_from_klines(cached[-365:])
-            self.price_levels.initialize_from_klines("annual",     cached[-365:])
-            self.price_levels.initialize_from_klines("semiannual", cached[-180:])
-            self.price_levels.initialize_from_klines("monthly",    cached[-30:])
-            self.price_levels.initialize_from_klines("weekly",     cached[-7:])
+            # Issue #269: la última kline cacheada puede ser un día parcial; se descarta.
+            # Con sólo 365 días el año anterior suele quedar "no disponible" (correcto).
+            self.price_levels.seed_from_daily_klines(cached[:-1])
 
             if len(cached) >= 365:
                 self.vwap_multiperiod.load_from_cached_klines(cached)
