@@ -69,6 +69,8 @@ def test_price_levels_breakout_is_not_latched_forever() -> None:
     tracker = PriceLevelTracker()
     d1 = int(datetime(2026, 3, 9, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
     d2 = int(datetime(2026, 3, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    # Issue #269: previous levels require the period observed from its start.
+    tracker.seed_from_daily_klines([{"high": 110.0, "low": 90.0, "timestamp": d1 - 86_400_000}])
     tracker.update(100.0, d1)
     tracker.update(120.0, d1 + 60_000)
     tracker.update(100.0, d2)
