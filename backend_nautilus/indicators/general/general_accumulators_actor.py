@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nautilus_trader.core.data import Data as NautilusData
@@ -244,34 +245,38 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
             path = folder / (datetime.fromtimestamp(day / 1000, timezone.utc).strftime("%Y-%m-%d") + ".parquet")
             if not path.is_file() or day >= replay_start_ms:
                 continue
-            parquet = pq.ParquetFile(path)
-            full_day = day + day_ms <= replay_start_ms
-            # The replay filters timestamps, so metadata is valid only when
-            # row-group statistics prove every row belongs to this UTC day.
-            col = parquet.schema_arrow.get_field_index("timestamp")
-            valid = col >= 0 and all(
-                (s := parquet.metadata.row_group(i).column(col).statistics) is not None
-                and s.has_min_max and s.null_count == 0
-                and day <= s.min <= s.max < day + day_ms
-                for i in range(parquet.metadata.num_row_groups)
-            )
-            intraday = [tf for tf in self._tfs if tf != "1D" and
-                        day + day_ms > replay_start_ms - self.WARMUP_MAX_BARS_BY_TF[tf] * TIMEFRAMES[tf] * 1000]
-            need_rows = bool(intraday) or (full_day and not valid)
-            timestamps = None
-            if need_rows:
-                timestamps = pq.read_table(path, columns=["timestamp"], filters=[
-                    ("timestamp", ">=", day), ("timestamp", "<", min(day + day_ms, replay_start_ms))
-                ]).column("timestamp").to_pandas()
-            if full_day and "1D" in result:
-                count = parquet.metadata.num_rows if valid else len(timestamps)
-                if count:
-                    result["1D"].append({"num_trades": count})
-            if timestamps is not None:
-                for tf in intraday:
-                    period = TIMEFRAMES[tf] * 1000
-                    earliest = (replay_start_ms // period - self.WARMUP_MAX_BARS_BY_TF[tf]) * period
-                    grouped = (timestamps // period * period).value_counts().sort_index()
-                    result[tf].extend({"num_trades": int(count)} for opened, count in grouped.items()
-                                      if earliest <= opened and opened + period <= replay_start_ms)
+            try:
+                parquet = pq.ParquetFile(path)
+                full_day = day + day_ms <= replay_start_ms
+                # The replay filters timestamps, so metadata is valid only when
+                # row-group statistics prove every row belongs to this UTC day.
+                col = parquet.schema_arrow.get_field_index("timestamp")
+                valid = col >= 0 and all(
+                    (s := parquet.metadata.row_group(i).column(col).statistics) is not None
+                    and s.has_min_max and s.null_count == 0
+                    and day <= s.min <= s.max < day + day_ms
+                    for i in range(parquet.metadata.num_row_groups)
+                )
+                intraday = [tf for tf in self._tfs if tf != "1D" and
+                            day + day_ms > replay_start_ms - self.WARMUP_MAX_BARS_BY_TF[tf] * TIMEFRAMES[tf] * 1000]
+                need_rows = bool(intraday) or (full_day and not valid)
+                timestamps = None
+                if need_rows:
+                    timestamps = pq.read_table(path, columns=["timestamp"], filters=[
+                        ("timestamp", ">=", day), ("timestamp", "<", min(day + day_ms, replay_start_ms))
+                    ]).column("timestamp").to_pandas()
+                if full_day and "1D" in result:
+                    count = parquet.metadata.num_rows if valid else len(timestamps)
+                    if count:
+                        result["1D"].append({"num_trades": count})
+                if timestamps is not None:
+                    for tf in intraday:
+                        period = TIMEFRAMES[tf] * 1000
+                        earliest = (replay_start_ms // period - self.WARMUP_MAX_BARS_BY_TF[tf]) * period
+                        grouped = (timestamps // period * period).value_counts().sort_index()
+                        result[tf].extend({"num_trades": int(count)} for opened, count in grouped.items()
+                                          if earliest <= opened and opened + period <= replay_start_ms)
+            except (OSError, ValueError, pa.ArrowException) as exc:
+                # Unreadable/corrupt file: skip the day (shorter honest history), never abort start.
+                logger.warning("trade-count seed: skipping unreadable aggTrades %s (%s)", path.name, exc)
         return result

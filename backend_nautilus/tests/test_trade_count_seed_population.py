@@ -62,3 +62,17 @@ def test_partial_day_and_out_of_day_rows_are_filtered(tmp_path):
     actor._seed_all(base + day + 600_000)
     assert registry.get('trades_1D') == 1
     assert actor._trades.get_history('5m')[-2:] == [{'trade_count': 1}, {'trade_count': 1}]
+
+
+def test_corrupt_aggtrade_file_is_skipped_not_fatal(tmp_path):
+    """Review advisory R3/R4: one unreadable daily file shortens the history; start never aborts."""
+    base = 1_735_689_600_000
+    day = 86_400_000
+    agg = tmp_path / 'btcusdt' / 'aggTrades'
+    agg.mkdir(parents=True)
+    pd.DataFrame({'timestamp': [base + 1, base + 2]}).to_parquet(agg / '2025-01-01.parquet')
+    (agg / '2025-01-02.parquet').write_bytes(b'not a parquet file')
+    registry = RegistryAdapter()
+    actor = GeneralAccumulatorsActor(registry, data_dir=tmp_path)
+    actor._seed_all(base + 2 * day)
+    assert actor._trades.get_history('1D') == [{'trade_count': 2}]
