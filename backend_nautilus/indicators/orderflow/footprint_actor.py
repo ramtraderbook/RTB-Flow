@@ -130,7 +130,7 @@ class FootprintActor(Actor):
     Klines seed:
     - Loads 1m klines from parquet for the active period of each TF.
     - Maps 'taker_buy_volume' → 'taker_buy_base_vol' (footprint.py API).
-    - Only klines with open_time within [period_start_ms, replay_start_ms) are used.
+    - Only klines within the active period that closed by replay_start_ms are used.
     """
 
     def __init__(
@@ -160,7 +160,7 @@ class FootprintActor(Actor):
     # ------------------------------------------------------------------
 
     def _load_klines_1m_in_range(self, start_ms: int, end_ms: int) -> list[dict]:
-        """Load 1m klines with open_time in [start_ms, end_ms) from parquet files.
+        """Load 1m klines opened at or after start_ms and closed by end_ms.
 
         Maps 'taker_buy_volume' → 'taker_buy_base_vol' for FootprintCalculator.
         """
@@ -173,8 +173,8 @@ class FootprintActor(Actor):
             try:
                 df = pd.read_parquet(fpath)
                 df["open_time"] = df["open_time"].astype("int64")
-                # Quick filter: keep rows in [start_ms, end_ms)
-                mask = (df["open_time"] >= start_ms) & (df["open_time"] < end_ms)
+                # Exclude the forming minute, even for non-aligned replay starts.
+                mask = (df["open_time"] >= start_ms) & (df["open_time"] + 60_000 <= end_ms)
                 subset = df[mask]
                 if not subset.empty:
                     frames.append(subset)

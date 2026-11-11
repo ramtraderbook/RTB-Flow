@@ -88,6 +88,7 @@ class DeltaActor(BaseAccumulatorActor):
         # sobreescrito por los callers reales.
         data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
         strict_warmup: bool = False,
+        replay_start_ms: int | None = None,
     ) -> None:
         super().__init__(
             registry=registry,
@@ -96,6 +97,7 @@ class DeltaActor(BaseAccumulatorActor):
             tfs=list(TIMEFRAMES.keys()),
             enable_daily_reset=True,
         )
+        self._replay_start_ms = replay_start_ms
         self._delta_calc = DeltaCalculator()
 
         # Day-crossing fallback
@@ -109,7 +111,7 @@ class DeltaActor(BaseAccumulatorActor):
         self._setup_bar_types()
         self._subscribe_all()
         self._schedule_daily_reset()
-        self._seed_all()
+        self._seed_all(self._replay_start_ms)
 
     def _on_daily_reset(self, event) -> None:
         """Reset session delta (NOT history — I-4)."""
@@ -204,25 +206,18 @@ class DeltaActor(BaseAccumulatorActor):
 
     def _seed_all(self, replay_start_ms: int | None = None) -> None:
         """Seed DeltaCalculator from klines parquet for all TFs."""
-        df = self._load_klines_df(replay_start_ms)
+        now_ms = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+        df = self._load_klines_df(now_ms)
         if df is None:
             for tf in self._tfs:
                 self._is_warmed_up[tf] = True
             return
 
-        # Upper time bound so on_start() (live lifecycle, replay_start_ms=None)
-        # can never seed from future klines — mirrors CVDActor's `< now_ms`
-        # guard. In backtest replay_start_ms is the sim start and the df is
-        # already filtered to `open_time < replay_start_ms`, so this bound is a
-        # redundant no-op there (determinism preserved). Without it, Delta's
-        # only protection was the deque maxlen, which is correct only when
-        # "last N in file" == "last N before now".
-        now_ms = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
-
         for tf in self._tfs:
             rows = self._resample_klines(
                 df, tf,
                 sum_cols=["volume", "taker_buy_volume"],
+                end_ms=now_ms,
             )
             klines = [
                 {
@@ -231,7 +226,6 @@ class DeltaActor(BaseAccumulatorActor):
                     "timestamp": r.get("open_time", 0.0),
                 }
                 for r in rows
-                if r.get("open_time", 0.0) < now_ms
             ]
             if klines:
                 self._delta_calc.seed_from_klines(tf, klines)

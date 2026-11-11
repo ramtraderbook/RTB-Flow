@@ -246,6 +246,7 @@ class CVDActor(BaseAccumulatorActor):
         # sobreescrito por los callers reales.
         data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
         strict_warmup: bool = False,
+        replay_start_ms: int | None = None,
     ) -> None:
         super().__init__(
             registry=registry,
@@ -255,6 +256,7 @@ class CVDActor(BaseAccumulatorActor):
             enable_daily_reset=False,  # CVD manages its own timers (daily/weekly/quarterly)
         )
 
+        self._replay_start_ms = replay_start_ms
         self._cvd_calc = CVDCalculator()
 
         # Day-crossing fallback — date of last processed tick (UTC)
@@ -273,7 +275,7 @@ class CVDActor(BaseAccumulatorActor):
         self._schedule_resets()
 
         # Warmup from parquet (graceful — does not raise)
-        self._seed_all_from_parquet()
+        self._seed_all_from_parquet(self._replay_start_ms)
 
     def _schedule_resets(self) -> None:
         """Schedule UTC-calendar-aligned reset timers (FIX-2).
@@ -494,7 +496,8 @@ class CVDActor(BaseAccumulatorActor):
 
         Graceful on missing file: log WARNING, zero-init, mark warmed_up=True.
         """
-        df = self._load_klines_bounded(replay_start_ms)
+        now_ms = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+        df = self._load_klines_bounded(now_ms)
         if df is None:
             logger.warning(
                 "CVD warmup: no klines_1m parquet files found in %s. "
@@ -504,8 +507,6 @@ class CVDActor(BaseAccumulatorActor):
             for tf in TIMEFRAMES:
                 self._is_warmed_up[tf] = True
             return
-
-        now_ms = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
 
         for tf in TIMEFRAMES:
             self._seed_tf_from_df(tf, df, now_ms)
@@ -529,6 +530,7 @@ class CVDActor(BaseAccumulatorActor):
             df, tf,
             sum_cols=["volume", "taker_buy_volume"],
             last_cols=["close"],
+            end_ms=now_ms,
         )
         klines = [
             {
@@ -538,7 +540,7 @@ class CVDActor(BaseAccumulatorActor):
                 "timestamp": r.get("open_time", 0.0),
             }
             for r in rows
-            if horizon_start_ms <= r.get("open_time", 0.0) < now_ms
+            if horizon_start_ms <= r.get("open_time", 0.0)
         ]
 
         if not klines:

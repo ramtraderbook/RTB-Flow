@@ -1120,14 +1120,14 @@ def build_registry_and_actors(
     # ── 11. CVDActor ───────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding CVDActor...", flush=True)
-    cvd_actor = reg(CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False))
+    cvd_actor = reg(CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms))
     cvd_actor._setup_bar_types()
     cvd_actor._seed_all_from_parquet(replay_start_ms)
 
     # ── 10. DeltaActor ────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding DeltaActor...", flush=True)
-    delta_actor = reg(DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False))
+    delta_actor = reg(DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms))
     delta_actor._setup_bar_types()
     delta_actor._seed_all(replay_start_ms)
 
@@ -1642,8 +1642,8 @@ def build_raw_actors_and_strategy(
         ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
-        ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
+        ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
