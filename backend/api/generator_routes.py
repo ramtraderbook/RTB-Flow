@@ -1744,9 +1744,10 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         except Exception:
             _approval = None
         if isinstance(_approval, dict) and _approval.get("verdict") == "REJECTED":
+            _checks = _approval.get("checks")
             failed_filters = [
                 str(check.get("filter"))
-                for check in (_approval.get("checks") or [])
+                for check in (_checks if isinstance(_checks, list) else [])
                 if isinstance(check, dict) and check.get("passed") is False
             ]
             raise HTTPException(

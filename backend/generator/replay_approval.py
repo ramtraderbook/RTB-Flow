@@ -17,6 +17,15 @@ def replay_approval(metrics: dict, equity_curve: list, trades: list | None,
                     nautilus_run_id: str) -> dict:
     if not isinstance(metrics, dict) or not isinstance(equity_curve, list):
         raise ReplayApprovalError('Replay metrics or equity unavailable')
+    # A NaN threshold makes every comparison False, i.e. "no failure": it would
+    # approve anything. Thresholds must be finite numbers.
+    for name in ('min_profit_factor', 'max_drawdown_pct', 'min_trades', 'min_win_rate',
+                 'max_consecutive_losses', 'min_avg_trade_pnl', 'max_stagnation_pct',
+                 'min_payout_ratio'):
+        threshold = getattr(filters, name, None)
+        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold)):
+            raise ReplayApprovalError(f'Operator filter {name} invalid')
 
     def required(key: str, *, allow_infinity: bool = False) -> float:
         try:
@@ -114,12 +123,19 @@ def operator_filters_from_run_config(config: dict) -> FitnessFilters | None:
     if not isinstance(config, dict):
         return None
     targets = config.get('fitness_targets')
-    if isinstance(targets, dict) and any(key in targets for _, key, _ in _LLM_TARGET_KEYS):
+    has_top_level = any(field in config for field, _, _ in _LLM_TARGET_KEYS)
+    has_llm_keys = isinstance(targets, dict) and any(
+        key in targets for _, key, _ in _LLM_TARGET_KEYS
+    )
+    # A default LLM run stores `fitness_targets` with no filter key (only
+    # `target_passed`): screening then used the iterator defaults, so the Replay
+    # is judged with those same defaults rather than failing closed.
+    if has_llm_keys or (isinstance(targets, dict) and not has_top_level):
         return FitnessFilters(**{
             field: cast(targets.get(key, _LLM_DEFAULTS[field]))
             for field, key, cast in _LLM_TARGET_KEYS
         })
-    if any(field in config for field, _, _ in _LLM_TARGET_KEYS):
+    if has_top_level:
         defaults = FitnessFilters()
         return FitnessFilters(**{
             field: cast(config[field]) if config.get(field) is not None else getattr(defaults, field)

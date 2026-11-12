@@ -101,7 +101,7 @@ def test_promote_uses_llm_fitness_targets_of_the_owning_run():
     assert "min_profit_factor" in failed
 
 
-@pytest.mark.parametrize("run_config", [dict(WINDOW), {**WINDOW, "fitness_targets": "broken"}])
+@pytest.mark.parametrize("run_config", [dict(WINDOW), {**WINDOW, "fitness_targets": "broken"}])  # no usable filters
 def test_promote_fails_closed_without_operator_filters(run_config):
     response, storage = _call_promote(run_config, GOOD_METRICS)
     assert response.status_code == 422
@@ -155,7 +155,30 @@ def test_llm_mapping_matches_the_iterator_mapping():
 
 def test_no_operator_filters_resolves_to_none():
     assert operator_filters_from_run_config({"date_from": "2026-03-01"}) is None
-    assert operator_filters_from_run_config({"fitness_targets": {}}) is None
+    assert operator_filters_from_run_config({"fitness_targets": "broken"}) is None
+
+
+@pytest.mark.parametrize("targets", [{}, {"target_passed": 3}])
+def test_llm_run_with_default_targets_resolves_like_the_iterator(targets):
+    # A default LLM run stores only target_passed; screening used the iterator
+    # defaults, so the Replay must be judged with those same defaults.
+    from types import SimpleNamespace
+
+    from backend.generator.llm_designer.iterator import _make_fitness_filters
+
+    assert operator_filters_from_run_config({"fitness_targets": targets}) == (
+        _make_fitness_filters(SimpleNamespace(fitness_targets=targets))
+    )
+
+
+def test_promote_fails_closed_on_a_non_finite_threshold():
+    response, storage = _call_promote(
+        {**WINDOW, **AUTO_FILTERS, "min_profit_factor": float("nan")},
+        {**GOOD_METRICS, "profit_factor": 0.1},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_UNAVAILABLE"
+    assert not storage.record_strategy_promotion.called
 
 
 # ── save block (S19) ─────────────────────────────────────────────────────────
@@ -207,3 +230,14 @@ def test_save_does_not_block_an_approved_replay():
     detail = response.json().get("detail") if response.status_code != 200 else {}
     error = detail.get("error") if isinstance(detail, dict) else None
     assert error not in ("REPLAY_APPROVAL_REJECTED", "SCREENING_PRODUCTION_GATE")
+
+
+@pytest.mark.parametrize("checks", [1, None, "x", [1, "y", None]])
+def test_save_blocks_a_rejected_approval_with_malformed_checks(checks):
+    response, storage = _call_save({
+        "promoted_to_nautilus_run_id": "nautilus_fresh_1",
+        "replay_approval": {"verdict": "REJECTED", "checks": checks},
+    })
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_REJECTED"
+    assert not storage.save_strategy_to_production.called
