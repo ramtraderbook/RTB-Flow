@@ -399,7 +399,11 @@ class TestIntentionalStopMarker:
 
     def test_cmd_stop_sets_marker_on_clean_stop(self, monkeypatch, tmp_path):
         p = tmp_path / "state.json"
-        p.write_text(json.dumps({"supervisor_pid": None}), encoding="utf-8")
+        p.write_text(json.dumps({
+            "supervisor_pid": None,
+            "supervisor_identity_pid": 4242,
+            "supervisor_identity_created": "2026-11-12T03:02:49.0000000Z",
+        }), encoding="utf-8")
         monkeypatch.setattr(sup, "STATE_PATH", p)
         monkeypatch.setattr(sup, "_is_port_8000_trusted", lambda: (True, None))
         monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
@@ -419,6 +423,9 @@ class TestIntentionalStopMarker:
         assert saved["supervisor_intentionally_stopped"] is True
         assert saved["stopped_at"] is not None
         assert saved["supervisor_pid"] is None
+        # A confirmed stop erases the recorded identity too.
+        assert saved["supervisor_identity_pid"] is None
+        assert saved["supervisor_identity_created"] is None
 
 
 class TestGracefulShutdownBookkeeping:
@@ -446,6 +453,8 @@ class TestGracefulShutdownBookkeeping:
             "supervisor_pid": 4242,
             "supervisor_heartbeat_pid": 4242,
             "supervisor_heartbeat_at": _iso(datetime.now(timezone.utc)),
+            "supervisor_identity_pid": 4242,
+            "supervisor_identity_created": "2026-11-12T03:02:49.0000000Z",
             "in_cooldown": False,
             "cooldown_until": None,
         }
@@ -456,6 +465,8 @@ class TestGracefulShutdownBookkeeping:
         assert state["supervisor_pid"] is None
         assert state["supervisor_heartbeat_at"] is None
         assert state["supervisor_heartbeat_pid"] is None
+        assert state["supervisor_identity_pid"] is None
+        assert state["supervisor_identity_created"] is None
 
     def test_aborted_teardown_does_not_set_marker(self, monkeypatch, tmp_path, caplog):
         # confirm_stop no confirma → teardown abortado, el stack sigue arriba:
