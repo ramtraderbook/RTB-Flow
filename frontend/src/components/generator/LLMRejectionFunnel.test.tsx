@@ -84,6 +84,44 @@ describe('LLM rejection funnel and polling', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
   })
 
+  it('retries a failed unfiltered iterations fetch and clears the alert on success', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('/iterations?only_passed=false')) {
+        calls += 1
+        return calls === 1 ? ({ ok: false, status: 502, json: async () => ({}) }) as Response : ok([])
+      }
+      return ok(url.endsWith('/funnel') ? funnel : url.endsWith('/status') ? { status: 'completed' } : [])
+    }))
+    render(<LLMResultsPanel />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 502')
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(calls).toBe(2)
+  })
+
+  it('makes a failed funnel poll visible, but not a missing endpoint on an older backend', async () => {
+    let funnelCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/funnel')) {
+        funnelCalls += 1
+        return funnelCalls === 1 ? ({ ok: false, status: 500, json: async () => ({}) }) as Response : ok(funnel)
+      }
+      return ok(url.endsWith('/status') ? { status: 'completed' } : [])
+    }))
+    const view = render(<LLMResultsPanel />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('embudo (HTTP 500)')
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    view.unmount()
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.endsWith('/funnel')
+      ? ({ ok: false, status: 404, json: async () => ({}) }) as Response
+      : ok(url.endsWith('/status') ? { status: 'completed' } : []))))
+    render(<LLMResultsPanel />)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('never calls classic run endpoints for a milestone run, even after filtering', async () => {
     useGeneratorStore.setState({ runId: 'm1', runType: 'milestone' })
     const fetcher = vi.fn(async (_url: string) => ok({ state: 'VALIDATED', shortlist: [] }))

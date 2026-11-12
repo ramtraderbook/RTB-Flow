@@ -268,9 +268,10 @@ export default function LLMResultsPanel() {
   const [selectedIteration, setSelectedIteration] = useState<any>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [iterationsError, setIterationsError] = useState<string | null>(null)
+  const [funnelError, setFunnelError] = useState<string | null>(null)
   const llmIterationsError = useGeneratorStore((s) => s.llmIterationsError)
   // Each source clears only its own error when IT succeeds (never on retry click).
-  const pollError = statusError || iterationsError || (runType !== 'milestone' ? llmIterationsError : null)
+  const pollError = statusError || iterationsError || (runType !== 'milestone' ? (llmIterationsError || funnelError) : null)
   const [funnel, setFunnel] = useState<any>(null)
 
   // ── Cronómetro client-side para LLM ────────────────────────────────────────
@@ -315,9 +316,18 @@ export default function LLMResultsPanel() {
     if (!runId || runType === 'milestone') return
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/funnel`)
-      if (res.ok) setFunnel(await res.json())
+      if (res.ok) {
+        setFunnel(await res.json())
+        setFunnelError(null)
+      } else if (res.status === 404) {
+        // Older backend without the funnel endpoint: nothing to show, not an error.
+        setFunnelError(null)
+      } else {
+        setFunnelError(`No se pudo cargar el embudo (HTTP ${res.status}).`)
+      }
     } catch (err) {
       console.error('[LLMResultsPanel] Error fetching funnel:', err)
+      setFunnelError('No se pudo cargar el embudo (sin conexión con el backend).')
     }
   }, [runId, runType])
 
@@ -380,6 +390,7 @@ export default function LLMResultsPanel() {
         setFunnel(null)
         setStatusError(null)
         setIterationsError(null)
+        setFunnelError(null)
       })
     }
     prevRunIdRef.current = runId
@@ -423,7 +434,8 @@ export default function LLMResultsPanel() {
       loadLLMIterations(runId)
       loadLLMTop(runId, 5)
       fetchFunnel()
-      if (onlyPassed) fetchIterations()
+      // Always: the unfiltered fetch can fail too, and only its success clears it.
+      fetchIterations()
     }
   }
 
