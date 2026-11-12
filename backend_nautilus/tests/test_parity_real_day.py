@@ -3,7 +3,11 @@
 Tests:
   1. test_diagnostic_vwap_tap_parity — YAMLSignalStrategy on synthetic day replay:
      verify signal structure is correct and no wall-clock is used.
-  2. test_no_master_diff — git diff master -- backend/ is empty (NFR-NM-1).
+  2. Synthetic Legacy calculator / Nautilus actor delta parity at tick and bar boundaries.
+     The old no-backend-diff migration restriction is superseded: necessary Legacy
+     changes are authorized. CLAUDE.md requires shared-algorithm live/replay
+     fidelity, not an immutable backend tree. This focused synthetic regression is
+     not a claim of full empirical live parity.
   3. test_strategy_loads_correctly — diagnostic YAML loads without error.
   4. test_price_from_registry_not_tick — confirms tick.price is never read for signal.
 
@@ -16,7 +20,6 @@ the sdd-verify phase by running both pipelines in the master env.
 """
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 from typing import List
@@ -41,24 +44,49 @@ from backend_nautilus.backtest.simulator import TradeSimulator
 MASTER_STRATEGIES_DIR = str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies")
 DIAGNOSTIC_YAML = "05152026_diagnostic_vwap_tap_fidelity"
 
-WORKTREE_ROOT = Path(str(Path(__file__).resolve().parents[2]))
-MASTER_ROOT = Path(str(Path(__file__).resolve().parents[2]))
-
-
-# ── NFR-NM-1: Zero master diff ────────────────────────────────────────────────
-
-def test_no_master_diff():
-    """NFR-NM-1: git diff master -- backend/ must be empty."""
-    result = subprocess.run(
-        ["git", "diff", "master", "--", "backend/"],
-        cwd=str(WORKTREE_ROOT),
-        capture_output=True,
-        text=True,
+def _delta_public_snapshots(tmp_path, perturb=False):
+    """Exercise independent Legacy calculator and Nautilus actor event interfaces."""
+    from backend.indicators.orderflow.delta import DeltaCalculator
+    from backend_nautilus.tests.test_delta_parity import (
+        _make_actor, _make_bar, _make_tick, _start_actor_no_warmup,
     )
-    diff_output = result.stdout.strip()
-    assert diff_output == "", (
-        f"git diff master -- backend/ is NOT empty — master was modified!\n{diff_output}"
-    )
+    from nautilus_trader.model.enums import AggressorSide
+
+    start_ms = 1_735_689_600_000
+    actor, registry, _ = _make_actor(data_dir=tmp_path, initial_time_ns=start_ms * 1_000_000)
+    _start_actor_no_warmup(actor)
+    legacy = DeltaCalculator()
+    snapshots = []
+    for i, (offset_ms, qty, side) in enumerate(((1000, 0.5, False), (2000, 0.25, True), (3000, 0.125, False))):
+        timestamp = start_ms + offset_ms
+        legacy.add_trade({'timestamp': timestamp, 'price': 68000.0, 'quantity': qty, 'is_buyer_maker': side})
+        actor.on_trade_tick(_make_tick(timestamp * 1_000_000, size=qty + (0.125 if perturb and i == 1 else 0),
+                                       aggressor=AggressorSide.SELLER if side else AggressorSide.BUYER, trade_id=i + 1))
+        snapshots.append((legacy.get_current('5m')['delta'], registry.get('delta_current_5m')))
+    closed = legacy.close_period('5m', float(start_ms))
+    expected = legacy.get_all_indicators('5m')
+    # The actor intentionally publishes the just-closed value at bar close;
+    # the calculator's new, empty running period reports zero instead.
+    expected['delta_current_5m'] = closed['delta']
+    actor.on_bar(_make_bar((start_ms + 300_000) * 1_000_000, '5m'))
+    actual = {key: registry.get(key) for key in expected}
+    return snapshots, expected, actual
+
+
+@pytest.mark.parametrize('perturb', [False, True])
+def test_delta_legacy_calculator_actor_public_parity(tmp_path, perturb):
+    first = _delta_public_snapshots(tmp_path, perturb)
+    assert first == _delta_public_snapshots(tmp_path, perturb)
+    ticks, expected, actual = first
+    assert [x[0] for x in ticks] == [0.5, 0.25, 0.375]
+    assert expected['delta_history_5m'][0]['timestamp'] == 1_735_689_600_000.0
+    if perturb:
+        assert ticks == [(0.5, 0.5), (0.25, 0.125), (0.375, 0.25)]
+        assert actual['delta_5m'] == 0.25 != expected['delta_5m']
+        assert actual['delta_history_5m'] != expected['delta_history_5m']
+    else:
+        assert all(legacy == actor for legacy, actor in ticks)
+        assert actual == expected
 
 
 # ── Strategy loading ───────────────────────────────────────────────────────────
