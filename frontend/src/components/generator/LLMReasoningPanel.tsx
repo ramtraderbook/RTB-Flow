@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import ReplayApprovalPanel from './ReplayApprovalPanel'
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine,
@@ -267,6 +268,7 @@ function EquityCurvePanel({ equityCurve, initialCapital = 1000 }: { equityCurve?
 }
 
 export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
+  // Candidate -> approved only through a full-window Replay (ReplayApprovalPanel).
   const [tab, setTab] = useState('overview')
 
   const breakdown = useMemo(() => iteration?.metrics || {}, [iteration])
@@ -327,6 +329,15 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
           </button>
         ))}
       </div>
+
+      {activeTab === 'overview' && iteration.strategy_id && (iteration.outcome === 'pass' || iteration.passes_filters === 1) && (
+        <ReplayApprovalPanel
+          key={iteration.strategy_id}
+          strategyId={iteration.strategy_id}
+          runId={iteration.run_id}
+          initialApproval={iteration.fitness_json?.replay_approval ?? null}
+        />
+      )}
 
       {activeTab === 'overview' && (
         <>

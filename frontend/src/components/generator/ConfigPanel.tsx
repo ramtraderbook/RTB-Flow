@@ -775,6 +775,12 @@ function LLMConfigSection() {
 
       {/* Fitness targets */}
       <div style={S.section}>FITNESS TARGETS</div>
+      <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.45, margin: '2px 0 8px' }}>
+        Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
+        descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
+        se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
+        Cribado según la ventana (0,15 por día, piso 5). MIN WR, MIN AVG PNL y MIN PAYOUT en 0 = sin ese filtro.
+      </div>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>MIN PF</div>

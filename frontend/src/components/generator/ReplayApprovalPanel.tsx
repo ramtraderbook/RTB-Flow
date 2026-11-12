@@ -1,0 +1,176 @@
+import { useState } from 'react'
+import { formatNumber } from '../../utils/formatNumber'
+import { isInfMetric } from '../../utils/metricFormat'
+import {
+  validateWithFreshReplay,
+  replayFilterLabel,
+  type FreshReplayPhase,
+  type ReplayApproval,
+} from '../../utils/freshReplayValidation'
+
+const C = {
+  ok: '#4ade80',
+  bad: '#f87171',
+  muted: '#6b7280',
+  text: '#d1d5db',
+  border: '#1f2937',
+  warn: '#fbbf24',
+}
+
+const S: Record<string, any> = {
+  box: { border: `1px solid ${C.border}`, borderRadius: 4, padding: 10, marginTop: 8 },
+  title: { fontSize: 10, letterSpacing: 1, color: C.muted, textTransform: 'uppercase', marginBottom: 6 },
+  note: { fontSize: 11, color: C.muted, lineHeight: 1.4 },
+  badge: { display: 'inline-block', fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 3 },
+  table: { width: '100%', borderCollapse: 'collapse', marginTop: 8, fontSize: 11, fontFamily: 'monospace' },
+  th: { textAlign: 'left', color: C.muted, fontWeight: 400, padding: '2px 6px', borderBottom: `1px solid ${C.border}` },
+  td: { padding: '2px 6px', color: C.text },
+  button: {
+    fontSize: 11, padding: '4px 10px', borderRadius: 3, cursor: 'pointer',
+    background: '#111827', color: C.text, border: `1px solid #374151`,
+  },
+}
+
+const INTEGER_FILTERS = new Set(['has_trades', 'min_trades', 'max_consecutive_losses'])
+
+function formatCheckValue(filter: string, value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+  if (isInfMetric(value)) return '∞'
+  return formatNumber(value, INTEGER_FILTERS.has(filter) ? 0 : 2)
+}
+
+/** Verdict + one row per operator filter, evaluated on the full-window Replay. */
+export function ReplayApprovalTable({ approval }: { approval: ReplayApproval }) {
+  const approved = approval.verdict === 'APPROVED'
+  const checks = Array.isArray(approval.checks) ? approval.checks : []
+  return (
+    <div data-testid="replay-approval">
+      <span
+        style={{
+          ...S.badge,
+          color: approved ? C.ok : C.bad,
+          border: `1px solid ${approved ? C.ok : C.bad}`,
+        }}
+      >
+        {approved ? 'APROBADA · Replay completo' : 'RECHAZADA · Replay completo'}
+      </span>
+      {approval.date_from && approval.date_to && (
+        <span style={{ ...S.note, marginLeft: 8 }}>
+          {approval.date_from} → {approval.date_to}
+        </span>
+      )}
+      <table style={S.table}>
+        <thead>
+          <tr>
+            <th style={S.th}>Filtro</th>
+            <th style={{ ...S.th, textAlign: 'right' }}>Replay</th>
+            <th style={{ ...S.th, textAlign: 'center' }}></th>
+            <th style={{ ...S.th, textAlign: 'right' }}>Exigido</th>
+            <th style={{ ...S.th, textAlign: 'center' }}>Resultado</th>
+          </tr>
+        </thead>
+        <tbody>
+          {checks.map((check) => (
+            <tr key={check.filter}>
+              <td style={S.td}>{replayFilterLabel(check.filter)}</td>
+              <td style={{ ...S.td, textAlign: 'right' }}>{formatCheckValue(check.filter, check.observed)}</td>
+              <td style={{ ...S.td, textAlign: 'center', color: C.muted }}>{check.comparison === '<=' ? '≤' : '≥'}</td>
+              <td style={{ ...S.td, textAlign: 'right' }}>{formatCheckValue(check.filter, check.required)}</td>
+              <td
+                style={{ ...S.td, textAlign: 'center', color: check.passed ? C.ok : C.bad }}
+                aria-label={check.passed ? 'cumple' : 'no cumple'}
+              >
+                {check.passed ? '✓ cumple' : '✗ no cumple'}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+const PHASE_TEXT: Record<FreshReplayPhase, string> = {
+  launching: 'Lanzando Replay Nautilus…',
+  running: 'Replay en curso (tick por tick, puede tardar horas en ventanas largas)…',
+  approving: 'Aplicando tus filtros sobre el Replay…',
+}
+
+type Props = {
+  strategyId?: number | string | null
+  runId?: string | null
+  /** Verdict already stored for this strategy (fitness_json.replay_approval). */
+  initialApproval?: ReplayApproval | null
+  onValidated?: (approval: ReplayApproval | null, freshRunId: string) => void
+}
+
+/**
+ * Next step for a Cribado candidate: run the full-window Replay and apply the
+ * run's filters on faithful numbers. Shows where the strategy stands.
+ */
+export default function ReplayApprovalPanel({ strategyId, runId, initialApproval, onValidated }: Props) {
+  const [approval, setApproval] = useState<ReplayApproval | null>(initialApproval ?? null)
+  const [phase, setPhase] = useState<FreshReplayPhase | null>(null)
+  const [freshRunId, setFreshRunId] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  const canValidate = strategyId !== null && strategyId !== undefined && !!runId
+  const busy = phase !== null
+
+  const handleValidate = async () => {
+    if (!canValidate || busy) return
+    setError(null)
+    try {
+      const result = await validateWithFreshReplay({
+        strategyId: strategyId as number | string,
+        runId: runId as string,
+        onPhase: (next, id) => {
+          setPhase(next)
+          if (id) setFreshRunId(id)
+        },
+      })
+      setApproval(result.replayApproval)
+      onValidated?.(result.replayApproval, result.freshRunId)
+    } catch (e: any) {
+      setError(e?.message || String(e))
+    } finally {
+      setPhase(null)
+    }
+  }
+
+  return (
+    <div style={S.box}>
+      <div style={S.title}>Aprobación · Replay Nautilus de ventana completa</div>
+      {!approval && (
+        <div style={S.note}>
+          Esta estrategia es una <b style={{ color: C.warn }}>candidata</b>: pasó el Cribado, cuyas
+          métricas son aproximadas. Solo queda <b>aprobada</b> si cumple tus filtros en un Replay
+          Nautilus de toda la ventana (fills fieles).
+        </div>
+      )}
+      {approval && <ReplayApprovalTable approval={approval} />}
+      <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          style={{ ...S.button, opacity: !canValidate || busy ? 0.5 : 1, cursor: !canValidate || busy ? 'default' : 'pointer' }}
+          disabled={!canValidate || busy}
+          onClick={handleValidate}
+        >
+          {approval ? 'Validar de nuevo con Replay completo' : 'Validar con Replay completo'}
+        </button>
+        {busy && (
+          <span style={{ ...S.note, color: C.warn }} role="status">
+            {PHASE_TEXT[phase as FreshReplayPhase]}
+            {freshRunId ? ` (run ${freshRunId})` : ''}
+          </span>
+        )}
+        {!canValidate && <span style={S.note}>Sin estrategia persistida para validar.</span>}
+      </div>
+      {error && (
+        <div style={{ ...S.note, color: C.bad, marginTop: 6 }} role="alert">
+          No se pudo validar: {error}
+        </div>
+      )}
+    </div>
+  )
+}

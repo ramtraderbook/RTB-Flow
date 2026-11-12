@@ -1,0 +1,179 @@
+/**
+ * Fresh full-window Replay Nautilus validation of a generator strategy.
+ *
+ * Single implementation of the "Validate fresh" flow shared by the AUTO results
+ * table and the LLM panel: launch a no-cache `nautilus_trade_fill` replay over
+ * the SAME window the strategy was screened on, wait for it to finish, then call
+ * the promote gate. The gate re-applies the run's operator filters on the
+ * Replay metrics and answers with `replay_approval` — the only source of an
+ * "approved" verdict (Cribado metrics are approximate and only pre-filter).
+ */
+
+export type ReplayApprovalCheck = {
+  filter: string
+  observed: number | null
+  required: number | null
+  comparison: '>=' | '<='
+  passed: boolean
+}
+
+export type ReplayApproval = {
+  schema_version?: string
+  verdict: 'APPROVED' | 'REJECTED'
+  source?: string
+  nautilus_run_id?: string
+  date_from?: string
+  date_to?: string
+  checks: ReplayApprovalCheck[]
+}
+
+export type FreshReplayPhase = 'launching' | 'running' | 'approving'
+
+export type FreshReplayOptions = {
+  strategyId: number | string
+  runId: string
+  /** Called on each phase change; `running` carries the fresh run id. */
+  onPhase?: (phase: FreshReplayPhase, freshRunId?: string) => void
+  pollMs?: number
+  /** A full-window replay is tick-level and can take hours; do not cut it short. */
+  maxWaitMs?: number
+  sleep?: (ms: number) => Promise<void>
+}
+
+export const DEFAULT_POLL_MS = 3000
+export const DEFAULT_MAX_WAIT_MS = 24 * 60 * 60 * 1000
+
+function detailMessage(data: any, fallback: string): string {
+  const detail = data && data.detail
+  if (!detail) return fallback
+  if (typeof detail === 'string') return detail
+  return detail.message || JSON.stringify(detail)
+}
+
+export async function validateWithFreshReplay(
+  options: FreshReplayOptions,
+): Promise<{ freshRunId: string; replayApproval: ReplayApproval | null }> {
+  const { strategyId, runId, onPhase } = options
+  const pollMs = options.pollMs ?? DEFAULT_POLL_MS
+  const maxWaitMs = options.maxWaitMs ?? DEFAULT_MAX_WAIT_MS
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+
+  if (!runId) {
+    throw new Error('No active run context for promotion (load a run first)')
+  }
+  onPhase?.('launching')
+
+  // 1. Run meta. The fresh replay MUST cover the window the strategy was screened
+  //    on, or the server window gate (PROMOTION_WINDOW_MISMATCH) rejects it.
+  const runResp = await fetch(`/api/generator/runs/${runId}`)
+  const run: any = runResp.ok ? await runResp.json() : {}
+  const dateFrom = run.date_from
+  const dateTo = run.date_to
+  if (!dateFrom || !dateTo) {
+    throw new Error('Run has no date window; cannot launch a faithful fresh replay')
+  }
+  const capital = run.initial_capital != null ? run.initial_capital : 500
+  const leverage = run.leverage != null ? run.leverage : 5
+
+  // 2. Strategy YAML (list rows are light).
+  const detailResp = await fetch(`/api/generator/strategies/${strategyId}`)
+  const detail: any = detailResp.ok ? await detailResp.json() : {}
+  const yamlContent = detail.yaml_content || ''
+  if (!yamlContent) {
+    throw new Error('No yaml_content for strategy; cannot launch inline fresh replay')
+  }
+
+  // 3. Launch the fresh replay (no cache, faithful fills).
+  const launchResp = await fetch('/api/nautilus/backtest/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      yaml_content: yamlContent,
+      date_from: dateFrom,
+      date_to: dateTo,
+      capital,
+      leverage,
+      slippage_pct: 0.01,
+      fees_pct: 0.055,
+      execution_mode: 'nautilus_trade_fill',
+      planner_mode: 'warn',
+      cache_mode: 'none',
+    }),
+  })
+  const launchData: any = launchResp.ok ? await launchResp.json() : await launchResp.json().catch(() => ({}))
+  if (!launchResp.ok) {
+    throw new Error(detailMessage(launchData, 'Nautilus fresh launch failed'))
+  }
+  const freshRunId = launchData.run_id || launchData.id
+  if (!freshRunId) {
+    throw new Error('Fresh launch returned no run_id')
+  }
+
+  // 4. Wait for the run to finish BEFORE promoting: the gate requires status=done.
+  onPhase?.('running', freshRunId)
+  const maxPolls = Math.max(1, Math.ceil(maxWaitMs / pollMs))
+  let finished = false
+  for (let i = 0; i < maxPolls; i++) {
+    let st: any = {}
+    try {
+      const stResp = await fetch(`/api/nautilus/backtest/runs/${freshRunId}/status`)
+      st = stResp.ok ? await stResp.json() : {}
+    } catch {
+      st = {} // transient fetch error — fall through to the inter-poll wait
+    }
+    if (st.status === 'done') {
+      finished = true
+      break
+    }
+    if (st.status === 'error') {
+      throw new Error(`Fresh replay failed: ${st.error_msg || 'unknown error'}`)
+    }
+    await sleep(pollMs)
+  }
+  if (!finished) {
+    throw new Error(
+      `Fresh replay did not finish in time (run ${freshRunId} still running). Reload the run and retry promotion once it completes.`,
+    )
+  }
+
+  // 5. Promote gate: fidelity/identity/window checks + operator filters on the
+  //    Replay metrics. Surface a rejection instead of swallowing it.
+  onPhase?.('approving', freshRunId)
+  const promoteResp = await fetch(`/api/generator/strategies/${strategyId}/promote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nautilus_run_id: freshRunId }),
+  })
+  if (!promoteResp.ok) {
+    const errData = await promoteResp.json().catch(() => ({}))
+    throw new Error(detailMessage(errData, `Promotion rejected (HTTP ${promoteResp.status})`))
+  }
+  const promoteData: any = await promoteResp.json().catch(() => ({}))
+  const approval = promoteData && promoteData.replay_approval
+  return {
+    freshRunId,
+    replayApproval: approval && typeof approval === 'object' ? (approval as ReplayApproval) : null,
+  }
+}
+
+const FILTER_LABELS: Record<string, string> = {
+  has_trades: 'Tiene operaciones',
+  min_profit_factor: 'Profit factor',
+  max_drawdown_pct: 'Drawdown máx. %',
+  min_trades: 'Operaciones',
+  min_win_rate: 'Win rate %',
+  max_consecutive_losses: 'Pérdidas consecutivas',
+  min_avg_trade_pnl: 'PnL medio por trade $',
+  max_stagnation_pct: 'Estancamiento %',
+  min_payout_ratio: 'Payout',
+}
+
+export function replayFilterLabel(filter: string): string {
+  return FILTER_LABELS[filter] || filter
+}
+
+/** Names of the filters a rejected approval failed, for one-line summaries. */
+export function failedReplayFilters(approval: ReplayApproval | null | undefined): string[] {
+  const checks = approval && Array.isArray(approval.checks) ? approval.checks : []
+  return checks.filter((c) => c && c.passed === false).map((c) => replayFilterLabel(c.filter))
+}

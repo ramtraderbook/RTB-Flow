@@ -891,9 +891,17 @@ de nuevo sobre números fieles.
   `replay_approval` (anteriores a este cambio) se comportan igual que antes.
 - **Qué no cambia:** `result_class=VALIDATED` sigue significando fidelidad del Replay,
   no aprobación por filtros; el gate de robustez 6C sigue aparte.
-- **Pendiente:** la UI del panel LLM todavía no ofrece esta acción (solo la tabla de
-  AUTO, "Validate fresh"), y su polling corta a los ~6 minutos, insuficiente para
-  ventanas largas.
+- **En la UI:** el detalle de una iteración LLM candidata muestra el bloque
+  "Aprobación · Replay Nautilus de ventana completa" (`ReplayApprovalPanel.tsx`) con el
+  botón "Validar con Replay completo", el progreso y la tabla filtro por filtro
+  (valor del Replay, exigido, cumple/no cumple). La tabla de AUTO ("Validate fresh")
+  usa el mismo flujo (`frontend/src/utils/freshReplayValidation.ts`) e informa el
+  veredicto. El flujo espera hasta 24 h (antes cortaba a los ~6 minutos).
+- **Limitaciones conocidas:** el Replay lanzado desde la UI usa slippage 0,01% y fees
+  0,055% fijos, no los del run; el estado del Replay vive en memoria del backend, así
+  que un reinicio del backend o recargar la página durante el Replay obliga a
+  relanzarlo; los candidatos de la lista corta del milestone aún no exponen esta
+  acción desde el panel superior, solo desde la tabla de iteraciones.
 - **Piso económico interno:** `backend/generator/screening_gates.py` también
   implementa un piso opcional (PF/DD con muestra mínima), apagado y sin cablear; el
   prefiltro de arriba usa los filtros del operador, no ese piso.

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { orderMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
+import { validateWithFreshReplay, failedReplayFilters } from '../../utils/freshReplayValidation'
 import DetailPanel from './DetailPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
 
@@ -272,7 +273,8 @@ export default function ResultsTable() {
   // + records lineage via the generator promote mark (injects promoted_to into fitness_json).
   // The fresh run (execution_mode=nautilus_trade_fill, no cache) is the path to result_class=VALIDATED.
   // Core promotion logic: launches the fresh Replay Nautilus, polls to completion,
-  // records lineage via the promote gate. Returns the fresh run_id on success;
+  // records lineage via the promote gate. Returns the fresh run_id and the
+  // operator-filter verdict (replay_approval) on success;
   // THROWS on any failure. No UI side effects (no alert / no setPromotingId) so it
   // can be reused both per-row (handlePromoteFresh) and in batch (handleValidateTopN).
   const promoteFreshCore = async (strategy) => {
@@ -282,98 +284,15 @@ export default function ResultsTable() {
     if (!selectedRunId) {
       throw new Error('No active run context for promotion (load a run first)')
     }
-    {
-      // 1. Fetch run meta for dates/capital (generator_runs has direct cols + config_json)
-      const runResp = await fetch(`/api/generator/runs/${selectedRunId}`)
-      const run = runResp.ok ? await runResp.json() : {}
-      // The fresh replay MUST cover the same window the strategy was screened on, or the
-      // server window gate (PROMOTION_WINDOW_MISMATCH) rejects it. Fail loudly instead of
-      // silently defaulting to an arbitrary window that validates the wrong period.
-      const dateFrom = run.date_from
-      const dateTo = run.date_to
-      if (!dateFrom || !dateTo) {
-        throw new Error('Run has no date window; cannot launch a faithful fresh replay')
-      }
-      const capital = run.initial_capital != null ? run.initial_capital : 500
-      const lev = run.leverage != null ? run.leverage : 5
-
-      // 2. Fetch full strat detail for yaml_content (list rows are light)
-      const detailResp = await fetch(`/api/generator/strategies/${strategy.id}`)
-      const detail = detailResp.ok ? await detailResp.json() : {}
-      const yamlContent = detail.yaml_content || ''
-
-      if (!yamlContent) {
-        throw new Error('No yaml_content for strategy; cannot launch inline fresh replay')
-      }
-
-      // 3. Launch fresh (reuse nautilus machinery; force no-cache for VALIDATED path)
-      const freshBody = {
-        yaml_content: yamlContent,
-        date_from: dateFrom,
-        date_to: dateTo,
-        capital,
-        leverage: lev,
-        slippage_pct: 0.01,
-        fees_pct: 0.055,
-        execution_mode: 'nautilus_trade_fill',
-        planner_mode: 'warn',
-        cache_mode: 'none',
-      }
-      const launchResp = await fetch('/api/nautilus/backtest/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(freshBody),
-      })
-      const launchData = launchResp.ok ? await launchResp.json() : {}
-      if (!launchResp.ok) {
-        throw new Error((launchData.detail && (launchData.detail.message || JSON.stringify(launchData.detail))) || 'Nautilus fresh launch failed')
-      }
-      const freshRunId = launchData.run_id || launchData.id
-      if (!freshRunId) {
-        throw new Error('Fresh launch returned no run_id')
-      }
-
-      // 4. Poll the fresh run to completion BEFORE promoting. The promote gate requires
-      //    status=done + VALIDATED; calling it while the run is still 'running' always
-      //    422s. Poll status every 3s up to ~6min, then promote. (Previous bug: promoted
-      //    immediately and swallowed the 422 → no promotion was ever recorded.)
-      setPromotingId(strategy.id)
-      const POLL_MS = 3000
-      const MAX_POLLS = 120 // ~6 minutes
-      let finalStatus = null
-      for (let i = 0; i < MAX_POLLS; i++) {
-        let st: any = {}
-        try {
-          const stResp = await fetch(`/api/nautilus/backtest/runs/${freshRunId}/status`)
-          st = stResp.ok ? await stResp.json() : {}
-        } catch {
-          st = {} // transient fetch error — fall through to the inter-poll wait
-        }
-        if (st.status === 'done') { finalStatus = 'done'; break }
-        if (st.status === 'error') {
-          throw new Error(`Fresh replay failed: ${st.error_msg || 'unknown error'}`)
-        }
-        await new Promise((r) => setTimeout(r, POLL_MS))
-      }
-      if (finalStatus !== 'done') {
-        throw new Error(`Fresh replay did not finish in time (run ${freshRunId} still running). Reload the run and retry promotion once it completes.`)
-      }
-
-      // 5. Run finished — record lineage. Surface a 422 from the gate instead of
-      //    swallowing it, so a non-VALIDATED / mismatched run is visible to the user.
-      const promoteResp = await fetch(`/api/generator/strategies/${strategy.id}/promote`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nautilus_run_id: freshRunId }),
-      })
-      if (!promoteResp.ok) {
-        const errData = await promoteResp.json().catch(() => ({}))
-        const msg = (errData.detail && (errData.detail.message || JSON.stringify(errData.detail))) || `Promotion rejected (HTTP ${promoteResp.status})`
-        throw new Error(msg)
-      }
-
-      return freshRunId
-    }
+    // Single shared implementation (also used by the LLM panel). It waits for the
+    // full-window replay without the old ~6 minute cap and returns the operator-
+    // filter verdict the promote gate computed on the Replay metrics.
+    const { freshRunId, replayApproval } = await validateWithFreshReplay({
+      strategyId: strategy.id,
+      runId: selectedRunId,
+      onPhase: (phase) => { if (phase === 'running') setPromotingId(strategy.id) },
+    })
+    return { freshRunId, replayApproval }
   }
 
   // Per-row promote: wraps the core with the row's UX (spinner + alert + reload).
@@ -386,9 +305,14 @@ export default function ResultsTable() {
     }
     setPromotingId(strategy.id)
     try {
-      const freshRunId = await promoteFreshCore(strategy)
+      const { freshRunId, replayApproval } = await promoteFreshCore(strategy)
+      const verdictLine = !replayApproval
+        ? ''
+        : replayApproval.verdict === 'APPROVED'
+          ? '\n\nAPROBADA: cumple tus filtros en el Replay completo.'
+          : `\n\nRECHAZADA por tus filtros en el Replay completo: ${failedReplayFilters(replayApproval).join(', ') || 'sin detalle'}.`
 
-      alert(`Promoted: strategy validated by fresh Replay Nautilus (run ${freshRunId}) and lineage recorded.\nReload run to see VALIDATED.`)
+      alert(`Promoted: strategy validated by fresh Replay Nautilus (run ${freshRunId}) and lineage recorded.\nReload run to see VALIDATED.${verdictLine}`)
       if (loadRun && selectedRunId) {
         await loadRun(selectedRunId)
       }
@@ -421,14 +345,18 @@ export default function ResultsTable() {
     }
     setBatchValidating(true)
     let okCount = 0
+    let approvedCount = 0
+    let rejectedCount = 0
     const failures = []
     for (let i = 0; i < candidates.length; i++) {
       const s = candidates[i]
       setBatchProgress({ done: i, total: candidates.length, current: s.strategy_name })
       setPromotingId(s.id)
       try {
-        await promoteFreshCore(s)
+        const { replayApproval } = await promoteFreshCore(s)
         okCount += 1
+        if (replayApproval?.verdict === 'APPROVED') approvedCount += 1
+        if (replayApproval?.verdict === 'REJECTED') rejectedCount += 1
       } catch (e) {
         failures.push(`${s.strategy_name}: ${e.message || e}`)
       }
@@ -442,6 +370,9 @@ export default function ResultsTable() {
 
     alert(
       `Validación batch: ${okCount}/${candidates.length} validadas con Replay Nautilus fresco.`
+      + (approvedCount + rejectedCount > 0
+        ? `\nFiltros sobre el Replay completo: ${approvedCount} aprobadas, ${rejectedCount} rechazadas.`
+        : '')
       + (failures.length ? `\n\nNo validadas:\n${failures.join('\n')}` : '')
     )
   }
