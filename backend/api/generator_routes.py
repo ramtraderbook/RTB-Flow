@@ -1735,6 +1735,36 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         )
 
     if row is not None:
+        # REPLAY APPROVAL BLOCK: a fresh Replay whose metrics failed the
+        # operator's own filters must not be saved as an approved strategy.
+        # Rows without the key (everything stored before replay approval
+        # existed) fall through to the pre-existing gates unchanged.
+        try:
+            _approval = (json.loads(row.get("fitness_json") or "{}") or {}).get("replay_approval")
+        except Exception:
+            _approval = None
+        if isinstance(_approval, dict) and _approval.get("verdict") == "REJECTED":
+            failed_filters = [
+                str(check.get("filter"))
+                for check in (_approval.get("checks") or [])
+                if isinstance(check, dict) and check.get("passed") is False
+            ]
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "REPLAY_APPROVAL_REJECTED",
+                    "message": (
+                        "The fresh Replay Nautilus of this strategy did not meet the run's "
+                        "filters: " + (", ".join(failed_filters) or "unknown") + ". It cannot "
+                        "be saved as approved. Adjust the strategy or the filters and "
+                        "validate again."
+                    ),
+                    "strategy_id": strategy_id,
+                    "failed_filters": failed_filters,
+                    "replay_approval": _approval,
+                },
+            )
+
         # FAIL-CLOSED on an absent/unknown result_class. Before, a NULL stamp fell
         # back to "LEGACY" and BYPASSED the fresh-replay gate — but every new result
         # in this architecture is SCREENING (legacy engine retired), so a missing
@@ -2045,14 +2075,66 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
             },
         )
 
+    # REPLAY APPROVAL: the run is a faithful Replay of THIS strategy over THIS
+    # window. Now re-apply the operator's filters of the owning run on its
+    # metrics. Cribado only pre-filtered on approximate numbers; this is the
+    # only place an "approved" verdict can come from. FAIL CLOSED: without the
+    # operator's filters or complete Replay evidence nothing is recorded.
+    from backend.generator.replay_approval import (
+        ReplayApprovalError,
+        operator_filters_from_run_config,
+        replay_approval as _replay_approval,
+    )
+
+    def _approval_unavailable(reason: str) -> HTTPException:
+        return HTTPException(
+            status_code=422,
+            detail={
+                "error": "REPLAY_APPROVAL_UNAVAILABLE",
+                "message": (
+                    f"Cannot evaluate the operator's filters on run '{body.nautilus_run_id}': "
+                    f"{reason}. Nothing was recorded. Re-run 'Validate fresh' on this strategy."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+                "reason": reason,
+            },
+        )
+
+    operator_filters = operator_filters_from_run_config(screen_cfg)
+    if operator_filters is None:
+        raise _approval_unavailable("the owning run stored no operator filters")
     try:
-        await storage.record_strategy_promotion(strategy_id, body.nautilus_run_id)
+        from backend_nautilus.api.backtest_routes import get_run_replay_evidence
+        evidence = get_run_replay_evidence(body.nautilus_run_id)
+    except Exception as exc:  # noqa: BLE001 - unreadable evidence fails closed
+        raise _approval_unavailable(f"Replay evidence unreadable ({type(exc).__name__})")
+    if not evidence:
+        raise _approval_unavailable("Replay metrics/equity are not available")
+    try:
+        approval = _replay_approval(
+            evidence.get("metrics"),
+            evidence.get("equity_curve"),
+            evidence.get("trades"),
+            operator_filters,
+            run_from,
+            run_to,
+            body.nautilus_run_id,
+        )
+    except ReplayApprovalError as exc:
+        raise _approval_unavailable(str(exc))
+
+    try:
+        await storage.record_strategy_promotion(
+            strategy_id, body.nautilus_run_id, replay_approval=approval
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to record promotion: {exc}")
     return {
         "strategy_id": strategy_id,
         "promoted_to": body.nautilus_run_id,
         "status": "recorded",
+        "replay_approval": approval,
     }
 
 

@@ -1308,6 +1308,40 @@ def yaml_identity_fingerprint(yaml_text: str) -> Optional[str]:
         return None
 
 
+def get_run_replay_evidence(run_id: str) -> Optional[dict]:
+    """Return the raw metrics, equity curve and trades of a finished run.
+
+    Used by the Generator's replay-approval step, which re-applies the
+    operator's filters on a fresh Replay. Files are read RAW from disk (not
+    through ``_load_result``): ``_json_safe`` strips non-finite floats, and an
+    infinite profit factor (no losing trades) is a legitimate value there.
+    Returns None when the run is unknown, not done, or its metrics are missing
+    or unreadable, so the caller fails closed.
+    """
+    run = _RUNS.get(run_id)
+    if run is None or run.status != "done" or run.out_dir is None:
+        return None
+    try:
+        with open(run.out_dir / "metrics.json", "r", encoding="utf-8") as fh:
+            metrics = json.load(fh)
+        with open(run.out_dir / "equity.json", "r", encoding="utf-8") as fh:
+            equity_curve = json.load(fh)
+        trades: list = []
+        trades_path = run.out_dir / "trades.json"
+        if trades_path.exists():
+            with open(trades_path, "r", encoding="utf-8") as fh:
+                trades = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(metrics, dict) or not isinstance(equity_curve, list):
+        return None
+    return {
+        "metrics": metrics,
+        "equity_curve": equity_curve,
+        "trades": trades if isinstance(trades, list) else [],
+    }
+
+
 def get_run_validation_state(run_id: str) -> Optional[dict]:
     """Return the validation-relevant state of a run, or None if not found.
 

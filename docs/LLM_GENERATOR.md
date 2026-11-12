@@ -861,10 +861,39 @@ un Replay Nautilus completo.
 - **Auditable:** `fitness_json.screening_evidence.financial_prefilter` =
   `{verdict, approximate: true, failures}`; los fallos concretos y el marcador
   `screening_financial_prefilter(approximate)` quedan en `filter_failures`.
-- **Pendiente:** el flujo milestone todavía valida con un Replay acotado de 7 días
-  (`BOUNDED_EXECUTABILITY_FIDELITY`: comprueba ejecución con fills fieles, no
-  rendimiento). Aplicar los filtros del operador sobre un Replay de ventana completa
-  como aprobación final es trabajo pendiente.
+- **El Replay acotado del milestone no es una aprobación de rendimiento:** valida con
+  una ventana de 7 días (`BOUNDED_EXECUTABILITY_FIDELITY`: comprueba ejecución con
+  fills fieles). La aprobación por filtros se hace sobre un Replay de ventana
+  completa (siguiente sección).
+
+### Aprobación por Replay de ventana completa
+
+"Aprobada" sale **únicamente** de un fresh Replay Nautilus de toda la ventana del run
+(`cache_mode=none`, `nautilus_trade_fill`), donde los filtros del operador se aplican
+de nuevo sobre números fieles.
+
+- **Dónde:** `POST /api/generator/strategies/{id}/promote`. Después de sus gates
+  existentes (run terminado, sin cache, `VALIDATED`, mismo YAML, misma ventana) evalúa
+  los filtros del run dueño de la estrategia sobre `metrics.json` + `equity.json` del
+  Replay (`backend/generator/replay_approval.py`).
+- **Filtros:** salen del run guardado, nunca del body: `fitness_targets` en runs LLM,
+  claves top-level en AUTO/manual. Cada comparación es la misma decisión de
+  `FitnessEvaluator._check_filters`.
+- **Veredicto:** `fitness_json.replay_approval` y el campo `replay_approval` de la
+  respuesta: `{verdict: APPROVED|REJECTED, source: "fresh_replay", nautilus_run_id,
+  date_from, date_to, checks: [{filter, observed, required, comparison, passed}]}`.
+  El primer check es siempre `has_trades` (un Replay sin trades nunca se aprueba).
+- **Falla cerrado:** sin filtros guardados en el run, sin evidencia del Replay o con
+  una métrica faltante/NaN responde `422 REPLAY_APPROVAL_UNAVAILABLE` y no registra
+  nada (tampoco el linaje).
+- **Guardar:** `POST /strategies/{id}/save` bloquea con `422 REPLAY_APPROVAL_REJECTED`
+  (lista `failed_filters`) si el veredicto es `REJECTED`. Las filas sin
+  `replay_approval` (anteriores a este cambio) se comportan igual que antes.
+- **Qué no cambia:** `result_class=VALIDATED` sigue significando fidelidad del Replay,
+  no aprobación por filtros; el gate de robustez 6C sigue aparte.
+- **Pendiente:** la UI del panel LLM todavía no ofrece esta acción (solo la tabla de
+  AUTO, "Validate fresh"), y su polling corta a los ~6 minutos, insuficiente para
+  ventanas largas.
 - **Piso económico interno:** `backend/generator/screening_gates.py` también
   implementa un piso opcional (PF/DD con muestra mínima), apagado y sin cablear; el
   prefiltro de arriba usa los filtros del operador, no ese piso.

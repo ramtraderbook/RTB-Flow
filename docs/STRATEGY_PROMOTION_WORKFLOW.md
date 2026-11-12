@@ -49,6 +49,19 @@ the canonical Nautilus execution path.
 - Fidelity gates pass: determinism ×3, no wall-clock leak detected.
 - `gate_status=passed` in `metrics.json`.
 
+**Generator replay approval (operator filters).** For a strategy produced by the
+Generator, `VALIDATED` only proves Replay fidelity. `POST
+/api/generator/strategies/{id}/promote` additionally re-applies the owning run's
+operator filters (profit factor, drawdown, trades, win rate, ...) to this Replay's
+metrics and stores `fitness_json.replay_approval` with verdict `APPROVED` or
+`REJECTED` and one observed/required check per filter. Cribado may pre-filter
+candidates on approximate metrics, but this full-window Replay is the only source of
+"approved"; a `REJECTED` verdict blocks `POST /strategies/{id}/save`. It fails
+closed (`REPLAY_APPROVAL_UNAVAILABLE`, nothing recorded) when the filters or the
+Replay evidence are missing. The robustness receipt gate (Step 2c / gate 6C) is
+separate and unchanged. See `docs/LLM_GENERATOR.md` § "Aprobación por Replay de
+ventana completa".
+
 **H2 note (zero-latency baseline):** `--latency-ms` defaults to `0.0`, so a
 Step 1 `VALIDATED` run is normally produced at the zero-latency fidelity
 baseline (`metrics["zero_latency_baseline"]=true`) — optimistic, not a

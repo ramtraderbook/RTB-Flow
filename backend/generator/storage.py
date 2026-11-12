@@ -3013,7 +3013,9 @@ class GeneratorStorage:
             row = await cursor.fetchone()
             return row[0] if row else None
 
-    async def record_strategy_promotion(self, strategy_id: int, nautilus_run_id: str) -> None:
+    async def record_strategy_promotion(
+        self, strategy_id: int, nautilus_run_id: str, replay_approval: dict | None = None
+    ) -> None:
         """PR3: Record promotion lineage for a SCREENING strategy result.
         Reuses existing fitness_json (no schema migration / new column) to store
         'promoted_to_nautilus_run_id' key. This links the original screening record
@@ -3037,6 +3039,10 @@ class GeneratorStorage:
                 except Exception:
                     existing = {}
             existing["promoted_to_nautilus_run_id"] = nautilus_run_id
+            # Filter verdict of that same fresh Replay (see replay_approval.py).
+            # Written together with the lineage so the two can never disagree.
+            if replay_approval is not None:
+                existing["replay_approval"] = replay_approval
             await conn.execute(
                 "UPDATE generator_strategies SET fitness_json = ? WHERE id = ?",
                 (json.dumps(existing, default=str), strategy_id),

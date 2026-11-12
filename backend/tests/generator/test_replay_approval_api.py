@@ -1,0 +1,209 @@
+"""Replay approval on promote and the save block (S16-S19).
+
+"Approved" only comes from a fresh full-window Replay Nautilus where the
+operator's filters are applied again on faithful numbers.
+"""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import backend.api.generator_routes as _gr
+from backend.generator.replay_approval import operator_filters_from_run_config
+
+YAML = "name: probe\ndirection: LONG\n"
+WINDOW = {"date_from": "2026-03-01", "date_to": "2026-03-31"}
+AUTO_FILTERS = {
+    "min_profit_factor": 1.0, "max_drawdown_pct": 15.0, "min_trades": 10,
+    "min_win_rate": 40.0, "max_consecutive_losses": 15, "min_avg_trade_pnl": 0.0,
+    "max_stagnation_pct": 90.0,
+}
+GOOD_METRICS = {
+    "total_trades": 40, "profit_factor": 1.6, "max_drawdown_pct": 8.0, "win_rate": 55.0,
+    "max_consecutive_losses": 4, "avg_trade": 1.2, "avg_win": 4.0, "avg_loss": -2.0,
+    "total_pnl": 48.0, "result_class": "VALIDATED",
+}
+EQUITY = [{"timestamp": i, "equity": 500.0 + i} for i in range(20)]
+
+
+def _state():
+    return {
+        "status": "done", "cache_mode": "none", "execution_mode": "nautilus_trade_fill",
+        "result_class": "VALIDATED", "yaml_fingerprint": "fp", **WINDOW,
+    }
+
+
+def _call_promote(run_config, metrics, *, evidence_available=True):
+    storage = MagicMock()
+    storage.get_strategy_by_id = AsyncMock(
+        return_value={"id": 42, "run_id": "gen_1", "yaml_content": YAML, "fitness_json": "{}"}
+    )
+    storage.get_run_config_dict = AsyncMock(return_value=run_config)
+    storage.record_strategy_promotion = AsyncMock(return_value=None)
+    _gr.set_generator_components(MagicMock(), storage, ws_manager=None)
+    app = FastAPI()
+    app.include_router(_gr.router)
+    evidence = (
+        {"metrics": metrics, "equity_curve": EQUITY, "trades": []} if evidence_available else None
+    )
+    base = "backend_nautilus.api.backtest_routes."
+    with patch(base + "get_run_validation_state", return_value=_state()), \
+            patch(base + "yaml_identity_fingerprint", return_value="fp"), \
+            patch(base + "get_run_replay_evidence", return_value=evidence, create=True), \
+            TestClient(app) as client:
+        response = client.post(
+            "/api/generator/strategies/42/promote", json={"nautilus_run_id": "nautilus_fresh_1"}
+        )
+    return response, storage
+
+
+def test_promote_approves_when_the_replay_meets_every_operator_filter():
+    response, storage = _call_promote({**WINDOW, **AUTO_FILTERS}, GOOD_METRICS)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "recorded" and body["promoted_to"] == "nautilus_fresh_1"
+    approval = body["replay_approval"]
+    assert approval["verdict"] == "APPROVED"
+    assert approval["source"] == "fresh_replay"
+    assert approval["nautilus_run_id"] == "nautilus_fresh_1"
+    assert (approval["date_from"], approval["date_to"]) == ("2026-03-01", "2026-03-31")
+    assert all(check["passed"] for check in approval["checks"])
+    args, kwargs = storage.record_strategy_promotion.call_args
+    assert args[:2] == (42, "nautilus_fresh_1")
+    assert kwargs["replay_approval"] == approval
+
+
+def test_promote_rejects_and_names_the_failing_filter():
+    metrics = {**GOOD_METRICS, "max_drawdown_pct": 22.5}
+    response, storage = _call_promote({**WINDOW, **AUTO_FILTERS}, metrics)
+    assert response.status_code == 200, response.text
+    approval = response.json()["replay_approval"]
+    assert approval["verdict"] == "REJECTED"
+    failed = [check for check in approval["checks"] if not check["passed"]]
+    assert failed == [{
+        "filter": "max_drawdown_pct", "observed": 22.5, "required": 15.0,
+        "comparison": "<=", "passed": False,
+    }]
+    assert storage.record_strategy_promotion.call_args.kwargs["replay_approval"] == approval
+
+
+def test_promote_uses_llm_fitness_targets_of_the_owning_run():
+    run_config = {**WINDOW, "fitness_targets": {"min_pf": 2.0, "max_dd": 25.0, "min_trades": 10}}
+    response, _ = _call_promote(run_config, GOOD_METRICS)
+    approval = response.json()["replay_approval"]
+    assert approval["verdict"] == "REJECTED"
+    failed = [check["filter"] for check in approval["checks"] if not check["passed"]]
+    assert "min_profit_factor" in failed
+
+
+@pytest.mark.parametrize("run_config", [dict(WINDOW), {**WINDOW, "fitness_targets": "broken"}])
+def test_promote_fails_closed_without_operator_filters(run_config):
+    response, storage = _call_promote(run_config, GOOD_METRICS)
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_UNAVAILABLE"
+    assert not storage.record_strategy_promotion.called
+
+
+def test_promote_fails_closed_without_replay_evidence():
+    response, storage = _call_promote({**WINDOW, **AUTO_FILTERS}, GOOD_METRICS, evidence_available=False)
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_UNAVAILABLE"
+    assert not storage.record_strategy_promotion.called
+
+
+def test_promote_fails_closed_on_a_missing_metric():
+    metrics = {key: value for key, value in GOOD_METRICS.items() if key != "max_drawdown_pct"}
+    response, storage = _call_promote({**WINDOW, **AUTO_FILTERS}, metrics)
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_UNAVAILABLE"
+    assert not storage.record_strategy_promotion.called
+
+
+# ── operator filter resolution (S18) ─────────────────────────────────────────
+
+def test_auto_mapping_matches_the_cribado_worker_mapping():
+    import importlib
+    import sys
+
+    name = "backend_nautilus.generator.nautilus_batch_worker"
+    loaded = name in sys.modules
+    worker = importlib.import_module(name)
+    try:
+        config = {**AUTO_FILTERS, "min_payout_ratio": 1.2}
+        assert operator_filters_from_run_config(config) == worker._build_fitness_filters(config)
+    finally:
+        if not loaded:
+            sys.modules.pop(name, None)
+
+
+def test_llm_mapping_matches_the_iterator_mapping():
+    from types import SimpleNamespace
+
+    from backend.generator.llm_designer.iterator import _make_fitness_filters
+
+    targets = {"min_pf": 1.3, "max_dd": 20.0, "min_trades": 12, "min_win_rate": 35.0,
+               "max_consec_loss": 9, "min_avg_pnl": 0.1, "max_stagnation": 60.0, "min_payout": 1.1}
+    assert operator_filters_from_run_config({"fitness_targets": targets}) == _make_fitness_filters(
+        SimpleNamespace(fitness_targets=targets)
+    )
+
+
+def test_no_operator_filters_resolves_to_none():
+    assert operator_filters_from_run_config({"date_from": "2026-03-01"}) is None
+    assert operator_filters_from_run_config({"fitness_targets": {}}) is None
+
+
+# ── save block (S19) ─────────────────────────────────────────────────────────
+
+def _call_save(fitness):
+    storage = MagicMock()
+    storage.get_strategy_by_id = AsyncMock(return_value={
+        "id": 42, "run_id": "gen_1", "yaml_content": YAML, "result_class": "SCREENING",
+        "fitness_json": json.dumps(fitness),
+    })
+    storage.save_strategy_to_production = AsyncMock(return_value="backend/signals/strategies/probe.yaml")
+    _gr.set_generator_components(MagicMock(), storage, ws_manager=None)
+    app = FastAPI()
+    app.include_router(_gr.router)
+    with TestClient(app) as client:
+        return client.post("/api/generator/strategies/42/save"), storage
+
+
+def test_save_blocks_a_rejected_replay_approval():
+    rejected = {
+        "promoted_to_nautilus_run_id": "nautilus_fresh_1",
+        "replay_approval": {"verdict": "REJECTED", "checks": [
+            {"filter": "has_trades", "passed": True},
+            {"filter": "max_drawdown_pct", "observed": 22.5, "required": 15.0,
+             "comparison": "<=", "passed": False},
+        ]},
+    }
+    response, storage = _call_save(rejected)
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["error"] == "REPLAY_APPROVAL_REJECTED"
+    assert detail["failed_filters"] == ["max_drawdown_pct"]
+    assert not storage.save_strategy_to_production.called
+
+
+def test_save_gate_is_unchanged_for_rows_without_a_replay_approval():
+    # Regression: no lineage and no approval key -> the pre-existing gate answers.
+    response, _ = _call_save({})
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "SCREENING_PRODUCTION_GATE"
+
+
+def test_save_does_not_block_an_approved_replay():
+    approved = {
+        "promoted_to_nautilus_run_id": "nautilus_fresh_1",
+        "replay_approval": {"verdict": "APPROVED", "checks": []},
+    }
+    response, _ = _call_save(approved)
+    detail = response.json().get("detail") if response.status_code != 200 else {}
+    error = detail.get("error") if isinstance(detail, dict) else None
+    assert error not in ("REPLAY_APPROVAL_REJECTED", "SCREENING_PRODUCTION_GATE")
