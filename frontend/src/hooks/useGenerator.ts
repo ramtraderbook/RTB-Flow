@@ -87,6 +87,7 @@ export const DEFAULT_CONFIG = {
   slippage_pct: 0.01,
   taker_fee: 0.00055,
   maker_fee: 0.00020,
+  screening_gates: { min_trades_floor: 5, min_trades_per_day: 0.15, max_trades_per_day: 30, min_active_bucket_pct: 0.30 },
   min_profit_factor: 1.0,
   max_drawdown_pct: 15.0,
   min_trades: 30,
@@ -139,7 +140,7 @@ export const DEFAULT_CONFIG = {
     temperature: 0.7,
     temperature_override: false,
     max_tokens: 4096,  // tuning interno, no expuesto en UI
-    response_format: 'json',
+    response_format: 'yaml_strategy',
     target_passed: 3,
     max_budget_usd: 5.0,
     max_consecutive_failures: 12,
@@ -176,6 +177,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
       sizing_params: llm.sizing_params,
       exit_constraints: llm.exit_constraints,
       fitness_targets: llm.fitness_targets,
+      screening_gates: config.screening_gates,
       indicator_filters: llm.indicator_filters,
       use_memory: !!llm.use_memory,
       memory_top_n: llm.memory_top_n ?? 5,
@@ -198,6 +200,25 @@ export function buildLLMRunBody(config: GeneratorConfig) {
       dry_run: false,
     },
   }
+}
+
+async function requestLLMPreflight(config: GeneratorConfig) {
+  const response = await fetch(`${API}/llm/preflight`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(buildLLMRunBody(config)),
+  })
+  const report = await response.json()
+  if (!response.ok) throw new Error(typeof report.detail === 'string' ? report.detail : JSON.stringify(report.detail || `HTTP ${response.status}`))
+  return report
+}
+
+function preflightFailure(report: any): string | null {
+  if (report.ready === true && report.cache?.ready === true
+      && report.provider?.configured === true && report.provider?.model_available === true) return null
+  if (report.cache?.ready === false) return `Cache no disponible: ${report.cache.missing_dates?.join(', ') || report.cache.message || report.cache.error || 'cobertura no verificada'}`
+  if (report.provider?.configured === false) return 'El proveedor no tiene una clave API configurada.'
+  if (report.provider?.model_available === false) return 'El modelo no está disponible en el catálogo del proveedor.'
+  return 'No se pudo verificar la preparación del generador.'
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────────
@@ -237,6 +258,7 @@ export interface GeneratorStoreState {
   llmTopResults: any[]
   llmLoadingProviders: boolean
   llmLoadingModels: boolean
+  llmPreflight: any | null
 
   // Timestamp de inicio del run activo (epoch ms) — usado para cronómetro client-side
   activeRunStartTs: number | null
@@ -270,6 +292,7 @@ export interface GeneratorStoreState {
   selectLLMRun: (runId: string) => void
   loadLLMProviders: () => Promise<void>
   loadLLMModels: (provider: string) => Promise<void>
+  preflightLLMRun: () => Promise<void>
   startLLMRun: () => Promise<void>
   stopLLMRun: (runId?: string) => Promise<void>
   loadLLMHistory: () => Promise<void>
@@ -312,6 +335,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   llmTopResults: [],
   llmLoadingProviders: false,
   llmLoadingModels: false,
+  llmPreflight: null,
 
   // Timestamp de inicio del run activo (epoch ms) — usado para cronómetro client-side
   activeRunStartTs: null,
@@ -733,6 +757,18 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     }
   },
 
+  preflightLLMRun: async () => {
+    set({ loading: true, error: null, llmPreflight: null })
+    try {
+      const report = await requestLLMPreflight(get().config)
+      set({ llmPreflight: report, error: preflightFailure(report) })
+    } catch (err: any) {
+      set({ error: err.message })
+    } finally {
+      set({ loading: false })
+    }
+  },
+
   startLLMRun: async () => {
     const { config } = get()
     const llm = config.llm
@@ -763,8 +799,13 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
     }
 
-    set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
+    set({ loading: true, error: null, llmPreflight: null })
     try {
+      const report = await requestLLMPreflight(config)
+      set({ llmPreflight: report })
+      const failure = preflightFailure(report)
+      if (failure) throw new Error(failure)
+      set({ llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
       const body = buildLLMRunBody(config)
       const res = await fetch(`${API}${LLM_MILESTONE_ENDPOINT}`, {
         method: 'POST',

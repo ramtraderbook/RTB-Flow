@@ -1,0 +1,36 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import ConfigPanel from './ConfigPanel'
+import { DEFAULT_CONFIG, buildLLMRunBody, useGeneratorStore } from '../../hooks/useGenerator'
+
+const initial = useGeneratorStore.getState()
+beforeEach(() => {
+  useGeneratorStore.setState({ ...initial, config: { ...DEFAULT_CONFIG,
+    llm: { ...DEFAULT_CONFIG.llm } } }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({}) })))
+})
+afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
+
+it('exposes activity controls on the LLM panel and converts percentage into the request fraction', () => {
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  const input = screen.getByRole('spinbutton', { name: 'Tramos activos mínimos %' })
+  expect(input).toHaveValue(30)
+  fireEvent.change(input, { target: { value: '60' } })
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.screening_gates.min_active_bucket_pct).toBe(0.6)
+  expect(screen.getByRole('button', { name: 'Comprobar requisitos' })).toBeInTheDocument()
+})
+
+it('shows missing cache days and does not call the milestone launcher when checking requirements', async () => {
+  const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: false, cache: { ready: false, missing_dates: ['2026-03-04'] },
+      provider: { configured: false, model_available: true }, cost: { max_budget_usd: 5, output_only_upper_usd: 0.5 } }
+    : {} }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText('Fechas sin cache: 2026-03-04')).toBeInTheDocument()
+  expect(screen.getByText(/No es costo total/)).toBeInTheDocument()
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/llm/milestones'))).toBe(false)
+})

@@ -303,6 +303,8 @@ class LLMRunConfig:
     se trata como 'winners' para mantener comportamiento anterior.
     """
 
+    screening_gates: dict[str, Any] = field(default_factory=dict)
+
     @property
     def timeframes(self) -> list[str]:
         """Alias backward-compatible para código previo."""
@@ -401,6 +403,7 @@ class LLMRunConfig:
             "sizing_params": self.sizing_params,
             "exit_constraints": self.exit_constraints,
             "fitness_targets": self.fitness_targets,
+            **({"screening_gates": self.screening_gates} if self.screening_gates else {}),
             "indicator_filters": self.indicator_filters,
             "catalog_snapshot": self.catalog_snapshot,
             "status": self.status,
@@ -465,6 +468,7 @@ class LLMRunConfig:
             sizing_params=_json_field("sizing_params", payload.get("sizing_params", {})),
             exit_constraints=_json_field("exit_constraints", payload.get("exit_constraints", {})),
             fitness_targets=_json_field("fitness_targets", payload.get("fitness_targets", {})),
+            screening_gates=_json_field("screening_gates", payload.get("screening_gates", {})),
             indicator_filters=_json_field("indicator_filters", payload.get("indicator_filters", {})),
             catalog_snapshot=_json_field("catalog_snapshot", payload.get("catalog_snapshot", {})),
             status=_field("status", "in_progress"),

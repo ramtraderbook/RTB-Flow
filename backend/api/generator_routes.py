@@ -260,6 +260,15 @@ class CombinatorConfigBody(BaseModel):
     fixed_usd_amount: float = 100.0
 
 
+class ScreeningGatesBody(BaseModel):
+    """Controles secundarios de actividad; no cambian BacktestConfig."""
+    model_config = {"extra": "forbid"}
+    min_trades_floor: int = Field(default=5, ge=0, strict=True)
+    min_trades_per_day: float = Field(default=0.15, ge=0, allow_inf_nan=False)
+    max_trades_per_day: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    min_active_bucket_pct: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)
+
+
 class RunBody(BaseModel):
     mode: str = "auto"
     manual_yaml: str | None = None
@@ -278,6 +287,7 @@ class RunBody(BaseModel):
     max_consecutive_losses: int = 15
     min_avg_trade_pnl: float = 0.0
     min_avg_trade_pnl_enabled: bool = True
+    screening_gates: ScreeningGatesBody = Field(default_factory=ScreeningGatesBody)
     max_stagnation_pct: float = 30.0
     seed: int | None = None
     shuffle: bool = True
@@ -354,6 +364,7 @@ class LLMRunConfigBody(_StrictLLMBody):
     sizing_params: dict = {}
     exit_constraints: dict = Field(default_factory=_default_llm_exit_constraints)
     fitness_targets: dict = {}
+    screening_gates: ScreeningGatesBody = Field(default_factory=ScreeningGatesBody)
     indicator_filters: dict = {}
     slippage_pct: float = 0.01
     taker_fee: float = 0.00055
@@ -536,6 +547,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         sizing_params=dict(rc.sizing_params),
         exit_constraints=dict(rc.exit_constraints),
         fitness_targets=dict(rc.fitness_targets),
+        screening_gates=rc.screening_gates.model_dump(exclude_unset=True),
         indicator_filters=dict(rc.indicator_filters),
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
@@ -1087,6 +1099,7 @@ async def start_run(body: RunBody) -> dict:
         # financial_prefilter: the operator's financial filters reject on the
         # APPROXIMATE Cribado metrics only to pick who earns a full Replay.
         "screening_gates": {
+            **body.screening_gates.model_dump(exclude_unset=True),
             "enabled": True,
             "min_trades": body.min_trades,
             "financial_prefilter": True,
@@ -2221,6 +2234,43 @@ async def get_catalog() -> list[dict]:
 
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
+
+@router.post("/llm/preflight")
+def llm_launch_preflight(body: LLMRunBody) -> dict:
+    """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
+    from backend.llm.catalog import load_catalog
+    from backend.llm.factory import list_available_providers
+
+    cache = {"ready": True, "coverage_method": "content_check", "missing_dates": []}
+    try:
+        _ensure_nautilus_cache_coverage_or_400(
+            body.run_config.date_from, body.run_config.date_to,
+            imbalance_warmup_days=body.run_config.imbalance_warmup_days,
+        )
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+        cache.update(detail)
+        cache["ready"] = False
+    catalog = load_catalog()
+    provider = catalog.get(body.designer.provider)
+    model_id = body.designer.model or (provider.default_model if provider else None)
+    model = provider.models.get(model_id) if provider else None
+    configured = any(p["provider"] == body.designer.provider and p["configured"]
+                     for p in list_available_providers())
+    model_available = model is not None and not model.deprecated
+    cost = {
+        "currency": "USD", "max_budget_usd": body.designer.max_budget_usd,
+        "total_estimate_available": False,
+        "output_only_upper_usd": (
+            body.run_config.max_iterations * body.designer.max_tokens
+            * model.output_price_per_1m / 1_000_000 if model_available else None
+        ),
+        "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
+    }
+    return {"ready": cache["ready"] and configured and model_available,
+            "cache": cache, "provider": {"configured": configured,
+            "model_available": model_available, "model": model_id}, "cost": cost}
+
 
 @router.get("/llm/providers")
 async def llm_list_providers() -> dict:

@@ -921,6 +921,7 @@ class StrategyIterator:
             # financial_prefilter: the operator's financial targets reject on the
             # APPROXIMATE Cribado metrics only to pick who earns a full Replay.
             "screening_gates": {
+                **(getattr(self._run, "screening_gates", None) or {}),
                 "enabled": True,
                 "min_trades": _ff.min_trades,
                 "financial_prefilter": True,

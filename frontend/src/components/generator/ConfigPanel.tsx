@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { STRATEGY_BRIEF_MAX_LENGTH, useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 import { clampRangePair } from '../../utils/rangeHelpers'
+import { ScreeningGateControls, LLMLaunchPreflight } from './LaunchReadiness'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 const S: Record<string, any> = {
@@ -773,6 +774,8 @@ function LLMConfigSection() {
         )}
       </div>
 
+      <LLMLaunchPreflight />
+      <ScreeningGateControls />
       {/* Fitness targets */}
       <div style={S.section}>FITNESS TARGETS</div>
       <div data-testid="fitness-targets-note" style={{ fontSize: 10, color: '#6b7280', lineHeight: 1.45, margin: '2px 0 8px' }}>
@@ -1060,6 +1063,7 @@ export default function ConfigPanel() {
         max_consecutive_losses: config.max_consecutive_losses,
         min_avg_trade_pnl: config.min_avg_trade_pnl,
         min_avg_trade_pnl_enabled: config.min_avg_trade_pnl_enabled,
+        screening_gates: config.screening_gates,
         max_stagnation_pct: config.max_stagnation_pct,
         shuffle: config.shuffle,
         seed: config.seed || null,
@@ -1472,6 +1476,7 @@ export default function ConfigPanel() {
 
       {showAdvanced && (
         <div style={{ marginTop: 4 }}>
+          <ScreeningGateControls />
           <div style={S.row}>
             <div style={S.col}>
               <div style={S.label}>MIN PF</div>

@@ -1,0 +1,52 @@
+import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
+
+const inputStyle = { background: '#0f172a', color: '#e2e8f0', border: '1px solid #1e293b', width: '100%', padding: 4 }
+
+/** Secondary activity limits; the operator's explicit MIN TRADES still wins. */
+export function ScreeningGateControls() {
+  const gates = useGeneratorStore((s) => s.config.screening_gates) ?? DEFAULT_CONFIG.screening_gates
+  const setConfig = useGeneratorStore((s) => s.setConfig)
+  const controls = [
+    ['min_trades_floor', 'Piso automático de operaciones', 1, undefined],
+    ['min_trades_per_day', 'Mínimo automático por día', 0.05, undefined],
+    ['max_trades_per_day', 'Máximo de operaciones por día', 1, undefined],
+    ['min_active_bucket_pct', 'Tramos activos mínimos %', 5, 100],
+  ] as const
+  return <fieldset style={{ border: '1px solid #1e293b', margin: '8px 0', color: '#94a3b8' }}>
+    <legend>ACTIVIDAD EN CRIBADO</legend>
+    <p>MIN TRADES mayor que 0 reemplaza el mínimo automático. Con 0: máximo entre piso y mínimo diario × días (redondeado hacia arriba). Cobertura sobre hasta 10 tramos de la ventana.</p>
+    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      {controls.map(([key, label, step, max]) => <label key={key} style={{ flex: '1 1 150px' }}>
+        {label}
+        <input type="number" aria-label={label} min={0} max={max} step={step} style={inputStyle}
+          value={key === 'min_active_bucket_pct' ? gates[key] * 100 : gates[key]}
+          onChange={(e) => setConfig({ screening_gates: { ...gates,
+            [key]: Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
+      </label>)}
+    </div>
+  </fieldset>
+}
+
+/** Read-only requirements check; normal launch always rechecks server readiness. */
+export function LLMLaunchPreflight() {
+  const report = useGeneratorStore((s) => s.llmPreflight)
+  const check = useGeneratorStore((s) => s.preflightLLMRun)
+  const loading = useGeneratorStore((s) => s.loading)
+  const money = (value: number) => value.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+  return <section aria-label="Requisitos de lanzamiento LLM" style={{ border: '1px solid #1e293b', padding: 8, margin: '8px 0' }}>
+    <button type="button" disabled={loading} onClick={() => check?.()}>Comprobar requisitos</button>
+    <p>Sin llamadas al modelo ni consumo de tokens. Iniciar LLM vuelve a verificar cache, proveedor y modelo antes de crear el run.</p>
+    {report && <div role="status">
+      <p>Última comprobación: {report.ready ? 'requisitos disponibles' : 'no listo'}.</p>
+      <p>Cache: {report.cache?.ready ? 'cobertura verificada por contenido' : 'no disponible'}.
+        Proveedor: {report.provider?.configured ? 'clave configurada (sin comprobar servicio)' : 'falta clave'}.
+        Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>
+      {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
+      {report.cache?.message && <p>{report.cache.message}</p>}
+      <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>
+      <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
+        ? `$${money(report.cost.output_only_upper_usd)}` : 'sin estimación'}.
+        No es costo total: excluye entrada variable, reintentos y cambios de tarifa. Tampoco garantiza un límite de gasto.</p>
+    </div>}
+  </section>
+}
