@@ -286,6 +286,7 @@ export default function LLMResultsPanel() {
           ? `${API}/llm/milestones/${runId}`
           : `${API}/llm/runs/${runId}/status`,
       )
+      if (useGeneratorStore.getState().runId !== runId) return
       if (!res.ok) {
         setStatusError(`No se pudo actualizar el estado del run (HTTP ${res.status}).`)
         return
@@ -293,6 +294,7 @@ export default function LLMResultsPanel() {
       setStatusError(null)
       {
         const data = await res.json()
+        if (useGeneratorStore.getState().runId !== runId) return
         setRunStatus(data)
         if (runType === 'milestone') {
           const terminal = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'].includes(data.state)
@@ -306,6 +308,7 @@ export default function LLMResultsPanel() {
         }
       }
     } catch (err) {
+      if (useGeneratorStore.getState().runId !== runId) return
       console.error('[LLMResultsPanel] Error fetching status:', err)
       setStatusError('No se pudo actualizar el estado del run (sin conexión con el backend).')
     }
@@ -316,8 +319,11 @@ export default function LLMResultsPanel() {
     if (!runId || runType === 'milestone') return
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/funnel`)
+      if (useGeneratorStore.getState().runId !== runId) return
       if (res.ok) {
-        setFunnel(await res.json())
+        const data = await res.json()
+        if (useGeneratorStore.getState().runId !== runId) return
+        setFunnel(data)
         setFunnelError(null)
       } else if (res.status === 404) {
         // Older backend without the funnel endpoint: nothing to show, not an error.
@@ -326,6 +332,7 @@ export default function LLMResultsPanel() {
         setFunnelError(`No se pudo cargar el embudo (HTTP ${res.status}).`)
       }
     } catch (err) {
+      if (useGeneratorStore.getState().runId !== runId) return
       console.error('[LLMResultsPanel] Error fetching funnel:', err)
       setFunnelError('No se pudo cargar el embudo (sin conexión con el backend).')
     }
@@ -336,14 +343,17 @@ export default function LLMResultsPanel() {
     if (!runId || runType === 'milestone') return
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/iterations?only_passed=${onlyPassed}`)
+      if (useGeneratorStore.getState().runId !== runId) return
       if (!res.ok) {
         setIterationsError(`No se pudieron cargar las iteraciones (HTTP ${res.status}).`)
         return
       }
       const data = await res.json()
+      if (useGeneratorStore.getState().runId !== runId) return
       setIterationsError(null)
       setDisplayIterations(Array.isArray(data) ? data : [])
     } catch (err) {
+      if (useGeneratorStore.getState().runId !== runId) return
       console.error('[LLMResultsPanel] Error fetching iterations:', err)
       setIterationsError('No se pudieron cargar las iteraciones (sin conexión con el backend).')
     }
@@ -377,24 +387,21 @@ export default function LLMResultsPanel() {
     }
   }, [status, activeRunStartTs])
 
-  // ── Reset local state cuando cambia el runId a un run nuevo activo ────────
-  const prevRunIdRef = useRef<any>(null)
+  // Clear all run-local state on every history switch, including terminal runs.
   useEffect(() => {
-    const isNewRun = runId && runId !== prevRunIdRef.current && ACTIVE_STATES.has(status)
-    if (isNewRun) {
-      queueMicrotask(() => {
-        setRunStatus(null)
-        setDisplayIterations([])
-        setSelectedIteration(null)
-        setOnlyPassed(false)
-        setFunnel(null)
-        setStatusError(null)
-        setIterationsError(null)
-        setFunnelError(null)
-      })
-    }
-    prevRunIdRef.current = runId
-  }, [runId, status])
+    queueMicrotask(() => {
+      if (useGeneratorStore.getState().runId !== runId) return
+      setRunStatus(null)
+      setDisplayIterations([])
+      setSelectedIteration(null)
+      setOnlyPassed(false)
+      setFunnel(null)
+      setStatusError(null)
+      setIterationsError(null)
+      setFunnelError(null)
+      useGeneratorStore.setState({ llmIterationsError: null })
+    })
+  }, [runId])
 
   // Fetch run status + iterations + top on mount or runId change
   useEffect(() => {

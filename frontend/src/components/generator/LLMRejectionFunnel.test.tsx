@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import LLMResultsPanel from './LLMResultsPanel'
 import LLMIterationsTable from './LLMIterationsTable'
 import { useGeneratorStore } from '../../hooks/useGenerator'
@@ -122,6 +122,18 @@ describe('LLM rejection funnel and polling', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('drops the previous run funnel when switching to another finished run from history', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('/runs/r2/funnel')) return ({ ok: false, status: 503, json: async () => ({}) }) as Response
+      return ok(url.endsWith('/funnel') ? funnel : url.endsWith('/status') ? { status: 'completed' } : [])
+    }))
+    render(<LLMResultsPanel />)
+    expect(await screen.findByRole('region', { name: 'Embudo de iteraciones' })).toHaveTextContent('Candidatas: 1')
+    act(() => { useGeneratorStore.setState({ runId: 'r2', status: 'completed' }) })
+    expect(await screen.findByRole('alert')).toHaveTextContent('embudo (HTTP 503)')
+    expect(screen.queryByRole('region', { name: 'Embudo de iteraciones' })).not.toBeInTheDocument()
+  })
+
   it('never calls classic run endpoints for a milestone run, even after filtering', async () => {
     useGeneratorStore.setState({ runId: 'm1', runType: 'milestone' })
     const fetcher = vi.fn(async (_url: string) => ok({ state: 'VALIDATED', shortlist: [] }))
@@ -131,6 +143,22 @@ describe('LLM rejection funnel and polling', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'Solo aprobadas' }))
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(fetcher.mock.calls.some(([url]) => String(url).includes('/llm/runs/'))).toBe(false)
+  })
+
+  it('clears the previous history funnel and ignores its late response', async () => {
+    let resolveOld!: (response: Response) => void
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      if (url.includes('/r1/funnel')) return new Promise<Response>((resolve) => { resolveOld = resolve })
+      if (url.includes('/r2/funnel')) return Promise.resolve(ok({ ...funnel, candidates: 9 }))
+      return Promise.resolve(ok(url.endsWith('/status') ? { status: 'completed' } : []))
+    }))
+    render(<LLMResultsPanel />)
+    await waitFor(() => expect(resolveOld).toBeDefined())
+    useGeneratorStore.setState({ runId: 'r2' })
+    expect(await screen.findByText('Candidatas: 9')).toBeInTheDocument()
+    resolveOld(ok(funnel))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(screen.getByText('Candidatas: 9')).toBeInTheDocument()
   })
 
   it('shows the exact rejecting rule on each iteration row', () => {

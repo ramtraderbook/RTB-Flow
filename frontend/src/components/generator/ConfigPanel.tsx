@@ -293,7 +293,6 @@ const TF_CONTEXT_OPTIONS = [
 const LLM_MODULE_OPTIONS = [
   { value: 'orderflow', label: 'Order Flow' },
   { value: 'general', label: 'General' },
-  { value: 'depth', label: 'Depth' },
   { value: 'technical', label: 'Técnicos (RSI, MACD, ATR…)' },
 ]
 
@@ -605,6 +604,7 @@ function LLMConfigSection() {
       {/* Módulos */}
       <div style={{ marginBottom: 8 }}>
         <div style={S.label}>MODULOS DE INDICADORES</div>
+        <p>Depth no está disponible para LLM: Cribado no tiene feed depth.</p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
           {LLM_MODULE_OPTIONS.map(({ value, label }) => (
             <label key={value} style={S.checkRow}>

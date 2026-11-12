@@ -64,6 +64,14 @@ describe('LLM generator defaults', () => {
     expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.fitness_targets.min_avg_pnl_enabled).toBe(true)
   })
 
+  it('keeps Depth in AUTO but explains its exclusion from LLM Cribado', () => {
+    render(<ConfigPanel />)
+    expect(screen.getByRole('checkbox', { name: /Depth/ })).toBeEnabled()
+    fireEvent.click(screen.getByText('LLM'))
+    expect(screen.queryByRole('checkbox', { name: /^Depth$/ })).not.toBeInTheDocument()
+    expect(screen.getByText(/Depth.*Cribado/)).toBeInTheDocument()
+  })
+
   it('never requests a dry run from the web', () => {
     expect(buildLLMRunBody(DEFAULT_CONFIG).designer.dry_run).toBe(false)
   })

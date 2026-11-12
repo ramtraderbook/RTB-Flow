@@ -208,7 +208,13 @@ async function requestLLMPreflight(config: GeneratorConfig) {
     body: JSON.stringify(buildLLMRunBody(config)),
   })
   const report = await response.json()
-  if (!response.ok) throw new Error(typeof report.detail === 'string' ? report.detail : JSON.stringify(report.detail || `HTTP ${response.status}`))
+  if (!response.ok) {
+    const detail = report.detail
+    const message = Array.isArray(detail)
+      ? detail.map((item: any) => `${Array.isArray(item.loc) ? item.loc.filter((part: string) => part !== 'body').join('.') : 'campo'}: ${item.msg}`).join('; ')
+      : typeof detail === 'string' ? detail : JSON.stringify(detail || `HTTP ${response.status}`)
+    throw new Error(message)
+  }
   return report
 }
 
@@ -218,6 +224,11 @@ function preflightFailure(report: any): string | null {
   if (report.cache?.ready === false) return `Cache no disponible: ${report.cache.missing_dates?.join(', ') || report.cache.message || report.cache.error || 'cobertura no verificada'}`
   if (report.provider?.configured === false) return 'El proveedor no tiene una clave API configurada.'
   if (report.provider?.model_available === false) return 'El modelo no está disponible en el catálogo del proveedor.'
+  const launch = report.launch
+  if (launch?.milestone_configured === false) return 'La validación fresca no está configurada en el backend (RTB_FIDELITY_GATES_SUMMARY).'
+  if (launch?.engine_available === false) return `Motor Nautilus no disponible: ${launch.engine_message || 'entorno no configurado'}`
+  if (launch?.run_in_progress) return `Ya hay un run en curso: ${launch.run_in_progress}. Detenelo antes de iniciar otro.`
+  if (Array.isArray(launch?.config_errors) && launch.config_errors.length > 0) return `Configuración inválida: ${launch.config_errors.join('; ')}`
   return 'No se pudo verificar la preparación del generador.'
 }
 
@@ -863,13 +874,16 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   loadLLMIterations: async (runId) => {
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/iterations`)
+      if (get().runId && get().runId !== runId) return
       if (!res.ok) {
         set({ llmIterationsError: `No se pudieron cargar las iteraciones (HTTP ${res.status}).` })
         return
       }
       const data = await res.json()
+      if (get().runId && get().runId !== runId) return
       set({ llmIterations: data, llmIterationsError: null })
     } catch (err) {
+      if (get().runId && get().runId !== runId) return
       console.error('[Generator] Error cargando iteraciones LLM:', err)
       set({ llmIterationsError: 'No se pudieron cargar las iteraciones (sin conexión con el backend).' })
     }

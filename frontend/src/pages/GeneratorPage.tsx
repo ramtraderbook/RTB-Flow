@@ -3,6 +3,7 @@ import ConfigPanel from '../components/generator/ConfigPanel'
 import ProgressPanel from '../components/generator/ProgressPanel'
 import ResultsTable from '../components/generator/ResultsTable'
 import LLMResultsPanel from '../components/generator/LLMResultsPanel'
+import MilestoneFunnel from '../components/generator/MilestoneFunnel'
 import RunHistory from '../components/generator/RunHistory'
 import { useGeneratorStore } from '../hooks/useGenerator'
 
@@ -89,6 +90,7 @@ export default function GeneratorPage() {
         {/* ── Columna derecha: Progress + Results + History ───────────── */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <ProgressPanel />
+          {runType === 'milestone' && <MilestoneFunnel />}
           {runType === 'llm' ? <LLMResultsPanel /> : <ResultsTable />}
           <RunHistory />
         </div>

@@ -39,6 +39,15 @@ it('fails closed on a failed preflight HTTP request', async () => {
   expect(useGeneratorStore.getState().error).toMatch(/Unavailable/)
 })
 
+it('formats FastAPI validation errors as readable field messages', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 422, json: async () => ({ detail: [
+    { loc: ['body', 'run_config', 'screening_gates', 'min_trades_floor'], msg: 'Input should be a valid integer' },
+    { loc: ['body', 'designer', 'model'], msg: 'Invalid model' },
+  ] }) })))
+  await useGeneratorStore.getState().preflightLLMRun()
+  expect(useGeneratorStore.getState().error).toBe('run_config.screening_gates.min_trades_floor: Input should be a valid integer; designer.model: Invalid model')
+})
+
 it('checks preflight before the milestone POST and retains the report', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () =>
     url.endsWith('/llm/preflight') ? ready : { run_id: 'new-run' } }))
@@ -48,4 +57,17 @@ it('checks preflight before the milestone POST and retains the report', async ()
     '/api/generator/llm/preflight', '/api/generator/llm/milestones'])
   expect(useGeneratorStore.getState().llmPreflight).toEqual(ready)
   expect(useGeneratorStore.getState().runId).toBe('new-run')
+})
+
+it.each([
+  [{ milestone_configured: false, engine_available: true, run_in_progress: null, config_errors: [] }, /validación fresca no está configurada/],
+  [{ milestone_configured: true, engine_available: false, engine_message: 'NAUTILUS_VENV_PATH is not configured', run_in_progress: null, config_errors: [] }, /NAUTILUS_VENV_PATH/],
+  [{ milestone_configured: true, engine_available: true, run_in_progress: 'llm_busy', config_errors: [] }, /llm_busy/],
+  [{ milestone_configured: true, engine_available: true, run_in_progress: null, config_errors: ['date_from inválida'] }, /date_from inválida/],
+])('explains each launch blocker reported by preflight without launching', async (launch, message) => {
+  const fetch = vi.fn(async (_url: string) => ({ ok: true, json: async () => ({ ...ready, ready: false, launch }) }))
+  vi.stubGlobal('fetch', fetch)
+  await useGeneratorStore.getState().startLLMRun()
+  expect(fetch).toHaveBeenCalledTimes(1)
+  expect(useGeneratorStore.getState().error).toMatch(message)
 })

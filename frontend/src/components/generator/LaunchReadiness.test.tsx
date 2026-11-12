@@ -21,6 +21,18 @@ it('exposes activity controls on the LLM panel and converts percentage into the 
   expect(screen.getByRole('button', { name: 'Comprobar requisitos' })).toBeInTheDocument()
 })
 
+it('rounds displayed percentages and stores an integer floor', () => {
+  useGeneratorStore.setState({ config: { ...DEFAULT_CONFIG, screening_gates: { ...DEFAULT_CONFIG.screening_gates, min_active_bucket_pct: 0.07 } } })
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  expect(screen.getByRole('spinbutton', { name: 'Tramos activos mínimos %' })).toHaveValue(7)
+  expect(useGeneratorStore.getState().config.screening_gates.min_active_bucket_pct).toBe(0.07)
+  const floor = screen.getByRole('spinbutton', { name: 'Piso automático de operaciones' })
+  expect(floor).toHaveAttribute('step', '1')
+  fireEvent.change(floor, { target: { value: '5.9' } })
+  expect(Number.isInteger(useGeneratorStore.getState().config.screening_gates.min_trades_floor)).toBe(true)
+})
+
 it('shows missing cache days and does not call the milestone launcher when checking requirements', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: false, missing_dates: ['2026-03-04'] },

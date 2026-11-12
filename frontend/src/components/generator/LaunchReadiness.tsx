@@ -19,9 +19,9 @@ export function ScreeningGateControls() {
       {controls.map(([key, label, step, max]) => <label key={key} style={{ flex: '1 1 150px' }}>
         {label}
         <input type="number" aria-label={label} min={0} max={max} step={step} style={inputStyle}
-          value={key === 'min_active_bucket_pct' ? gates[key] * 100 : gates[key]}
+          value={key === 'min_active_bucket_pct' ? Number((gates[key] * 100).toFixed(4)) : gates[key]}
           onChange={(e) => setConfig({ screening_gates: { ...gates,
-            [key]: Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
+            [key]: key === 'min_trades_floor' ? Math.trunc(Number(e.target.value)) : Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
       </label>)}
     </div>
   </fieldset>
