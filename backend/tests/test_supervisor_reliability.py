@@ -4985,7 +4985,10 @@ class TestCmdStartLivenessGate:
         monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70103})
         monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved_states.append(dict(s)))
         monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
-        monkeypatch.setattr("scripts.supervisor._get_process_info", lambda pid: {"CreationDate": "2026-11-12T03:02:49Z"})
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {"CommandLine": r"python C:\sibling-clone\scripts\supervisor.py start", "CreationDate": "2026-11-12T03:02:49Z"},
+        )
         monkeypatch.setattr("scripts.supervisor.LOGS_DIR", tmp_path)
         monkeypatch.setattr(
             "scripts.supervisor.subprocess.Popen",
@@ -4995,8 +4998,10 @@ class TestCmdStartLivenessGate:
         cmd_start(daemon=True)   # must NOT raise SystemExit
 
         assert len(popen_calls) == 1
-        assert saved_states[-1]["supervisor_identity_pid"] == 55555
-        assert saved_states[-1]["supervisor_identity_created"] == "2026-11-12T03:02:49Z"
+        # The parent never enrolls the child's identity: the PID could have been
+        # reused by another process (e.g. a sibling clone's supervisor) already.
+        assert "supervisor_identity_pid" not in saved_states[-1]
+        assert "supervisor_identity_created" not in saved_states[-1]
         assert saved_states[-1]["supervisor_pid"] == 55555
 
     def test_foreground_refuses_to_run_on_indeterminate_liveness(self, monkeypatch):

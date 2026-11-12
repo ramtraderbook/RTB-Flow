@@ -5091,8 +5091,9 @@ def cmd_start(daemon: bool) -> None:
         # than kills, per the fail-closed kill chain below.)
         state = _load_state()
         state["supervisor_pid"] = proc.pid
-        state["supervisor_identity_pid"] = proc.pid
-        state["supervisor_identity_created"] = _process_creation_token(_get_process_info(proc.pid))
+        # Identity is NOT enrolled here: proc.pid may already have exited and been
+        # reused by another process before a WMI lookup. The child records its own
+        # PID + creation time in _stamp_session_boot.
         state["started_at"] = _now_iso()
         # H2 — guard del race F6: si este snapshot stale del padre pisa el
         # init del hijo, que al menos NO resucite el contador de sesión viejo.
