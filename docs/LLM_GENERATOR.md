@@ -629,8 +629,26 @@ class LLMProvider(ABC):
 
 | Provider | `provider_name` | Modelos disponibles |
 |----------|-----------------|---------------------|
-| `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5 |
-| `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen |
+| `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default del provider), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5; familia Claude 5 agregada el 2026-11-12: claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
+| `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
+
+**Default del LLM Generator en la web (2026-11-12):** `opencode_zen` / `gpt-6.1-sol`. No hay
+proveedor OpenAI directo en `backend/llm/`: los modelos de OpenAI se sirven por OpenCode Zen
+y requieren `OPENCODE_ZEN_API_KEY`. Los defaults de cada provider en `catalog.yaml` no
+cambiaron (los comparte el AI Analysis Engine).
+
+- Los modelos agregados el 2026-11-12 salen de las tablas oficiales de modelos y precios
+  (Zen y Anthropic) leídas ese día; **no se llamaron en vivo desde esta app**. En Zen se
+  registran con `supports_temperature: false` (los modelos nuevos rechazan `temperature`
+  con 400; omitirlo siempre es válido). Probarlos con `scripts/test_llm_providers.py`.
+- La documentación de Zen publica hoy los endpoints bajo
+  `https://opencode.ai/inference/...`; el catálogo sigue usando
+  `https://opencode.ai/zen/v1`. No se cambió porque no se pudo probar y lo comparte el AI
+  Analysis Engine; si Zen retira la URL anterior hay que actualizar `base_url`.
+- NaN Builders (nan.builders) no se agregó: su URL base y esquema de autenticación no son
+  públicos.
+- El control "Dry Run" se quitó de la web (estaba deshabilitado y el flujo milestone necesita
+  candidatas cribadas). La opción `dry_run` del backend/CLI sigue igual.
 
 Factory: `from backend.llm.factory import get_provider; provider = get_provider("anthropic")`
 

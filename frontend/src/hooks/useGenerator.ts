@@ -121,10 +121,10 @@ export const DEFAULT_CONFIG = {
     },
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.2, max_stagnation: 50.0, min_payout: 1.0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
-    // claude-haiku-4-5 es 4-5× más rápido y 4× más barato que sonnet para runs iterativos.
-    // El usuario puede cambiarlo en la UI; este default protege contra runs de 73-85s/iter.
-    provider: 'anthropic',
-    model: 'claude-haiku-4-5',
+    // Default elegido por el owner (2026-11-12): GPT 6.1 Sol. Se sirve por OpenCode Zen
+    // (no hay proveedor OpenAI directo en backend/llm). El usuario puede cambiarlo en la UI.
+    provider: 'opencode_zen',
+    model: 'gpt-6.1-sol',
     // Temperatura: por default usa adaptativa (controlada por backend).
     // Si temperature_override=true, se respeta el valor literal de `temperature`.
     temperature: 0.7,
@@ -766,8 +766,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       set({ runId: data.run_id, status: 'generating', runType: 'milestone' })
       try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) { /* ignore */ }
-      const dryLabel = llm.dry_run ? ' (dry-run)' : ''
-      get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')
+      get().showToast(`LLM run iniciado: ${data.run_id}`, 'info')
     } catch (err: any) {
       set({ error: err.message, status: 'error', activeRunStartTs: null })
       get().showToast(err.message, 'error')

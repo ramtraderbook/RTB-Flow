@@ -56,6 +56,35 @@ providers:
         input_price_per_1m: 0.80
         output_price_per_1m: 4.00
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
+      # --- Claude 5 family (2026-11-12) ---
+      - id: "claude-sonnet-5-5"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Claude Sonnet 5.5. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+      - id: "claude-opus-5-5"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Claude Opus 5.5. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+      - id: "claude-fable-5-2"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 8.00
+        output_price_per_1m: 40.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Claude Fable 5.2. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+      - id: "claude-haiku-5-5"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        notes: "Claude Haiku 5.5. Precio base; mas caro en prompts largos. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
 
   # ============================================================
   # OpenCode Zen -- AI Gateway (4 endpoints, 4 formatos)
@@ -75,6 +104,39 @@ providers:
       oss: "/chat/completions"
     models:
       # --- GPT family (endpoint: /responses, formato OpenAI Responses API) ---
+      # GPT 6 family (2026-11-12)
+      - id: "gpt-6.1-sol"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "GPT 6.1 Sol via Zen. Default del LLM Generator. Precio <=272K tokens de entrada (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+      - id: "gpt-6-astra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 10.00
+        output_price_per_1m: 50.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "GPT 6 Astra (flagship) via Zen. Precio <=272K (>272K: 20/75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+      - id: "gpt-6-sol"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "GPT 6 Sol via Zen. Precio <=272K (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+      - id: "gpt-6-luna"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "GPT 6 Luna (economico) via Zen. Precio <=272K (>272K: 0.20/0.75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-5.6-sol"
         family: "gpt"
         context_window: 400000
@@ -149,6 +211,7 @@ providers:
         output_price_per_1m: 14.00
         capabilities: ["chat", "json_mode"]
       - id: "gpt-5.2-codex"
+        deprecated: true  # Zen deprecated table: retired 2026-07-23 (read 2026-11-12).
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 1.75
@@ -161,18 +224,21 @@ providers:
         output_price_per_1m: 8.50
         capabilities: ["chat", "json_mode"]
       - id: "gpt-5.1-codex"
+        deprecated: true  # Zen deprecated table: retired 2026-07-23 (read 2026-11-12).
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 1.07
         output_price_per_1m: 8.50
         capabilities: ["chat", "code"]
       - id: "gpt-5.1-codex-max"
+        deprecated: true  # Zen deprecated table: retired 2026-07-23 (read 2026-11-12).
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 1.25
         output_price_per_1m: 10.00
         capabilities: ["chat", "code"]
       - id: "gpt-5.1-codex-mini"
+        deprecated: true  # Zen deprecated table: retired 2026-07-23 (read 2026-11-12).
         family: "gpt"
         context_window: 400000
         input_price_per_1m: 0.25
@@ -199,6 +265,39 @@ providers:
         notes: "Free tier - may have rate limits."
 
       # --- Claude family (endpoint: /messages, formato Anthropic) ---
+      # Claude 5.5 / Fable 5.2 (2026-11-12)
+      - id: "claude-sonnet-5-5"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        supports_temperature: false
+        notes: "Claude Sonnet 5.5 via Zen. Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+      - id: "claude-opus-5-5"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 4.00
+        output_price_per_1m: 20.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        supports_temperature: false
+        notes: "Claude Opus 5.5 via Zen. Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+      - id: "claude-fable-5-2"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 8.00
+        output_price_per_1m: 40.00
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        supports_temperature: false
+        notes: "Claude Fable 5.2 via Zen. Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+      - id: "claude-haiku-5-5"
+        family: "claude"
+        context_window: 1000000
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        supports_temperature: false
+        notes: "Claude Haiku 5.5 via Zen. Precio <=100K tokens (>100K: 0.50/2.50). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "claude-sonnet-5"
         family: "claude"
         context_window: 200000

@@ -996,31 +996,9 @@ function LLMConfigSection() {
         </div>
       </div>
 
-      {/* Dry Run */}
-      <div style={{ marginTop: 10 }}>
-        <label style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          cursor: 'pointer',
-          padding: '6px 10px',
-          borderRadius: 6,
-          border: `1px solid ${llm.dry_run ? '#34d399' : '#374151'}`,
-          background: llm.dry_run ? '#0a2a20' : 'transparent',
-          transition: 'all 0.2s',
-        }}>
-          <input
-            type="checkbox"
-            style={S.checkBoxEmerald}
-            checked={false}
-            disabled
-            onChange={() => undefined}
-          />
-          <span style={{ color: llm.dry_run ? '#34d399' : '#6b7280', fontSize: 11, fontWeight: llm.dry_run ? 'bold' : 'normal' }}>
-            DRY RUN — generar YAML sin backtest (solo prueba de diseño LLM)
-          </span>
-        </label>
-      </div>
+      {/* Dry Run control removed (2026-11-12): it was permanently disabled and the
+          web flow (milestone) needs screened candidates, so a no-backtest run can
+          never produce one. The backend/CLI `dry_run` option is unchanged. */}
     </div>
   )
 }
@@ -1599,7 +1577,7 @@ export default function ConfigPanel() {
           {loading
             ? '...'
             : activeTab === 'llm'
-            ? (config.llm.dry_run ? '▶ INICIAR LLM (dry)' : '▶ INICIAR LLM')
+            ? '▶ INICIAR LLM'
             : '▶ GENERATE & BACKTEST'}
         </button>
       )}
