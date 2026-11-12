@@ -407,8 +407,9 @@ def _merge_nautilus_only_bridge_entries(
     for name, mod_name in sorted(_NAUTILUS_ONLY_BRIDGE_NAMES.items()):
         if mod_name not in modules:
             continue
-        if name in _ADR0012_MASKED_KEYS:
-            continue  # always-None en el cache de 60d — no ofrecer al LLM (H-1)
+        from backend.generator.nautilus_indicator_gate import is_cribado_supported
+        if not is_cribado_supported(mod_name, name):
+            continue
         allowed_modes = _MODULE_MODES.get(mod_name, ["fast", "precise", "full"])
         if backtest_mode not in allowed_modes:
             continue
@@ -533,7 +534,7 @@ def build_allowed_catalog_from_registry(
     registry: "IndicatorRegistry",
     modules: list[str],
     backtest_mode: str = "precise",
-    has_liquidation_data: bool = False,
+    has_liquidation_data: bool | None = None,
     use_nautilus: bool = True,
 ) -> dict[str, list[dict]]:
     """Construye el catálogo ÚNICAMENTE desde el IndicatorRegistry en runtime.
@@ -549,9 +550,8 @@ def build_allowed_catalog_from_registry(
         registry: IndicatorRegistry ya inicializado con módulos registrados.
         modules: Módulos a incluir, ej: ["orderflow", "general"].
         backtest_mode: Modo de backtest para filtrar disponibilidad.
-        has_liquidation_data: True si hay datos de liquidaciones grabados para
-            el rango. Cuando es True, los indicadores liq_* permanecen en el
-            catálogo. Cuando es False, se excluyen.
+        has_liquidation_data: True si hay datos, False si faltan, None si se
+            desconoce. En Nautilus, None conserva liq_* con advertencia.
         use_nautilus: True (default, motor canónico) si este run apunta al
             motor Nautilus. Cuando es False (motor Legacy), los indicadores
             Nautilus-only del bridge (ver _NAUTILUS_ONLY_BRIDGE_NAMES, ej:
@@ -571,6 +571,8 @@ def build_allowed_catalog_from_registry(
         )
 
     result: dict[str, list[dict]] = {}
+    # Unknown is not evidence of absence. Explicit False still excludes liq keys.
+    liquidation_available = has_liquidation_data if has_liquidation_data is not None else use_nautilus
 
     for mod_name in modules:
         # Verificar que el modo es compatible con este módulo
@@ -624,8 +626,11 @@ def build_allowed_catalog_from_registry(
             entries = _build_general_from_metadata(
                 metadata, mod_name, allowed_modes,
                 backtest_mode=backtest_mode,
-                has_liquidation_data=has_liquidation_data,
+                has_liquidation_data=liquidation_available,
             )
+            if use_nautilus:
+                from backend.generator.nautilus_indicator_gate import is_cribado_supported
+                entries = [entry for entry in entries if is_cribado_supported(mod_name, entry['name'])]
             if entries:
                 result[mod_name] = entries
             continue
@@ -637,8 +642,13 @@ def build_allowed_catalog_from_registry(
             if _should_skip_key(key, value):
                 continue
 
+            # The shared screening gate also covers mislabeled depth and masked keys.
+            if use_nautilus:
+                from backend.generator.nautilus_indicator_gate import is_cribado_supported
+                if not is_cribado_supported(mod_name, key):
+                    continue
             # Filtro indicador-level: excluir lo no computable en el modo objetivo
-            if not _is_computable_in_mode(mod_name, key, backtest_mode, has_liquidation_data):
+            if not _is_computable_in_mode(mod_name, key, backtest_mode, liquidation_available):
                 continue
 
             # Tipo: desde el valor actual o desde metadata
@@ -821,6 +831,9 @@ def serialize_catalog_for_prompt(
         if len(indicators) > max_per_module:
             lines.append(f"  (... y {len(indicators) - max_per_module} indicadores más)")
 
+    shown_names = [entry.get('name', '').lower() for entries in catalog.values() for entry in entries[:max_per_module]]
+    if any(name.startswith(('oi_', 'liq_')) for name in shown_names):
+        lines.append('\nAviso: disponibilidad no verificada de datos OI/liquidaciones para la ventana; estas claves dependen de sus datos grabados.')
     return "\n".join(lines).strip()
 
 

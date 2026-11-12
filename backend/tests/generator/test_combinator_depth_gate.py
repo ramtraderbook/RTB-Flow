@@ -1,11 +1,4 @@
-"""Integration test for the combinator depth per-key Cribado gate.
-
-Round-2 fix: StrategyCombinator._filter_catalog / _is_required_available gate depth
-entries per-key via is_cribado_supported (only ported dom/walls/stacking/exhaustion
-families pass; unported pulling/spoofing/layering/flipping/pay_* publish None and are
-dropped). Unit coverage exists for the gate itself; this is the missing combinator-
-integration coverage (JD round-2 finding).
-"""
+"""Integration coverage: Cribado has no depth feed, even for ported actors."""
 from __future__ import annotations
 
 from backend.generator.combinator import StrategyCombinator
@@ -24,19 +17,19 @@ def _wide_depth_config() -> CombinatorConfig:
     )
 
 
-def test_filter_catalog_drops_unported_depth_entries() -> None:
+def test_filter_catalog_drops_all_depth_entries_without_dropping_non_depth() -> None:
     combinator = StrategyCombinator()
 
     depth_entries = [e for e in combinator._catalog if e["module"] == "depth"]
-    ported = [e for e in depth_entries if is_cribado_supported("depth", e["name"])]
-    unported = [e for e in depth_entries if not is_cribado_supported("depth", e["name"])]
-    # The catalog must actually contain BOTH classes, or the test proves nothing.
-    assert ported, "catalog should advertise ported depth entries (dom/walls/...)"
-    assert unported, "catalog should advertise unported depth entries (pulling/spoofing/...)"
+    assert depth_entries, "the fixture must actually contain depth candidates"
+    assert not any(is_cribado_supported("depth", e["name"]) for e in depth_entries)
+    unported = depth_entries
 
     filtered_names = {e["name"] for e in combinator._filter_catalog(_wide_depth_config())}
 
-    # Invariant: no unported/always-None depth key survives the filter.
+    assert filtered_names, "valid non-depth candidates must still survive"
+    assert not filtered_names.intersection(e["name"] for e in depth_entries)
+    # No depth key survives: actor support does not provide a cache depth feed.
     for e in unported:
         assert e["name"] not in filtered_names, (
             f"unported depth key {e['name']!r} leaked into _filter_catalog output"

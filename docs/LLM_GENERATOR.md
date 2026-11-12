@@ -5,9 +5,9 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 > **Estado:** Implementado y activo (v2 — pipeline semántico con arquetipos, subprocess,
 > validación anti fire-rate/anti-overfitting y controles avanzados de exits).
-> **Baseline de indicadores Depth:** el catálogo canónico ya puede exponer `layering_*` mediante
-> `RawL2Snapshot` + `LayeringActor`, pero solo en ventanas con L2 grabado y trust tier
-> `SCREENING`. Pulling, spoofing, flipping y los detectores restantes siguen fuera.
+> **Depth:** Cribado no tiene feed depth y rechaza sus claves, incluido `layering_*`.
+> Hay actores depth portados para fresh Replay con datos correspondientes, con trust tier
+> `SCREENING` no promovible; ni ese Replay ni el carril L2 experimental conceden promoción.
 > Docs históricos / ADR (archivados): [`archive/LLM_GENERATOR_V2_SEMANTIC.md`](archive/LLM_GENERATOR_V2_SEMANTIC.md),
 > [`archive/LLM_GENERATOR_REPAIR_PLAN.md`](archive/LLM_GENERATOR_REPAIR_PLAN.md)
 
@@ -280,6 +280,13 @@ concretos del catálogo filtrado del run (no ejemplos inventados):
 | **Semántico** | `backend/llm/semantic_catalog.yaml` | ~1.238 entradas | Metadata (family, horizon, role_hint, etc.) para filtrado por arquetipo y validación semántica R01-R08 |
 
 Ambos son necesarios. El runtime dice **qué puede correr**; el semántico dice **qué tiene sentido combinar**.
+
+El catálogo ofrecido al LLM aplica el gate de Cribado: excluye depth, funding y las
+claves enmascaradas de ADR-0012 y changepoint 1D. OI y liquidaciones dependen de
+datos grabados: cuando no hay evidencia de disponibilidad para la ventana, el prompt
+advierte que está **no verificada**, sin afirmar ausencia. Un `has_liquidation_data=False`
+explícito excluye liquidaciones. El snapshot actual del run no aporta evidencia por
+ventana para OI/liquidaciones; verificarla requiere cablear metadatos fiables en el futuro.
 
 ---
 
@@ -1314,11 +1321,10 @@ cuando todos los required conocidos son macro/macro_context/intraday_long.
 > motor:
 > - **Motor Legacy (`backend/`):** los indicadores de `depth` requieren el `DepthHFRecorder` (modo
 >   `full`); en `fast`/`precise` no están disponibles.
-> - **Motor Nautilus (canónico):** solo **DOM / WALLS / STACKING / EXHAUSTION** están portados, y
->   **SCREENING-only** (Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware). El resto
->   de 3.2 — pulling/spoofing/flipping (family `depth_manipulation`) — **NO está portado**;
->   `layering_*` es la excepción ya portada sobre raw-L2, todavía SCREENING-only.
->   (deuda técnica). Ver `docs/BACKTEST_INDICATOR_TIERS.md` para la cobertura empírica vigente.
+> - **Motor Nautilus (canónico):** Cribado rechaza depth por carecer de feed.
+>   DOM/WALLS/STACKING/EXHAUSTION y actores raw-L2 como layering, pulling, spoofing
+>   y flipping requieren fresh Replay con los datos apropiados; su tier SCREENING-only
+>   sigue siendo no promovible. Ver `docs/BACKTEST_INDICATOR_TIERS.md`.
 >
 > Los indicadores de `orderflow` y `general` sí están disponibles en todos los modos.
 
@@ -1373,3 +1379,5 @@ cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
 The web exposes **Comprobar requisitos** and always rechecks before **Iniciar LLM**. Nonready, HTTP errors and unreadable preflight responses stop the launch without clearing previous iteration rows. The displayed cost is an output-only plan (`iterations × max_tokens × catalog output price / 1,000,000`); input history, retries and pricing tiers are excluded. `total_estimate_available=false`: neither this number nor the configured budget is a guaranteed total spending cap.
 
 AUTO and LLM requests accept optional `screening_gates`: `min_trades_floor` (default 5), `min_trades_per_day` (0.15), `max_trades_per_day` (30), and `min_active_bucket_pct` (0.30, fraction). The web displays the last field as a percentage. Controls are under **ACTIVIDAD EN CRIBADO** (AUTO advanced filters and LLM configuration). MIN TRADES > 0 still overrides the automatic minimum. Omitted gate controls preserve previous defaults and old stored-run compatibility. Web LLM requests now default to `response_format="yaml_strategy"`, matching the generator prompt; backend/CLI format defaults and supported alternatives are unchanged.
+
+Reanudación del catálogo: la vista efectiva de un snapshot persistido se vuelve a filtrar con el gate Cribado vigente. El snapshot original se conserva para auditoría; no concede soporte a depth ni certifica disponibilidad de feeds por ventana. Los ejemplos de arquetipos tampoco deben recomendar claves excluidas del cache.

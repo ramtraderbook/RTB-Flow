@@ -1,20 +1,10 @@
 """
 Gate: detect indicators unsupported by Nautilus Cribado (screening cache).
 
-Nautilus Cribado runs the Module 3.0 (General) + 3.1 (OrderFlow) + 3.3 (Technical)
-actors, PLUS a PARTIAL port of Module 3.2 Depth: DOM / WALLS / STACKING /
-EXHAUSTION are ported SCREENING-only (Cribado) and ARE usable in screening
-(coverage_matrix.py: "partial"). The rest of 3.2 stays unported and dead:
-pulling_/spoofing_/layering_/flipping_/channeling_/lthttf_/ob_depth_/
-passive_absorption_/pay_movement_ ("Requiere BookTracker Nautilus").
-
-This gate historically blocked the ENTIRE module=="depth" namespace, which was
-both TOO STRICT (rejected the ported dom/walls/stacking/exhaustion families) and
-TOO LOOSE (a dead depth key mislabeled module="general" slipped past). It is now
-KEY-NAME based so it:
-  1. blocks the KNOWN-DEAD families by indicator name REGARDLESS of the declared
-     module (closes the module-mislabel bypass), and
-  2. allows the PORTED depth families through even under module=="depth".
+Cribado has no depth feed. Depth actors, including ported SCREENING-only
+actors, require fresh Replay and are not promotable by virtue of that Replay.
+Reject depth keys even when their declared module is incorrect. This screening
+gate does not govern independent Replay or live catalogs.
 
 Also blocked (always-None even though their actor is ported):
   - refreshing_*  (ADR-0011: StackingActor publishes these as None forever)
@@ -150,12 +140,8 @@ def _is_unsupported(module: str, indicator: str) -> bool:
     if ind in _ALWAYS_NONE_CHANGEPOINT_EXACT:
         return True
 
-    # 2. Depth module: allow the ported families, fail-closed on any other depth key.
-    module_lower = (module or "").strip().lower()
-    if module_lower == _DEPTH_MODULE:
-        return not _is_ported_depth(indicator)
-
-    return False
+    # Cribado has no depth feed, including for the ported bucketed families.
+    return (module or "").strip().lower() == _DEPTH_MODULE or _is_ported_depth(indicator)
 
 
 def is_cribado_supported(module: str, indicator: str) -> bool:
@@ -176,6 +162,9 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     def _add(block: dict) -> None:
         mod = (block.get("module") or "").strip()
         ind = (block.get("indicator") or "").strip()
+        tf = (block.get("timeframe") or "").strip()
+        if ind and tf and not ind.lower().endswith("_" + tf.lower()):
+            ind = f"{ind}_{tf}"
         if mod or ind:
             refs.append((mod, ind))
 
@@ -256,11 +245,9 @@ def build_unsupported_error_message(unsupported: list[str]) -> str:
     return (
         "This strategy references indicators not supported by Nautilus Cribado (screening cache):\n"
         f"{indicator_lines}\n"
-        "These are unported Module 3.2 depth families (pulling/spoofing/layering/"
-        "flipping/channeling/ob_depth/passive_absorption/pay_movement) or always-None "
-        "keys (refreshing_*, funding_*) — no Cribado actor publishes them, so results "
-        "would be empty/misleading. NOTE: dom_*/walls_*/stacking_*/exhaustion_* ARE "
-        "supported (SCREENING-only) and are allowed.\n"
+        "Cribado has no depth feed. Ported depth keys require fresh Replay and "
+        "remain SCREENING-only, non-promotable. Other keys are unsupported or "
+        "masked (including funding and high-timeframe convergence masks).\n"
         "Remove the unsupported conditions from the strategy.\n"
         "See docs/BACKTEST_INDICATOR_TIERS.md for the full tier list."
     )

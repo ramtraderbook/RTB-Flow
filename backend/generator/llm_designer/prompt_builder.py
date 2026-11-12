@@ -434,7 +434,7 @@ class PromptBuilder:
                 if family_missing:
                     # Buscar candidatos reales en el catálogo filtrado del run
                     allowed_names: list[str] = []
-                    allowed_catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+                    allowed_catalog = self._get_allowed_catalog()
                     for _mod, inds_list in allowed_catalog.items():
                         for ind in inds_list:
                             allowed_names.append(ind["name"])
@@ -547,7 +547,7 @@ class PromptBuilder:
         # Dedup
         trigger_names = list(dict.fromkeys(trigger_names))
 
-        allowed_catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+        allowed_catalog = self._get_allowed_catalog()
         all_allowed_names: list[str] = [
             ind["name"]
             for inds_list in allowed_catalog.values()
@@ -623,7 +623,7 @@ class PromptBuilder:
         except Exception:
             return ""
 
-        allowed_catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+        allowed_catalog = self._get_allowed_catalog()
         all_allowed_names: list[str] = [
             ind["name"]
             for inds_list in allowed_catalog.values()
@@ -735,8 +735,16 @@ class PromptBuilder:
         self._run.catalog_snapshot["backtest_mode"] = backtest_mode
 
     def _get_allowed_catalog(self) -> dict[str, list[dict]]:
-        """Retorna el catálogo permitido desde el snapshot (ya construido en __init__)."""
-        return self._run.catalog_snapshot.get("allowed_catalog", {})
+        """Filtra la vista efectiva sin reescribir el snapshot original de auditoría."""
+        catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+        if not self._use_nautilus:
+            return catalog
+        from backend.generator.nautilus_indicator_gate import is_cribado_supported
+        return {
+            module: [entry for entry in entries
+                     if is_cribado_supported(entry.get("module", module), entry.get("name", ""))]
+            for module, entries in catalog.items()
+        }
 
     def _get_filtered_catalog_for_archetype(
         self,
