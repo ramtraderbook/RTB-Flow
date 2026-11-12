@@ -496,6 +496,23 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 
 ## Cache Modes and Trust Semantics
 
+For DataFrame-backed cache production and fresh replay, aggTrades are grouped
+into half-open bars: a trade exactly at the close belongs to the next bar.
+A derived bar retains its close as `ts_event` but uses `ts_init = ts_event - 1ns`
+to dispatch it before a boundary trade, independent of equal-time sort order.
+The input aggTrades have millisecond precision. This also orders the bar before
+other events at that exact timestamp; empirical live cross-stream ordering and
+native fill parity at that instant are not established by this change. Existing
+pre-converted catalogs retain their old timestamps and are not upgraded by this
+change; old equal-timestamp catalogs do not acquire the new boundary ordering.
+Catalog replay partitions bars by `ts_init` (and ticks by `ts_event`) to deliver
+both old and new-format midnight closes exactly once across daily queries.
+
+Liquidation cascade state expires against advancing tick or bar exchange time,
+including intervals without new forceOrder events. Tick publication remains
+throttled; Nautilus uses the bar timestamp at close. Legacy bar-close publication
+uses the closed period start in milliseconds plus its timeframe duration.
+
 | Operator choice | CLI | API `cache_mode` | UI label | Output `cache_source` | Default path | Result class | Trust |
 |---|---|---|---|---|---|---|---|
 | Fresh replay | no cache flags | `none` | `No cache (fresh replay)` | `none` / null | N/A | `VALIDATED` when gates pass | Validation path |

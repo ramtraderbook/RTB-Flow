@@ -682,14 +682,14 @@ class LiquidationCalculator:
             }
         return {"active": False, "direction": None, "volume": 0.0, "count": 0}
 
-    def get_all_indicators(self) -> dict[str, Any]:
+    def get_all_indicators(self, now_ts_s: float | None = None) -> dict[str, Any]:
         """Return latest liquidation state for all timeframes (144+ flat keys)."""
         # Only return None snapshot when truly absent — no events ever AND
         # no periods have been closed (no stored state in history).
         if not self._has_any_data and all(len(self._history[tf]) == 0 for tf in _ALL_TFS):
             return self.get_none_snapshot()
 
-        cascade = self.detect_cascade()
+        cascade = self.detect_cascade(now_ts_s)
         result: dict[str, Any] = {
             "liq_cascade_active": cascade["active"],
             "liq_cascade_direction": cascade["direction"],

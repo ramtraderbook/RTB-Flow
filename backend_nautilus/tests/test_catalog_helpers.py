@@ -96,6 +96,7 @@ class TestBarConversion:
         df = _make_synthetic_df()
         instrument = make_instrument()
         bars = bars_from_df(df, instrument)
+        assert all(b.ts_init == b.ts_event - 1 for b in bars)
 
         bars_5m = [b for b in bars if "-5-MINUTE-" in str(b.bar_type)]
         assert len(bars_5m) == 4
@@ -157,7 +158,7 @@ def _bars_from_df_reference(df, instrument) -> list:
                     close=instrument.make_price(float(row.close)),
                     volume=instrument.make_qty(float(row.volume)),
                     ts_event=ts_ns,
-                    ts_init=ts_ns,
+                    ts_init=ts_ns - 1,
                 )
             )
     return bars
