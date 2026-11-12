@@ -225,11 +225,12 @@ class TestNautilusIndicatorGate:
             f"depth.pulling_dominant (unported) should be detected; got: {result}"
         )
 
-    def test_ported_depth_families_are_supported(self):
-        """dom_*/walls_* are ported SCREENING-only — the gate must NOT flag them."""
+    def test_ported_depth_families_are_rejected_in_cribado(self):
+        """Ported depth actors are SCREENING-only via fresh Replay: Cribado has no depth
+        feed and fails closed, so the gate flags them too (CLAUDE.md, T4/S13)."""
         result = find_unsupported_nautilus_indicators(_YAML_WITH_PORTED_DEPTH)
-        assert result == [], (
-            f"Ported depth (dom_imbalance_pct, walls_bid_nearest) must pass; got: {result}"
+        assert any("dom_imbalance_pct" in r for r in result), (
+            f"Cribado has no depth feed; dom_imbalance_pct must be flagged; got: {result}"
         )
 
     def test_mislabeled_dead_depth_key_still_caught(self):
@@ -252,11 +253,11 @@ class TestNautilusIndicatorGate:
         assert is_cribado_supported("depth", "persistent_bid_walls_count") is False
         # mislabeled as general: still caught
         assert is_cribado_supported("general", "dom_best_bid") is False
-        # genuinely live ported keys must STILL pass
-        assert is_cribado_supported("depth", "dom_imbalance_pct") is True
-        assert is_cribado_supported("depth", "sat_on_bid") is True
-        assert is_cribado_supported("depth", "dom_best_ask") is True  # conditionally-None, not always-dead
-        assert is_cribado_supported("depth", "nearest_bid_wall") is True
+        # Live ported depth keys are rejected in Cribado as well: no depth feed (T4/S13).
+        for key in ("dom_imbalance_pct", "sat_on_bid", "dom_best_ask", "nearest_bid_wall"):
+            assert is_cribado_supported("depth", key) is False
+        # Non-depth keys are unaffected.
+        assert is_cribado_supported("orderflow", "delta_5m") is True
 
     def test_liq_in_required_conditions_is_now_supported(self):
         """liq_cascade_active is now supported (LiquidationActor ported) — returns empty."""
