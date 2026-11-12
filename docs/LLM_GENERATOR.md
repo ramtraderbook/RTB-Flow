@@ -803,14 +803,17 @@ Ejemplo: `min_payout: 1.5` exige que las estrategias ganen al menos 1.5× lo que
 
 ---
 
-## Gate de actividad del Cribado (relativo a la ventana)
+## Gate de actividad y prefiltro financiero del Cribado
 
 Una estrategia que sobrevive al Cribado es una **candidata**, nunca una aprobada: la
 aprobación sale del Replay Nautilus. Para ser candidata tiene que ser elegible
 (YAML válido, indicadores soportados, evaluación limpia, cobertura de cache) **y**
-pasar el gate de actividad. El gate solo lee datos no financieros —cantidad de
-señales de entrada, sus timestamps y la ventana del run—; el PnL/WR del Cribado
-sigue siendo diagnóstico y no decide ni ordena nada.
+pasar el gate de actividad y el prefiltro financiero. El gate de actividad solo lee
+datos no financieros —cantidad de señales de entrada, sus timestamps y la ventana
+del run—. El prefiltro financiero (abajo) usa métricas aproximadas del Cribado
+únicamente para descartar; nunca aprueba ni ordena.
+
+### Gate de actividad (relativo a la ventana)
 
 Con `window_days` = días calendario inclusivos de `[date_from, date_to]`:
 
@@ -832,11 +835,32 @@ Con `window_days` = días calendario inclusivos de `[date_from, date_to]`:
   del LLM recibe ese motivo.
 - **Falla cerrado:** si el gate no se puede evaluar (por ejemplo fechas inválidas),
   la estrategia se rechaza con la regla `gate_unavailable`.
-- **Piso económico:** `backend/generator/screening_gates.py` implementa un piso
-  opcional (PF/DD con muestra mínima), **apagado por defecto y sin cablear**: usar
-  PnL del Cribado para filtrar contradice el contrato de screening. Los objetivos
-  financieros del operador (DD, PF, WR…) todavía **no** se aplican al resultado
-  del Replay en el flujo milestone; es trabajo pendiente.
+
+### Prefiltro financiero (aproximado; prefiltra, nunca aprueba)
+
+Decisión del owner (2026-11-12): los filtros financieros que el operador configura
+(PF, drawdown, WR, pérdidas consecutivas, PnL medio, estancamiento, payout) **sí
+descartan** en el Cribado, tal como los puso, para decidir qué candidatas se ganan
+un Replay Nautilus completo.
+
+- **Es aproximado.** Las métricas del Cribado deciden exits al cierre de vela 5m.
+  El error contra Replay no está medido: el prefiltro puede descartar estrategias
+  que en Replay cumplirían, y dejar pasar otras que no.
+- **No aprueba, no ordena, no promueve.** El orden de la lista corta sigue siendo no
+  financiero (`rank_screening_candidates`). "Aprobada" solo sale de un fresh Replay
+  Nautilus.
+- **Opt-in por run:** `screening_gates.financial_prefilter: true` (AUTO y LLM lo
+  envían; MANUAL no). Sin esa clave, los fallos financieros quedan como diagnóstico.
+- **Auditable:** `fitness_json.screening_evidence.financial_prefilter` =
+  `{verdict, approximate: true, failures}`; los fallos concretos y el marcador
+  `screening_financial_prefilter(approximate)` quedan en `filter_failures`.
+- **Pendiente:** el flujo milestone todavía valida con un Replay acotado de 7 días
+  (`BOUNDED_EXECUTABILITY_FIDELITY`: comprueba ejecución con fills fieles, no
+  rendimiento). Aplicar los filtros del operador sobre un Replay de ventana completa
+  como aprobación final es trabajo pendiente.
+- **Piso económico interno:** `backend/generator/screening_gates.py` también
+  implementa un piso opcional (PF/DD con muestra mínima), apagado y sin cablear; el
+  prefiltro de arriba usa los filtros del operador, no ese piso.
 
 ## Position Sizing — Inyección desde `LLMRunConfig`
 

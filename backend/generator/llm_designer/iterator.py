@@ -915,7 +915,13 @@ class StrategyIterator:
             "max_stagnation_pct": _ff.max_stagnation_pct,
             # Window-relative activity gate (non-financial). The operator's
             # min_trades is authoritative when > 0; 0 means "auto".
-            "screening_gates": {"enabled": True, "min_trades": _ff.min_trades},
+            # financial_prefilter: the operator's financial targets reject on the
+            # APPROXIMATE Cribado metrics only to pick who earns a full Replay.
+            "screening_gates": {
+                "enabled": True,
+                "min_trades": _ff.min_trades,
+                "financial_prefilter": True,
+            },
             "generated_strategies": [
                 {"name": strategy_name, "yaml": yaml_content_local}
             ],

@@ -155,3 +155,76 @@ def test_fractional_integer_threshold_fails_closed_instead_of_truncating():
 def test_integral_float_threshold_from_json_is_accepted():
     result = _judge(_config(enabled=True, min_trades_floor=5.0), _metrics([0, 1, 4, 4, 8]))
     assert result.passes_filters is True
+
+
+# ── Financial pre-filter (opt-in, approximate, never an approval) ────────────
+
+SPREAD = [0, 1, 4, 4, 8]
+
+
+def _judge_financial(config, metrics, *, evaluator_passed, evaluator_failures):
+    worker = sys.modules[WORKER]
+    result = SimpleNamespace(
+        passes_filters=evaluator_passed, fitness_score=7.0,
+        filter_failures=list(evaluator_failures),
+    )
+    prefilter = worker._build_financial_prefilter(config, result)
+    worker._apply_screening_authority(
+        result, metrics, _build_activity_gate(config, metrics), prefilter
+    )
+    return result
+
+
+def test_prefilter_rejects_what_the_operator_filters_reject():
+    result = _judge_financial(
+        _config(enabled=True, financial_prefilter=True), _metrics(SPREAD),
+        evaluator_passed=False, evaluator_failures=["DD -30.0% > -15.0%"],
+    )
+    assert result.passes_filters is False
+    assert result.screening_evidence["eligible"] is False
+    assert result.screening_evidence["financial_prefilter"] == {
+        "verdict": "rejected", "approximate": True, "failures": ["DD -30.0% > -15.0%"],
+    }
+    assert result.filter_failures == [
+        "DD -30.0% > -15.0%", "screening_financial_prefilter(approximate)",
+    ]
+
+
+def test_prefilter_keeps_what_the_operator_filters_accept():
+    result = _judge_financial(
+        _config(enabled=True, financial_prefilter=True), _metrics(SPREAD),
+        evaluator_passed=True, evaluator_failures=[],
+    )
+    assert result.passes_filters is True
+    assert result.screening_evidence["financial_prefilter"] == {
+        "verdict": "candidate", "approximate": True, "failures": [],
+    }
+    assert result.filter_failures == []
+
+
+def test_without_prefilter_financial_failures_stay_diagnostic():
+    for gates in ({"enabled": True}, {"enabled": True, "financial_prefilter": False}):
+        result = _judge_financial(
+            _config(**gates), _metrics(SPREAD),
+            evaluator_passed=False, evaluator_failures=["PF 0.50 < 1.0"],
+        )
+        assert result.passes_filters is True
+        assert result.filter_failures == ["PF 0.50 < 1.0"]
+        assert "financial_prefilter" not in result.screening_evidence
+
+
+def test_prefilter_needs_the_gates_to_be_enabled():
+    config = _config(enabled=False, financial_prefilter=True)
+    result = SimpleNamespace(passes_filters=False, fitness_score=0.0, filter_failures=["x"])
+    assert sys.modules[WORKER]._build_financial_prefilter(config, result) is None
+
+
+def test_prefilter_cannot_rescue_an_activity_rejection():
+    result = _judge_financial(
+        _config(enabled=True, financial_prefilter=True), _metrics([0]),
+        evaluator_passed=True, evaluator_failures=[],
+    )
+    assert result.passes_filters is False
+    assert result.filter_failures == [
+        "screening_activity_min_trades(observed=1,required=5,window_days=10)"
+    ]

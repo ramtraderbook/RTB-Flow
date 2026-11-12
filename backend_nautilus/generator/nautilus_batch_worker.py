@@ -290,12 +290,53 @@ def _build_activity_gate(config: dict, metrics: dict) -> dict | None:
         }
 
 
-def _apply_screening_authority(result, metrics: dict, activity_gate: dict | None = None) -> None:
+def _build_financial_prefilter(config: dict, result) -> dict | None:
+    """Capture the operator's financial filter verdict as a Cribado pre-filter.
+
+    Must be called right after ``FitnessEvaluator.evaluate`` and before the
+    integrity/authority steps rewrite ``passes_filters``. Opt-in per run
+    (``screening_gates.enabled`` and ``screening_gates.financial_prefilter``);
+    otherwise returns ``None`` and the financial failures stay diagnostic.
+
+    The verdict is built on Cribado metrics, which are APPROXIMATE (exits at
+    the 5m bar close). It only decides which candidates earn a full Replay
+    Nautilus; it never approves, validates or ranks a strategy.
+    """
+    gates = config.get("screening_gates")
+    if (
+        not isinstance(gates, dict)
+        or gates.get("enabled") is not True
+        or gates.get("financial_prefilter") is not True
+    ):
+        return None
+    passed = getattr(result, "passes_filters", False) is True
+    return {
+        "verdict": "candidate" if passed else "rejected",
+        "approximate": True,
+        "failures": [] if passed else list(getattr(result, "filter_failures", None) or []),
+    }
+
+
+def _apply_screening_authority(
+    result,
+    metrics: dict,
+    activity_gate: dict | None = None,
+    financial_prefilter: dict | None = None,
+) -> None:
     evidence = _build_screening_evidence(metrics)
     if activity_gate is not None:
         evidence["activity_gate"] = activity_gate
         if activity_gate.get("verdict") != "candidate":
             evidence["eligible"] = False
+    if financial_prefilter is not None:
+        evidence["financial_prefilter"] = financial_prefilter
+        if financial_prefilter.get("verdict") != "candidate":
+            evidence["eligible"] = False
+            failures = list(result.filter_failures or [])
+            marker = "screening_financial_prefilter(approximate)"
+            if marker not in failures:
+                failures.append(marker)
+            result.filter_failures = failures
     result.screening_evidence = evidence
     result.passes_filters = evidence["eligible"]
     result.fitness_score = 0.0
@@ -739,13 +780,19 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
                 else "SCREENING"
             )
             result.yaml_content = yaml_map.get(strat_name, "")
+            # Operator's financial filters as an opt-in, approximate pre-filter:
+            # captured here, before integrity/authority rewrite passes_filters.
+            financial_prefilter = _build_financial_prefilter(config, result)
 
             # Enforce eval integrity (eval_clean=False → fail filters + zero score).
             _apply_eval_integrity(result, metrics)
             # Financial metrics remain diagnostics only. This evidence owns the
             # SCREENING pass decision consumed by the shortlist coordinator.
             _apply_screening_authority(
-                result, metrics, _build_activity_gate(config, metrics)
+                result,
+                metrics,
+                _build_activity_gate(config, metrics),
+                financial_prefilter,
             )
 
             fitness_results.append(result)

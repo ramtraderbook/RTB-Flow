@@ -1082,7 +1082,13 @@ async def start_run(body: RunBody) -> dict:
         "max_stagnation_pct": body.max_stagnation_pct,
         # Window-relative activity gate (non-financial). The operator's
         # min_trades is authoritative when > 0; 0 means "auto".
-        "screening_gates": {"enabled": True, "min_trades": body.min_trades},
+        # financial_prefilter: the operator's financial filters reject on the
+        # APPROXIMATE Cribado metrics only to pick who earns a full Replay.
+        "screening_gates": {
+            "enabled": True,
+            "min_trades": body.min_trades,
+            "financial_prefilter": True,
+        },
         # SCREENING metadata — inviolable contract for any cache-backed dispatch.
         "result_class": "SCREENING",
         "cache_mode": "nautilus_native",
