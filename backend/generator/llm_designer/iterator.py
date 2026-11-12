@@ -66,6 +66,19 @@ logger = logging.getLogger(__name__)
 # ─── Helpers internos ─────────────────────────────────────────────────────────
 
 
+def counts_toward_consecutive_failures(result: IterationResult) -> bool:
+    """True solo para salida rota del LLM/pipeline (parse, validación, backtest).
+
+    FAIL_FITNESS = el backtest corrió bien y lo rechazaron los gates de Cribado o
+    los filtros de fitness: no es una falla del LLM y no debe cortar el run por
+    max_failures (S7). Los errores transitorios del proveedor tampoco. La paciencia
+    (iteraciones sin mejorar) sigue aplicando igual.
+    """
+    if result.passed or getattr(result, "transient_provider_error", False):
+        return False
+    return result.outcome not in (IterationOutcome.SKIPPED, IterationOutcome.FAIL_FITNESS)
+
+
 def _make_fitness_filters(run_config: LLMRunConfig) -> FitnessFilters:
     """Convierte fitness_targets dict → FitnessFilters."""
     t = run_config.fitness_targets
@@ -539,7 +552,8 @@ class StrategyIterator:
                         break
                 elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
                     summary.failed_count += 1
-                    consecutive_failures += 1
+                    if counts_toward_consecutive_failures(iter_result):
+                        consecutive_failures += 1
                     consecutive_provider_errors = 0  # el provider respondió (aunque el LLM falló)
                     # Guardar near-miss si tiene señal útil (fitness_score > 0
                     # o falló por un solo criterio de fitness).

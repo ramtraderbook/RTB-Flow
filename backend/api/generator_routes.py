@@ -387,9 +387,10 @@ class LLMDesignerConfigBody(_StrictLLMBody):
     max_tokens: int = 4096
     response_format: str = "yaml_strategy"
     target_passed: int = 1
-    max_budget_usd: float = 1.0
+    # Presupuesto del run elegido por el operador: finito y > 0, sin techo global.
+    max_budget_usd: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     # Nombres de UI → mapean a DesignerConfig.max_failures y .patience
-    max_consecutive_failures: int = 5
+    max_consecutive_failures: int = 12
     no_improvement_patience: int = 10
     dry_run: bool = False
     context_window_budget: float = 0.85
@@ -654,7 +655,7 @@ def _warn_data_dependent_unprovisioned(yaml_content: str) -> list[str]:
         if not referenced:
             return []
         from pathlib import Path
-        base = Path(os.environ.get("RTB_DATA_DIR", "data")) / "btcusdt"
+        base = _rtb_data_dir() / "btcusdt"
         missing: list[str] = []
         for pfx in referenced:
             d = base / _DATA_DEPENDENT_FAMILIES[pfx]
@@ -804,6 +805,53 @@ def _launch_nautilus_worker(
     return proc, log_path
 
 
+def _partition_screenable_strategies(strategies: list, catalog=None) -> tuple[list, int, list[str], int]:
+    """Split AUTO strategies into Cribado-screenable and dropped ones.
+
+    Returns (kept, dropped_count, unsupported "module.indicator" names, semantic
+    violations among kept). Unserializable strategies are dropped fail-closed;
+    R01-R08 violations are counted, never dropped (combinator-curated).
+    """
+    kept: list = []
+    dropped = 0
+    sem_violations = 0
+    unsupported: set[str] = set()
+    for strategy in strategies:
+        try:
+            yaml_txt = yaml.dump(strategy, allow_unicode=True, default_flow_style=False)
+        except Exception:
+            dropped += 1
+            continue
+        bad = find_unsupported_nautilus_indicators(yaml_txt)
+        if bad:
+            dropped += 1
+            unsupported.update(bad)
+            continue
+        if catalog is not None:
+            try:
+                if not validate_strategy_semantics(strategy, catalog=catalog).is_valid:
+                    sem_violations += 1
+            except Exception as exc:
+                logger.warning("AUTO: validación semántica de una estrategia falló (no fatal): %s", exc)
+        kept.append(strategy)
+    return kept, dropped, sorted(unsupported), sem_violations
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _rtb_data_dir() -> Path:
+    """Data root: explicit RTB_DATA_DIR verbatim, else <project>/data (CWD-independent)."""
+    override = os.environ.get("RTB_DATA_DIR")
+    return Path(override) if override else _PROJECT_ROOT / "data"
+
+
+def _nautilus_cache_dir() -> Path:
+    """Cribado cache dir: explicit NAUTILUS_CACHE_DIR verbatim, else under the project data root."""
+    override = os.environ.get("NAUTILUS_CACHE_DIR")
+    return Path(override) if override else _PROJECT_ROOT / "data" / "nautilus_indicator_cache" / "btcusdt_precise"
+
+
 def _ensure_nautilus_cache_coverage_or_400(
     date_from: str,
     date_to: str,
@@ -865,10 +913,7 @@ def _ensure_nautilus_cache_coverage_or_400(
             },
         )
 
-    cache_dir = Path(os.environ.get(
-        "NAUTILUS_CACHE_DIR",
-        "data/nautilus_indicator_cache/btcusdt_precise",
-    ))
+    cache_dir = _nautilus_cache_dir()
 
     try:
         report = check_nautilus_cache_coverage(
@@ -1016,30 +1061,9 @@ async def start_run(body: RunBody) -> dict:
     #     no leyes del combinator curado — se loguean, no se dropean.
     _auto_sem_violations = 0  # expuesto en la respuesta (F2: no solo en logs)
     if config.mode == "auto" and strategies:
-        _catalog = load_semantic_catalog()
-        _kept: list = []
-        _dropped_gate = 0
-        _sem_violations = 0
-        for _s in strategies:
-            try:
-                _yaml_txt = yaml.dump(_s, allow_unicode=True, default_flow_style=False)
-            except Exception:
-                # FAIL-CLOSED (gate técnico): una estrategia que no serializa no se
-                # puede gate-checkear — se dropea (no llega a Cribado sin validar).
-                _dropped_gate += 1
-                continue
-            if find_unsupported_nautilus_indicators(_yaml_txt):
-                _dropped_gate += 1
-                continue
-            try:
-                if not validate_strategy_semantics(_s, catalog=_catalog).is_valid:
-                    _sem_violations += 1
-            except Exception as _sem_exc:
-                logger.warning(
-                    "AUTO: validación semántica de una estrategia falló (no fatal): %s",
-                    _sem_exc,
-                )
-            _kept.append(_s)
+        _kept, _dropped_gate, _unsupported_names, _sem_violations = (
+            _partition_screenable_strategies(strategies, catalog=load_semantic_catalog())
+        )
         if _dropped_gate or _sem_violations:
             logger.warning(
                 "AUTO run %s: %d dropped by Cribado gate (unsupported indicators); "
@@ -1060,7 +1084,10 @@ async def start_run(body: RunBody) -> dict:
                         "Every generated strategy referenced indicators unsupported "
                         "by Nautilus Cribado (all dropped by the gate). Adjust the "
                         "combinator modules/indicators."
+                        + (f" Rejected: {', '.join(_unsupported_names[:20])}." if _unsupported_names else "")
                     ),
+                    # S15: name the rejecting indicators, not only the outcome.
+                    "unsupported_indicators": _unsupported_names[:50],
                     "result_class": "SCREENING",
                     "no_fallback": True,
                 },

@@ -183,7 +183,7 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
             response_format=designer_payload.get("response_format", "yaml_strategy"),
             target_passed=int(designer_payload.get("target_passed", 1)),
             max_budget_usd=float(designer_payload.get("max_budget_usd", 1.0)),
-            max_failures=int(designer_payload.get("max_failures", 5)),
+            max_failures=int(designer_payload.get("max_failures", 12)),
             patience=int(designer_payload.get("patience", 10)),
             dry_run=bool(designer_payload.get("dry_run", False)),
             context_window_budget=float(designer_payload.get("context_window_budget", 0.85)),

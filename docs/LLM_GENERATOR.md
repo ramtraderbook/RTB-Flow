@@ -1388,3 +1388,12 @@ Reanudación del catálogo: la vista efectiva de un snapshot persistido se vuelv
 - `GET /api/generator/llm/runs/{run_id}/funnel` (read-only, 404 for an unknown run) returns `attempts`, `in_progress`, `skipped`, `unclassified`, `candidates`, ordered `stages` (`llm_response`, `parse`, `validation`, `backtest`, `screening`) with `entered`/`rejected`, `by_rejection_layer` and `by_screening_rule`. Candidates are Cribado survivors, not approvals.
 - The web shows the **EMBUDO** panel, the rejecting rule under each iteration badge, and a visible **Reintentar** alert when status or iteration polling fails. Milestone runs never call the classic `/llm/runs/{id}/...` endpoints, including after a reload or the "Solo aprobadas" filter.
 - Rows stored before this change have no `screening_evidence`; their reason falls back to the first stored fitness failure or stays empty. Nothing is inferred.
+
+### Run stop and budget hardening
+
+- An iteration whose backtest ran but was rejected by the Cribado gates or fitness filters (`fail_fitness`) no longer counts toward the consecutive-failure stop. Parse, validation and backtest failures still count; transient provider errors and skipped iterations do not. Patience (iterations without improvement), the iteration limit, the target and the budget still stop the run as before.
+- Backend default for consecutive failures is now 12, matching the web (`LLMDesignerConfigBody.max_consecutive_failures`, `DesignerConfig.max_failures`, worker fallback for old rows). The CLI `scripts/llm_generator.py --max-failures` keeps its own default of 5.
+- `max_budget_usd` must be a finite number greater than 0; there is no global cap, the operator's per-run budget is the limit.
+- AUTO's `422 NO_SCREENABLE_STRATEGIES` now lists `unsupported_indicators` (`module.indicator`) and names them in the message.
+- Default data and Cribado-cache paths are anchored to the project root, so the backend resolves them the same from any working directory. Explicit `RTB_DATA_DIR` / `NAUTILUS_CACHE_DIR` values are used verbatim.
+- Not changed on purpose: classic LLM runs left `in_progress` are not auto-recovered, because no stored process identity can prove the worker is gone; marking them failed could kill a live run. The existing start lock stays as is.

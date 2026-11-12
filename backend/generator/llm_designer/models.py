@@ -88,7 +88,7 @@ class DesignerConfig:
     max_budget_usd: float = 1.0
     """Presupuesto máximo en USD. El loop para antes de excederlo."""
 
-    max_failures: int = 5
+    max_failures: int = 12
     """Máximo de fallos CONSECUTIVOS antes de parar el loop."""
 
     patience: int = 10
