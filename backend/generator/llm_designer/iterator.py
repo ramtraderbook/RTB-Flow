@@ -76,6 +76,7 @@ def _make_fitness_filters(run_config: LLMRunConfig) -> FitnessFilters:
         min_win_rate=float(t.get("min_win_rate", 40.0)),
         max_consecutive_losses=int(t.get("max_consec_loss", 15)),
         min_avg_trade_pnl=float(t.get("min_avg_pnl", 0.0)),
+        min_avg_trade_pnl_enabled=t.get("min_avg_pnl_enabled") is not False,
         max_stagnation_pct=float(t.get("max_stagnation", 30.0)),
         min_payout_ratio=float(t.get("min_payout", 0.0)),
     )
@@ -912,6 +913,7 @@ class StrategyIterator:
             "min_win_rate": _ff.min_win_rate,
             "max_consecutive_losses": _ff.max_consecutive_losses,
             "min_avg_trade_pnl": _ff.min_avg_trade_pnl,
+            "min_avg_trade_pnl_enabled": _ff.min_avg_trade_pnl_enabled,
             "max_stagnation_pct": _ff.max_stagnation_pct,
             "min_payout_ratio": _ff.min_payout_ratio,
             # Window-relative activity gate (non-financial). The operator's

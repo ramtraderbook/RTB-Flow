@@ -309,6 +309,16 @@ def _build_financial_prefilter(config: dict, result) -> dict | None:
         or gates.get("financial_prefilter") is not True
     ):
         return None
+    # Comparisons against NaN are all False, so the evaluator reports "no
+    # failure" for a NaN metric. Non-finite evidence must not earn a Replay
+    # (+inf profit factor, i.e. no losing trades, is legitimate).
+    non_finite = [
+        f"non_finite_metric:{name}"
+        for name in ("profit_factor", "max_drawdown_pct", "win_rate", "avg_trade_pnl")
+        if isinstance(getattr(result, name, None), float) and math.isnan(getattr(result, name))
+    ]
+    if non_finite:
+        return {"verdict": "rejected", "approximate": True, "failures": non_finite}
     passed = getattr(result, "passes_filters", False) is True
     return {
         "verdict": "candidate" if passed else "rejected",
@@ -386,6 +396,7 @@ def _build_fitness_filters(config: dict):
         min_win_rate=num("min_win_rate", f.min_win_rate, float),
         max_consecutive_losses=num("max_consecutive_losses", f.max_consecutive_losses, int),
         min_avg_trade_pnl=num("min_avg_trade_pnl", f.min_avg_trade_pnl, float),
+        min_avg_trade_pnl_enabled=config.get("min_avg_trade_pnl_enabled") is not False,
         max_stagnation_pct=num("max_stagnation_pct", f.max_stagnation_pct, float),
         min_payout_ratio=num("min_payout_ratio", f.min_payout_ratio, float),
     )

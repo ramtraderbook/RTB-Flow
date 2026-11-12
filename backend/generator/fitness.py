@@ -87,6 +87,7 @@ class FitnessFilters:
     min_avg_trade_pnl: float = 0.0      # en USDT; breakeven minimo
     max_stagnation_pct: float = 30.0    # % del periodo sin new equity high
     min_payout_ratio: float = 0.0       # avg_win / abs(avg_loss); 0 = sin filtro
+    min_avg_trade_pnl_enabled: bool = True  # False = sin filtro; omitido conserva contrato
 
 
 @dataclass
@@ -442,7 +443,7 @@ class FitnessEvaluator:
             failures.append(
                 f"ConsecLoss {result.max_consecutive_losses} > {f.max_consecutive_losses}"
             )
-        if result.avg_trade_pnl < f.min_avg_trade_pnl:
+        if f.min_avg_trade_pnl_enabled and result.avg_trade_pnl < f.min_avg_trade_pnl:
             failures.append(
                 f"AvgTrade ${result.avg_trade_pnl:.4f} < ${f.min_avg_trade_pnl}"
             )

@@ -59,3 +59,34 @@ def test_zero_trades_rejected():
     verdict = replay_approval(metrics, [], None, filters, 'a', 'b', 'r')
     assert verdict['verdict'] == 'REJECTED'
     assert verdict['checks'][0] == {'filter': 'has_trades', 'observed': 0, 'required': 1, 'comparison': '>=', 'passed': False}
+
+
+def test_trades_without_equity_observations_fail_closed():
+    import pytest as _pytest
+
+    from backend.generator.fitness import FitnessFilters
+    from backend.generator.replay_approval import ReplayApprovalError, replay_approval
+
+    metrics = {"total_trades": 12, "profit_factor": 2.0, "max_drawdown_pct": 5.0, "win_rate": 60.0,
+               "max_consecutive_losses": 2, "avg_trade": 1.0, "avg_win": 3.0, "avg_loss": -1.0}
+    permissive = FitnessFilters(min_profit_factor=0.0, max_drawdown_pct=100.0, min_trades=0,
+                                min_win_rate=0.0, max_consecutive_losses=10**6,
+                                min_avg_trade_pnl=-1e9, max_stagnation_pct=100.0)
+    for curve in ([],):
+        with _pytest.raises(ReplayApprovalError):
+            replay_approval(metrics, curve, [], permissive, "2026-03-01", "2026-03-31", "run_1")
+
+
+def test_single_completed_native_trade_has_complete_equity():
+    from backend_nautilus.backtest.metrics import BacktestMetrics
+
+    curve = [{"timestamp": 1773148500000000000, "equity": 1005.0,
+              "peak": 1005.0, "drawdown_pct": 0.0}]
+    trades = [{"pnl_net": 5.0, "entry_fee": 0.2, "exit_fee": 0.2,
+               "exit_reason": "take_profit_1"}]
+    filters = FitnessFilters(min_trades=1, min_win_rate=0, max_stagnation_pct=100)
+    metrics = BacktestMetrics.calculate_from_event_ledger(trades, 1000.0, curve)
+    assert metrics["total_trades"] == 1
+    assert FitnessEvaluator(filters).evaluate("x", metrics, curve, trades).passes_filters
+    assert replay_approval(metrics, curve, trades, filters,
+                           "2026-03-01", "2026-03-31", "fresh")["verdict"] == "APPROVED"

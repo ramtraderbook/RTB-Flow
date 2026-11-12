@@ -256,3 +256,27 @@ async def test_llm_operator_payout_reaches_the_worker_filters(worker):
 
 def test_worker_filters_default_to_no_payout_filter(worker):
     assert worker._build_fitness_filters({}).min_payout_ratio == 0.0
+
+
+@pytest.mark.parametrize("field", ["profit_factor", "max_drawdown_pct", "win_rate", "avg_trade_pnl"])
+def test_prefilter_rejects_non_finite_financial_metrics(worker, field):
+    # Comparisons against NaN are all False, so the evaluator reports "no failure".
+    values = {"profit_factor": 1.5, "max_drawdown_pct": -5.0, "win_rate": 55.0, "avg_trade_pnl": 1.0}
+    values[field] = float("nan")
+    result = SimpleNamespace(passes_filters=True, fitness_score=1.0, filter_failures=[], **values)
+    prefilter = worker._build_financial_prefilter(_config(enabled=True, financial_prefilter=True), result)
+    assert prefilter["verdict"] == "rejected"
+    assert prefilter["failures"] == [f"non_finite_metric:{field}"]
+
+
+def test_prefilter_accepts_an_infinite_profit_factor(worker):
+    result = SimpleNamespace(passes_filters=True, fitness_score=1.0, filter_failures=[],
+                             profit_factor=float("inf"), max_drawdown_pct=-5.0, win_rate=100.0,
+                             avg_trade_pnl=2.0)
+    prefilter = worker._build_financial_prefilter(_config(enabled=True, financial_prefilter=True), result)
+    assert prefilter["verdict"] == "candidate"
+
+
+def test_average_pnl_switch_reaches_screening_filters(worker):
+    assert worker._build_fitness_filters({}).min_avg_trade_pnl_enabled is True
+    assert worker._build_fitness_filters({'min_avg_trade_pnl_enabled': False}).min_avg_trade_pnl_enabled is False

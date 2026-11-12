@@ -12,20 +12,30 @@ class ReplayApprovalError(ValueError):
     """Replay evidence is missing or invalid."""
 
 
+FILTER_NAMES = ('min_profit_factor', 'max_drawdown_pct', 'min_trades', 'min_win_rate',
+                'max_consecutive_losses', 'min_avg_trade_pnl', 'max_stagnation_pct',
+                'min_payout_ratio')
+
+
+def validate_operator_filters(filters: FitnessFilters) -> None:
+    """Raise unless every operator threshold is a finite number.
+
+    A NaN threshold makes every comparison False, i.e. "no failure": it would
+    approve anything.
+    """
+    for name in FILTER_NAMES:
+        threshold = getattr(filters, name, None)
+        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold)):
+            raise ReplayApprovalError(f'Operator filter {name} invalid')
+
+
 def replay_approval(metrics: dict, equity_curve: list, trades: list | None,
                     filters: FitnessFilters, date_from: str, date_to: str,
                     nautilus_run_id: str) -> dict:
     if not isinstance(metrics, dict) or not isinstance(equity_curve, list):
         raise ReplayApprovalError('Replay metrics or equity unavailable')
-    # A NaN threshold makes every comparison False, i.e. "no failure": it would
-    # approve anything. Thresholds must be finite numbers.
-    for name in ('min_profit_factor', 'max_drawdown_pct', 'min_trades', 'min_win_rate',
-                 'max_consecutive_losses', 'min_avg_trade_pnl', 'max_stagnation_pct',
-                 'min_payout_ratio'):
-        threshold = getattr(filters, name, None)
-        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
-                or not math.isfinite(threshold)):
-            raise ReplayApprovalError(f'Operator filter {name} invalid')
+    validate_operator_filters(filters)
 
     def required(key: str, *, allow_infinity: bool = False) -> float:
         try:
@@ -50,6 +60,11 @@ def replay_approval(metrics: dict, equity_curve: list, trades: list | None,
     if filters.min_payout_ratio > 0:
         required('avg_win')
         required('avg_loss')
+    # Nonzero trades need an equity observation, not an empty curve. Native
+    # Replay emits close snapshots without an initial-capital point: one trade
+    # legitimately has one point. Filter decisions still belong to the evaluator.
+    if count > 0 and not equity_curve:
+        raise ReplayApprovalError('Replay equity curve is empty or incomplete')
     for point in equity_curve:
         try:
             if not math.isfinite(float(point['equity'])):
@@ -74,6 +89,8 @@ def replay_approval(metrics: dict, equity_curve: list, trades: list | None,
         ('min_avg_trade_pnl', result.avg_trade_pnl, '>=', 'AvgTrade'),
         ('max_stagnation_pct', result.stagnation_pct, '<=', 'Stagnation'),
     ]
+    if not filters.min_avg_trade_pnl_enabled:
+        fields = [field for field in fields if field[0] != 'min_avg_trade_pnl']
     if filters.min_payout_ratio > 0:
         fields.append(('min_payout_ratio', result.payout_ratio, '>=', 'Payout'))
     if not failures.issubset({field[3] for field in fields}) or bool(failures) == result.passes_filters:
@@ -134,11 +151,11 @@ def operator_filters_from_run_config(config: dict) -> FitnessFilters | None:
         return FitnessFilters(**{
             field: cast(targets.get(key, _LLM_DEFAULTS[field]))
             for field, key, cast in _LLM_TARGET_KEYS
-        })
+        }, min_avg_trade_pnl_enabled=targets.get('min_avg_pnl_enabled') is not False)
     if has_top_level:
         defaults = FitnessFilters()
         return FitnessFilters(**{
             field: cast(config[field]) if config.get(field) is not None else getattr(defaults, field)
             for field, _, cast in _LLM_TARGET_KEYS
-        })
+        }, min_avg_trade_pnl_enabled=config.get('min_avg_trade_pnl_enabled') is not False)
     return None

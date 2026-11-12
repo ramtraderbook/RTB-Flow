@@ -277,6 +277,7 @@ class RunBody(BaseModel):
     min_win_rate: float = 40.0
     max_consecutive_losses: int = 15
     min_avg_trade_pnl: float = 0.0
+    min_avg_trade_pnl_enabled: bool = True
     max_stagnation_pct: float = 30.0
     seed: int | None = None
     shuffle: bool = True
@@ -1079,6 +1080,7 @@ async def start_run(body: RunBody) -> dict:
         "min_win_rate": body.min_win_rate,
         "max_consecutive_losses": body.max_consecutive_losses,
         "min_avg_trade_pnl": body.min_avg_trade_pnl,
+        "min_avg_trade_pnl_enabled": body.min_avg_trade_pnl_enabled,
         "max_stagnation_pct": body.max_stagnation_pct,
         # Window-relative activity gate (non-financial). The operator's
         # min_trades is authoritative when > 0; 0 means "auto".
@@ -1914,6 +1916,42 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
     if robustness_reason is not None:
         response["robustness_reason"] = robustness_reason
     return response
+
+
+@router.get("/strategies/{strategy_id}/replay-approval-preflight")
+async def replay_approval_preflight(strategy_id: int) -> dict:
+    """Say BEFORE a full-window Replay whether its approval can be evaluated.
+
+    The Replay is tick-level and can take hours. The promote gate needs the
+    owning run's date window and operator filters; if they are missing the
+    approval would fail closed only after the Replay finished. This cheap,
+    read-only check lets the UI refuse to launch instead.
+    """
+    from dataclasses import asdict
+
+    from backend.generator.replay_approval import (
+        ReplayApprovalError,
+        operator_filters_from_run_config,
+        validate_operator_filters,
+    )
+
+    storage = _get_storage()
+    row = await storage.get_strategy_by_id(strategy_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Estrategia {strategy_id} no encontrada")
+    config = await storage.get_run_config_dict(row.get("run_id") or "")
+    date_from, date_to = config.get("date_from"), config.get("date_to")
+    result: dict = {"strategy_id": strategy_id, "date_from": date_from, "date_to": date_to}
+    if not date_from or not date_to:
+        return {**result, "ready": False, "reason": "no_date_window"}
+    filters = operator_filters_from_run_config(config)
+    if filters is None:
+        return {**result, "ready": False, "reason": "no_operator_filters"}
+    try:
+        validate_operator_filters(filters)
+    except ReplayApprovalError:
+        return {**result, "ready": False, "reason": "invalid_operator_filters"}
+    return {**result, "ready": True, "filters": asdict(filters)}
 
 
 @router.post("/strategies/{strategy_id}/promote")

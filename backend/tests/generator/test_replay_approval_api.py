@@ -54,7 +54,7 @@ def _call_promote(run_config, metrics, *, evidence_available=True):
     base = "backend_nautilus.api.backtest_routes."
     with patch(base + "get_run_validation_state", return_value=_state()), \
             patch(base + "yaml_identity_fingerprint", return_value="fp"), \
-            patch(base + "get_run_replay_evidence", return_value=evidence, create=True), \
+            patch(base + "get_run_replay_evidence", return_value=evidence), \
             TestClient(app) as client:
         response = client.post(
             "/api/generator/strategies/42/promote", json={"nautilus_run_id": "nautilus_fresh_1"}
@@ -241,3 +241,72 @@ def test_save_blocks_a_rejected_approval_with_malformed_checks(checks):
     assert response.status_code == 422
     assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_REJECTED"
     assert not storage.save_strategy_to_production.called
+
+
+def test_promote_fails_closed_on_an_empty_equity_curve():
+    # Trades without any equity observation is incomplete evidence, not a pass.
+    storage = MagicMock()
+    storage.get_strategy_by_id = AsyncMock(
+        return_value={"id": 42, "run_id": "gen_1", "yaml_content": YAML, "fitness_json": "{}"}
+    )
+    storage.get_run_config_dict = AsyncMock(
+        return_value={**WINDOW, **AUTO_FILTERS, "max_stagnation_pct": 100.0}
+    )
+    storage.record_strategy_promotion = AsyncMock(return_value=None)
+    _gr.set_generator_components(MagicMock(), storage, ws_manager=None)
+    app = FastAPI()
+    app.include_router(_gr.router)
+    base = "backend_nautilus.api.backtest_routes."
+    evidence = {"metrics": GOOD_METRICS, "equity_curve": [], "trades": []}
+    with patch(base + "get_run_validation_state", return_value=_state()), \
+            patch(base + "yaml_identity_fingerprint", return_value="fp"), \
+            patch(base + "get_run_replay_evidence", return_value=evidence), \
+            TestClient(app) as client:
+        response = client.post(
+            "/api/generator/strategies/42/promote", json={"nautilus_run_id": "nautilus_fresh_1"}
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "REPLAY_APPROVAL_UNAVAILABLE"
+    assert not storage.record_strategy_promotion.called
+
+
+# ── preflight: know BEFORE the hours-long Replay whether approval is possible ─
+
+def _call_preflight(run_config, strategy=True):
+    storage = MagicMock()
+    storage.get_strategy_by_id = AsyncMock(
+        return_value={"id": 42, "run_id": "gen_1", "yaml_content": YAML} if strategy else None
+    )
+    storage.get_run_config_dict = AsyncMock(return_value=run_config)
+    _gr.set_generator_components(MagicMock(), storage, ws_manager=None)
+    app = FastAPI()
+    app.include_router(_gr.router)
+    with TestClient(app) as client:
+        return client.get("/api/generator/strategies/42/replay-approval-preflight")
+
+
+def test_preflight_reports_ready_with_the_filters_that_will_apply():
+    response = _call_preflight({**WINDOW, **AUTO_FILTERS})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is True
+    assert body["date_from"] == "2026-03-01" and body["date_to"] == "2026-03-31"
+    assert body["filters"]["max_drawdown_pct"] == 15.0
+    assert body["filters"]["min_trades"] == 10
+
+
+@pytest.mark.parametrize("run_config,reason", [
+    (dict(WINDOW), "no_operator_filters"),
+    ({**AUTO_FILTERS}, "no_date_window"),
+    ({**WINDOW, **AUTO_FILTERS, "min_profit_factor": float("nan")}, "invalid_operator_filters"),
+])
+def test_preflight_says_why_approval_cannot_work(run_config, reason):
+    response = _call_preflight(run_config)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["reason"] == reason
+
+
+def test_preflight_unknown_strategy_is_404():
+    assert _call_preflight({**WINDOW, **AUTO_FILTERS}, strategy=False).status_code == 404

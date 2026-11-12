@@ -53,7 +53,12 @@ async def _insert_run(conn: Any, run_id: str) -> None:
         INSERT INTO generator_runs (run_id, status, mode, config_json, created_at)
         VALUES (?, 'completed', 'auto', ?, '2026-01-01T00:00:00+00:00')
         """,
-        (run_id, '{"date_from": "2026-01-01", "date_to": "2026-03-10"}'),
+        # The owning run also stores the operator filters: the promote gate
+        # re-applies them on the Replay metrics (replay approval).
+        (run_id, '{"date_from": "2026-01-01", "date_to": "2026-03-10", '
+                 '"min_profit_factor": 1.0, "max_drawdown_pct": 15.0, "min_trades": 10, '
+                 '"min_win_rate": 0.0, "max_consecutive_losses": 15, '
+                 '"min_avg_trade_pnl": 0.0, "max_stagnation_pct": 100.0}'),
     )
     await conn.commit()
 
@@ -264,7 +269,19 @@ async def test_promote_allowed_when_all_conditions_hold():
     app = _make_app(storage)
     client = TestClient(app)
 
-    with _patched_accessor(dict(_VALID_STATE)):
+    evidence = {
+        "metrics": {
+            "total_trades": 40, "profit_factor": 1.6, "max_drawdown_pct": 8.0,
+            "win_rate": 55.0, "max_consecutive_losses": 4, "avg_trade": 1.2,
+            "avg_win": 4.0, "avg_loss": -2.0,
+        },
+        "equity_curve": [{"timestamp": i, "equity": 500.0 + i} for i in range(20)],
+        "trades": [],
+    }
+    with _patched_accessor(dict(_VALID_STATE)), patch(
+        "backend_nautilus.api.backtest_routes.get_run_replay_evidence",
+        return_value=evidence,
+    ):
         resp = client.post(
             f"/api/generator/strategies/{strat_id}/promote",
             json={"nautilus_run_id": "run_validated_001"},
@@ -274,6 +291,7 @@ async def test_promote_allowed_when_all_conditions_hold():
     body = resp.json()
     assert body["status"] == "recorded"
     assert body["promoted_to"] == "run_validated_001"
+    assert body["replay_approval"]["verdict"] == "APPROVED"
 
     # Verify lineage was actually persisted into fitness_json.
     row = await storage.get_strategy_by_id(strat_id)
@@ -281,6 +299,8 @@ async def test_promote_allowed_when_all_conditions_hold():
 
     fitness = _json.loads(row["fitness_json"] or "{}")
     assert fitness.get("promoted_to_nautilus_run_id") == "run_validated_001"
+    # Lineage and filter verdict are persisted together in the real SQLite row.
+    assert fitness["replay_approval"] == body["replay_approval"]
 
     await conn.close()
 
