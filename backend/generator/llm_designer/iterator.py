@@ -79,6 +79,17 @@ def counts_toward_consecutive_failures(result: IterationResult) -> bool:
     return result.outcome not in (IterationOutcome.SKIPPED, IterationOutcome.FAIL_FITNESS)
 
 
+def next_consecutive_failures(current: int, result: IterationResult) -> int:
+    """Reset after a valid backtest; preserve the streak across transient skips."""
+    if result.passed:
+        return 0
+    if getattr(result, "transient_provider_error", False):
+        return current
+    if result.outcome == IterationOutcome.FAIL_FITNESS:
+        return 0
+    return current + int(counts_toward_consecutive_failures(result))
+
+
 def _make_fitness_filters(run_config: LLMRunConfig) -> FitnessFilters:
     """Convierte fitness_targets dict → FitnessFilters."""
     t = run_config.fitness_targets
@@ -513,9 +524,9 @@ class StrategyIterator:
                 summary.total_latency_ms += iter_result.latency_ms
                 self._total_cost = summary.total_cost_usd
 
+                consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
-                    consecutive_failures = 0
                     consecutive_provider_errors = 0  # reset: el provider respondió OK
                     # Persistir a memoria SIEMPRE (independiente de use_memory).
                     # use_memory controla solo si se INYECTA en el prompt; el guardado
@@ -552,8 +563,6 @@ class StrategyIterator:
                         break
                 elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
                     summary.failed_count += 1
-                    if counts_toward_consecutive_failures(iter_result):
-                        consecutive_failures += 1
                     consecutive_provider_errors = 0  # el provider respondió (aunque el LLM falló)
                     # Guardar near-miss si tiene señal útil (fitness_score > 0
                     # o falló por un solo criterio de fitness).
@@ -991,10 +1000,11 @@ class StrategyIterator:
 
             proc: "_subprocess.Popen | None" = None
             try:
+                from backend.api.generator_routes import _nautilus_cache_dir
                 cmd = [
                     venv_python, "-m",
                     "backend_nautilus.generator.nautilus_batch_worker",
-                    micro_id, "--db-path", db_path,
+                    micro_id, "--db-path", db_path, "--cache-dir", str(_nautilus_cache_dir()),
                 ]
                 proc = _subprocess.Popen(
                     cmd, cwd=os.getcwd(),

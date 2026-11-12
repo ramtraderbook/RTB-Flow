@@ -1330,11 +1330,12 @@ class PromptBuilder:
             "max_stagnation": ("Estancamiento máximo", "≤ {v}%"),
         }
         for key, (label, fmt) in mapping.items():
-            if key in targets:
+            if key in targets and not (key == "min_avg_pnl" and targets.get("min_avg_pnl_enabled") is False):
                 lines.append(f"- **{label}**: {fmt.format(v=targets[key])}")
         if not lines:
             for k, v in targets.items():
-                lines.append(f"- {k}: {v}")
+                if k != "min_avg_pnl_enabled" and not (k == "min_avg_pnl" and targets.get("min_avg_pnl_enabled") is False):
+                    lines.append(f"- {k}: {v}")
         return "\n".join(lines)
 
     def _format_exit_constraints(self) -> str:

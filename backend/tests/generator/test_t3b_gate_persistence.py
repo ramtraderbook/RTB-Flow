@@ -14,7 +14,7 @@ from backend.storage.database import Database
 @pytest.mark.asyncio
 @pytest.mark.parametrize('gates', [
     {}, {'min_trades_floor': 0}, {'min_trades_per_day': 0},
-    {'max_trades_per_day': 0}, {'min_active_bucket_pct': 0},
+    {'max_trades_per_day': 1}, {'min_active_bucket_pct': 0},
     {'min_active_bucket_pct': 1},
     {'min_trades_floor': 2, 'min_trades_per_day': 0.4},
 ])

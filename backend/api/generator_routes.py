@@ -265,8 +265,24 @@ class ScreeningGatesBody(BaseModel):
     model_config = {"extra": "forbid"}
     min_trades_floor: int = Field(default=5, ge=0, strict=True)
     min_trades_per_day: float = Field(default=0.15, ge=0, allow_inf_nan=False)
-    max_trades_per_day: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    max_trades_per_day: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     min_active_bucket_pct: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)
+
+
+def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGatesBody, minimum: int) -> None:
+    from datetime import date
+    from backend.generator.screening_gates import ScreeningGateConfig, activity_trade_bounds
+
+    try:
+        days = (date.fromisoformat(date_to) - date.fromisoformat(date_from)).days + 1
+    except ValueError:
+        return  # existing date validation remains authoritative
+    if days < 1:
+        return
+    config = ScreeningGateConfig(**gates.model_dump(), min_trades_override=minimum)
+    low, high = activity_trade_bounds(days, config)
+    if low > high:
+        raise ValueError(f'activity minimum {low} exceeds maximum {high} for {days} days')
 
 
 class RunBody(BaseModel):
@@ -293,6 +309,12 @@ class RunBody(BaseModel):
     shuffle: bool = True
     imbalance_warmup_days: int = 0
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
+
+    @model_validator(mode="after")
+    def _check_activity_window(self):
+        if self.mode == "auto":
+            _validate_activity_window(self.date_from, self.date_to, self.screening_gates, self.min_trades)
+        return self
 
 
 class RunManualBody(BaseModel):
@@ -376,6 +398,12 @@ class LLMRunConfigBody(_StrictLLMBody):
     memory_top_n: int = 5
     memory_mode: str = "off"  # "off" | "winners" | "lessons" | "both"
     enabled_archetypes: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _check_activity_window(self):
+        _validate_activity_window(self.date_from, self.date_to, self.screening_gates,
+                                  int(self.fitness_targets.get("min_trades", 10)))
+        return self
 
 
 class LLMDesignerConfigBody(_StrictLLMBody):
@@ -778,7 +806,7 @@ def _launch_nautilus_worker(
     """
     cmd = [
         venv_python, "-m", "backend_nautilus.generator.nautilus_batch_worker",
-        run_id, "--db-path", db_path,
+        run_id, "--db-path", db_path, "--cache-dir", str(_nautilus_cache_dir()),
     ]
     logs_dir = _resolve_llm_logs_root()
     os.makedirs(logs_dir, exist_ok=True)
@@ -2294,9 +2322,46 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         ),
         "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
     }
-    return {"ready": cache["ready"] and configured and model_available,
+    launch = _preflight_launch_checks(body)
+    launch_ready = (launch["milestone_configured"] and launch["engine_available"]
+                    and launch["run_in_progress"] is None and not launch["config_errors"])
+    return {"ready": cache["ready"] and configured and model_available and launch_ready,
             "cache": cache, "provider": {"configured": configured,
-            "model_available": model_available, "model": model_id}, "cost": cost}
+            "model_available": model_available, "model": model_id}, "cost": cost,
+            "launch": launch}
+
+
+def _preflight_launch_checks(body: LLMRunBody) -> dict:
+    """Same launch requirements as POST /llm/milestones, read-only (JD-B-106).
+
+    Reuses the launch's own checks without mutating the start-lock globals: a
+    finished process is reported as not running but is not cleared here.
+    """
+    engine_message = None
+    try:
+        _get_nautilus_venv_python()
+    except HTTPException as exc:
+        engine_message = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    running = None
+    if _current_run_id is not None:
+        if _current_process is not None:
+            alive = _current_process.poll() is None
+        elif _current_task is not None:
+            alive = not _current_task.done()
+        else:
+            alive = True
+        running = _current_run_id if alive else None
+    try:
+        config_errors = list(_build_llm_run_config(body, "llm_preflight").validate())
+    except Exception as exc:  # same failure the launch reports as 400
+        config_errors = [f"Configuración inválida: {exc}"]
+    return {
+        "milestone_configured": _milestone_coordinator is not None,
+        "engine_available": engine_message is None,
+        "engine_message": engine_message,
+        "run_in_progress": running,
+        "config_errors": config_errors,
+    }
 
 
 @router.get("/llm/providers")

@@ -1397,3 +1397,9 @@ Reanudación del catálogo: la vista efectiva de un snapshot persistido se vuelv
 - AUTO's `422 NO_SCREENABLE_STRATEGIES` now lists `unsupported_indicators` (`module.indicator`) and names them in the message.
 - Default data and Cribado-cache paths are anchored to the project root, so the backend resolves them the same from any working directory. Explicit `RTB_DATA_DIR` / `NAUTILUS_CACHE_DIR` values are used verbatim.
 - Not changed on purpose: classic LLM runs left `in_progress` are not auto-recovered, because no stored process identity can prove the worker is gone; marking them failed could kill a live run. The existing start lock stays as is.
+
+### Backend follow-ups
+
+A valid backtest rejected by fitness resets the consecutive-failure streak, as does a pass; skipped and transient-provider iterations leave it unchanged. Disabling average PnL also removes that target from the LLM prompt. Non-string YAML timeframes are handled safely by the Cribado indicator gate.
+
+AUTO and LLM activity windows reject contradictory minimum and maximum trade counts; the maximum rate must be positive. Both batch worker launchers pass the same resolved Cribado cache path used by preflight. Archetype recommendations no longer suggest depth families unavailable in Cribado.

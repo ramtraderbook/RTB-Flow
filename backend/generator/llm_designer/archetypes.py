@@ -277,7 +277,6 @@ _ARCHETYPE_MEAN_REVERSION_REJECTION = StrategyArchetype(
           que muestre absorción activa o divergencia CVD en el punto de rechazo.
         - required: al menos 1 indicador de `vwap_position` o `volume_profile`
           que confirme la zona estructural (VWAP, VPOC, VAH/VAL).
-        - optional: `depth_liquidity` (paredes de bid/ask) como evidencia adicional.
         - optional: `orderflow_momentum` macro_context para confirmar que el sesgo
           general es a favor del rebote (evitar fade contra la tendencia mayor).
 
@@ -303,12 +302,6 @@ _ARCHETYPE_MEAN_REVERSION_REJECTION = StrategyArchetype(
         ),
     ],
     recommended_families=[
-        FamilyHorizonSpec(
-            family="depth_liquidity",
-            horizons=["scalping"],
-            min_count=0,
-            description="Pared de liquidez que sustenta el rechazo",
-        ),
         FamilyHorizonSpec(
             family="orderflow_momentum",
             horizons=["macro_context"],
@@ -448,7 +441,6 @@ _ARCHETYPE_POSITIONING_SQUEEZE_CONTINUATION = StrategyArchetype(
           que muestre absorción activa — el lado correcto está acumulando contra el atrapado.
         - optional: `open_interest` (macro_context) para confirmar dinámica de OI
           (OI cayendo = squeeze activo, OI subiendo = posiciones nuevas).
-        - optional: `depth_manipulation` para detectar pulling/spoofing como señal precursora.
 
         **Señales de invalidación:**
         - OI vuelve a su estado neutral.
@@ -477,12 +469,6 @@ _ARCHETYPE_POSITIONING_SQUEEZE_CONTINUATION = StrategyArchetype(
             horizons=["macro_context"],
             min_count=0,
             description="OI: dirección del cambio y divergencia vs precio",
-        ),
-        FamilyHorizonSpec(
-            family="depth_manipulation",
-            horizons=["scalping"],
-            min_count=0,
-            description="Pulling/spoofing como señal precursora del squeeze",
         ),
         FamilyHorizonSpec(
             family="orderflow_momentum",

@@ -29,12 +29,10 @@ from __future__ import annotations
 
 import yaml as _yaml
 
-# Module 3.2 Depth: the base module is only PARTIALLY ported. A bare
-# module=="depth" is no longer a blanket block — support is decided per key below.
+# Cribado has no depth feed, including for ported actors.
 _DEPTH_MODULE: str = "depth"
 
-# Depth families PORTED to Nautilus Cribado (SCREENING-only). Allowed through the
-# gate even when module=="depth". Source of truth: coverage_matrix.py "partial".
+# Ported depth families are also blocked when their module is mislabeled.
 # NOTE: wall keys are bid_walls/ask_walls/bid_wall_count/nearest_*_wall — matched
 # by the substring "wall", not a prefix.
 _PORTED_DEPTH_PREFIXES: tuple[str, ...] = ("dom_", "stacking_", "sat_on", "exhaustion_")
@@ -117,7 +115,7 @@ def _is_unsupported(module: str, indicator: str) -> bool:
     """Return True when module+indicator is not supported by Nautilus Cribado actors.
 
     Key-name based (not module-only) so a dead depth key mislabeled module="general"
-    is still caught, and a ported depth key under module="depth" is still allowed.
+    is still caught, as is a ported depth key under module="depth".
     """
     ind = (indicator or "").strip().lower()
 
@@ -149,8 +147,7 @@ def is_cribado_supported(module: str, indicator: str) -> bool:
 
     Inverse of the internal `_is_unsupported`. Single source of truth so callers
     (e.g. the combinator pool filter) decide depth availability the SAME way the
-    YAML gate does — ported dom/walls/stacking/exhaustion are supported; unported
-    depth families and always-None keys are not.
+    YAML gate does — depth families and always-None keys are not supported.
     """
     return not _is_unsupported(module, indicator)
 
@@ -162,7 +159,8 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     def _add(block: dict) -> None:
         mod = (block.get("module") or "").strip()
         ind = (block.get("indicator") or "").strip()
-        tf = (block.get("timeframe") or "").strip()
+        raw_tf = block.get("timeframe")
+        tf = "" if raw_tf is None or isinstance(raw_tf, (list, dict)) else str(raw_tf).strip()
         if ind and tf and not ind.lower().endswith("_" + tf.lower()):
             ind = f"{ind}_{tf}"
         if mod or ind:

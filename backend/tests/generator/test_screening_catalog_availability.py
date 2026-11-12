@@ -53,17 +53,33 @@ def test_catalog_respects_key_gate_for_runtime_and_bridge():
     catalog = build_allowed_catalog_from_registry(registry, ['general', 'orderflow', 'technical'])
     offered = names(catalog)
     assert not {'dom_imbalance_pct', 'funding_rate', 'changepoint_prob_1D', 'ema_4h_200'} & offered
-    assert {'oi_change_1h_pct', 'volume_5m', 'changepoint_prob_4h', 'liq_total_5m', 'rsi_5m'} <= offered
+    assert {'oi_change_1h_pct', 'volume_5m', 'changepoint_prob_4h', 'rsi_5m'} <= offered
+    # Unknown liquidation availability is not offered (JD-B-102): liq_* publish None without forceOrder.
+    assert 'liq_total_5m' not in offered
 
 
-def test_liquidation_unknown_warns_but_explicit_false_excludes():
+def test_liquidation_keys_need_explicit_availability():
     registry = Registry({'orderflow': Module(['liq_total_5m', 'delta_5m'])})
     unknown = build_allowed_catalog_from_registry(registry, ['orderflow'])
-    assert 'liq_total_5m' in names(unknown)
-    assert 'disponibilidad no verificada' in serialize_catalog_for_prompt(unknown).lower()
+    assert 'liq_total_5m' not in names(unknown)
+    assert 'delta_5m' in names(unknown)
     absent = build_allowed_catalog_from_registry(registry, ['orderflow'], has_liquidation_data=False)
     assert 'liq_total_5m' not in names(absent)
-    assert 'delta_5m' in names(absent)
+    present = build_allowed_catalog_from_registry(registry, ['orderflow'], has_liquidation_data=True)
+    assert 'liq_total_5m' in names(present)
+    # Verified availability: no "unverified" warning for that family.
+    assert 'disponibilidad no verificada' not in serialize_catalog_for_prompt(
+        present, verified_data_prefixes=('liq_',)).lower()
+
+
+def test_unverified_warning_covers_every_offered_data_dependent_family_only():
+    from backend.api import generator_routes as routes
+    from backend.generator.llm_designer.indicator_catalog import DATA_DEPENDENT_PREFIXES
+    assert set(DATA_DEPENDENT_PREFIXES) == set(routes._DATA_DEPENDENT_FAMILIES)
+    net = {'general': [{'name': 'net_long_short_ratio_1h', 'type': 'float', 'description': ''}]}
+    assert 'disponibilidad no verificada' in serialize_catalog_for_prompt(net).lower()
+    plain = {'orderflow': [{'name': 'delta_5m', 'type': 'float', 'description': ''}]}
+    assert 'disponibilidad no verificada' not in serialize_catalog_for_prompt(plain).lower()
 
 
 def test_oi_warning_is_visible_without_liquidations():

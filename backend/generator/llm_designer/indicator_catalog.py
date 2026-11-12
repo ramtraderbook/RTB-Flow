@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 
 ALL_TIMEFRAMES = ["5m", "15m", "1h", "4h", "1D"]
 
+# Families whose keys publish None when their recorded data is missing for the
+# window (net positions, forceOrder liquidations, open interest). Single source of
+# truth, mirrored by generator_routes._DATA_DEPENDENT_FAMILIES (pinned by a test).
+DATA_DEPENDENT_PREFIXES: tuple[str, ...] = ("net_", "liq_", "oi_")
+
 # Dummy timestamp fijo para el warm-up del catálogo (_warm_up_orderflow_module).
 # NO es parte del pipeline de señales/indicadores — es infra de build de catálogo
 # (offline, sin efecto en fidelity backtest↔live). Se guarda como "timestamp" de
@@ -550,8 +555,8 @@ def build_allowed_catalog_from_registry(
         registry: IndicatorRegistry ya inicializado con módulos registrados.
         modules: Módulos a incluir, ej: ["orderflow", "general"].
         backtest_mode: Modo de backtest para filtrar disponibilidad.
-        has_liquidation_data: True si hay datos, False si faltan, None si se
-            desconoce. En Nautilus, None conserva liq_* con advertencia.
+        has_liquidation_data: True solo si la disponibilidad de forceOrder está
+            verificada; False o None (desconocida) excluyen liq_* (JD-B-102).
         use_nautilus: True (default, motor canónico) si este run apunta al
             motor Nautilus. Cuando es False (motor Legacy), los indicadores
             Nautilus-only del bridge (ver _NAUTILUS_ONLY_BRIDGE_NAMES, ej:
@@ -572,7 +577,9 @@ def build_allowed_catalog_from_registry(
 
     result: dict[str, list[dict]] = {}
     # Unknown is not evidence of absence. Explicit False still excludes liq keys.
-    liquidation_available = has_liquidation_data if has_liquidation_data is not None else use_nautilus
+    # liq_* publish None without recorded forceOrder: offer them only when availability
+    # is explicitly verified; unknown stays excluded, as before T4 (JD-B-102).
+    liquidation_available = has_liquidation_data is True
 
     for mod_name in modules:
         # Verificar que el modo es compatible con este módulo
@@ -749,6 +756,7 @@ def serialize_catalog_for_prompt(
     catalog: dict[str, list[dict]],
     max_per_module: int = 250,
     semantic_lookup: "dict[str, dict] | None" = None,
+    verified_data_prefixes: tuple[str, ...] = (),
 ) -> str:
     """Serializa el catálogo filtrado en texto legible para el LLM.
 
@@ -832,8 +840,12 @@ def serialize_catalog_for_prompt(
             lines.append(f"  (... y {len(indicators) - max_per_module} indicadores más)")
 
     shown_names = [entry.get('name', '').lower() for entries in catalog.values() for entry in entries[:max_per_module]]
-    if any(name.startswith(('oi_', 'liq_')) for name in shown_names):
-        lines.append('\nAviso: disponibilidad no verificada de datos OI/liquidaciones para la ventana; estas claves dependen de sus datos grabados.')
+    unverified = [p for p in DATA_DEPENDENT_PREFIXES if p not in verified_data_prefixes
+                  and any(name.startswith(p) for name in shown_names)]
+    if unverified:
+        families = ', '.join(p.rstrip('_') for p in unverified)
+        lines.append(f'\nAviso: disponibilidad no verificada de datos ({families}) para la ventana; '
+                     'estas claves dependen de sus datos grabados y publican None si faltan.')
     return "\n".join(lines).strip()
 
 

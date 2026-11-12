@@ -16,13 +16,17 @@ BODY = dict(strategy_brief='Order-flow scalping', run_config=dict(
     designer=dict(provider='opencode_zen', model='gpt-6.1-sol', max_tokens=1000, max_budget_usd=5))
 
 
-def call_preflight(*, configured=True, cache_error=None, model='gpt-6.1-sol'):
+def call_preflight(*, configured=True, cache_error=None, model='gpt-6.1-sol', coordinator=True,
+                   venv_error=None, config_errors=None):
     app = FastAPI()
     app.include_router(routes.router)
     storage = MagicMock()
     engine = MagicMock()
     routes.set_generator_components(engine, storage, ws_manager=None)
     with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400', side_effect=cache_error) as coverage, \
+            patch.object(routes, '_milestone_coordinator', MagicMock() if coordinator else None), \
+            patch.object(routes, '_get_nautilus_venv_python', side_effect=venv_error, return_value='python'), \
+            patch.object(LLMRunConfig, 'validate', return_value=list(config_errors or [])), \
             patch('backend.llm.factory.list_available_providers', return_value=[
                 dict(provider='opencode_zen', configured=configured)]), \
             TestClient(app) as client:
@@ -77,3 +81,43 @@ def test_invalid_gate_parameters_are_rejected(field, value):
         routes.RunBody(screening_gates={field: value})
     with pytest.raises(ValueError):
         routes.LLMRunConfigBody(screening_gates={field: value})
+
+
+def test_preflight_is_ready_only_when_every_launch_requirement_holds():
+    body = call_preflight().json()
+    assert body['ready'] is True
+    assert body['launch'] == {'milestone_configured': True, 'engine_available': True, 'engine_message': None,
+                              'run_in_progress': None, 'config_errors': []}
+
+
+@pytest.mark.parametrize('kwargs,field,value', [
+    ({'coordinator': False}, 'milestone_configured', False),
+    ({'venv_error': HTTPException(400, detail='Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured.')},
+     'engine_message', 'Nautilus engine unavailable: NAUTILUS_VENV_PATH is not configured.'),
+    ({'config_errors': ['date_from debe ser anterior a date_to']}, 'config_errors', ['date_from debe ser anterior a date_to']),
+])
+def test_preflight_reports_each_launch_blocker(kwargs, field, value):
+    body = call_preflight(**kwargs).json()
+    assert body['ready'] is False
+    assert body['launch'][field] == value
+
+
+def test_preflight_reports_a_running_run_without_touching_launch_state(monkeypatch):
+    process = MagicMock()
+    process.poll.return_value = None
+    monkeypatch.setattr(routes, '_current_run_id', 'llm_busy')
+    monkeypatch.setattr(routes, '_current_process', process)
+    body = call_preflight().json()
+    assert body['ready'] is False
+    assert body['launch']['run_in_progress'] == 'llm_busy'
+    assert routes._current_run_id == 'llm_busy' and routes._current_process is process
+
+
+def test_preflight_ignores_a_finished_process_without_clearing_it(monkeypatch):
+    process = MagicMock()
+    process.poll.return_value = 0
+    monkeypatch.setattr(routes, '_current_run_id', 'llm_done')
+    monkeypatch.setattr(routes, '_current_process', process)
+    body = call_preflight().json()
+    assert body['launch']['run_in_progress'] is None
+    assert routes._current_run_id == 'llm_done'

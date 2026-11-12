@@ -47,6 +47,14 @@ class ScreeningVerdict:
     coverage_unavailable: bool
 
 
+def activity_trade_bounds(days: int, config: ScreeningGateConfig) -> tuple[int, int]:
+    """Return the activity minimum and maximum for an inclusive window."""
+    if days < 1:
+        raise ValueError('invalid screening window')
+    minimum = config.min_trades_override or max(config.min_trades_floor, ceil(config.min_trades_per_day * days))
+    return minimum, floor(config.max_trades_per_day * days)
+
+
 def evaluate_screening(
     trade_count: int,
     entry_timestamps: Iterable[datetime] | None,
@@ -67,11 +75,7 @@ def evaluate_screening(
         return ScreeningVerdict('rejected' if tier else 'candidate', tier, rule,
                                 observed, required, days, low_sample, unavailable)
 
-    if config.min_trades_override:
-        minimum = config.min_trades_override
-    else:
-        minimum = max(config.min_trades_floor, ceil(config.min_trades_per_day * days))
-    maximum = floor(config.max_trades_per_day * days)
+    minimum, maximum = activity_trade_bounds(days, config)
     if trade_count < minimum:
         return result('activity', 'min_trades', trade_count, minimum)
     if trade_count > maximum:
