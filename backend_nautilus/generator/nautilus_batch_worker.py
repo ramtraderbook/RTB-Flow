@@ -217,11 +217,89 @@ def _build_screening_evidence(metrics: dict) -> dict:
     )
 
 
-def _apply_screening_authority(result, metrics: dict) -> None:
+def _build_activity_gate(config: dict, metrics: dict) -> dict | None:
+    """Evaluate the window-relative activity gate for one Cribado result.
+
+    Returns ``None`` when the run did not opt in (``screening_gates.enabled``),
+    which keeps MANUAL and any pre-existing persisted config on the previous
+    behavior. Only non-financial facts are read: the entry-signal count, the
+    entry timestamps and the run window. A gate that cannot be evaluated is
+    reported as rejected (fail-closed), never as satisfied.
+    """
+    gates = config.get("screening_gates")
+    if not isinstance(gates, dict) or gates.get("enabled") is not True:
+        return None
+    from dataclasses import asdict
+
+    from backend.generator.screening_gates import (
+        ScreeningGateConfig,
+        evaluate_screening,
+    )
+
+    try:
+        defaults = ScreeningGateConfig()
+
+        def num(key: str, default, cast):
+            value = gates.get(key)
+            return cast(value) if value is not None else default
+
+        gate_config = ScreeningGateConfig(
+            min_trades_floor=num("min_trades_floor", defaults.min_trades_floor, int),
+            min_trades_per_day=num("min_trades_per_day", defaults.min_trades_per_day, float),
+            max_trades_per_day=num("max_trades_per_day", defaults.max_trades_per_day, float),
+            min_active_bucket_pct=num(
+                "min_active_bucket_pct", defaults.min_active_bucket_pct, float
+            ),
+            min_trades_override=num("min_trades", None, int),
+        )
+        ledger = metrics.get("entry_signal_observations") or {}
+        observations = ledger.get("observations")
+        timestamps = None
+        if isinstance(observations, list):
+            timestamps = [
+                datetime.fromtimestamp(int(item["timestamp_ms"]) / 1000, tz=timezone.utc)
+                for item in observations
+            ]
+        verdict = evaluate_screening(
+            trade_count=max(0, int(metrics.get("entry_signal_count") or 0)),
+            entry_timestamps=timestamps,
+            profit_factor=0.0,
+            max_drawdown_pct=0.0,
+            window_start=date.fromisoformat(str(config["date_from"])),
+            window_end=date.fromisoformat(str(config["date_to"])),
+            config=gate_config,
+        )
+        return asdict(verdict)
+    except Exception as exc:  # noqa: BLE001 - fail closed with an auditable reason
+        logger.error("NautilusBatchWorker: activity gate could not be evaluated: %s", exc)
+        return {
+            "verdict": "rejected",
+            "failed_tier": "activity",
+            "rule": "gate_unavailable",
+            "observed": None,
+            "required": None,
+            "window_days": None,
+            "low_sample": False,
+            "coverage_unavailable": True,
+        }
+
+
+def _apply_screening_authority(result, metrics: dict, activity_gate: dict | None = None) -> None:
     evidence = _build_screening_evidence(metrics)
+    if activity_gate is not None:
+        evidence["activity_gate"] = activity_gate
+        if activity_gate.get("verdict") != "candidate":
+            evidence["eligible"] = False
     result.screening_evidence = evidence
     result.passes_filters = evidence["eligible"]
     result.fitness_score = 0.0
+    if activity_gate is not None and activity_gate.get("verdict") != "candidate":
+        failures = list(result.filter_failures or [])
+        failures.append(
+            "screening_activity_{rule}(observed={observed},required={required},"
+            "window_days={window_days})".format(**activity_gate)
+        )
+        result.filter_failures = failures
     if not evidence["eligible"]:
         failures = list(result.filter_failures or [])
         for key in (
@@ -660,7 +738,9 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             _apply_eval_integrity(result, metrics)
             # Financial metrics remain diagnostics only. This evidence owns the
             # SCREENING pass decision consumed by the shortlist coordinator.
-            _apply_screening_authority(result, metrics)
+            _apply_screening_authority(
+                result, metrics, _build_activity_gate(config, metrics)
+            )
 
             fitness_results.append(result)
 

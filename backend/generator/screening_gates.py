@@ -14,6 +14,12 @@ class ScreeningGateConfig:
     min_trades_per_day: float = 0.15
     max_trades_per_day: float = 30.0
     min_active_bucket_pct: float = 0.30
+    # Operator's explicit absolute minimum; when set (> 0) it replaces the
+    # window-relative minimum. None/0 means "auto" (relative to the window).
+    min_trades_override: int | None = None
+    # The economic floor reads Cribado PnL, which is approximate. It stays off
+    # unless a run opts in explicitly; financial targets belong to Replay.
+    economic_floor_enabled: bool = False
     economic_min_sample: int = 20
     min_profit_factor_floor: float = 0.85
     max_drawdown_pct_ceiling: float = 40.0
@@ -24,7 +30,8 @@ class ScreeningGateConfig:
                   self.max_drawdown_pct_ceiling)
         if (not all(isfinite(v) and v >= 0 for v in values)
                 or self.min_active_bucket_pct > 1
-                or self.min_trades_floor < 0 or self.economic_min_sample < 0):
+                or self.min_trades_floor < 0 or self.economic_min_sample < 0
+                or (self.min_trades_override is not None and self.min_trades_override < 0)):
             raise ValueError('invalid screening gate configuration')
 
 
@@ -53,14 +60,17 @@ def evaluate_screening(
     days = (window_end - window_start).days + 1
     if days < 1 or trade_count < 0:
         raise ValueError('invalid screening window or trade count')
-    low_sample = trade_count < config.economic_min_sample
+    low_sample = config.economic_floor_enabled and trade_count < config.economic_min_sample
     unavailable = entry_timestamps is None
 
     def result(tier=None, rule=None, observed=None, required=None):
         return ScreeningVerdict('rejected' if tier else 'candidate', tier, rule,
                                 observed, required, days, low_sample, unavailable)
 
-    minimum = max(config.min_trades_floor, ceil(config.min_trades_per_day * days))
+    if config.min_trades_override:
+        minimum = config.min_trades_override
+    else:
+        minimum = max(config.min_trades_floor, ceil(config.min_trades_per_day * days))
     maximum = floor(config.max_trades_per_day * days)
     if trade_count < minimum:
         return result('activity', 'min_trades', trade_count, minimum)
@@ -80,7 +90,7 @@ def evaluate_screening(
                 occupied.add(((timestamp - start) * buckets) // (end - start))
         if len(occupied) < required:
             return result('activity', 'active_buckets', len(occupied), required)
-    if not low_sample:
+    if config.economic_floor_enabled and not low_sample:
         # +inf is a legitimate profit factor (no losing trades); only NaN is unusable.
         if isnan(profit_factor) or profit_factor < config.min_profit_factor_floor:
             return result('economic', 'min_profit_factor', profit_factor, config.min_profit_factor_floor)

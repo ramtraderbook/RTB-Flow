@@ -192,7 +192,10 @@ def _summarize_metrics_for_feedback(metrics: dict[str, Any]) -> dict[str, Any]:
     """Extrae las métricas más relevantes para el feedback al LLM."""
     screening = metrics.get("screening_evidence")
     if isinstance(screening, dict):
-        safe_keys = ("eval_clean", "coverage_ppm", "entry_signal_count", "eligible")
+        safe_keys = (
+            "eval_clean", "coverage_ppm", "entry_signal_count", "eligible",
+            "activity_gate",
+        )
         return {key: screening[key] for key in safe_keys if key in screening}
     keys = [
         "total_trades", "total_pnl", "profit_factor", "win_rate",
@@ -910,6 +913,9 @@ class StrategyIterator:
             "max_consecutive_losses": _ff.max_consecutive_losses,
             "min_avg_trade_pnl": _ff.min_avg_trade_pnl,
             "max_stagnation_pct": _ff.max_stagnation_pct,
+            # Window-relative activity gate (non-financial). The operator's
+            # min_trades is authoritative when > 0; 0 means "auto".
+            "screening_gates": {"enabled": True, "min_trades": _ff.min_trades},
             "generated_strategies": [
                 {"name": strategy_name, "yaml": yaml_content_local}
             ],

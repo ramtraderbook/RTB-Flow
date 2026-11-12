@@ -803,6 +803,41 @@ Ejemplo: `min_payout: 1.5` exige que las estrategias ganen al menos 1.5× lo que
 
 ---
 
+## Gate de actividad del Cribado (relativo a la ventana)
+
+Una estrategia que sobrevive al Cribado es una **candidata**, nunca una aprobada: la
+aprobación sale del Replay Nautilus. Para ser candidata tiene que ser elegible
+(YAML válido, indicadores soportados, evaluación limpia, cobertura de cache) **y**
+pasar el gate de actividad. El gate solo lee datos no financieros —cantidad de
+señales de entrada, sus timestamps y la ventana del run—; el PnL/WR del Cribado
+sigue siendo diagnóstico y no decide ni ordena nada.
+
+Con `window_days` = días calendario inclusivos de `[date_from, date_to]`:
+
+| Regla | Fórmula | Default | 10 días | 300 días |
+|-------|---------|---------|---------|----------|
+| `min_trades` | `max(min_trades_floor, ceil(min_trades_per_day × window_days))` | piso 5, 0,15/día | 5 | 45 |
+| `max_trades` | `floor(max_trades_per_day × window_days)` | 30/día | 300 | 9.000 |
+| `active_buckets` | la ventana se parte en `min(10, window_days)` tramos iguales; debe haber entradas en `ceil(min_active_bucket_pct × tramos)` | 30% | 3 de 10 | 3 de 10 |
+
+- **El `min_trades` del operador manda.** Si el run trae `min_trades > 0` (campo de
+  fitness de AUTO, `fitness_targets.min_trades` en LLM), ese número reemplaza al
+  mínimo relativo. `0` significa "auto" (relativo a la ventana).
+- **Quién lo usa:** AUTO y LLM (incluido milestone) envían
+  `screening_gates: {enabled: true, min_trades: N}` en el `config_json` del worker.
+  MANUAL no lo envía y conserva su comportamiento permisivo.
+- **Rechazo auditable:** el motivo queda en `filter_failures` con el formato
+  `screening_activity_<regla>(observed=…,required=…,window_days=…)` y el veredicto
+  completo en `fitness_json.screening_evidence.activity_gate`. El siguiente prompt
+  del LLM recibe ese motivo.
+- **Falla cerrado:** si el gate no se puede evaluar (por ejemplo fechas inválidas),
+  la estrategia se rechaza con la regla `gate_unavailable`.
+- **Piso económico:** `backend/generator/screening_gates.py` implementa un piso
+  opcional (PF/DD con muestra mínima), **apagado por defecto y sin cablear**: usar
+  PnL del Cribado para filtrar contradice el contrato de screening. Los objetivos
+  financieros del operador (DD, PF, WR…) todavía **no** se aplican al resultado
+  del Replay en el flujo milestone; es trabajo pendiente.
+
 ## Position Sizing — Inyección desde `LLMRunConfig`
 
 El `StrategyIterator` SIEMPRE sobreescribe el `position_size` del YAML generado por el LLM con los

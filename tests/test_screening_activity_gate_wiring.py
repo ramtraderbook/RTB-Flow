@@ -1,0 +1,144 @@
+"""Activity gate wiring in the Cribado batch worker (AUTO + LLM share it)."""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import importlib
+import sys
+
+import pytest
+
+from backend.generator.llm_designer.iterator import _summarize_metrics_for_feedback
+
+WORKER = "backend_nautilus.generator.nautilus_batch_worker"
+
+
+@pytest.fixture(autouse=True)
+def worker():
+    # The dispatch tests assert the worker module is never imported into the
+    # main process (venv isolation), so do not leave it behind in sys.modules.
+    already_loaded = WORKER in sys.modules
+    module = importlib.import_module(WORKER)
+    yield module
+    if not already_loaded:
+        sys.modules.pop(WORKER, None)
+
+BASE = datetime(2026, 3, 1, tzinfo=timezone.utc)
+
+
+def _config(days=10, **gates):
+    end = (BASE + timedelta(days=days - 1)).date().isoformat()
+    config = {"date_from": "2026-03-01", "date_to": end}
+    if gates:
+        config["screening_gates"] = gates
+    return config
+
+
+def _metrics(day_offsets, **extra):
+    observations = [
+        {"side": "LONG", "timestamp_ms": int((BASE + timedelta(days=d, hours=1)).timestamp() * 1000)}
+        for d in day_offsets
+    ]
+    metrics = {
+        "eval_clean": True,
+        "result_class": "SCREENING",
+        "cache_stats": {"requested_dates": ["2026-03-01"], "validated_dates": ["2026-03-01"]},
+        "entry_signal_count": len(observations),
+        "entry_signal_observations": {"count": len(observations), "observations": observations},
+    }
+    metrics.update(extra)
+    return metrics
+
+
+def _build_activity_gate(config, metrics):
+    return sys.modules[WORKER]._build_activity_gate(config, metrics)
+
+
+def _judge(config, metrics):
+    result = SimpleNamespace(passes_filters=True, fitness_score=7.0, filter_failures=[])
+    sys.modules[WORKER]._apply_screening_authority(
+        result, metrics, _build_activity_gate(config, metrics)
+    )
+    return result
+
+
+def test_run_without_gates_keeps_previous_behavior():
+    # MANUAL (and any config persisted before this change) does not opt in.
+    config, metrics = _config(), _metrics([0])
+    assert _build_activity_gate(config, metrics) is None
+    result = _judge(config, metrics)
+    assert result.passes_filters is True
+    assert result.filter_failures == []
+    assert "activity_gate" not in result.screening_evidence
+
+
+def test_disabled_gates_keep_previous_behavior():
+    assert _build_activity_gate(_config(enabled=False), _metrics([0])) is None
+
+
+def test_single_signal_strategy_is_rejected():
+    result = _judge(_config(enabled=True), _metrics([0]))
+    assert result.passes_filters is False
+    assert result.fitness_score == 0.0
+    assert result.screening_evidence["eligible"] is False
+    assert result.filter_failures == [
+        "screening_activity_min_trades(observed=1,required=5,window_days=10)"
+    ]
+
+
+def test_spread_signals_make_a_candidate():
+    result = _judge(_config(enabled=True), _metrics([0, 1, 4, 4, 8]))
+    assert result.passes_filters is True
+    assert result.filter_failures == []
+    gate = result.screening_evidence["activity_gate"]
+    assert (gate["verdict"], gate["window_days"], gate["coverage_unavailable"]) == ("candidate", 10, False)
+
+
+def test_signals_bunched_in_one_day_are_rejected():
+    result = _judge(_config(enabled=True), _metrics([3, 3, 3, 3, 3]))
+    assert result.passes_filters is False
+    assert result.filter_failures == [
+        "screening_activity_active_buckets(observed=1,required=3,window_days=10)"
+    ]
+
+
+def test_operator_minimum_is_authoritative_and_zero_means_auto():
+    offsets = [i * 30 for i in range(10)]
+    assert _judge(_config(300, enabled=True, min_trades=10), _metrics(offsets)).passes_filters is True
+    auto = _judge(_config(300, enabled=True, min_trades=0), _metrics(offsets))
+    assert auto.filter_failures == [
+        "screening_activity_min_trades(observed=10,required=45,window_days=300)"
+    ]
+
+
+def test_financial_metrics_cannot_change_the_gate():
+    good = _metrics([0, 1, 4, 4, 8], profit_factor=9.0, max_drawdown_pct=-1.0, win_rate=90.0)
+    bad = _metrics([0, 1, 4, 4, 8], profit_factor=0.01, max_drawdown_pct=-99.0, win_rate=1.0)
+    config = _config(enabled=True)
+    assert _build_activity_gate(config, good) == _build_activity_gate(config, bad)
+    assert _judge(config, bad).passes_filters is True
+
+
+def test_unevaluable_gate_fails_closed():
+    config = _config(enabled=True)
+    config["date_from"] = "not-a-date"
+    result = _judge(config, _metrics([0, 1, 4, 4, 8]))
+    assert result.passes_filters is False
+    assert result.filter_failures == [
+        "screening_activity_gate_unavailable(observed=None,required=None,window_days=None)"
+    ]
+
+
+def test_ineligible_evidence_is_not_rescued_by_the_gate():
+    result = _judge(_config(enabled=True), _metrics([0, 1, 4, 4, 8], eval_clean=False))
+    assert result.passes_filters is False
+
+
+def test_llm_feedback_carries_the_gate_and_no_financial_metric():
+    result = _judge(_config(enabled=True), _metrics([0]))
+    summary = _summarize_metrics_for_feedback(
+        {"screening_evidence": result.screening_evidence, "profit_factor": 99.0, "win_rate": 88.0}
+    )
+    assert summary["activity_gate"]["rule"] == "min_trades"
+    assert (summary["activity_gate"]["observed"], summary["activity_gate"]["required"]) == (1, 5)
+    assert "profit_factor" not in summary and "win_rate" not in summary

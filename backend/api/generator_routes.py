@@ -1080,6 +1080,9 @@ async def start_run(body: RunBody) -> dict:
         "max_consecutive_losses": body.max_consecutive_losses,
         "min_avg_trade_pnl": body.min_avg_trade_pnl,
         "max_stagnation_pct": body.max_stagnation_pct,
+        # Window-relative activity gate (non-financial). The operator's
+        # min_trades is authoritative when > 0; 0 means "auto".
+        "screening_gates": {"enabled": True, "min_trades": body.min_trades},
         # SCREENING metadata — inviolable contract for any cache-backed dispatch.
         "result_class": "SCREENING",
         "cache_mode": "nautilus_native",
