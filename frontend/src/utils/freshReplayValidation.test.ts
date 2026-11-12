@@ -32,6 +32,7 @@ function installFetch(overrides: Record<string, any> = {}) {
     }
     if (u.includes('/api/nautilus/backtest/runs/fresh_1/status')) {
       statusPolls += 1
+      if (overrides.statusNotFound) return json({ detail: 'Run not found' }, false, 404)
       const sequence = overrides.statuses ?? ['done']
       return json({ status: sequence[Math.min(statusPolls - 1, sequence.length - 1)], error_msg: 'boom' })
     }
@@ -120,6 +121,26 @@ describe('validateWithFreshReplay', () => {
     installFetch({ promote: { ok: true, status: 200, json: async () => ({ ok: true }) } })
     const result = await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })
     expect(result.replayApproval).toBeNull()
+  })
+
+  it('stops immediately when the replay was cancelled', async () => {
+    const calls = installFetch({ statuses: ['cancelled'] })
+    const sleep = vi.fn(noSleep)
+    await expect(
+      validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep }),
+    ).rejects.toThrow(/cancelled/i)
+    expect(sleep).not.toHaveBeenCalled()
+    expect(calls.some((c) => c.url.endsWith('/promote'))).toBe(false)
+  })
+
+  it('stops after a few polls when the backend no longer knows the run', async () => {
+    // e.g. the backend restarted: its replay state lives in memory.
+    const calls = installFetch({ statusNotFound: true })
+    await expect(
+      validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep }),
+    ).rejects.toThrow(/no longer known/i)
+    expect(calls.filter((c) => c.url.includes('/status')).length).toBe(3)
+    expect(calls.some((c) => c.url.endsWith('/promote'))).toBe(false)
   })
 
   it('requires a run context', async () => {

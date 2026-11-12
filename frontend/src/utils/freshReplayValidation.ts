@@ -43,6 +43,12 @@ export type FreshReplayOptions = {
 export const DEFAULT_POLL_MS = 3000
 export const DEFAULT_MAX_WAIT_MS = 24 * 60 * 60 * 1000
 
+/** Consecutive 404s on the status endpoint before giving up on a run. */
+const MAX_NOT_FOUND_POLLS = 3
+
+/** A terminal polling outcome that must not be swallowed as a transient error. */
+class ReplayTerminalError extends Error {}
+
 function detailMessage(data: any, fallback: string): string {
   const detail = data && data.detail
   if (!detail) return fallback
@@ -113,12 +119,26 @@ export async function validateWithFreshReplay(
   onPhase?.('running', freshRunId)
   const maxPolls = Math.max(1, Math.ceil(maxWaitMs / pollMs))
   let finished = false
+  let notFoundStreak = 0
   for (let i = 0; i < maxPolls; i++) {
     let st: any = {}
     try {
       const stResp = await fetch(`/api/nautilus/backtest/runs/${freshRunId}/status`)
-      st = stResp.ok ? await stResp.json() : {}
-    } catch {
+      if (stResp.ok) {
+        st = await stResp.json()
+        notFoundStreak = 0
+      } else if (stResp.status === 404) {
+        // The backend keeps replay state in memory: after a restart (or once the
+        // run is evicted) it answers 404 forever. Do not wait hours for it.
+        notFoundStreak += 1
+        if (notFoundStreak >= MAX_NOT_FOUND_POLLS) {
+          throw new ReplayTerminalError(
+            `Fresh replay ${freshRunId} is no longer known to the backend (it may have restarted). Launch the validation again.`,
+          )
+        }
+      }
+    } catch (e) {
+      if (e instanceof ReplayTerminalError) throw e
       st = {} // transient fetch error — fall through to the inter-poll wait
     }
     if (st.status === 'done') {
@@ -127,6 +147,9 @@ export async function validateWithFreshReplay(
     }
     if (st.status === 'error') {
       throw new Error(`Fresh replay failed: ${st.error_msg || 'unknown error'}`)
+    }
+    if (st.status === 'cancelled') {
+      throw new Error(`Fresh replay ${freshRunId} was cancelled before finishing; nothing was recorded.`)
     }
     await sleep(pollMs)
   }

@@ -779,7 +779,8 @@ function LLMConfigSection() {
         Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
-        Cribado según la ventana (0,15 por día, piso 5). MIN WR, MIN AVG PNL y MIN PAYOUT en 0 = sin ese filtro.
+        Cribado según la ventana (0,15 por día, piso 5). MIN WR y MIN PAYOUT en 0 = sin ese filtro.
+        MIN AVG PNL en 0 no lo desactiva: exige que el trade promedio no pierda.
       </div>
       <div style={S.row}>
         <div style={S.col}>
