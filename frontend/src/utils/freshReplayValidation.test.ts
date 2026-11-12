@@ -21,6 +21,9 @@ function installFetch(overrides: Record<string, any> = {}) {
     const method = (opts && opts.method) || 'GET'
     calls.push({ url: u, method, body: opts && opts.body ? JSON.parse(opts.body) : null })
     const json = (data: any, ok = true, status = 200) => ({ ok, status, json: async () => data }) as any
+    if (u.endsWith('/api/generator/strategies/7/replay-approval-preflight')) {
+      return overrides.preflight ?? json({ ready: true })
+    }
     if (u.endsWith('/api/generator/runs/run_1')) {
       return json(overrides.run ?? { date_from: '2026-03-01', date_to: '2026-03-31', initial_capital: 1000, leverage: 3 })
     }
@@ -141,6 +144,22 @@ describe('validateWithFreshReplay', () => {
     ).rejects.toThrow(/no longer known/i)
     expect(calls.filter((c) => c.url.includes('/status')).length).toBe(3)
     expect(calls.some((c) => c.url.endsWith('/promote'))).toBe(false)
+  })
+
+  it('refuses to launch when the backend says approval cannot be evaluated', async () => {
+    const calls = installFetch({
+      preflight: { ok: true, status: 200, json: async () => ({ ready: false, reason: 'no_operator_filters' }) },
+    })
+    await expect(validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })).rejects.toThrow(
+      /stored no filters.*No Replay was launched/,
+    )
+    expect(calls.some((c) => c.url.endsWith('/api/nautilus/backtest/run'))).toBe(false)
+  })
+
+  it('does not block on a backend without the preflight endpoint', async () => {
+    installFetch({ preflight: { ok: false, status: 404, json: async () => ({}) } })
+    const result = await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })
+    expect(result.freshRunId).toBe('fresh_1')
   })
 
   it('requires a run context', async () => {

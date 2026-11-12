@@ -229,6 +229,7 @@ describe('PR3 promotion action (ResultsTable SCREENING rows)', () => {
 
   it('on promote click for SCREENING row: launches fresh nautilus (cache_mode none, no cache flags) + records promotion metadata', async () => {
     const mockFetch = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ready: true }) }) // replay-approval preflight (new first request: refuse before an hours-long Replay)
       .mockResolvedValueOnce({ ok: true, json: async () => ({ date_from: '2026-03-10', date_to: '2026-03-12', initial_capital: 1000, leverage: 5 }) }) // run detail
       .mockResolvedValueOnce({ ok: true, json: async () => ({ id: 42, yaml_content: 'name: foo\ndirection: LONG\n...' }) }) // strat detail
       .mockResolvedValueOnce({ ok: true, json: async () => ({ run_id: 'nautilus_val_999', status: 'running' }) }) // nautilus /run fresh

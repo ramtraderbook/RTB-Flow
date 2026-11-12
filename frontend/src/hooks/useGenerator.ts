@@ -94,7 +94,10 @@ export const DEFAULT_CONFIG = {
   min_win_rate: 0,
   max_consecutive_losses: 15,
   min_avg_trade_pnl: 0.0,
-  max_stagnation_pct: 30.0,
+  min_avg_trade_pnl_enabled: false,
+  // 100 = off. Stagnation counts equity observations without a new high,
+  // including partial closes; it is not elapsed time.
+  max_stagnation_pct: 100.0,
   notification_sound_enabled: getDefaultNotificationSoundEnabled(),
   seed: null as number | null,
   shuffle: true,
@@ -122,8 +125,10 @@ export const DEFAULT_CONFIG = {
     },
     // WR, average PnL and payout start OFF (0): since these filters now eliminate in
     // Cribado and decide the Replay approval, only what the operator turns on acts.
-    // min_avg_pnl 0 still requires a non-losing average trade, i.e. the same as PF >= 1.
-    fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, max_stagnation: 50.0, min_payout: 0 },
+    // Average PnL has an explicit switch: zero alone is still a breakeven floor.
+    // max_stagnation 100 = off: equity observations include partial closes,
+    // so any lower value can be stricter than it looks.
+    fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
     // Default elegido por el owner (2026-11-12): GPT 6.1 Sol. Se sirve por OpenCode Zen
     // (no hay proveedor OpenAI directo en backend/llm). El usuario puede cambiarlo en la UI.

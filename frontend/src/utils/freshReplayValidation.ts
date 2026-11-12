@@ -43,6 +43,12 @@ export type FreshReplayOptions = {
 export const DEFAULT_POLL_MS = 3000
 export const DEFAULT_MAX_WAIT_MS = 24 * 60 * 60 * 1000
 
+const PREFLIGHT_REASONS: Record<string, string> = {
+  no_operator_filters: 'its run stored no filters to apply',
+  no_date_window: 'its run has no date window',
+  invalid_operator_filters: 'the filters stored with its run are invalid',
+}
+
 /** Consecutive 404s on the status endpoint before giving up on a run. */
 const MAX_NOT_FOUND_POLLS = 3
 
@@ -68,6 +74,19 @@ export async function validateWithFreshReplay(
     throw new Error('No active run context for promotion (load a run first)')
   }
   onPhase?.('launching')
+
+  // 0. Cheap preflight: without the run's window or filters the approval would
+  //    fail closed only AFTER the hours-long Replay. Refuse to launch instead.
+  //    An older backend without this endpoint (non-OK answer) does not block.
+  const preflightResp = await fetch(`/api/generator/strategies/${strategyId}/replay-approval-preflight`)
+  if (preflightResp.ok) {
+    const preflight: any = await preflightResp.json().catch(() => ({}))
+    if (preflight && preflight.ready === false) {
+      throw new Error(
+        `This strategy cannot be approved by a Replay: ${PREFLIGHT_REASONS[preflight.reason] || preflight.reason || 'unknown reason'}. No Replay was launched.`,
+      )
+    }
+  }
 
   // 1. Run meta. The fresh replay MUST cover the window the strategy was screened
   //    on, or the server window gate (PROMOTION_WINDOW_MISMATCH) rejects it.

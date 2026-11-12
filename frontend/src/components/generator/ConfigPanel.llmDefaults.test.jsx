@@ -28,7 +28,12 @@ describe('LLM generator defaults', () => {
     const targets = DEFAULT_CONFIG.llm.fitness_targets
     expect(targets.min_win_rate).toBe(0)
     expect(targets.min_avg_pnl).toBe(0)
+    expect(targets.min_avg_pnl_enabled).toBe(false)
+    expect(buildLLMRunBody(DEFAULT_CONFIG).run_config.fitness_targets.min_avg_pnl_enabled).toBe(false)
     expect(targets.min_payout).toBe(0)
+    // Stagnation off too: one equity point per closed trade makes it far stricter than it reads.
+    expect(targets.max_stagnation).toBe(100)
+    expect(DEFAULT_CONFIG.max_stagnation_pct).toBe(100)
     // The ones that stay on by default.
     expect(targets.min_pf).toBe(1.0)
     expect(targets.max_dd).toBe(25.0)
@@ -42,9 +47,21 @@ describe('LLM generator defaults', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     for (const label of ['MIN WR %', 'MIN AVG PNL $', 'MIN PAYOUT']) {
-      const input = screen.getByText(label).parentElement.querySelector('input')
+      const input = screen.getByText(label).parentElement.querySelector('input[type="number"]')
       expect(input.value).toBe('0')
     }
+  })
+
+  it('requires an explicit action to enable the average PnL filter', () => {
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+    const toggle = screen.getByRole('checkbox', { name: 'Activar filtro de PnL promedio' })
+    const input = screen.getByText('MIN AVG PNL $').parentElement.querySelector('input[type="number"]')
+    expect(toggle).not.toBeChecked()
+    expect(input).toBeDisabled()
+    fireEvent.click(toggle)
+    expect(input).toBeEnabled()
+    expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.fitness_targets.min_avg_pnl_enabled).toBe(true)
   })
 
   it('never requests a dry run from the web', () => {

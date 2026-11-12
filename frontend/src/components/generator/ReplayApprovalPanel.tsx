@@ -1,12 +1,16 @@
-import { useState } from 'react'
+import { useSyncExternalStore } from 'react'
 import { formatNumber } from '../../utils/formatNumber'
 import { isInfMetric } from '../../utils/metricFormat'
 import {
-  validateWithFreshReplay,
   replayFilterLabel,
   type FreshReplayPhase,
   type ReplayApproval,
 } from '../../utils/freshReplayValidation'
+import {
+  getReplayValidationState,
+  startReplayValidation,
+  subscribeReplayValidation,
+} from '../../utils/replayValidationStore'
 
 const C = {
   ok: '#4ade80',
@@ -109,32 +113,24 @@ type Props = {
  * run's filters on faithful numbers. Shows where the strategy stands.
  */
 export default function ReplayApprovalPanel({ strategyId, runId, initialApproval, onValidated }: Props) {
-  const [approval, setApproval] = useState<ReplayApproval | null>(initialApproval ?? null)
-  const [phase, setPhase] = useState<FreshReplayPhase | null>(null)
-  const [freshRunId, setFreshRunId] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  // State lives outside React (keyed by strategy): the Replay can run for hours
+  // and this panel unmounts on every tab/iteration change. Coming back must show
+  // the run in progress, not an idle button that launches a second Replay.
+  const state = useSyncExternalStore(
+    subscribeReplayValidation,
+    () => getReplayValidationState(strategyId),
+  )
+  const approval = state.approval ?? initialApproval ?? null
+  const { phase, freshRunId, error } = state
 
   const canValidate = strategyId !== null && strategyId !== undefined && !!runId
   const busy = phase !== null
 
   const handleValidate = async () => {
     if (!canValidate || busy) return
-    setError(null)
-    try {
-      const result = await validateWithFreshReplay({
-        strategyId: strategyId as number | string,
-        runId: runId as string,
-        onPhase: (next, id) => {
-          setPhase(next)
-          if (id) setFreshRunId(id)
-        },
-      })
-      setApproval(result.replayApproval)
-      onValidated?.(result.replayApproval, result.freshRunId)
-    } catch (e: any) {
-      setError(e?.message || String(e))
-    } finally {
-      setPhase(null)
+    const result = await startReplayValidation(strategyId as number | string, runId as string)
+    if (!result.error && result.freshRunId) {
+      onValidated?.(result.approval, result.freshRunId)
     }
   }
 

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import ReplayApprovalPanel, { ReplayApprovalTable } from './ReplayApprovalPanel'
 import { validateWithFreshReplay } from '../../utils/freshReplayValidation'
+import { resetReplayValidations } from '../../utils/replayValidationStore'
 
 vi.mock('../../utils/freshReplayValidation', async (importOriginal) => {
   const actual: any = await importOriginal()
@@ -55,6 +56,7 @@ describe('ReplayApprovalPanel', () => {
   // Braces matter: a hook that RETURNS a function registers it as teardown.
   beforeEach(() => {
     vi.mocked(validateWithFreshReplay).mockReset()
+    resetReplayValidations()
   })
 
   it('explains that a Cribado candidate is not approved yet', () => {
@@ -103,5 +105,50 @@ describe('ReplayApprovalPanel', () => {
     render(<ReplayApprovalPanel strategyId={null} runId="run_1" />)
     expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeDisabled()
     expect(screen.getByText('Sin estrategia persistida para validar.')).toBeInTheDocument()
+  })
+})
+
+describe('ReplayApprovalPanel across unmounts', () => {
+  beforeEach(() => {
+    vi.mocked(validateWithFreshReplay).mockReset()
+    resetReplayValidations()
+  })
+
+  it('still shows the running Replay after remounting and never launches a second one', async () => {
+    let finish: (value: any) => void = () => {}
+    vi.mocked(validateWithFreshReplay).mockImplementation(async (options: any) => {
+      options.onPhase('running', 'fresh_1')
+      return new Promise((resolve) => { finish = resolve })
+    })
+
+    const first = render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Validar con Replay completo' }))
+    expect(await screen.findByRole('status')).toHaveTextContent(/run fresh_1/)
+
+    // The operator switches tab / selects another iteration and comes back.
+    first.unmount()
+    render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+
+    expect(screen.getByRole('status')).toHaveTextContent(/Replay en curso.*run fresh_1/)
+    const button = screen.getByRole('button', { name: 'Validar con Replay completo' })
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    expect(validateWithFreshReplay).toHaveBeenCalledTimes(1)
+
+    // The verdict that arrives while it was away is shown too.
+    finish({ freshRunId: 'fresh_1', replayApproval: APPROVED })
+    expect(await screen.findByText('APROBADA · Replay completo')).toBeInTheDocument()
+  })
+
+  it('keeps the verdict of another strategy separate', async () => {
+    vi.mocked(validateWithFreshReplay).mockResolvedValue({ freshRunId: 'fresh_1', replayApproval: REJECTED })
+    const first = render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Validar con Replay completo' }))
+    expect(await screen.findByText('RECHAZADA · Replay completo')).toBeInTheDocument()
+    first.unmount()
+
+    render(<ReplayApprovalPanel strategyId={8} runId="run_1" />)
+    expect(screen.queryByText('RECHAZADA · Replay completo')).not.toBeInTheDocument()
+    expect(screen.getByText(/candidata/)).toBeInTheDocument()
   })
 })

@@ -780,7 +780,9 @@ function LLMConfigSection() {
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
         Cribado según la ventana (0,15 por día, piso 5). MIN WR y MIN PAYOUT en 0 = sin ese filtro
-        (así vienen por defecto). MIN AVG PNL en 0 exige que el trade promedio no pierda, lo mismo que MIN PF ≥ 1.
+        (así vienen por defecto). MIN AVG PNL tiene un interruptor y arranca apagado; al activarlo, 0 exige un promedio no perdedor.
+        MAX STAG % en 100 = sin ese filtro (por defecto): mide observaciones de equity sin un nuevo máximo,
+        incluidos cierres parciales; no mide tiempo transcurrido.
       </div>
       <div style={S.row}>
         <div style={S.col}>
@@ -823,16 +825,20 @@ function LLMConfigSection() {
         <div style={S.col}>
           <div style={S.label}>MAX STAG %</div>
           <input type="number" step={5} min={0} max={100} style={S.input}
-            title="Porcentaje máximo del período de backtest donde la curva de equity está estancada (sin nuevos máximos). Evita estrategias que ganan en ráfagas pero pasan meses sin avanzar. Más bajo = más estricto. Recomendado: 20–40%."
-            value={llm.fitness_targets.max_stagnation ?? 30}
+            title="Porcentaje máximo de observaciones de equity sin nuevos máximos (incluye cierres parciales). No es tiempo transcurrido. 100 desactiva el filtro."
+            value={llm.fitness_targets.max_stagnation ?? 100}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, max_stagnation: +e.target.value } })} />
         </div>
       </div>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>MIN AVG PNL $</div>
+          <label><input type="checkbox" aria-label="Activar filtro de PnL promedio"
+            checked={llm.fitness_targets.min_avg_pnl_enabled !== false}
+            onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_avg_pnl_enabled: e.target.checked } })} /> Activar</label>
           <input type="number" step={0.1} style={S.input}
-            title="PnL promedio mínimo por trade en USD (ganancia neta promedio por operación). Filtra estrategias que son &quot;rentables&quot; pero con ganancias tan pequeñas que no cubren slippage real ni el esfuerzo. Ej: 0.5 = cada trade debe ganar en promedio al menos $0,50. Poner 0 para desactivar."
+            title="PnL promedio mínimo por trade en USD. Usá Activar para habilitar el filtro; 0 exige un promedio no perdedor, no lo desactiva."
+            disabled={llm.fitness_targets.min_avg_pnl_enabled === false}
             value={llm.fitness_targets.min_avg_pnl ?? 0}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_avg_pnl: +e.target.value } })} />
         </div>
@@ -1053,6 +1059,7 @@ export default function ConfigPanel() {
         min_win_rate: config.min_win_rate,
         max_consecutive_losses: config.max_consecutive_losses,
         min_avg_trade_pnl: config.min_avg_trade_pnl,
+        min_avg_trade_pnl_enabled: config.min_avg_trade_pnl_enabled,
         max_stagnation_pct: config.max_stagnation_pct,
         shuffle: config.shuffle,
         seed: config.seed || null,
@@ -1503,6 +1510,18 @@ export default function ConfigPanel() {
               <input type="number" step={5} style={S.input}
                 value={config.max_stagnation_pct}
                 onChange={(e) => setConfig({ max_stagnation_pct: +e.target.value })} />
+            </div>
+          </div>
+          <div style={S.row}>
+            <div style={S.col}>
+              <label><input type="checkbox" aria-label="Activar filtro de PnL promedio AUTO"
+                checked={config.min_avg_trade_pnl_enabled !== false}
+                onChange={(e) => setConfig({ min_avg_trade_pnl_enabled: e.target.checked })} /> MIN AVG PNL $</label>
+              <input type="number" step={0.1} style={S.input}
+                aria-label="PnL promedio mínimo AUTO"
+                disabled={config.min_avg_trade_pnl_enabled === false}
+                value={config.min_avg_trade_pnl}
+                onChange={(e) => setConfig({ min_avg_trade_pnl: +e.target.value })} />
             </div>
           </div>
           <div style={S.row}>

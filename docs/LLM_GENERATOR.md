@@ -1357,3 +1357,11 @@ cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
 | `backend/signals/semantic_validator.py` | Reglas R01-R08 standalone |
 | `backend/generator/llm_designer/indicator_catalog.py` | Convierte registry runtime → formato para el prompt |
 | `backend/generator/llm_designer/prompt_builder.py` | Construye el prompt con catálogo filtrado |
+
+### Optional average-PnL filter and Replay readiness
+
+- The web defaults to WR and payout thresholds of `0` (off). Average PnL has an explicit **Activar** switch, off by default in AUTO and LLM; a numeric `0` alone is a breakeven floor, not an opt-out.
+- LLM requests store `fitness_targets.min_avg_pnl_enabled`; AUTO requests store `min_avg_trade_pnl_enabled`. Explicit `false` skips only that filter in Cribado and full-Replay approval. Omitted fields preserve legacy behavior (enabled). Other filters, including PF/DD, still apply.
+- Web stagnation defaults to `100` (off). It counts equity observations without a new high, including partial-close snapshots; it does not measure elapsed time.
+- Before launching full Replay, the web calls `GET /api/generator/strategies/{id}/replay-approval-preflight`. Missing date windows or operator filters refuse the launch before paying for Replay. The final promotion endpoint still validates immutable run evidence; preflight grants no approval.
+- LLM Replay progress/verdict survives tab and iteration changes for this page lifetime, with in-flight deduplication by strategy ID. Reload/restart recovery is still not implemented. AUTO persistence/deduplication and persistent verdict display remain follow-up work.
