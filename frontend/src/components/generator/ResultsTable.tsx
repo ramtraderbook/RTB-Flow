@@ -4,6 +4,7 @@ import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
 import { validateWithFreshReplay, failedReplayFilters } from '../../utils/freshReplayValidation'
 import DetailPanel from './DetailPanel'
+import CandidateDetailPanel from './CandidateDetailPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Utilidades de formato ─────────────────────────────────────────────────────
@@ -193,6 +194,7 @@ export default function ResultsTable() {
   const [confirmSaveId, setConfirmSaveId] = useState(null)
 
   // Trades panel modal
+  const [candidateDetailId, setCandidateDetailId] = useState<any>(null)
   const [tradesPanel, setTradesPanel] = useState(null) // { id, name }
 
   // Detail panel state
@@ -516,6 +518,7 @@ export default function ResultsTable() {
             </thead>
             <tbody>
               {sorted.map((s, idx) => {
+                const showCandidate = runType === 'milestone' && s.id != null && candidateDetailId === s.id
                 const isExpanded = expandedId === (s.id ?? idx)
                 const rowId = s.id ?? idx
                 const partialEval = isEvalNotClean(s)
@@ -693,6 +696,17 @@ export default function ResultsTable() {
                            : confirmSaveId === s.id ? 'Confirmar'
                            : 'Save'}
                        </button>}
+                       {runType === 'milestone' && s.id != null && (
+                         <button
+                           style={S.btn('#22c55e')}
+                           aria-label={`Detalle de ${s.strategy_name}`}
+                           aria-expanded={candidateDetailId === s.id}
+                           onClick={() => setCandidateDetailId(candidateDetailId === s.id ? null : s.id)}
+                           title="Detalle de la candidata: Replay completo (aprobación) y Guardar con los gates del servidor"
+                         >
+                           Detalle
+                         </button>
+                       )}
                        <button
                          style={S.btn('#a78bfa')}
                          onClick={() => setTradesPanel({ id: s.id, name: s.strategy_name })}
@@ -733,6 +747,15 @@ export default function ResultsTable() {
                             Error al cargar el detalle
                           </div>
                         )}
+                      </td>
+                    </tr>
+                  ),
+
+                  // Milestone candidates: full-window Replay approval + Save (S14, JD-A-101).
+                  showCandidate && (
+                    <tr key={`cand-${rowId}`}>
+                      <td colSpan={COLUMNS.length} style={{ padding: '4px 0 8px 0', border: 'none' }}>
+                        <CandidateDetailPanel strategyId={s.id} />
                       </td>
                     </tr>
                   ),
