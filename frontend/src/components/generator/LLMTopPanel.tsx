@@ -1,3 +1,6 @@
+import { useState } from 'react'
+import CandidateDetailPanel from './CandidateDetailPanel'
+import { useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor } from '../../utils/metricFormat'
 
@@ -78,6 +81,8 @@ const fitnessColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >=
 // ── Component ──────────────────────────────────────────────────────────────────
 
 export default function LLMTopPanel({ topResults, onSelectIteration }: { topResults?: any[]; onSelectIteration?: any }) {
+  const [selected, setSelected] = useState<number | string | null>(null)
+  const isMilestone = useGeneratorStore((s) => s.runType === 'milestone')
   if (!topResults || topResults.length === 0) {
     return (
       <div style={S.wrap}>
@@ -101,7 +106,6 @@ export default function LLMTopPanel({ topResults, onSelectIteration }: { topResu
           <div
             key={iter.id || idx}
             style={cardStyle}
-            onClick={() => onSelectIteration && onSelectIteration(iter)}
             onMouseEnter={(e) => {
               e.currentTarget.style.borderColor = '#3b82f6'
               e.currentTarget.style.background = '#162035'
@@ -111,6 +115,12 @@ export default function LLMTopPanel({ topResults, onSelectIteration }: { topResu
               e.currentTarget.style.background = '#111827'
             }}
           >
+            <button type="button" onClick={() => {
+              if (isMilestone && iter.strategy_id != null) setSelected((previous) => previous === iter.strategy_id ? null : iter.strategy_id)
+              else onSelectIteration?.(iter)
+            }} aria-expanded={iter.strategy_id != null && selected === iter.strategy_id}>
+              Detalle {iter.strategy_name || 'candidata'}
+            </button>
             <div style={S.rank(rankColor)}>#{idx + 1}</div>
             <div style={S.name} title={iter.strategy_name}>
               {iter.strategy_name || '—'}
@@ -134,6 +144,7 @@ export default function LLMTopPanel({ topResults, onSelectIteration }: { topResu
                 <div style={S.metricVal('#f87171')}>{fmt(m.max_drawdown_pct, 1)}%</div>
               </div>
             </div>
+            {isMilestone && iter.strategy_id != null && selected === iter.strategy_id && <CandidateDetailPanel key={String(iter.strategy_id)} strategyId={iter.strategy_id} />}
           </div>
         )
       })}

@@ -1,0 +1,60 @@
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useGeneratorStore } from '../../hooks/useGenerator'
+import { getReplayValidationState, subscribeReplayValidation } from '../../utils/replayValidationStore'
+import LLMReasoningPanel from './LLMReasoningPanel'
+import ReplayApprovalPanel from './ReplayApprovalPanel'
+
+/** Load the persisted strategy, never the currently selected run's config. */
+export default function CandidateDetailPanel({ strategyId, showDetails = true }: { strategyId: number | string; showDetails?: boolean }) {
+  const [detail, setDetail] = useState<any>(null)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const saveLock = useRef(false)
+  const saveStrategy = useGeneratorStore((s) => s.saveStrategy)
+  const replay = useSyncExternalStore(subscribeReplayValidation, () => getReplayValidationState(strategyId))
+
+  useEffect(() => {
+    let current = true
+    setDetail(null)
+    setError('')
+    fetch(`/api/generator/strategies/${strategyId}`)
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        return response.json()
+      })
+      .then((data) => { if (current) setDetail(data) })
+      .catch(() => { if (current) setError('Detalle de estrategia no disponible.') })
+    return () => { current = false }
+  }, [strategyId])
+
+  if (error) return <div role="alert">{error}</div>
+  if (!detail) return <div role="status">Cargando detalle…</div>
+  const object = (value: any): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const fitness = object(detail.fitness_json)
+  const metrics = { ...fitness, ...object(detail.metrics), ...object(fitness.metrics) }
+  const approval = replay.approval ?? fitness.replay_approval
+  const rejected = approval?.verdict === 'REJECTED'
+  const validIdentity = String(detail.id) === String(strategyId) && !!detail.run_id
+  const handleSave = async () => {
+    if (!validIdentity || rejected || replay.phase || saveLock.current) return
+    saveLock.current = true
+    setSaving(true)
+    try { await saveStrategy(strategyId, detail.strategy_name) } finally { saveLock.current = false; setSaving(false) }
+  }
+  return (
+    <div>
+      {!validIdentity && <div role="alert">Identidad o run de la estrategia no disponible.</div>}
+      <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
+      <button type="button" onClick={handleSave} disabled={!validIdentity || rejected || !!replay.phase || saving}>Guardar estrategia</button>
+      {rejected && <div>Replay rechazado: no se puede guardar.</div>}
+      {showDetails && <>
+        <div>Métricas del Cribado aproximadas; no constituyen aprobación financiera.</div>
+        <LLMReasoningPanel iteration={{ ...detail, strategy_id: undefined, metrics,
+          initial_capital: detail.initial_capital ?? metrics.initial_capital,
+          equity_curve_json: Array.isArray(detail.equity_curve_json) ? detail.equity_curve_json : metrics.equity_curve ?? [],
+          exit_reasons_json: detail.exit_reasons_json ?? detail.exit_breakdown ?? metrics.exit_reasons_summary,
+        }} />
+      </>}
+    </div>
+  )
+}

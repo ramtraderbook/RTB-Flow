@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import ReplayApprovalPanel from './ReplayApprovalPanel'
+import CandidateDetailPanel from './CandidateDetailPanel'
 import {
   AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine,
@@ -184,18 +184,18 @@ function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   return (
     <div style={S.reasonRow}>
       {entries.map(([reason, stats]) => {
-        const count = stats?.count || 0
-        const winRate = stats?.win_rate || 0
-        const totalPnl = stats?.total_pnl || 0
-        const barWidth = (count / maxCount) * 100
+        const count = stats?.count ?? null
+        const winRate = stats?.win_rate ?? null
+        const totalPnl = stats?.total_pnl ?? null
+        const barWidth = ((count ?? 0) / maxCount) * 100
         const label = reason.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
         return (
           <div key={reason}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
               <span style={{ color: '#9ca3af', fontSize: 10 }}>{label}</span>
               <div style={{ display: 'flex', gap: 10, fontSize: 10 }}>
-                <span style={{ color: '#6b7280' }}>{count} trades</span>
-                <span style={{ color: wrColor(winRate) }}>WR {fmt(winRate, 1)}%</span>
+                <span style={{ color: '#6b7280' }}>{count ?? '—'} trades</span>
+                <span style={{ color: wrColor(winRate) }}>WR {fmtPct(winRate)}</span>
                 <span style={{ color: pnlColor(totalPnl) }}>PnL {fmt(totalPnl)}</span>
               </div>
             </div>
@@ -209,7 +209,7 @@ function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   )
 }
 
-function EquityCurvePanel({ equityCurve, initialCapital = 1000 }: { equityCurve?: any[]; initialCapital?: any }) {
+function EquityCurvePanel({ equityCurve, initialCapital }: { equityCurve?: any[]; initialCapital?: any }) {
   const data = useMemo(() => {
     if (!equityCurve || equityCurve.length === 0) return []
     const step = Math.max(1, Math.floor(equityCurve.length / 300))
@@ -231,7 +231,7 @@ function EquityCurvePanel({ equityCurve, initialCapital = 1000 }: { equityCurve?
   const yMin = Math.floor(minEq - padding)
   const yMax = Math.ceil(maxEq + padding)
   const lastEquity = data[data.length - 1]?.equity
-  const equityColor = (lastEquity || 0) >= initialCapital ? '#4ade80' : '#f87171'
+  const equityColor = initialCapital == null ? '#94a3b8' : lastEquity >= initialCapital ? '#4ade80' : '#f87171'
 
   return (
     <ResponsiveContainer width="100%" height={180}>
@@ -251,7 +251,7 @@ function EquityCurvePanel({ equityCurve, initialCapital = 1000 }: { equityCurve?
           tickFormatter={(v) => `$${formatNumber(v, 0)}`}
           width={52}
         />
-        <ReferenceLine y={initialCapital} stroke="#374151" strokeDasharray="3 3" />
+        {initialCapital != null && <ReferenceLine y={initialCapital} stroke="#374151" strokeDasharray="3 3" />}
         <Tooltip content={<ChartTooltip />} />
         <Area
           type="monotone"
@@ -299,12 +299,12 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
     max_drawdown_pct: iteration.max_drawdown_pct ?? breakdown.max_drawdown_pct ?? null,
     total_trades: iteration.total_trades ?? breakdown.total_trades ?? null,
     net_profit: iteration.net_profit ?? breakdown.net_profit ?? breakdown.total_pnl_usd ?? null,
-    avg_trade_pnl: breakdown.avg_trade_pnl ?? null,
-    ret_dd_ratio: breakdown.ret_dd_ratio ?? null,
-    stagnation_pct: breakdown.stagnation_pct ?? null,
-    max_consecutive_losses: breakdown.max_consecutive_losses ?? null,
-    payout_ratio: breakdown.payout_ratio ?? null,
-    avg_duration_minutes: breakdown.avg_duration_minutes ?? null,
+    avg_trade_pnl: iteration.avg_trade_pnl ?? breakdown.avg_trade_pnl ?? null,
+    ret_dd_ratio: iteration.ret_dd_ratio ?? breakdown.ret_dd_ratio ?? null,
+    stagnation_pct: iteration.stagnation_pct ?? breakdown.stagnation_pct ?? null,
+    max_consecutive_losses: iteration.max_consecutive_losses ?? breakdown.max_consecutive_losses ?? null,
+    payout_ratio: iteration.payout_ratio ?? breakdown.payout_ratio ?? null,
+    avg_duration_minutes: iteration.avg_duration_minutes ?? breakdown.avg_duration_minutes ?? null,
     period_days: breakdown.period_days ?? null,
     fitness_score: iteration.fitness_score ?? breakdown.fitness_score ?? null,
     backtest_mode: breakdown.backtest_mode ?? null,
@@ -331,12 +331,7 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
       </div>
 
       {activeTab === 'overview' && iteration.strategy_id && (iteration.outcome === 'pass' || iteration.passes_filters === 1) && (
-        <ReplayApprovalPanel
-          key={iteration.strategy_id}
-          strategyId={iteration.strategy_id}
-          runId={iteration.run_id}
-          initialApproval={iteration.fitness_json?.replay_approval ?? null}
-        />
+        <CandidateDetailPanel key={iteration.strategy_id} strategyId={iteration.strategy_id} showDetails={false} />
       )}
 
       {activeTab === 'overview' && (
@@ -361,7 +356,7 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
 
           <div style={S.section}>
             <SectionHeader title="Equity Curve" />
-            <EquityCurvePanel equityCurve={equityCurve} initialCapital={1000} />
+            <EquityCurvePanel equityCurve={equityCurve} initialCapital={iteration.initial_capital ?? null} />
           </div>
 
           <div style={S.section}>

@@ -684,7 +684,10 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     try {
       const res = await fetch(`${API}/strategies/${strategyId}/save`, { method: 'POST' })
       const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'No se pudo guardar')
+      if (!res.ok) {
+        const detail = data.detail
+        throw new Error(typeof detail === 'string' ? detail : detail?.message || detail?.error || 'No se pudo guardar')
+      }
       get().showToast(`Guardado en produccion: ${data.path}`, 'success')
     } catch (err: any) {
       get().showToast(err.message, 'error')
