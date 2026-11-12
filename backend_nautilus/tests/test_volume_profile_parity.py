@@ -226,26 +226,22 @@ def test_5source_seed_correct() -> None:
     assert calc._kline_calcs["6M"].get_current(), "6M profile empty after seed"
     assert calc._kline_calcs["1Y"].get_current(), "1Y profile empty after seed"
 
-    # Trade-based: 4h, 1D, 1W profiles must be non-empty after seed_from_klines
-    vp_4h = calc._trade_calcs["4h"].compute()
-    assert vp_4h, "4h profile empty after seed_trade_based"
-    vp_1d = calc._trade_calcs["1D"].compute()
-    assert vp_1d, "1D profile empty after seed_trade_based"
-    vp_1w = calc._trade_calcs["1W"].compute()
-    assert vp_1w, "1W profile empty after seed_trade_based"
+    # Trade-based (issue #270): seeded with the CURRENT calendar bar only.
+    # REAL_DAY_MS is 00:00 UTC, so the 4h and 1D bars begin at the replay start
+    # (empty seed) and 1W holds the closed 1m klines since Monday 00:00.
+    from backend_nautilus.data.klines import load_klines_1m_df
+    from backend_nautilus.indicators.general.volume_profile_history import bar_start_ms, current_bar_klines
 
-    # Master for comparison (same seed R1)
+    assert calc._trade_calcs["4h"].compute() == {}, "4h bar starts at the replay start"
+    assert calc._trade_calcs["1D"].compute() == {}, "1D bar starts at the replay start"
+    expected = current_bar_klines(load_klines_1m_df(_KLINES_DATA_DIR, replay_start_ms, force_full=True), replay_start_ms)
+    for tf in ("4h", "1D", "1W"):
+        assert calc._bar_starts[tf] == bar_start_ms(tf, replay_start_ms), tf
     master = VolumeProfileCalculator()
     _seed_master(master, k1d, k1h, k5m)
-
-    # VPOC/VAH/VAL byte-exact between master and actor post-seed (no trades yet)
-    for tf in ("4h", "1D", "1W"):
-        m_vp = master._trade_calcs[tf].compute()
-        a_vp = calc._trade_calcs[tf].compute()
-        if m_vp and a_vp:
-            assert m_vp["vpoc"] == a_vp["vpoc"], f"{tf} VPOC mismatch: master={m_vp['vpoc']}, actor={a_vp['vpoc']}"
-            assert m_vp["vah"] == a_vp["vah"], f"{tf} VAH mismatch"
-            assert m_vp["val"] == a_vp["val"], f"{tf} VAL mismatch"
+    master.seed_current_bar("1W", bar_start_ms("1W", replay_start_ms), expected["1W"])
+    m_vp, a_vp = master._trade_calcs["1W"].compute(), calc._trade_calcs["1W"].compute()
+    assert (m_vp.get("vpoc"), m_vp.get("vah"), m_vp.get("val")) == (a_vp.get("vpoc"), a_vp.get("vah"), a_vp.get("val"))
 
     for tf in ("1M", "6M", "1Y"):
         m_vp = master._kline_calcs[tf].get_current()

@@ -964,7 +964,8 @@ def _date_range_ms(date_from: str, date_to: str) -> list[tuple[str, int]]:
 
 
 def _filter_catalog_day_boundary(
-    items: list, end_ns: int, is_last_day: bool, *, keep_final_day_boundary: bool = True
+    items: list, end_ns: int, is_last_day: bool, *, keep_final_day_boundary: bool = True,
+    use_init_timestamp: bool = False,
 ) -> list:
     """G2 fix: make a day-boundary tick/bar belong to exactly ONE day.
 
@@ -978,11 +979,11 @@ def _filter_catalog_day_boundary(
     instant as the `start` of day N+1's query — and would otherwise be
     delivered TWICE, once per adjacent day's per-day loop iteration.
 
-    Excluding `ts_event == end_ns` here means it is picked up by the NEXT
-    day's query instead (whose `start` is inclusive of that same instant) —
-    so nothing is duplicated AND nothing is lost, except on the final day of
-    the requested range, which has no following query: its true closing item
-    must stay in this list or it would be permanently dropped.
+    The catalog queries by ts_init. Bars must use `use_init_timestamp=True`:
+    a close-1ns bar belongs to the preceding query, whereas an older bar
+    with ts_init equal to close is picked up by the next inclusive query.
+    Ticks use ts_event. On the final day a true closing bar at end_ns is
+    retained because there is no next query.
 
     FIX E — the final-day exemption is TYPE-AWARE, not type-blind: a `Bar` at
     `end_ns` is a true closing bar (period_start + duration_ms lands exactly
@@ -996,7 +997,11 @@ def _filter_catalog_day_boundary(
     """
     if is_last_day and keep_final_day_boundary:
         return items
-    return [item for item in items if int(item.ts_event) < end_ns]
+    # Catalog queries use ts_init. Bars must be partitioned on the same
+    # clock: old bars close at end_ns, newer bars dispatch at end_ns - 1.
+    # Trade ticks remain partitioned by their exchange event timestamp.
+    return [item for item in items
+            if int(item.ts_init if use_init_timestamp else item.ts_event) < end_ns]
 
 
 def _run_day_chunked_by_subwindow(
@@ -3312,7 +3317,7 @@ def main() -> None:
             ticks = _filter_catalog_day_boundary(
                 ticks, end_ns, is_last_day, keep_final_day_boundary=False
             )
-            bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
+            bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True)
 
             if not ticks and not bars:
                 print(f"  [{day_str}] No data in catalog. Run:")

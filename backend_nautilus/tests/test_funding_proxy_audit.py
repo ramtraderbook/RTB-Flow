@@ -26,7 +26,7 @@ def run_audit(tmp_path, rows, klines=(), args=(), unrelated=False):
         (directory / '2000-01-01.parquet').write_bytes(b'bad parquet')
     files = [source, *directory.iterdir()]
     before = {p: p.read_bytes() for p in files}
-    result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--funding-json', str(source), '--klines-dir', str(directory), *args], text=True, encoding="utf-8", capture_output=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+    result = subprocess.run([sys.executable, '-B', str(SCRIPT), '--funding-json', str(source), '--klines-dir', str(directory), *args], text=True, encoding="utf-8", capture_output=True, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONIOENCODING': 'utf-8'})
     assert before == {p: p.read_bytes() for p in files}
     return result
 

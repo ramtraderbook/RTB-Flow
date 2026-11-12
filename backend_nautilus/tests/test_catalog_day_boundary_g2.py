@@ -137,7 +137,7 @@ def test_g2_no_duplication_no_loss_across_boundaries(tmp_path):
         # boundary item (it belongs to the day AFTER --to), bars do (true
         # closing bar).
         ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day, keep_final_day_boundary=False)
-        bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
+        bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True)
 
         delivered_tick_events.extend(int(t.ts_event) for t in ticks)
         delivered_bar_events.extend((str(b.bar_type), int(b.ts_event)) for b in bars)
@@ -185,7 +185,7 @@ def test_g2_final_day_closing_bar_not_dropped(tmp_path):
     bars = catalog.bars(instrument_ids=[instrument_id], start=start_ns, end=end_ns)
 
     filtered_ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day, keep_final_day_boundary=False)
-    filtered_bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
+    filtered_bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True)
 
     # Day3's 1D bar closes exactly at end_ns (day3_start + 1 day).
     day3_1d_bars = [b for b in all_bars if "-1-DAY-" in str(b.bar_type) and int(b.ts_event) == end_ns]

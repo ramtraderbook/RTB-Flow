@@ -484,7 +484,10 @@ class OrderFlowModule(BaseIndicatorModule):
         # (delta_accum_24bars_{tf} ya usa el historial corregido)
         close_price = data.get("close") or data.get("vwap") or 0.0
         _t0 = time.perf_counter()
-        self._update_period_indicators(timeframe, current_price=float(close_price))
+        # period_start y TIMEFRAMES están en ms y segundos respectivamente.
+        # El cierre avanza aunque no haya llegado otro trade.
+        close_ts_s = (period_start + TIMEFRAMES[timeframe] * 1000) / 1000.0 if period_start else None
+        self._update_period_indicators(timeframe, current_price=float(close_price), now_ts_s=close_ts_s)
         _mark("_update_period_indicators", _t0)
 
         # Actualizar niveles de referencia para level_rejection con los datos más frescos
@@ -578,6 +581,13 @@ class OrderFlowModule(BaseIndicatorModule):
         for tf in FOOTPRINT_LIVE_TFS:
             self._update_footprint_live_indicators(tf)
 
+        # Expirar cascadas también cuando avanzan trades sin liquidaciones.
+        # Sin feed de liquidaciones en backtest se conserva el contrato None.
+        if self.liquidations._last_event_ts_s and self._last_trade_ts_s:
+            cascade = self.liquidations.detect_cascade(self._last_trade_ts_s)
+            for name in ("active", "direction", "volume", "count"):
+                self._set(f"liq_cascade_{name}", cascade[name])
+
         # Sweep (usa timestamp del exchange para sweep_detected activo/expirado)
         now_ts_ms = self._last_trade_ts_s * 1000 if self._last_trade_ts_s > 0 else None
         sweep_indicators = self.sweep.get_all_indicators(now_ts_ms=now_ts_ms)
@@ -640,7 +650,8 @@ class OrderFlowModule(BaseIndicatorModule):
         if vwap and vwap > 0:
             self.level_rejection.set_vwap(float(vwap))
 
-    def _update_period_indicators(self, timeframe: str, current_price: float = 0.0) -> None:
+    def _update_period_indicators(self, timeframe: str, current_price: float = 0.0,
+                                  now_ts_s: float | None = None) -> None:
         """Actualiza indicadores al cerrar un periodo."""
         need_delta = self._needs_any("delta_") or self._needs_exact("delta_cumulative_session")
         need_cvd = self._needs_any("cvd_")
@@ -745,7 +756,7 @@ class OrderFlowModule(BaseIndicatorModule):
 
         # Liquidaciones
         if need_liquidations:
-            liq_indicators = self.liquidations.get_all_indicators()
+            liq_indicators = self.liquidations.get_all_indicators(now_ts_s=now_ts_s if now_ts_s is not None else (self._last_trade_ts_s or None))
             for k, v in liq_indicators.items():
                 # En backtest vectorizado sin datos de liquidaciones grabados,
                 # el forceOrder stream no está disponible. Los liq_* deben quedar

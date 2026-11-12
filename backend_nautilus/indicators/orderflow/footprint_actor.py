@@ -47,7 +47,9 @@ from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.indicators.orderflow.footprint import FootprintCalculator, TIMEFRAMES
+from backend_nautilus.data.klines import load_klines_1m_df
+from backend_nautilus.indicators.orderflow.footprint import TICK_SIZE, FootprintCalculator, TIMEFRAMES
+from backend_nautilus.indicators.orderflow.footprint_history import seed_footprint_naked
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -128,7 +130,7 @@ class FootprintActor(Actor):
     Klines seed:
     - Loads 1m klines from parquet for the active period of each TF.
     - Maps 'taker_buy_volume' → 'taker_buy_base_vol' (footprint.py API).
-    - Only klines with open_time within [period_start_ms, replay_start_ms) are used.
+    - Only klines within the active period that closed by replay_start_ms are used.
     """
 
     def __init__(
@@ -158,7 +160,7 @@ class FootprintActor(Actor):
     # ------------------------------------------------------------------
 
     def _load_klines_1m_in_range(self, start_ms: int, end_ms: int) -> list[dict]:
-        """Load 1m klines with open_time in [start_ms, end_ms) from parquet files.
+        """Load 1m klines opened at or after start_ms and closed by end_ms.
 
         Maps 'taker_buy_volume' → 'taker_buy_base_vol' for FootprintCalculator.
         """
@@ -171,8 +173,8 @@ class FootprintActor(Actor):
             try:
                 df = pd.read_parquet(fpath)
                 df["open_time"] = df["open_time"].astype("int64")
-                # Quick filter: keep rows in [start_ms, end_ms)
-                mask = (df["open_time"] >= start_ms) & (df["open_time"] < end_ms)
+                # Exclude the forming minute, even for non-aligned replay starts.
+                mask = (df["open_time"] >= start_ms) & (df["open_time"] + 60_000 <= end_ms)
                 subset = df[mask]
                 if not subset.empty:
                     frames.append(subset)
@@ -205,6 +207,14 @@ class FootprintActor(Actor):
         if self._replay_start_ms <= 0:
             return
         ts_ms = self._replay_start_ms
+        # Naked VPOC history from closed 1m klines strictly before the start
+        # (was empty at every chunk start). Same cache key as VolumeProfileActor.
+        df_1m = load_klines_1m_df(self._data_dir, ts_ms, symbol=self._symbol, force_full=True)
+        counts = seed_footprint_naked(
+            self._calc.naked_vpoc_tracker, df_1m, ts_ms,
+            timeframes={tf: TIMEFRAMES[tf] for tf in _ALL_TFS}, tick=TICK_SIZE,
+        )
+        logger.info("FootprintActor: seeded naked VPOCs %s", counts)
         for tf in _ALL_TFS:
             period_start = _period_start_ms(ts_ms, tf)
             if period_start >= ts_ms:

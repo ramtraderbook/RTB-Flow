@@ -1114,7 +1114,7 @@ class TestSeedBoundedToResetHorizon:
 
         Previous-week bars: 2026-03-10 (Tuesday) 00:00-00:04, delta +0.4/bar.
         Current-week bars: 2026-03-16 (Monday, the horizon) 00:00-00:04,
-        delta +0.1/bar. replay_start = 2026-03-16 00:10 UTC (still Monday).
+        delta +0.1/bar. replay_start = 2026-03-16 01:00 UTC (closed 1h).
         """
         klines_dir = tmp_path / "btcusdt" / "klines_1m"
         klines_dir.mkdir(parents=True)
@@ -1146,7 +1146,7 @@ class TestSeedBoundedToResetHorizon:
         _make_df(prev_week_open_ms, 0.7).to_parquet(klines_dir / "2026-03-10.parquet", index=False)
         _make_df(cur_week_open_ms, 0.55).to_parquet(klines_dir / "2026-03-16.parquet", index=False)
 
-        replay_start_ms = cur_week_open_ms + n * 60_000 + 5 * 60_000  # 00:10 UTC, still Monday
+        replay_start_ms = cur_week_open_ms + 60 * 60_000  # 01:00 UTC
 
         actor, registry, clock = _make_actor(
             data_dir=str(tmp_path),
@@ -1178,7 +1178,7 @@ class TestSeedBoundedToResetHorizon:
 
         Previous-quarter bars: 2026-03-15 (Q1) 00:00-00:04, delta +0.4/bar.
         Current-quarter bars: 2026-04-01 (Q2 start) 00:00-00:04, delta +0.1/bar.
-        replay_start = 2026-04-01 00:10 UTC (still Q2).
+        replay_start = 2026-04-01 04:00 UTC (closed 4h).
         """
         klines_dir = tmp_path / "btcusdt" / "klines_1m"
         klines_dir.mkdir(parents=True)
@@ -1210,7 +1210,7 @@ class TestSeedBoundedToResetHorizon:
         _make_df(prev_q_open_ms, 0.7).to_parquet(klines_dir / "2026-03-15.parquet", index=False)
         _make_df(cur_q_open_ms, 0.55).to_parquet(klines_dir / "2026-04-01.parquet", index=False)
 
-        replay_start_ms = cur_q_open_ms + n * 60_000 + 5 * 60_000  # 00:10 UTC, still Q2
+        replay_start_ms = cur_q_open_ms + 4 * 60 * 60_000  # 04:00 UTC
 
         actor, registry, clock = _make_actor(
             data_dir=str(tmp_path),

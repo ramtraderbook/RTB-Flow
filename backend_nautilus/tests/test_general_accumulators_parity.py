@@ -645,12 +645,9 @@ class TestReplayStartMsLookaheadGuard:
         raw_vol = registry.get("volume_15m")
         assert raw_vol is not None, "volume_15m (raw) should be published immediately after seeding"
 
-        trades_raw = registry.get("trades_15m")
-        assert trades_raw is not None, (
-            "trades_15m is None immediately after _seed_all() — the "
-            "TradeActivityAnalyzer seed indicator dict was discarded "
-            "instead of published (B3 regression)"
-        )
+        # Kline trade counts are individual executions, not aggTrade events.
+        # No aggTrade files or replay cutoff were supplied, so no trade seed.
+        assert registry.get("trades_15m") is None
 
     def test_double_seed_is_idempotent(self, tmp_path):
         """G-A-001: _seed_all() must be idempotent — calling it twice (e.g.

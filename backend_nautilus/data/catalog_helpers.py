@@ -305,7 +305,10 @@ def bars_from_df(df, instrument) -> list[Bar]:
                     close=instrument.make_price(float(row.close)),
                     volume=instrument.make_qty(float(row.volume)),
                     ts_event=ts_ns,
-                    ts_init=ts_ns,
+                    # aggTrades have millisecond precision and buckets are
+                    # half-open. Dispatch the completed bar just before any
+                    # tick at its close, regardless of add_data tie order.
+                    ts_init=ts_ns - 1,
                 )
             )
     return bars

@@ -217,8 +217,8 @@ class GeneralModule(BaseIndicatorModule):
                 # Sólo días CERRADOS: Binance devuelve la vela del día en formación al final.
                 self.price_levels.seed_from_daily_klines(klines_all[:-1])
 
-                # Alimentar VP con klines 1D (para perfiles 6M y 1Y)
-                self.volume_profile.update_from_klines_1d(klines)
+                # Alimentar VP con klines 1D CERRADAS (perfiles 6M y 1Y; sin la vela en formación)
+                self.volume_profile.update_from_klines_1d(klines_all[:-1])
 
                 self.logger.info("Klines históricos cargados desde API: %d barras", len(klines))
 
@@ -247,8 +247,9 @@ class GeneralModule(BaseIndicatorModule):
         vela 1D para mantener el perfil 1M actualizado.
         """
         try:
-            klines_raw = await self._rest.get_klines(interval="1h", limit=720)
-            klines = self._parse_klines_1h(klines_raw)
+            # 720 velas 1h CERRADAS (+1 = la vela en formación, que se descarta)
+            klines_raw = await self._rest.get_klines(interval="1h", limit=721)
+            klines = self._parse_klines_1h(klines_raw)[:-1]
             if klines:
                 self.volume_profile.update_from_klines_1h(klines)
                 self.logger.info("VP 1M inicializado con %d klines 1h", len(klines))
@@ -258,42 +259,39 @@ class GeneralModule(BaseIndicatorModule):
     async def _seed_vp_trade_based(self) -> None:
         """Pre-carga perfiles VP trade-based (4h, 1D, 1W) desde klines históricos.
 
-        Usa klines 5m para VP 4h y klines 1h para VP 1D y 1W.
-        Esto evita que los 3 TFs muestren valores idénticos al arrancar.
+        Issue #270: cada TF se siembra SÓLO con klines cerradas de su barra
+        calendario actual (4h, día UTC, semana desde el lunes 00:00) — nunca una
+        ventana móvil ni la vela en formación. La referencia es la vela en
+        formación que devuelve Binance al final (sin reloj de pared).
         """
         try:
-            # VP 4h: últimas 48 klines de 5m (= 4 horas)
-            raw_5m = await self._rest.get_klines(interval="5m", limit=48)
+            # 4h y 1D desde klines 5m (288 = un día completo + la vela en formación)
+            raw_5m = await self._rest.get_klines(interval="5m", limit=289)
             if raw_5m:
-                klines_5m = self._parse_klines_1h(raw_5m)
-                self.volume_profile.seed_trade_based("4h", klines_5m)
+                k5m = self._parse_klines_1h(raw_5m)
+                ref = k5m[-1]["timestamp"]  # vela 5m en formación
+                closed = k5m[:-1]
+                for tf, period_ms in (("4h", 4 * 3_600_000), ("1D", 86_400_000)):
+                    start = ref - ref % period_ms
+                    self.volume_profile.seed_current_bar(tf, start, [k for k in closed if k["timestamp"] >= start])
 
-            # VP 1D: últimas 24 klines de 1h (= 24 horas)
-            raw_1h_24 = await self._rest.get_klines(interval="1h", limit=24)
-            if raw_1h_24:
-                klines_1h_24 = self._parse_klines_1h(raw_1h_24)
-                self.volume_profile.seed_trade_based("1D", klines_1h_24)
-
-            # VP 1W: últimas 168 klines de 1h (= 7 días)
-            raw_1h_168 = await self._rest.get_klines(interval="1h", limit=168)
-            if raw_1h_168:
-                klines_1h_168 = self._parse_klines_1h(raw_1h_168)
-                self.volume_profile.seed_trade_based("1W", klines_1h_168)
+            # 1W desde klines 1h (168 = una semana completa + la vela en formación)
+            raw_1h = await self._rest.get_klines(interval="1h", limit=169)
+            if raw_1h:
+                k1h = self._parse_klines_1h(raw_1h)
+                ref = k1h[-1]["timestamp"]
+                week_ms = 7 * 86_400_000
+                start = ((ref - 4 * 86_400_000) // week_ms) * week_ms + 4 * 86_400_000  # lunes 00:00 UTC
+                self.volume_profile.seed_current_bar("1W", start, [k for k in k1h[:-1] if k["timestamp"] >= start])
 
             self.logger.info("VP trade-based pre-cargados desde klines (4h/1D/1W)")
         except Exception as exc:
             self.logger.warning("Error al pre-cargar VP trade-based: %s", exc)
 
     async def _seed_volume_trade_analyzers(self) -> None:
-        """Pre-carga VolumeAnalyzer y TradeActivityAnalyzer desde klines históricas.
+        """Pre-carga volumen desde klines cerradas; trades se acumulan del stream.
 
-        Descarga klines de cada intervalo desde la REST API de Binance y alimenta
-        los analyzers para que al arrancar ya tengan datos estadísticos disponibles.
-
-        Klines Binance format: [ts, open, high, low, close, volume, close_time,
-                                quote_vol, num_trades, taker_buy_base_vol, ...]
-        - Índice 5 = volume (base asset)
-        - Índice 8 = number of trades
+        El conteo de ejecuciones de la kline no cuenta eventos aggTrade.
         """
         # Mapeo: TF → (intervalo Binance, cantidad de klines a pedir)
         # Binance limit max = 1500. Pedimos suficiente para cubrir LOOKBACK.
@@ -311,15 +309,12 @@ class GeneralModule(BaseIndicatorModule):
                 if not raw:
                     continue
 
-                # Parsear klines para ambos analyzers
                 vol_klines = []
-                trade_klines = []
                 for k in raw[:-1]:  # Excluir última kline (barra en formación)
                     try:
-                        vol = float(k[5])    # volume (base asset, BTC)
-                        num = int(k[8])      # number of trades
+                        vol = float(k[5])
+                        int(k[8])  # Mantener la validación previa de la kline.
                         vol_klines.append({"volume": vol})
-                        trade_klines.append({"num_trades": num})
                     except (IndexError, ValueError, TypeError):
                         continue
 
@@ -327,15 +322,6 @@ class GeneralModule(BaseIndicatorModule):
                 if vol_klines:
                     vol_result = self.volume_analyzer.seed_from_klines(tf, vol_klines)
                     for name, value in vol_result.items():
-                        self._set(name, value)
-
-                # Seed TradeActivityAnalyzer (necesita volume_percentile)
-                if trade_klines:
-                    vol_pct = vol_result.get(f"volume_{tf}_percentile") if vol_klines else None
-                    trade_result = self.trade_activity.seed_from_klines(
-                        tf, trade_klines, volume_percentile=vol_pct
-                    )
-                    for name, value in trade_result.items():
                         self._set(name, value)
 
                 self.logger.info(
@@ -767,8 +753,20 @@ class GeneralModule(BaseIndicatorModule):
                 })
 
         await self._load_vp_klines_1h()
+        await self._refresh_vp_klines_1d()
         for name, value in self.volume_profile.get_indicators().items():
             self._set(name, value)
+
+    async def _refresh_vp_klines_1d(self) -> None:
+        """Refresca VP 6M/1Y al cierre diario con klines 1D CERRADAS (#270 audit:
+        mismo cadencia que el motor Nautilus; antes sólo se cargaban al arrancar)."""
+        try:
+            raw = await self._rest.get_klines(interval="1d", limit=366)
+            klines = self._parse_klines(raw)[:-1]  # sin la vela del día en formación
+            if klines:
+                self.volume_profile.update_from_klines_1d(klines)
+        except Exception as exc:
+            self.logger.warning("Error al refrescar VP 6M/1Y: %s", exc)
 
     async def reset_daily(self) -> None:
         """Reinicia indicadores de sesión."""

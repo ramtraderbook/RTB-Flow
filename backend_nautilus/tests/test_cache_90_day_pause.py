@@ -156,6 +156,7 @@ def test_negative_first_warmup_rejected_before_writes(world, monkeypatch, capsys
     real_parser = argparse.ArgumentParser
 
     def capture_parser(*args, **kwargs):
+        kwargs.setdefault('prog', 'build_cache_range_driver.py')
         parser = real_parser(*args, **kwargs)
         parsers.append(parser)
         return parser

@@ -626,9 +626,9 @@ class LiquidationTracker:
 
         return {"active": False, "direction": None, "volume": 0.0, "count": 0}
 
-    def get_all_indicators(self) -> dict[str, Any]:
+    def get_all_indicators(self, now_ts_s: float | None = None) -> dict[str, Any]:
         """Retorna el estado más reciente de liquidaciones por timeframe."""
-        cascade = self.detect_cascade()
+        cascade = self.detect_cascade(now_ts_s)
         result: dict[str, Any] = {
             "liq_cascade_active": cascade["active"],
             "liq_cascade_direction": cascade["direction"],

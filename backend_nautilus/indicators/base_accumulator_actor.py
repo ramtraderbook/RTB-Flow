@@ -178,6 +178,7 @@ class BaseAccumulatorActor(Actor):
         tf: str,
         sum_cols: list[str] | None = None,
         last_cols: list[str] | None = None,
+        end_ms: int | None = None,
     ) -> list[dict]:
         """Resample 1m klines DataFrame to target TF.
 
@@ -186,13 +187,18 @@ class BaseAccumulatorActor(Actor):
             tf: Target timeframe key.
             sum_cols: Columns to aggregate with sum (e.g. volume, taker_buy_volume).
             last_cols: Columns to aggregate with last (e.g. close, num_trades uses sum).
+            end_ms: Optional replay boundary; include only closed minutes and TF bars.
 
         Returns:
             List of dicts, one per resampled bar, oldest first.
         """
         tf_s = TIMEFRAMES[tf]
+        period_ms = tf_s * 1000
+        if end_ms is not None:
+            tf_start = (df["open_time"] // period_ms) * period_ms
+            df = df[(df["open_time"] + 60_000 <= end_ms) & (tf_start + period_ms <= end_ms)]
         df = df.copy()
-        df["tf_open_time"] = (df["open_time"] // (tf_s * 1000)) * (tf_s * 1000)
+        df["tf_open_time"] = (df["open_time"] // period_ms) * period_ms
 
         agg_dict: dict[str, Any] = {"open_time": ("open_time", "first")}
         for col in (sum_cols or []):

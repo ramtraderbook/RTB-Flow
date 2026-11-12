@@ -736,7 +736,22 @@ class TestStartupOrphanSweepIndeterminate:
 
         state = _base_state()
         kill_calls: list[int] = []
+        shutdown_calls: list[dict] = []
+        sweep_calls: list[tuple] = []
+        sleep_calls: list[float] = []
 
+        class UnexpectedNetstat(BaseException):
+            pass
+
+        def reject_netstat(port):
+            raise UnexpectedNetstat("unexpected direct netstat probe")
+
+        def bounded_sleep(seconds):
+            sleep_calls.append(seconds)
+            assert len(sleep_calls) <= 30, "supervisor loop failed to terminate"
+
+        monkeypatch.setattr("scripts.supervisor._netstat_pid_for_port", reject_netstat)
+        monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.signal.signal", lambda *a, **k: None)
         monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda current: None)
@@ -748,6 +763,7 @@ class TestStartupOrphanSweepIndeterminate:
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: False)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append(pid))
+        monkeypatch.setattr("scripts.supervisor._sweep_orphan_backends_cooperative", lambda *a, **kw: sweep_calls.append(a) or [])
         monkeypatch.setattr("scripts.supervisor._get", lambda path, timeout=5: None)
         monkeypatch.setattr(
             "scripts.supervisor._restart_backend",
@@ -757,14 +773,18 @@ class TestStartupOrphanSweepIndeterminate:
             "scripts.supervisor._ensure_frontend",
             lambda current: setattr(sup, "_stop_flag", True),
         )
-        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
-        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current, **kw: True)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current, **kw: True)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: shutdown_calls.append(current) or True)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", bounded_sleep)
 
         sup._stop_flag = False
         with caplog.at_level(logging.WARNING, logger="supervisor"):
             sup._run_supervisor_loop()
 
         assert kill_calls == [], "an indeterminate probe must never trigger an orphan kill"
+        assert sweep_calls == [], "an indeterminate probe must skip cooperative orphan sweeping"
+        assert state["startup_orphan_sweep_pending"] is True
+        assert shutdown_calls == [state], "the simulated successful shutdown must terminate the loop"
         warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
         assert any("indeterminado" in m and "hu" in m for m in warnings), warnings

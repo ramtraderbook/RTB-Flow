@@ -267,7 +267,7 @@ class LiquidationActor(Actor):
         # Throttled publish at 250ms sim-time
         if sim_ts_ms - self._last_publish_ts_ms >= _LIQ_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms = sim_ts_ms
-            indicators = self._calc.get_all_indicators()
+            indicators = self._calc.get_all_indicators(now_ts_s=sim_ts_ms / 1000.0)
             for key, val in indicators.items():
                 self._registry.set(key, val)
 
@@ -315,8 +315,8 @@ class LiquidationActor(Actor):
         }
         self._calc.close_period(tf, kline_data)
 
-        # Publish updated state at bar close
-        indicators = self._calc.get_all_indicators()
+        # Publish updated state at bar close using advancing exchange time.
+        indicators = self._calc.get_all_indicators(now_ts_s=sim_ts_ms / 1000.0)
         for key, val in indicators.items():
             self._registry.set(key, val)
 

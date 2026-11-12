@@ -496,6 +496,23 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 
 ## Cache Modes and Trust Semantics
 
+For DataFrame-backed cache production and fresh replay, aggTrades are grouped
+into half-open bars: a trade exactly at the close belongs to the next bar.
+A derived bar retains its close as `ts_event` but uses `ts_init = ts_event - 1ns`
+to dispatch it before a boundary trade, independent of equal-time sort order.
+The input aggTrades have millisecond precision. This also orders the bar before
+other events at that exact timestamp; empirical live cross-stream ordering and
+native fill parity at that instant are not established by this change. Existing
+pre-converted catalogs retain their old timestamps and are not upgraded by this
+change; old equal-timestamp catalogs do not acquire the new boundary ordering.
+Catalog replay partitions bars by `ts_init` (and ticks by `ts_event`) to deliver
+both old and new-format midnight closes exactly once across daily queries.
+
+Liquidation cascade state expires against advancing tick or bar exchange time,
+including intervals without new forceOrder events. Tick publication remains
+throttled; Nautilus uses the bar timestamp at close. Legacy bar-close publication
+uses the closed period start in milliseconds plus its timeframe duration.
+
 | Operator choice | CLI | API `cache_mode` | UI label | Output `cache_source` | Default path | Result class | Trust |
 |---|---|---|---|---|---|---|---|
 | Fresh replay | no cache flags | `none` | `No cache (fresh replay)` | `none` / null | N/A | `VALIDATED` when gates pass | Validation path |
@@ -786,6 +803,44 @@ With resume in place, large chunks stop being risky, and they are much cheaper:
 for the 300-day 2026 window, seven 45-day chunks replay 1.16 B ticks (60 % of it
 repeated warmup) while two 150-day chunks replay 0.65 B. Those are sealed-input
 tick counts, not measured wall time.
+
+### 3.3 What each chunk seeds before replay (and what stays honest-None)
+
+Every chunk starts a fresh engine, so any state that depends on history before
+the chunk start must be seeded from closed data or it differs from live. Seeded
+from closed klines strictly before the chunk start (issues #269/#270):
+
+- **Price levels**: current and previous calendar day/week/month/quarter/
+  half/year (previous only when every day is present).
+- **Volume profile 4h/1D/1W**: the current calendar bar from closed 1m klines
+  (never a rolling tail or the forming bar).
+- **Volume profile 1M/6M/1Y**: 720×1h / 180×1d / 365×1d closed bars, refreshed
+  at every UTC daily close during replay (same cadence as the legacy engine).
+- **Naked VPOCs** (VolumeProfile 4h/daily/weekly; Footprint 5m..1D):
+  reconstructed from closed 1m klines with each tracker's own order of
+  operations (touches, then add with caps). **Approximation** at 1-minute
+  resolution versus the live trade-by-trade tracker.
+- **CVD / Delta / active Footprint bar**: only 1m rows and timeframe bars that
+  closed before the replay start (`open_time + period <= start`); the forming
+  4h/1D candle is never seeded, even when the first tick comes after midnight.
+- **Trade counts** (trade activity 5m..1D): from pre-start **aggTrade** files
+  (row counts per closed day, timestamps for bounded intraday history) — never
+  from kline `trades`, which count individual executions (~2.3-2.4x aggTrades).
+  Missing days leave a shorter history. The legacy engine no longer seeds
+  counts: after a backend restart the averages/percentiles/regime stay `None`
+  until enough stream bars accumulate (e.g. 31 daily bars for 1D).
+
+**VPIN** is not seeded: its 50-BTC volume buckets restart at each UTC day
+(sim-time), keeping closed-bucket history, so a chunk started on another day
+publishes identical VPIN after the shared day boundary once 550 buckets
+(~27,500 BTC, typically a few hours) closed. Legacy has no VPIN.
+
+Known honest limitations (published as `None` until converged, never biased):
+EMA200/EMA50 1D, MACD/ADX 1D, EMA200 4h and changepoint 1D need more than the
+60-day warmup (ADR-0012); OI history is unavailable before 2026-02-13;
+`trade_velocity_bucket_count` is a since-start counter. The 6M/1Y kline profiles
+bin daily typical prices into $10 buckets, so their VPOC is effectively the
+highest-volume day (same in live and backtest).
 
 ### 4. Native cache evaluation (`SCREENING`)
 
