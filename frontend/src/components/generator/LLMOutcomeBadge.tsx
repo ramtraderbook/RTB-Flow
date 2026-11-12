@@ -29,6 +29,8 @@ function parseMaybeArray(value: any): any[] {
 
 function firstRejectionSummary(iter: any) {
   const raw = iter?.rejection_details
+  // The iterations API deserializes rejection_details into an object.
+  if (raw && typeof raw === 'object') return String(raw.summary || raw.message || '').trim()
   if (typeof raw !== 'string' || !raw.trim()) return ''
   try {
     const parsed = JSON.parse(raw)

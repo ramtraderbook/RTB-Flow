@@ -5,6 +5,7 @@ import LLMSummaryBar from './LLMSummaryBar'
 import LLMTopPanel from './LLMTopPanel'
 import LLMIterationsTable from './LLMIterationsTable'
 import LLMReasoningPanel from './LLMReasoningPanel'
+import LLMFunnel from './LLMFunnel'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
@@ -265,6 +266,8 @@ export default function LLMResultsPanel() {
   const [onlyPassed, setOnlyPassed] = useState(false)
   const [displayIterations, setDisplayIterations] = useState<any[]>([])
   const [selectedIteration, setSelectedIteration] = useState<any>(null)
+  const [pollError, setPollError] = useState<string | null>(null)
+  const [funnel, setFunnel] = useState<any>(null)
 
   // ── Cronómetro client-side para LLM ────────────────────────────────────────
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
@@ -278,7 +281,12 @@ export default function LLMResultsPanel() {
           ? `${API}/llm/milestones/${runId}`
           : `${API}/llm/runs/${runId}/status`,
       )
-      if (res.ok) {
+      if (!res.ok) {
+        setPollError(`No se pudo actualizar el estado del run (HTTP ${res.status}).`)
+        return
+      }
+      setPollError(null)
+      {
         const data = await res.json()
         setRunStatus(data)
         if (runType === 'milestone') {
@@ -294,21 +302,37 @@ export default function LLMResultsPanel() {
       }
     } catch (err) {
       console.error('[LLMResultsPanel] Error fetching status:', err)
+      setPollError('No se pudo actualizar el estado del run (sin conexión con el backend).')
+    }
+  }, [runId, runType])
+
+  // Classic runs only: the funnel is computed from llm_iterations.
+  const fetchFunnel = useCallback(async () => {
+    if (!runId || runType === 'milestone') return
+    try {
+      const res = await fetch(`${API}/llm/runs/${runId}/funnel`)
+      if (res.ok) setFunnel(await res.json())
+    } catch (err) {
+      console.error('[LLMResultsPanel] Error fetching funnel:', err)
     }
   }, [runId, runType])
 
   const fetchIterations = useCallback(async () => {
-    if (!runId) return
+    // Milestone runs have no classic iterations endpoint (S11): never call it.
+    if (!runId || runType === 'milestone') return
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/iterations?only_passed=${onlyPassed}`)
-      if (res.ok) {
-        const data = await res.json()
-        setDisplayIterations(data)
+      if (!res.ok) {
+        setPollError(`No se pudieron cargar las iteraciones (HTTP ${res.status}).`)
+        return
       }
+      const data = await res.json()
+      setDisplayIterations(Array.isArray(data) ? data : [])
     } catch (err) {
       console.error('[LLMResultsPanel] Error fetching iterations:', err)
+      setPollError('No se pudieron cargar las iteraciones (sin conexión con el backend).')
     }
-  }, [onlyPassed, runId])
+  }, [onlyPassed, runId, runType])
 
   useEffect(() => {
     const isActive = ACTIVE_STATES.has(status)
@@ -348,6 +372,8 @@ export default function LLMResultsPanel() {
         setDisplayIterations([])
         setSelectedIteration(null)
         setOnlyPassed(false)
+        setFunnel(null)
+        setPollError(null)
       })
     }
     prevRunIdRef.current = runId
@@ -359,9 +385,10 @@ export default function LLMResultsPanel() {
     if (runType !== 'milestone') {
       loadLLMIterations(runId)
       loadLLMTop(runId, 5)
+      void Promise.resolve().then(fetchFunnel)
     }
     void Promise.resolve().then(fetchRunStatus)
-  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType])
+  }, [fetchFunnel, fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType])
 
   // Polling when generating/backtesting
   useEffect(() => {
@@ -372,16 +399,28 @@ export default function LLMResultsPanel() {
       if (runType !== 'milestone') {
         loadLLMIterations(runId)
         loadLLMTop(runId, 5)
+        fetchFunnel()
       }
     }, 4000)
     return () => clearInterval(interval)
-  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType, status])
+  }, [fetchFunnel, fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType, status])
 
   // When onlyPassed changes, refetch filtered iterations
   useEffect(() => {
-    if (!runId) return
+    if (!runId || runType === 'milestone') return
     void Promise.resolve().then(fetchIterations)
-  }, [fetchIterations, onlyPassed, runId])
+  }, [fetchIterations, onlyPassed, runId, runType])
+
+  const retryPolling = () => {
+    setPollError(null)
+    fetchRunStatus()
+    if (runId && runType !== 'milestone') {
+      loadLLMIterations(runId)
+      loadLLMTop(runId, 5)
+      fetchFunnel()
+      if (onlyPassed) fetchIterations()
+    }
+  }
 
   // Sync displayIterations from store when not filtering
   useEffect(() => {
@@ -424,6 +463,15 @@ export default function LLMResultsPanel() {
         llmActivity={llmActivity}
         elapsedSeconds={elapsedSeconds}
       />
+
+      {pollError && (
+        <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 11, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
+          <span>{pollError}</span>
+          <button type="button" onClick={retryPolling} style={{ background: 'transparent', border: '1px solid #f59e0b', borderRadius: 3, color: '#f59e0b', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>Reintentar</button>
+        </div>
+      )}
+
+      {runType !== 'milestone' && <LLMFunnel funnel={funnel} />}
 
       <LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} />
 

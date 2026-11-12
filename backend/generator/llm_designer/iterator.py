@@ -2725,6 +2725,12 @@ class StrategyIterator:
                         "avg_duration_minutes": (_m.get("avg_duration_seconds") or 0.0) / 60.0,
                     })
 
+            # Keep the Cribado gate evidence (activity rule / approximate prefilter)
+            # so the API can explain WHY a valid backtest was rejected (S11).
+            _evidence = (metrics or {}).get("screening_evidence") or (result.backtest_metrics or {}).get("screening_evidence")
+            if isinstance(_evidence, dict):
+                fitness_payload["screening_evidence"] = _evidence
+
             # audit_blob: SOLO el audit del contrato v2 {hypothesis, why_changed,
             # expected_frequency, main_risk}. Si el modelo respondió en formato
             # legacy (sin campo `audit`), se persiste "" — NO se guarda el

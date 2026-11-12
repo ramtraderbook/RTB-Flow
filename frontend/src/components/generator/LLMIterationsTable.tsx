@@ -4,6 +4,7 @@ import LLMReasoningPanel from './LLMReasoningPanel'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor } from '../../utils/metricFormat'
 import StrategyTradesPanel from './StrategyTradesPanel'
+import { rejectionReason } from '../../utils/rejectionReason'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
@@ -195,6 +196,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
                const totalTokens = (iter.tokens_in || 0) + (iter.tokens_out || 0)
                // iteration_number comes from DB column "iteration"
                const iterNum = iter.iteration_number ?? iter.iteration ?? idx + 1
+               const reason = rejectionReason(iter)
                const enrichedIter = {
                  ...iter,
                  metrics: breakdown,
@@ -216,6 +218,11 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
                   {/* OUTCOME */}
                   <td style={S.td}>
                     <LLMOutcomeBadge outcome={iter.outcome} iter={iter} />
+                    {reason && (
+                      <div title={reason} style={{ fontSize: 9, color: '#94a3b8', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {reason}
+                      </div>
+                    )}
                   </td>
 
                   {/* NOMBRE */}

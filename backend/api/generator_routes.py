@@ -3003,6 +3003,21 @@ async def llm_run_iterations(
     return [_sanitize_inf_metrics(it) for it in iterations]
 
 
+@router.get("/llm/runs/{run_id}/funnel")
+async def llm_run_funnel(run_id: str) -> dict:
+    """Embudo por etapa (respuesta, parse, validación, backtest, Cribado) de un run LLM.
+
+    Solo lectura: se calcula desde las iteraciones persistidas.
+    """
+    from backend.generator.rejection_funnel import build_rejection_funnel
+
+    storage = _get_storage()
+    detail = await storage.get_run_detail(run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    return build_rejection_funnel(await storage.get_run_iterations(run_id))
+
+
 @router.get("/llm/runs/{run_id}/top")
 async def llm_run_top(
     run_id: str,

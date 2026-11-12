@@ -1,0 +1,33 @@
+import { describe, expect, it } from 'vitest'
+import { rejectionReason } from './rejectionReason'
+
+const activity = { activity_gate: { verdict: 'rejected', rule: 'min_trades', observed: 3, required: 5 } }
+
+describe('rejectionReason', () => {
+  it('names the layer and summary of a stored rejection, also when serialized', () => {
+    expect(rejectionReason({ outcome: 'fail_parse', rejection_layer: 'parse',
+      rejection_details: { layer: 'parse', summary: 'YAML inválido' } })).toBe('Parse: YAML inválido')
+    expect(rejectionReason({ outcome: 'fail_validate', rejection_layer: 'cribado_gate',
+      rejection_details: JSON.stringify({ layer: 'cribado_gate', summary: 'depth no disponible' }) }))
+      .toBe('Gate Cribado: depth no disponible')
+  })
+
+  it('explains the exact Cribado activity rule with observed and required values', () => {
+    expect(rejectionReason({ outcome: 'fail_fitness', fitness_json: { screening_evidence: activity } }))
+      .toBe('Actividad min_trades: 3 (requerido 5)')
+    expect(rejectionReason({ outcome: 'fail_fitness', fitness_json: JSON.stringify({ screening_evidence: activity }) }))
+      .toBe('Actividad min_trades: 3 (requerido 5)')
+  })
+
+  it('labels the financial prefilter as approximate and falls back to the first failure', () => {
+    expect(rejectionReason({ outcome: 'fail_fitness', fitness_json: { screening_evidence: {
+      financial_prefilter: { verdict: 'rejected', failures: ['PF 0.8 < 1.0'] } } } }))
+      .toBe('Prefiltro aprox.: PF 0.8 < 1.0')
+    expect(rejectionReason({ outcome: 'fail_fitness', filter_failures: '["DD 30% > 15%"]' })).toBe('DD 30% > 15%')
+  })
+
+  it('says nothing for passes or rows without evidence', () => {
+    expect(rejectionReason({ outcome: 'pass', filter_failures: ['x'] })).toBe('')
+    expect(rejectionReason({ outcome: 'fail_backtest' })).toBe('')
+  })
+})
