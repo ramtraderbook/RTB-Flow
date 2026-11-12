@@ -6,6 +6,16 @@ from unittest.mock import Mock
 import scripts.supervisor as sup
 
 
+def test_vite_server_matches_supervisor_port_probe():
+    config = (sup.ROOT_DIR / "frontend" / "vite.config.js").read_text(encoding="utf-8")
+    import re
+
+    server = config.split("server:", 1)[1].split("proxy:", 1)[0]
+    assert re.search(r"host\s*:\s*['\"]127\.0\.0\.1['\"]", server)
+    assert re.search(r"port\s*:\s*5173\b", server)
+    assert re.search(r"strictPort\s*:\s*true\b", server)
+
+
 def test_frontend_launch_detaches_stdin(tmp_path, monkeypatch):
     frontend_dir = tmp_path / "frontend"
     frontend_dir.mkdir()

@@ -1149,6 +1149,96 @@ class TestTrackedPidTrustHelpers:
 
         assert _is_pid_trusted_supervisor(33333) is True
 
+    @staticmethod
+    def _relative_supervisor_info(pid: int, created: str) -> dict:
+        return {
+            "ProcessId": pid,
+            "ParentProcessId": 1,
+            "CommandLine": r'"C:\Python314\python.exe" scripts/supervisor.py start',
+            "ExecutablePath": r"C:\Python314\python.exe",
+            "CreationDate": created,
+        }
+
+    def test_session_boot_records_process_identity(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        created = "2026-11-12T03:02:49.0000000Z"
+        saved = []
+        monkeypatch.setattr(sup, "_get_process_info", lambda pid: self._relative_supervisor_info(pid, created))
+        monkeypatch.setattr(sup, "_save_state", lambda state: saved.append(state.copy()))
+        state = {}
+        sup._stamp_session_boot(state)
+        assert saved[0]["supervisor_identity_pid"] == sup.os.getpid()
+        assert saved[0]["supervisor_identity_created"] == created
+
+    def test_relative_supervisor_launch_trusted_by_recorded_identity(self, monkeypatch):
+        """`python scripts/supervisor.py start` (relative, e.g. from a terminal in the
+        repo root) is ours when this clone's state recorded the same PID and
+        process creation time."""
+        from scripts.supervisor import _is_pid_trusted_supervisor, _supervisor_pid_ownership
+
+        created = "2026-11-12T03:02:49.0000000Z"
+        monkeypatch.setattr("scripts.supervisor._get_process_info", lambda pid: self._relative_supervisor_info(pid, created))
+        monkeypatch.setattr(
+            "scripts.supervisor._load_state",
+            lambda: {"supervisor_identity_pid": 674464, "supervisor_identity_created": created},
+        )
+
+        assert _supervisor_pid_ownership(674464) == "ours"
+        assert _is_pid_trusted_supervisor(674464) is True
+
+    def test_relative_supervisor_launch_rejected_on_pid_reuse(self, monkeypatch):
+        """Same PID but a different creation time (PID reuse) stays foreign."""
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: self._relative_supervisor_info(pid, "2026-11-13T00:00:00.0000000Z"),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._load_state",
+            lambda: {"supervisor_identity_pid": 674464, "supervisor_identity_created": "2026-11-12T03:02:49.0000000Z"},
+        )
+
+        assert _supervisor_pid_ownership(674464) == "foreign"
+
+    def test_relative_supervisor_launch_without_recorded_identity_is_foreign(self, monkeypatch):
+        """A relative launch from a sibling clone (no identity in OUR state) stays foreign."""
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: self._relative_supervisor_info(pid, "2026-11-12T03:02:49.0000000Z"),
+        )
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 674464})
+
+        assert _supervisor_pid_ownership(674464) == "foreign"
+
+    def test_frontend_child_of_relative_supervisor_is_trusted(self, monkeypatch):
+        """The `cmd /c npm run dev` wrapper spawned by a relatively launched
+        supervisor is killable on stop (it used to be orphaned)."""
+        from scripts.supervisor import _is_pid_trusted_frontend
+
+        created = "2026-11-12T03:02:49.0000000Z"
+
+        def fake_process_info(pid: int):
+            if pid == 675272:
+                return {
+                    "ProcessId": 675272,
+                    "ParentProcessId": 674464,
+                    "CommandLine": r'C:\Windows\system32\cmd.exe /c "npm run dev"',
+                    "ExecutablePath": r"C:\Windows\system32\cmd.exe",
+                }
+            return self._relative_supervisor_info(pid, created)
+
+        monkeypatch.setattr("scripts.supervisor._get_process_info", fake_process_info)
+        monkeypatch.setattr(
+            "scripts.supervisor._load_state",
+            lambda: {"supervisor_identity_pid": 674464, "supervisor_identity_created": created},
+        )
+
+        assert _is_pid_trusted_frontend(675272, supervisor_pid=674464) is True
+
     def test_frontend_parent_fallback_requires_trusted_supervisor_pid(self, monkeypatch):
         from scripts.supervisor import _is_pid_trusted_frontend
 
@@ -4895,6 +4985,7 @@ class TestCmdStartLivenessGate:
         monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70103})
         monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved_states.append(dict(s)))
         monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._get_process_info", lambda pid: {"CreationDate": "2026-11-12T03:02:49Z"})
         monkeypatch.setattr("scripts.supervisor.LOGS_DIR", tmp_path)
         monkeypatch.setattr(
             "scripts.supervisor.subprocess.Popen",
@@ -4904,6 +4995,8 @@ class TestCmdStartLivenessGate:
         cmd_start(daemon=True)   # must NOT raise SystemExit
 
         assert len(popen_calls) == 1
+        assert saved_states[-1]["supervisor_identity_pid"] == 55555
+        assert saved_states[-1]["supervisor_identity_created"] == "2026-11-12T03:02:49Z"
         assert saved_states[-1]["supervisor_pid"] == 55555
 
     def test_foreground_refuses_to_run_on_indeterminate_liveness(self, monkeypatch):

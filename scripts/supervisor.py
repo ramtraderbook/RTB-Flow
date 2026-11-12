@@ -895,7 +895,8 @@ def _get_process_info(pid: int) -> dict | None:
         return None
     ps_script = (
         f'Get-CimInstance Win32_Process -Filter "ProcessId = {pid}" '
-        "| Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath "
+        "| Select-Object ProcessId,ParentProcessId,CommandLine,ExecutablePath,"
+        "@{n='CreationDate';e={$_.CreationDate.ToUniversalTime().ToString('o')}} "
         "| ConvertTo-Json -Compress"
     )
     try:
@@ -914,6 +915,11 @@ def _get_process_info(pid: int) -> dict | None:
     except Exception as exc:
         logger.debug("Get-CimInstance falló para PID %d: %s", pid, exc)
         return None
+
+
+def _process_creation_token(info: dict | None) -> str | None:
+    value = info.get("CreationDate") if info else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _normalize_process_text(value: str) -> str:
@@ -966,7 +972,7 @@ def _supervisor_pid_ownership(pid: int) -> Literal["ours", "foreign", "unknown"]
 
     Splits the ambiguous FALSE of the old cmdline check into two OPPOSITE facts:
       - ``"ours"``    — WMI read the cmdline and it matches THIS project's
-                        supervisor script.
+                        supervisor script or its recorded PID and creation time.
       - ``"foreign"`` — WMI read a NON-EMPTY cmdline and it is definitively NOT
                         our supervisor (e.g. an unrelated process the OS reused
                         the PID for).
@@ -996,6 +1002,14 @@ def _supervisor_pid_ownership(pid: int) -> Literal["ours", "foreign", "unknown"]
         return "ours"
     if "scripts\\supervisor.py" in normalized_cmd and _process_command_mentions_path(command_line, ROOT_DIR):
         return "ours"
+    token = _process_creation_token(info)
+    if "supervisor.py" in normalized_cmd and token:
+        try:
+            state = _load_state()
+            if state.get("supervisor_identity_pid") == pid and state.get("supervisor_identity_created") == token:
+                return "ours"
+        except Exception:
+            pass
     return "foreign"
 
 
@@ -4238,6 +4252,8 @@ def _graceful_shutdown(state: dict) -> bool:
     # tampoco llega acá: teardown abortado = stack aún arriba = el watchdog
     # debe poder seguir supervisando.)
     state["supervisor_pid"] = None
+    state["supervisor_identity_pid"] = None
+    state["supervisor_identity_created"] = None
     state["supervisor_heartbeat_at"] = None
     state["supervisor_heartbeat_pid"] = None
     state["supervisor_intentionally_stopped"] = True
@@ -4348,6 +4364,8 @@ def _stamp_session_boot(state: dict) -> None:
     Muta ``state`` in-place y lo persiste.
     """
     state["supervisor_pid"] = os.getpid()
+    state["supervisor_identity_pid"] = os.getpid()
+    state["supervisor_identity_created"] = _process_creation_token(_get_process_info(os.getpid()))
     state["started_at"] = _now_iso()
     # Positive ownership proof (fixes E): stamp the heartbeat at loop init so
     # `stop`/`status` can identify THIS loop even when the WMI cmdline check is
@@ -5073,6 +5091,8 @@ def cmd_start(daemon: bool) -> None:
         # than kills, per the fail-closed kill chain below.)
         state = _load_state()
         state["supervisor_pid"] = proc.pid
+        state["supervisor_identity_pid"] = proc.pid
+        state["supervisor_identity_created"] = _process_creation_token(_get_process_info(proc.pid))
         state["started_at"] = _now_iso()
         # H2 — guard del race F6: si este snapshot stale del padre pisa el
         # init del hijo, que al menos NO resucite el contador de sesión viejo.
@@ -5745,6 +5765,8 @@ def cmd_stop(force: bool = False) -> int:
     # loop, and the non-zero exit below surfaces the "stop that did not stop".
     if not supervisor_still_alive:
         state["supervisor_pid"] = None
+        state["supervisor_identity_pid"] = None
+        state["supervisor_identity_created"] = None
         state["supervisor_heartbeat_at"] = None
         state["supervisor_heartbeat_pid"] = None
         # C1: stop deliberado y confirmado → marker de clean-shutdown. El
