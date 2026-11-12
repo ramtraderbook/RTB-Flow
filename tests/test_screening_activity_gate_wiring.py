@@ -142,3 +142,16 @@ def test_llm_feedback_carries_the_gate_and_no_financial_metric():
     assert summary["activity_gate"]["rule"] == "min_trades"
     assert (summary["activity_gate"]["observed"], summary["activity_gate"]["required"]) == (1, 5)
     assert "profit_factor" not in summary and "win_rate" not in summary
+
+
+def test_fractional_integer_threshold_fails_closed_instead_of_truncating():
+    # 5.9 must never be silently read as 5 (five signals would then survive).
+    for gates in ({"min_trades_floor": 5.9}, {"min_trades": 5.9}, {"min_trades_floor": True}):
+        result = _judge(_config(enabled=True, **gates), _metrics([0, 1, 4, 4, 8]))
+        assert result.passes_filters is False
+        assert result.screening_evidence["activity_gate"]["rule"] == "gate_unavailable"
+
+
+def test_integral_float_threshold_from_json_is_accepted():
+    result = _judge(_config(enabled=True, min_trades_floor=5.0), _metrics([0, 1, 4, 4, 8]))
+    assert result.passes_filters is True

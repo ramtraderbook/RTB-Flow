@@ -239,18 +239,24 @@ def _build_activity_gate(config: dict, metrics: dict) -> dict | None:
     try:
         defaults = ScreeningGateConfig()
 
+        def strict_int(value) -> int:
+            # Never truncate: 5.9 read as 5 would let a sub-threshold strategy pass.
+            if isinstance(value, bool) or int(value) != value:
+                raise ValueError(f"screening gate expects an integer, got {value!r}")
+            return int(value)
+
         def num(key: str, default, cast):
             value = gates.get(key)
             return cast(value) if value is not None else default
 
         gate_config = ScreeningGateConfig(
-            min_trades_floor=num("min_trades_floor", defaults.min_trades_floor, int),
+            min_trades_floor=num("min_trades_floor", defaults.min_trades_floor, strict_int),
             min_trades_per_day=num("min_trades_per_day", defaults.min_trades_per_day, float),
             max_trades_per_day=num("max_trades_per_day", defaults.max_trades_per_day, float),
             min_active_bucket_pct=num(
                 "min_active_bucket_pct", defaults.min_active_bucket_pct, float
             ),
-            min_trades_override=num("min_trades", None, int),
+            min_trades_override=num("min_trades", None, strict_int),
         )
         ledger = metrics.get("entry_signal_observations") or {}
         observations = ledger.get("observations")
