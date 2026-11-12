@@ -438,6 +438,9 @@ class TestGracefulShutdownBookkeeping:
         p = tmp_path / "state.json"
         monkeypatch.setattr(sup, "STATE_PATH", p)
         monkeypatch.setattr(sup, "confirm_stop", lambda state, max_wait_s=30.0: True)
+        # Isolate from real processes: without this the sweep finds a live backend of
+        # this checkout (e.g. production running under the supervisor) and aborts.
+        monkeypatch.setattr(sup, "_sweep_orphan_backends_cooperative", lambda *a, **k: [])
         monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
         monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
         monkeypatch.setattr(sup, "_safe_kill_port_8000", lambda state: None)
