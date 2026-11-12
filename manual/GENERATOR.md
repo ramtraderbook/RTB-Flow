@@ -411,6 +411,15 @@ separación ya existía en el código auditado; no fue un cambio de la auditorí
 Ver [corrección y evidencia](../docs/SCREENING_SELECTION_AUDIT.md). Los finalistas
 siguen necesitando Replay Nautilus fresco y los gates de promoción correspondientes.
 
+> **Actualización 2026-11-12 — prefiltro financiero opt-in.** Lo anterior describe el
+> comportamiento base. Por decisión del owner, los runs AUTO y LLM envían ahora
+> `screening_gates.financial_prefilter: true`: con esa clave, los filtros financieros del
+> operador **sí descartan** candidatas en el Cribado (métricas aproximadas), únicamente
+> para decidir cuáles se ganan un Replay Nautilus completo. No aprueba ni ordena: el
+> orden de la shortlist sigue siendo no financiero y "aprobada" solo sale de un fresh
+> Replay. Sin la clave (MANUAL, configs anteriores) rige lo descrito arriba. Ver
+> `docs/LLM_GENERATOR.md` § "Gate de actividad y prefiltro financiero del Cribado".
+
 ### 6.1 Métricas evaluadas
 
 | Métrica | Descripción | Umbral típico |
@@ -464,6 +473,7 @@ ese compuesto para comparar o aprobar finalistas.
 una entrada a `filter_failures` y marca `passes_filters=False` en ese resultado
 intermedio. El score se calcula por separado (§6.2), con el piso por muestra insuficiente
 allí descrito. En SCREENING el worker sustituye después ese pase y score según §6.0;
+(salvo con el prefiltro financiero opt-in de §6.0, que sí los vuelve eliminatorios en Cribado)
 no interpretar estos filtros diagnósticos como rechazo final de Cribado ni como gates
 suficientes de promoción (`FitnessEvaluator._check_filters`, `backend/generator/fitness.py`):
 

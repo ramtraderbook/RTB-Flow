@@ -913,6 +913,7 @@ class StrategyIterator:
             "max_consecutive_losses": _ff.max_consecutive_losses,
             "min_avg_trade_pnl": _ff.min_avg_trade_pnl,
             "max_stagnation_pct": _ff.max_stagnation_pct,
+            "min_payout_ratio": _ff.min_payout_ratio,
             # Window-relative activity gate (non-financial). The operator's
             # min_trades is authoritative when > 0; 0 means "auto".
             # financial_prefilter: the operator's financial targets reject on the

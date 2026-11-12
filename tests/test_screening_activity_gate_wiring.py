@@ -228,3 +228,31 @@ def test_prefilter_cannot_rescue_an_activity_rejection():
     assert result.filter_failures == [
         "screening_activity_min_trades(observed=1,required=5,window_days=10)"
     ]
+
+
+@pytest.mark.asyncio
+async def test_llm_operator_payout_reaches_the_worker_filters(worker):
+    # Every filter the operator sets in the web must reach the pre-filter.
+    import json
+
+    from backend.generator.llm_designer.iterator import StrategyIterator
+    from backend.generator.models import LLMRunConfig
+
+    iterator = object.__new__(StrategyIterator)
+    iterator._run = LLMRunConfig(
+        run_id="probe", date_from="2026-01-01", date_to="2026-01-10",
+        fitness_targets={"min_payout": 1.5},
+    )
+    captured = {}
+
+    async def stage(**kwargs):
+        captured.update(json.loads(kwargs["config_json"]))
+        raise RuntimeError("stop before subprocess")
+
+    iterator._storage = SimpleNamespace(save_manual_run_config=stage)
+    await iterator._eval_via_nautilus_subprocess({}, "probe", 1, "unused")
+    assert worker._build_fitness_filters(captured).min_payout_ratio == 1.5
+
+
+def test_worker_filters_default_to_no_payout_filter(worker):
+    assert worker._build_fitness_filters({}).min_payout_ratio == 0.0

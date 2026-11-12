@@ -114,6 +114,13 @@ Por cada iteración:
 12. _emit_activity(step, ...)                   → eventos WS por paso
 ```
 
+> **Actualización 2026-11-12:** AUTO y LLM envían ahora `screening_gates` (gate de
+> actividad relativo a la ventana + prefiltro financiero opt-in y aproximado). Con el
+> prefiltro activo, los filtros financieros del operador **sí descartan** candidatas en
+> el Cribado, solo para decidir cuáles van a Replay; no aprueban ni ordenan. El párrafo
+> siguiente describe el comportamiento base (sin esa clave). Ver § "Gate de actividad y
+> prefiltro financiero del Cribado".
+>
 > **Autoridad de selección en SCREENING:** el worker sustituye el pase/score
 > económico por elegibilidad de señales y calidad de evaluación. La shortlist
 > dedicada prioriza cobertura y señales, con identidad estable y diversidad;

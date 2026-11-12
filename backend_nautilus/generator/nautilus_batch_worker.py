@@ -387,6 +387,7 @@ def _build_fitness_filters(config: dict):
         max_consecutive_losses=num("max_consecutive_losses", f.max_consecutive_losses, int),
         min_avg_trade_pnl=num("min_avg_trade_pnl", f.min_avg_trade_pnl, float),
         max_stagnation_pct=num("max_stagnation_pct", f.max_stagnation_pct, float),
+        min_payout_ratio=num("min_payout_ratio", f.min_payout_ratio, float),
     )
 
 
