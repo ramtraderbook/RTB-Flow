@@ -90,7 +90,8 @@ export const DEFAULT_CONFIG = {
   min_profit_factor: 1.0,
   max_drawdown_pct: 15.0,
   min_trades: 30,
-  min_win_rate: 40.0,
+  // Off by default (owner, 2026-11-12): only the filters the operator turns on act.
+  min_win_rate: 0,
   max_consecutive_losses: 15,
   min_avg_trade_pnl: 0.0,
   max_stagnation_pct: 30.0,
@@ -119,7 +120,10 @@ export const DEFAULT_CONFIG = {
       exit_on_exhaustion: 'deny',
       context_invalidation: 'deny',
     },
-    fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 40.0, max_consec_loss: 15, min_avg_pnl: 0.2, max_stagnation: 50.0, min_payout: 1.0 },
+    // WR, average PnL and payout start OFF (0): since these filters now eliminate in
+    // Cribado and decide the Replay approval, only what the operator turns on acts.
+    // min_avg_pnl 0 still requires a non-losing average trade, i.e. the same as PF >= 1.
+    fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, max_stagnation: 50.0, min_payout: 0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
     // Default elegido por el owner (2026-11-12): GPT 6.1 Sol. Se sirve por OpenCode Zen
     // (no hay proveedor OpenAI directo en backend/llm). El usuario puede cambiarlo en la UI.

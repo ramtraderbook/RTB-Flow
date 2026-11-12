@@ -24,6 +24,29 @@ describe('LLM generator defaults', () => {
     expect(designer.model).toBe('gpt-6.1-sol')
   })
 
+  it('only keeps the filters the operator turned on: WR, average PnL and payout start off', () => {
+    const targets = DEFAULT_CONFIG.llm.fitness_targets
+    expect(targets.min_win_rate).toBe(0)
+    expect(targets.min_avg_pnl).toBe(0)
+    expect(targets.min_payout).toBe(0)
+    // The ones that stay on by default.
+    expect(targets.min_pf).toBe(1.0)
+    expect(targets.max_dd).toBe(25.0)
+    expect(targets.min_trades).toBe(10)
+    // AUTO mode: same policy for win rate.
+    expect(DEFAULT_CONFIG.min_win_rate).toBe(0)
+    expect(DEFAULT_CONFIG.min_avg_trade_pnl).toBe(0)
+  })
+
+  it('shows 0 in the inputs of the filters that are off', () => {
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+    for (const label of ['MIN WR %', 'MIN AVG PNL $', 'MIN PAYOUT']) {
+      const input = screen.getByText(label).parentElement.querySelector('input')
+      expect(input.value).toBe('0')
+    }
+  })
+
   it('never requests a dry run from the web', () => {
     expect(buildLLMRunBody(DEFAULT_CONFIG).designer.dry_run).toBe(false)
   })

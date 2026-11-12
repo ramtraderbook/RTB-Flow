@@ -779,8 +779,8 @@ function LLMConfigSection() {
         Tus filtros se aplican <b style={{ color: '#9ca3af' }}>dos veces</b>. 1) <b style={{ color: '#fbbf24' }}>Prefiltro en Cribado</b>:
         descartan candidatas sobre métricas aproximadas. 2) <b style={{ color: '#4ade80' }}>Aprobación en Replay completo</b>:
         se vuelven a aplicar sobre fills fieles; solo eso cuenta como aprobada. MIN TRADES en 0 = mínimo automático en el
-        Cribado según la ventana (0,15 por día, piso 5). MIN WR y MIN PAYOUT en 0 = sin ese filtro.
-        MIN AVG PNL en 0 no lo desactiva: exige que el trade promedio no pierda.
+        Cribado según la ventana (0,15 por día, piso 5). MIN WR y MIN PAYOUT en 0 = sin ese filtro
+        (así vienen por defecto). MIN AVG PNL en 0 exige que el trade promedio no pierda, lo mismo que MIN PF ≥ 1.
       </div>
       <div style={S.row}>
         <div style={S.col}>
@@ -833,14 +833,14 @@ function LLMConfigSection() {
           <div style={S.label}>MIN AVG PNL $</div>
           <input type="number" step={0.1} style={S.input}
             title="PnL promedio mínimo por trade en USD (ganancia neta promedio por operación). Filtra estrategias que son &quot;rentables&quot; pero con ganancias tan pequeñas que no cubren slippage real ni el esfuerzo. Ej: 0.5 = cada trade debe ganar en promedio al menos $0,50. Poner 0 para desactivar."
-            value={llm.fitness_targets.min_avg_pnl ?? 0.2}
+            value={llm.fitness_targets.min_avg_pnl ?? 0}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_avg_pnl: +e.target.value } })} />
         </div>
         <div style={S.col}>
           <div style={S.label}>MIN PAYOUT</div>
           <input type="number" step={0.1} min={0} style={S.input}
             title="Ratio avg_win / avg_loss mínimo. Mide cuánto gana un trade ganador en relación a cuánto pierde un trade perdedor. Payout &gt; 1 = gano más de lo que pierdo en promedio. Poner 0 para desactivar. Recomendado: 1.2–1.8 para scalping."
-            value={llm.fitness_targets.min_payout ?? 1.2}
+            value={llm.fitness_targets.min_payout ?? 0}
             onChange={(e) => setLLMConfig({ fitness_targets: { ...llm.fitness_targets, min_payout: +e.target.value } })} />
         </div>
         <div style={S.col} />
