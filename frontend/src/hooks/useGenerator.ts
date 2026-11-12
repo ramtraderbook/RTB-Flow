@@ -258,6 +258,7 @@ export interface GeneratorStoreState {
   llmTopResults: any[]
   llmLoadingProviders: boolean
   llmLoadingModels: boolean
+  llmIterationsError: string | null
   llmPreflight: any | null
 
   // Timestamp de inicio del run activo (epoch ms) — usado para cronómetro client-side
@@ -335,6 +336,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   llmTopResults: [],
   llmLoadingProviders: false,
   llmLoadingModels: false,
+  llmIterationsError: null,
   llmPreflight: null,
 
   // Timestamp de inicio del run activo (epoch ms) — usado para cronómetro client-side
@@ -861,11 +863,15 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   loadLLMIterations: async (runId) => {
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/iterations`)
-      if (!res.ok) return
+      if (!res.ok) {
+        set({ llmIterationsError: `No se pudieron cargar las iteraciones (HTTP ${res.status}).` })
+        return
+      }
       const data = await res.json()
-      set({ llmIterations: data })
+      set({ llmIterations: data, llmIterationsError: null })
     } catch (err) {
       console.error('[Generator] Error cargando iteraciones LLM:', err)
+      set({ llmIterationsError: 'No se pudieron cargar las iteraciones (sin conexión con el backend).' })
     }
   },
 

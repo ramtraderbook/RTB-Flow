@@ -53,6 +53,37 @@ describe('LLM rejection funnel and polling', () => {
     expect(statusCalls).toBe(2)
   })
 
+  it('keeps the error visible until a retry actually succeeds', async () => {
+    let statusCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/status')) {
+        statusCalls += 1
+        if (statusCalls === 1) return ({ ok: false, status: 503, json: async () => ({}) }) as Response
+        return await new Promise<Response>(() => {})
+      }
+      return ok(url.endsWith('/funnel') ? funnel : [])
+    }))
+    render(<LLMResultsPanel />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 503')
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('HTTP 503')
+  })
+
+  it('surfaces a failed iterations poll even when the status poll succeeds', async () => {
+    let iterationCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('/iterations')) {
+        iterationCalls += 1
+        return iterationCalls === 1 ? ({ ok: false, status: 500, json: async () => ({}) }) as Response : ok([])
+      }
+      return ok(url.endsWith('/funnel') ? funnel : url.endsWith('/status') ? { status: 'completed' } : [])
+    }))
+    render(<LLMResultsPanel />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('iteraciones (HTTP 500)')
+    fireEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+  })
+
   it('never calls classic run endpoints for a milestone run, even after filtering', async () => {
     useGeneratorStore.setState({ runId: 'm1', runType: 'milestone' })
     const fetcher = vi.fn(async (_url: string) => ok({ state: 'VALIDATED', shortlist: [] }))

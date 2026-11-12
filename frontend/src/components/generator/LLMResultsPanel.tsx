@@ -266,7 +266,11 @@ export default function LLMResultsPanel() {
   const [onlyPassed, setOnlyPassed] = useState(false)
   const [displayIterations, setDisplayIterations] = useState<any[]>([])
   const [selectedIteration, setSelectedIteration] = useState<any>(null)
-  const [pollError, setPollError] = useState<string | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
+  const [iterationsError, setIterationsError] = useState<string | null>(null)
+  const llmIterationsError = useGeneratorStore((s) => s.llmIterationsError)
+  // Each source clears only its own error when IT succeeds (never on retry click).
+  const pollError = statusError || iterationsError || (runType !== 'milestone' ? llmIterationsError : null)
   const [funnel, setFunnel] = useState<any>(null)
 
   // ── Cronómetro client-side para LLM ────────────────────────────────────────
@@ -282,10 +286,10 @@ export default function LLMResultsPanel() {
           : `${API}/llm/runs/${runId}/status`,
       )
       if (!res.ok) {
-        setPollError(`No se pudo actualizar el estado del run (HTTP ${res.status}).`)
+        setStatusError(`No se pudo actualizar el estado del run (HTTP ${res.status}).`)
         return
       }
-      setPollError(null)
+      setStatusError(null)
       {
         const data = await res.json()
         setRunStatus(data)
@@ -302,7 +306,7 @@ export default function LLMResultsPanel() {
       }
     } catch (err) {
       console.error('[LLMResultsPanel] Error fetching status:', err)
-      setPollError('No se pudo actualizar el estado del run (sin conexión con el backend).')
+      setStatusError('No se pudo actualizar el estado del run (sin conexión con el backend).')
     }
   }, [runId, runType])
 
@@ -323,14 +327,15 @@ export default function LLMResultsPanel() {
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/iterations?only_passed=${onlyPassed}`)
       if (!res.ok) {
-        setPollError(`No se pudieron cargar las iteraciones (HTTP ${res.status}).`)
+        setIterationsError(`No se pudieron cargar las iteraciones (HTTP ${res.status}).`)
         return
       }
       const data = await res.json()
+      setIterationsError(null)
       setDisplayIterations(Array.isArray(data) ? data : [])
     } catch (err) {
       console.error('[LLMResultsPanel] Error fetching iterations:', err)
-      setPollError('No se pudieron cargar las iteraciones (sin conexión con el backend).')
+      setIterationsError('No se pudieron cargar las iteraciones (sin conexión con el backend).')
     }
   }, [onlyPassed, runId, runType])
 
@@ -373,7 +378,8 @@ export default function LLMResultsPanel() {
         setSelectedIteration(null)
         setOnlyPassed(false)
         setFunnel(null)
-        setPollError(null)
+        setStatusError(null)
+        setIterationsError(null)
       })
     }
     prevRunIdRef.current = runId
@@ -412,7 +418,6 @@ export default function LLMResultsPanel() {
   }, [fetchIterations, onlyPassed, runId, runType])
 
   const retryPolling = () => {
-    setPollError(null)
     fetchRunStatus()
     if (runId && runType !== 'milestone') {
       loadLLMIterations(runId)
