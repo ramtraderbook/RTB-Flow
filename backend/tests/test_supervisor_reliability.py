@@ -332,6 +332,12 @@ class TestHealthyTrueGate:
 class TestFrontendOwnershipSafety:
     """Frontend control must not adopt or kill unrelated 5173 listeners."""
 
+    @pytest.fixture(autouse=True)
+    def _no_live_backends(self, monkeypatch):
+        """Isolate from real processes: a live backend of this checkout (production
+        running under the supervisor) would otherwise abort the teardown under test."""
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+
     def test_ensure_frontend_skips_untracked_existing_listener(self, monkeypatch):
         from scripts.supervisor import _ensure_frontend
 
@@ -721,6 +727,12 @@ class TestRestartBackendSafety:
 
 class TestCmdStopOwnershipSafety:
     """cmd_stop must validate tracked frontend/supervisor ownership before kill."""
+
+    @pytest.fixture(autouse=True)
+    def _no_live_backends(self, monkeypatch):
+        """Isolate from real processes: a live backend of this checkout (production
+        running under the supervisor) would otherwise abort the teardown under test."""
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
 
     def test_cmd_stop_kills_only_trusted_frontend_without_raw_port_kill(self, monkeypatch, capsys):
         from scripts.supervisor import cmd_stop
