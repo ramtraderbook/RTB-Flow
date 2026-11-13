@@ -293,8 +293,7 @@ def test_dedup_skips_unrelated_corruption_but_names_matching_corruption(launch_h
     (broken / "launch.json").write_text("{")
     second = launch(strategy_id=43)
     assert second["run_id"] != first["run_id"]
-    # Bounded scan: a record of another identity is never visited for this one.
-    assert first["run_id"] not in caplog.text
+    assert first["run_id"] in caplog.text
     assert "naut_broken" in caplog.text
     assert path.read_bytes() == before
     before_runs = set(routes._RUNS)
@@ -534,24 +533,3 @@ def test_tracking_retention_prunes_only_expired_error_and_cancelled(tmp_path, mo
     assert sorted(p.name for p in root.iterdir()) == ['naut_interrupted', 'naut_old_done', 'naut_recent_error']
     # Throttled: an immediate second call is a no-op.
     assert routes._prune_tracking_records(now + 1) == 0
-
-
-def test_dedup_scan_work_is_bounded_to_matching_identity(tmp_path, monkeypatch):
-    root = tmp_path / 'tracking'
-    output = tmp_path / 'out'
-    output.mkdir()
-    for index in range(128):
-        tracking.create(root, f'naut_other_{index}', {**CONTEXT, 'strategy_id': 1000 + index}, output, 'example')
-    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', root)
-    monkeypatch.setattr(routes, '_RUNS', {})
-    monkeypatch.setattr(routes, '_IDENTITY_CACHE', {})
-    original_load, loads = tracking.load, []
-    original_ctx, contexts = tracking.launch_context, []
-    monkeypatch.setattr(tracking, 'load', lambda *a, **k: loads.append(a[1]) or original_load(*a, **k))
-    monkeypatch.setattr(tracking, 'launch_context', lambda *a: contexts.append(a[1]) or original_ctx(*a))
-    assert routes._find_associated_replay(CONTEXT) is None  # first call builds the index once
-    assert loads == []
-    contexts.clear()
-    for _ in range(5):
-        assert routes._find_associated_replay(CONTEXT) is None
-    assert contexts == [] and loads == []  # warm calls do no per-record work

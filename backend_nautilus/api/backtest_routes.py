@@ -263,50 +263,6 @@ def _prune_tracking_records(now: Optional[float] = None) -> int:
     return removed
 
 
-# In-memory identity index (no disk writes): built once per tracking root,
-# updated incrementally by this process's own launches, rebuilt only when the
-# directory changed by other means (mtime differs). Unreadable records are
-# kept in a separate bucket so they are still reported, never silently lost.
-_IDENTITY_CACHE: dict = {}
-_UNREADABLE = "__unreadable__"
-
-
-def _identity_key(identity: dict) -> str:
-    import hashlib
-    encoded = json.dumps(identity, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:32]
-
-
-def _identity_index(root: Path) -> dict:
-    from backend_nautilus.api import replay_tracking
-    mtime = root.stat().st_mtime_ns
-    cached = _IDENTITY_CACHE.get(str(root))
-    if cached is not None and cached["mtime"] == mtime:
-        return cached["index"]
-    index: dict = {}
-    for path in root.iterdir():
-        if path.name.startswith(".") or not path.is_dir() or (path / "terminal.json").exists():
-            continue
-        try:
-            key = _identity_key(_tracking_identity(replay_tracking.launch_context(root, path.name)))
-        except (ValueError, OSError) as exc:
-            logger.warning("Skipping unreadable Replay tracking record %s: %s", path.name, exc)
-            key = _UNREADABLE
-        index.setdefault(key, set()).add(path.name)
-    _IDENTITY_CACHE[str(root)] = {"mtime": mtime, "index": index}
-    return index
-
-
-def _index_tracking_record(root: Path, run_id: str, identity: dict) -> None:
-    """Record this process's own new tracking record without rescanning."""
-    with _GENERATOR_REPLAY_LOCK:
-        cached = _IDENTITY_CACHE.get(str(root))
-        if cached is None:
-            return
-        cached["index"].setdefault(_identity_key(identity), set()).add(run_id)
-        cached["mtime"] = root.stat().st_mtime_ns
-
-
 def _find_associated_replay(context: dict) -> Optional[dict]:
     from backend_nautilus.api import replay_tracking
     identity = _tracking_identity(context)
@@ -317,10 +273,8 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
     if not root.exists():
         return None
     _prune_tracking_records()
-    # Bounded work: only records indexed under this exact identity are visited.
-    candidates = [root / name for name in sorted(_identity_index(root).get(_identity_key(identity), ()))]
     interrupted = []
-    for path in candidates:
+    for path in root.iterdir():
         if not path.is_dir():
             continue
         # Terminal records never deduplicate; skip them with a single stat.
@@ -1303,7 +1257,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             raise HTTPException(status_code=409, detail="Replay launch cancelled before start")
         try:
             replay_tracking.create(_tracking_root(), run_id, tracking_context, run.out_dir, strategy_name, supersedes=supersedes, artifact_key=artifact_key)
-            _index_tracking_record(_tracking_root(), run_id, _tracking_identity(tracking_context))
         except (OSError, ValueError) as exc:
             if _RUNS.get(run_id) is run:
                 _RUNS.pop(run_id, None)
