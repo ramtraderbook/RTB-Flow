@@ -58,7 +58,7 @@ export function restoreReplayValidation(strategyId: number | string, runId: stri
       localStorage.removeItem(storageKey(key))
       throw new Error('Replay association mismatch')
     }
-    return validateWithFreshReplay({ strategyId, runId, resumeRunId: record.replayRunId, onPhase: (phase, id) => publish(key, { ...getReplayValidationState(key), phase, freshRunId: id ?? record.replayRunId }) })
+    return validateWithFreshReplay({ strategyId, runId, resumeRunId: record.replayRunId, onDefinitiveOutcome: () => localStorage.removeItem(storageKey(key)), onPhase: (phase, id) => publish(key, { ...getReplayValidationState(key), phase, freshRunId: id ?? record.replayRunId }) })
   })().then((result) => {
     localStorage.removeItem(storageKey(key))
     const next = { phase: null, freshRunId: result.freshRunId, approval: result.replayApproval, error: null }
@@ -111,6 +111,7 @@ export function startReplayValidation(
   const promise = validateWithFreshReplay({
     strategyId,
     runId,
+    onDefinitiveOutcome: () => { stored = null; localStorage.removeItem(storageKey(key)) },
     onLaunchContext: (context) => {
       stored = { strategyId: key, owningRunId: runId, replayRunId: null, ...context }
       localStorage.setItem(storageKey(key), JSON.stringify(stored))

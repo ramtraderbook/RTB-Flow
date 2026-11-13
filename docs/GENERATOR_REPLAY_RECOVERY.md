@@ -8,10 +8,14 @@ so the system does not restart it. Hashes detect accidental corruption, not a
 malicious writer with filesystem access; this is the same local trust boundary as
 live artifacts.
 
-Associated launches with the same identity join an existing non-terminal Replay
-under a process-local lock. An ambiguous tracked run also prevents a second
-launch; terminal runs permit a new explicit launch. This lock does not coordinate
-multiple independent backend processes.
+Associated launches with the same identity join an existing live in-memory
+non-terminal Replay under a process-local lock. An interrupted historical run
+remains visible, but does not prevent a new explicit launch; its original process
+may still be alive after a backend restart, so the operator must assess that risk.
+The scan skips and logs unreadable or unrelated records; a corrupt record whose
+readable identity matches rejects the launch with its record ID. Launch failures
+write an error receipt; terminal receipt writes are retried once and logged on
+failure. This lock does not coordinate multiple independent backend processes.
 
 The browser stores the association and window/economics locally. It checks the
 server association before resuming polling. A lost launch response remains

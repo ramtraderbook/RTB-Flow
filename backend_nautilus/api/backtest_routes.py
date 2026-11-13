@@ -233,10 +233,30 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
     for path in _REPLAY_TRACKING_DIR.iterdir():
         if not path.is_dir():
             continue
-        record = replay_tracking.load(_REPLAY_TRACKING_DIR, path.name)
-        if record and _tracking_identity(record["context"]) == identity and record["status"] == "interrupted":
-            return {"run_id": record["run_id"], "status": "interrupted", "status_message": "Interrupted or unknown after restart"}
+        try:
+            record_context = replay_tracking.launch_context(_REPLAY_TRACKING_DIR, path.name)
+        except (ValueError, OSError) as exc:
+            logger.warning("Skipping unreadable Replay tracking record %s: %s", path.name, exc)
+            continue
+        if _tracking_identity(record_context) != identity:
+            logger.warning("Skipping unrelated Replay tracking record %s", path.name)
+            continue
+        try:
+            replay_tracking.load(_REPLAY_TRACKING_DIR, path.name)
+        except (ValueError, OSError) as exc:
+            raise replay_tracking.TrackingError(f"record {path.name}: {exc}") from exc
+        # A record without a live in-memory run is history, not a dedup hit.
     return None
+
+
+def _finish_replay_tracking(run_id: str, status: str) -> None:
+    from backend_nautilus.api import replay_tracking
+    for attempt in range(2):
+        try:
+            replay_tracking.finish(_REPLAY_TRACKING_DIR, run_id, status)
+            return
+        except (OSError, ValueError):
+            logger.exception("Replay tracking finalization failed for %s (attempt %s)", run_id, attempt + 1)
 
 
 def _prune_runs() -> None:
@@ -1220,6 +1240,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         run.status_message = "Failed"
         run.error_msg = f"Failed to launch subprocess: {exc}"
         run.finished_at = time.time()
+        if tracking_context is not None:
+            _finish_replay_tracking(run_id, "error")
         raise HTTPException(status_code=500, detail=str(exc))
 
     run.proc = proc
@@ -1261,11 +1283,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             run.finished_at = time.time()
         finally:
             if tracking_context is not None:
-                from backend_nautilus.api import replay_tracking
-                try:
-                    replay_tracking.finish(_REPLAY_TRACKING_DIR, run_id, run.status)
-                except (OSError, ValueError):
-                    logger.exception("Replay tracking finalization failed for %s", run_id)
+                _finish_replay_tracking(run_id, run.status)
             completion_path = (
                 Path(fresh_artifact_dir) / "completion.json"
                 if fresh_artifact_dir is not None

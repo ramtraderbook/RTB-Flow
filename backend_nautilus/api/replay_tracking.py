@@ -60,6 +60,15 @@ def create(root: Path, run_id: str, context: dict, output: Path, strategy: str) 
         handle.write(_encoded(record))
 
 
+def launch_context(root: Path, run_id: str) -> dict:
+    """Read identity before validating the rest of a historical record."""
+    record = _read(_run_dir(root, run_id) / "launch.json")
+    context = record.get("context")
+    if not isinstance(context, dict):
+        raise TrackingError("missing launch context")
+    return context
+
+
 def load(root: Path, run_id: str, expected: dict | None = None) -> dict | None:
     directory = _run_dir(root, run_id)
     if not directory.exists():

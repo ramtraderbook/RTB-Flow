@@ -35,6 +35,8 @@ export type FreshReplayOptions = {
   /** Existing run to poll; the caller must first verify its candidate association. */
   resumeRunId?: string
   onLaunchContext?: (context: { dateFrom: string; dateTo: string; capital: number; leverage: number }) => void
+  /** Forget the launch marker once rejection or terminal status is certain. */
+  onDefinitiveOutcome?: () => void
   /** Called on each phase change; `running` carries the fresh run id. */
   onPhase?: (phase: FreshReplayPhase, freshRunId?: string) => void
   pollMs?: number
@@ -135,6 +137,7 @@ export async function validateWithFreshReplay(
   })
   const launchData: any = launchResp.ok ? await launchResp.json() : await launchResp.json().catch(() => ({}))
   if (!launchResp.ok) {
+    options.onDefinitiveOutcome?.()
     throw new Error(detailMessage(launchData, 'Nautilus fresh launch failed'))
   }
   freshRunId = launchData.run_id || launchData.id
@@ -170,6 +173,7 @@ export async function validateWithFreshReplay(
       if (e instanceof ReplayTerminalError) throw e
       st = {} // transient fetch error — fall through to the inter-poll wait
     }
+    if (['done', 'error', 'cancelled', 'interrupted'].includes(st.status)) options.onDefinitiveOutcome?.()
     if (st.status === 'done') {
       finished = true
       break
