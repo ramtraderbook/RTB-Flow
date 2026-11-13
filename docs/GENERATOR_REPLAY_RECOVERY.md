@@ -18,7 +18,12 @@ server association before resuming polling. A lost launch response remains
 ambiguous and must not trigger automatic relaunch. Local storage is browser-local,
 not a cross-browser job coordinator.
 
-New associated launches record a filename-only snapshot of requested OI and
-liquidation days. `present_unverified` is not content validation or proof the
-process consumed the files; `partial`, `absent`, and `unknown` describe the
-snapshot, not PnL, edge, parity or promotion. Old runs and caches remain unknown.
+New associated launches inspect canonical OI and liquidation Parquet files for
+each requested UTC day. `verified` means a readable, nonempty file whose integer
+millisecond timestamps all fall within that day; each observation includes row
+count, timestamp range and file SHA-256. `empty` is distinct from `missing`;
+corrupt or out-of-day files are `unreadable`. Inspection is bounded (366 days,
+64 MiB per file, 256 MiB total, two million rows per file); exceeded limits or
+unavailable readers yield `unknown`. These are launch-time observations, not
+proof of complete sampling or of what the subprocess actually consumed. They do
+not certify PnL, edge, parity or promotion. Old runs and caches remain unknown.

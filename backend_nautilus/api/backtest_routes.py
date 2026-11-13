@@ -874,8 +874,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 or body.execution_mode != "nautilus_trade_fill" or body.cache_mode != "none"
                 or body.max_ticks is not None or body.legacy_bar_exits or body.use_indicator_cache):
             raise HTTPException(status_code=409, detail="generator replay context mismatch")
-        from backend_nautilus.api.replay_input_evidence import inspect_inputs
-        tracking_context = {**association, "input_availability": inspect_inputs(_DATA_DIR, body.date_from, body.date_to), "yaml_fingerprint": fingerprint,
+        tracking_context = {**association, "yaml_fingerprint": fingerprint,
             "date_from": body.date_from, "date_to": body.date_to, "capital": body.capital,
             "leverage": body.leverage, "slippage_pct": body.slippage_pct, "fees_pct": body.fees_pct,
             "maker_fees_pct": body.maker_fees_pct, "planner_mode": body.planner_mode,
@@ -1115,6 +1114,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
 
     if tracking_context is not None:
         from backend_nautilus.api import replay_tracking
+        from backend_nautilus.api.replay_input_evidence import inspect_inputs
+        tracking_context["input_availability"] = inspect_inputs(_DATA_DIR, body.date_from, body.date_to)
         try:
             replay_tracking.create(_REPLAY_TRACKING_DIR, run_id, tracking_context, run.out_dir, strategy_name)
         except (OSError, ValueError) as exc:
@@ -1397,6 +1398,17 @@ async def get_replay_association(run_id: str, strategy_id: int, generator_run_id
         raise HTTPException(status_code=409, detail=f"Replay tracking unavailable: {exc}") from exc
 
 
+def _run_input_availability(run: _BacktestRun) -> dict:
+    from backend_nautilus.api.replay_input_evidence import describe_inputs
+    from backend_nautilus.api import replay_tracking
+    fallback = describe_inputs(run.date_from, run.date_to)
+    try:
+        tracking = replay_tracking.load(_REPLAY_TRACKING_DIR, run.run_id)
+        return tracking["context"].get("input_availability", fallback) if tracking else fallback
+    except (ValueError, OSError):
+        return fallback
+
+
 @router.get("/runs/{run_id}/status")
 async def get_run_status(run_id: str, response: Response) -> dict:
     """Poll status for a run. Includes log_tail for progress display."""
@@ -1416,6 +1428,7 @@ async def get_run_status(run_id: str, response: Response) -> dict:
         run.progress_pct, run.status_message = _parse_progress_from_log(run.log_path, total)
 
     out = run.to_status_dict()
+    out["input_availability"] = _run_input_availability(run)
 
     # Attach log tail
     if run.log_path and run.log_path.exists():
@@ -1593,17 +1606,8 @@ async def get_run_result(run_id: str, response: Response) -> dict:
     if cache_source in (None, "", "none"):
         cache_source = None
 
-    from backend_nautilus.api.replay_input_evidence import describe_inputs
-    from backend_nautilus.api import replay_tracking
-    input_availability = describe_inputs(run.date_from, run.date_to)
-    try:
-        tracking = replay_tracking.load(_REPLAY_TRACKING_DIR, run_id)
-        if tracking:
-            input_availability = tracking["context"].get("input_availability", input_availability)
-    except (ValueError, OSError):
-        pass
     out = {
-        "input_availability": input_availability,
+        "input_availability": _run_input_availability(run),
         "run_id": run_id,
         "strategy": run.strategy,
         "date_from": run.date_from,

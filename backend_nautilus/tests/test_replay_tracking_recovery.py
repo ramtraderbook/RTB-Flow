@@ -79,6 +79,12 @@ def test_association_checks_current_generator_row(tmp_path, monkeypatch):
 
 
 def test_concurrent_associated_launch_deduplicates_until_terminal(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    oi = tmp_path / 'data' / 'btcusdt' / 'oi_history'
+    oi.mkdir(parents=True)
+    for day, stamp in [('2026-01-01', 1767225600000), ('2026-01-02', 1767312000000)]:
+        pq.write_table(pa.table({'timestamp': [stamp], 'sum_open_interest': [1.0]}), oi / f'{day}.parquet')
     class Storage:
         async def get_strategy_by_id(self, strategy_id):
             return {"run_id": "gen-1", "yaml_content": "name: example\n"}
@@ -126,6 +132,9 @@ def test_concurrent_associated_launch_deduplicates_until_terminal(tmp_path, monk
     routes._RUNS.clear()
     recovered = asyncio.run(routes.get_run_status(third['run_id'], Response()))
     assert recovered['status'] == 'done'
+    assert recovered['input_availability']['oi']['status'] == 'verified'
+    result = asyncio.run(routes.get_run_result(third['run_id'], Response()))
+    assert result['input_availability'] == recovered['input_availability']
     assert routes.get_run_replay_evidence(third['run_id'])['equity_curve'] == []
     (run.out_dir / 'metrics.json').write_text('{}')
     with pytest.raises(HTTPException) as error:
