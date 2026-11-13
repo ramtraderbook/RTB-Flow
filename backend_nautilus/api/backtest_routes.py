@@ -250,6 +250,10 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
             # Old records predate started_at; normal run IDs contain epoch seconds.
             match = re.match(r"naut_(\d+)_", path.name)
             started_at = record.get("started_at") or (int(match.group(1)) if match else None)
+            if started_at is not None and (isinstance(started_at, bool)
+                    or not isinstance(started_at, (int, float))
+                    or not math.isfinite(started_at) or started_at < 0):
+                raise replay_tracking.TrackingError(f"record {path.name}: invalid started_at")
             interrupted.append({"run_id": path.name, "status": "interrupted", "started_at": started_at})
     return max(interrupted, key=lambda item: (item["started_at"] or 0, item["run_id"])) if interrupted else None
 
