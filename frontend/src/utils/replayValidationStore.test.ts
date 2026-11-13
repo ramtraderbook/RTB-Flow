@@ -6,6 +6,34 @@ const record = { strategyId: '7', owningRunId: 'gen1', replayRunId: 'naut_1', da
 describe('reload recovery', () => {
   beforeEach(() => { localStorage.clear(); resetReplayValidations() })
   afterEach(() => vi.restoreAllMocks())
+  it('handles denied storage reads without launching automatically', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new DOMException('denied', 'SecurityError') })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const restored = await restoreReplayValidation(7, 'gen1')
+    expect(restored.storageWarning).toMatch(/storage/i)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+  it('continues one in-memory launch when storage quota is exceeded', async () => {
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('quota', 'QuotaExceededError') })
+    let finishStatus: ((value: Response) => void) | undefined
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const path = String(url)
+      if (path.endsWith('/replay-approval-preflight')) return { ok: true, json: async () => ({ ready: true }) } as Response
+      if (path.endsWith('/runs/gen1')) return { ok: true, json: async () => ({ date_from: record.dateFrom, date_to: record.dateTo }) } as Response
+      if (path.endsWith('/strategies/7')) return { ok: true, json: async () => ({ yaml_content: 'name: x' }) } as Response
+      if (path.endsWith('/backtest/run')) return { ok: true, json: async () => ({ run_id: 'fresh_1' }) } as Response
+      if (path.endsWith('/status')) return new Promise<Response>((resolve) => { finishStatus = resolve })
+      return { ok: true, json: async () => ({ replay_approval: null }) } as Response
+    })
+    const first = startReplayValidation(7, 'gen1')
+    await vi.waitFor(() => expect(finishStatus).toBeDefined())
+    expect(getReplayValidationState(7).storageWarning).toMatch(/storage/i)
+    const second = startReplayValidation(7, 'gen1')
+    expect(second).toBe(first)
+    finishStatus!({ ok: true, json: async () => ({ status: 'done' }) } as Response)
+    expect((await first).freshRunId).toBe('fresh_1')
+    expect(fetchSpy.mock.calls.filter(([url]) => String(url).endsWith('/backtest/run'))).toHaveLength(1)
+  })
   it('clears a definitive launch rejection but retains an unknown network outcome', async () => {
     let networkFailure = false
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {

@@ -173,6 +173,11 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
           Relanzar de todos modos
         </button>
       )}
+      {state.storageWarning && (
+        <div style={{ ...S.note, color: C.warn, marginTop: 6 }} role="status">
+          {state.storageWarning}
+        </div>
+      )}
       {error && (
         <div style={{ ...S.note, color: C.bad, marginTop: 6 }} role="alert">
           No se pudo validar: {error}

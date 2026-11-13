@@ -683,12 +683,22 @@ class GeneratorStorage:
 
     async def get_recoverable_classic_runs(self) -> list[dict]:
         conn = self._db._conn
-        async with conn.execute("""SELECT r.run_id, r.worker_nonce, r.worker_handshake
+        async with conn.execute("""SELECT r.run_id, r.worker_nonce, r.worker_handshake, r.status
             FROM generator_runs r LEFT JOIN generator_milestones m ON m.run_id=r.run_id
-            WHERE r.run_type='llm' AND r.status IN ('in_progress','running')
+            WHERE r.run_type='llm' AND (r.status IN ('in_progress','running')
+              OR (r.worker_nonce IS NOT NULL AND r.status IN ('completed','stopped','error','failed','interrupted')))
               AND m.run_id IS NULL ORDER BY r.created_at, r.run_id""") as cur:
             rows = await cur.fetchall()
-        return [dict(zip(('run_id', 'worker_nonce', 'worker_handshake'), row)) for row in rows]
+        return [dict(zip(('run_id', 'worker_nonce', 'worker_handshake', 'status'), row)) for row in rows]
+
+    async def clear_terminal_worker_lease(self, run_id: str, nonce: str) -> bool:
+        """Forget only the same terminal reservation after verified lease cleanup."""
+        conn = self._db._conn
+        cur = await conn.execute("""UPDATE generator_runs SET worker_nonce=NULL, worker_handshake=0
+            WHERE run_id=? AND worker_nonce=?
+              AND status IN ('completed','stopped','error','failed','interrupted')""", (run_id, nonce))
+        await conn.commit()
+        return cur.rowcount == 1
 
     async def resolve_worker_interrupted(self, run_id: str, nonce: str | None, handshake: int | None) -> bool:
         conn = self._db._conn

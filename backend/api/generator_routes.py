@@ -2736,7 +2736,10 @@ async def _start_llm_run_locked(
     ]
     if not screening_milestone:
         worker_nonce = uuid.uuid4().hex
-        await storage.record_worker_launch(run_id, worker_nonce)
+        try:
+            await storage.record_worker_launch(run_id, worker_nonce)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         cmd.extend(['--worker-nonce', worker_nonce])
 
     # Redirigir stdout/stderr del worker a un archivo de log dedicado.

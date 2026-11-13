@@ -375,7 +375,17 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
                 pass
     finally:
         if lease is not None:
+            terminal = False
+            try:
+                final_row = await _fetch_run_row(conn, run_id)
+                terminal = bool(final_row and final_row.get('worker_nonce') == worker_nonce and
+                                final_row.get('status') in ('completed', 'stopped', 'error', 'failed', 'interrupted'))
+            except Exception:
+                logger.exception('Could not verify terminal state for lease cleanup')
             lease.close()
+            if terminal:
+                from backend.generator.run_recovery import cleanup_terminal_lease
+                await cleanup_terminal_lease(GeneratorStorage(handshake_db), run_id, worker_nonce)
         try:
             await conn.close()
         except Exception:

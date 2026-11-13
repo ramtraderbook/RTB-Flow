@@ -259,6 +259,139 @@ async def test_owned_or_ambiguous_worker_remains_unchanged(context, monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_retry_race_returns_conflict_not_server_error(context, monkeypatch, tmp_path):
+    from backend.tests.generator.strategy_intent_test_helpers import request_payload
+    client, storage = context
+    await storage._db._conn.execute("UPDATE generator_runs SET status='completed' WHERE run_id='llm_old'")
+    await storage._db._conn.commit()
+    _, popen = mock_launch_dependencies(monkeypatch, tmp_path)
+    payload = {'strategy_request': request_payload(mode='staged', ambiguities=[])}
+    staged = await client.post('llm/runs', json=payload)
+    assert staged.status_code == 200
+    run_id = staged.json()['run_id']
+    nonce = 'a' * 32
+    await storage._db._conn.execute("UPDATE generator_runs SET worker_nonce=?, worker_handshake=1 WHERE run_id=?", (nonce, run_id))
+    await storage._db._conn.commit()
+    monkeypatch.setattr('backend.generator.run_recovery.probe_worker', lambda *args: 'dead')
+    original = storage.record_worker_launch
+
+    async def interleave(candidate, new_nonce):
+        poll = await client.get('llm/runs/active')
+        assert poll.status_code == 200
+        return await original(candidate, new_nonce)
+
+    monkeypatch.setattr(storage, 'record_worker_launch', interleave)
+    response = await client.post('llm/runs', json=payload)
+    assert response.status_code == 409
+    assert response.json() == {'detail': 'worker launch reservation unavailable'}
+    assert (await storage.get_run_detail(run_id))['status'] == 'error'
+    popen.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_terminal_lease_reconciliation_removes_only_unheld_lease(context, monkeypatch):
+    from backend.generator import run_recovery
+    from backend.generator.run_recovery import create_lease, lease_path
+    client, storage = context
+    nonce = 'e' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    await storage.record_worker_handshake('llm_old', nonce)
+    lease = create_lease(storage._db._path, nonce)
+    path = lease_path(storage._db._path, nonce)
+    await storage._db._conn.execute("UPDATE generator_runs SET status='completed' WHERE run_id='llm_old'")
+    await storage._db._conn.commit()
+    original = run_recovery.remove_dead_lease
+    cleanup = MagicMock(side_effect=original)
+    monkeypatch.setattr(run_recovery, 'remove_dead_lease', cleanup)
+    try:
+        assert (await client.get('llm/runs/active')).status_code == 200
+        assert path.exists()
+        assert [r['run_id'] for r in await storage.get_recoverable_classic_runs()] == ['llm_old']
+        assert (await storage.get_run_detail('llm_old'))['worker_nonce'] == nonce
+    finally:
+        lease.close()
+    assert (await client.get('llm/runs/active')).status_code == 200
+    assert not path.exists()
+    assert await storage.get_recoverable_classic_runs() == []
+    assert (await storage.get_run_detail('llm_old'))['worker_nonce'] is None
+    calls = cleanup.call_count
+    assert (await client.get('llm/runs/active')).status_code == 200
+    assert cleanup.call_count == calls
+
+
+@pytest.mark.asyncio
+async def test_absent_terminal_lease_is_forgotten_without_probing_again(context, monkeypatch):
+    from backend.generator import run_recovery
+    client, storage = context
+    nonce = '8' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    await storage._db._conn.execute("UPDATE generator_runs SET status='completed' WHERE run_id='llm_old'")
+    await storage._db._conn.commit()
+    cleanup = MagicMock(side_effect=run_recovery.remove_dead_lease)
+    monkeypatch.setattr(run_recovery, 'remove_dead_lease', cleanup)
+    assert (await client.get('llm/runs/active')).status_code == 200
+    assert (await storage.get_run_detail('llm_old'))['worker_nonce'] is None
+    assert await storage.get_recoverable_classic_runs() == []
+    assert (await client.get('llm/runs/active')).status_code == 200
+    assert cleanup.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_clean_completion_cleans_its_lease(context, monkeypatch, tmp_path):
+    from backend.generator import worker
+    from backend.generator.run_recovery import lease_path
+    _, storage = context
+    nonce = '9' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    summary = MagicMock(stop_reason=None, best_fitness=0, passed_count=0, failed_count=0, total_cost_usd=0)
+    engine = MagicMock()
+    engine.run_llm = AsyncMock(return_value=summary)
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine', lambda **kwargs: engine)
+    import sys
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, 'backend.registry_bootstrap', SimpleNamespace(build_backtest_registry=lambda: (MagicMock(), None, None)))
+    await worker._run('llm_old', storage._db._path, str(tmp_path), nonce)
+    assert (await storage.get_run_detail('llm_old'))['status'] == 'completed'
+    assert not lease_path(storage._db._path, nonce).exists()
+    engine.run_llm.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_terminal_error_cleans_its_lease(context, tmp_path):
+    from backend.generator import worker
+    from backend.generator.run_recovery import lease_path
+    _, storage = context
+    nonce = 'b' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    await storage._db._conn.execute("UPDATE generator_runs SET config_json=? WHERE run_id='llm_old'", ('{"use_nautilus": false}',))
+    await storage._db._conn.commit()
+    await worker._run('llm_old', storage._db._path, str(tmp_path), nonce)
+    assert (await storage.get_run_detail('llm_old'))['status'] == 'error'
+    assert not lease_path(storage._db._path, nonce).exists()
+
+
+@pytest.mark.asyncio
+async def test_completion_between_probe_and_interruption_cas_is_not_unresolved(context, monkeypatch):
+    client, storage = context
+    nonce = 'a' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    await storage.record_worker_handshake('llm_old', nonce)
+    monkeypatch.setattr('backend.generator.run_recovery.probe_worker', lambda *args: 'dead')
+    original = storage.mark_worker_interrupted
+
+    async def complete_first(run_id, worker_nonce):
+        await storage._db._conn.execute("UPDATE generator_runs SET status='completed' WHERE run_id=?", (run_id,))
+        await storage._db._conn.commit()
+        return await original(run_id, worker_nonce)
+
+    monkeypatch.setattr(storage, 'mark_worker_interrupted', complete_first)
+    response = await client.get('llm/runs/active')
+    assert response.status_code == 200
+    assert response.json() == {'active': False, 'run_id': None, 'status': None}
+    assert (await storage.get_run_detail('llm_old'))['status'] == 'completed'
+
+
+@pytest.mark.asyncio
 async def test_proven_dead_marks_interrupted_without_losing_results(context, monkeypatch):
     client, storage = context
     await storage.record_worker_launch('llm_old', 'b' * 32)

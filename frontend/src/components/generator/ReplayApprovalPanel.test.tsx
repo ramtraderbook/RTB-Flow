@@ -53,6 +53,32 @@ describe('ReplayApprovalPanel', () => {
     expect(screen.getByText(/métricas son aproximadas/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
   })
+  it('visibly reports denied browser storage without launching', async () => {
+    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new DOMException('denied', 'SecurityError') })
+    try {
+      render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+      expect(await screen.findByText(/storage/i)).toBeInTheDocument()
+      expect(validateWithFreshReplay).not.toHaveBeenCalled()
+    } finally { get.mockRestore() }
+  })
+  it('visibly warns about quota failure while keeping a single launch', async () => {
+    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('quota', 'QuotaExceededError') })
+    let finish: (value: any) => void = () => {}
+    vi.mocked(validateWithFreshReplay).mockImplementation(async (options: any) => {
+      options.onLaunchContext({ dateFrom: '2026-01-01', dateTo: '2026-01-02', capital: 500, leverage: 5 })
+      options.onPhase('running', 'fresh_1')
+      return new Promise((resolve) => { finish = resolve })
+    })
+    try {
+      render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+      const button = screen.getByRole('button', { name: 'Validar con Replay completo' })
+      fireEvent.click(button)
+      expect(await screen.findByText(/storage/i)).toBeInTheDocument()
+      fireEvent.click(button)
+      expect(validateWithFreshReplay).toHaveBeenCalledTimes(1)
+      finish({ freshRunId: 'fresh_1', replayApproval: null })
+    } finally { set.mockRestore() }
+  })
   it('shows a stored verdict without launching anything', () => {
     render(<ReplayApprovalPanel strategyId={7} runId="run_1" initialApproval={APPROVED} />)
     expect(screen.getByText('APROBADA · Replay completo')).toBeInTheDocument()
