@@ -278,15 +278,23 @@ export default function LLMResultsPanel() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const timerRef = useRef<any>(null)
 
+  // Identity can repeat (A -> B -> A); invalidate requests by selection lifetime.
+  const selectionVersion = useRef(0)
+  useEffect(() => {
+    selectionVersion.current += 1
+    return () => { selectionVersion.current += 1 }
+  }, [runId, runType])
+
   const fetchRunStatus = useCallback(async () => {
     if (!runId) return
+    const version = selectionVersion.current
     try {
       const res = await fetch(
         runType === 'milestone'
           ? `${API}/llm/milestones/${runId}`
           : `${API}/llm/runs/${runId}/status`,
       )
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       if (!res.ok) {
         setStatusError(`No se pudo actualizar el estado del run (HTTP ${res.status}).`)
         return
@@ -294,7 +302,7 @@ export default function LLMResultsPanel() {
       setStatusError(null)
       {
         const data = await res.json()
-        if (useGeneratorStore.getState().runId !== runId) return
+        if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
         setRunStatus(data)
         if (runType === 'milestone') {
           const terminal = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'].includes(data.state)
@@ -308,7 +316,7 @@ export default function LLMResultsPanel() {
         }
       }
     } catch (err) {
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       console.error('[LLMResultsPanel] Error fetching status:', err)
       setStatusError('No se pudo actualizar el estado del run (sin conexión con el backend).')
     }
@@ -317,12 +325,13 @@ export default function LLMResultsPanel() {
   // Classic runs only: the funnel is computed from llm_iterations.
   const fetchFunnel = useCallback(async () => {
     if (!runId || runType === 'milestone') return
+    const version = selectionVersion.current
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/funnel`)
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       if (res.ok) {
         const data = await res.json()
-        if (useGeneratorStore.getState().runId !== runId) return
+        if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
         setFunnel(data)
         setFunnelError(null)
       } else if (res.status === 404) {
@@ -332,7 +341,7 @@ export default function LLMResultsPanel() {
         setFunnelError(`No se pudo cargar el embudo (HTTP ${res.status}).`)
       }
     } catch (err) {
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       console.error('[LLMResultsPanel] Error fetching funnel:', err)
       setFunnelError('No se pudo cargar el embudo (sin conexión con el backend).')
     }
@@ -341,19 +350,20 @@ export default function LLMResultsPanel() {
   const fetchIterations = useCallback(async () => {
     // Milestone runs have no classic iterations endpoint (S11): never call it.
     if (!runId || runType === 'milestone') return
+    const version = selectionVersion.current
     try {
       const res = await fetch(`${API}/llm/runs/${runId}/iterations?only_passed=${onlyPassed}`)
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       if (!res.ok) {
         setIterationsError(`No se pudieron cargar las iteraciones (HTTP ${res.status}).`)
         return
       }
       const data = await res.json()
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       setIterationsError(null)
       setDisplayIterations(Array.isArray(data) ? data : [])
     } catch (err) {
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       console.error('[LLMResultsPanel] Error fetching iterations:', err)
       setIterationsError('No se pudieron cargar las iteraciones (sin conexión con el backend).')
     }
@@ -389,8 +399,9 @@ export default function LLMResultsPanel() {
 
   // Clear all run-local state on every history switch, including terminal runs.
   useEffect(() => {
+    const version = selectionVersion.current
     queueMicrotask(() => {
-      if (useGeneratorStore.getState().runId !== runId) return
+      if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       setRunStatus(null)
       setDisplayIterations([])
       setSelectedIteration(null)

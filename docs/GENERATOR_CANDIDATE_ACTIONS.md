@@ -14,3 +14,5 @@ El milestone muestra el embudo por etapa y los rechazos de Cribado, incluso sin 
 ## Límites
 
 El estado de Replay no sobrevive una recarga de página o reinicio del backend. Los costos de ejecución de Replay lanzado desde la UI son los defaults actuales del flujo compartido, no necesariamente los del run original. Las decisiones finales de identidad, ventana, filtros y robustez pertenecen al servidor; guardar no arma ni ejecuta órdenes.
+
+History polling is bound to each selection lifetime, not just its run ID: returning from run A to B to A does not admit responses or errors from the first A selection.
