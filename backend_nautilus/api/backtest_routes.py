@@ -279,7 +279,10 @@ def _archive_stale_fresh_tracking(run_id: str) -> None:
     directory = root / run_id
     if not directory.exists():
         return
-    record = replay_tracking.load(root, run_id)
+    try:
+        record = replay_tracking.load(root, run_id)
+    except (ValueError, OSError) as exc:
+        raise replay_tracking.TrackingError(f"record {run_id}: {exc}") from exc
     status = (record or {}).get("status")
     if status not in ("error", "cancelled", "interrupted"):
         raise replay_tracking.TrackingError(f"record {run_id}: existing {status or 'unknown'} tracking")
@@ -1244,10 +1247,15 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         try:
             existing, supersedes = await asyncio.to_thread(reserve_associated)
         except asyncio.CancelledError:
-            with _GENERATOR_REPLAY_LOCK:
-                abandoned.set()
-                if _RUNS.get(run_id) is run:
-                    _RUNS.pop(run_id, None)
+            # Never take the scan lock on the event loop: flag the abandonment
+            # (the thread then skips insertion) and drop an already-inserted
+            # reservation from a worker thread.
+            abandoned.set()
+            def _drop_reservation():
+                with _GENERATOR_REPLAY_LOCK:
+                    if _RUNS.get(run_id) is run:
+                        _RUNS.pop(run_id, None)
+            threading.Thread(target=_drop_reservation, daemon=True).start()
             raise
         if existing is not None:
             return {**existing, "deduplicated": True}
