@@ -1423,16 +1423,38 @@ class GeneratorStorage:
                ORDER BY s.id""", (run_id,)
         ) as cursor:
             rows = await cursor.fetchall()
+        # Canonical parsing costs ~1.5 ms per row (measured: 20k rows ~31 s per
+        # lookup), so identities are memoized by the raw text digest: unchanged
+        # history is parsed once per process and an edited yaml_content is
+        # re-evaluated. Uncached parsing runs off the event loop.
+        cache = self.__dict__.setdefault('_cross_run_identity_cache', {})
+
+        def _identities(texts):
+            for text in texts:
+                key = hashlib.sha256(text.encode('utf-8')).hexdigest()
+                if key in cache:
+                    continue
+                try:
+                    cache[key] = (canonical_yaml_sha256(text), diversity_fingerprint(text))
+                except (ValueError, TypeError, AttributeError, yaml.YAMLError):
+                    cache[key] = None
+
+        pending = [text for _, _, text in rows if isinstance(text, str)
+                   and hashlib.sha256(text.encode('utf-8')).hexdigest() not in cache]
+        if pending:
+            await asyncio.to_thread(_identities, pending)
         same_thesis = None
         for strategy_id, prior_run, prior_yaml in rows:
-            try:
-                prior_identity = canonical_yaml_sha256(prior_yaml)
-                if prior_identity == identity:
-                    return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}
-                if same_thesis is None and diversity_fingerprint(prior_yaml) == thesis:
-                    same_thesis = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
-            except (ValueError, TypeError, yaml.YAMLError):
+            if not isinstance(prior_yaml, str):
                 continue
+            entry = cache.get(hashlib.sha256(prior_yaml.encode('utf-8')).hexdigest())
+            if entry is None:
+                continue
+            prior_identity, prior_thesis = entry
+            if prior_identity == identity:
+                return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}
+            if same_thesis is None and prior_thesis == thesis:
+                same_thesis = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
         return same_thesis
 
     async def count_distinct_canonical_screening_yamls(self, run_id: str) -> int:

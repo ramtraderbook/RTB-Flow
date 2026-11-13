@@ -18,6 +18,10 @@ S6. (Rec 3) An experiment registry record per run: reproducible identity from ex
 
 S7. Constraints: no edits to the Cribado hash surface or new BacktestConfig fields; no change to promotion authority beyond S2's economics requirement; Judgment Day and independent verification per the project's usual rules for shared contracts/concurrency.
 
+S8. (Rec 2, now in scope per owner condition "La 2, solo si usás el prefiltro": the financial prefilter is forced on at backend/api/generator_routes.py:1174 and iterator.py:955) Measure prefilter false negatives offline: a CLI selects a deterministic sample of candidates rejected by the Cribado financial prefilter from persisted runs, replays each with a fresh full-window Replay Nautilus using the run window/economics and the operator filters, and reports how many the Replay would have approved (rate, sample size, uncertainty interval, per-candidate evidence). Read-only on the generator DB and data; output only to an explicit report path; never changes approval/promotion; Cribado PnL never used as approval. Tests with synthetic fixtures and a stubbed replay.
+S9. (Review advisory R3-001) The lookahead audit must be proven through audit() itself with input-dependent controls: a strategy whose signals depend on data after the cutoff must be reported as divergent, and a causal one as clean, by actually clipping the inputs.
+S10. (Rec 5 advisory) Cross-run dedup cost and concurrency are measured/justified with evidence (lookup time at realistic row counts; whether two LLM runs can run at once), and fixed if the evidence shows a real problem.
+
 ## Tasks
 
 - [x] T1 — S2 — done (e31f5a0): run economics in UI Replay (frontend util + backtest association/Fresh binding + promote/approval). Route: gentle-ai-worker (parallel with T2).
@@ -25,7 +29,12 @@ S7. Constraints: no edits to the Cribado hash surface or new BacktestConfig fiel
 - [x] T3 — S4 — done: search-risk summary API + candidate detail UI.
 - [x] T4 — S5 — done (fe8766e; test fix e042e62): cross-run duplicate detection and visible reason.
 - [x] T5 — S6 — done: experiment registry record + comparison endpoint.
-- [ ] T6 — S1-S7 — in_progress: seams, independent verification, native assess, delivery.
+- [x] T6 — S1-S7 — done (b04a741 published): seams, independent verification, native assess, delivery.
+
+- [x] T7 — S8 — done: prefilter false-negative measurement CLI.
+- [x] T8 — S9 — done: input-dependent lookahead audit controls.
+- [x] T9 — S10 — done: dedup cost/concurrency evidence.
+- [ ] T10 — S8-S10 + QA — pending: browser QA of Generator page on live :5173 (read-only, no runs), verification, delivery.
 
 ## Log
 
@@ -42,3 +51,14 @@ L5 (Rec 4 done, worker mwf7hakm-3k-i1zw -> mwf7ih95-3l-idmy): the existing check
 L7 (Rec 3 done, worker continuation mwf855a1-3q-te4p): robustness per strategy reuses search_risk classification (no invented bindings); comparison reports run-level field differences and strategy buckets (only A / only B / shared by canonical YAML hash, with differing Replay verdict or robustness state); read-only, 404/400 contracts, DB bytes unchanged. RED 1 failed/32 passed (robustness unknown) -> 33PASS; generator 584PASS. Next: seams, independent verification, native assess, delivery.
 
 L8 (independent verify, clone at 9751ae0, task mwf8faji-3s-su7z): S3-S7 Met; S2 blocker: persisted taker_fee/maker_fee=False became 0 fees and was accepted (bool before numeric check). Fix: reject non-numeric/bool fractional fees before scaling; regression test_run_economics_invalid_types.py RED 2 failed/30 passed -> 32PASS; generator+rec6+replay 637PASS. Integration vs 7e1be47: backend/tests+tests 3909 passed, 0 candidate-only failures; native seams 545PASS; frontend 118 files/1096PASS, tsc and eslint OK. S1 advisory (pre-existing, not introduced here): financial_prefilter is forced True at generator_routes.py:1174 and iterator dispatch, so the Rec 2 exclusion rationale "prefilter off" is inaccurate; reported to the owner.
+
+L9: native review lineage review-58e026530b88701a (risk+reliability) approved and acknowledged; advisory R3-001: lookahead controls compare hand-authored tuples, not input-dependent runs through audit() (follow-up). Atomic fast-forward push 7e1be47..b04a741 to master and feature, confirmed by ls-remote.
+
+L10 (owner, verbatim): "no debemos dejas pendientes". Owner selected only "QA en navegador" (read-only Playwright on live :5173, no runs) among live actions; live deploy/restart and a real LLM run were NOT selected and stay owner decisions. Code pendings become S8-S10.
+
+L11 (T8, worker mwfb63ox-3u-ehad): input-derived controls through audit() with synthetic parquet (future-dependent -> divergent at first cutoff; causal -> clean; runner inputs clipped below each cutoff; sources byte-unchanged). Passed immediately, no defect (no RED observed: these are characterization controls); 9PASS, --help exit 0.
+
+L12 (T7, worker mwfb3v8f-3t-5b6n -> mwfb7oho-3v-g9e2): offline prefilter false-negative CLI (read-only sqlite mode=ro, selects only fitness_json.screening_evidence.financial_prefilter rejections, seeded sample, fresh Replay Nautilus subprocess nautilus_trade_fill without cache flags, run economics, operator filters re-applied, Wilson 95%, skipped reasons). RED 4 collected failures -> 5PASS; --help exit 0; generator 616PASS. Explorer mwfbe91l-3w-9vqz confirmed the subprocess contract against run_backtest_nautilus.py (--output is a dir with metrics.json/trades.json/equity.json; no prompt; --strategy resolves <strategies-dir>/candidate.yaml; zero trades = exit 0). Not run on real data (requires owner authorization for real backtests).
+
+L13 (T9, parent inline): concurrency: AUTO/MANUAL/LLM share one generator slot (_current_process, generator_routes.py:233-242), so two LLM runs cannot overlap; no reservation needed. Cost: benchmark (synthetic DB) measured 1.3 s / 7.4 s / 31.2 s per lookup at 1k/5k/20k rows, CPU-bound YAML parsing on the event loop = real problem. Fix: memoize (canonical sha, fingerprint) by raw-text sha256 (edited yaml_content re-evaluated), uncached parsing via asyncio.to_thread. RED (re-parse count 2 != 1) -> GREEN; after: first 1.4/5.7/22.7 s off-loop, repeat 0.003/0.015/0.069 s. Suite 646PASS.
+L14 (T10 QA, owner-selected, read-only Playwright on live :5173): /generator AUTO and LLM tabs and run history render, 0 console errors, API calls 200. The live Desktop checkout runs 88ff832 (old code: LLM backtest mode still offers "Fast", default model claude-haiku-4-5, history empty), so none of this feature is visible live until the owner deploys.

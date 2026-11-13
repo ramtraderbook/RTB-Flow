@@ -166,3 +166,35 @@ async def test_second_run_with_identical_proposal_skips_backtest(tmp_path):
         assert 'duplicate of run run_a' in request.messages[-1].content
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_lookup_parses_each_stored_yaml_once_and_sees_edits(tmp_path, monkeypatch):
+    """S10: repeated lookups must not re-parse unchanged history (measured ~1.5 ms/row),
+    while an edited yaml_content is re-evaluated."""
+    import backend.generator.screening_priority as sp
+    db = Database(str(tmp_path / 'cache.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        prior = {'name': 'p', 'direction': 'LONG', 'required_conditions': []}
+        sid = await storage.save_llm_iteration(
+            run_id='prior', iteration_number=1, strategy_yaml='', yaml_content=yaml.safe_dump(prior),
+            backtest_result={'outcome': 'fail_fitness'},
+            fitness_result={'strategy_name': 'p', 'passes_filters': False})
+        calls = []
+        real = sp.canonical_yaml_sha256
+        monkeypatch.setattr(sp, 'canonical_yaml_sha256', lambda text: (calls.append(text), real(text))[1])
+        probe = yaml.safe_dump({'name': 'q', 'direction': 'SHORT', 'required_conditions': []})
+        assert await storage.find_cross_run_match('current', probe) is None
+        first = len(calls)
+        assert await storage.find_cross_run_match('current', probe) is None
+        assert len(calls) - first == 1  # only the probe itself
+        await db._conn.execute('UPDATE generator_strategies SET yaml_content=? WHERE id=?',
+                               (probe, sid))
+        await db._conn.commit()
+        match = await storage.find_cross_run_match('current', probe)
+        assert match == {'kind': 'duplicate', 'run_id': 'prior', 'strategy_id': sid}
+    finally:
+        await db.close()
