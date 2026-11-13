@@ -41,6 +41,13 @@ from pathlib import Path
 
 import pytest
 
+# Placeholder Binance credentials for env-less worktrees/CI (same convention as
+# backend_nautilus/tests/conftest.py): backend.config.Settings requires them at
+# import time. ``setdefault`` never clobbers a real process environment value,
+# so tests never use real exchange keys and no test performs Binance calls.
+os.environ.setdefault("BINANCE_API_KEY", "test")
+os.environ.setdefault("BINANCE_API_SECRET", "test")
+
 # ── Capa 1: redirigir los paths del supervisor ANTES de cualquier import ────
 if not os.environ.get("RTB_SUPERVISOR_LOGS_DIR"):
     _TEST_LOGS_DIR = tempfile.mkdtemp(prefix="rtb-test-logs-")

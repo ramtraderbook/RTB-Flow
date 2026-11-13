@@ -117,7 +117,7 @@ async def _check_pause_requested(conn, run_id: str) -> bool:
     return False
 
 
-async def _mark_run_failed(conn, run_id: str, error_msg: str, worker_nonce: str | None = None) -> None:
+async def _mark_run_failed(conn, run_id: str, error_msg: str, *, worker_nonce: str | None = None) -> None:
     """Marca el run como fallido en la DB."""
     now = datetime.now(timezone.utc).isoformat()
     try:
@@ -253,7 +253,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             # the frontend's error-state rendering; 'failed' is invisible to
             # both. storage.mark_run_failed stays untouched — it is shared
             # with the LLM completion path.
-            await _mark_run_failed(conn, run_id, LEGACY_ENGINE_RETIRED_MSG, worker_nonce)
+            await _mark_run_failed(conn, run_id, LEGACY_ENGINE_RETIRED_MSG, worker_nonce=worker_nonce)
             return
 
         # 6. Marcar el run como in_progress (ya debería estarlo, pero reconfirmar)
@@ -370,7 +370,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
         logger.exception("Worker error para run %s: %s", run_id, exc)
         if may_mark_failed:
             try:
-                await _mark_run_failed(conn, run_id, str(exc), worker_nonce)
+                await _mark_run_failed(conn, run_id, str(exc), worker_nonce=worker_nonce)
             except Exception:
                 pass
     finally:
