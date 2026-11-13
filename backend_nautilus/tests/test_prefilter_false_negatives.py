@@ -119,3 +119,34 @@ def test_cli_success_empty_pool(tmp_path):
                              '--data-dir', str(data)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert json.loads(out.read_text())['sample_size'] == 0
+
+
+def test_wal_database_creates_no_sidecars(tmp_path):
+    """S8: measuring must not create -wal/-shm files next to a WAL-mode source DB."""
+    import hashlib
+    import sqlite3
+    import pytest
+    from backend_nautilus.analysis.prefilter_false_negatives import measure
+
+    db = tmp_path / "generator.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("""
+            CREATE TABLE generator_runs(run_id TEXT, config_json TEXT);
+            CREATE TABLE generator_strategies(
+                id INTEGER, run_id TEXT, yaml_content TEXT,
+                fitness_json TEXT, result_class TEXT
+            );
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+    def snapshot():
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.iterdir()}
+
+    before = snapshot()
+    report = measure(db, 1, 42, lambda candidate: pytest.fail("empty population"))
+    assert report["sample_size"] == 0
+    assert snapshot() == before

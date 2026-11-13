@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -36,12 +37,21 @@ def measure(db, sample, seed, runner, runs=None):
     path = Path(db).resolve()
     if not path.is_file():
         raise ValueError('database does not exist')
-    uri = path.as_uri() + '?mode=ro'
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute('''SELECT s.id, s.run_id, s.yaml_content, s.fitness_json,
-            r.config_json FROM generator_strategies s JOIN generator_runs r ON r.run_id=s.run_id
-            WHERE s.result_class='SCREENING' ORDER BY s.run_id, s.id''').fetchall()
+    # Even with mode=ro, SQLite creates -wal/-shm sidecars beside a WAL-mode
+    # database. Read a private snapshot (main file + WAL) in system temp so
+    # the source directory is never written.
+    with tempfile.TemporaryDirectory(prefix='prefilter-db-') as snap_dir:
+        snapshot = Path(snap_dir) / path.name
+        shutil.copyfile(path, snapshot)
+        wal = path.with_name(path.name + '-wal')
+        if wal.is_file():
+            shutil.copyfile(wal, snapshot.with_name(snapshot.name + '-wal'))
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute('''SELECT s.id, s.run_id, s.yaml_content, s.fitness_json,
+                r.config_json FROM generator_strategies s JOIN generator_runs r ON r.run_id=s.run_id
+                WHERE s.result_class='SCREENING' ORDER BY s.run_id, s.id''').fetchall()
+            rows = [dict(row) for row in rows]
     pool = []
     for row in rows:
         if runs is not None and row['run_id'] not in runs:
@@ -54,7 +64,7 @@ def measure(db, sample, seed, runner, runs=None):
                 continue
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
-        pool.append(dict(row))
+        pool.append(row)
     selected = random.Random(seed).sample(pool, min(sample, len(pool)))
     candidates, skipped = [], []
     for row in selected:

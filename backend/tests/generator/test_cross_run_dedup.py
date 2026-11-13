@@ -198,3 +198,47 @@ async def test_lookup_parses_each_stored_yaml_once_and_sees_edits(tmp_path, monk
         assert match == {'kind': 'duplicate', 'run_id': 'prior', 'strategy_id': sid}
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_lookup_preserves_results_and_parses_off_loop(tmp_path, monkeypatch):
+    """S10: concurrent lookups stay correct; stored rows are parsed off the event loop."""
+    import asyncio
+    import threading
+    import aiosqlite
+    import backend.generator.screening_priority as sp
+
+    async with aiosqlite.connect(tmp_path / 'lookup.db') as conn:
+        await conn.executescript("""
+            CREATE TABLE generator_strategies(
+                id INTEGER, run_id TEXT, yaml_content TEXT, iteration_number INTEGER);
+            CREATE TABLE llm_iterations(run_id TEXT, iteration INTEGER, outcome TEXT);
+        """)
+        rows = [(1, 'broken', 'name: [', None),
+                (2, 'earliest', 'name: alpha\ndirection: LONG', None),
+                (3, 'exact', 'name: beta\ndirection: LONG', None)]
+        await conn.executemany('INSERT INTO generator_strategies VALUES (?,?,?,?)', rows)
+        await conn.commit()
+        storage = GeneratorStorage(SimpleNamespace(_conn=conn))
+        probes = ['name: beta\ndirection: LONG', 'name: z\ndirection: LONG', 'name: z\ndirection: SHORT']
+        expected = [{'kind': 'duplicate', 'run_id': 'exact', 'strategy_id': 3},
+                    {'kind': 'same_thesis', 'run_id': 'earliest', 'strategy_id': 2}, None]
+        calls = []
+        real = sp.canonical_yaml_sha256
+        main_thread = threading.get_ident()
+
+        def traced(text):
+            calls.append((text, threading.get_ident()))
+            return real(text)
+
+        monkeypatch.setattr(sp, 'canonical_yaml_sha256', traced)
+        results = await asyncio.gather(*(storage.find_cross_run_match('current', t) for t in probes * 8))
+        assert results == expected * 8
+        stored_only = {rows[0][2], rows[1][2]}
+        assert all(thread != main_thread for text, thread in calls if text in stored_only)
+        calls.clear()
+        assert await storage.find_cross_run_match('current', probes[0]) == expected[0]
+        assert calls == [(probes[0], main_thread)]
+        await conn.execute('UPDATE generator_strategies SET yaml_content=? WHERE id=3', (probes[2],))
+        await conn.commit()
+        assert await storage.find_cross_run_match('current', probes[2]) == expected[0]
