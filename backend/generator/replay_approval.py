@@ -21,7 +21,11 @@ def run_economics(config: dict) -> tuple[dict, list[str]]:
                                       ('slippage_pct', None, 0.01)):
         value = config.get(name)
         if value is None and fractional and config.get(fractional) is not None:
-            value = config[fractional] * 100
+            raw = config[fractional]
+            # bool is an int subclass: False * 100 would silently become 0 fees.
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ReplayApprovalError(f'invalid run economics: {name}')
+            value = raw * 100
         if value is None:
             value = default
             defaults.append(name)
