@@ -75,7 +75,24 @@ async def test_jd_b_001_explicit_resolution(context, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_jd_b_002_worker_lease_failure_marks_only_owner(context, monkeypatch, tmp_path):
+async def test_duplicate_worker_cannot_fail_live_owner(context, monkeypatch, tmp_path):
+    from backend.generator import worker
+    from backend.generator.run_recovery import create_lease
+    _, storage = context
+    nonce = '7' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    lease = create_lease(storage._db._path, nonce)
+    try:
+        await storage.record_worker_handshake('llm_old', nonce)
+        before = await storage.get_run_detail('llm_old')
+        await worker._run('llm_old', storage._db._path, str(tmp_path), nonce)
+        assert await storage.get_run_detail('llm_old') == before
+    finally:
+        lease.close()
+
+
+@pytest.mark.asyncio
+async def test_jd_b_002_unacquired_lease_failure_preserves_row(context, monkeypatch, tmp_path):
     from backend.generator import worker
     client, storage = context
     nonce = 'c' * 32
@@ -83,10 +100,9 @@ async def test_jd_b_002_worker_lease_failure_marks_only_owner(context, monkeypat
     monkeypatch.setattr('backend.generator.run_recovery.create_lease', MagicMock(side_effect=OSError('lease failed')))
     spawn = MagicMock()
     monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    before = await storage.get_run_detail('llm_old')
     await worker._run('llm_old', storage._db._path, str(tmp_path), nonce)
-    row = await storage.get_run_detail('llm_old')
-    assert row['status'] == 'error'
-    assert 'lease failed' in row['error_message']
+    assert await storage.get_run_detail('llm_old') == before
     await storage._db._conn.execute("UPDATE generator_runs SET status='in_progress', worker_nonce=? WHERE run_id='llm_old'", ('d' * 32,))
     await storage._db._conn.commit()
     before = await storage.get_run_detail('llm_old')

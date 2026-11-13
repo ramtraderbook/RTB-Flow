@@ -124,7 +124,7 @@ async def _mark_run_failed(conn, run_id: str, error_msg: str, worker_nonce: str 
         if worker_nonce is None:
             # Legacy unowned workers preserve the original guard behavior, but
             # cannot overwrite a reservation acquired since their last read.
-            condition = "worker_nonce IS NULL AND run_id = ?"
+            condition = "worker_nonce IS NULL AND COALESCE(worker_handshake, 0) = 0 AND run_id = ?"
             owner_params = (run_id,)
         else:
             condition = "worker_nonce = ? AND status IN (?, ?) AND run_id = ?"
@@ -162,9 +162,9 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             if worker_nonce != row['worker_nonce']:
                 logger.error('Worker ownership mismatch for %s', run_id)
                 return
-            may_mark_failed = True
             from backend.generator.run_recovery import create_lease
             lease = create_lease(db_path, worker_nonce)
+            may_mark_failed = True
             from backend.storage.database import Database
             from backend.generator.storage import GeneratorStorage
             handshake_db = Database(db_path=db_path)
