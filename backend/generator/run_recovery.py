@@ -127,5 +127,11 @@ async def reconcile_classic(storage):
                         await cleanup_terminal_lease(storage, row['run_id'], nonce)
                     continue
                 state = 'unknown'
+            elif state == 'unknown':
+                # The worker may have completed and removed its lease after the
+                # snapshot: re-read before reporting it as unresolved.
+                current = await storage.get_run_detail(row['run_id'])
+                if current is None or current.get('status') in ('completed', 'stopped', 'error', 'failed', 'interrupted'):
+                    continue
         unresolved.append((row['run_id'], state))
     return unresolved

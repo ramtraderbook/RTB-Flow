@@ -612,3 +612,39 @@ async def test_milestone_is_not_reclassified(context):
     assert response.json()['run_type'] == 'milestone'
     assert response.json()['milestone_state'] == 'GENERATING'
     assert await storage.get_run_detail('llm_old') == before
+
+
+@pytest.mark.asyncio
+async def test_unknown_probe_after_clean_completion_is_not_unresolved(monkeypatch):
+    # JD-A-003: worker completes and removes its lease between snapshot and probe.
+    from types import SimpleNamespace
+    from backend.generator import run_recovery
+    nonce = "c" * 32
+    class Storage:
+        _db = SimpleNamespace(_path="unused.db")
+        async def get_recoverable_classic_runs(self):
+            return [{"run_id": "llm_done", "status": "in_progress", "worker_nonce": nonce, "worker_handshake": 1}]
+        async def get_run_detail(self, run_id):
+            return {"run_id": run_id, "status": "completed", "worker_nonce": nonce}
+        async def mark_worker_interrupted(self, *a):
+            raise AssertionError("must not interrupt a completed run")
+        async def clear_terminal_worker_lease(self, *a):
+            return True
+    monkeypatch.setattr(run_recovery, "probe_worker", lambda *a: "unknown")
+    monkeypatch.setattr(run_recovery, "remove_dead_lease", lambda *a: True)
+    assert await run_recovery.reconcile_classic(Storage()) == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_probe_on_still_running_row_stays_unresolved(monkeypatch):
+    from types import SimpleNamespace
+    from backend.generator import run_recovery
+    nonce = "d" * 32
+    class Storage:
+        _db = SimpleNamespace(_path="unused.db")
+        async def get_recoverable_classic_runs(self):
+            return [{"run_id": "llm_busy", "status": "in_progress", "worker_nonce": nonce, "worker_handshake": 1}]
+        async def get_run_detail(self, run_id):
+            return {"run_id": run_id, "status": "in_progress", "worker_nonce": nonce}
+    monkeypatch.setattr(run_recovery, "probe_worker", lambda *a: "unknown")
+    assert await run_recovery.reconcile_classic(Storage()) == [("llm_busy", "unknown")]

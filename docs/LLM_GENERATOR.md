@@ -1413,3 +1413,5 @@ If browser storage is denied or full, Replay tracking continues only in memory a
 A valid backtest rejected by fitness resets the consecutive-failure streak, as does a pass; skipped and transient-provider iterations leave it unchanged. Disabling average PnL also removes that target from the LLM prompt. Non-string YAML timeframes are handled safely by the Cribado indicator gate.
 
 AUTO and LLM activity windows reject contradictory minimum and maximum trade counts; the maximum rate must be positive. Both batch worker launchers pass the same resolved Cribado cache path used by preflight. Archetype recommendations no longer suggest depth families unavailable in Cribado.
+
+Classic run reconciliation re-reads the run row when a lease probe is inconclusive (`unknown`), so a worker that completed and removed its lease between the snapshot and the probe is not reported as an unresolved owner.
