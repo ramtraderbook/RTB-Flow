@@ -32,6 +32,9 @@ export type FreshReplayPhase = 'launching' | 'running' | 'approving'
 export type FreshReplayOptions = {
   strategyId: number | string
   runId: string
+  /** Existing run to poll; the caller must first verify its candidate association. */
+  resumeRunId?: string
+  onLaunchContext?: (context: { dateFrom: string; dateTo: string; capital: number; leverage: number }) => void
   /** Called on each phase change; `running` carries the fresh run id. */
   onPhase?: (phase: FreshReplayPhase, freshRunId?: string) => void
   pollMs?: number
@@ -73,6 +76,8 @@ export async function validateWithFreshReplay(
   if (!runId) {
     throw new Error('No active run context for promotion (load a run first)')
   }
+  let freshRunId = options.resumeRunId
+  if (!freshRunId) {
   onPhase?.('launching')
 
   // 0. Cheap preflight: without the run's window or filters the approval would
@@ -108,12 +113,15 @@ export async function validateWithFreshReplay(
     throw new Error('No yaml_content for strategy; cannot launch inline fresh replay')
   }
 
+  // Persist an ambiguous launch marker before dispatch; a lost response must not cause a duplicate.
+  options.onLaunchContext?.({ dateFrom, dateTo, capital, leverage })
   // 3. Launch the fresh replay (no cache, faithful fills).
   const launchResp = await fetch('/api/nautilus/backtest/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       yaml_content: yamlContent,
+      generator_association: { strategy_id: Number(strategyId), generator_run_id: runId },
       date_from: dateFrom,
       date_to: dateTo,
       capital,
@@ -129,12 +137,14 @@ export async function validateWithFreshReplay(
   if (!launchResp.ok) {
     throw new Error(detailMessage(launchData, 'Nautilus fresh launch failed'))
   }
-  const freshRunId = launchData.run_id || launchData.id
+  freshRunId = launchData.run_id || launchData.id
   if (!freshRunId) {
     throw new Error('Fresh launch returned no run_id')
   }
+  }
 
   // 4. Wait for the run to finish BEFORE promoting: the gate requires status=done.
+  if (!freshRunId) throw new Error('Fresh run id unavailable')
   onPhase?.('running', freshRunId)
   const maxPolls = Math.max(1, Math.ceil(maxWaitMs / pollMs))
   let finished = false
@@ -163,6 +173,9 @@ export async function validateWithFreshReplay(
     if (st.status === 'done') {
       finished = true
       break
+    }
+    if (st.status === 'interrupted') {
+      throw new Error(`Fresh replay ${freshRunId} is interrupted or its status is unknown; it was not restarted.`)
     }
     if (st.status === 'error') {
       throw new Error(`Fresh replay failed: ${st.error_msg || 'unknown error'}`)

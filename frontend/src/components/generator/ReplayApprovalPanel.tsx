@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { formatNumber } from '../../utils/formatNumber'
 import { isInfMetric } from '../../utils/metricFormat'
 import {
@@ -8,6 +8,7 @@ import {
 } from '../../utils/freshReplayValidation'
 import {
   getReplayValidationState,
+  restoreReplayValidation,
   startReplayValidation,
   subscribeReplayValidation,
 } from '../../utils/replayValidationStore'
@@ -120,6 +121,11 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
     subscribeReplayValidation,
     () => getReplayValidationState(strategyId),
   )
+  useEffect(() => {
+    if (strategyId !== null && strategyId !== undefined && runId) {
+      void restoreReplayValidation(strategyId, runId)
+    }
+  }, [strategyId, runId])
   const approval = state.approval ?? initialApproval ?? null
   const { phase, freshRunId, error } = state
 

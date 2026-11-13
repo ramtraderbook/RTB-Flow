@@ -31,6 +31,49 @@ const states = new Map<string, ReplayValidationState>()
 const running = new Map<string, Promise<ReplayValidationState>>()
 const listeners = new Set<() => void>()
 
+type StoredReplay = { strategyId: string; owningRunId: string; replayRunId: string | null; dateFrom: string; dateTo: string; capital: number; leverage: number }
+const storageKey = (key: string) => `generator-replay:${key}`
+
+export function restoreReplayValidation(strategyId: number | string, runId: string): Promise<ReplayValidationState> {
+  const key = String(strategyId)
+  const existing = running.get(key)
+  if (existing) return existing
+  const raw = localStorage.getItem(storageKey(key))
+  if (!raw) return Promise.resolve(getReplayValidationState(key))
+  publish(key, { ...IDLE, phase: 'running' })
+  const promise = (async () => {
+    let record: StoredReplay
+    try { record = JSON.parse(raw) } catch { throw new Error('Replay association record is corrupt') }
+    if (!record || record.strategyId !== key || record.owningRunId !== runId) throw new Error('Replay association mismatch')
+    if (!record.replayRunId) throw new Error('Replay launch outcome unknown; no second Replay was launched')
+    const response = await fetch(`/api/nautilus/backtest/runs/${encodeURIComponent(record.replayRunId)}/generator-association?strategy_id=${encodeURIComponent(key)}&generator_run_id=${encodeURIComponent(runId)}`)
+    if (response.status === 404 || response.status === 409) {
+      localStorage.removeItem(storageKey(key))
+      throw new Error('Replay association unavailable or mismatched')
+    }
+    if (!response.ok) throw new Error('Replay association could not be checked')
+    const body = await response.json()
+    const c = body.context
+    if (body.run_id !== record.replayRunId || !c || c.strategy_id !== Number(key) || c.generator_run_id !== runId || c.date_from !== record.dateFrom || c.date_to !== record.dateTo || c.capital !== record.capital || c.leverage !== record.leverage) {
+      localStorage.removeItem(storageKey(key))
+      throw new Error('Replay association mismatch')
+    }
+    return validateWithFreshReplay({ strategyId, runId, resumeRunId: record.replayRunId, onPhase: (phase, id) => publish(key, { ...getReplayValidationState(key), phase, freshRunId: id ?? record.replayRunId }) })
+  })().then((result) => {
+    localStorage.removeItem(storageKey(key))
+    const next = { phase: null, freshRunId: result.freshRunId, approval: result.replayApproval, error: null }
+    publish(key, next)
+    return next
+  }).catch((error: unknown) => {
+    if (error instanceof Error && /association mismatch|record is corrupt/.test(error.message)) localStorage.removeItem(storageKey(key))
+    const next = { ...getReplayValidationState(key), phase: null, error: error instanceof Error ? error.message : String(error) }
+    publish(key, next)
+    return next
+  }).finally(() => { running.delete(key) })
+  running.set(key, promise)
+  return promise
+}
+
 function publish(key: string, next: ReplayValidationState) {
   states.set(key, next)
   listeners.forEach((listener) => listener())
@@ -60,18 +103,29 @@ export function startReplayValidation(
   const inFlight = running.get(key)
   if (inFlight) return inFlight
 
+  if (localStorage.getItem(storageKey(key))) return restoreReplayValidation(strategyId, runId)
   const previous = getReplayValidationState(key)
+  let stored: StoredReplay | null = null
   publish(key, { phase: 'launching', freshRunId: null, approval: previous.approval, error: null })
 
   const promise = validateWithFreshReplay({
     strategyId,
     runId,
+    onLaunchContext: (context) => {
+      stored = { strategyId: key, owningRunId: runId, replayRunId: null, ...context }
+      localStorage.setItem(storageKey(key), JSON.stringify(stored))
+    },
     onPhase: (phase, freshRunId) => {
+      if (stored && freshRunId) {
+        stored.replayRunId = freshRunId
+        localStorage.setItem(storageKey(key), JSON.stringify(stored))
+      }
       const current = getReplayValidationState(key)
       publish(key, { ...current, phase, freshRunId: freshRunId ?? current.freshRunId })
     },
   })
     .then((result) => {
+      localStorage.removeItem(storageKey(key))
       const done: ReplayValidationState = {
         phase: null,
         freshRunId: result.freshRunId,

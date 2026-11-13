@@ -81,6 +81,7 @@ def resolve_runtime_paths(
 
 
 _DATA_DIR, _RESULTS_DIR, _LOGS_DIR = resolve_runtime_paths()
+_REPLAY_TRACKING_DIR = _RESULTS_DIR / "generator-replay-tracking"
 _CLI_SCRIPT = _PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 
 _RUNS_MAX_KEEP = 30
@@ -214,6 +215,28 @@ class _BacktestRun:
 
 
 _RUNS: dict[str, _BacktestRun] = {}
+_GENERATOR_REPLAY_LOCK = threading.Lock()
+
+
+def _tracking_identity(context: dict) -> dict:
+    return {key: value for key, value in context.items() if key != "input_availability"}
+
+
+def _find_associated_replay(context: dict) -> Optional[dict]:
+    from backend_nautilus.api import replay_tracking
+    identity = _tracking_identity(context)
+    for run in _RUNS.values():
+        if run.status not in ("done", "error", "cancelled") and getattr(run, "tracking_identity", None) == identity:
+            return run.to_status_dict()
+    if not _REPLAY_TRACKING_DIR.exists():
+        return None
+    for path in _REPLAY_TRACKING_DIR.iterdir():
+        if not path.is_dir():
+            continue
+        record = replay_tracking.load(_REPLAY_TRACKING_DIR, path.name)
+        if record and _tracking_identity(record["context"]) == identity and record["status"] == "interrupted":
+            return {"run_id": record["run_id"], "status": "interrupted", "status_message": "Interrupted or unknown after restart"}
+    return None
 
 
 def _prune_runs() -> None:
@@ -770,6 +793,7 @@ class RunBody(BaseModel):
     l2_manifest_path: Optional[str] = None
     l2_authority_path: Optional[str] = None
     l2_project_id: Optional[str] = None
+    generator_association: Optional[dict[str, Any]] = None
 
 
 _L2_SHELL_METACHARACTERS = frozenset(";&|`$<>\r\n")
@@ -831,6 +855,34 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     run_id and status=running. Poll /runs/{run_id}/status for progress.
     """
     is_l2 = body.execution_mode == "nautilus_l2_fill"
+    tracking_context = None
+    if body.generator_association is not None:
+        association = body.generator_association
+        if set(association) != {"strategy_id", "generator_run_id"} or type(association.get("strategy_id")) is not int or not isinstance(association.get("generator_run_id"), str):
+            raise HTTPException(status_code=400, detail="invalid generator association")
+        storage = _get_generator_storage()
+        row = await storage.get_strategy_by_id(association["strategy_id"])
+        if not row or row.get("run_id") != association["generator_run_id"]:
+            raise HTTPException(status_code=409, detail="generator association mismatch")
+        config = await storage.get_run_config_dict(association["generator_run_id"])
+        fingerprint = yaml_identity_fingerprint(body.yaml_content or "")
+        if (not fingerprint or fingerprint != yaml_identity_fingerprint(row.get("yaml_content") or "")
+                or body.date_from != config.get("date_from") or body.date_to != config.get("date_to")
+                or body.capital != (config.get("initial_capital") if config.get("initial_capital") is not None else 500)
+                or body.leverage != (config.get("leverage") if config.get("leverage") is not None else 5)
+                or body.slippage_pct != 0.01 or body.fees_pct != 0.055
+                or body.execution_mode != "nautilus_trade_fill" or body.cache_mode != "none"
+                or body.max_ticks is not None or body.legacy_bar_exits or body.use_indicator_cache):
+            raise HTTPException(status_code=409, detail="generator replay context mismatch")
+        from backend_nautilus.api.replay_input_evidence import inspect_inputs
+        tracking_context = {**association, "input_availability": inspect_inputs(_DATA_DIR, body.date_from, body.date_to), "yaml_fingerprint": fingerprint,
+            "date_from": body.date_from, "date_to": body.date_to, "capital": body.capital,
+            "leverage": body.leverage, "slippage_pct": body.slippage_pct, "fees_pct": body.fees_pct,
+            "maker_fees_pct": body.maker_fees_pct, "planner_mode": body.planner_mode,
+            "latency_ms": body.latency_ms, "insert_latency_ms": body.insert_latency_ms,
+            "cancel_latency_ms": body.cancel_latency_ms, "imbalance_warmup_days": body.imbalance_warmup_days,
+            "parity_report": body.parity_report,
+            "execution_mode": body.execution_mode, "cache_mode": body.cache_mode}
     has_strategy = bool(body.strategy and body.strategy.strip())
     has_yaml = bool(body.yaml_content and body.yaml_content.strip())
 
@@ -1034,8 +1086,20 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
     )
-    _RUNS[run_id] = run
-    _prune_runs()
+    if tracking_context is not None:
+        with _GENERATOR_REPLAY_LOCK:
+            try:
+                existing = _find_associated_replay(tracking_context)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=f"Replay deduplication unavailable: {exc}") from exc
+            if existing is not None:
+                return {**existing, "deduplicated": True}
+            run.tracking_identity = _tracking_identity(tracking_context)
+            _RUNS[run_id] = run
+            _prune_runs()
+    else:
+        _RUNS[run_id] = run
+        _prune_runs()
 
     # Output dir
     safe_strat = strategy_name.replace(" ", "_").lower()
@@ -1048,6 +1112,14 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         inline_yaml_path = run.out_dir / f"{strategy_name}.yaml"
         inline_yaml_path.write_text(body.yaml_content, encoding="utf-8")
         strategies_dir_for_run = str(run.out_dir)
+
+    if tracking_context is not None:
+        from backend_nautilus.api import replay_tracking
+        try:
+            replay_tracking.create(_REPLAY_TRACKING_DIR, run_id, tracking_context, run.out_dir, strategy_name)
+        except (OSError, ValueError) as exc:
+            _RUNS.pop(run_id, None)
+            raise HTTPException(status_code=409, detail=f"Cannot persist replay tracking: {exc}") from exc
 
     # Log file
     _LOGS_DIR.mkdir(exist_ok=True)
@@ -1187,6 +1259,12 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             run.error_msg = str(exc)
             run.finished_at = time.time()
         finally:
+            if tracking_context is not None:
+                from backend_nautilus.api import replay_tracking
+                try:
+                    replay_tracking.finish(_REPLAY_TRACKING_DIR, run_id, run.status)
+                except (OSError, ValueError):
+                    logger.exception("Replay tracking finalization failed for %s", run_id)
             completion_path = (
                 Path(fresh_artifact_dir) / "completion.json"
                 if fresh_artifact_dir is not None
@@ -1254,10 +1332,79 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     return status_dict
 
 
+def _recover_generator_replay(run_id: str) -> Optional[_BacktestRun]:
+    from backend_nautilus.api import replay_tracking
+    record = replay_tracking.load(_REPLAY_TRACKING_DIR, run_id)
+    if record is None:
+        return None
+    context = record["context"]
+    required = ("date_from", "date_to", "capital", "leverage", "slippage_pct", "fees_pct", "execution_mode", "cache_mode", "yaml_fingerprint")
+    if any(key not in context for key in required):
+        raise replay_tracking.TrackingError("incomplete replay context")
+    try:
+        yaml_path = record["output_path"] / f"{record['strategy']}.yaml"
+        if yaml_path.is_symlink() or yaml_identity_fingerprint(yaml_path.read_text(encoding="utf-8")) != context["yaml_fingerprint"]:
+            raise replay_tracking.TrackingError("replay YAML identity mismatch")
+        run = _BacktestRun(run_id, record["strategy"], context["date_from"], context["date_to"], context["capital"], context["leverage"], context["slippage_pct"], context["fees_pct"], execution_mode=context["execution_mode"], cache_mode=context["cache_mode"], yaml_inline=True)
+    except (OSError, TypeError, KeyError) as exc:
+        raise replay_tracking.TrackingError("invalid replay context") from exc
+    run.out_dir = record["output_path"]
+    run.status = record["status"]
+    run.status_message = "Interrupted or unknown after restart" if run.status == "interrupted" else run.status.title()
+    return run
+
+
+def _lookup_run(run_id: str) -> Optional[_BacktestRun]:
+    active = _RUNS.get(run_id)
+    if active is not None:
+        return active
+    if re.fullmatch(r"naut_[A-Za-z0-9_-]+", run_id) is None:
+        return None
+    return _recover_generator_replay(run_id)
+
+
+def _get_generator_storage():
+    from backend.api.generator_routes import _get_storage
+    return _get_storage()
+
+
+@router.get("/runs/{run_id}/generator-association")
+async def get_replay_association(run_id: str, strategy_id: int, generator_run_id: str) -> dict:
+    from backend_nautilus.api import replay_tracking
+    try:
+        record = replay_tracking.load(_REPLAY_TRACKING_DIR, run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="generator replay tracking not found")
+        context = record["context"]
+        if context.get("strategy_id") != strategy_id or context.get("generator_run_id") != generator_run_id:
+            raise HTTPException(status_code=409, detail="generator association mismatch")
+        run = _recover_generator_replay(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="generator replay tracking not found")
+        storage = _get_generator_storage()
+        row = await storage.get_strategy_by_id(strategy_id)
+        config = await storage.get_run_config_dict(generator_run_id)
+        if (not row or row.get("run_id") != generator_run_id
+                or yaml_identity_fingerprint(row.get("yaml_content") or "") != context.get("yaml_fingerprint")
+                or config.get("date_from") != context.get("date_from")
+                or config.get("date_to") != context.get("date_to")
+                or (config.get("initial_capital") if config.get("initial_capital") is not None else 500) != context.get("capital")
+                or (config.get("leverage") if config.get("leverage") is not None else 5) != context.get("leverage")
+                or context.get("execution_mode") != "nautilus_trade_fill" or context.get("cache_mode") != "none"):
+            raise HTTPException(status_code=409, detail="generator replay context mismatch")
+        return {"run_id": run_id, "context": context, "status": run.status}
+    except replay_tracking.TrackingError as exc:
+        raise HTTPException(status_code=409, detail=f"Replay tracking unavailable: {exc}") from exc
+
+
 @router.get("/runs/{run_id}/status")
 async def get_run_status(run_id: str, response: Response) -> dict:
     """Poll status for a run. Includes log_tail for progress display."""
-    run = _RUNS.get(run_id)
+    from backend_nautilus.api.replay_tracking import TrackingError
+    try:
+        run = _lookup_run(run_id)
+    except TrackingError as exc:
+        raise HTTPException(status_code=409, detail=f"Replay tracking unavailable: {exc}") from exc
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
 
@@ -1318,7 +1465,10 @@ def get_run_replay_evidence(run_id: str) -> Optional[dict]:
     Returns None when the run is unknown, not done, or its metrics are missing
     or unreadable, so the caller fails closed.
     """
-    run = _RUNS.get(run_id)
+    try:
+        run = _lookup_run(run_id)
+    except (ValueError, OSError):
+        return None
     if run is None or run.status != "done" or run.out_dir is None:
         return None
     try:
@@ -1361,8 +1511,12 @@ def get_run_validation_state(run_id: str) -> Optional[dict]:
         strategy being promoted. None when the run ran a named strategy (no inline
         YAML) or the file is unavailable.
     """
-    run = _RUNS.get(run_id)
-    if run is None:
+    recovered = run_id not in _RUNS
+    try:
+        run = _lookup_run(run_id)
+    except (ValueError, OSError):
+        return None
+    if run is None or (recovered and run.status != "done"):
         return None
 
     result_class = None
@@ -1393,6 +1547,7 @@ def get_run_validation_state(run_id: str) -> Optional[dict]:
         "cache_mode": run.cache_mode,
         "execution_mode": run.execution_mode,
         "result_class": result_class,
+        "recovered": recovered,
         "strategy": run.strategy,
         "yaml_fingerprint": yaml_fingerprint,
         # Date window the run actually executed — used by the promotion window gate to
@@ -1408,7 +1563,11 @@ async def get_run_result(run_id: str, response: Response) -> dict:
 
     404 if not found. 409 if run is not yet done.
     """
-    run = _RUNS.get(run_id)
+    from backend_nautilus.api.replay_tracking import TrackingError
+    try:
+        run = _lookup_run(run_id)
+    except TrackingError as exc:
+        raise HTTPException(status_code=409, detail=f"Replay tracking unavailable: {exc}") from exc
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
     if run.status != "done":
@@ -1434,7 +1593,17 @@ async def get_run_result(run_id: str, response: Response) -> dict:
     if cache_source in (None, "", "none"):
         cache_source = None
 
+    from backend_nautilus.api.replay_input_evidence import describe_inputs
+    from backend_nautilus.api import replay_tracking
+    input_availability = describe_inputs(run.date_from, run.date_to)
+    try:
+        tracking = replay_tracking.load(_REPLAY_TRACKING_DIR, run_id)
+        if tracking:
+            input_availability = tracking["context"].get("input_availability", input_availability)
+    except (ValueError, OSError):
+        pass
     out = {
+        "input_availability": input_availability,
         "run_id": run_id,
         "strategy": run.strategy,
         "date_from": run.date_from,

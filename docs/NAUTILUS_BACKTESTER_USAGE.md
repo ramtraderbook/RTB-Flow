@@ -1313,6 +1313,16 @@ UI guardrail: Nautilus-native cache is compatible only with `compat_fixed_slippa
 | DELETE | `/api/nautilus/backtest/runs/{id}` | Cancel + remove from store |
 | GET | `/api/nautilus/backtest/strategies` | List available strategies |
 
+### Generator Replay tracking and input evidence
+
+Associated generator Replays can restore status from content-checked terminal
+artifacts after a backend restart; ambiguous runs are not automatically rerun.
+Hashes detect accidental corruption, not a malicious local filesystem writer.
+The optional input-availability snapshot is filename-only (`present_unverified`,
+`partial`, `absent`, or `unknown`), not proof of feed consumption or completeness
+and never a promotion gate. Existing runs and cache provenance remain unknown.
+See `docs/GENERATOR_REPLAY_RECOVERY.md` for the browser and recovery limits.
+
 ### API cache-mode request fields
 
 ```json

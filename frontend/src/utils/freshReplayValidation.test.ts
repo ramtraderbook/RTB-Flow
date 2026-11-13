@@ -76,6 +76,26 @@ describe('validateWithFreshReplay', () => {
     expect(promote?.body).toEqual({ nautilus_run_id: 'fresh_1' })
   })
 
+  it('polls the server deduplicated replay id', async () => {
+    const calls = installFetch({ launch: { ok: true, status: 200, json: async () => ({ run_id: 'fresh_1', deduplicated: true }) } })
+    const result = await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })
+    expect(result.freshRunId).toBe('fresh_1')
+    expect(calls.filter((c) => c.url.endsWith('/api/nautilus/backtest/run'))).toHaveLength(1)
+    expect(calls.some((c) => c.url.includes('/runs/fresh_1/status'))).toBe(true)
+  })
+
+  it('resumes an existing replay without launching another', async () => {
+    const calls = installFetch()
+    const phases: string[] = []
+    const result = await validateWithFreshReplay({
+      strategyId: 7, runId: 'run_1', resumeRunId: 'fresh_1', sleep: noSleep,
+      onPhase: (phase) => phases.push(phase),
+    })
+    expect(result.freshRunId).toBe('fresh_1')
+    expect(phases).toEqual(['running', 'approving'])
+    expect(calls.some((c) => c.url.endsWith('/api/nautilus/backtest/run'))).toBe(false)
+  })
+
   it('keeps waiting far beyond the old six-minute cap', async () => {
     // 300 polls at 3 s = 15 minutes of replay before it finishes.
     const statuses = [...Array(300).fill('running'), 'done']
