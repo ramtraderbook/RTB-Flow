@@ -49,28 +49,38 @@ describe('shortlist actions', () => {
   })
 
   it('saves the persisted iteration strategy with the existing API and feedback', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, json: async () => detail } as Response)
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ path: 'strategy.yaml' }) } as Response)
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      if (String(url).endsWith('/search-risk')) return { ok: false, status: 503 } as Response
+      if (String(url).endsWith('/save')) return { ok: true, json: async () => ({ path: 'strategy.yaml' }) } as Response
+      return { ok: true, json: async () => detail } as Response
+    })
     render(<LLMReasoningPanel iteration={{ ...candidate, run_id: 'original-run', outcome: 'pass' }} />)
     fireEvent.click(await screen.findByRole('button', { name: /guardar estrategia/i }))
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/generator/strategies/42/save', { method: 'POST' }))
     await waitFor(() => expect(useGeneratorStore.getState().toast?.msg).toContain('strategy.yaml'))
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk'))).toHaveLength(2)
+    expect(screen.getByText('Riesgo de búsqueda: sin evidencia disponible.')).toBeInTheDocument()
   })
 
   it('never saves a rejected strategy and explains unavailable detail', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, json: async () => ({ ...detail, fitness_json: { replay_approval: { verdict: 'REJECTED', checks: [] } } }) } as Response)
+    let unavailable = false
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      if (String(url).endsWith('/search-risk')) return { ok: false, status: 503 } as Response
+      if (unavailable) return { ok: false, status: 404 } as Response
+      return { ok: true, json: async () => ({ ...detail, fitness_json: { replay_approval: { verdict: 'REJECTED', checks: [] } } }) } as Response
+    })
     const view = render(<LLMTopPanel topResults={[candidate]} />)
     fireEvent.click(screen.getByRole('button', { name: /detalle.*Alpha/i }))
     expect(await screen.findByText('RECHAZADA · Replay completo')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /guardar/i })).toBeDisabled()
-    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk'))).toHaveLength(1)
+    expect(screen.getByText('Riesgo de búsqueda: sin evidencia disponible.')).toBeInTheDocument()
     view.unmount()
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: false, status: 404 } as Response)
+    unavailable = true
     render(<LLMTopPanel topResults={[candidate]} />)
     fireEvent.click(screen.getByRole('button', { name: /detalle.*Alpha/i }))
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/no.*disponible/i))
     expect(screen.queryByRole('button', { name: /validar con replay/i })).not.toBeInTheDocument()
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk'))).toHaveLength(2)
   })
 })
