@@ -3,11 +3,13 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 import { getReplayValidationState, subscribeReplayValidation } from '../../utils/replayValidationStore'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import ReplayApprovalPanel from './ReplayApprovalPanel'
+import SearchRiskCard from './SearchRiskCard'
 
 /** Load the persisted strategy, never the currently selected run's config. */
 export default function CandidateDetailPanel({ strategyId, showDetails = true }: { strategyId: number | string; showDetails?: boolean }) {
   const [detail, setDetail] = useState<any>(null)
   const [error, setError] = useState('')
+  const [risk, setRisk] = useState<Parameters<typeof SearchRiskCard>[0]['risk'] | null>(null)
   const [saving, setSaving] = useState(false)
   const saveLock = useRef(false)
   const saveStrategy = useGeneratorStore((s) => s.saveStrategy)
@@ -16,7 +18,12 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
   useEffect(() => {
     let current = true
     setDetail(null)
+    setRisk(null)
     setError('')
+    fetch(`/api/generator/strategies/${strategyId}/search-risk`)
+      .then((response) => { if (!response.ok) throw new Error('risk unavailable'); return response.json() })
+      .then((data) => { if (current && data?.attempts && data?.robustness && Array.isArray(data?.sample_warnings)) setRisk(data) })
+      .catch(() => { if (current) setRisk(null) })
     fetch(`/api/generator/strategies/${strategyId}`)
       .then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -45,6 +52,7 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
     <div>
       {!validIdentity && <div role="alert">Identidad o run de la estrategia no disponible.</div>}
       <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
+      {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}
       <button type="button" onClick={handleSave} disabled={!validIdentity || rejected || !!replay.phase || saving}>Guardar estrategia</button>
       {rejected && <div>Replay rechazado: no se puede guardar.</div>}
       {showDetails && <>

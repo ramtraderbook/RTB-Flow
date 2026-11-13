@@ -22,8 +22,8 @@ S7. Constraints: no edits to the Cribado hash surface or new BacktestConfig fiel
 
 - [x] T1 — S2 — done (e31f5a0): run economics in UI Replay (frontend util + backtest association/Fresh binding + promote/approval). Route: gentle-ai-worker (parallel with T2).
 - [x] T2 — S3 — done: isolated lookahead audit CLI + tests. Route: gentle-ai-worker (parallel with T1).
-- [ ] T3 — S4 — in_progress: search-risk summary API + candidate detail UI.
-- [ ] T4 — S5 — pending: cross-run duplicate detection and visible reason.
+- [x] T3 — S4 — done: search-risk summary API + candidate detail UI.
+- [ ] T4 — S5 — in_progress: cross-run duplicate detection and visible reason.
 - [ ] T5 — S6 — pending: experiment registry record + comparison endpoint.
 - [ ] T6 — S1-S7 — pending: seams, independent verification, native assess, delivery.
 
@@ -36,3 +36,5 @@ L2 (design defaults, parent): explorer mwf71pcf-3e-ko6r mapped seams; none of th
 L3 (T1 Rec 6 done, worker mwf74lzs-3f-q3z3 -> mwf76m1b-3h-mcmn): owner-approved extra surface backend/tests/generator/test_promote_validated_gate.py (fixture now carries run economics; assertions kept). UI launch uses persisted run economics; association, tracking, recovery and Fresh binding carry them; promote fails closed on mismatch and records defaulted fields in the verdict. RED observed for persisted frontend economics, missing promotion economics, maker-fee association mismatch; default-verdict and non-default recovery tests were written after implementation (no RED). Checks: native 166PASS, backend 68PASS + promote gate 12PASS, frontend 45PASS, tsc/eslint 0. T2 Rec 1 (mwf74lzv-3g-gmn8 -> mwf76m1g-3i-cb6c): pure comparison, temp-only clipping with source hash proof, mocked orchestration, CLI exit codes 0/1/2, docs/LOOKAHEAD_AUDIT.md; RED collection errors then 5PASS; --help exit 0. Real smoke on a temp capture copy running (parent).
 
 L4 (Rec 1 real smoke + fix): parent real smoke on a temp copy of the tracked capture failed: exit 2 "data collection was empty" and no report written (synthetic tests had not covered real data). Root cause (worker mwf7efux-3j-est8): cutoffs were spread over the calendar window while the capture covers part of the day, producing empty clipped inputs. Fix: cutoffs derived from the observed aggTrade timestamp range; error runs write report.json with status error. RED 2 failed/4 passed -> 6PASS (incl. a test on a tmp copy of the real capture with source hash check). Real smoke: exit 0, status clean, 2 cutoffs, 1 baseline signal (weak evidence: few signals). Temp dirs cleaned.
+
+L5 (Rec 4 done, worker mwf7hakm-3k-i1zw -> mwf7ih95-3l-idmy): the existing checker validates only Fase C stress receipts (not WFO/OOS, DSR, PBO) and can report a fresh rejected verdict; parent chose option A: Fase C states validated/rejected/stale_or_unbound/missing, WFO/OOS/DSR/PBO shown as missing ("sin evidencia vinculada") absent a demonstrable binding, plus run attempts, sample warnings and Replay approval status; GET /api/generator/strategies/{id}/search-risk read-only. RED (missing service/card/fetch) -> backend 64PASS, frontend 5PASS, tsc/eslint 0; receipt-state and SQLite tests added after GREEN (no separate RED). Advisory: card does not auto-refresh after a Replay completes while open.

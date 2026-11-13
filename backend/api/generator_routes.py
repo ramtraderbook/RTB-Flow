@@ -1786,6 +1786,39 @@ async def get_strategy(strategy_id: int) -> dict:
     return _sanitize_inf_metrics(strategy)
 
 
+@router.get("/strategies/{strategy_id}/search-risk")
+async def strategy_search_risk(strategy_id: int) -> dict:
+    """Resumen descriptivo de evidencia persistida, sin alterar promoción."""
+    from backend.generator.search_risk import build_search_risk
+    from backend.generator.storage import production_yaml_stem
+    from backend_nautilus.live.robustness_gate import RobustnessReceiptRejected, check_robustness_receipt
+
+    storage = _get_storage()
+    row = await storage.get_strategy_by_id(strategy_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Estrategia {strategy_id} no encontrada")
+    run_id = row.get('run_id') or ''
+    run = await storage.get_run_detail(run_id)
+    config = await storage.get_run_config_dict(run_id) or {}
+    iterations = await storage.get_run_iterations(run_id)
+    iteration = row.get('iteration_number')
+    strategies = run.get('strategies', []) if isinstance(run, dict) else None
+    candidates = None
+    if strategies is not None and isinstance(iteration, int):
+        candidates = sum(1 for item in strategies if isinstance(item.get('iteration_number'), int) and item['iteration_number'] <= iteration)
+    stem = production_yaml_stem(row.get('strategy_name') or '')
+    yaml = row.get('yaml_content') or ''
+    hashes = frozenset(hashlib.sha256(text.encode('utf-8')).hexdigest() for text in (yaml, yaml.replace('\n', os.linesep))) if yaml else frozenset()
+    present = any(_RESULTS_DIR.glob(f'scenarios_{stem}_*/scenarios.json'))
+    try:
+        check_robustness_receipt(stem, results_root=str(_RESULTS_DIR), lane='production-save', strategy_yaml_sha256s=hashes)
+    except RobustnessReceiptRejected as exc:
+        fase_c = 'rejected' if exc.bound_fresh_verdicts else ('stale_or_unbound' if present else 'missing')
+    else:
+        fase_c = 'validated'
+    return build_search_risk(row, config, iterations, candidates, fase_c)
+
+
 @router.get("/strategies/{strategy_id}/yaml", response_class=PlainTextResponse)
 async def get_strategy_yaml(strategy_id: int) -> str:
     """Retorna el YAML de una estrategia como text/plain (para download)."""

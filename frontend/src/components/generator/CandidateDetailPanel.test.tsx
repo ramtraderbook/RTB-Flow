@@ -15,6 +15,18 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
+it('loads search risk for the selected candidate', async () => {
+  const fetcher = vi.fn(async (url: string) => response(url.endsWith('/search-risk') ? {
+    attempts: { iterations: 1, candidates: 1, rejections: {} },
+    robustness: { fase_c: 'missing', wfo_oos: 'missing', dsr: 'missing', pbo: 'missing' },
+    sample_warnings: [], replay_approval: 'missing',
+  } : detail))
+  vi.stubGlobal('fetch', fetcher)
+  render(<CandidateDetailPanel strategyId={42} />)
+  expect(await screen.findByText(/Fase C: sin evidencia/)).toBeInTheDocument()
+  expect(fetcher).toHaveBeenCalledWith('/api/generator/strategies/42/search-risk')
+})
+
 it('maps persisted flat fitness metrics and leaves missing exit statistics unknown', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
   render(<CandidateDetailPanel strategyId={42} />)

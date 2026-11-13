@@ -13,6 +13,12 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 ---
 
+## Riesgo de búsqueda por candidata
+
+`GET /api/generator/strategies/{id}/search-risk` y la tarjeta de detalle resumen, sin escribir ni cambiar gates, las iteraciones y rechazos hasta la candidata y las candidatas persistidas en su run. Cuando no hay número de iteración, el conteo es desconocido. Se advierte por menos de 30 trades o ventana menor de 30 días; son umbrales descriptivos, no filtros. Los trades de Cribado son aproximados.
+
+Fase C usa el checker existente y distingue validado, rechazado, obsoleto/no vinculado y sin evidencia. WFO/OOS, DSR y PBO se muestran sin evidencia vinculada: no se infiere su resultado de Fase C. La aprobación de Replay requiere un veredicto persistido de fresh Replay para la ventana completa del run; su ausencia nunca implica aprobación. Este resumen no concede promoción.
+
 ## Arquitectura General
 
 ```
