@@ -254,11 +254,14 @@ def _prune_tracking_records(now: Optional[float] = None) -> int:
                 continue
             if now - receipt.stat().st_mtime < _TRACKING_RETENTION_S:
                 continue
-            if json.loads(receipt.read_text(encoding="utf-8")).get("status") not in ("error", "cancelled"):
+            # Only a receipt that validates against its launch record may drive deletion.
+            from backend_nautilus.api import replay_tracking
+            record = replay_tracking.load(root, path.name)
+            if record is None or record.get("status") not in ("error", "cancelled"):
                 continue
             shutil.rmtree(path)
             removed += 1
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # best effort: never delete on doubt
             logger.warning("Skipping Replay tracking prune for %s: %s", path.name, exc)
     return removed
 
@@ -276,9 +279,6 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
     interrupted = []
     for path in root.iterdir():
         if not path.is_dir():
-            continue
-        # Terminal records never deduplicate; skip them with a single stat.
-        if (path / "terminal.json").exists():
             continue
         try:
             record_context = replay_tracking.launch_context(root, path.name)
@@ -1164,6 +1164,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         # Single-flight: an identical dispatch still preparing (e.g. during
         # off-loop input inspection) is joined, never overwritten.
         if active is not None and active.status not in ("done", "error", "cancelled"):
+            # Join only an identical sealed binding; a dispatch id alone is not identity.
+            if getattr(active, "expected_binding", None) != body.expected_binding:
+                raise HTTPException(status_code=409, detail="Fresh dispatch identity conflict")
             # Wait (bounded) until the winner has prepared its artifacts so the
             # joined response honours the same contract (fresh_artifact_dir).
             for _ in range(1200):
@@ -1195,6 +1198,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
     )
+    run.expected_binding = body.expected_binding
     supersedes = None
     if tracking_context is not None:
         def reserve_associated():

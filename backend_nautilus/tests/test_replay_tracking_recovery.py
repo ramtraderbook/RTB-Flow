@@ -69,12 +69,14 @@ def test_milestone_launch_records_input_observation(tmp_path, monkeypatch):
 
 
 def test_dedup_skips_loading_terminal_records(tmp_path, monkeypatch):
+    # Records of other identities are never fully loaded; same-identity terminal
+    # evidence is validated (fail closed) - see tests/test_verify_terminal_evidence.py.
     root = tmp_path / 'tracking'
     output = tmp_path / 'out'
     output.mkdir()
     for index in range(128):
         run_id = f'naut_done_{index}'
-        tracking.create(root, run_id, CONTEXT, output, 'example')
+        tracking.create(root, run_id, {**CONTEXT, 'strategy_id': 5000 + index}, output, 'example')
         tracking.finish(root, run_id, 'error')
     monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', root)
     monkeypatch.setattr(routes, '_RUNS', {})
