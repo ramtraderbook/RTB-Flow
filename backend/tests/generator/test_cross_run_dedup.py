@@ -242,3 +242,29 @@ async def test_concurrent_lookup_preserves_results_and_parses_off_loop(tmp_path,
         await conn.execute('UPDATE generator_strategies SET yaml_content=? WHERE id=3', (probes[2],))
         await conn.commit()
         assert await storage.find_cross_run_match('current', probes[2]) == expected[0]
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_exact_match_returns_before_parsing_all_history(tmp_path, monkeypatch):
+    """Review R4-001: an early exact duplicate must not wait for the whole history."""
+    import aiosqlite
+    import backend.generator.screening_priority as sp
+
+    async with aiosqlite.connect(tmp_path / 'early.db') as conn:
+        await conn.executescript("""
+            CREATE TABLE generator_strategies(
+                id INTEGER, run_id TEXT, yaml_content TEXT, iteration_number INTEGER);
+            CREATE TABLE llm_iterations(run_id TEXT, iteration INTEGER, outcome TEXT);
+        """)
+        target = 'name: beta\ndirection: LONG'
+        rows = [(1, 'prior', target, None)] + [
+            (i, 'prior', f'name: s{i}\ndirection: SHORT\nx: {i}', None) for i in range(2, 2002)]
+        await conn.executemany('INSERT INTO generator_strategies VALUES (?,?,?,?)', rows)
+        await conn.commit()
+        storage = GeneratorStorage(SimpleNamespace(_conn=conn))
+        calls = []
+        real = sp.canonical_yaml_sha256
+        monkeypatch.setattr(sp, 'canonical_yaml_sha256', lambda text: (calls.append(text), real(text))[1])
+        match = await storage.find_cross_run_match('current', target)
+        assert match == {'kind': 'duplicate', 'run_id': 'prior', 'strategy_id': 1}
+        assert len(calls) <= 501  # the probe plus at most one chunk

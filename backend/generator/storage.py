@@ -1439,22 +1439,27 @@ class GeneratorStorage:
                 except (ValueError, TypeError, AttributeError, yaml.YAMLError):
                     cache[key] = None
 
-        pending = [text for _, _, text in rows if isinstance(text, str)
-                   and hashlib.sha256(text.encode('utf-8')).hexdigest() not in cache]
-        if pending:
-            await asyncio.to_thread(_identities, pending)
+        # Rows are processed in id-ordered chunks so a cold cache still returns
+        # an exact duplicate as soon as its chunk is parsed.
         same_thesis = None
-        for strategy_id, prior_run, prior_yaml in rows:
-            if not isinstance(prior_yaml, str):
-                continue
-            entry = cache.get(hashlib.sha256(prior_yaml.encode('utf-8')).hexdigest())
-            if entry is None:
-                continue
-            prior_identity, prior_thesis = entry
-            if prior_identity == identity:
-                return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}
-            if same_thesis is None and prior_thesis == thesis:
-                same_thesis = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
+        chunk_size = 500
+        for start in range(0, len(rows), chunk_size):
+            chunk = rows[start:start + chunk_size]
+            pending = [text for _, _, text in chunk if isinstance(text, str)
+                       and hashlib.sha256(text.encode('utf-8')).hexdigest() not in cache]
+            if pending:
+                await asyncio.to_thread(_identities, pending)
+            for strategy_id, prior_run, prior_yaml in chunk:
+                if not isinstance(prior_yaml, str):
+                    continue
+                entry = cache.get(hashlib.sha256(prior_yaml.encode('utf-8')).hexdigest())
+                if entry is None:
+                    continue
+                prior_identity, prior_thesis = entry
+                if prior_identity == identity:
+                    return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}
+                if same_thesis is None and prior_thesis == thesis:
+                    same_thesis = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
         return same_thesis
 
     async def count_distinct_canonical_screening_yamls(self, run_id: str) -> int:
