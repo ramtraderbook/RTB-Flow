@@ -105,6 +105,82 @@ def test_audit_replays_all_cutoffs_and_extracts_observations():
         assert 'not proof' in report['disclaimer']
 
 
+@pytest.fixture
+def synthetic_audit_inputs(tmp_path):
+    base = 1767225600000
+    source = tmp_path / 'data'
+    paths = []
+    for feed in ('aggTrades', 'oi_history'):
+        path = source / 'btcusdt' / feed / '2026-01-01.parquet'
+        path.parent.mkdir(parents=True)
+        pd.DataFrame({'timestamp': [base + i * 10 for i in range(7)],
+                      'value': list(range(7))}).to_parquet(path, index=False)
+        paths.append(path)
+    strategy = tmp_path / 'candidate.yaml'
+    strategy.write_text('name: candidate', encoding='utf-8')
+    return base, source, paths, strategy
+
+
+def _write_observations(output, observations):
+    output.mkdir(parents=True)
+    (output / 'metrics.json').write_text(json.dumps({
+        'entry_signal_observations': {'count': len(observations), 'observations': observations}
+    }), encoding='utf-8')
+
+
+def test_audit_detects_future_dependent_input_control(synthetic_audit_inputs):
+    base, source, _, strategy = synthetic_audit_inputs
+
+    def runner(strategy, start, end, data_dir, output):
+        timestamps = pd.read_parquet(data_dir / 'btcusdt/aggTrades/2026-01-01.parquet')['timestamp']
+        observations = [{'timestamp_ms': base, 'side': 'LONG'}] if int(timestamps.max()) > base + 45 else []
+        _write_observations(output, observations)
+
+    report = audit(strategy, '2026-01-01', '2026-01-01', source, 2, runner=runner)
+    assert report['cutoffs_ms'] == [base + 20, base + 40]
+    assert report['status'] == 'divergence'
+    assert report['first_divergence'] == {
+        'cutoff': base + 20, 'timestamp': base, 'expected': ['LONG'], 'observed': []
+    }
+
+
+def test_audit_accepts_causal_input_control(synthetic_audit_inputs):
+    base, source, _, strategy = synthetic_audit_inputs
+
+    def runner(strategy, start, end, data_dir, output):
+        timestamps = pd.read_parquet(data_dir / 'btcusdt/aggTrades/2026-01-01.parquet')['timestamp']
+        observations = [{'timestamp_ms': int(t), 'side': 'LONG'} for t in timestamps]
+        _write_observations(output, observations)
+
+    report = audit(strategy, '2026-01-01', '2026-01-01', source, 2, runner=runner)
+    assert report['cutoffs_ms'] == [base + 20, base + 40]
+    assert report['baseline_signal_count'] == 7
+    assert report['status'] == 'clean'
+    assert report['first_divergence'] is None
+
+
+def test_audit_runner_receives_clipped_inputs_without_mutating_sources(synthetic_audit_inputs):
+    base, source, paths, strategy = synthetic_audit_inputs
+    before = {path: path.read_bytes() for path in paths}
+    received = []
+
+    def runner(strategy, start, end, data_dir, output):
+        received.append({path.parent.name: pd.read_parquet(data_dir / path.relative_to(source))['timestamp'].tolist()
+                         for path in paths})
+        _write_observations(output, [])
+
+    report = audit(strategy, '2026-01-01', '2026-01-01', source, 2, runner=runner)
+    assert report['status'] == 'clean'
+    assert len(received) == 3
+    for path in paths:
+        feed = path.parent.name
+        assert received[0][feed] == [base + i * 10 for i in range(7)]
+        for cutoff, run in zip(report['cutoffs_ms'], received[1:]):
+            assert run[feed] == [base + i * 10 for i in range(7) if base + i * 10 < cutoff]
+            assert max(run[feed]) < cutoff
+        assert path.read_bytes() == before[path]
+
+
 def test_cli_validation_and_exit_codes(monkeypatch, capsys):
     with TemporaryDirectory() as temp:
         root = Path(temp)
