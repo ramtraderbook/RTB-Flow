@@ -107,6 +107,10 @@ export async function validateWithFreshReplay(
   }
   const capital = run.initial_capital != null ? run.initial_capital : 500
   const leverage = run.leverage != null ? run.leverage : 5
+  const config = run.config ?? {}
+  const feesPct = config.fees_pct ?? (config.taker_fee != null ? config.taker_fee * 100 : 0.055)
+  const makerFeesPct = config.maker_fees_pct ?? (config.maker_fee != null ? config.maker_fee * 100 : 0.02)
+  const slippagePct = config.slippage_pct ?? 0.01
 
   // 2. Strategy YAML (list rows are light).
   const detailResp = await fetch(`/api/generator/strategies/${strategyId}`)
@@ -129,8 +133,9 @@ export async function validateWithFreshReplay(
       date_to: dateTo,
       capital,
       leverage,
-      slippage_pct: 0.01,
-      fees_pct: 0.055,
+      slippage_pct: slippagePct,
+      fees_pct: feesPct,
+      maker_fees_pct: makerFeesPct,
       execution_mode: 'nautilus_trade_fill',
       planner_mode: 'warn',
       cache_mode: 'none',

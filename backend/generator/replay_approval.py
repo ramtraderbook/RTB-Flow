@@ -12,6 +12,25 @@ class ReplayApprovalError(ValueError):
     """Replay evidence is missing or invalid."""
 
 
+def run_economics(config: dict) -> tuple[dict, list[str]]:
+    """Resolve persisted fractional fees into replay percentages, recording defaults."""
+    result = {}
+    defaults = []
+    for name, fractional, default in (('fees_pct', 'taker_fee', 0.055),
+                                      ('maker_fees_pct', 'maker_fee', 0.02),
+                                      ('slippage_pct', None, 0.01)):
+        value = config.get(name)
+        if value is None and fractional and config.get(fractional) is not None:
+            value = config[fractional] * 100
+        if value is None:
+            value = default
+            defaults.append(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise ReplayApprovalError(f'invalid run economics: {name}')
+        result[name] = value
+    return result, defaults
+
+
 FILTER_NAMES = ('min_profit_factor', 'max_drawdown_pct', 'min_trades', 'min_win_rate',
                 'max_consecutive_losses', 'min_avg_trade_pnl', 'max_stagnation_pct',
                 'min_payout_ratio')

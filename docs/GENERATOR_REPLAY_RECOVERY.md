@@ -27,7 +27,13 @@ used for the output directory and inline YAML filename as well as the CLI file
 selector. The YAML content and displayed strategy name remain unchanged; plain
 valid names retain their prior paths.
 
-The browser stores the association and window/economics locally. It checks the
+The tracking identity includes slippage and taker/maker fee percentages. The server
+checks these against the owning run when launching and resuming; promotion also
+requires matching Replay economics. Missing historical fee/slippage configuration
+uses the explicit defaults 0.055% taker, 0.02% maker and 0.01% slippage, recorded
+by name in the approval. Missing Replay economics fail closed.
+
+The browser stores the association and window/capital/leverage locally. It checks the
 server association before resuming polling. A lost launch response remains
 ambiguous and must not trigger automatic relaunch. A completed Replay stays
 associated until promotion succeeds or receives a definitive HTTP rejection; a

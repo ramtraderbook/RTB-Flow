@@ -70,10 +70,17 @@ describe('validateWithFreshReplay', () => {
     const launch = calls.find((c) => c.url.endsWith('/api/nautilus/backtest/run'))
     expect(launch?.body).toMatchObject({
       yaml_content: 'name: x\n', date_from: '2026-03-01', date_to: '2026-03-31',
+      fees_pct: 0.055, maker_fees_pct: 0.02, slippage_pct: 0.01,
       capital: 1000, leverage: 3, execution_mode: 'nautilus_trade_fill', cache_mode: 'none',
     })
     const promote = calls.find((c) => c.url.endsWith('/promote'))
     expect(promote?.body).toEqual({ nautilus_run_id: 'fresh_1' })
+  })
+
+  it('uses the persisted run economics for the associated launch', async () => {
+    const calls = installFetch({ run: { date_from: '2026-03-01', date_to: '2026-03-31', initial_capital: 1000, leverage: 3, config: { taker_fee: 0.001, maker_fee: 0.0004, slippage_pct: 0.03 } } })
+    await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })
+    expect(calls.find((c) => c.url.endsWith('/api/nautilus/backtest/run'))?.body).toMatchObject({ fees_pct: 0.1, maker_fees_pct: 0.04, slippage_pct: 0.03 })
   })
 
   it('exposes the interrupted replay id from a rejected launch without polling', async () => {

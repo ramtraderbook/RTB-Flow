@@ -13,7 +13,7 @@ from backend_nautilus.api import replay_tracking as tracking
 CONTEXT = {
     "strategy_id": 42, "generator_run_id": "gen-1", "yaml_fingerprint": "a" * 64,
     "date_from": "2026-01-01", "date_to": "2026-01-02", "capital": 500.0,
-    "leverage": 5, "slippage_pct": 0.01, "fees_pct": 0.055,
+    "leverage": 5, "slippage_pct": 0.01, "fees_pct": 0.055, "maker_fees_pct": 0.02,
     "execution_mode": "nautilus_trade_fill", "cache_mode": "none",
 }
 
@@ -279,6 +279,23 @@ def launch_harness(tmp_path, monkeypatch):
         body = routes.RunBody(yaml_content="name: example\n", date_from="2026-01-01", date_to="2026-01-02", supersede_interrupted=supersede, generator_association={"strategy_id": strategy_id, "generator_run_id": "gen-1"} if associated else None)
         return asyncio.run(routes.run_backtest(body, Response()))
     return launch, spawned, watchers
+
+
+def test_associated_nondefault_economics_survive_restart(launch_harness, tmp_path, monkeypatch):
+    _, spawned, _ = launch_harness
+    class Storage:
+        async def get_strategy_by_id(self, _):
+            return {'run_id': 'gen-1', 'yaml_content': 'name: example\n'}
+        async def get_run_config_dict(self, _):
+            return {'date_from': '2026-01-01', 'date_to': '2026-01-02', 'taker_fee': 0.001, 'maker_fee': 0.0004, 'slippage_pct': 0.03}
+    monkeypatch.setattr(routes, '_get_generator_storage', lambda: Storage())
+    body = routes.RunBody(yaml_content='name: example\n', date_from='2026-01-01', date_to='2026-01-02', fees_pct=0.1, maker_fees_pct=0.04, slippage_pct=0.03, generator_association={'strategy_id': 42, 'generator_run_id': 'gen-1'})
+    result = asyncio.run(routes.run_backtest(body, Response()))
+    assert len(spawned) == 1
+    routes._RUNS.clear()
+    association = asyncio.run(routes.get_replay_association(result['run_id'], 42, 'gen-1'))
+    assert {key: association['context'][key] for key in ('fees_pct', 'maker_fees_pct', 'slippage_pct')} == {'fees_pct': 0.1, 'maker_fees_pct': 0.04, 'slippage_pct': 0.03}
+    assert association['status'] == 'interrupted'
 
 
 def test_dedup_skips_unrelated_corruption_but_names_matching_corruption(launch_harness, tmp_path, caplog):

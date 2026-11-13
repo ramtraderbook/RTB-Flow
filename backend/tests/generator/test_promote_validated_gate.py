@@ -114,6 +114,8 @@ _VALID_STATE = {
     # Fresh run window — must match the screening run's config window (see _insert_run).
     "date_from": "2026-01-01",
     "date_to": "2026-03-10",
+    "capital": 500, "leverage": 5, "fees_pct": 0.055,
+    "maker_fees_pct": 0.02, "slippage_pct": 0.01,
 }
 
 
@@ -126,6 +128,22 @@ def _patched_accessor(return_value):
 
 
 # ── Tests: rejection cases ───────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field,missing', [('fees_pct', False), ('maker_fees_pct', True)])
+async def test_promote_rejects_wrong_or_missing_economics(field, missing):
+    storage, conn, strat_id = await _setup_storage_with_strategy()
+    state = dict(_VALID_STATE)
+    if missing:
+        del state[field]
+    else:
+        state[field] = 0.5
+    with _patched_accessor(state), TestClient(_make_app(storage)) as client:
+        response = client.post(f'/api/generator/strategies/{strat_id}/promote', json={'nautilus_run_id': 'run_abc'})
+    assert response.status_code == 422
+    assert response.json()['detail']['error'] == 'PROMOTION_ECONOMICS_MISMATCH'
+    assert field in response.json()['detail']['reason']
+    await conn.close()
 
 
 @pytest.mark.asyncio

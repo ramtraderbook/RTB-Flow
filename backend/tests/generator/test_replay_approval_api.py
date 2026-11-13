@@ -35,6 +35,8 @@ def _state():
     return {
         "status": "done", "cache_mode": "none", "execution_mode": "nautilus_trade_fill",
         "result_class": "VALIDATED", "yaml_fingerprint": "fp", **WINDOW,
+        "capital": 500, "leverage": 5, "fees_pct": 0.055,
+        "maker_fees_pct": 0.02, "slippage_pct": 0.01,
     }
 
 
@@ -70,12 +72,46 @@ def test_promote_approves_when_the_replay_meets_every_operator_filter():
     approval = body["replay_approval"]
     assert approval["verdict"] == "APPROVED"
     assert approval["source"] == "fresh_replay"
+    assert approval['defaulted_economics'] == ['fees_pct', 'maker_fees_pct', 'slippage_pct']
     assert approval["nautilus_run_id"] == "nautilus_fresh_1"
     assert (approval["date_from"], approval["date_to"]) == ("2026-03-01", "2026-03-31")
     assert all(check["passed"] for check in approval["checks"])
     args, kwargs = storage.record_strategy_promotion.call_args
     assert args[:2] == (42, "nautilus_fresh_1")
     assert kwargs["replay_approval"] == approval
+
+
+def test_promote_records_persisted_nondefault_economics():
+    state = {**_state(), 'fees_pct': 0.1, 'maker_fees_pct': 0.04, 'slippage_pct': 0.03}
+    config = {**WINDOW, **AUTO_FILTERS, 'taker_fee': 0.001, 'maker_fee': 0.0004, 'slippage_pct': 0.03}
+    with patch(__name__ + '._state', return_value=state):
+        response, storage = _call_promote(config, GOOD_METRICS)
+    assert response.status_code == 200
+    approval = response.json()['replay_approval']
+    assert approval['economics']['fees_pct'] == 0.1
+    assert approval['economics']['maker_fees_pct'] == 0.04
+    assert approval['economics']['slippage_pct'] == 0.03
+    assert approval['defaulted_economics'] == []
+    assert storage.record_strategy_promotion.called
+
+
+def test_promote_rejects_replay_without_economics():
+    with patch(__name__ + '._state', return_value={k: v for k, v in _state().items() if k != 'maker_fees_pct'}):
+        response, storage = _call_promote({**WINDOW, **AUTO_FILTERS}, GOOD_METRICS)
+    assert response.status_code == 422
+    assert response.json()['detail']['error'] == 'PROMOTION_ECONOMICS_MISMATCH'
+    assert not storage.record_strategy_promotion.called
+
+
+@pytest.mark.parametrize('field', ['capital', 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct'])
+def test_promote_rejects_economics_mismatch(field):
+    state = {**_state(), field: 0}
+    with patch(__name__ + '._state', return_value=state):
+        response, storage = _call_promote({**WINDOW, **AUTO_FILTERS}, GOOD_METRICS)
+    assert response.status_code == 422
+    assert response.json()['detail']['error'] == 'PROMOTION_ECONOMICS_MISMATCH'
+    assert field in response.json()['detail']['reason']
+    assert not storage.record_strategy_promotion.called
 
 
 def test_promote_rejects_and_names_the_failing_filter():

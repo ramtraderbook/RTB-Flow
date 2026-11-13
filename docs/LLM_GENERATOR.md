@@ -928,8 +928,10 @@ de nuevo sobre números fieles.
   (valor del Replay, exigido, cumple/no cumple). La tabla de AUTO ("Validate fresh")
   usa el mismo flujo (`frontend/src/utils/freshReplayValidation.ts`) e informa el
   veredicto. El flujo espera hasta 24 h (antes cortaba a los ~6 minutos).
-- **Limitaciones conocidas:** el Replay lanzado desde la UI usa slippage 0,01% y fees
-  0,055% fijos, no los del run. El seguimiento de un Replay asociado sobrevive a
+- **Limitaciones conocidas:** el Replay usa slippage y fees del run (taker y maker).
+  Si faltan en el run, usa explícitamente 0,01%, 0,055% y 0,02%, respectivamente;
+  el veredicto registra cuáles fueron defaults. La aprobación rechaza economics
+  faltantes o distintos en el Replay. El seguimiento de un Replay asociado sobrevive a
   recargar la página y a reiniciar el backend (tracking persistido; ver
   `docs/GENERATOR_REPLAY_RECOVERY.md`); un Replay interrumpido por un reinicio no se
   relanza solo y exige confirmación explícita. Los candidatos de la lista corta del

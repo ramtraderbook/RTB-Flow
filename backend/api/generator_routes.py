@@ -2171,13 +2171,6 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     # fresh run's window against the screening run's config window (exact string match,
     # robust — the legit UI flow launches the fresh run with the screening run's own
     # dates). FAIL CLOSED if either window is missing.
-    # SCOPE: only the date window is bound here. capital/leverage/fees/slippage are NOT
-    # bound. INTENTO M-4 REVERTIDO (JD BLOCKER): get_run_validation_state() NO expone
-    # initial_capital/leverage (solo status/cache_mode/execution_mode/result_class/
-    # strategy/yaml_fingerprint/date_from/date_to), así que leerlos daba siempre None →
-    # 422 en TODA promoción. Bindear economics requiere primero plumbear capital/leverage
-    # por get_run_validation_state (backend_nautilus, fuera de scope) + arreglar el units
-    # mismatch fraction-vs-percent de fees. Tracked as follow-up hardening.
     run_from = state.get("date_from")
     run_to = state.get("date_to")
     screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}
@@ -2201,6 +2194,22 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
                 "screening_window": [screen_from, screen_to],
             },
         )
+
+    from backend.generator.replay_approval import ReplayApprovalError, run_economics
+    try:
+        economics, defaulted_economics = run_economics(screen_cfg)
+        expected_economics = {**economics,
+            'capital': screen_cfg.get('initial_capital') if screen_cfg.get('initial_capital') is not None else 500,
+            'leverage': screen_cfg.get('leverage') if screen_cfg.get('leverage') is not None else 5}
+        mismatched = [key for key, value in expected_economics.items() if state.get(key) != value]
+    except (ReplayApprovalError, TypeError, OverflowError):
+        mismatched = ['invalid_run_economics']
+    if mismatched:
+        raise HTTPException(status_code=422, detail={
+            'error': 'PROMOTION_ECONOMICS_MISMATCH',
+            'message': 'Replay economics do not match the owning run; no promotion was recorded.',
+            'reason': ', '.join(mismatched),
+        })
 
     # REPLAY APPROVAL: the run is a faithful Replay of THIS strategy over THIS
     # window. Now re-apply the operator's filters of the owning run on its
@@ -2251,6 +2260,8 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     except ReplayApprovalError as exc:
         raise _approval_unavailable(str(exc))
 
+    approval['economics'] = expected_economics
+    approval['defaulted_economics'] = defaulted_economics
     try:
         await storage.record_strategy_promotion(
             strategy_id, body.nautilus_run_id, replay_approval=approval

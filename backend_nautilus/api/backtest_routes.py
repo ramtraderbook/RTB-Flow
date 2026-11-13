@@ -966,12 +966,18 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         if not row or row.get("run_id") != association["generator_run_id"]:
             raise HTTPException(status_code=409, detail="generator association mismatch")
         config = await storage.get_run_config_dict(association["generator_run_id"])
+        from backend.generator.replay_approval import ReplayApprovalError, run_economics
+        try:
+            economics, _ = run_economics(config)
+        except (ReplayApprovalError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=409, detail=f"invalid generator economics: {exc}") from exc
+        if any(getattr(body, key) != value for key, value in economics.items()):
+            raise HTTPException(status_code=409, detail="generator replay economics mismatch")
         fingerprint = yaml_identity_fingerprint(body.yaml_content or "")
         if (not fingerprint or fingerprint != yaml_identity_fingerprint(row.get("yaml_content") or "")
                 or body.date_from != config.get("date_from") or body.date_to != config.get("date_to")
                 or body.capital != (config.get("initial_capital") if config.get("initial_capital") is not None else 500)
                 or body.leverage != (config.get("leverage") if config.get("leverage") is not None else 5)
-                or body.slippage_pct != 0.01 or body.fees_pct != 0.055
                 or body.execution_mode != "nautilus_trade_fill" or body.cache_mode != "none"
                 or body.max_ticks is not None or body.legacy_bar_exits or body.use_indicator_cache):
             raise HTTPException(status_code=409, detail="generator replay context mismatch")
@@ -1221,6 +1227,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
     )
+    run.maker_fees_pct = body.maker_fees_pct
     run.expected_binding = body.expected_binding
     supersedes = None
     if tracking_context is not None:
@@ -1544,6 +1551,7 @@ def _recover_generator_replay(run_id: str) -> Optional[_BacktestRun]:
         if yaml_path.is_symlink() or yaml_identity_fingerprint(yaml_path.read_text(encoding="utf-8")) != context["yaml_fingerprint"]:
             raise replay_tracking.TrackingError("replay YAML identity mismatch")
         run = _BacktestRun(run_id, record["strategy"], context["date_from"], context["date_to"], context["capital"], context["leverage"], context["slippage_pct"], context["fees_pct"], execution_mode=context["execution_mode"], cache_mode=context["cache_mode"], yaml_inline=True)
+        run.maker_fees_pct = context.get("maker_fees_pct")
     except (OSError, TypeError, KeyError) as exc:
         raise replay_tracking.TrackingError("invalid replay context") from exc
     run.out_dir = record["output_path"]
@@ -1583,6 +1591,13 @@ async def get_replay_association(run_id: str, strategy_id: int, generator_run_id
         storage = _get_generator_storage()
         row = await storage.get_strategy_by_id(strategy_id)
         config = await storage.get_run_config_dict(generator_run_id)
+        from backend.generator.replay_approval import ReplayApprovalError, run_economics
+        try:
+            economics, _ = run_economics(config)
+        except (ReplayApprovalError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=409, detail=f"invalid generator economics: {exc}") from exc
+        if any(context.get(key) != value for key, value in economics.items()):
+            raise HTTPException(status_code=409, detail="generator replay economics mismatch")
         if (not row or row.get("run_id") != generator_run_id
                 or yaml_identity_fingerprint(row.get("yaml_content") or "") != context.get("yaml_fingerprint")
                 or config.get("date_from") != context.get("date_from")
@@ -1773,6 +1788,11 @@ def get_run_validation_state(run_id: str) -> Optional[dict]:
         # verify the fresh replay validated the SAME period the screening was run on.
         "date_from": run.date_from,
         "date_to": run.date_to,
+        "capital": run.capital,
+        "leverage": run.leverage,
+        "slippage_pct": run.slippage_pct,
+        "fees_pct": run.fees_pct,
+        "maker_fees_pct": getattr(run, "maker_fees_pct", None),
     }
 
 
