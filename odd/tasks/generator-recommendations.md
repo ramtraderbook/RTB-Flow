@@ -34,7 +34,7 @@ S10. (Rec 5 advisory) Cross-run dedup cost and concurrency are measured/justifie
 - [x] T7 — S8 — done: prefilter false-negative measurement CLI.
 - [x] T8 — S9 — done: input-dependent lookahead audit controls.
 - [x] T9 — S10 — done: dedup cost/concurrency evidence.
-- [ ] T10 — S8-S10 + QA — pending: browser QA of Generator page on live :5173 (read-only, no runs), verification, delivery.
+- [x] T10 — S8-S10 + QA — done: browser QA of Generator page on live :5173 (read-only, no runs), verification, delivery.
 
 ## Log
 
@@ -64,3 +64,5 @@ L13 (T9, parent inline): concurrency: AUTO/MANUAL/LLM share one generator slot (
 L14 (T10 QA, owner-selected, read-only Playwright on live :5173): /generator AUTO and LLM tabs and run history render, 0 console errors, API calls 200. The live Desktop checkout runs 88ff832 (old code: LLM backtest mode still offers "Fast", default model claude-haiku-4-5, history empty), so none of this feature is visible live until the owner deploys.
 
 L15 (independent verify mwfbj1o1-3x-evh7 on clone at 8f4fa9a): S7 S9 S10 Met (clipping mutation caught: 2 failed/1 passed; 24 concurrent lookups correct, stored rows parsed off-loop). S8 blocker: mode=ro still created -wal/-shm beside a WAL-mode source DB. Fix: read a private temp snapshot (main + -wal) instead; verifier regression test RED (1 failed) -> GREEN; native 15PASS; verifier S10 concurrency test added (passed immediately, characterization); generator 647PASS. Docs updated.
+
+L16: native review review-69720aceaf8e8e2d (resilience+reliability) on b04a741..54cdd0d approved with advisories R3-snapshot-consistency/R4-001 (separate copy of DB and WAL can tear under a concurrent writer/checkpoint). Fixed: copy is trusted only if size+mtime of both files are unchanged across the copy (3 attempts, then ValueError "database changed while copying" -> CLI exit 2) and the snapshot passes PRAGMA quick_check. RED (1 failed) -> GREEN; native 16PASS. Docs updated.

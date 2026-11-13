@@ -150,3 +150,29 @@ def test_wal_database_creates_no_sidecars(tmp_path):
     report = measure(db, 1, 42, lambda candidate: pytest.fail("empty population"))
     assert report["sample_size"] == 0
     assert snapshot() == before
+
+
+def test_source_changing_during_copy_fails_closed(tmp_path, monkeypatch):
+    """Review R4-001: a DB written while copying is never measured from a torn snapshot."""
+    import sqlite3
+    import pytest
+    import backend_nautilus.analysis.prefilter_false_negatives as mod
+
+    db = tmp_path / "generator.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("CREATE TABLE generator_runs(run_id TEXT, config_json TEXT);"
+                       "CREATE TABLE generator_strategies(id INTEGER, run_id TEXT, yaml_content TEXT,"
+                       " fitness_json TEXT, result_class TEXT);")
+    conn.commit()
+    conn.close()
+    real_copy = mod.shutil.copyfile
+
+    def copy_while_writing(src, dst):
+        result = real_copy(src, dst)
+        with open(db, "ab") as handle:  # simulate a concurrent writer/checkpoint
+            handle.write(b"\0")
+        return result
+
+    monkeypatch.setattr(mod.shutil, "copyfile", copy_while_writing)
+    with pytest.raises(ValueError, match="database changed while copying"):
+        mod.measure(db, 1, 42, lambda candidate: pytest.fail("must not run"))

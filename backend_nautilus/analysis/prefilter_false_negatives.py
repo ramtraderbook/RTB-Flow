@@ -40,13 +40,31 @@ def measure(db, sample, seed, runner, runs=None):
     # Even with mode=ro, SQLite creates -wal/-shm sidecars beside a WAL-mode
     # database. Read a private snapshot (main file + WAL) in system temp so
     # the source directory is never written.
+    # The copy is only trusted when neither file changed while copying (a
+    # concurrent write or checkpoint could tear it); otherwise fail closed.
+    wal = path.with_name(path.name + '-wal')
+
+    def _state():
+        return tuple((f.stat().st_size, f.stat().st_mtime_ns) if f.is_file() else None
+                     for f in (path, wal))
+
     with tempfile.TemporaryDirectory(prefix='prefilter-db-') as snap_dir:
         snapshot = Path(snap_dir) / path.name
-        shutil.copyfile(path, snapshot)
-        wal = path.with_name(path.name + '-wal')
-        if wal.is_file():
-            shutil.copyfile(wal, snapshot.with_name(snapshot.name + '-wal'))
+        for _attempt in range(3):
+            before = _state()
+            shutil.copyfile(path, snapshot)
+            snap_wal = snapshot.with_name(snapshot.name + '-wal')
+            if snap_wal.exists():
+                snap_wal.unlink()
+            if wal.is_file():
+                shutil.copyfile(wal, snap_wal)
+            if _state() == before:
+                break
+        else:
+            raise ValueError('database changed while copying; rerun when the generator is idle')
         with closing(sqlite3.connect(snapshot)) as conn:
+            if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise ValueError('database snapshot failed integrity check')
             conn.row_factory = sqlite3.Row
             rows = conn.execute('''SELECT s.id, s.run_id, s.yaml_content, s.fitness_json,
                 r.config_json FROM generator_strategies s JOIN generator_runs r ON r.run_id=s.run_id
