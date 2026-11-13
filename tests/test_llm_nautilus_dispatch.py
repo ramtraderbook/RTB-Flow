@@ -126,6 +126,7 @@ def _make_llm_client():
     R._engine = mock_engine
 
     mock_storage = MagicMock()
+    mock_storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     mock_storage.save_llm_run = AsyncMock(return_value="llm_test123")
     mock_storage.merge_run_config_json = AsyncMock(return_value=None)
     R._storage = mock_storage
@@ -137,7 +138,8 @@ def _make_llm_client():
 
 
 @pytest.fixture(autouse=True)
-def _reset_routes():
+def _reset_routes(monkeypatch, tmp_path):
+    monkeypatch.setenv("RTB_LLM_LOGS_ROOT", str(tmp_path))
     yield
     import backend.api.generator_routes as R
     R._current_run_id = None

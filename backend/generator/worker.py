@@ -136,7 +136,7 @@ async def _mark_run_failed(conn, run_id: str, error_msg: str) -> None:
 
 # ── Punto de entrada principal ────────────────────────────────────────────────
 
-async def _run(run_id: str, db_path: str, data_dir: str) -> None:
+async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | None = None) -> None:
     """Lógica principal del worker."""
     # Suprimir loggers de alta frecuencia antes de cualquier import pesado
     _silence_noisy_loggers()
@@ -146,7 +146,28 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
     # 1. Conectar DB
     conn = await _open_db(db_path)
 
+    lease = None
+    may_mark_failed = False
     try:
+        # A managed worker must hold its unique lease before publishing its handshake.
+        row = await _fetch_run_row(conn, run_id)
+        if row is not None and row.get('worker_nonce'):
+            if worker_nonce != row['worker_nonce']:
+                logger.error('Worker ownership mismatch for %s', run_id)
+                return
+            from backend.generator.run_recovery import create_lease
+            lease = create_lease(db_path, worker_nonce)
+            from backend.storage.database import Database
+            from backend.generator.storage import GeneratorStorage
+            handshake_db = Database(db_path=db_path)
+            handshake_db._conn = conn
+            if not await GeneratorStorage(handshake_db).record_worker_handshake(run_id, worker_nonce):
+                logger.error('Worker handshake rejected for %s', run_id)
+                return
+        elif worker_nonce:
+            logger.error('Worker reservation missing for %s', run_id)
+            return
+        may_mark_failed = True
         # 2. Leer fila del run
         row = await _fetch_run_row(conn, run_id)
         if row is None:
@@ -340,11 +361,14 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
 
     except Exception as exc:
         logger.exception("Worker error para run %s: %s", run_id, exc)
-        try:
-            await _mark_run_failed(conn, run_id, str(exc))
-        except Exception:
-            pass
+        if may_mark_failed:
+            try:
+                await _mark_run_failed(conn, run_id, str(exc))
+            except Exception:
+                pass
     finally:
+        if lease is not None:
+            lease.close()
         try:
             await conn.close()
         except Exception:
@@ -364,9 +388,10 @@ def main() -> None:
         default=os.environ.get("RTB_DATA_DIR", "data"),
         help="Directorio de datos (default: data)",
     )
+    parser.add_argument('--worker-nonce', default=None, help='Identidad interna del worker reservado por el backend')
     args = parser.parse_args()
 
-    asyncio.run(_run(args.run_id, args.db_path, args.data_dir))
+    asyncio.run(_run(args.run_id, args.db_path, args.data_dir, args.worker_nonce))
 
 
 if __name__ == "__main__":

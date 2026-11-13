@@ -181,7 +181,7 @@ class TestDefaultUseNautilus:
         """Legacy engine retired: use_nautilus=False is accepted by the Pydantic
         model but the route rejects it with HTTP 400 — it MUST NOT route to the
         legacy engine (retire-legacy-use-nautilus-flag)."""
-        from unittest.mock import MagicMock
+        from unittest.mock import AsyncMock, MagicMock
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         import backend.api.generator_routes as R
@@ -191,6 +191,7 @@ class TestDefaultUseNautilus:
         R._current_process = None
         R._engine = MagicMock()
         R._storage = MagicMock()
+        R._storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
         R._ws_manager = None
 
         app = FastAPI()

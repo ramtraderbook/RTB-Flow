@@ -22,6 +22,10 @@ def _noop_task(coro, *args, **kwargs):
 def route_client(storage_mock):
     import backend.api.generator_routes as routes
 
+    if isinstance(storage_mock, MagicMock):
+        storage_mock.get_recoverable_classic_runs = AsyncMock(return_value=[])
+        storage_mock.record_worker_launch = AsyncMock()
+
     routes._current_run_id = None
     routes._current_process = None
     routes._current_task = None
@@ -34,6 +38,11 @@ def route_client(storage_mock):
     app = FastAPI()
     app.include_router(routes.router)
     return TestClient(app, raise_server_exceptions=False), routes
+
+
+@pytest.fixture(autouse=True)
+def _isolate_worker_logs(monkeypatch, tmp_path):
+    monkeypatch.setenv("RTB_LLM_LOGS_ROOT", str(tmp_path))
 
 
 @pytest_asyncio.fixture

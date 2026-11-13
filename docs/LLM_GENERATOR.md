@@ -41,6 +41,8 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
+Las solicitudes públicas de milestone generan una identidad nueva por lanzamiento: repetir el mismo body después de terminar el run crea otro milestone, no un replay idempotente. Este comportamiento es previo a la recuperación del worker clásico.
+
 ### Modo de ejecución: subprocess
 
 `POST /api/generator/llm/runs` lanza el worker en un **proceso separado** via `subprocess.Popen`.
@@ -1396,7 +1398,7 @@ Reanudación del catálogo: la vista efectiva de un snapshot persistido se vuelv
 - `max_budget_usd` must be a finite number greater than 0; there is no global cap, the operator's per-run budget is the limit.
 - AUTO's `422 NO_SCREENABLE_STRATEGIES` now lists `unsupported_indicators` (`module.indicator`) and names them in the message.
 - Default data and Cribado-cache paths are anchored to the project root, so the backend resolves them the same from any working directory. Explicit `RTB_DATA_DIR` / `NAUTILUS_CACHE_DIR` values are used verbatim.
-- Not changed on purpose: classic LLM runs left `in_progress` are not auto-recovered, because no stored process identity can prove the worker is gone; marking them failed could kill a live run. The existing start lock stays as is.
+- Classic web LLM workers reserve a random launch identity in SQLite and hold a nonce-bound OS file lock beside the database. After the worker handshake, an intact unlocked lease proves interruption; reconciliation marks only that still-matching `in_progress` run `error`, preserving its results. A held lease is reported as alive. A missing/mismatched lease, missing identity or incomplete handshake is `unknown`, never presumed dead; active/status expose `worker_liveness`; AUTO, MANUAL and LLM launches share the admission lock and reject an unresolved classic owner, and deletion is guarded. No process is killed or automatically relaunched. Pause/resume remain cooperative for a verified live worker after restart; stop remains DB-cooperative. Storage implementations must provide the async `get_recoverable_classic_runs` method; unavailable recovery evidence must fail closed, not be treated as an empty owner list. Lease files are durable operational metadata and must not be moved or removed while runs may exist. Legacy rows with no identity require operator investigation; no PID alone is trusted. The worker's internal `--worker-nonce` option is reserved for backend launches. Milestone recovery remains separate.
 
 ### Backend follow-ups
 

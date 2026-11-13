@@ -53,7 +53,7 @@ def production_yaml_stem(strategy_name: str) -> str:
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 
 class StrategyIntentConflictError(ValueError):
@@ -443,6 +443,9 @@ class GeneratorStorage:
             current_version = 15
         if current_version < 16:
             await self._migrate_to_v16(conn)
+            current_version = 16
+        if current_version < 17:
+            await self._migrate_to_v17(conn)
 
         await conn.commit()
         logger.info(
@@ -656,6 +659,46 @@ class GeneratorStorage:
             "ON fresh_validation_attempts(dispatch_id) WHERE dispatch_id IS NOT NULL"
         )
         await conn.execute("PRAGMA user_version = 16;")
+
+    async def _migrate_to_v17(self, conn: Any) -> None:
+        columns = await self._get_table_columns(conn, 'generator_runs')
+        if 'worker_nonce' not in columns:
+            await conn.execute('ALTER TABLE generator_runs ADD COLUMN worker_nonce TEXT')
+        if 'worker_handshake' not in columns:
+            await conn.execute('ALTER TABLE generator_runs ADD COLUMN worker_handshake INTEGER DEFAULT 0')
+        await conn.execute('PRAGMA user_version = 17')
+
+    async def record_worker_launch(self, run_id: str, nonce: str) -> None:
+        conn = self._db._conn
+        cur = await conn.execute("UPDATE generator_runs SET worker_nonce=?, worker_handshake=0 WHERE run_id=? AND status='in_progress'", (nonce, run_id))
+        await conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError('worker launch reservation unavailable')
+
+    async def record_worker_handshake(self, run_id: str, nonce: str) -> bool:
+        conn = self._db._conn
+        cur = await conn.execute("UPDATE generator_runs SET worker_handshake=1 WHERE run_id=? AND worker_nonce=? AND worker_handshake=0 AND status='in_progress'", (run_id, nonce))
+        await conn.commit()
+        return cur.rowcount == 1
+
+    async def get_recoverable_classic_runs(self) -> list[dict]:
+        conn = self._db._conn
+        async with conn.execute("""SELECT r.run_id, r.worker_nonce, r.worker_handshake
+            FROM generator_runs r LEFT JOIN generator_milestones m ON m.run_id=r.run_id
+            WHERE r.run_type='llm' AND r.status IN ('in_progress','running')
+              AND m.run_id IS NULL ORDER BY r.created_at, r.run_id""") as cur:
+            rows = await cur.fetchall()
+        return [dict(zip(('run_id', 'worker_nonce', 'worker_handshake'), row)) for row in rows]
+
+    async def mark_worker_interrupted(self, run_id: str, nonce: str) -> bool:
+        conn = self._db._conn
+        now = datetime.now(timezone.utc).isoformat()
+        cur = await conn.execute("""UPDATE generator_runs SET status='error',
+            error_message='LLM worker interrupted after backend restart', completed_at=?, updated_at=?
+            WHERE run_id=? AND worker_nonce=? AND worker_handshake=1
+              AND status IN ('in_progress','running')""", (now, now, run_id, nonce))
+        await conn.commit()
+        return cur.rowcount == 1
 
     async def save_rejected_strategy(
         self,

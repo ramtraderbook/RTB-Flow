@@ -57,6 +57,7 @@ def _make_client():
 
     # Mock storage (async methods via AsyncMock)
     mock_storage = MagicMock()
+    mock_storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     mock_storage.save_manual_run_config = AsyncMock(return_value=None)
     mock_storage.mark_run_stopped = AsyncMock(return_value=None)
     mock_storage.get_run_detail = AsyncMock(return_value=None)
@@ -69,8 +70,9 @@ def _make_client():
 
 
 @pytest.fixture(autouse=True)
-def _reset_routes():
-    """Reset generator_routes singletons after each test."""
+def _reset_routes(monkeypatch, tmp_path):
+    """Isolate worker logs and reset generator_routes singletons."""
+    monkeypatch.setenv("RTB_LLM_LOGS_ROOT", str(tmp_path))
     import backend.api.generator_routes as R
     yield
     R._current_run_id = None

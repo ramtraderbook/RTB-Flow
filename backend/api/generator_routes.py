@@ -234,6 +234,14 @@ _current_process: subprocess.Popen | None = None  # proceso worker Nautilus (AUT
 _llm_start_lock = asyncio.Lock()
 
 
+async def _guard_unresolved_classic(storage, *, allowed_run_id: str | None = None) -> None:
+    """Guard the shared generator slot after reconciling classic workers."""
+    from backend.generator.run_recovery import reconcile_classic
+    for run_id, liveness in await reconcile_classic(storage):
+        if run_id != allowed_run_id:
+            raise HTTPException(status_code=409, detail=f"Run LLM {run_id} no reconciliado (worker {liveness}); no se puede iniciar otro run.")
+
+
 # ── Modelos Pydantic ──────────────────────────────────────────────────────────
 
 class CombinatorConfigBody(BaseModel):
@@ -1026,6 +1034,12 @@ async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
 
 @router.post("/run")
 async def start_run(body: RunBody) -> dict:
+    async with _llm_start_lock:
+        await _guard_unresolved_classic(_get_storage())
+        return await _start_run_locked(body)
+
+
+async def _start_run_locked(body: RunBody) -> dict:
     """Inicia el generador en background (auto mode).
 
     Retorna inmediatamente. Progreso via WebSocket type='generator_progress'.
@@ -1281,6 +1295,12 @@ async def start_run(body: RunBody) -> dict:
 
 @router.post("/run-manual")
 async def run_manual(body: RunManualBody) -> dict:
+    async with _llm_start_lock:
+        await _guard_unresolved_classic(_get_storage())
+        return await _run_manual_locked(body)
+
+
+async def _run_manual_locked(body: RunManualBody) -> dict:
     """Backtestea un YAML manual en un subprocess separado (asíncrono).
 
     El backtest corre fuera del event loop principal para no generar lag en el
@@ -2485,6 +2505,10 @@ async def _start_llm_run_locked(
             _current_run_id = None
             _current_task = None
 
+    # Preserve request idempotency for its own run; other unresolved owners block.
+    allowed = prior[0] if supplied_request is not None and prior is not None else _current_run_id
+    await _guard_unresolved_classic(storage, allowed_run_id=allowed)
+
     if _current_run_id is not None and (
         supplied_request is None or prior is None or prior[0] != _current_run_id
     ):
@@ -2698,7 +2722,7 @@ async def _start_llm_run_locked(
         }
     # ── Lanzar worker en subprocess separado ──────────────────────────────────
     from backend.storage.database import DB_PATH as _DB_PATH
-    db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+    db_path = storage._db._path
     data_dir = getattr(engine, "data_dir", "data")
 
     cmd = [
@@ -2707,6 +2731,10 @@ async def _start_llm_run_locked(
         "--db-path", db_path,
         "--data-dir", data_dir,
     ]
+    if not screening_milestone:
+        worker_nonce = uuid.uuid4().hex
+        await storage.record_worker_launch(run_id, worker_nonce)
+        cmd.extend(['--worker-nonce', worker_nonce])
 
     # Redirigir stdout/stderr del worker a un archivo de log dedicado.
     # Esto evita que los logs del backtest/LLM contaminen la consola del backend.
@@ -2737,10 +2765,9 @@ async def _start_llm_run_locked(
             except Exception:
                 pass
         logger.error("Error lanzando worker subprocess: %s", exc)
-        if intent is not None:
-            await storage.mark_run_error(
-                run_id, f"LLM worker subprocess launch failed: {exc}"
-            )
+        await storage.mark_run_error(
+            run_id, f"LLM worker subprocess launch failed: {exc}"
+        )
         raise HTTPException(status_code=500, detail=f"Error al lanzar worker: {exc}")
 
     _current_run_id = run_id
@@ -2929,6 +2956,23 @@ async def stop_llm_run(run_id: str) -> dict:
     return {"status": "stop_requested", "run_id": run_id}
 
 
+async def _recovered_control(run_id: str, action: str) -> dict | None:
+    if _current_run_id is not None:
+        return None
+    from backend.generator.run_recovery import reconcile_classic
+    storage = _get_storage()
+    for candidate, liveness in await reconcile_classic(storage):
+        if candidate == run_id:
+            if liveness != 'alive':
+                raise HTTPException(status_code=409, detail=f"Worker de {run_id} tiene identidad o estado desconocido")
+            if action == 'pause':
+                await storage.request_llm_pause(run_id)
+                return {'status': 'pause_requested', 'run_id': run_id}
+            await storage.request_llm_resume(run_id)
+            return {'status': 'resumed', 'run_id': run_id}
+    return None
+
+
 @router.post("/llm/runs/{run_id}/pause")
 async def pause_llm_run(run_id: str) -> dict:
     """Solicita pausar el run LLM en curso entre iteraciones.
@@ -2937,6 +2981,9 @@ async def pause_llm_run(run_id: str) -> dict:
     en el próximo ciclo del watcher, ~5s). La iteración actual termina antes
     de que el loop se congele.
     """
+    recovered = await _recovered_control(run_id, 'pause')
+    if recovered is not None:
+        return recovered
     if _current_run_id is None:
         raise HTTPException(status_code=404, detail="No hay ningún run LLM en curso")
 
@@ -2970,6 +3017,9 @@ async def resume_llm_run(run_id: str) -> dict:
     Para subprocess: escribe pause_requested=0 en DB. El worker detecta
     el cambio en el próximo ciclo (~5s) y llama engine.request_resume().
     """
+    recovered = await _recovered_control(run_id, 'resume')
+    if recovered is not None:
+        return recovered
     if _current_run_id is None:
         raise HTTPException(status_code=404, detail="No hay ningún run LLM en curso")
 
@@ -3051,8 +3101,10 @@ async def llm_run_status(run_id: str) -> dict:
                 "progress": progress.to_dict() if hasattr(progress, "to_dict") else progress,
             }
 
-    # Run ya completado (o no activo) → leer desde DB
+    # Reconcile persisted classic state before reading after a restart.
     storage = _get_storage()
+    from backend.generator.run_recovery import reconcile_classic
+    recovered = dict(await reconcile_classic(storage)) if _current_run_id is None else {}
     try:
         run_config = await storage.get_llm_run_config(run_id)
     except KeyError:
@@ -3072,6 +3124,7 @@ async def llm_run_status(run_id: str) -> dict:
         "failed_count": run_config.failed_count,
         "best_fitness": run_config.best_fitness,
         "stop_reason": getattr(run_config, "stop_reason", None),
+        **({'worker_liveness': recovered[run_id]} if run_id in recovered else {}),
     }
 
 
@@ -3140,8 +3193,17 @@ async def get_active_llm_run() -> dict:
 
     Response: { active: bool, run_id: str | null, status: str | null }
     """
-    # Sin run en memoria → idle seguro
+    # Reconcile classic workers before reporting idle; legacy identity is unknown.
     if _current_run_id is None:
+        if _storage is not None and hasattr(_storage, 'get_recoverable_classic_runs'):
+            from backend.generator.run_recovery import reconcile_classic
+            unresolved = await reconcile_classic(_storage)
+            if unresolved:
+                run_id, liveness = unresolved[0]
+                flags = await _storage.get_llm_control_flags(run_id)
+                return {'active': liveness == 'alive', 'run_id': run_id,
+                        'status': 'paused' if liveness == 'alive' and flags.get('pause_requested') else flags['status'],
+                        'run_type': 'llm', 'worker_liveness': liveness}
         if _storage is not None:
             latest = await _storage.get_latest_milestone()
             if latest is not None:
@@ -3251,6 +3313,9 @@ async def delete_llm_run(run_id: str) -> dict:
             detail=f"No se puede eliminar el run '{run_id}' mientras está en curso.",
         )
     storage = _get_storage()
+    from backend.generator.run_recovery import reconcile_classic
+    if any(item[0] == run_id for item in await reconcile_classic(storage)):
+        raise HTTPException(status_code=409, detail=f"No se puede eliminar el run '{run_id}': worker activo o desconocido.")
     deleted = await storage.delete_run(run_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Run LLM '{run_id}' no encontrado")
