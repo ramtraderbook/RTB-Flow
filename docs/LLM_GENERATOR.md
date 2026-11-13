@@ -13,6 +13,10 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 ---
 
+## Registro de experimentos
+
+`GET /api/generator/runs/{run_id}/experiment` presenta identidad y evidencia persistida; `GET /api/generator/experiments/compare?runs=a,b` compara entre dos y cinco IDs distintos e informa hashes YAML compartidos. Valores no disponibles se muestran como `unknown`. Los hashes de admisión y solicitud son los persistidos, no identidades reconstruidas para runs históricos. Por candidata reutiliza la clasificación de riesgo existente: Fase C validado/rechazado/obsoleto o no vinculado/sin evidencia; WFO/OOS, DSR y PBO permanecen sin evidencia vinculada. La comparación incluye, para cada par de runs, hashes exclusivos y compartidos y diferencias de veredicto Replay o estado de robustez. Los enlaces y veredictos son descriptivos y no conceden promoción. Ambos endpoints son de solo lectura.
+
 ## Duplicados entre runs
 
 Antes de Cribado, el loop compara el YAML efectivo (incluido sizing) con resultados evaluados persistidos de otros runs. Una coincidencia canónica exacta se registra como duplicada y no se vuelve a ejecutar ni consume `max_failures`; una coincidencia de fingerprint de diversidad solo se anota y continúa a Cribado. El resultado anterior no se reutiliza ni concede aprobación: todo finalista requiere fresh Replay Nautilus. La comparación es observacional entre resultados ya persistidos, no una reserva concurrente.

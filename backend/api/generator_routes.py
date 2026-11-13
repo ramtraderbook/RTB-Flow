@@ -1726,6 +1726,47 @@ def _run_detail_to_ws_progress(run_id: str, run_detail: dict) -> dict:
     }
 
 
+async def _experiment_record(run_id: str) -> dict:
+    from backend.generator.experiment_registry import build_experiment
+
+    conn = _get_storage()._db._conn
+
+    async def rows(sql: str) -> list[dict]:
+        async with conn.execute(sql, (run_id,)) as cursor:
+            names = [col[0] for col in cursor.description]
+            return [dict(zip(names, row)) for row in await cursor.fetchall()]
+
+    runs = await rows('SELECT * FROM generator_runs WHERE run_id = ?')
+    if not runs:
+        raise HTTPException(status_code=404, detail='Run not found')
+    strategies = await rows('SELECT id, strategy_name, yaml_content, fitness_json, llm_provider, llm_model FROM generator_strategies WHERE run_id = ? ORDER BY id')
+    iterations = await rows('SELECT iteration, outcome FROM llm_iterations WHERE run_id = ? ORDER BY iteration')
+    intents = await rows('SELECT request_payload_sha256, instruction_sha256 FROM strategy_intents WHERE run_id = ?')
+    attempts = await rows('SELECT attempt_id, status, nautilus_run_id, artifact_dir, receipt_sha256 FROM fresh_validation_attempts WHERE run_id = ? ORDER BY rank, attempt_no')
+    for strategy in strategies:
+        risk = await strategy_search_risk(strategy['id'])
+        strategy['robustness'] = risk['robustness']
+    return build_experiment(runs[0], strategies, iterations, intents[0] if intents else {}, attempts)
+
+
+@router.get('/runs/{run_id}/experiment')
+async def get_experiment(run_id: str) -> dict:
+    return await _experiment_record(run_id)
+
+
+@router.get('/experiments/compare')
+async def compare_experiment_runs(runs: str = '') -> dict:
+    from backend.generator.experiment_registry import compare_experiments
+
+    ids = [value.strip() for value in runs.split(',')]
+    if not 2 <= len(ids) <= 5 or any(not value for value in ids) or len(set(ids)) != len(ids):
+        raise HTTPException(status_code=400, detail='Provide 2 to 5 distinct run IDs')
+    records = []
+    for run_id in ids:
+        records.append(await _experiment_record(run_id))
+    return compare_experiments(records)
+
+
 @router.get("/runs")
 async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
     """Lista los últimos N runs del generador."""

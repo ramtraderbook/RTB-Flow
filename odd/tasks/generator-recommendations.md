@@ -23,9 +23,9 @@ S7. Constraints: no edits to the Cribado hash surface or new BacktestConfig fiel
 - [x] T1 — S2 — done (e31f5a0): run economics in UI Replay (frontend util + backtest association/Fresh binding + promote/approval). Route: gentle-ai-worker (parallel with T2).
 - [x] T2 — S3 — done: isolated lookahead audit CLI + tests. Route: gentle-ai-worker (parallel with T1).
 - [x] T3 — S4 — done: search-risk summary API + candidate detail UI.
-- [ ] T4 — S5 — in_progress: cross-run duplicate detection and visible reason.
-- [ ] T5 — S6 — pending: experiment registry record + comparison endpoint.
-- [ ] T6 — S1-S7 — pending: seams, independent verification, native assess, delivery.
+- [x] T4 — S5 — done (fe8766e; test fix e042e62): cross-run duplicate detection and visible reason.
+- [x] T5 — S6 — done: experiment registry record + comparison endpoint.
+- [ ] T6 — S1-S7 — in_progress: seams, independent verification, native assess, delivery.
 
 ## Log
 
@@ -38,3 +38,5 @@ L3 (T1 Rec 6 done, worker mwf74lzs-3f-q3z3 -> mwf76m1b-3h-mcmn): owner-approved 
 L4 (Rec 1 real smoke + fix): parent real smoke on a temp copy of the tracked capture failed: exit 2 "data collection was empty" and no report written (synthetic tests had not covered real data). Root cause (worker mwf7efux-3j-est8): cutoffs were spread over the calendar window while the capture covers part of the day, producing empty clipped inputs. Fix: cutoffs derived from the observed aggTrade timestamp range; error runs write report.json with status error. RED 2 failed/4 passed -> 6PASS (incl. a test on a tmp copy of the real capture with source hash check). Real smoke: exit 0, status clean, 2 cutoffs, 1 baseline signal (weak evidence: few signals). Temp dirs cleaned.
 
 L5 (Rec 4 done, worker mwf7hakm-3k-i1zw -> mwf7ih95-3l-idmy): the existing checker validates only Fase C stress receipts (not WFO/OOS, DSR, PBO) and can report a fresh rejected verdict; parent chose option A: Fase C states validated/rejected/stale_or_unbound/missing, WFO/OOS/DSR/PBO shown as missing ("sin evidencia vinculada") absent a demonstrable binding, plus run attempts, sample warnings and Replay approval status; GET /api/generator/strategies/{id}/search-risk read-only. RED (missing service/card/fetch) -> backend 64PASS, frontend 5PASS, tsc/eslint 0; receipt-state and SQLite tests added after GREEN (no separate RED). Advisory: card does not auto-refresh after a Replay completes while open.
+
+L7 (Rec 3 done, worker continuation mwf855a1-3q-te4p): robustness per strategy reuses search_risk classification (no invented bindings); comparison reports run-level field differences and strategy buckets (only A / only B / shared by canonical YAML hash, with differing Replay verdict or robustness state); read-only, 404/400 contracts, DB bytes unchanged. RED 1 failed/32 passed (robustness unknown) -> 33PASS; generator 584PASS. Next: seams, independent verification, native assess, delivery.
