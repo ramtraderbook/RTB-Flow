@@ -117,17 +117,24 @@ async def _check_pause_requested(conn, run_id: str) -> bool:
     return False
 
 
-async def _mark_run_failed(conn, run_id: str, error_msg: str) -> None:
+async def _mark_run_failed(conn, run_id: str, error_msg: str, worker_nonce: str | None = None) -> None:
     """Marca el run como fallido en la DB."""
     now = datetime.now(timezone.utc).isoformat()
     try:
+        if worker_nonce is None:
+            # Legacy unowned workers preserve the original guard behavior, but
+            # cannot overwrite a reservation acquired since their last read.
+            condition = "worker_nonce IS NULL AND run_id = ?"
+            owner_params = (run_id,)
+        else:
+            condition = "worker_nonce = ? AND status IN (?, ?) AND run_id = ?"
+            owner_params = (worker_nonce, 'in_progress', 'running', run_id)
         await conn.execute(
             """
             UPDATE generator_runs
                SET status = 'error', error_message = ?, completed_at = ?, updated_at = ?
-             WHERE run_id = ?
-            """,
-            (error_msg[:2000], now, now, run_id),
+             WHERE """ + condition,
+            (error_msg[:2000], now, now, *owner_params),
         )
         await conn.commit()
     except Exception as exc:
@@ -155,6 +162,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             if worker_nonce != row['worker_nonce']:
                 logger.error('Worker ownership mismatch for %s', run_id)
                 return
+            may_mark_failed = True
             from backend.generator.run_recovery import create_lease
             lease = create_lease(db_path, worker_nonce)
             from backend.storage.database import Database
@@ -162,8 +170,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             handshake_db = Database(db_path=db_path)
             handshake_db._conn = conn
             if not await GeneratorStorage(handshake_db).record_worker_handshake(run_id, worker_nonce):
-                logger.error('Worker handshake rejected for %s', run_id)
-                return
+                raise RuntimeError('Worker handshake rejected')
         elif worker_nonce:
             logger.error('Worker reservation missing for %s', run_id)
             return
@@ -246,7 +253,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             # the frontend's error-state rendering; 'failed' is invisible to
             # both. storage.mark_run_failed stays untouched — it is shared
             # with the LLM completion path.
-            await _mark_run_failed(conn, run_id, LEGACY_ENGINE_RETIRED_MSG)
+            await _mark_run_failed(conn, run_id, LEGACY_ENGINE_RETIRED_MSG, worker_nonce)
             return
 
         # 6. Marcar el run como in_progress (ya debería estarlo, pero reconfirmar)
@@ -363,7 +370,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
         logger.exception("Worker error para run %s: %s", run_id, exc)
         if may_mark_failed:
             try:
-                await _mark_run_failed(conn, run_id, str(exc))
+                await _mark_run_failed(conn, run_id, str(exc), worker_nonce)
             except Exception:
                 pass
     finally:

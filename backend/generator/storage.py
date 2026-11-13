@@ -690,6 +690,18 @@ class GeneratorStorage:
             rows = await cur.fetchall()
         return [dict(zip(('run_id', 'worker_nonce', 'worker_handshake'), row)) for row in rows]
 
+    async def resolve_worker_interrupted(self, run_id: str, nonce: str | None, handshake: int | None) -> bool:
+        conn = self._db._conn
+        now = datetime.now(timezone.utc).isoformat()
+        cur = await conn.execute("""UPDATE generator_runs SET status='interrupted',
+            error_message='LLM worker interrupted by operator', completed_at=?, updated_at=?
+            WHERE run_id=? AND worker_nonce IS ? AND worker_handshake IS ?
+              AND run_type='llm' AND status IN ('in_progress','running')
+              AND NOT EXISTS (SELECT 1 FROM generator_milestones WHERE run_id=generator_runs.run_id)""",
+            (now, now, run_id, nonce, handshake))
+        await conn.commit()
+        return cur.rowcount == 1
+
     async def mark_worker_interrupted(self, run_id: str, nonce: str) -> bool:
         conn = self._db._conn
         now = datetime.now(timezone.utc).isoformat()

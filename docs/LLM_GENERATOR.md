@@ -43,6 +43,10 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 Las solicitudes públicas de milestone generan una identidad nueva por lanzamiento: repetir el mismo body después de terminar el run crea otro milestone, no un replay idempotente. Este comportamiento es previo a la recuperación del worker clásico.
 
+### Resolución manual de un worker clásico interrumpido
+
+Un owner `unknown` permanece visible y bloquea nuevos runs; no se resuelve automáticamente. Antes de usar `POST /api/generator/llm/runs/{id}/resolve-interrupted`, el operador debe comprobar los procesos, logs y estado del worker, incluso uno que todavía esté arrancando: una identidad o lease ausente no demuestra que no exista un proceso. El endpoint rechaza con 409 un lease vivo o worker local y nunca lanza otro proceso. Si el probe no indica `alive`, registra `interrupted` mediante actualización condicional; repetirlo en un run terminal conserva su estado. No usarlo si hay dudas de que el worker siga ejecutándose.
+
 ### Modo de ejecución: subprocess
 
 `POST /api/generator/llm/runs` lanza el worker en un **proceso separado** via `subprocess.Popen`.

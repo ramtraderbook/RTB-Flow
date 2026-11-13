@@ -36,6 +36,179 @@ async def context(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_jd_a_001_classic_delete_rejects_owned_run(context, monkeypatch):
+    client, storage = context
+    await storage.record_worker_launch('llm_old', 'a' * 32)
+    await storage.record_worker_handshake('llm_old', 'a' * 32)
+    monkeypatch.setattr('backend.generator.run_recovery.probe_worker', lambda *args: 'alive')
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    before = await storage.get_run_detail('llm_old')
+    response = await client.delete('runs/llm_old')
+    assert response.status_code == 409
+    assert response.json() == {'detail': "No se puede eliminar el run 'llm_old': worker activo o desconocido."}
+    assert await storage.get_run_detail('llm_old') == before
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_jd_b_001_explicit_resolution(context, monkeypatch):
+    client, storage = context
+    await storage.record_worker_launch('llm_old', 'b' * 32)
+    await storage.record_worker_handshake('llm_old', 'b' * 32)
+    monkeypatch.setattr('backend.generator.run_recovery.probe_worker', lambda *args: 'alive')
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    before = await storage.get_run_detail('llm_old')
+    response = await client.post('llm/runs/llm_old/resolve-interrupted')
+    assert response.status_code == 409
+    assert 'live' in response.json()['detail'].lower()
+    assert await storage.get_run_detail('llm_old') == before
+    spawn.assert_not_called()
+    monkeypatch.setattr('backend.generator.run_recovery.probe_worker', lambda *args: 'unknown')
+    response = await client.post('llm/runs/llm_old/resolve-interrupted')
+    assert response.status_code == 200
+    assert response.json() == {'run_id': 'llm_old', 'status': 'interrupted'}
+    assert (await storage.get_run_detail('llm_old'))['status'] == 'interrupted'
+    assert (await client.post('llm/runs/llm_old/resolve-interrupted')).json() == response.json()
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_jd_b_002_worker_lease_failure_marks_only_owner(context, monkeypatch, tmp_path):
+    from backend.generator import worker
+    client, storage = context
+    nonce = 'c' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    monkeypatch.setattr('backend.generator.run_recovery.create_lease', MagicMock(side_effect=OSError('lease failed')))
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    await worker._run('llm_old', storage._db._path, str(tmp_path), nonce)
+    row = await storage.get_run_detail('llm_old')
+    assert row['status'] == 'error'
+    assert 'lease failed' in row['error_message']
+    await storage._db._conn.execute("UPDATE generator_runs SET status='in_progress', worker_nonce=? WHERE run_id='llm_old'", ('d' * 32,))
+    await storage._db._conn.commit()
+    before = await storage.get_run_detail('llm_old')
+    await worker._run('llm_old', storage._db._path, str(tmp_path), nonce)
+    assert await storage.get_run_detail('llm_old') == before
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('identity', ['missing', 'unhandshaken'])
+async def test_operator_resolves_unknown_identity(context, monkeypatch, identity):
+    client, storage = context
+    if identity == 'unhandshaken':
+        await storage.record_worker_launch('llm_old', '1' * 32)
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    before = await storage.get_run_detail('llm_old')
+    active = await client.get('llm/runs/active')
+    assert active.json()['worker_liveness'] == 'unknown'
+    assert await storage.get_run_detail('llm_old') == before
+    response = await client.post('llm/runs/llm_old/resolve-interrupted')
+    assert response.status_code == 200
+    assert response.json() == {'run_id': 'llm_old', 'status': 'interrupted'}
+    assert (await storage.get_run_detail('llm_old'))['status'] == 'interrupted'
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('handshaken', [False, True])
+async def test_operator_refuses_held_real_lease(context, monkeypatch, handshaken):
+    from backend.generator.run_recovery import create_lease
+    client, storage = context
+    nonce = '2' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    if handshaken:
+        await storage.record_worker_handshake('llm_old', nonce)
+    lease = create_lease(storage._db._path, nonce)
+    try:
+        spawn = MagicMock()
+        monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+        before = await storage.get_run_detail('llm_old')
+        response = await client.post('llm/runs/llm_old/resolve-interrupted')
+        assert response.status_code == 409
+        assert response.json() == {'detail': 'Live worker lease held; no se puede resolver'}
+        assert await storage.get_run_detail('llm_old') == before
+        spawn.assert_not_called()
+    finally:
+        lease.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['interrupted', 'completed', 'error', 'stopped'])
+async def test_operator_resolution_preserves_terminal_state(context, monkeypatch, status):
+    client, storage = context
+    await storage._db._conn.execute("UPDATE generator_runs SET status=? WHERE run_id='llm_old'", (status,))
+    await storage._db._conn.commit()
+    before = await storage.get_run_detail('llm_old')
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    response = await client.post('llm/runs/llm_old/resolve-interrupted')
+    assert response.status_code == 200
+    assert response.json() == {'run_id': 'llm_old', 'status': status}
+    assert await storage.get_run_detail('llm_old') == before
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('endpoint', ['runs/llm_old', 'llm/runs/llm_old'])
+@pytest.mark.parametrize('liveness', ['alive', 'unknown', 'dead'])
+async def test_delete_endpoints_agree_on_classic_ownership(context, monkeypatch, endpoint, liveness):
+    client, storage = context
+    nonce = '3' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    await storage.record_worker_handshake('llm_old', nonce)
+    monkeypatch.setattr('backend.generator.run_recovery.probe_worker', lambda *args: liveness)
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+    before = await storage.get_run_detail('llm_old')
+    response = await client.delete(endpoint)
+    if liveness == 'dead':
+        assert response.status_code == 200
+        assert response.json() == {'run_id': 'llm_old', 'status': 'deleted'}
+        assert await storage.get_run_detail('llm_old') is None
+    else:
+        assert response.status_code == 409
+        assert response.json() == {'detail': "No se puede eliminar el run 'llm_old': worker activo o desconocido."}
+        assert await storage.get_run_detail('llm_old') == before
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['rejected', 'replaced', 'mismatch'])
+async def test_worker_handshake_failure_is_nonce_conditional(context, monkeypatch, tmp_path, case):
+    from backend.generator import worker
+    client, storage = context
+    nonce = '4' * 32
+    await storage.record_worker_launch('llm_old', nonce)
+    original = await storage.get_run_detail('llm_old')
+    spawn = MagicMock()
+    monkeypatch.setattr(routes.subprocess, 'Popen', spawn)
+
+    async def reject_handshake(self, run_id, worker_nonce):
+        if case == 'replaced':
+            await self._db._conn.execute("UPDATE generator_runs SET worker_nonce=? WHERE run_id=?", ('5' * 32, run_id))
+            await self._db._conn.commit()
+        return False
+
+    monkeypatch.setattr(GeneratorStorage, 'record_worker_handshake', reject_handshake)
+    await worker._run('llm_old', storage._db._path, str(tmp_path), '6' * 32 if case == 'mismatch' else nonce)
+    after = await storage.get_run_detail('llm_old')
+    if case == 'rejected':
+        assert after['status'] == 'error'
+        assert after['error_message'] == 'Worker handshake rejected'
+    elif case == 'replaced':
+        original['worker_nonce'] = '5' * 32
+        assert after == original
+    else:
+        assert after == original
+    spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_missing_identity_visible_and_duplicate_start_rejected(context):
     client, storage = context
     before = await storage.get_run_detail('llm_old')

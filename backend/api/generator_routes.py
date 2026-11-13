@@ -2274,6 +2274,9 @@ async def delete_run(run_id: str) -> dict:
             detail=f"No se puede eliminar el run '{run_id}' mientras está en curso.",
         )
     storage = _get_storage()
+    from backend.generator.run_recovery import reconcile_classic
+    if any(item[0] == run_id for item in await reconcile_classic(storage)):
+        raise HTTPException(status_code=409, detail=f"No se puede eliminar el run '{run_id}': worker activo o desconocido.")
     deleted = await storage.delete_run(run_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
@@ -3302,6 +3305,29 @@ async def get_data_range() -> dict:
         "max_date": dates[-1],
         "available_days": len(dates),
     }
+
+
+@router.post("/llm/runs/{run_id}/resolve-interrupted")
+async def resolve_interrupted_classic(run_id: str) -> dict:
+    """Resolución manual, nunca automática, de un owner clásico ambiguo."""
+    from backend.generator.run_recovery import probe_worker
+    async with _llm_start_lock:
+        storage = _get_storage()
+        row = await storage.get_run_detail(run_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Run LLM '{run_id}' no encontrado")
+        if row.get('run_type') != 'llm' or row.get('milestone_state'):
+            raise HTTPException(status_code=409, detail='Solo se pueden resolver runs LLM clásicos')
+        if row['status'] not in ('in_progress', 'running'):
+            return {'run_id': run_id, 'status': row['status']}
+        if _current_run_id == run_id:
+            raise HTTPException(status_code=409, detail='Live worker local; no se puede resolver')
+        nonce = row.get('worker_nonce')
+        if nonce and await asyncio.to_thread(probe_worker, storage._db._path, nonce) == 'alive':
+            raise HTTPException(status_code=409, detail='Live worker lease held; no se puede resolver')
+        if not await storage.resolve_worker_interrupted(run_id, nonce, row.get('worker_handshake')):
+            raise HTTPException(status_code=409, detail='Worker ownership changed; vuelva a comprobar el run')
+        return {'run_id': run_id, 'status': 'interrupted'}
 
 
 @router.delete("/llm/runs/{run_id}")
