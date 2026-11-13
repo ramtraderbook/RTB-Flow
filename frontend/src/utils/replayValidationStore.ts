@@ -50,8 +50,15 @@ function writeRecord(key: string, value: string) {
   try { localStorage.setItem(storageKey(key), value) } catch { warnStorage(key) }
 }
 function clearRecord(key: string) {
-  memoryRecords.delete(key)
-  try { localStorage.removeItem(storageKey(key)) } catch { warnStorage(key) }
+  try {
+    localStorage.removeItem(storageKey(key))
+    memoryRecords.delete(key)
+  } catch {
+    // Tombstone: the stored association could not be removed, so memory must
+    // keep overriding it; otherwise a later successful read would resurrect it.
+    memoryRecords.set(key, '')
+    warnStorage(key)
+  }
 }
 
 export function restoreReplayValidation(strategyId: number | string, runId: string): Promise<ReplayValidationState> {
@@ -60,7 +67,7 @@ export function restoreReplayValidation(strategyId: number | string, runId: stri
   if (existing) return existing
   const raw = readRecord(key)
   if (!raw) return Promise.resolve(getReplayValidationState(key))
-  publish(key, { ...getReplayValidationState(key), phase: 'running' })
+  publish(key, { ...getReplayValidationState(key), phase: 'running', error: null, interruptedReplayId: null })
   const promise = (async () => {
     let record: StoredReplay
     try { record = JSON.parse(raw) } catch { throw new Error('Replay association record is corrupt') }
@@ -81,7 +88,7 @@ export function restoreReplayValidation(strategyId: number | string, runId: stri
     return validateWithFreshReplay({ strategyId, runId, resumeRunId: record.replayRunId, onDefinitiveOutcome: () => clearRecord(key), onPhase: (phase, id) => publish(key, { ...getReplayValidationState(key), phase, freshRunId: id ?? record.replayRunId }) })
   })().then((result) => {
     clearRecord(key)
-    const next = { ...getReplayValidationState(key), phase: null, freshRunId: result.freshRunId, approval: result.replayApproval, error: null }
+    const next = { ...getReplayValidationState(key), phase: null, freshRunId: result.freshRunId, approval: result.replayApproval, error: null, interruptedReplayId: null }
     publish(key, next)
     return next
   }).catch((error: unknown) => {
@@ -127,7 +134,7 @@ export function startReplayValidation(
   if (readRecord(key)) return restoreReplayValidation(strategyId, runId)
   const previous = getReplayValidationState(key)
   let stored: StoredReplay | null = null
-  publish(key, { ...previous, phase: 'launching', freshRunId: null, approval: previous.approval, error: null })
+  publish(key, { ...previous, phase: 'launching', freshRunId: null, approval: previous.approval, error: null, interruptedReplayId: null })
 
   const promise = validateWithFreshReplay({
     strategyId,
@@ -155,6 +162,7 @@ export function startReplayValidation(
         freshRunId: result.freshRunId,
         approval: result.replayApproval,
         error: null,
+        interruptedReplayId: null,
       }
       publish(key, done)
       return done

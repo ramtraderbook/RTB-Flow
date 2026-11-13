@@ -101,3 +101,51 @@ describe('reload recovery', () => {
     expect(getReplayValidationState(7).error).toMatch(/association/i)
   })
 })
+
+describe('JD round 4 store state', () => {
+  beforeEach(() => { localStorage.clear(); resetReplayValidations() })
+  afterEach(() => vi.restoreAllMocks())
+  const baseFetch = (path: string) => {
+    if (path.endsWith('/replay-approval-preflight')) return { ok: true, json: async () => ({ ready: true }) } as Response
+    if (path.endsWith('/runs/gen1')) return { ok: true, json: async () => ({ date_from: record.dateFrom, date_to: record.dateTo }) } as Response
+    if (path.endsWith('/strategies/7')) return { ok: true, json: async () => ({ yaml_content: 'name: x' }) } as Response
+    return null
+  }
+  it('keeps a tombstone when storage removal fails so a stale record never resurrects (JD-A-004)', async () => {
+    localStorage.setItem('generator-replay:7', JSON.stringify(record))
+    const remove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => { throw new DOMException('denied', 'SecurityError') })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const path = String(url)
+      if (path.includes('generator-association')) return { ok: false, status: 409, json: async () => ({}) } as Response
+      const base = baseFetch(path); if (base) return base
+      if (path.endsWith('/backtest/run')) return { ok: true, json: async () => ({ run_id: 'fresh_new' }) } as Response
+      if (path.endsWith('/status')) return { ok: true, json: async () => ({ status: 'done' }) } as Response
+      return { ok: true, json: async () => ({ replay_approval: null }) } as Response
+    })
+    expect((await restoreReplayValidation(7, 'gen1')).error).toMatch(/unavailable or mismatched/)
+    remove.mockRestore()
+    const result = await startReplayValidation(7, 'gen1')
+    expect(result.freshRunId).toBe('fresh_new')
+    expect(fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/backtest/run'))).toHaveLength(1)
+  })
+  it('clears interruptedReplayId and stale error after a successful explicit relaunch (JD-B-004)', async () => {
+    let launches = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const path = String(url)
+      const base = baseFetch(path); if (base) return base
+      if (path.endsWith('/backtest/run')) {
+        launches += 1
+        if (launches === 1) return { ok: false, status: 409, json: async () => ({ detail: { code: 'interrupted_replay_exists', run_id: 'naut_old', started_at: 1, message: 'Interrupted Replay naut_old may still be running; explicit relaunch required' } }) } as Response
+        return { ok: true, json: async () => ({ run_id: 'fresh_2' }) } as Response
+      }
+      if (path.endsWith('/status')) return { ok: true, json: async () => ({ status: 'done' }) } as Response
+      return { ok: true, json: async () => ({ replay_approval: null }) } as Response
+    })
+    const first = await startReplayValidation(7, 'gen1')
+    expect(first.interruptedReplayId).toBe('naut_old')
+    const second = await startReplayValidation(7, 'gen1', true)
+    expect(second.freshRunId).toBe('fresh_2')
+    expect(second.interruptedReplayId ?? null).toBeNull()
+    expect(second.error).toBeNull()
+  })
+})
