@@ -266,10 +266,30 @@ def _prune_tracking_records(now: Optional[float] = None) -> int:
     return removed
 
 
+def _archive_stale_fresh_tracking(run_id: str) -> None:
+    """A retried deterministic Fresh dispatch replaces its own stale tracking.
+
+    Only reached after Fresh recovery found no live/recoverable artifacts and no
+    active run joined. A failed/cancelled/interrupted record is archived (kept,
+    hidden from scans) so the retry can track the new attempt; a completed or
+    unreadable record still fails closed.
+    """
+    from backend_nautilus.api import replay_tracking
+    root = _tracking_root()
+    directory = root / run_id
+    if not directory.exists():
+        return
+    record = replay_tracking.load(root, run_id)
+    status = (record or {}).get("status")
+    if status not in ("error", "cancelled", "interrupted"):
+        raise replay_tracking.TrackingError(f"record {run_id}: existing {status or 'unknown'} tracking")
+    directory.rename(root / f".superseded-{run_id}-{time.time_ns()}")
+
+
 def _find_associated_replay(context: dict) -> Optional[dict]:
     from backend_nautilus.api import replay_tracking
     identity = _tracking_identity(context)
-    for run in _RUNS.values():
+    for run in list(_RUNS.values()):
         if run.status not in ("done", "error", "cancelled") and getattr(run, "tracking_identity", None) == identity:
             return run.to_status_dict()
     root = _tracking_root()
@@ -319,7 +339,7 @@ def _finish_replay_tracking(run_id: str, status: str) -> None:
 def _prune_runs() -> None:
     if len(_RUNS) <= _RUNS_MAX_KEEP:
         return
-    terminal = [r for r in _RUNS.values() if r.status in ("done", "error", "cancelled")]
+    terminal = [r for r in list(_RUNS.values()) if r.status in ("done", "error", "cancelled")]
     terminal.sort(key=lambda r: r.started_at)
     excess = len(_RUNS) - _RUNS_MAX_KEEP
     for r in terminal[:excess]:
@@ -1201,8 +1221,11 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     run.expected_binding = body.expected_binding
     supersedes = None
     if tracking_context is not None:
+        abandoned = threading.Event()
         def reserve_associated():
             with _GENERATOR_REPLAY_LOCK:
+                if abandoned.is_set():
+                    return None, None
                 try:
                     existing = _find_associated_replay(tracking_context)
                 except (ValueError, OSError) as exc:
@@ -1218,157 +1241,178 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 _RUNS[run_id] = run
                 _prune_runs()
                 return None, superseded
-        existing, supersedes = await asyncio.to_thread(reserve_associated)
+        try:
+            existing, supersedes = await asyncio.to_thread(reserve_associated)
+        except asyncio.CancelledError:
+            with _GENERATOR_REPLAY_LOCK:
+                abandoned.set()
+                if _RUNS.get(run_id) is run:
+                    _RUNS.pop(run_id, None)
+            raise
         if existing is not None:
             return {**existing, "deduplicated": True}
     else:
         _RUNS[run_id] = run
         _prune_runs()
 
-    # Fresh-bound milestone observations use the existing tracking format, but
-    # are not generator associations and must not acquire promotion authority.
-    if tracking_context is None and body.expected_binding is not None and has_yaml:
-        tracking_context = {
-            'fresh_binding_only': True, 'yaml_fingerprint': yaml_identity_fingerprint(body.yaml_content),
-            'date_from': body.date_from, 'date_to': body.date_to,
-            'capital': body.capital, 'leverage': body.leverage,
-            'slippage_pct': body.slippage_pct, 'fees_pct': body.fees_pct,
-            'execution_mode': body.execution_mode, 'cache_mode': body.cache_mode,
-        }
+    try:
+        # Fresh-bound milestone observations use the existing tracking format, but
+        # are not generator associations and must not acquire promotion authority.
+        if tracking_context is None and body.expected_binding is not None and has_yaml:
+            tracking_context = {
+                'fresh_binding_only': True, 'yaml_fingerprint': yaml_identity_fingerprint(body.yaml_content),
+                'date_from': body.date_from, 'date_to': body.date_to,
+                'capital': body.capital, 'leverage': body.leverage,
+                'slippage_pct': body.slippage_pct, 'fees_pct': body.fees_pct,
+                'execution_mode': body.execution_mode, 'cache_mode': body.cache_mode,
+            }
 
-    # Separate display identity from the filesystem/CLI key for inline names.
-    from backend_nautilus.api.replay_tracking import _strategy_key
-    artifact_key = _strategy_key(strategy_name) if has_yaml else strategy_name
-    run.artifact_key = artifact_key
-    # Preserve the existing output directory for already-valid names.
-    safe_strat = artifact_key.lower() if artifact_key == strategy_name else artifact_key
-    run.out_dir = _RESULTS_DIR / f"nautilus_{run_id}_{safe_strat}"
-    run.out_dir.mkdir(parents=True, exist_ok=True)
+        # Separate display identity from the filesystem/CLI key for inline names.
+        from backend_nautilus.api.replay_tracking import _strategy_key
+        artifact_key = _strategy_key(strategy_name) if has_yaml else strategy_name
+        run.artifact_key = artifact_key
+        # Preserve the existing output directory for already-valid names.
+        safe_strat = artifact_key.lower() if artifact_key == strategy_name else artifact_key
+        run.out_dir = _RESULTS_DIR / f"nautilus_{run_id}_{safe_strat}"
+        run.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # For inline mode: write YAML to a file named after the strategy inside the output dir.
-    # The CLI _find_strategy_file() looks for {strategy_name}.yaml in strategies_dir.
-    if has_yaml:
-        inline_yaml_path = run.out_dir / f"{artifact_key}.yaml"
-        inline_yaml_path.write_text(body.yaml_content, encoding="utf-8")
-        strategies_dir_for_run = str(run.out_dir)
+        # For inline mode: write YAML to a file named after the strategy inside the output dir.
+        # The CLI _find_strategy_file() looks for {strategy_name}.yaml in strategies_dir.
+        if has_yaml:
+            inline_yaml_path = run.out_dir / f"{artifact_key}.yaml"
+            inline_yaml_path.write_text(body.yaml_content, encoding="utf-8")
+            strategies_dir_for_run = str(run.out_dir)
 
-    if tracking_context is not None:
-        from backend_nautilus.api import replay_tracking
-        from backend_nautilus.api.replay_input_evidence import inspect_inputs
-        tracking_context["input_availability"] = await asyncio.to_thread(inspect_inputs, _DATA_DIR, body.date_from, body.date_to)
-        # The run may have been deleted/cancelled while inspection ran off-loop.
-        if _RUNS.get(run_id) is not run or run.status == "cancelled":
-            raise HTTPException(status_code=409, detail="Replay launch cancelled before start")
+        if tracking_context is not None:
+            from backend_nautilus.api import replay_tracking
+            from backend_nautilus.api.replay_input_evidence import inspect_inputs
+            tracking_context["input_availability"] = await asyncio.to_thread(inspect_inputs, _DATA_DIR, body.date_from, body.date_to)
+            # The run may have been deleted/cancelled while inspection ran off-loop.
+            if _RUNS.get(run_id) is not run or run.status == "cancelled":
+                raise HTTPException(status_code=409, detail="Replay launch cancelled before start")
+            try:
+                if tracking_context.get("fresh_binding_only"):
+                    _archive_stale_fresh_tracking(run_id)
+                replay_tracking.create(_tracking_root(), run_id, tracking_context, run.out_dir, strategy_name, supersedes=supersedes, artifact_key=artifact_key)
+            except (OSError, ValueError) as exc:
+                if _RUNS.get(run_id) is run:
+                    _RUNS.pop(run_id, None)
+                raise HTTPException(status_code=409, detail=f"Cannot persist replay tracking: {exc}") from exc
+
+        # Log file
+        _LOGS_DIR.mkdir(exist_ok=True)
+        run.log_path = _LOGS_DIR / f"nautilus_{run_id}.log"
+
+        # Build subprocess command
+        nautilus_python = _resolve_nautilus_python()
+        if is_l2:
+            # The CLI validates the files into one exact ValidatedL2Context. The API
+            # owns only the argv projection and must not select strategy/data/engine.
+            cmd = [
+                nautilus_python,
+                str(_CLI_SCRIPT),
+                "--execution-mode", "nautilus_l2_fill",
+                "--l2-manifest-path", l2_manifest_path,
+                "--l2-authority-path", l2_authority_path,
+                "--l2-project-id", l2_project_id,
+                "--output", str(run.out_dir),
+                "--progress",
+            ]
+        else:
+            cmd = [
+                nautilus_python,
+                str(_CLI_SCRIPT),
+                "--strategy", artifact_key,
+                "--strategies-dir", strategies_dir_for_run,
+                "--from", body.date_from,
+                "--to", body.date_to,
+                "--capital", str(body.capital),
+                "--leverage", str(body.leverage),
+                "--slippage-pct", str(body.slippage_pct),
+                "--fees-pct", str(body.fees_pct),
+                "--maker-fees-pct", str(body.maker_fees_pct),
+                "--execution-mode", body.execution_mode,
+                "--planner-mode", body.planner_mode,
+                "--data-dir", str(_DATA_DIR),
+                "--output", str(run.out_dir),
+                "--progress",
+            ]
+            if body.max_ticks is not None:
+                cmd.extend(["--max-ticks", str(body.max_ticks)])
+            if resolved_cache_mode == "nautilus_native":
+                cmd.append("--use-nautilus-cache")
+                if resolved_cache_dir:
+                    cmd.extend(["--cache-dir", resolved_cache_dir])
+            if body.legacy_bar_exits:
+                cmd.append("--legacy-bar-exits")
+            # Latency is modelled on the fresh replay venue only; the Cribado cache
+            # has no venue to delay, so passing it there would be a silent no-op.
+            if resolved_cache_mode != "nautilus_native":
+                if body.latency_ms > 0:
+                    cmd.extend(["--latency-ms", str(body.latency_ms)])
+                if body.insert_latency_ms > 0:
+                    cmd.extend(["--insert-latency-ms", str(body.insert_latency_ms)])
+                if body.cancel_latency_ms > 0:
+                    cmd.extend(["--cancel-latency-ms", str(body.cancel_latency_ms)])
+            if body.imbalance_warmup_days > 0:
+                cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
+            if body.parity_report:
+                cmd.append("--parity-report")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+        fresh_artifact_dir = None
+        fresh_started_at_ns = time.time_ns()
+        if body.expected_binding is not None:
+            from backend_nautilus.api.fresh_run_artifacts import prepare_fresh_artifacts
+
+            fresh_artifact_dir = prepare_fresh_artifacts(
+                result_root=_RESULTS_DIR / "fresh-artifacts",
+                nautilus_run_id=run_id,
+                expected_binding=body.expected_binding,
+                yaml_content=body.yaml_content or "",
+                argv=cmd,
+                process_identity={"pid": 0, "started_at_ns": fresh_started_at_ns},
+            )
+            run.fresh_artifact_dir = fresh_artifact_dir
+            env["RTB_FRESH_ARTIFACT_DIR"] = str(fresh_artifact_dir)
+            env["RTB_FRESH_STARTED_AT_NS"] = str(fresh_started_at_ns)
+            if body.expected_binding.get("purpose") == "BOUNDED_EXECUTABILITY_FIDELITY":
+                env["RTB_FRESH_GENERATION_ID"] = str(body.expected_binding["generation_id"])
+
         try:
-            replay_tracking.create(_tracking_root(), run_id, tracking_context, run.out_dir, strategy_name, supersedes=supersedes, artifact_key=artifact_key)
-        except (OSError, ValueError) as exc:
+            fh = open(run.log_path, "w", encoding="utf-8", buffering=1)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(_PROJECT_ROOT),
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
+            )
+        except Exception as exc:
+            if fresh_artifact_dir is not None:
+                from backend_nautilus.api.fresh_run_artifacts import mark_fresh_launch_failed
+
+                mark_fresh_launch_failed(fresh_artifact_dir, error=str(exc))
+            run.status = "error"
+            run.status_message = "Failed"
+            run.error_msg = f"Failed to launch subprocess: {exc}"
+            run.finished_at = time.time()
+            if tracking_context is not None:
+                _finish_replay_tracking(run_id, "error")
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    except BaseException:
+        # Never leave a queued ghost that joiners/dedup would wait on forever.
+        # (A spawn failure already recorded a visible 'error' run; keep it.)
+        if run.proc is None and run.status not in ("done", "error", "cancelled"):
+            run.status = "error"
+            run.status_message = "Failed"
+            run.error_msg = run.error_msg or "Launch aborted before start"
+            run.finished_at = time.time()
             if _RUNS.get(run_id) is run:
                 _RUNS.pop(run_id, None)
-            raise HTTPException(status_code=409, detail=f"Cannot persist replay tracking: {exc}") from exc
-
-    # Log file
-    _LOGS_DIR.mkdir(exist_ok=True)
-    run.log_path = _LOGS_DIR / f"nautilus_{run_id}.log"
-
-    # Build subprocess command
-    nautilus_python = _resolve_nautilus_python()
-    if is_l2:
-        # The CLI validates the files into one exact ValidatedL2Context. The API
-        # owns only the argv projection and must not select strategy/data/engine.
-        cmd = [
-            nautilus_python,
-            str(_CLI_SCRIPT),
-            "--execution-mode", "nautilus_l2_fill",
-            "--l2-manifest-path", l2_manifest_path,
-            "--l2-authority-path", l2_authority_path,
-            "--l2-project-id", l2_project_id,
-            "--output", str(run.out_dir),
-            "--progress",
-        ]
-    else:
-        cmd = [
-            nautilus_python,
-            str(_CLI_SCRIPT),
-            "--strategy", artifact_key,
-            "--strategies-dir", strategies_dir_for_run,
-            "--from", body.date_from,
-            "--to", body.date_to,
-            "--capital", str(body.capital),
-            "--leverage", str(body.leverage),
-            "--slippage-pct", str(body.slippage_pct),
-            "--fees-pct", str(body.fees_pct),
-            "--maker-fees-pct", str(body.maker_fees_pct),
-            "--execution-mode", body.execution_mode,
-            "--planner-mode", body.planner_mode,
-            "--data-dir", str(_DATA_DIR),
-            "--output", str(run.out_dir),
-            "--progress",
-        ]
-        if body.max_ticks is not None:
-            cmd.extend(["--max-ticks", str(body.max_ticks)])
-        if resolved_cache_mode == "nautilus_native":
-            cmd.append("--use-nautilus-cache")
-            if resolved_cache_dir:
-                cmd.extend(["--cache-dir", resolved_cache_dir])
-        if body.legacy_bar_exits:
-            cmd.append("--legacy-bar-exits")
-        # Latency is modelled on the fresh replay venue only; the Cribado cache
-        # has no venue to delay, so passing it there would be a silent no-op.
-        if resolved_cache_mode != "nautilus_native":
-            if body.latency_ms > 0:
-                cmd.extend(["--latency-ms", str(body.latency_ms)])
-            if body.insert_latency_ms > 0:
-                cmd.extend(["--insert-latency-ms", str(body.insert_latency_ms)])
-            if body.cancel_latency_ms > 0:
-                cmd.extend(["--cancel-latency-ms", str(body.cancel_latency_ms)])
-        if body.imbalance_warmup_days > 0:
-            cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
-        if body.parity_report:
-            cmd.append("--parity-report")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-
-    fresh_artifact_dir = None
-    fresh_started_at_ns = time.time_ns()
-    if body.expected_binding is not None:
-        from backend_nautilus.api.fresh_run_artifacts import prepare_fresh_artifacts
-
-        fresh_artifact_dir = prepare_fresh_artifacts(
-            result_root=_RESULTS_DIR / "fresh-artifacts",
-            nautilus_run_id=run_id,
-            expected_binding=body.expected_binding,
-            yaml_content=body.yaml_content or "",
-            argv=cmd,
-            process_identity={"pid": 0, "started_at_ns": fresh_started_at_ns},
-        )
-        run.fresh_artifact_dir = fresh_artifact_dir
-        env["RTB_FRESH_ARTIFACT_DIR"] = str(fresh_artifact_dir)
-        env["RTB_FRESH_STARTED_AT_NS"] = str(fresh_started_at_ns)
-        if body.expected_binding.get("purpose") == "BOUNDED_EXECUTABILITY_FIDELITY":
-            env["RTB_FRESH_GENERATION_ID"] = str(body.expected_binding["generation_id"])
-
-    try:
-        fh = open(run.log_path, "w", encoding="utf-8", buffering=1)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(_PROJECT_ROOT),
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-            env=env,
-            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
-        )
-    except Exception as exc:
-        if fresh_artifact_dir is not None:
-            from backend_nautilus.api.fresh_run_artifacts import mark_fresh_launch_failed
-
-            mark_fresh_launch_failed(fresh_artifact_dir, error=str(exc))
-        run.status = "error"
-        run.status_message = "Failed"
-        run.error_msg = f"Failed to launch subprocess: {exc}"
-        run.finished_at = time.time()
-        if tracking_context is not None:
-            _finish_replay_tracking(run_id, "error")
-        raise HTTPException(status_code=500, detail=str(exc))
-
+        raise
     run.proc = proc
     run.started_at = time.time()
     run.status = "running"
@@ -1815,6 +1859,9 @@ async def delete_run(run_id: str) -> dict:
         except Exception as exc:
             logger.warning("Error cancelling run %s: %s", run_id, exc)
 
+    if run.proc is None and run.status not in ("done", "error", "cancelled"):
+        run.status = "cancelled"
+        run.finished_at = time.time()
     _RUNS.pop(run_id, None)
     return {"deleted": run_id}
 
