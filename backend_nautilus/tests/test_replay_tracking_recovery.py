@@ -68,6 +68,26 @@ def test_milestone_launch_records_input_observation(tmp_path, monkeypatch):
     assert routes.get_run_validation_state(run_id) is None
 
 
+def test_dedup_skips_loading_terminal_records(tmp_path, monkeypatch):
+    root = tmp_path / 'tracking'
+    output = tmp_path / 'out'
+    output.mkdir()
+    for index in range(128):
+        run_id = f'naut_done_{index}'
+        tracking.create(root, run_id, CONTEXT, output, 'example')
+        tracking.finish(root, run_id, 'error')
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', root)
+    monkeypatch.setattr(routes, '_RUNS', {})
+    original = tracking.load
+    calls = []
+    def observed(*args, **kwargs):
+        calls.append(args[1])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(tracking, 'load', observed)
+    assert routes._find_associated_replay(CONTEXT) is None
+    assert calls == []
+
+
 def test_restart_never_invents_completion_and_never_relaunches(tmp_path, monkeypatch):
     context, output = create(tmp_path)
     monkeypatch.setattr(routes, "_REPLAY_TRACKING_DIR", tmp_path / "tracking")
@@ -485,3 +505,31 @@ def test_context_mismatch_and_missing_fail_closed(tmp_path):
     assert tracking.load(root, "naut_missing") is None
     with pytest.raises(tracking.TrackingError, match="invalid run id"):
         tracking.load(root, "../escape")
+
+
+def test_tracking_retention_prunes_only_expired_error_and_cancelled(tmp_path, monkeypatch):
+    import os
+    import time as _time
+    root = tmp_path / 'tracking'
+    output = tmp_path / 'out'
+    output.mkdir()
+    for name in ('metrics.json', 'equity.json', 'trades.json', 'example.yaml'):
+        (output / name).write_text('{}')
+    now = _time.time()
+    old = now - 31 * 86400
+    recent = now - 1 * 86400
+    plan = {'naut_old_error': ('error', old), 'naut_old_cancelled': ('cancelled', old),
+            'naut_old_done': ('done', old), 'naut_recent_error': ('error', recent),
+            'naut_interrupted': (None, old)}
+    for run_id, (status, mtime) in plan.items():
+        tracking.create(root, run_id, CONTEXT, output, 'example')
+        if status:
+            tracking.finish(root, run_id, status)
+            receipt = root / run_id / 'terminal.json'
+            os.utime(receipt, (mtime, mtime))
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', root)
+    monkeypatch.setattr(routes, '_last_tracking_prune', 0.0)
+    assert routes._prune_tracking_records(now) == 2
+    assert sorted(p.name for p in root.iterdir()) == ['naut_interrupted', 'naut_old_done', 'naut_recent_error']
+    # Throttled: an immediate second call is a no-op.
+    assert routes._prune_tracking_records(now + 1) == 0

@@ -229,6 +229,40 @@ def _tracking_identity(context: dict) -> dict:
     return {key: value for key, value in context.items() if key != "input_availability"}
 
 
+# Retention: terminal 'error'/'cancelled' tracking records older than this are
+# pruned. Non-terminal, interrupted and 'done' records (which can still back
+# promotion through the existing gates) are never pruned.
+_TRACKING_RETENTION_S = 30 * 86400
+_TRACKING_PRUNE_INTERVAL_S = 3600
+_last_tracking_prune = 0.0
+
+
+def _prune_tracking_records(now: Optional[float] = None) -> int:
+    """Remove expired terminal error/cancelled records; throttled, best effort."""
+    import shutil
+    global _last_tracking_prune
+    now = time.time() if now is None else now
+    root = _tracking_root()
+    if now - _last_tracking_prune < _TRACKING_PRUNE_INTERVAL_S or not root.exists():
+        return 0
+    _last_tracking_prune = now
+    removed = 0
+    for path in root.iterdir():
+        receipt = path / "terminal.json"
+        try:
+            if path.is_symlink() or not path.is_dir() or not receipt.is_file():
+                continue
+            if now - receipt.stat().st_mtime < _TRACKING_RETENTION_S:
+                continue
+            if json.loads(receipt.read_text(encoding="utf-8")).get("status") not in ("error", "cancelled"):
+                continue
+            shutil.rmtree(path)
+            removed += 1
+        except (OSError, ValueError) as exc:
+            logger.warning("Skipping Replay tracking prune for %s: %s", path.name, exc)
+    return removed
+
+
 def _find_associated_replay(context: dict) -> Optional[dict]:
     from backend_nautilus.api import replay_tracking
     identity = _tracking_identity(context)
@@ -238,9 +272,13 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
     root = _tracking_root()
     if not root.exists():
         return None
+    _prune_tracking_records()
     interrupted = []
     for path in root.iterdir():
         if not path.is_dir():
+            continue
+        # Terminal records never deduplicate; skip them with a single stat.
+        if (path / "terminal.json").exists():
             continue
         try:
             record_context = replay_tracking.launch_context(root, path.name)
@@ -1123,6 +1161,10 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
                 status = {"run_id": run_id, "status": "running", "recovered": True}
             status["fresh_artifact_dir"] = recovered["artifact_dir"]
             return status
+        # Single-flight: an identical dispatch still preparing (e.g. during
+        # off-loop input inspection) is joined, never overwritten.
+        if active is not None and active.status not in ("done", "error", "cancelled"):
+            return active.to_status_dict()
     else:
         run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run = _BacktestRun(
@@ -1199,10 +1241,14 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         from backend_nautilus.api import replay_tracking
         from backend_nautilus.api.replay_input_evidence import inspect_inputs
         tracking_context["input_availability"] = await asyncio.to_thread(inspect_inputs, _DATA_DIR, body.date_from, body.date_to)
+        # The run may have been deleted/cancelled while inspection ran off-loop.
+        if _RUNS.get(run_id) is not run or run.status == "cancelled":
+            raise HTTPException(status_code=409, detail="Replay launch cancelled before start")
         try:
             replay_tracking.create(_tracking_root(), run_id, tracking_context, run.out_dir, strategy_name, supersedes=supersedes, artifact_key=artifact_key)
         except (OSError, ValueError) as exc:
-            _RUNS.pop(run_id, None)
+            if _RUNS.get(run_id) is run:
+                _RUNS.pop(run_id, None)
             raise HTTPException(status_code=409, detail=f"Cannot persist replay tracking: {exc}") from exc
 
     # Log file
