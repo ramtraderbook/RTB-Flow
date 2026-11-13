@@ -48,3 +48,10 @@ Inspection is bounded (366 days,
 unavailable readers yield `unknown`. These are launch-time observations, not
 proof of complete sampling or of what the subprocess actually consumed. They do
 not certify PnL, edge, parity or promotion. Old runs and caches remain unknown.
+
+
+## Deduplication cost and tracking retention
+
+- **Bounded dedup work.** Associated launches look up candidates through an in-memory identity index (no disk writes). It is built once per tracking root and process, updated by this process's own launches, and rebuilt only when the tracking directory changed by other means. Terminal records (with `terminal.json`) are never candidates; records of other identities are never visited. Unreadable records are logged once when the index is built and never block other strategies.
+- **Retention.** Terminal `error`/`cancelled` tracking records whose receipt is older than 30 days are pruned, at most once per hour and off the event loop. Non-terminal, interrupted and `done` records are never pruned (`done` records can still back promotion through the existing gates; interrupted ones still need an explicit operator decision).
+- **Launch races.** A run deleted or cancelled while its input inspection runs off-loop never spawns (`409 Replay launch cancelled before start`). An identical Fresh/milestone dispatch arriving while the first one prepares joins it and receives the same `run_id` and `fresh_artifact_dir`; a waiting join gives up with `409 Fresh dispatch still preparing; retry` after about 60 s.
