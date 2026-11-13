@@ -41,13 +41,7 @@ async def test_malformed_time_public_named_409(launches, tmp_path, stamp):
     assert spawn.call_count == 1
 
 
-# Pre-existing advisory (present before the JD-B-004 fix): started_at=0 is treated
-# as absent and replaced by the run-ID timestamp, so 0 can win over 0.5.
-ZERO_TIME_ADVISORY = pytest.mark.xfail(strict=True, reason="pre-existing advisory: started_at=0 treated as absent")
-
-
-@pytest.mark.parametrize("stamps", [(100.0, 200.0), (300.0, 200.0),
-                                    pytest.param((0, 0.5), marks=ZERO_TIME_ADVISORY)])
+@pytest.mark.parametrize("stamps", [(100.0, 200.0), (300.0, 200.0), (0, 0.5)])
 def test_valid_newest_interruption_and_supersession(launches, tmp_path, stamps):
     from fastapi import HTTPException
     launch, spawn = launches

@@ -30,6 +30,44 @@ def create(root):
     return context, output
 
 
+def test_milestone_launch_records_input_observation(tmp_path, monkeypatch):
+    from backend.generator import milestone_runtime
+    from backend_nautilus.api.fresh_run_artifacts import canonical_fresh_economics
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    oi = tmp_path / 'data' / 'btcusdt' / 'oi_history'
+    oi.mkdir(parents=True)
+    pq.write_table(pa.table({'timestamp': [1767225600000], 'sum_open_interest': [1.0]}), oi / '2026-01-01.parquet')
+    monkeypatch.setattr(routes, '_DATA_DIR', tmp_path / 'data')
+    monkeypatch.setattr(routes, '_RESULTS_DIR', tmp_path)
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', tmp_path / 'tracking')
+    monkeypatch.setattr(routes, '_LOGS_DIR', tmp_path / 'logs')
+    monkeypatch.setattr(routes, '_RUNS', {})
+    monkeypatch.setattr(routes, '_check_data_available', lambda *_: ['2026-01-01'])
+    monkeypatch.setattr(routes, '_validate_yaml_content_static', lambda _: {'valid': True, 'strategy_name': 'example'})
+    monkeypatch.setattr(routes.subprocess, 'Popen', lambda *a, **kw: type('Proc', (), {'pid': 123})())
+    monkeypatch.setattr(routes, '_start_process_watcher', lambda *a, **kw: None)
+    binding = {'date_from': '2026-01-01', 'date_to': '2026-01-02', 'window_semantics': 'exclusive_end',
+        'economics': canonical_fresh_economics(capital=500, leverage=5, slippage_pct=0.01, fees_pct=0.055, maker_fees_pct=0.02),
+        'execution_mode': 'nautilus_trade_fill', 'cache_mode': 'none', 'planner_mode': 'strict',
+        'dispatch_id': 'dispatch_' + 'a' * 32}
+    launched = asyncio.run(milestone_runtime.launch_fresh(binding, 'name: example\n'))
+    run_id = launched['nautilus_run_id']
+    status = asyncio.run(routes.get_run_status(run_id, Response()))
+    assert status['input_availability']['oi']['status'] == 'verified'
+    assert status['input_availability']['date_to'] == '2026-01-01'
+    routes._RUNS.clear()
+    status = asyncio.run(routes.get_run_status(run_id, Response()))
+    assert status['input_availability']['oi']['status'] == 'verified'
+    assert routes.get_run_validation_state(run_id) is None
+    output = tmp_path / json.loads((tmp_path / 'tracking' / run_id / 'launch.json').read_text())['output']
+    for filename, data in [('metrics.json', '{"result_class":"VALIDATED"}'), ('equity.json', '[]'), ('trades.json', '[]')]:
+        (output / filename).write_text(data)
+    tracking.finish(tmp_path / 'tracking', run_id, 'done')
+    assert asyncio.run(routes.get_run_status(run_id, Response()))['status'] == 'done'
+    assert routes.get_run_validation_state(run_id) is None
+
+
 def test_restart_never_invents_completion_and_never_relaunches(tmp_path, monkeypatch):
     context, output = create(tmp_path)
     monkeypatch.setattr(routes, "_REPLAY_TRACKING_DIR", tmp_path / "tracking")
@@ -123,6 +161,8 @@ def test_concurrent_associated_launch_deduplicates_until_terminal(tmp_path, monk
     body.generator_association = None
     fourth = launch()
     assert fourth["run_id"] != third["run_id"]
+    assert routes._RUNS[fourth['run_id']].out_dir.name == f"nautilus_{fourth['run_id']}_example"
+    assert (routes._RUNS[fourth['run_id']].out_dir / 'example.yaml').is_file()
     assert len(spawned) == 3
     run = routes._RUNS[third['run_id']]
     (run.out_dir / 'metrics.json').write_text('{"result_class":"VALIDATED"}')
@@ -141,6 +181,53 @@ def test_concurrent_associated_launch_deduplicates_until_terminal(tmp_path, monk
         asyncio.run(routes.get_run_status(third['run_id'], Response()))
     assert error.value.status_code == 409
     assert routes.get_run_replay_evidence(third['run_id']) is None
+
+
+@pytest.mark.asyncio
+async def test_inspection_does_not_block_other_requests(tmp_path, monkeypatch):
+    import threading
+    from backend_nautilus.api import replay_input_evidence
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    class Storage:
+        async def get_strategy_by_id(self, _):
+            return {'run_id': 'gen-1', 'yaml_content': 'name: example\n'}
+        async def get_run_config_dict(self, _):
+            return {'date_from': '2026-01-01', 'date_to': '2026-01-02'}
+    monkeypatch.setattr(routes, '_get_generator_storage', lambda: Storage())
+    monkeypatch.setattr(routes, '_RESULTS_DIR', tmp_path)
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', tmp_path / 'tracking')
+    monkeypatch.setattr(routes, '_DATA_DIR', tmp_path / 'data')
+    monkeypatch.setattr(routes, '_LOGS_DIR', tmp_path / 'logs')
+    monkeypatch.setattr(routes, '_RUNS', {})
+    monkeypatch.setattr(routes, '_validate_yaml_content_static', lambda _: {'valid': True, 'strategy_name': 'example'})
+    monkeypatch.setattr(routes, '_check_data_available', lambda *_: ['2026-01-01'])
+    monkeypatch.setattr(routes.subprocess, 'Popen', lambda *a, **kw: type('Proc', (), {'pid': 1})())
+    monkeypatch.setattr(routes, '_start_process_watcher', lambda *a, **kw: None)
+    entered, release = threading.Event(), threading.Event()
+    def inspect(*_):
+        entered.set()
+        release.wait(2)
+        return {'oi': {'status': 'unknown'}}
+    monkeypatch.setattr(replay_input_evidence, 'inspect_inputs', inspect)
+    app = FastAPI()
+    app.include_router(routes.router)
+    body = {'yaml_content': 'name: example\n', 'date_from': '2026-01-01', 'date_to': '2026-01-02',
+            'generator_association': {'strategy_id': 42, 'generator_run_id': 'gen-1'}}
+    timer = threading.Timer(1, release.set)
+    timer.start()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            task = asyncio.create_task(client.post('/api/nautilus/backtest/run', json=body))
+            await asyncio.to_thread(entered.wait, 2)
+            response = await client.get('/api/nautilus/backtest/runs')
+            assert response.status_code == 200
+            assert not release.is_set()
+            release.set()
+            assert (await task).status_code == 200
+    finally:
+        release.set()
+        timer.cancel()
 
 
 @pytest.fixture
@@ -251,6 +338,143 @@ def test_watcher_retries_receipt_failure(launch_harness, tmp_path, monkeypatch, 
     assert first["run_id"] in caplog.text
     routes._RUNS.clear()
     assert asyncio.run(routes.get_run_status(first["run_id"], Response()))["status"] == "error"
+
+
+def test_receipt_replace_failure_retry_and_recovery(tmp_path, monkeypatch):
+    import os
+    create(tmp_path)
+    root = tmp_path / 'tracking'
+    directory = root / 'naut_fixture'
+    replace = os.replace
+    def fail(source, target):
+        assert source.is_file()
+        raise OSError('simulated replace failure')
+    monkeypatch.setattr(tracking.os, 'replace', fail)
+    with pytest.raises(OSError, match='simulated replace failure'):
+        tracking.finish(root, 'naut_fixture', 'done')
+    assert not (directory / 'terminal.json').exists()
+    assert list(directory.glob('.terminal.*.tmp'))
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', root)
+    monkeypatch.setattr(routes, '_RUNS', {})
+    assert asyncio.run(routes.get_run_status('naut_fixture', Response()))['status'] == 'interrupted'
+    monkeypatch.setattr(tracking.os, 'replace', replace)
+    tracking.finish(root, 'naut_fixture', 'done')
+    before = (directory / 'terminal.json').read_bytes()
+    tracking.finish(root, 'naut_fixture', 'done')
+    assert (directory / 'terminal.json').read_bytes() == before
+    with pytest.raises(tracking.TrackingError, match='conflicting terminal receipt'):
+        tracking.finish(root, 'naut_fixture', 'error')
+    assert (directory / 'terminal.json').read_bytes() == before
+    assert asyncio.run(routes.get_run_status('naut_fixture', Response()))['status'] == 'done'
+
+
+@pytest.mark.parametrize('name', ['a/b', 'a\\b', '..', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'name.', 'name ', 'Señal.v2'])
+def test_associated_punctuation_launch_and_restart(tmp_path, monkeypatch, name):
+    import yaml
+    quoted_name = json.dumps(name, ensure_ascii=False)
+    yaml_text = f'''name: {quoted_name}
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: vwap_position_5m
+    operator: "=="
+    value: "above"
+    description: Price above VWAP
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.5
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 100
+'''
+    class Storage:
+        async def get_strategy_by_id(self, _):
+            return {'run_id': 'gen-1', 'yaml_content': yaml_text}
+        async def get_run_config_dict(self, _):
+            return {'date_from': '2026-01-01', 'date_to': '2026-01-02'}
+    monkeypatch.setattr(routes, '_get_generator_storage', lambda: Storage())
+    monkeypatch.setattr(routes, '_RESULTS_DIR', tmp_path)
+    monkeypatch.setattr(routes, '_REPLAY_TRACKING_DIR', tmp_path / 'tracking')
+    monkeypatch.setattr(routes, '_DATA_DIR', tmp_path / 'data')
+    monkeypatch.setattr(routes, '_LOGS_DIR', tmp_path / 'logs')
+    monkeypatch.setattr(routes, '_RUNS', {})
+    monkeypatch.setattr(routes, '_check_data_available', lambda *_: ['2026-01-01'])
+    spawned = []
+    monkeypatch.setattr(routes.subprocess, 'Popen', lambda *a, **kw: spawned.append(1) or type('Proc', (), {'pid': 123})())
+    monkeypatch.setattr(routes, '_start_process_watcher', lambda *a, **kw: None)
+    body = routes.RunBody(yaml_content=yaml_text, date_from='2026-01-01', date_to='2026-01-02',
+        generator_association={'strategy_id': 42, 'generator_run_id': 'gen-1'})
+    def launch():
+        return asyncio.run(routes.run_backtest(body, Response()))
+    first = launch()
+    record = tracking.load(tmp_path / 'tracking', first['run_id'])
+    assert record['strategy'] == name
+    assert record['strategy_key'] == tracking._strategy_key(name)
+    output = record['output_path']
+    assert output.resolve().is_relative_to(tmp_path.resolve())
+    assert (tmp_path / 'tracking' / first['run_id']).resolve().is_relative_to((tmp_path / 'tracking').resolve())
+    assert (output / (record['strategy_key'] + '.yaml')).is_file()
+    assert (output / (record['strategy_key'] + '.yaml')).resolve().is_relative_to(tmp_path.resolve())
+    from backend_nautilus.signals.strategy_loader import load_strategies
+    loaded = load_strategies(str(output), strategy_name=record['strategy_key'], strict=True)
+    assert name in loaded
+    assert launch()['run_id'] == first['run_id']
+    assert len(spawned) == 1
+    assert asyncio.run(routes.get_run_status(first['run_id'], Response()))['strategy'] == name
+    routes._RUNS.clear()
+    assert asyncio.run(routes.get_run_status(first['run_id'], Response()))['status'] == 'interrupted'
+    with pytest.raises(HTTPException) as blocked:
+        launch()
+    assert blocked.value.detail['run_id'] == first['run_id']
+    assert len(spawned) == 1
+    for filename, content in [('metrics.json', '{}'), ('equity.json', '[]'), ('trades.json', '[]')]:
+        (output / filename).write_text(content)
+    tracking.finish(tmp_path / 'tracking', first['run_id'], 'done')
+    result = asyncio.run(routes.get_run_result(first['run_id'], Response()))
+    assert result['strategy'] == name
+    assert tracking._strategy_key('valid_name-1') == 'valid_name-1'
+
+
+def test_atomic_receipt_retry_and_partial_temporary(tmp_path, monkeypatch):
+    import os
+    create(tmp_path)
+    root = tmp_path / 'tracking'
+    directory = root / 'naut_fixture'
+    (directory / '.terminal.partial.tmp').write_text('{')
+    assert tracking.load(root, 'naut_fixture')['status'] == 'interrupted'
+    replace = os.replace
+    seen = []
+    def checked(src, dst):
+        assert not (directory / 'terminal.json').exists()
+        seen.append((src, dst))
+        replace(src, dst)
+    monkeypatch.setattr(tracking.os, 'replace', checked)
+    tracking.finish(root, 'naut_fixture', 'done')
+    assert len(seen) == 1
+    before = (directory / 'terminal.json').read_bytes()
+    tracking.finish(root, 'naut_fixture', 'done')
+    assert (directory / 'terminal.json').read_bytes() == before
+    assert len(seen) == 1
+    with pytest.raises(tracking.TrackingError):
+        tracking.finish(root, 'naut_fixture', 'error')
+    assert (directory / 'terminal.json').read_bytes() == before
+
+
+def test_punctuation_strategy_tracking_roundtrip(tmp_path):
+    root = tmp_path / 'tracking'
+    output = tmp_path / 'out'
+    output.mkdir()
+    name = 'Señal.v2'
+    (output / f'{name}.yaml').write_text('name: Señal.v2\n', encoding='utf-8')
+    for file in ('metrics.json', 'equity.json', 'trades.json'):
+        (output / file).write_text('{}', encoding='utf-8')
+    tracking.create(root, 'naut_punct', CONTEXT, output, name)
+    tracking.finish(root, 'naut_punct', 'done')
+    record = tracking.load(root, 'naut_punct')
+    assert record['strategy'] == name
+    assert record['strategy_key'] != name
+    assert record['status'] == 'done'
 
 
 def test_context_mismatch_and_missing_fail_closed(tmp_path):

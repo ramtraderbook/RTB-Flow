@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -43,20 +44,30 @@ def _day_evidence(path: Path, day: str, budget: list[int], feed: str) -> dict:
         else:
             columns = set(parquet.schema_arrow.names)
             if 'timestamp' not in columns:
-                return result
+                return {**result, 'reason': 'missing_timestamp'}
             if feed == 'oi' and not ({'sum_open_interest', 'sumOpenInterest'} & columns):
-                return result
+                return {**result, 'reason': 'missing_payload_columns'}
             if feed == 'force_order' and not {'price', 'quantity', 'side'} <= columns:
-                return result
+                return {**result, 'reason': 'missing_payload_columns'}
             start = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
             first = None
             last = None
-            for batch in parquet.iter_batches(columns=['timestamp'], batch_size=65536):
-                if batch.num_columns != 1:
-                    return result
-                for value in batch.column(0).to_pylist():
+            payload = ([next(name for name in ('sum_open_interest', 'sumOpenInterest') if name in columns)]
+                       if feed == 'oi' else ['price', 'quantity'])
+            selected = ['timestamp', *payload, *(['side'] if feed == 'force_order' else [])]
+            for batch in parquet.iter_batches(columns=selected, batch_size=65536):
+                if feed == 'force_order' and any(value is None for value in batch.column(batch.schema.get_field_index('side')).to_pylist()):
+                    return {**result, 'reason': 'invalid_payload'}
+                for column in payload:
+                    for item in batch.column(batch.schema.get_field_index(column)).to_pylist():
+                        try:
+                            if item is None or isinstance(item, bool) or not math.isfinite(float(item)):
+                                return {**result, 'reason': 'invalid_payload'}
+                        except (TypeError, ValueError, OverflowError):
+                            return {**result, 'reason': 'invalid_payload'}
+                for value in batch.column(batch.schema.get_field_index('timestamp')).to_pylist():
                     if isinstance(value, bool) or not isinstance(value, int) or not start <= value < start + 86400000:
-                        return result
+                        return {**result, 'reason': 'invalid_timestamp'}
                     first = value if first is None else min(first, value)
                     last = value if last is None else max(last, value)
             if first is not None:
@@ -65,9 +76,9 @@ def _day_evidence(path: Path, day: str, budget: list[int], feed: str) -> dict:
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             return {**result, "status": "unknown", "reason": "file_changed"}
     except (OSError, ValueError, TypeError, KeyError):
-        return result
+        return {**result, 'reason': 'inspection_failed'}
     except Exception:
-        return result
+        return {**result, 'reason': 'inspection_failed'}
     return result
 
 
@@ -104,6 +115,8 @@ def inspect_inputs(data_root: str | Path, date_from: str, date_to: str) -> dict:
                 status = 'verified'
             elif all(item == 'missing' for item in statuses):
                 status = 'absent'
+            elif 'verified' not in statuses:
+                status = 'unusable'
             else:
                 status = 'partial'
             result[label] = {'status': status, 'dates_expected': dates,

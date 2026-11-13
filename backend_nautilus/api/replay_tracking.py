@@ -8,10 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
+
+
+_RECEIPT_LOCK = threading.Lock()
 
 
 class TrackingError(ValueError):
@@ -47,9 +53,16 @@ def _read(path: Path) -> dict:
         raise TrackingError("missing or corrupt tracking evidence") from exc
 
 
-def create(root: Path, run_id: str, context: dict, output: Path, strategy: str, *, supersedes: str | None = None) -> None:
+def _strategy_key(strategy: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", strategy):
+        return strategy
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", strategy).strip('_')[:48] or 'strategy'
+    return f"{slug}_{_digest(strategy.encode('utf-8'))[:12]}"
+
+
+def create(root: Path, run_id: str, context: dict, output: Path, strategy: str, *, supersedes: str | None = None, artifact_key: str | None = None) -> None:
     directory = _run_dir(root, run_id)
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", strategy):
+    if not isinstance(strategy, str) or not strategy or (artifact_key is not None and artifact_key != _strategy_key(strategy)):
         raise TrackingError("invalid strategy")
     root.mkdir(parents=True, exist_ok=True)
     if output.is_symlink() or output.resolve().parent != root.resolve().parent:
@@ -57,6 +70,10 @@ def create(root: Path, run_id: str, context: dict, output: Path, strategy: str, 
     directory.mkdir()
     record = {"version": 1, "run_id": run_id, "context": context,
               "output": output.name, "strategy": strategy, "started_at": time.time()}
+    if _strategy_key(strategy) != strategy:
+        record['strategy_key'] = _strategy_key(strategy)
+    if artifact_key is not None and artifact_key != strategy:
+        record['artifact_key'] = artifact_key
     if supersedes is not None:
         record["supersedes"] = supersedes
     with (directory / "launch.json").open("xb") as handle:
@@ -85,7 +102,10 @@ def load(root: Path, run_id: str, expected: dict | None = None) -> dict | None:
     name = record.get("output")
     strategy = record.get("strategy")
     if (not isinstance(name, str) or Path(name).name != name or name in ("", ".", "..")
-            or not isinstance(strategy, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", strategy)):
+            or not isinstance(strategy, str) or not strategy
+            or record.get('strategy_key', strategy) != _strategy_key(strategy)
+            or ('artifact_key' in record and record['artifact_key'] != _strategy_key(strategy))
+            or ('artifact_key' not in record and (Path(strategy).name != strategy or strategy in ('.', '..') or '/' in strategy or '\\' in strategy))):
         raise TrackingError("invalid output identity")
     output = root.parent / name
     if output.is_symlink() or not output.is_dir():
@@ -100,7 +120,7 @@ def load(root: Path, run_id: str, expected: dict | None = None) -> dict | None:
         if status not in ("done", "error", "cancelled"):
             raise TrackingError("invalid terminal status")
         if status == "done":
-            expected_files = ("metrics.json", "equity.json", "trades.json", f"{strategy}.yaml")
+            expected_files = ("metrics.json", "equity.json", "trades.json", f"{record.get('artifact_key', strategy)}.yaml")
             hashes = receipt.get("artifacts")
             if not isinstance(hashes, dict) or set(hashes) != set(expected_files):
                 raise TrackingError("invalid artifact receipt")
@@ -124,11 +144,22 @@ def finish(root: Path, run_id: str, status: str) -> None:
     record.pop("status")
     hashes = {}
     if status == "done":
-        for name in ("metrics.json", "equity.json", "trades.json", f"{record['strategy']}.yaml"):
+        for name in ("metrics.json", "equity.json", "trades.json", f"{record.get('artifact_key', record['strategy'])}.yaml"):
             path = output / name
             if path.is_symlink() or not path.is_file():
                 raise TrackingError("artifact unavailable")
             hashes[name] = _digest(path.read_bytes())
     receipt = {"launch_sha256": _digest(_encoded(record)), "status": status, "artifacts": hashes}
-    with (_run_dir(root, run_id) / "terminal.json").open("xb") as handle:
-        handle.write(_encoded(receipt))
+    directory = _run_dir(root, run_id)
+    target = directory / 'terminal.json'
+    with _RECEIPT_LOCK:
+        if target.exists() or target.is_symlink():
+            if _read(target) == receipt:
+                return
+            raise TrackingError('conflicting terminal receipt')
+        temporary = directory / f'.terminal.{uuid.uuid4().hex}.tmp'
+        with temporary.open('xb') as handle:
+            handle.write(_encoded(receipt))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)

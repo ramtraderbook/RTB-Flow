@@ -17,8 +17,15 @@ todos modos”; `supersede_interrupted: true` launches another Replay and record
 `supersedes` with the interrupted ID in the new tracking record and response.
 The scan skips and logs unreadable or unrelated records; a corrupt record whose
 readable identity matches rejects the launch with its record ID. Launch failures
-write an error receipt; terminal receipt writes are retried once and logged on
-failure. This lock does not coordinate multiple independent backend processes.
+write an error receipt; terminal receipt writes use a temporary file and atomic
+rename, accept identical retries, and are retried once and logged on failure.
+Incomplete temporary files are not receipts. This lock does not coordinate
+multiple independent backend processes. Inspection and the identity-filtered
+tracking scan run on worker threads; only identity matches are fully loaded and
+artifact-hashed. Names requiring a safe tracking key receive a slug plus hash,
+used for the output directory and inline YAML filename as well as the CLI file
+selector. The YAML content and displayed strategy name remain unchanged; plain
+valid names retain their prior paths.
 
 The browser stores the association and window/economics locally. It checks the
 server association before resuming polling. A lost launch response remains
@@ -27,11 +34,16 @@ associated until promotion succeeds or receives a definitive HTTP rejection; a
 network failure during promotion can therefore resume the same Replay. Local storage is browser-local,
 not a cross-browser job coordinator.
 
-New associated launches inspect canonical OI and liquidation Parquet files for
+New associated launches and server-owned Fresh milestone launches inspect canonical OI and liquidation Parquet files for
 each requested UTC day. `verified` means a readable, nonempty file whose integer
-millisecond timestamps all fall within that day; each observation includes row
-count, timestamp range and file SHA-256. `empty` is distinct from `missing`;
-corrupt or out-of-day files are `unreadable`. Inspection is bounded (366 days,
+millisecond timestamps all fall within that day and whose OI or liquidation
+numeric payloads are non-null and finite; each observation includes row count,
+timestamp range and file SHA-256. `empty` is distinct from `missing`;
+corrupt, invalid-payload or out-of-day files are `unreadable`. At feed level,
+`verified` means all days verified, `partial` means some but not all days verified,
+`absent` means all days missing, `unusable` means no days verified and at least
+one empty or unreadable, and `unknown` means inspection was inconclusive.
+Inspection is bounded (366 days,
 64 MiB per file, 256 MiB total, two million rows per file); exceeded limits or
 unavailable readers yield `unknown`. These are launch-time observations, not
 proof of complete sampling or of what the subprocess actually consumed. They do

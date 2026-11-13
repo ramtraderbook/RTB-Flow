@@ -20,9 +20,9 @@ def test_filename_coverage_is_only_present_unverified(tmp_path):
         (root / 'oi_history' / f'{day}.parquet').write_bytes(b'not parquet')
     (root / 'liquidations' / '2026-01-01.parquet').write_bytes(b'')
     result = inspect_inputs(tmp_path, '2026-01-01', '2026-01-02')
-    assert result['oi']['status'] == 'partial'
+    assert result['oi']['status'] == 'unusable'
     assert result['oi']['days']['2026-01-01']['status'] == 'unreadable'
-    assert result['force_order']['status'] == 'partial'
+    assert result['force_order']['status'] == 'unusable'
     assert result['force_order']['days']['2026-01-02']['status'] == 'missing'
     assert result['force_order']['dates_expected'] == ['2026-01-01', '2026-01-02']
 
@@ -45,9 +45,29 @@ def test_content_certification_and_empty_days(tmp_path):
     assert result['oi']['status'] == 'verified'
     day = result['oi']['days']['2026-01-01']
     assert day == {'status': 'verified', 'rows': 1, 'first_ts': timestamp, 'last_ts': timestamp, 'sha256': hashlib.sha256((oi / '2026-01-01.parquet').read_bytes()).hexdigest()}
-    assert result['force_order']['status'] == 'partial'
+    assert result['force_order']['status'] == 'unusable'
     assert result['force_order']['days']['2026-01-01']['status'] == 'empty'
     assert result['force_order']['days']['2026-01-02']['status'] == 'unreadable'
+
+
+def test_invalid_feed_payload_is_unreadable(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    root = tmp_path / 'btcusdt'
+    oi, liq = root / 'oi_history', root / 'liquidations'
+    oi.mkdir(parents=True)
+    liq.mkdir()
+    stamp = 1767225600000
+    for day, value in [('2026-01-01', None), ('2026-01-02', 'bad')]:
+        ts = stamp if day.endswith('01') else stamp + 86400000
+        pq.write_table(pa.table({'timestamp': [ts], 'sum_open_interest': [value]}), oi / f'{day}.parquet')
+        pq.write_table(pa.table({'timestamp': [ts], 'price': [value], 'quantity': [1.0], 'side': ['BUY']}), liq / f'{day}.parquet')
+    result = inspect_inputs(tmp_path, '2026-01-01', '2026-01-02')
+    for feed in ('oi', 'force_order'):
+        assert result[feed]['status'] == 'unusable'
+        for day in ('2026-01-01', '2026-01-02'):
+            assert result[feed]['days'][day]['status'] == 'unreadable'
+            assert result[feed]['days'][day]['reason'] == 'invalid_payload'
 
 
 def test_missing_directory_and_work_limit(tmp_path, monkeypatch):
