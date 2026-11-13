@@ -43,8 +43,8 @@ import pytest
 
 # Placeholder Binance credentials for env-less worktrees/CI (same convention as
 # backend_nautilus/tests/conftest.py): backend.config.Settings requires them at
-# import time. ``setdefault`` never clobbers a real process environment value,
-# so tests never use real exchange keys and no test performs Binance calls.
+# import time. ``setdefault`` never clobbers a real process environment value;
+# tests are expected to mock exchange clients and must not rely on real keys.
 os.environ.setdefault("BINANCE_API_KEY", "test")
 os.environ.setdefault("BINANCE_API_SECRET", "test")
 
