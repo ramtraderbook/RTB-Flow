@@ -1019,7 +1019,11 @@ class PromptBuilder:
         """
         metrics_text = self._format_metrics(last.backtest_metrics)
 
-        if last.passed:
+        if getattr(last.outcome, 'value', '') == 'duplicate':
+            result_header = '🔁 Estrategia duplicada'
+            result_detail = f'Repetiste una estrategia existente: {last.error_msg}. No se ejecutó backtest.'
+            iteration_instructions = 'Generá una estrategia nueva y distinta.'
+        elif last.passed:
             result_header = "✅ Estrategia APROBADA"
             result_detail = (
                 f"La estrategia '{last.strategy_name}' pasó todos los filtros "
@@ -1115,6 +1119,10 @@ class PromptBuilder:
                 f"La estrategia '{last.strategy_name}' NO pasó los filtros:\n{failures_text}"
             )
             iteration_instructions = self._build_fitness_guidance(last)
+
+        cross_run_note = getattr(last, 'cross_run_note', '')
+        if cross_run_note:
+            result_detail += f'\n\nTesis similar a una estrategia existente: {cross_run_note}.'
 
         # Fix 3 — Guard de diversidad direccional para runs BOTH.
         # Si 3+ iteraciones consecutivas fueron el mismo lado, es MANDATO duro

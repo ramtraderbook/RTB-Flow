@@ -13,6 +13,10 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 ---
 
+## Duplicados entre runs
+
+Antes de Cribado, el loop compara el YAML efectivo (incluido sizing) con resultados evaluados persistidos de otros runs. Una coincidencia canónica exacta se registra como duplicada y no se vuelve a ejecutar ni consume `max_failures`; una coincidencia de fingerprint de diversidad solo se anota y continúa a Cribado. El resultado anterior no se reutiliza ni concede aprobación: todo finalista requiere fresh Replay Nautilus. La comparación es observacional entre resultados ya persistidos, no una reserva concurrente.
+
 ## Riesgo de búsqueda por candidata
 
 `GET /api/generator/strategies/{id}/search-risk` y la tarjeta de detalle resumen, sin escribir ni cambiar gates, las iteraciones y rechazos hasta la candidata y las candidatas persistidas en su run. Cuando no hay número de iteración, el conteo es desconocido. Se advierte por menos de 30 trades o ventana menor de 30 días; son umbrales descriptivos, no filtros. Los trades de Cribado son aproximados.

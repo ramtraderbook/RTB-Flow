@@ -26,6 +26,13 @@ describe('rejectionReason', () => {
     expect(rejectionReason({ outcome: 'fail_fitness', filter_failures: '["DD 30% > 15%"]' })).toBe('DD 30% > 15%')
   })
 
+  it('shows duplicate and same-thesis annotations', () => {
+    expect(rejectionReason({ outcome: 'duplicate', rejection_layer: 'duplicate', rejection_details: { summary: 'duplicate of run r strategy 1' } }))
+      .toBe('Duplicada: duplicate of run r strategy 1')
+    expect(rejectionReason({ outcome: 'pass', rejection_layer: 'same_thesis', rejection_details: { summary: 'same thesis as run r strategy 1' } }))
+      .toBe('Misma tesis: same thesis as run r strategy 1')
+  })
+
   it('says nothing for passes or rows without evidence', () => {
     expect(rejectionReason({ outcome: 'pass', filter_failures: ['x'] })).toBe('')
     expect(rejectionReason({ outcome: 'fail_backtest' })).toBe('')

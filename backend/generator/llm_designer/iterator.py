@@ -19,6 +19,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
@@ -66,6 +67,10 @@ logger = logging.getLogger(__name__)
 # ─── Helpers internos ─────────────────────────────────────────────────────────
 
 
+class _DuplicateOutcome(str, Enum):
+    DUPLICATE = "duplicate"
+
+
 def counts_toward_consecutive_failures(result: IterationResult) -> bool:
     """True solo para salida rota del LLM/pipeline (parse, validación, backtest).
 
@@ -76,7 +81,7 @@ def counts_toward_consecutive_failures(result: IterationResult) -> bool:
     """
     if result.passed or getattr(result, "transient_provider_error", False):
         return False
-    return result.outcome not in (IterationOutcome.SKIPPED, IterationOutcome.FAIL_FITNESS)
+    return result.outcome not in (IterationOutcome.SKIPPED, IterationOutcome.FAIL_FITNESS, _DuplicateOutcome.DUPLICATE)
 
 
 def next_consecutive_failures(current: int, result: IterationResult) -> int:
@@ -561,7 +566,7 @@ class StrategyIterator:
                         )
                         summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
                         break
-                elif iter_result.outcome not in (IterationOutcome.SKIPPED,):
+                elif iter_result.outcome not in (IterationOutcome.SKIPPED, _DuplicateOutcome.DUPLICATE):
                     summary.failed_count += 1
                     consecutive_provider_errors = 0  # el provider respondió (aunque el LLM falló)
                     # Guardar near-miss si tiene señal útil (fitness_score > 0
@@ -1748,6 +1753,18 @@ class StrategyIterator:
         # de dry_run — ver bloque 4a-gate arriba — así que acá la estrategia ya
         # tiene indicadores válidos para Cribado.)
         yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
+        evaluated_yaml = yaml.dump(yaml_dict_local_n, allow_unicode=True, default_flow_style=False,
+                                   sort_keys=False, width=120)
+        match = await self._storage.find_cross_run_match(run_id, evaluated_yaml)
+        if match:
+            reference = f"run {match['run_id']} strategy {match['strategy_id']}"
+            if match['kind'] == 'duplicate':
+                result.outcome = _DuplicateOutcome.DUPLICATE
+                result.error_msg = f"duplicate of {reference}"
+                result.yaml_content = evaluated_yaml
+                await self._persist_rejected(result, iteration, 'duplicate', result.error_msg, match)
+                return result
+            result.cross_run_note = f"same thesis as {reference}"
 
         await self._emit_activity(
             run_id, iteration, "backtesting",
@@ -2707,6 +2724,7 @@ class StrategyIterator:
                 "trades": trades or [],
                 "outcome": result.outcome.value,
                 "error": result.error_msg,
+                "cross_run_note": getattr(result, "cross_run_note", ""),
             }
 
             fitness_payload: dict = {

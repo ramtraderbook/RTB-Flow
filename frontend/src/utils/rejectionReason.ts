@@ -8,6 +8,7 @@ import { formatNumber } from './format'
 const LAYER_LABELS: Record<string, string> = {
   provider: 'Proveedor', parse: 'Parse', syntactic: 'Validación', archetype: 'Arquetipo',
   fire_rate: 'Frecuencia', cribado_gate: 'Gate Cribado', exit_policy: 'Política de salida',
+  duplicate: 'Duplicada', same_thesis: 'Misma tesis',
 }
 
 function asObject(value: any): Record<string, any> | null {
@@ -36,7 +37,7 @@ const num = (value: any) => (typeof value === 'number'
   ? formatNumber(value, Number.isInteger(value) ? 0 : 2) : String(value ?? '—'))
 
 export function rejectionReason(iter: any): string {
-  if (!iter || iter.outcome === 'pass') return ''
+  if (!iter || (iter.outcome === 'pass' && iter.rejection_layer !== 'same_thesis')) return ''
   const details = asObject(iter.rejection_details)
   const summary = details ? String(details.summary || details.message || '').trim()
     : typeof iter.rejection_details === 'string' ? iter.rejection_details.trim() : ''

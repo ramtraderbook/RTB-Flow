@@ -1407,6 +1407,34 @@ class GeneratorStorage:
             result.append(item)
         return result
 
+    async def find_cross_run_match(self, run_id: str, yaml_content: str) -> dict[str, Any] | None:
+        """Find a persisted evaluated strategy, preferring exact identity over thesis."""
+        from backend.generator.screening_priority import canonical_yaml_sha256, diversity_fingerprint
+        import yaml
+
+        identity = canonical_yaml_sha256(yaml_content)
+        thesis = diversity_fingerprint(yaml_content)
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT s.id, s.run_id, s.yaml_content FROM generator_strategies s
+               LEFT JOIN llm_iterations i ON i.run_id=s.run_id AND i.iteration=s.iteration_number
+               WHERE s.run_id != ? AND (s.iteration_number IS NULL OR i.outcome IN ('pass','fail_fitness'))
+               ORDER BY s.id""", (run_id,)
+        ) as cursor:
+            rows = await cursor.fetchall()
+        same_thesis = None
+        for strategy_id, prior_run, prior_yaml in rows:
+            try:
+                prior_identity = canonical_yaml_sha256(prior_yaml)
+                if prior_identity == identity:
+                    return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}
+                if same_thesis is None and diversity_fingerprint(prior_yaml) == thesis:
+                    same_thesis = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
+            except (ValueError, TypeError, yaml.YAMLError):
+                continue
+        return same_thesis
+
     async def count_distinct_canonical_screening_yamls(self, run_id: str) -> int:
         """Count durable, parseable SCREENING YAML identities without trusting row count."""
         candidates = await self.list_screening_candidates(run_id)
@@ -2347,8 +2375,8 @@ class GeneratorStorage:
                     total_trades, net_profit, exit_reasons_json,
                     fitness_breakdown_json, created_at, outcome,
                     cost_usd, latency_ms, tokens_in, tokens_out, raw_yaml,
-                    llm_audit_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    llm_audit_json, rejection_layer, rejection_details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -2375,6 +2403,9 @@ class GeneratorStorage:
                     tokens_out,
                     strategy_yaml or "",  # raw_yaml: YAML crudo del LLM
                     audit_blob or "",     # llm_audit_json: audit del contrato v2
+                    'same_thesis' if backtest_result.get('cross_run_note') else None,
+                    json.dumps({'layer': 'same_thesis', 'summary': backtest_result['cross_run_note'], 'payload': None})
+                    if backtest_result.get('cross_run_note') else None,
                 ),
             )
             await conn.commit()

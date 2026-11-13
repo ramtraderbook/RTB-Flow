@@ -1,0 +1,168 @@
+"""Cross-run identity is based only on persisted evaluated strategies."""
+import pytest
+import yaml
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from backend.generator.llm_designer.iterator import StrategyIterator, _apply_position_size_override
+from backend.generator.llm_designer.models import DesignerConfig
+from backend.generator.models import LLMRunConfig
+from backend.generator.rejection_funnel import build_rejection_funnel
+
+from backend.generator.storage import GeneratorStorage
+from backend.storage.database import Database
+
+
+@pytest.mark.asyncio
+async def test_cross_run_matching_excludes_unevaluated_and_same_run(tmp_path):
+    db = Database(str(tmp_path / 'generator.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        yaml_text = 'name: alpha\ndirection: LONG\n'
+        async def save(run, iteration, outcome, content):
+            return await storage.save_llm_iteration(
+                run_id=run, iteration_number=iteration, strategy_yaml='', yaml_content=content,
+                backtest_result={'outcome': outcome},
+                fitness_result={'strategy_name': 'alpha', 'passes_filters': False},
+            )
+        await save('current', 1, 'pass', yaml_text)
+        await save('other', 1, 'fail_backtest', yaml_text)
+        assert await storage.find_cross_run_match('current', yaml_text) is None
+        await save('broken', 1, 'fail_fitness', 'name: [')
+        strategy_id = await save('other', 2, 'fail_fitness', yaml_text)
+        match = await storage.find_cross_run_match('current', 'direction: LONG\nname: alpha\n')
+        assert match == {'kind': 'duplicate', 'run_id': 'other', 'strategy_id': strategy_id}
+        match = await storage.find_cross_run_match('current', 'name: beta\ndirection: LONG\n')
+        assert match == {'kind': 'same_thesis', 'run_id': 'other', 'strategy_id': strategy_id}
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+# The exact-duplicate case is covered realistically by
+# test_second_run_with_identical_proposal_skips_backtest (a hand-built prior YAML
+# would skip the loop's own normalization and not be an exact duplicate).
+@pytest.mark.parametrize('kind', ['same_thesis', 'unique'])
+async def test_loop_cross_run_behavior(tmp_path, kind):
+    db = Database(str(tmp_path / 'loop.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        cfg = LLMRunConfig(run_id='current', strategy_brief='scalping', date_from='2026-01-01',
+                           date_to='2026-01-10', max_iterations=1,
+                           indicator_filters={'modules': ['general']},
+                           catalog_snapshot={'allowed_catalog': {'general': []}})
+        await storage.save_llm_run(cfg)
+        proposed = {'name': 'alpha', 'direction': 'LONG', 'required_conditions': [],
+                    'exit_config': {'context_invalidation': False}}
+        evaluated = _apply_position_size_override(proposed, cfg)
+        prior = dict(evaluated)
+        if kind == 'same_thesis':
+            prior['name'] = 'other'
+        if kind == 'unique':
+            prior['direction'] = 'SHORT'
+        strategy_id = await storage.save_llm_iteration(
+            run_id='prior', iteration_number=1, strategy_yaml='', yaml_content=yaml.safe_dump(prior),
+            backtest_result={'outcome': 'fail_fitness'},
+            fitness_result={'strategy_name': 'prior', 'passes_filters': False})
+        provider = MagicMock()
+        provider.generate = AsyncMock(return_value=SimpleNamespace(
+            content=yaml.safe_dump(proposed), reasoning='', latency_ms=1, finish_reason='',
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=0)))
+        iterator = StrategyIterator(cfg, DesignerConfig(provider='stub', semantic_repair_attempts=0), storage, provider)
+        iterator._parser.parse = MagicMock(return_value=SimpleNamespace(
+            success=True, yaml_dict=proposed, yaml_content=yaml.safe_dump(proposed),
+            yaml_raw=yaml.safe_dump(proposed), reasoning='', audit_blob=''))
+        async def semantic(**kwargs):
+            return kwargs['yaml_dict'], kwargs['result'], False
+        iterator._run_semantic_validation_with_retry = semantic
+        iterator._detect_fire_rate_antipatterns = MagicMock(return_value=[])
+        iterator._eval_via_nautilus_subprocess = AsyncMock(return_value=({}, [], None, {
+            'passes_filters': 0, 'fitness_score': 0, 'filter_failures': '[]'}))
+        with patch('backend.generator.llm_designer.iterator.validate_strategy_dict_with_catalog', return_value=[]), \
+             patch('backend.generator.llm_designer.iterator.validate_strategy_dict', return_value=[]), \
+             patch('backend.signals.strategy_validator.autocorrect_modules_from_catalog', return_value=([], [])), \
+             patch('backend.generator.llm_designer.iterator.find_unsupported_nautilus_indicators', return_value=[]):
+            summary = await iterator.run(data_dir=str(tmp_path), output_dir=str(tmp_path))
+        rows = await storage.get_run_iterations('current')
+        assert len(rows) == 1
+        if kind == 'duplicate':
+            assert iterator._eval_via_nautilus_subprocess.await_count == 0
+            assert rows[0]['rejection_layer'] == 'duplicate'
+            assert rows[0]['rejection_details']['summary'] == f'duplicate of run prior strategy {strategy_id}'
+            assert summary.failed_count == 0
+            assert build_rejection_funnel(rows)['by_rejection_layer']['duplicate'] == 1
+            request = iterator._prompt_builder.build_request(2, [], summary.iterations[0])
+            assert 'duplicate of run prior' in request.messages[-1].content
+        else:
+            assert iterator._eval_via_nautilus_subprocess.await_count == 1
+            assert rows[0]['outcome'] == 'fail_fitness'
+            if kind == 'same_thesis':
+                assert rows[0]['rejection_details']['summary'] == f'same thesis as run prior strategy {strategy_id}'
+                request = iterator._prompt_builder.build_request(2, [], summary.iterations[0])
+                assert 'same thesis as run prior' in request.messages[-1].content
+            else:
+                assert rows[0]['rejection_layer'] is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_second_run_with_identical_proposal_skips_backtest(tmp_path):
+    """Realistic contract: what run A persists after its own normalization must be
+    recognized by run B for the same LLM proposal (no hand-built prior YAML)."""
+    db = Database(str(tmp_path / 'two_runs.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        proposed = {'name': 'alpha', 'direction': 'LONG', 'required_conditions': [],
+                    'exit_config': {'context_invalidation': False}}
+        calls = []
+
+        async def run_once(run_id):
+            cfg = LLMRunConfig(run_id=run_id, strategy_brief='scalping', date_from='2026-01-01',
+                               date_to='2026-01-10', max_iterations=1,
+                               indicator_filters={'modules': ['general']},
+                               catalog_snapshot={'allowed_catalog': {'general': []}})
+            await storage.save_llm_run(cfg)
+            provider = MagicMock()
+            provider.generate = AsyncMock(return_value=SimpleNamespace(
+                content=yaml.safe_dump(proposed), reasoning='', latency_ms=1, finish_reason='',
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=0)))
+            it = StrategyIterator(cfg, DesignerConfig(provider='stub', semantic_repair_attempts=0), storage, provider)
+            it._parser.parse = MagicMock(return_value=SimpleNamespace(
+                success=True, yaml_dict=dict(proposed), yaml_content=yaml.safe_dump(proposed),
+                yaml_raw=yaml.safe_dump(proposed), reasoning='', audit_blob=''))
+
+            async def semantic(**kwargs):
+                return kwargs['yaml_dict'], kwargs['result'], False
+            it._run_semantic_validation_with_retry = semantic
+            it._detect_fire_rate_antipatterns = MagicMock(return_value=[])
+
+            async def evaluate(*a, **k):
+                calls.append(run_id)
+                return ({}, [], None, {'passes_filters': 0, 'fitness_score': 0, 'filter_failures': '[]'})
+            it._eval_via_nautilus_subprocess = evaluate
+            with patch('backend.generator.llm_designer.iterator.validate_strategy_dict_with_catalog', return_value=[]), \
+                 patch('backend.generator.llm_designer.iterator.validate_strategy_dict', return_value=[]), \
+                 patch('backend.signals.strategy_validator.autocorrect_modules_from_catalog', return_value=([], [])), \
+                 patch('backend.generator.llm_designer.iterator.find_unsupported_nautilus_indicators', return_value=[]):
+                summary = await it.run(data_dir=str(tmp_path), output_dir=str(tmp_path))
+            return await storage.get_run_iterations(run_id), it, summary
+
+        first, _, _ = await run_once('run_a')
+        second, it_b, summary_b = await run_once('run_b')
+        assert calls == ['run_a']
+        assert first[0]['outcome'] == 'fail_fitness'
+        assert second[0]['rejection_layer'] == 'duplicate'
+        assert second[0]['rejection_details']['summary'].startswith('duplicate of run run_a strategy ')
+        assert summary_b.failed_count == 0
+        assert build_rejection_funnel(second)['by_rejection_layer']['duplicate'] == 1
+        request = it_b._prompt_builder.build_request(2, [], summary_b.iterations[0])
+        assert 'duplicate of run run_a' in request.messages[-1].content
+    finally:
+        await db.close()

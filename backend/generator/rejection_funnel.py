@@ -17,6 +17,7 @@ STAGES = (
     ('llm_response', 'fail_provider'),
     ('parse', 'fail_parse'),
     ('validation', 'fail_validate'),
+    ('duplicate', 'duplicate'),
     ('backtest', 'fail_backtest'),
     ('screening', 'fail_fitness'),
 )
@@ -64,6 +65,8 @@ def build_rejection_funnel(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     attempts = entered
     stages = []
     for stage, outcome in STAGES:
+        if stage == 'duplicate' and not outcomes[outcome]:
+            continue
         stages.append({'stage': stage, 'entered': entered, 'rejected': outcomes[outcome]})
         entered -= outcomes[outcome]
     return {
