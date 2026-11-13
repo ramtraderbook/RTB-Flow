@@ -230,6 +230,7 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
             return run.to_status_dict()
     if not _REPLAY_TRACKING_DIR.exists():
         return None
+    interrupted = []
     for path in _REPLAY_TRACKING_DIR.iterdir():
         if not path.is_dir():
             continue
@@ -242,11 +243,15 @@ def _find_associated_replay(context: dict) -> Optional[dict]:
             logger.warning("Skipping unrelated Replay tracking record %s", path.name)
             continue
         try:
-            replay_tracking.load(_REPLAY_TRACKING_DIR, path.name)
+            record = replay_tracking.load(_REPLAY_TRACKING_DIR, path.name)
         except (ValueError, OSError) as exc:
             raise replay_tracking.TrackingError(f"record {path.name}: {exc}") from exc
-        # A record without a live in-memory run is history, not a dedup hit.
-    return None
+        if record and record["status"] == "interrupted":
+            # Old records predate started_at; normal run IDs contain epoch seconds.
+            match = re.match(r"naut_(\d+)_", path.name)
+            started_at = record.get("started_at") or (int(match.group(1)) if match else None)
+            interrupted.append({"run_id": path.name, "status": "interrupted", "started_at": started_at})
+    return max(interrupted, key=lambda item: (item["started_at"] or 0, item["run_id"])) if interrupted else None
 
 
 def _finish_replay_tracking(run_id: str, status: str) -> None:
@@ -814,6 +819,7 @@ class RunBody(BaseModel):
     l2_authority_path: Optional[str] = None
     l2_project_id: Optional[str] = None
     generator_association: Optional[dict[str, Any]] = None
+    supersede_interrupted: bool = False
 
 
 _L2_SHELL_METACHARACTERS = frozenset(";&|`$<>\r\n")
@@ -1105,6 +1111,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cache_mode=resolved_cache_mode,
         cache_dir=resolved_cache_dir,
     )
+    supersedes = None
     if tracking_context is not None:
         with _GENERATOR_REPLAY_LOCK:
             try:
@@ -1112,7 +1119,11 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=f"Replay deduplication unavailable: {exc}") from exc
             if existing is not None:
-                return {**existing, "deduplicated": True}
+                if existing["status"] != "interrupted":
+                    return {**existing, "deduplicated": True}
+                if not body.supersede_interrupted:
+                    raise HTTPException(status_code=409, detail={"code": "interrupted_replay_exists", "run_id": existing["run_id"], "started_at": existing["started_at"], "message": f"Interrupted Replay {existing['run_id']} may still be running; explicit relaunch required"})
+                supersedes = existing["run_id"]
             run.tracking_identity = _tracking_identity(tracking_context)
             _RUNS[run_id] = run
             _prune_runs()
@@ -1137,7 +1148,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         from backend_nautilus.api.replay_input_evidence import inspect_inputs
         tracking_context["input_availability"] = inspect_inputs(_DATA_DIR, body.date_from, body.date_to)
         try:
-            replay_tracking.create(_REPLAY_TRACKING_DIR, run_id, tracking_context, run.out_dir, strategy_name)
+            replay_tracking.create(_REPLAY_TRACKING_DIR, run_id, tracking_context, run.out_dir, strategy_name, supersedes=supersedes)
         except (OSError, ValueError) as exc:
             _RUNS.pop(run_id, None)
             raise HTTPException(status_code=409, detail=f"Cannot persist replay tracking: {exc}") from exc
@@ -1342,6 +1353,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             "execution_mode": "nautilus_l2_fill",
             "nested_key": "l2_experimental_audit",
         }
+    if supersedes is not None:
+        status_dict["supersedes"] = supersedes
     status_dict["available_days"] = available_days
     if cache_warnings:
         status_dict["warnings"] = cache_warnings

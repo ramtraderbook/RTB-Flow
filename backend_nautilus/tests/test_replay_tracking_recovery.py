@@ -166,8 +166,8 @@ def launch_harness(tmp_path, monkeypatch):
         return Proc()
     monkeypatch.setattr(routes.subprocess, "Popen", spawn)
     monkeypatch.setattr(routes, "_start_process_watcher", lambda proc, callback, **kwargs: watchers.append(callback))
-    def launch(strategy_id=42, associated=True):
-        body = routes.RunBody(yaml_content="name: example\n", date_from="2026-01-01", date_to="2026-01-02", generator_association={"strategy_id": strategy_id, "generator_run_id": "gen-1"} if associated else None)
+    def launch(strategy_id=42, associated=True, supersede=False):
+        body = routes.RunBody(yaml_content="name: example\n", date_from="2026-01-01", date_to="2026-01-02", supersede_interrupted=supersede, generator_association={"strategy_id": strategy_id, "generator_run_id": "gen-1"} if associated else None)
         return asyncio.run(routes.run_backtest(body, Response()))
     return launch, spawned, watchers
 
@@ -216,8 +216,20 @@ def test_failed_spawn_and_interrupted_records_allow_new_explicit_launch(launch_h
     first = launch()
     assert launch()["run_id"] == first["run_id"]
     routes._RUNS.clear()
-    second = launch()
+    before = (tmp_path / "tracking" / first["run_id"] / "launch.json").read_bytes()
+    with pytest.raises(HTTPException) as blocked:
+        launch()
+    assert blocked.value.status_code == 409
+    assert blocked.value.detail["code"] == "interrupted_replay_exists"
+    assert blocked.value.detail["run_id"] == first["run_id"]
+    assert blocked.value.detail["started_at"] > 0
+    assert (tmp_path / "tracking" / first["run_id"] / "launch.json").read_bytes() == before
+    assert len(spawned) == 1
+    second = launch(supersede=True)
     assert second["run_id"] != first["run_id"]
+    assert second["supersedes"] == first["run_id"]
+    new_record = json.loads((tmp_path / "tracking" / second["run_id"] / "launch.json").read_text())
+    assert new_record["supersedes"] == first["run_id"]
     assert asyncio.run(routes.get_run_status(first["run_id"], Response()))["status"] == "interrupted"
     assert launch(associated=False)["run_id"] != second["run_id"]
     assert len(spawned) == 3

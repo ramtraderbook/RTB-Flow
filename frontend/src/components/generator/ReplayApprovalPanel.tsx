@@ -132,9 +132,9 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
   const canValidate = strategyId !== null && strategyId !== undefined && !!runId
   const busy = phase !== null
 
-  const handleValidate = async () => {
+  const handleValidate = async (supersedeInterrupted = false) => {
     if (!canValidate || busy) return
-    const result = await startReplayValidation(strategyId as number | string, runId as string)
+    const result = await startReplayValidation(strategyId as number | string, runId as string, supersedeInterrupted)
     if (!result.error && result.freshRunId) {
       onValidated?.(result.approval, result.freshRunId)
     }
@@ -156,7 +156,7 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
           type="button"
           style={{ ...S.button, opacity: !canValidate || busy ? 0.5 : 1, cursor: !canValidate || busy ? 'default' : 'pointer' }}
           disabled={!canValidate || busy}
-          onClick={handleValidate}
+          onClick={() => void handleValidate()}
         >
           {approval ? 'Validar de nuevo con Replay completo' : 'Validar con Replay completo'}
         </button>
@@ -168,6 +168,11 @@ export default function ReplayApprovalPanel({ strategyId, runId, initialApproval
         )}
         {!canValidate && <span style={S.note}>Sin estrategia persistida para validar.</span>}
       </div>
+      {state.interruptedReplayId && !busy && (
+        <button type="button" style={S.button} onClick={() => void handleValidate(true)}>
+          Relanzar de todos modos
+        </button>
+      )}
       {error && (
         <div style={{ ...S.note, color: C.bad, marginTop: 6 }} role="alert">
           No se pudo validar: {error}

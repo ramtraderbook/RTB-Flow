@@ -76,6 +76,16 @@ describe('validateWithFreshReplay', () => {
     expect(promote?.body).toEqual({ nautilus_run_id: 'fresh_1' })
   })
 
+  it('exposes the interrupted replay id from a rejected launch without polling', async () => {
+    const calls = installFetch({ launch: { ok: false, status: 409, json: async () => ({ detail: { code: 'interrupted_replay_exists', run_id: 'naut_old', message: 'Interrupted Replay naut_old may still be running' } }) } })
+    await expect(validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })).rejects.toMatchObject({ interruptedReplayId: 'naut_old', message: expect.stringContaining('naut_old') })
+    expect(calls.some((c) => c.url.includes('/status'))).toBe(false)
+  })
+  it('sends the explicit supersede option only when requested', async () => {
+    const calls = installFetch()
+    await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep, supersedeInterrupted: true })
+    expect(calls.find((c) => c.url.endsWith('/api/nautilus/backtest/run'))?.body.supersede_interrupted).toBe(true)
+  })
   it('polls the server deduplicated replay id', async () => {
     const calls = installFetch({ launch: { ok: true, status: 200, json: async () => ({ run_id: 'fresh_1', deduplicated: true }) } })
     const result = await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })

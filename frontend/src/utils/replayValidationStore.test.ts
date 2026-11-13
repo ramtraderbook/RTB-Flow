@@ -38,6 +38,25 @@ describe('reload recovery', () => {
     expect(localStorage.getItem('generator-replay:7')).toBeNull()
     expect(fetchSpy.mock.calls.some(([url]) => String(url).endsWith('/backtest/run'))).toBe(false)
   })
+  it('retains done association during failed promote and resumes the same replay after reload', async () => {
+    localStorage.setItem('generator-replay:7', JSON.stringify(record))
+    let fail = true
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const path = String(url)
+      if (path.includes('generator-association')) return { ok: true, json: async () => ({ run_id: record.replayRunId, context: { strategy_id: 7, generator_run_id: 'gen1', date_from: record.dateFrom, date_to: record.dateTo, capital: 500, leverage: 5 } }) } as Response
+      if (path.endsWith('/status')) return { ok: true, json: async () => ({ status: 'done' }) } as Response
+      expect(localStorage.getItem('generator-replay:7')).not.toBeNull()
+      if (fail) throw new Error('offline')
+      return { ok: false, status: 422, json: async () => ({ detail: 'rejected' }) } as Response
+    })
+    expect((await restoreReplayValidation(7, 'gen1')).error).toBe('offline')
+    expect(localStorage.getItem('generator-replay:7')).not.toBeNull()
+    resetReplayValidations()
+    fail = false
+    expect((await restoreReplayValidation(7, 'gen1')).error).toBe('rejected')
+    expect(localStorage.getItem('generator-replay:7')).toBeNull()
+    expect(fetchSpy.mock.calls.some(([url]) => String(url).endsWith('/backtest/run'))).toBe(false)
+  })
   it('rejects a mismatched association without launching', async () => {
     localStorage.setItem('generator-replay:7', JSON.stringify(record))
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false, status: 409 } as Response)

@@ -18,6 +18,7 @@ export type ReplayValidationState = {
   freshRunId: string | null
   approval: ReplayApproval | null
   error: string | null
+  interruptedReplayId?: string | null
 }
 
 const IDLE: ReplayValidationState = Object.freeze({
@@ -98,6 +99,7 @@ export function getReplayValidationState(strategyId: number | string | null | un
 export function startReplayValidation(
   strategyId: number | string,
   runId: string,
+  supersedeInterrupted = false,
 ): Promise<ReplayValidationState> {
   const key = String(strategyId)
   const inFlight = running.get(key)
@@ -111,6 +113,7 @@ export function startReplayValidation(
   const promise = validateWithFreshReplay({
     strategyId,
     runId,
+    supersedeInterrupted,
     onDefinitiveOutcome: () => { stored = null; localStorage.removeItem(storageKey(key)) },
     onLaunchContext: (context) => {
       stored = { strategyId: key, owningRunId: runId, replayRunId: null, ...context }
@@ -141,6 +144,7 @@ export function startReplayValidation(
         ...getReplayValidationState(key),
         phase: null,
         error: e?.message || String(e),
+        interruptedReplayId: e?.interruptedReplayId ?? null,
       }
       publish(key, failed)
       return failed

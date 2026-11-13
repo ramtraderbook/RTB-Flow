@@ -34,6 +34,7 @@ export type FreshReplayOptions = {
   runId: string
   /** Existing run to poll; the caller must first verify its candidate association. */
   resumeRunId?: string
+  supersedeInterrupted?: boolean
   onLaunchContext?: (context: { dateFrom: string; dateTo: string; capital: number; leverage: number }) => void
   /** Forget the launch marker once rejection or terminal status is certain. */
   onDefinitiveOutcome?: () => void
@@ -133,12 +134,15 @@ export async function validateWithFreshReplay(
       execution_mode: 'nautilus_trade_fill',
       planner_mode: 'warn',
       cache_mode: 'none',
+      ...(options.supersedeInterrupted ? { supersede_interrupted: true } : {}),
     }),
   })
   const launchData: any = launchResp.ok ? await launchResp.json() : await launchResp.json().catch(() => ({}))
   if (!launchResp.ok) {
     options.onDefinitiveOutcome?.()
-    throw new Error(detailMessage(launchData, 'Nautilus fresh launch failed'))
+    const error = new Error(detailMessage(launchData, 'Nautilus fresh launch failed')) as Error & { interruptedReplayId?: string }
+    if (launchData?.detail?.code === 'interrupted_replay_exists' && typeof launchData.detail.run_id === 'string') error.interruptedReplayId = launchData.detail.run_id
+    throw error
   }
   freshRunId = launchData.run_id || launchData.id
   if (!freshRunId) {
@@ -173,7 +177,7 @@ export async function validateWithFreshReplay(
       if (e instanceof ReplayTerminalError) throw e
       st = {} // transient fetch error — fall through to the inter-poll wait
     }
-    if (['done', 'error', 'cancelled', 'interrupted'].includes(st.status)) options.onDefinitiveOutcome?.()
+    if (['error', 'cancelled', 'interrupted'].includes(st.status)) options.onDefinitiveOutcome?.()
     if (st.status === 'done') {
       finished = true
       break
@@ -204,6 +208,7 @@ export async function validateWithFreshReplay(
     body: JSON.stringify({ nautilus_run_id: freshRunId }),
   })
   if (!promoteResp.ok) {
+    if (promoteResp.status >= 400 && promoteResp.status <= 599) options.onDefinitiveOutcome?.()
     const errData = await promoteResp.json().catch(() => ({}))
     throw new Error(detailMessage(errData, `Promotion rejected (HTTP ${promoteResp.status})`))
   }

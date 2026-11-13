@@ -80,6 +80,16 @@ describe('ReplayApprovalPanel', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('No se pudo validar: Fresh replay failed: boom')
     expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeEnabled()
   })
+  it('offers an explicit supersede action after an interrupted replay conflict', async () => {
+    const error = Object.assign(new Error('Interrupted Replay naut_old may still be running'), { interruptedReplayId: 'naut_old' })
+    vi.mocked(validateWithFreshReplay).mockRejectedValueOnce(error).mockResolvedValueOnce({ freshRunId: 'fresh_2', replayApproval: null })
+    render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Validar con Replay completo' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('naut_old')
+    expect(validateWithFreshReplay).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Relanzar de todos modos' }))
+    await waitFor(() => expect(validateWithFreshReplay).toHaveBeenCalledWith(expect.objectContaining({ supersedeInterrupted: true })))
+  })
   it('cannot validate without a persisted strategy', () => {
     render(<ReplayApprovalPanel strategyId={null} runId="run_1" />)
     expect(screen.getByRole('button', { name: 'Validar con Replay completo' })).toBeDisabled()

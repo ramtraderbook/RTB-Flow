@@ -10,8 +10,11 @@ live artifacts.
 
 Associated launches with the same identity join an existing live in-memory
 non-terminal Replay under a process-local lock. An interrupted historical run
-remains visible, but does not prevent a new explicit launch; its original process
-may still be alive after a backend restart, so the operator must assess that risk.
+remains visible and blocks a matching launch with `interrupted_replay_exists`, its
+run ID and launch time (unknown for older IDs without a timestamp). Its process
+may still be alive after restart. The operator can explicitly select “Relanzar de
+todos modos”; `supersede_interrupted: true` launches another Replay and records
+`supersedes` with the interrupted ID in the new tracking record and response.
 The scan skips and logs unreadable or unrelated records; a corrupt record whose
 readable identity matches rejects the launch with its record ID. Launch failures
 write an error receipt; terminal receipt writes are retried once and logged on
@@ -19,7 +22,9 @@ failure. This lock does not coordinate multiple independent backend processes.
 
 The browser stores the association and window/economics locally. It checks the
 server association before resuming polling. A lost launch response remains
-ambiguous and must not trigger automatic relaunch. Local storage is browser-local,
+ambiguous and must not trigger automatic relaunch. A completed Replay stays
+associated until promotion succeeds or receives a definitive HTTP rejection; a
+network failure during promotion can therefore resume the same Replay. Local storage is browser-local,
 not a cross-browser job coordinator.
 
 New associated launches inspect canonical OI and liquidation Parquet files for

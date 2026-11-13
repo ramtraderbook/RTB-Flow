@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,7 @@ def _read(path: Path) -> dict:
         raise TrackingError("missing or corrupt tracking evidence") from exc
 
 
-def create(root: Path, run_id: str, context: dict, output: Path, strategy: str) -> None:
+def create(root: Path, run_id: str, context: dict, output: Path, strategy: str, *, supersedes: str | None = None) -> None:
     directory = _run_dir(root, run_id)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", strategy):
         raise TrackingError("invalid strategy")
@@ -55,7 +56,9 @@ def create(root: Path, run_id: str, context: dict, output: Path, strategy: str) 
         raise TrackingError("invalid output directory")
     directory.mkdir()
     record = {"version": 1, "run_id": run_id, "context": context,
-              "output": output.name, "strategy": strategy}
+              "output": output.name, "strategy": strategy, "started_at": time.time()}
+    if supersedes is not None:
+        record["supersedes"] = supersedes
     with (directory / "launch.json").open("xb") as handle:
         handle.write(_encoded(record))
 
