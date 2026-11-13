@@ -38,7 +38,7 @@ Consulted but excluded: [FinRL](https://github.com/AI4Finance-Foundation/FinRL/b
 | # | Recommendation | Motivated by | Benefit | Cribado hash surface |
 |---|---|---|---|---|
 | 1 | Add a lookahead/leakage audit for candidate YAMLs (perturbed-window comparison of signal timestamps), as an isolated tool. | Freqtrade lookahead analysis | Catch temporal-availability bugs before spending a Replay | **Possible** if it touches hashed actors; keep it an isolated audit tool to avoid it |
-| 2 | Measure prefilter false negatives: replay a sample of prefilter-rejected candidates offline and record the rate. | Our own documented gap | Calibrate the prefilter without trusting Cribado PnL | No (analysis/CLI outside the hashed surface) |
+| 2 | **Implemented**: measure prefilter false negatives by replaying a sample of prefilter-rejected candidates offline and recording the rate; see [guide](PREFILTER_FALSE_NEGATIVES.md). | Our own documented gap | Calibrate the prefilter without trusting Cribado PnL | No (analysis/CLI outside the hashed surface) |
 | 3 | Register every experiment with a reproducible identity (prompt/model, YAML, data window, filters, artifacts) and allow cross-run comparison. | Qlib Recorder | Auditability; explain why results changed | No |
 | 4 | Show a "search risk" card per candidate: number of trials, OOS coverage, DSR/PBO/WFO status, sample warnings. | Jesse; our Paso 6 | Operator does not mistake a shortlist for robust evidence | No |
 | 5 | Cross-run deduplication by semantic YAML/thesis fingerprint, exposing similarity and the reason. | AlphaAgent-Quant | Less LLM/backtest spend on cosmetic variants | No (generator only) |
