@@ -929,10 +929,11 @@ de nuevo sobre números fieles.
   usa el mismo flujo (`frontend/src/utils/freshReplayValidation.ts`) e informa el
   veredicto. El flujo espera hasta 24 h (antes cortaba a los ~6 minutos).
 - **Limitaciones conocidas:** el Replay lanzado desde la UI usa slippage 0,01% y fees
-  0,055% fijos, no los del run; el estado del Replay vive en memoria del backend, así
-  que un reinicio del backend o recargar la página durante el Replay obliga a
-  relanzarlo; los candidatos de la lista corta del milestone aún no exponen esta
-  acción desde el panel superior, solo desde la tabla de iteraciones.
+  0,055% fijos, no los del run. El seguimiento de un Replay asociado sobrevive a
+  recargar la página y a reiniciar el backend (tracking persistido; ver
+  `docs/GENERATOR_REPLAY_RECOVERY.md`); un Replay interrumpido por un reinicio no se
+  relanza solo y exige confirmación explícita. Los candidatos de la lista corta del
+  milestone usan la acción **Detalle** de la tabla.
 - **Piso económico interno:** `backend/generator/screening_gates.py` también
   implementa un piso opcional (PF/DD con muestra mínima), apagado y sin cablear; el
   prefiltro de arriba usa los filtros del operador, no ese piso.
@@ -1376,7 +1377,7 @@ cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
 - LLM requests store `fitness_targets.min_avg_pnl_enabled`; AUTO requests store `min_avg_trade_pnl_enabled`. Explicit `false` skips only that filter in Cribado and full-Replay approval. Omitted fields preserve legacy behavior (enabled). Other filters, including PF/DD, still apply.
 - Web stagnation defaults to `100` (off). It counts equity observations without a new high, including partial-close snapshots; it does not measure elapsed time.
 - Before launching full Replay, the web calls `GET /api/generator/strategies/{id}/replay-approval-preflight`. Missing date windows or operator filters refuse the launch before paying for Replay. The final promotion endpoint still validates immutable run evidence; preflight grants no approval.
-- LLM Replay progress/verdict survives tab and iteration changes for this page lifetime, with in-flight deduplication by strategy ID. Reload/restart recovery is still not implemented. AUTO persistence/deduplication and persistent verdict display remain follow-up work.
+- LLM Replay progress/verdict survives tab and iteration changes, page reloads (browser-persisted association, verified against the server before resuming) and backend restarts (persisted tracking, see `docs/GENERATOR_REPLAY_RECOVERY.md`), with backend-owned deduplication of identical associated launches. AUTO persistence of the verdict display remains follow-up work.
 
 ### Launch preflight and activity controls
 
