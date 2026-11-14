@@ -181,6 +181,32 @@ def test_audit_runner_receives_clipped_inputs_without_mutating_sources(synthetic
         assert path.read_bytes() == before[path]
 
 
+def test_audit_only_copies_requested_days(synthetic_audit_inputs):
+    base, source, paths, strategy = synthetic_audit_inputs
+    for path in paths:
+        for day in ('2025-12-31', '2026-01-02'):
+            (path.parent / f'{day}.parquet').write_bytes(b'not parquet')
+    seen = []
+    def runner(strategy, start, end, data_dir, output):
+        seen.append(sorted(p.name for p in (data_dir / 'btcusdt/aggTrades').iterdir()))
+        _write_observations(output, [])
+    report = audit(strategy, '2026-01-01', '2026-01-01', source, 2, runner=runner)
+    assert report['status'] == 'clean'
+    assert seen == [['2026-01-01.parquet']] * 3
+
+
+@pytest.mark.parametrize('directory', ['data', 'results'])
+def test_cli_forbids_repository_output_before_work(directory, tmp_path, monkeypatch, capsys):
+    strategy = tmp_path / 's.yaml'; strategy.write_text('name: s')
+    data = tmp_path / 'external'; data.mkdir()
+    output = cli.ROOT / directory / 'forbidden-audit-test.json'
+    monkeypatch.setattr(cli, 'audit', lambda *a, **k: pytest.fail('must not run'))
+    args = ['--yaml', str(strategy), '--from', '2026-01-01', '--to', '2026-01-01',
+            '--data-dir', str(data), '--output', str(output)]
+    assert cli.main(args) == 2
+    assert 'output' in capsys.readouterr().err
+
+
 def test_cli_validation_and_exit_codes(monkeypatch, capsys):
     with TemporaryDirectory() as temp:
         root = Path(temp)

@@ -33,7 +33,7 @@ def runner(candidate):
     good = candidate['strategy_id'] in (1, 5)
     return {'metrics': {'total_trades': 2, 'profit_factor': 2 if good else .5,
             'max_drawdown_pct': 1, 'win_rate': 50, 'max_consecutive_losses': 1,
-            'avg_trade': 1}, 'equity_curve': [{'equity': 1000}, {'equity': 1001}],
+            'avg_trade': 1, 'days_requested': 3, 'days_covered': 3, 'days_missing': []}, 'equity_curve': [{'equity': 1000}, {'equity': 1001}],
             'trades': [], 'nautilus_run_id': 'replay'}
 
 
@@ -95,6 +95,40 @@ def test_subprocess_replay_contract(monkeypatch, tmp_path):
     assert cmd[cmd.index('--to') + 1] == '2026-01-03'
     assert cmd[cmd.index('--fees-pct') + 1] == '0.04'
     assert cmd[cmd.index('--capital') + 1] == '1000'
+
+
+def test_partial_replay_is_skipped(tmp_path):
+    from backend_nautilus.analysis.prefilter_false_negatives import measure
+    db = tmp_path / 'g.db'
+    database(db)
+    def partial(candidate):
+        result = runner(candidate)
+        if candidate['strategy_id'] == 1:
+            result['metrics'].update(days_covered=1, days_missing=['2026-01-02', '2026-01-03'])
+        return result
+    report = measure(db, 20, 42, partial)
+    assert report['sample_size'] == 2
+    assert report['false_negatives'] == 1
+    assert any(item['strategy_id'] == 1 and 'coverage' in item['reason'] for item in report['skipped'])
+
+
+def test_subprocess_strips_fresh_environment(monkeypatch, tmp_path):
+    from backend_nautilus.analysis.prefilter_false_negatives import replay_subprocess
+    monkeypatch.setenv('RTB_FRESH_ARTIFACT_DIR', str(tmp_path / 'external'))
+    monkeypatch.setenv('RTB_FRESH_GENERATION_ID', 'generation')
+    def fake(command, **kwargs):
+        assert 'RTB_FRESH_ARTIFACT_DIR' not in kwargs['env']
+        assert 'RTB_FRESH_GENERATION_ID' not in kwargs['env']
+        out = Path(command[command.index('--output') + 1]); out.mkdir()
+        for name, value in [('metrics.json', {}), ('equity.json', []), ('trades.json', [])]:
+            (out / name).write_text(json.dumps(value))
+        return subprocess.CompletedProcess(command, 0, '', '')
+    monkeypatch.setattr(subprocess, 'run', fake)
+    replay_subprocess({'run_id': 'r', 'strategy_id': 1, 'yaml_content': 'name: x',
+        'window': {'date_from': '2026-01-01', 'date_to': '2026-01-03'},
+        'economics': {'initial_capital': 1000, 'leverage': 5, 'fees_pct': .04,
+                      'maker_fees_pct': .02, 'slippage_pct': .01}}, tmp_path)
+    assert not (tmp_path / 'external').exists()
 
 
 def test_cli_help_and_bad_input(tmp_path):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import shutil
 import sqlite3
@@ -108,6 +109,11 @@ def measure(db, sample, seed, runner, runs=None):
                 raise ValueError('missing operator filters')
             item.update(window={'date_from': start, 'date_to': end}, economics={**economics, 'initial_capital': capital, 'leverage': leverage}, economics_defaults=defaults)
             result = runner({**item, 'yaml_content': content})
+            metrics = result['metrics']
+            expected = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+            if (metrics.get('days_requested') != expected or metrics.get('days_covered') != expected
+                    or metrics.get('days_missing') != []):
+                raise ValueError('incomplete or unavailable Replay coverage')
             verdict = replay_approval(result['metrics'], result['equity_curve'], result.get('trades'), filters, start, end, result['nautilus_run_id'])
             item['replay_verdict'] = verdict
             candidates.append(item)
@@ -135,7 +141,10 @@ def replay_subprocess(candidate, data_dir):
                    '--fees-pct', str(econ['fees_pct']), '--maker-fees-pct', str(econ['maker_fees_pct']),
                    '--slippage-pct', str(econ['slippage_pct']), '--data-dir', str(Path(data_dir).resolve()),
                    '--execution-mode', 'nautilus_trade_fill', '--output', str(output)]
-        proc = subprocess.run(command, cwd=base, capture_output=True, text=True)
+        env = os.environ.copy()
+        env.pop('RTB_FRESH_ARTIFACT_DIR', None)
+        env.pop('RTB_FRESH_GENERATION_ID', None)
+        proc = subprocess.run(command, cwd=base, capture_output=True, text=True, env=env)
         if proc.returncode:
             raise ValueError(f'Replay failed (exit {proc.returncode}): {proc.stderr[-1000:]}')
         def load(name):

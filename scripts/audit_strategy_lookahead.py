@@ -24,13 +24,17 @@ def main(argv=None) -> int:
     parser.add_argument('--to', dest='end', required=True, help='Last UTC date, inclusive, YYYY-MM-DD')
     parser.add_argument('--data-dir', type=Path, required=True, help='Historical data root')
     parser.add_argument('--cutoffs', type=int, default=3, help='Number of deterministic cutoffs (default: 3)')
-    parser.add_argument('--output', type=Path, required=True, help='JSON report path outside the input data directory')
+    parser.add_argument('--output', type=Path, required=True, help='JSON report path outside input data and repository data/results' )
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code)
     error_output = None
     try:
+        output = args.output.resolve()
+        if any(output == root or root in output.parents for root in
+               ((ROOT / 'data').resolve(), (ROOT / 'results').resolve())):
+            raise ValueError('output must be outside repository data/results')
         if args.cutoffs < 1 or date.fromisoformat(args.end) < date.fromisoformat(args.start):
             raise ValueError('invalid date window or cutoff count')
         if args.strategy:

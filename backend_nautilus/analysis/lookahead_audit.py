@@ -34,7 +34,7 @@ def compare_entries(
     return None
 
 
-def clip_inputs(source: Path, destination: Path, cutoff: int | None) -> None:
+def clip_inputs(source: Path, destination: Path, cutoff: int | None, *, start: date | None = None, end: date | None = None) -> None:
     """Copy supported Replay feeds into an isolated directory, clipping at T in UTC ms."""
     import pandas as pd
 
@@ -57,6 +57,14 @@ def clip_inputs(source: Path, destination: Path, cutoff: int | None) -> None:
         for path in sorted(feed.iterdir()):
             if path.is_symlink() or not path.is_file() or path.suffix != '.parquet':
                 raise ValueError(f'unsupported input: {path}')
+            try:
+                day = date.fromisoformat(path.stem)
+                if day.isoformat() != path.stem:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f'unsupported input: {path}') from None
+            if (start is not None and day < start) or (end is not None and day > end):
+                continue
             target = destination / 'btcusdt' / feed.name / path.name
             target.parent.mkdir(parents=True, exist_ok=True)
             if cutoff is None:
@@ -69,8 +77,8 @@ def clip_inputs(source: Path, destination: Path, cutoff: int | None) -> None:
             mask = frame[column] < cutoff
             if feed.name == 'klines_1m':
                 # A candle opening before T may contain prices from after T.
-                end = frame['close_time'] if 'close_time' in frame else frame[column] + 59_999
-                mask &= end < cutoff
+                candle_end = frame['close_time'] if 'close_time' in frame else frame[column] + 59_999
+                mask &= candle_end < cutoff
             frame.loc[mask].to_parquet(target, index=False)
 
 
@@ -139,13 +147,13 @@ def audit(strategy: Path, start: str, end: str, data_dir: Path, cutoffs: int, *,
     runner = runner or run_replay
     with tempfile.TemporaryDirectory(prefix='lookahead-audit-') as tmp:
         root = Path(tmp)
-        clip_inputs(data_dir, root / 'baseline-data', None)
+        clip_inputs(data_dir, root / 'baseline-data', None, start=first, end=last)
         runner(strategy, start, end, root / 'baseline-data', root / 'baseline-output')
         baseline = _signals(root / 'baseline-output')
         divergences = []
         for index, cutoff in enumerate(points):
             clipped, output = root / f'data-{index}', root / f'output-{index}'
-            clip_inputs(data_dir, clipped, cutoff)
+            clip_inputs(data_dir, clipped, cutoff, start=first, end=last)
             cutoff_day = datetime.fromtimestamp((cutoff - 1) / 1000, timezone.utc).date().isoformat()
             runner(strategy, start, cutoff_day, clipped, output)
             difference = compare_entries(baseline, _signals(output), cutoff)
