@@ -1,5 +1,7 @@
 # Campaign pipeline: current intake safety
 
+The library-only Python intake `campaign.library.import_strategy_version` accepts a caller-supplied logical strategy identity, exact YAML bytes and their SHA-256. The content hash identifies an immutable version: exact duplicates under the same identity reuse it, while the same bytes under another identity are refused. Changed bytes can form another version under the same identity; no name-based or semantic deduplication is attempted. `CampaignStore` lists identities and version metadata and retrieves hash-checked original bytes. These records confer no approval or financial evidence. Configuration and evaluation links remain pending (W4b); the current entry cadence remains 5m, not 15m/1h, regardless of a strategy's timeframe fields.
+
 Smoke and Cribado reject boolean, missing or non-integer `total_trades` as technical errors, not financial failures. Reports recheck the linked artifact bytes and activity count; Cribado also checks its minted YAML binding and the recorded result class and signal flag. Missing or inconsistent evidence prevents the report from rendering. Existing zero-count behavior and Replay thresholds remain unchanged.
 
 The revised Campaign coordinator projects parameters from the same staged YAML bytes whose hash it verifies; its existing candidate-specific owner checkpoint continues to bind parameters, YAML, semantic, economics and window hashes. This is not financial approval. The legacy multi-candidate bundle repair is deferred.

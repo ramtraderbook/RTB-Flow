@@ -1,4 +1,4 @@
-"""DDL unica para las 5 tablas de la capa de gobierno de campanas (design.md D-6).
+"""DDL unica para las tablas de la capa de gobierno de campanas (design.md D-6).
 
 Fuente unica de verdad: tanto `backend/storage/database.py::_create_tables`
 (aiosqlite) como `CampaignStore.ensure_schema()` (`store.py`, sqlite3
@@ -88,6 +88,14 @@ CREATE TABLE IF NOT EXISTS campaign_oos_looks (
 );
 """
 
+CREATE_CAMPAIGN_STRATEGY_VERSIONS = """
+CREATE TABLE IF NOT EXISTS campaign_strategy_versions (
+    version_id TEXT PRIMARY KEY,
+    strategy_id TEXT NOT NULL,
+    yaml_bytes BLOB NOT NULL
+);
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
@@ -97,6 +105,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_TRANSITIONS,
     CREATE_CAMPAIGN_GATE_RESULTS,
     CREATE_CAMPAIGN_OOS_LOOKS,
+    CREATE_CAMPAIGN_STRATEGY_VERSIONS,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).

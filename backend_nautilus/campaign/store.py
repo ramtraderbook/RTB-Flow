@@ -27,6 +27,7 @@ caller (spec `campaign-state-machine` "No Clock, No Random Source").
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from types import TracebackType
 
@@ -108,7 +109,7 @@ class CampaignStore:
         self.close()
 
     def ensure_schema(self) -> None:
-        """Crea las 5 tablas (si faltan) + reconcilia columnas aditivas.
+        """Crea las tablas compartidas (si faltan) + reconcilia columnas aditivas.
 
         Idempotente: correrlo dos veces es un no-op (`CREATE TABLE IF NOT
         EXISTS` + `ALTER TABLE ADD COLUMN` solo si la columna falta).
@@ -144,6 +145,63 @@ class CampaignStore:
                     if "duplicate column" not in str(exc).lower():
                         raise
                     continue
+
+    def _import_strategy_version(self, strategy_id: str, yaml_bytes: bytes, version_id: str) -> str:
+        """Persist verified bytes atomically; content belongs to one identity."""
+        if (not isinstance(strategy_id, str) or not strategy_id.strip()
+                or strategy_id != strategy_id.strip() or not isinstance(yaml_bytes, bytes)
+                or hashlib.sha256(yaml_bytes).hexdigest() != version_id):
+            raise ValueError("invalid strategy identity or YAML hash")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if _is_busy_error(exc):
+                raise StoreBusyError("timeout importing strategy version") from exc
+            raise
+        try:
+            existing = self._conn.execute(
+                "SELECT strategy_id, yaml_bytes FROM campaign_strategy_versions WHERE version_id = ?",
+                (version_id,),
+            ).fetchone()
+            if existing is not None:
+                if existing["strategy_id"] != strategy_id or existing["yaml_bytes"] != yaml_bytes:
+                    raise ValueError("strategy identity conflict or corrupt YAML")
+            else:
+                self._conn.execute(
+                    "INSERT INTO campaign_strategy_versions (version_id, strategy_id, yaml_bytes) VALUES (?, ?, ?)",
+                    (version_id, strategy_id, yaml_bytes),
+                )
+            self._conn.execute("COMMIT;")
+            return version_id
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError("error importing strategy version") from exc
+            raise
+
+    def list_strategies(self) -> list[str]:
+        return [row[0] for row in self._conn.execute(
+            "SELECT strategy_id FROM campaign_strategy_versions GROUP BY strategy_id ORDER BY MIN(rowid)"
+        )]
+
+    def list_strategy_versions(self, strategy_id: str) -> list[dict]:
+        return [dict(row) for row in self._conn.execute(
+            "SELECT strategy_id, version_id FROM campaign_strategy_versions WHERE strategy_id = ? ORDER BY rowid",
+            (strategy_id,),
+        )]
+
+    def get_strategy_version(self, version_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT strategy_id, version_id, yaml_bytes FROM campaign_strategy_versions WHERE version_id = ?",
+            (version_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        data = result["yaml_bytes"]
+        if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != result["version_id"]:
+            raise ValueError("corrupt strategy YAML")
+        return result
 
     def compare_and_swap_transition(
         self,
