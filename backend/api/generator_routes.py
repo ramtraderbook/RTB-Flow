@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 import yaml
 
 from backend.signals.semantic_validator import (
@@ -450,6 +450,7 @@ class LLMRunBody(_StrictLLMBody):
     designer: LLMDesignerConfigBody = Field(default_factory=LLMDesignerConfigBody)
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
     strategy_request: StrategyRequest | None = None
+    _legacy_request: StrategyRequest | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -473,6 +474,7 @@ class LLMRunBody(_StrictLLMBody):
     def _normalize_request_mode(self) -> "LLMRunBody":
         request = self.strategy_request
         if request is not None and request.execution_constraints.backtest_mode == "fast":
+            self._legacy_request = request
             constraints = request.execution_constraints.model_copy(update={"backtest_mode": "precise"})
             self.strategy_request = request.model_copy(update={"execution_constraints": constraints})
         return self
@@ -2601,9 +2603,13 @@ async def _start_llm_run_locked(
     from backend.generator.storage import StrategyIntentConflictError
     storage = _get_storage()
     supplied_request = getattr(body, "strategy_request", None)
+    legacy_request = getattr(body, "_legacy_request", None)
     if supplied_request is not None:
         try:
-            prior = await storage.find_idempotent_request(supplied_request)
+            if legacy_request is None:
+                prior = await storage.find_idempotent_request(supplied_request)
+            else:
+                prior = await storage.find_idempotent_request(supplied_request, legacy_request=legacy_request)
         except StrategyIntentConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
@@ -2649,6 +2655,11 @@ async def _start_llm_run_locked(
     intent = None
     request = supplied_request
     if screening_milestone:
+        # Reject retired modes before the request assembler's stricter Literal
+        # validation, using the same response as ordinary LLM admission.
+        errors = run_config.validate()
+        if errors:
+            raise HTTPException(status_code=400, detail="; ".join(errors))
         from backend.generator.request_assembler import assemble_strategy_request
 
         request = assemble_strategy_request(
@@ -2773,8 +2784,27 @@ async def _start_llm_run_locked(
                 if screening_milestone
                 else storage.admit_request_aware_llm_run
             )
+            admission_kwargs = {}
+            if legacy_request is not None and prior is not None:
+                # The historical mode also selected a different catalog.
+                from copy import deepcopy
+                legacy_config = deepcopy(run_config)
+                legacy_config.backtest_mode = "fast"
+                legacy_catalog = build_allowed_catalog_from_registry(
+                    registry=getattr(engine, "_indicator_registry", None),
+                    modules=list(legacy_config.indicator_filters.get("modules", ["orderflow", "general"])),
+                    backtest_mode="fast", use_nautilus=body.use_nautilus,
+                )
+                legacy_config.catalog_snapshot["allowed_catalog"] = {
+                    mod: [{key: ind[key] for key in ("name", "module", "type", "description")}
+                          for ind in indicators]
+                    for mod, indicators in legacy_catalog.items()
+                }
+                legacy_config.catalog_snapshot["backtest_mode"] = "fast"
+                admission_kwargs = {"legacy_request": legacy_request, "legacy_run_config": legacy_config}
             admitted_run_id, request_id, created = await admission(
-                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus}
+                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+                **admission_kwargs,
             )
             if not created:
                 existing = await storage.get_llm_run_config(admitted_run_id)

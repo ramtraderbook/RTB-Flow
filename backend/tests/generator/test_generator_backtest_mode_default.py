@@ -2,6 +2,7 @@
 import asyncio
 import json
 from unittest.mock import MagicMock
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -118,6 +119,67 @@ async def test_structured_fast_and_precise_have_same_identity(context):
     assert second.json()['request_id'] == first.json()['request_id']
     assert second.json()['idempotent_replay'] is True
     assert (await storage.get_llm_run_config(first.json()['run_id'])).backtest_mode == 'precise'
+
+
+def _historical_request():
+    return {'original_instruction': 'order flow', 'strategy_brief': 'order flow',
+        'direction': 'LONG', 'allowed_modules': ['general'], 'trigger_timeframes': ['5m'],
+        'context_timeframes': ['4h'], 'date_window': {'date_from': '2026-01-01', 'date_to': '2026-01-10'},
+        'economics': {'initial_capital': 1000, 'leverage': 1, 'slippage_pct': 0.01,
+                      'taker_fee': 0.00055, 'maker_fee': 0.0002},
+        'execution_constraints': {'backtest_mode': 'fast', 'max_iterations': 3, 'use_nautilus': True},
+        'mode': 'staged', 'ambiguities': ['operator decision'], 'idempotency_key': 'historical-fast'}
+
+
+@pytest.mark.asyncio
+async def test_q1_historical_fast_request_replays_without_rewrite(context):
+    client, storage, _, _ = context
+    request = _historical_request()
+    body = routes.LLMRunBody.model_validate({'strategy_request': request})
+    body.strategy_request = routes.StrategyRequest.model_validate_json(json.dumps(request))
+    first = await routes.start_llm_run(body)
+    db = Path(storage._db._path)
+    paths = [db, Path(str(db) + '-wal')]
+    before = [p.read_bytes() if p.exists() else None for p in paths]
+    replay = await client.post('llm/runs', json={'strategy_request': request})
+    assert replay.status_code == 200, replay.text
+    assert replay.json()['run_id'] == first['run_id']
+    assert replay.json()['request_id'] == first['request_id']
+    assert replay.json()['idempotent_replay'] is True
+    assert (await storage.get_llm_run_config(first['run_id'])).backtest_mode == 'fast'
+    assert [p.read_bytes() if p.exists() else None for p in paths] == before
+    request['strategy_brief'] = 'different order flow'
+    request['original_instruction'] = 'different order flow'
+    changed = await client.post('llm/runs', json={'strategy_request': request})
+    assert changed.status_code == 409
+    assert [p.read_bytes() if p.exists() else None for p in paths] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['fast', None])
+async def test_q1_milestone_uses_precise_catalog(context, monkeypatch, mode):
+    client, storage, _, catalog = context
+    monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
+    response = await client.post('llm/milestones', json={'strategy_brief': 'Trade order flow',
+        'run_config': {'indicator_filters': {'modules': ['orderflow']},
+                       **({} if mode is None else {'backtest_mode': mode})}})
+    assert response.status_code == 200, response.text
+    assert catalog.call_args.kwargs['backtest_mode'] == 'precise'
+    run = await storage.get_llm_run_config(response.json()['run_id'])
+    assert run.backtest_mode == 'precise'
+    assert run.catalog_snapshot['backtest_mode'] == 'precise'
+
+
+@pytest.mark.asyncio
+async def test_q1_milestone_full_matches_llm_rejection(context, monkeypatch):
+    client, _, _, _ = context
+    monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
+    payload = {'strategy_brief': 'order flow', 'run_config': {
+        'backtest_mode': 'full', 'indicator_filters': {'modules': ['general']}}}
+    llm = await client.post('llm/runs', json=payload)
+    milestone = await client.post('llm/milestones', json=payload)
+    assert milestone.status_code == llm.status_code == 400
+    assert milestone.json() == llm.json()
 
 
 @pytest.mark.asyncio

@@ -1084,11 +1084,14 @@ class GeneratorStorage:
         runtime_config: dict[str, Any],
         *,
         create_milestone: bool = False,
+        legacy_request: "StrategyRequest | None" = None,
+        legacy_run_config: "LLMRunConfig | None" = None,
     ) -> tuple[str, str, bool]:
         """Atomically persist a complete run and its immutable human intent."""
         async with self._request_admission_lock:
             return await self._admit_request_aware_llm_run_locked(
-                run_config, intent, runtime_config, create_milestone=create_milestone
+                run_config, intent, runtime_config, create_milestone=create_milestone,
+                legacy_request=legacy_request, legacy_run_config=legacy_run_config,
             )
 
     async def _admit_request_aware_llm_run_locked(
@@ -1098,6 +1101,8 @@ class GeneratorStorage:
         runtime_config: dict[str, Any],
         *,
         create_milestone: bool = False,
+        legacy_request: "StrategyRequest | None" = None,
+        legacy_run_config: "LLMRunConfig | None" = None,
     ) -> tuple[str, str, bool]:
         from backend.generator.strategy_intent import canonical_json, request_payload_sha256
 
@@ -1131,11 +1136,27 @@ class GeneratorStorage:
         ) as cur:
             existing = await cur.fetchone()
         if existing:
+            stored_admission = json.loads(existing[3]).get("admission_sha256")
+            if existing[2] != request_hash and legacy_request is not None and legacy_run_config is not None:
+                legacy_hash = request_payload_sha256(legacy_request)
+                legacy_stable = legacy_run_config.to_db_dict()
+                legacy_stable.update(runtime_config)
+                for field in (
+                    "run_id", "request_id", "status", "created_at", "updated_at",
+                    "best_fitness", "passed_count", "failed_count",
+                ):
+                    legacy_stable.pop(field, None)
+                legacy_admission = hashlib.sha256(json.dumps(
+                    {"request": legacy_hash, "executable_config": legacy_stable},
+                    sort_keys=True, separators=(",", ":"), default=str,
+                ).encode()).hexdigest()
+                if existing[2] == legacy_hash and stored_admission == legacy_admission:
+                    return str(existing[0]), str(existing[1]), False
             if existing[2] != request_hash:
                 raise StrategyIntentConflictError(
                     "idempotency_key is already bound to a different StrategyRequest"
                 )
-            if json.loads(existing[3]).get("admission_sha256") != admission_hash:
+            if stored_admission != admission_hash:
                 raise StrategyIntentConflictError(
                     "idempotency_key is already bound to different executable configuration"
                 )
@@ -2090,7 +2111,7 @@ class GeneratorStorage:
         return cursor.rowcount == 1
 
     async def find_idempotent_request(
-        self, request: "StrategyRequest"
+        self, request: "StrategyRequest", *, legacy_request: "StrategyRequest | None" = None
     ) -> tuple[str, str] | None:
         """Return an exact prior identity or reject key reuse with new semantics."""
         from backend.generator.strategy_intent import request_payload_sha256
@@ -2105,7 +2126,8 @@ class GeneratorStorage:
             row = await cur.fetchone()
         if not row:
             return None
-        if row[2] != request_payload_sha256(request):
+        if (row[2] != request_payload_sha256(request)
+                and (legacy_request is None or row[2] != request_payload_sha256(legacy_request))):
             raise StrategyIntentConflictError(
                 "idempotency_key is already bound to a different StrategyRequest"
             )
