@@ -30,7 +30,10 @@ def build_experiment(run: dict, strategies: list[dict], iterations: list[dict], 
     designer = _object(config.get('designer'))
     targets = _object(config.get('fitness_targets'))
     from backend.generator.replay_approval import FILTER_NAMES
-    filters = {key: _value(config.get(key)) for key in FILTER_NAMES}
+    switch_names = {'min_avg_trade_pnl_enabled'} | {
+        key for key in config if key.endswith('_enabled')
+    }
+    filters = {key: _value(config.get(key)) for key in (*FILTER_NAMES, *sorted(switch_names))}
     filters['fitness_targets'] = {key: _value(value) for key, value in targets.items()} if targets else UNKNOWN
     outcomes = Counter(_value(item.get('outcome')) for item in iterations)
     candidates = []

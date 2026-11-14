@@ -1462,9 +1462,10 @@ class GeneratorStorage:
                     if not isinstance(text, str):
                         continue
                     key = hashlib.sha256(text.encode('utf-8')).hexdigest()
+                    compatible = current is not None and contexts.get(prior_run) == current
                     if key not in cache:
                         try:
-                            cache[key] = (canonical_yaml_sha256(text), thesis_fingerprint(text))
+                            cache[key] = (None, thesis_fingerprint(text))
                         except (ValueError, TypeError, AttributeError, yaml.YAMLError):
                             cache[key] = None
                         if len(cache) > CROSS_RUN_IDENTITY_CACHE_LIMIT:
@@ -1475,7 +1476,14 @@ class GeneratorStorage:
                     if entry is None:
                         continue
                     prior_identity, prior_thesis = entry
-                    if current is not None and contexts.get(prior_run) == current and prior_identity == identity:
+                    if compatible and prior_identity is None:
+                        try:
+                            prior_identity = canonical_yaml_sha256(text)
+                            cache[key] = (prior_identity, prior_thesis)
+                        except (ValueError, TypeError, AttributeError, yaml.YAMLError):
+                            cache[key] = None
+                            continue
+                    if compatible and prior_identity == identity:
                         return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}, note
                     if note is None and prior_thesis == thesis:
                         note = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
@@ -2675,6 +2683,12 @@ class GeneratorStorage:
                             pass
                 breakdown = d.get('fitness_breakdown_json')
                 d['cross_run_note'] = breakdown.get('cross_run_note') if isinstance(breakdown, dict) else None
+                if d.get('rejection_layer') == 'same_thesis':
+                    details = d.get('rejection_details')
+                    if not d['cross_run_note']:
+                        d['cross_run_note'] = details.get('summary') if isinstance(details, dict) else details
+                    d['rejection_layer'] = None
+                    d['rejection_details'] = None
                 results.append(d)
             return results
 

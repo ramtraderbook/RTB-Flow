@@ -388,6 +388,9 @@ async def test_lookup_evicts_and_hashes_rows_off_event_loop(tmp_path, monkeypatc
     try:
         store = GeneratorStorage(db)
         await store.initialize()
+        cfg = dict(strategy_brief='test', date_from='2026-01-01', date_to='2026-01-10', indicator_filters={'modules': ['general']})
+        await store.save_llm_run(LLMRunConfig(run_id='prior', **cfg))
+        await store.save_llm_run(LLMRunConfig(run_id='current', **cfg))
         texts = [f'name: item{i}\ndirection: LONG\n' for i in range(3)]
         for i, text in enumerate(texts):
             await store.save_llm_iteration(run_id='prior', iteration_number=i+1, strategy_yaml='', yaml_content=text,

@@ -55,7 +55,7 @@ def build_rejection_funnel(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             unclassified += 1
             continue
         outcomes[outcome] += 1
-        if row.get('rejection_layer'):
+        if row.get('rejection_layer') and row['rejection_layer'] != 'same_thesis':
             layers[str(row['rejection_layer'])] += 1
         if outcome == 'fail_fitness':
             rule = _screening_rule(row)
