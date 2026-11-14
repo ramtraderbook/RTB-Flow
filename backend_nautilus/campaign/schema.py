@@ -96,6 +96,14 @@ CREATE TABLE IF NOT EXISTS campaign_strategy_versions (
 );
 """
 
+CREATE_CAMPAIGN_STRATEGY_CONFIGS = """
+CREATE TABLE IF NOT EXISTS campaign_strategy_configs (
+    config_id TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL,
+    brief_json TEXT NOT NULL
+);
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
@@ -106,6 +114,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_GATE_RESULTS,
     CREATE_CAMPAIGN_OOS_LOOKS,
     CREATE_CAMPAIGN_STRATEGY_VERSIONS,
+    CREATE_CAMPAIGN_STRATEGY_CONFIGS,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).

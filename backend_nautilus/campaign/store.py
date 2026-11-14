@@ -179,6 +179,48 @@ class CampaignStore:
                 raise StoreBusyError("error importing strategy version") from exc
             raise
 
+    def _register_strategy_config(self, config_id: str, version_id: str, brief_json: str) -> str:
+        """Inserta el request una sola vez bajo lock, o revierte sin cambios."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if _is_busy_error(exc):
+                raise StoreBusyError("timeout registrando configuracion") from exc
+            raise
+        try:
+            if self.get_strategy_version(version_id) is None:
+                raise ValueError("strategy version not found")
+            row = self._conn.execute(
+                "SELECT version_id, brief_json FROM campaign_strategy_configs WHERE config_id = ?",
+                (config_id,),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO campaign_strategy_configs (config_id, version_id, brief_json) VALUES (?, ?, ?)",
+                    (config_id, version_id, brief_json),
+                )
+            elif row["version_id"] != version_id or row["brief_json"] != brief_json:
+                raise ValueError("corrupt strategy configuration")
+            self._conn.execute("COMMIT;")
+            return config_id
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError("error registrando configuracion") from exc
+            raise
+
+    def _get_strategy_config(self, config_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT config_id, version_id, brief_json FROM campaign_strategy_configs WHERE config_id = ?",
+            (config_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def _list_strategy_configs(self) -> list[dict]:
+        return [dict(row) for row in self._conn.execute(
+            "SELECT config_id, version_id, brief_json FROM campaign_strategy_configs ORDER BY rowid"
+        )]
+
     def list_strategies(self) -> list[str]:
         return [row[0] for row in self._conn.execute(
             "SELECT strategy_id FROM campaign_strategy_versions GROUP BY strategy_id ORDER BY MIN(rowid)"
