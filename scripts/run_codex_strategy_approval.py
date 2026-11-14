@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from backend_nautilus.approval.bridge import validate_staging_input
+from backend_nautilus.approval.contracts import UnsafeArtifact
 from backend_nautilus.approval.service import ApprovalService
 from backend_nautilus.approval.store import ApprovalStore
 
@@ -22,7 +24,7 @@ def parser() -> argparse.ArgumentParser:
     start = commands.add_parser("start")
     start.add_argument("--idempotency-key", required=True)
     start.add_argument("--candidate-id", required=True)
-    start.add_argument("--strategy-name", required=True)
+    start.add_argument("--strategy-name", required=True, help="single safe filename, without the .yaml extension")
     start.add_argument("--yaml-path", required=True)
     start.add_argument("--yaml-sha256", required=True)
     status = commands.add_parser("status")
@@ -38,10 +40,16 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "start":
+        yaml_bytes = Path(args.yaml_path).resolve().read_bytes()
+        try:
+            validate_staging_input(args.results_root, args.strategy_name, yaml_bytes, args.yaml_sha256)
+        except UnsafeArtifact as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     service = ApprovalService(ApprovalStore(args.db), args.results_root)
     if args.command == "start":
-        path = Path(args.yaml_path).resolve()
-        value = service.start(args.idempotency_key, args.candidate_id, args.strategy_name, path.read_bytes(), args.yaml_sha256)
+        value = service.start(args.idempotency_key, args.candidate_id, args.strategy_name, yaml_bytes, args.yaml_sha256)
     elif args.command == "approve":
         value = service.approve(args.operation_id, args.checkpoint_id, args.subject_sha256)
     else:

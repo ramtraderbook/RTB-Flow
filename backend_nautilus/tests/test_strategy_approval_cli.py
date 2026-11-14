@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
+import pytest
+
+from backend_nautilus.approval.contracts import UnsafeArtifact, sha256_bytes
+from backend_nautilus.approval.service import ApprovalService
 from backend_nautilus.approval.evidence_classifier import EvidenceClass
 from backend_nautilus.approval.store import ApprovalStore
 from backend_nautilus.approval.terminal_verdict import TerminalVerdict, TerminalVerdictStore
@@ -23,6 +32,168 @@ def _commit_terminal(db_path, *, verdict="PRODUCT_REJECTED", rejecting_gate_id="
         "bounded_demo", "bounded_stability_smoke", "run_wfo_nautilus.py", "none",
         False, EvidenceClass.PRODUCTIVE, 10,
     ))
+
+
+def _cli(tmp_path, *args):
+    script = Path(__file__).resolve().parents[2] / "scripts" / "run_codex_strategy_approval.py"
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "PATH") if key in os.environ}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path), PYTHONDONTWRITEBYTECODE="1")
+    return subprocess.run([sys.executable, "-B", str(script), "--db", str(tmp_path / "approval.db"),
+                           "--results-root", str(tmp_path / "staging"), *args],
+                          cwd=tmp_path, env=env, text=True, capture_output=True)
+
+
+def _start_args(source, name, digest, key="key"):
+    return ["start", "--idempotency-key", key, "--candidate-id", "candidate",
+            "--strategy-name", name, "--yaml-path", str(source), "--yaml-sha256", digest]
+
+
+def test_invalid_hash_rejected_before_service_and_cli_persist(tmp_path):
+    source = tmp_path / "source.yaml"
+    source.write_bytes(b"name: alpha\n")
+    result = _cli(tmp_path, *_start_args(source, "alpha", "0" * 64))
+    assert (result.returncode, result.stdout, result.stderr) == (2, "", "YAML hash does not match staged candidate\n")
+    assert not (tmp_path / "approval.db").exists()
+    assert not (tmp_path / "staging").exists()
+    store = ApprovalStore(tmp_path / "approval.db")
+    operation = store.start("existing", "candidate", "a" * 64)
+    store.record_receipt(operation.operation_id, "bridge", "b" * 64, {"ok": True})
+    receipts = store.receipts(operation.operation_id)
+    with pytest.raises(UnsafeArtifact, match="YAML hash does not match staged candidate"):
+        ApprovalService(store, tmp_path / "staging").start("bad", "candidate", "alpha", source.read_bytes(), "0" * 64)
+    result = _cli(tmp_path, *_start_args(source, "alpha", "0" * 64, "bad"))
+    assert (result.returncode, result.stdout, result.stderr) == (2, "", "YAML hash does not match staged candidate\n")
+    assert not (tmp_path / "staging").exists()
+    assert store.get(operation.operation_id) == operation
+    assert store.receipts(operation.operation_id) == receipts
+    assert store.start("bad", "different", "b" * 64).validated_candidate_id == "different"
+
+
+def test_subprocess_rejects_name_and_preserves_existing_public_state(tmp_path):
+    source = tmp_path / "source.yaml"
+    source.write_bytes(b"name: alpha\n")
+    digest = sha256_bytes(source.read_bytes())
+    outside = tmp_path / "escape.yaml"
+    outside.write_bytes(b"untouched")
+    fresh = _cli(tmp_path, *_start_args(source, "../escape", digest))
+    assert (fresh.returncode, fresh.stdout, fresh.stderr) == (2, "", "unsafe strategy artifact\n")
+    assert not (tmp_path / "approval.db").exists()
+    store = ApprovalStore(tmp_path / "approval.db")
+    operation = store.start("existing", "candidate", digest)
+    before = store.receipts(operation.operation_id)
+    rejected = _cli(tmp_path, *_start_args(source, "../escape", digest, "bad"))
+    assert (rejected.returncode, rejected.stdout, rejected.stderr) == (2, "", "unsafe strategy artifact\n")
+    assert outside.read_bytes() == b"untouched" and not (tmp_path / "staging").exists()
+    assert store.get(operation.operation_id) == operation and store.receipts(operation.operation_id) == before
+    assert store.start("bad", "different", "b" * 64).validated_candidate_id == "different"
+
+
+def test_subprocess_start_approve_status_resume_and_idempotency(tmp_path):
+    source = tmp_path / "source.yaml"
+    source.write_bytes(b"name: alpha\nparameters: {length: 14}\n")
+    args = _start_args(source, "alpha", sha256_bytes(source.read_bytes()))
+    first = _cli(tmp_path, *args)
+    assert (first.returncode, first.stderr) == (0, "")
+    response = json.loads(first.stdout)
+    assert response["status"] == "AWAITING_OWNER"
+    again = _cli(tmp_path, *args)
+    assert (again.returncode, again.stdout, again.stderr) == (0, first.stdout, "")
+    operation = response["operation_id"]
+    for command in ("status", "resume"):
+        result = _cli(tmp_path, command, "--operation-id", operation)
+        assert (result.returncode, result.stderr) == (0, "")
+        assert json.loads(result.stdout)["status"] == "AWAITING_OWNER"
+    checkpoint = response["checkpoint"]
+    approved = _cli(tmp_path, "approve", "--operation-id", operation, "--checkpoint-id", checkpoint["checkpoint_id"], "--subject-sha256", checkpoint["subject_sha256"])
+    assert (approved.returncode, approved.stderr) == (0, "")
+    assert json.loads(approved.stdout)["status"] == "READY"
+    assert (tmp_path / "staging" / "alpha.yaml").read_bytes() == source.read_bytes()
+    before = (tmp_path / "approval.db").read_bytes()
+    repeated = _cli(tmp_path, "approve", "--operation-id", operation, "--checkpoint-id", checkpoint["checkpoint_id"], "--subject-sha256", checkpoint["subject_sha256"])
+    assert (repeated.returncode, repeated.stdout, repeated.stderr) == (0, approved.stdout, "")
+    assert (tmp_path / "approval.db").read_bytes() == before
+
+
+@pytest.mark.parametrize("name,digest,error", [
+    (r"\\host\share\escape", None, "unsafe strategy artifact\n"),
+    (r"\\?\C:\escape", None, "unsafe strategy artifact\n"),
+    ("alpha", "0" * 64, "YAML hash does not match staged candidate\n"),
+])
+def test_rejected_subprocess_preserves_bytes_and_public_state(tmp_path, name, digest, error):
+    source = tmp_path / "source.yaml"
+    source.write_bytes(b"name: alpha\n")
+    good = sha256_bytes(source.read_bytes())
+    seeded = _cli(tmp_path, *_start_args(source, "alpha", good))
+    assert seeded.returncode == 0 and seeded.stderr == ""
+    value = json.loads(seeded.stdout)
+    store = ApprovalStore(tmp_path / "approval.db")
+    service = ApprovalService(store, tmp_path / "staging")
+    operation_id = value["operation_id"]
+    checkpoint_id = value["checkpoint"]["checkpoint_id"]
+
+    def public_state():
+        return service.status(operation_id), store.receipts(operation_id), store.checkpoint(checkpoint_id)
+
+    def file_hashes():
+        return {str(path.relative_to(tmp_path)): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in tmp_path.rglob("*") if path.is_file()}
+
+    before_public, before_bytes = public_state(), file_hashes()
+    rejected = _cli(tmp_path, *_start_args(source, name, digest or good, "rejected"))
+    assert (rejected.returncode, rejected.stdout, rejected.stderr) == (2, "", error)
+    assert public_state() == before_public
+    assert file_hashes() == before_bytes
+
+
+def test_start_rejects_traversal_without_creating_state(tmp_path, capsys):
+    yaml_path = tmp_path / "source.yaml"
+    yaml_path.write_bytes(b"name: alpha\n")
+    db = tmp_path / "approval.db"
+    root = tmp_path / "staging"
+    outside = tmp_path / "escape.yaml"
+    outside.write_bytes(b"untouched")
+    result = main(["--db", str(db), "--results-root", str(root), "start",
+                   "--idempotency-key", "key", "--candidate-id", "candidate",
+                   "--strategy-name", "../escape", "--yaml-path", str(yaml_path),
+                   "--yaml-sha256", sha256_bytes(yaml_path.read_bytes())])
+    captured = capsys.readouterr()
+    assert (result, captured.out, captured.err) == (2, "", "unsafe strategy artifact\n")
+    assert outside.read_bytes() == b"untouched"
+    assert not db.exists() and not root.exists()
+
+
+def test_rejection_preserves_existing_operation_and_service_state(tmp_path, capsys):
+    db = tmp_path / "approval.db"
+    store = ApprovalStore(db)
+    operation = store.start("existing", "candidate", "a" * 64)
+    before_bytes = db.read_bytes()
+    service = ApprovalService(store, tmp_path / "staging")
+    with pytest.raises(UnsafeArtifact):
+        service.start("new", "candidate", "../escape", b"name: alpha\n", sha256_bytes(b"name: alpha\n"))
+    yaml_path = tmp_path / "source.yaml"
+    yaml_path.write_bytes(b"name: alpha\n")
+    assert main(["--db", str(db), "--results-root", str(tmp_path / "staging"), "start",
+                 "--idempotency-key", "new", "--candidate-id", "candidate",
+                 "--strategy-name", "../escape", "--yaml-path", str(yaml_path),
+                 "--yaml-sha256", sha256_bytes(yaml_path.read_bytes())]) == 2
+    assert capsys.readouterr() == ("", "unsafe strategy artifact\n")
+    assert store.get(operation.operation_id) == operation
+    assert db.read_bytes() == before_bytes
+
+
+def test_start_valid_name_preserves_output(tmp_path, capsys):
+    yaml_path = tmp_path / "source.yaml"
+    yaml_path.write_bytes(b"name: alpha\nparameters: {length: 14}\n")
+    root = tmp_path / "staging"
+    assert main(["--db", str(tmp_path / "approval.db"), "--results-root", str(root), "start",
+                 "--idempotency-key", "key", "--candidate-id", "candidate",
+                 "--strategy-name", "alpha", "--yaml-path", str(yaml_path),
+                 "--yaml-sha256", sha256_bytes(yaml_path.read_bytes())]) == 0
+    captured = capsys.readouterr()
+    response = json.loads(captured.out)
+    assert captured.err == "" and response["status"] == "AWAITING_OWNER"
+    assert response["checkpoint"]["payload"]["parameters"] == {"length": 14}
+    assert (root / "alpha.yaml").read_bytes() == yaml_path.read_bytes()
 
 
 def test_terminal_resume_returns_committed_receipt_without_second_advance(tmp_path, capsys):
