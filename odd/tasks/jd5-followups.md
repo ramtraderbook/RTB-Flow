@@ -31,7 +31,7 @@ S11. JD-B-006 (generator_routes.py:1747): "_experiment_record calls strategy_sea
 - [x] T1 — S1-S4 — done: analysis tools (prefilter, lookahead). Route: gentle-ai-worker (parallel).
 - [x] T2 — S5-S9 — done: cross-run dedup context, accounting, annotation, badge. Route: gentle-ai-worker (parallel).
 - [x] T3 — S10-S11 — done: experiment registry filters and performance. Route: gentle-ai-worker (parallel).
-- [ ] T4 — S1-S11 — in_progress: integration, independent verification, review, delivery, live sync.
+- [x] T4 — S1-S11 — done (a9d8d1b published): integration, independent verification, review, delivery, live sync.
 
 ## Log
 
@@ -49,3 +49,5 @@ L6 (re-verify mwfslrog-4e-qar2 on clone 7644fc2): 716 executions PASS; S1-S6, S8
 L7 (native review review-85a0c0286fc4a48d on 754cb5c..38b277a: approved; advisory R1-001 update_run_stats rewrote the whole config_json from a snapshot, losing concurrent config changes). Fix: atomic json_set of $.iteration_stats only, guarded by json_valid/object. RED (concurrent key lost) -> GREEN; generator 688PASS.
 
 L8 (correction of L7): c76fbbd was committed with its new test still failing (the commit chain did not gate on the pytest exit; the test depended on get_run_config_dict being called, which the fix removes). Test fixed to take a stale snapshot before a concurrent config write; RED against 38b277a storage (1 failed) -> GREEN; generator suites 688PASS exit 0.
+
+L9: native review review-0b376676357bf50f (754cb5c..a9d8d1b, risk+resilience+reliability) approved with no advisories. Full python suites at a9d8d1b 4029 passed/1 skipped; frontend 1100 + tsc/lint at 7644fc2 (no frontend change since). Atomic fast-forward push 754cb5c..a9d8d1b to master and feature, confirmed by ls-remote; Desktop and orca master checkouts fast-forwarded to a9d8d1b; verification clone and scratch removed. Live backend picks it up on next restart (owner-triggered).
