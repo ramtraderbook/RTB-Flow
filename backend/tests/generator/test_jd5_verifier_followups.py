@@ -67,15 +67,15 @@ async def test_stats_flush_does_not_overwrite_concurrent_config_changes(tmp_path
             max_iterations=1, indicator_filters={"modules": ["general"]},
             catalog_snapshot={"allowed_catalog": {"general": []}}))
         real = storage.get_run_config_dict
+        stale = await real("r")  # snapshot taken before another writer changes the config
+        await db._conn.execute(
+            "UPDATE generator_runs SET config_json=json_set(config_json, '$.operator_note', 'kept') WHERE run_id=?",
+            ("r",))
 
-        async def stale_then_concurrent_write(run_id):
-            snapshot = await real(run_id)
-            await db._conn.execute(
-                "UPDATE generator_runs SET config_json=json_set(config_json, '$.operator_note', 'kept') WHERE run_id=?",
-                (run_id,))
-            return snapshot
+        async def stale_snapshot(run_id):
+            return dict(stale)
 
-        storage.get_run_config_dict = stale_then_concurrent_write
+        storage.get_run_config_dict = stale_snapshot
         await storage.update_run_stats("r", best_fitness=0.0, passed_count=0, failed_count=0)
         storage.get_run_config_dict = real
         config = await real("r")
