@@ -15,6 +15,8 @@ import re
 import shutil
 import tempfile
 
+import pytest
+
 # H4 — este archivo está FUERA de pytest.ini (testpaths=backend/tests), así
 # que NO hereda el conftest de aislamiento. Redirigimos los paths del
 # supervisor ANTES de que cualquier test lo importe, para que un logger/estado
@@ -25,6 +27,28 @@ if not os.environ.get("RTB_SUPERVISOR_LOGS_DIR"):
     _TEST_LOGS_DIR = tempfile.mkdtemp(prefix="rtb-test-logs-")
     os.environ["RTB_SUPERVISOR_LOGS_DIR"] = _TEST_LOGS_DIR
     atexit.register(shutil.rmtree, _TEST_LOGS_DIR, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _deny_live_system_access(monkeypatch):
+    """Tests must explicitly replace every external supervisor operation they use."""
+    from scripts import supervisor
+
+    def denied(*args, **kwargs):
+        raise AssertionError("live system touched")
+
+    for name in (
+        "_probe_port", "_netstat_pid_for_port", "_get", "_post",
+        "_pid_liveness", "_get_process_info", "_kill_pid", "_kill_port",
+        "_backend_identity_probe", "_request_cooperative_backend_stop",
+        "_start_uvicorn", "_start_frontend",
+    ):
+        monkeypatch.setattr(supervisor, name, denied)
+    monkeypatch.setattr(supervisor.requests, "get", denied)
+    monkeypatch.setattr(supervisor.requests, "post", denied)
+    monkeypatch.setattr(supervisor.socket, "create_connection", denied)
+    monkeypatch.setattr(supervisor.subprocess, "run", denied)
+    monkeypatch.setattr(supervisor.subprocess, "Popen", denied)
 
 
 # ── Constants simulating the supervisor's ROOT_DIR ─────────────────────────
@@ -253,6 +277,7 @@ class TestPowerShellInvocationSafety:
             captured["env"] = kwargs.get("env") or {}
 
             class _Result:
+                returncode = 0
                 stdout = '[{"ProcessId": 1234, "CommandLine": "python -m uvicorn backend.main:app"}]'
 
             return _Result()
@@ -650,6 +675,12 @@ class TestRestartBackendTrackedPidRevalidation:
         stale_pid = 55555
         killed_pids = []
         warnings_logged = []
+        from scripts.supervisor import PortProbe
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("free", None, "test"))
+        monkeypatch.setattr("scripts.supervisor._backend_identity_probe", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
 
         class FakeLogger:
             def warning(self, msg, *args):
@@ -714,7 +745,7 @@ class TestRestartBackendTrackedPidRevalidation:
         )
         # Must log warning
         assert len(warnings_logged) >= 1
-        assert any("NO pertenece" in w for w in warnings_logged), (
+        assert any("NO es un backend" in w for w in warnings_logged), (
             "Warning about untrusted PID must be logged"
         )
 
@@ -887,23 +918,19 @@ class TestIsPort8000Trusted:
 
     def test_returns_true_none_when_port_free(self, monkeypatch):
         """Port 8000 has no LISTENING process → (True, None)."""
-        from scripts.supervisor import _is_port_8000_trusted
+        from scripts.supervisor import PortProbe, _is_port_8000_trusted
 
-        monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: None
-        )
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("free", None, "test"))
         trusted, pid = _is_port_8000_trusted()
         assert trusted is True
         assert pid is None
 
     def test_returns_true_pid_when_trusted(self, monkeypatch):
         """Port 8000 occupied by trusted backend → (True, pid)."""
-        from scripts.supervisor import _is_port_8000_trusted
+        from scripts.supervisor import PortProbe, _is_port_8000_trusted
 
         trusted_pid = 12345
-        monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: trusted_pid
-        )
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("occupied", trusted_pid, "test"))
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend",
             lambda pid: pid == trusted_pid,
@@ -914,12 +941,10 @@ class TestIsPort8000Trusted:
 
     def test_returns_false_pid_when_untrusted(self, monkeypatch):
         """Port 8000 occupied by untrusted process → (False, pid)."""
-        from scripts.supervisor import _is_port_8000_trusted
+        from scripts.supervisor import PortProbe, _is_port_8000_trusted
 
         untrusted_pid = 99999
-        monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: untrusted_pid
-        )
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("occupied", untrusted_pid, "test"))
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend",
             lambda pid: False,
@@ -937,8 +962,9 @@ class TestEnsureRecorderTrustGate:
 
     def test_skips_when_port_untrusted(self, monkeypatch):
         """Untrusted port occupant → return False without calling GET/POST."""
-        from scripts.supervisor import _ensure_recorder
+        from scripts.supervisor import PortProbe, _ensure_recorder
 
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("occupied", 66666, "test"))
         warnings_logged = []
 
         class FakeLogger:
@@ -980,8 +1006,9 @@ class TestEnsureRecorderTrustGate:
 
     def test_proceeds_when_port_free(self, monkeypatch):
         """Port free → returns False without any HTTP recorder control attempt."""
-        from scripts.supervisor import _ensure_recorder
+        from scripts.supervisor import PortProbe, _ensure_recorder
 
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("free", None, "test"))
         get_calls = []
 
         monkeypatch.setattr(
@@ -1010,8 +1037,9 @@ class TestConfirmStopTrustGate:
 
     def test_skips_when_port_untrusted(self, monkeypatch):
         """Untrusted port → return False without calling POST/GET."""
-        from scripts.supervisor import confirm_stop
+        from scripts.supervisor import PortProbe, confirm_stop
 
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("occupied", 55555, "test"))
         warnings_logged = []
 
         class FakeLogger:
@@ -1051,9 +1079,10 @@ class TestConfirmStopTrustGate:
 
     def test_proceeds_when_port_trusted(self, monkeypatch):
         """Trusted port → proceeds with flush (POST stop is called)."""
-        from scripts.supervisor import confirm_stop
+        from scripts.supervisor import PortProbe, confirm_stop
 
         trusted_pid = 44444
+        monkeypatch.setattr("scripts.supervisor._probe_port", lambda port: PortProbe("occupied", trusted_pid, "test"))
         post_calls = []
 
         monkeypatch.setattr(
@@ -1119,6 +1148,9 @@ class TestMainLoopRecorderTrustGate:
         sup = the ``scripts.supervisor`` module object (kept for _stop_flag).
         """
         sup._stop_flag = False
+        monkeypatch.setattr(sup, "_get_process_info", lambda pid: None)
+        monkeypatch.setattr(sup, "_sweep_stale_depthhf_marker", lambda state: 0)
+        monkeypatch.setattr(sup, "_probe_port", lambda port: sup.PortProbe("occupied" if trusted[1] else "free", trusted[1], "test"))
 
         def fake_backend_trust():
             is_trusted, pid = trusted
@@ -1179,8 +1211,13 @@ class TestMainLoopRecorderTrustGate:
 
         monkeypatch.setattr(sup, "logger", FakeLogger())
         self._apply_common_mocks(monkeypatch, sup, fake_get, trusted=(False, 55555))
-        monkeypatch.setattr(sup, "STATUS_LOG_INTERVAL_S", 0)
-        monkeypatch.setattr(sup, "_log_periodic_status", lambda state: setattr(sup, "_stop_flag", True))
+        monkeypatch.setattr(sup, "_graceful_shutdown", lambda state: True)
+        sleeps = []
+        def bounded_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > sup.HEALTH_INTERVAL_S:
+                sup._stop_flag = True
+        monkeypatch.setattr(sup.time, "sleep", bounded_sleep)
 
         sup._run_supervisor_loop()
 
@@ -1224,6 +1261,7 @@ class TestMainLoopRecorderTrustGate:
 
         monkeypatch.setattr(sup, "logger", FakeLogger())
         self._apply_common_mocks(monkeypatch, sup, fake_get, trusted=(True, 44444))
+        monkeypatch.setattr(sup, "_graceful_shutdown", lambda state: True)
 
         sup._run_supervisor_loop()
 
@@ -1270,6 +1308,9 @@ class TestMainLoopDegradedUntrustedPort:
     def _apply_common_mocks(monkeypatch, sup, fake_get, trusted):
         """Apply all mocks needed for _run_supervisor_loop to run safely."""
         sup._stop_flag = False
+        monkeypatch.setattr(sup, "_get_process_info", lambda pid: None)
+        monkeypatch.setattr(sup, "_sweep_stale_depthhf_marker", lambda state: 0)
+        monkeypatch.setattr(sup, "_probe_port", lambda port: sup.PortProbe("occupied" if trusted[1] else "free", trusted[1], "test"))
 
         def fake_backend_trust():
             is_trusted, pid = trusted
@@ -1349,8 +1390,13 @@ class TestMainLoopDegradedUntrustedPort:
         self._apply_common_mocks(
             monkeypatch, sup, fake_get, trusted=(False, untrusted_pid)
         )
-        monkeypatch.setattr(sup, "STATUS_LOG_INTERVAL_S", 0)
-        monkeypatch.setattr(sup, "_log_periodic_status", lambda state: setattr(sup, "_stop_flag", True))
+        monkeypatch.setattr(sup, "_graceful_shutdown", lambda state: True)
+        sleeps = []
+        def bounded_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > sup.HEALTH_INTERVAL_S:
+                sup._stop_flag = True
+        monkeypatch.setattr(sup.time, "sleep", bounded_sleep)
 
         sup._run_supervisor_loop()
 
@@ -1400,6 +1446,9 @@ class TestStartupDegradedUntrustedPort:
         import scripts.supervisor as sup
 
         sup._stop_flag = False
+        monkeypatch.setattr(sup, "_get_process_info", lambda pid: None)
+        monkeypatch.setattr(sup, "_sweep_stale_depthhf_marker", lambda state: 0)
+        monkeypatch.setattr(sup, "_probe_port", lambda port: sup.PortProbe("occupied", 77777, "test"))
         untrusted_pid = 77777
         get_calls: list[str] = []
 
@@ -1465,7 +1514,7 @@ class TestStartupDegradedUntrustedPort:
                 )
             ),
         )
-        monkeypatch.setattr(sup, "_graceful_shutdown", lambda state: None)
+        monkeypatch.setattr(sup, "_graceful_shutdown", lambda state: True)
         monkeypatch.setattr(sup, "_pid_alive", lambda pid: True)
         # stdlib
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
@@ -1521,6 +1570,9 @@ class TestMainLoopDegradedTrustedPort:
     @staticmethod
     def _apply_common_mocks(monkeypatch, sup, fake_get):
         sup._stop_flag = False
+        monkeypatch.setattr(sup, "_get_process_info", lambda pid: None)
+        monkeypatch.setattr(sup, "_sweep_stale_depthhf_marker", lambda state: 0)
+        monkeypatch.setattr(sup, "_probe_port", lambda port: sup.PortProbe("occupied", 44444, "test"))
 
         monkeypatch.setattr(sup, "_get", fake_get)
         monkeypatch.setattr(sup, "_is_port_8000_trusted", lambda: (True, 44444))
@@ -1599,6 +1651,7 @@ class TestMainLoopDegradedTrustedPort:
         # Override port PID so trust checks pass throughout
         monkeypatch.setattr(sup, "logger", FakeLogger())
         self._apply_common_mocks(monkeypatch, sup, fake_get)
+        monkeypatch.setattr(sup, "_graceful_shutdown", lambda state: True)
         # Override AFTER _apply_common_mocks (which sets these to no-op stubs)
         monkeypatch.setattr(sup, "_save_state", fake_save_state)
         monkeypatch.setattr(
