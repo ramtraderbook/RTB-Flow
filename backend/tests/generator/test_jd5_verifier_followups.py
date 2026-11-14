@@ -48,3 +48,38 @@ async def test_s7_incompatible_history_does_not_require_yaml_scan(tmp_path):
         assert result == {"kind": "same_thesis", "run_id": "same", "strategy_id": 99}
         assert hashlib.sha256(path.read_bytes()).hexdigest() == before
         assert not set(texts).intersection(calls)
+
+
+@pytest.mark.asyncio
+async def test_stats_flush_does_not_overwrite_concurrent_config_changes(tmp_path):
+    """Review R1-001: writing iteration_stats must not rewrite the whole config blob
+    from a stale snapshot (a concurrent config change would be lost)."""
+    from backend.generator.models import LLMRunConfig
+    from backend.storage.database import Database
+
+    db = Database(str(tmp_path / "stats.db"))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        await storage.save_llm_run(LLMRunConfig(
+            run_id="r", strategy_brief="x", date_from="2026-01-01", date_to="2026-01-10",
+            max_iterations=1, indicator_filters={"modules": ["general"]},
+            catalog_snapshot={"allowed_catalog": {"general": []}}))
+        real = storage.get_run_config_dict
+
+        async def stale_then_concurrent_write(run_id):
+            snapshot = await real(run_id)
+            await db._conn.execute(
+                "UPDATE generator_runs SET config_json=json_set(config_json, '$.operator_note', 'kept') WHERE run_id=?",
+                (run_id,))
+            return snapshot
+
+        storage.get_run_config_dict = stale_then_concurrent_write
+        await storage.update_run_stats("r", best_fitness=0.0, passed_count=0, failed_count=0)
+        storage.get_run_config_dict = real
+        config = await real("r")
+        assert config.get("operator_note") == "kept"
+        assert config["iteration_stats"] == {"duplicate_count": 0, "other_count": 0}
+    finally:
+        await db.close()

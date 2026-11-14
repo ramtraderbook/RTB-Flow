@@ -2530,10 +2530,16 @@ class GeneratorStorage:
             async with conn.execute("SELECT COUNT(*), SUM(CASE WHEN outcome='duplicate' THEN 1 ELSE 0 END), SUM(CASE WHEN outcome='skipped' THEN 1 ELSE 0 END) FROM llm_iterations WHERE run_id=? AND outcome NOT IN ('backtesting','in_progress','prompting','validating')", (run_id,)) as cur:
                 counts = await cur.fetchone()
             total = max(passed_count + failed_count, int(counts[0] or 0))
-            config = await self.get_run_config_dict(run_id)
-            if isinstance(config, dict):
-                config['iteration_stats'] = {'duplicate_count': int(counts[1] or 0), 'other_count': int(counts[2] or 0)}
-                await conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (json.dumps(config, default=str), run_id))
+            # Atomic single-key update: never rewrite the whole config blob from a
+            # snapshot (a concurrent config change would be lost). Only valid JSON
+            # objects are touched; anything else is left as stored.
+            stats = json.dumps({'duplicate_count': int(counts[1] or 0), 'other_count': int(counts[2] or 0)})
+            await conn.execute(
+                """UPDATE generator_runs
+                   SET config_json = json_set(config_json, '$.iteration_stats', json(?))
+                   WHERE run_id = ? AND json_valid(config_json) AND json_type(config_json) = 'object'""",
+                (stats, run_id),
+            )
             # UPDATE directo con valores provistos
             await conn.execute(
                 """
