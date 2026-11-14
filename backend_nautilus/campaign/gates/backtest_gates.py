@@ -81,6 +81,10 @@ RESULT_CLASS_SCREENING = "SCREENING"
 RESULT_CLASS_VALIDATED = "VALIDATED"
 
 
+def _is_integer_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 class BoundedReplayWitnessGate:
     """Imports an already verified bounded Fresh witness without replaying it."""
 
@@ -260,7 +264,7 @@ class SmokeGate:
         gate_status = payload.get("gate_status")
         validation_status = payload.get("validation_status")
 
-        if not isinstance(total_trades, int) or total_trades < 0:
+        if not _is_integer_count(total_trades) or total_trades < 0:
             return engine_error_result(
                 gate_id=self.gate_id,
                 ctx=ctx,
@@ -387,7 +391,13 @@ class CribadoGate:
 
         result_class = payload.get("result_class")
         total_trades = payload.get("total_trades")
-        signals_present = isinstance(total_trades, int) and total_trades >= 1
+        if not _is_integer_count(total_trades):
+            return engine_error_result(
+                gate_id=self.gate_id, ctx=ctx, artifact_path=str(path),
+                artifact_sha256=digest,
+                reason=f"total_trades ausente o mal tipado: {total_trades!r}",
+            )
+        signals_present = total_trades >= 1
         verdict = (
             Verdict.PASS
             if (result_class == RESULT_CLASS_SCREENING and signals_present)
@@ -527,7 +537,7 @@ class ReplayGate:
             # veredicto sobre el candidato): si el owner declaro un minimo
             # pero `total_trades` no es un entero valido, este gate se
             # rehusa con `ENGINE_ERROR` en vez de comparar contra basura.
-            if not isinstance(total_trades, int) or isinstance(total_trades, bool):
+            if not _is_integer_count(total_trades):
                 return engine_error_result(
                     gate_id=self.gate_id,
                     ctx=ctx,

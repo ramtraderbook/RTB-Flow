@@ -189,6 +189,27 @@ class TestBaseHelpers:
 # ---------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("gate_cls", [SmokeGate, CribadoGate])
+@pytest.mark.parametrize("count", [True, False, 1.5, "1", None])
+def test_activity_count_requires_integer(tmp_path, gate_cls, count):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    results = tmp_path / "metrics"
+    payload = {"date_from": _IS_FROM, "date_to": _IS_TO,
+               "gate_status": "passed", "validation_status": "OK",
+               "result_class": "SCREENING", "strategy_yaml_sha256": _MINTED_HASH}
+    if count is not None:
+        payload["total_trades"] = count
+    _write_metrics(results, payload)
+    before_db = hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest()
+    before_metrics = hashlib.sha256((results / "metrics.json").read_bytes()).hexdigest()
+    result = gate_cls(store).evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results))
+    assert result.verdict == Verdict.ENGINE_ERROR
+    assert result.details["reason"] == f"total_trades ausente o mal tipado: {count!r}"
+    assert hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest() == before_db
+    assert hashlib.sha256((results / "metrics.json").read_bytes()).hexdigest() == before_metrics
+
+
 class TestSmokeGate:
     def test_pass_when_loaded_and_trades_present(self, tmp_path):
         db_path, store = _make_store(tmp_path)

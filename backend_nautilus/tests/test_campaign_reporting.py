@@ -66,7 +66,7 @@ def _seed_candidate_at(
     candidate_id: str,
     state: str,
     *,
-    yaml_sha256: str | None = None,
+    yaml_sha256: str | None = "fixture-hash",
     params_json: str | None = None,
     approved_params_sha256: str | None = None,
     owner_approval_ts_ms: int | None = None,
@@ -98,6 +98,15 @@ def _insert_gate_result(
     artifact_sha256: str | None = None,
     produced_at_ms: int = 0,
 ) -> int:
+    if gate_id in {"smoke", "cribado"} and verdict != "ENGINE_ERROR" and artifact_path is None:
+        from pathlib import Path
+        artifact = Path(db_path).parent / f"{gate_id}-{len(list(Path(db_path).parent.glob('*.json')))}.json"
+        count = details.get("total_trades", 1 if details.get("signals_present", True) else 0)
+        candidate = CampaignStore(db_path).get_candidate_full(candidate_id)
+        artifact.write_text(json.dumps({"total_trades": count, "result_class": details.get("result_class"),
+                                        "strategy_yaml_sha256": candidate["yaml_sha256"]}), encoding="utf-8")
+        artifact_path = str(artifact)
+        artifact_sha256 = hashlib.sha256(artifact.read_bytes()).hexdigest()
     con = sqlite3.connect(db_path)
     cur = con.execute(
         "INSERT INTO campaign_gate_results (campaign_id, candidate_id, gate_id, "
@@ -165,6 +174,118 @@ def _insert_gate_result_raw_details(
 # ---------------------------------------------------------------------
 # Identity guards -- espejo de machine._guard_identity
 # ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gate_id", ["smoke", "cribado"])
+@pytest.mark.parametrize("reporter", [build_candidate_status_report, build_run_report])
+def test_report_refuses_persisted_boolean_activity(tmp_path, gate_id, reporter):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    state = CampaignState.STATIC_VALIDATED if gate_id == "smoke" else CampaignState.MINTED
+    _seed_candidate_at(db_path, "camp1", "cand1", state.value, yaml_sha256="h")
+    artifact = tmp_path / "metrics.json"
+    artifact.write_text(json.dumps({"strategy": "s", "strategy_yaml_sha256": "h",
+                                    "total_trades": True}), encoding="utf-8")
+    details = ({"total_trades": True, "loaded_ok": True, "has_evaluation_evidence": True}
+               if gate_id == "smoke" else {"result_class": "SCREENING", "signals_present": True})
+    result = GateResult(gate_id=gate_id, campaign_id="camp1", candidate_id="cand1",
+                        verdict=Verdict.PASS, artifact_path=str(artifact),
+                        artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                        details=details, produced_at_ms=1)
+    machine.apply_gate_result(store, result, ts_ms=1)
+    before_db = hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest()
+    before_artifact = artifact.read_bytes()
+    with pytest.raises(ReportIntegrityError):
+        reporter(store, campaign_id="camp1", candidate_id="cand1")
+    assert hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest() == before_db
+    assert artifact.read_bytes() == before_artifact
+
+
+@pytest.mark.parametrize("mutation", ["binding", "result_class", "negative_smoke"])
+def test_report_refuses_activity_artifact_disagreement(tmp_path, mutation):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    gate_id = "smoke" if mutation == "negative_smoke" else "cribado"
+    state = CampaignState.STATIC_VALIDATED if gate_id == "smoke" else CampaignState.MINTED
+    _seed_candidate_at(db_path, "camp1", "cand1", state.value, yaml_sha256="h")
+    metrics = {"total_trades": -1 if gate_id == "smoke" else 1,
+               "strategy_yaml_sha256": "wrong" if mutation == "binding" else "h",
+               "result_class": "EXPERIMENTAL" if mutation == "result_class" else "SCREENING"}
+    artifact = tmp_path / "metrics.json"
+    artifact.write_text(json.dumps(metrics), encoding="utf-8")
+    details = ({"total_trades": -1} if gate_id == "smoke" else
+               {"result_class": "SCREENING", "signals_present": True})
+    result = GateResult(gate_id=gate_id, campaign_id="camp1", candidate_id="cand1",
+                        verdict=Verdict.PASS, artifact_path=str(artifact),
+                        artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                        details=details, produced_at_ms=1)
+    machine.apply_gate_result(store, result, ts_ms=1)
+    before = (store.get_candidate_full("cand1")["state"],
+              hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest(), artifact.read_bytes())
+    for reporter in (build_candidate_status_report, build_run_report):
+        with pytest.raises(ReportIntegrityError):
+            reporter(store, campaign_id="camp1", candidate_id="cand1")
+        assert (store.get_candidate_full("cand1")["state"],
+                hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest(), artifact.read_bytes()) == before
+
+
+@pytest.mark.parametrize("gate_id", ["smoke", "cribado"])
+@pytest.mark.parametrize("count", [False, 1.5, "1", None])
+def test_persisted_malformed_activity_is_refused_without_mutation(tmp_path, gate_id, count):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    state = CampaignState.STATIC_VALIDATED if gate_id == "smoke" else CampaignState.MINTED
+    _seed_candidate_at(db_path, "camp1", "cand1", state.value, yaml_sha256="h")
+    payload = {"result_class": "SCREENING", "strategy_yaml_sha256": "h"}
+    if count is not None:
+        payload["total_trades"] = count
+    artifact = tmp_path / "metrics.json"
+    artifact.write_text(json.dumps(payload), encoding="utf-8")
+    details = ({"total_trades": count} if gate_id == "smoke" else
+               {"result_class": "SCREENING", "signals_present": True})
+    machine.apply_gate_result(store, GateResult(
+        gate_id=gate_id, campaign_id="camp1", candidate_id="cand1", verdict=Verdict.PASS,
+        artifact_path=str(artifact), artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        details=details, produced_at_ms=1), ts_ms=1)
+    before = (store.get_candidate_full("cand1")["state"], len(store.list_gate_results("cand1")),
+              len(store.list_transitions("cand1")), store.get_oos_status("camp1"),
+              hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest(), artifact.read_bytes())
+    for reporter in (build_candidate_status_report, build_run_report):
+        with pytest.raises(ReportIntegrityError):
+            reporter(store, campaign_id="camp1", candidate_id="cand1")
+        assert (store.get_candidate_full("cand1")["state"], len(store.list_gate_results("cand1")),
+                len(store.list_transitions("cand1")), store.get_oos_status("camp1"),
+                hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest(), artifact.read_bytes()) == before
+
+
+@pytest.mark.parametrize("gate_id,count", [("smoke", 1), ("cribado", 2), ("cribado", 0), ("cribado", -1)])
+def test_valid_legacy_activity_receipts_render_without_mutation(tmp_path, gate_id, count):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    state = CampaignState.STATIC_VALIDATED if gate_id == "smoke" else CampaignState.MINTED
+    _seed_candidate_at(db_path, "camp1", "cand1", state.value, yaml_sha256="h")
+    artifact = tmp_path / "metrics.json"
+    artifact.write_text(json.dumps({"total_trades": count, "result_class": "SCREENING",
+                                    "strategy_yaml_sha256": "h"}), encoding="utf-8")
+    details = ({"total_trades": count, "loaded_ok": True, "has_evaluation_evidence": True}
+               if gate_id == "smoke" else {"result_class": "SCREENING", "signals_present": count >= 1})
+    verdict = Verdict.PASS if count >= 1 else Verdict.FAIL
+    machine.apply_gate_result(store, GateResult(
+        gate_id=gate_id, campaign_id="camp1", candidate_id="cand1", verdict=verdict,
+        artifact_path=str(artifact), artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        details=details, produced_at_ms=1), ts_ms=1)
+    before = (store.get_candidate_full("cand1")["state"], len(store.list_gate_results("cand1")),
+              len(store.list_transitions("cand1")), store.get_oos_status("camp1"),
+              hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest(), artifact.read_bytes())
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    panel = next(stage for stage in report.stages if stage.gate_id == gate_id)
+    assert panel.verdict == verdict.value and panel.details == details
+    assert panel.integrity_checked is (gate_id == "cribado")
+    run = build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+    assert run.in_sample_metrics == (details if gate_id == "smoke" else None)
+    assert (store.get_candidate_full("cand1")["state"], len(store.list_gate_results("cand1")),
+            len(store.list_transitions("cand1")), store.get_oos_status("camp1"),
+            hashlib.sha256((tmp_path / "campaign.db").read_bytes()).hexdigest(), artifact.read_bytes()) == before
 
 
 def test_status_report_refuses_unknown_campaign(tmp_path):
@@ -250,13 +371,15 @@ def test_consistent_evidence_renders_without_refusal(tmp_path):
     _seed_campaign(db_path, "camp1")
     _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value, yaml_sha256="abc123")
 
+    artifact = tmp_path / "metrics.json"
+    artifact.write_text('{"total_trades": 1, "result_class": "SCREENING", "strategy_yaml_sha256": "abc123"}', encoding="utf-8")
     gate_result = GateResult(
         gate_id="cribado",
         campaign_id="camp1",
         candidate_id="cand1",
         verdict=Verdict.PASS,
-        artifact_path="results/x/metrics.json",
-        artifact_sha256="deadbeef",
+        artifact_path=str(artifact),
+        artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
         details={"result_class": "SCREENING", "signals_present": True},
         produced_at_ms=1000,
     )
