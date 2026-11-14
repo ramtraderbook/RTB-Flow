@@ -265,8 +265,10 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
      Al recibir la parada, el wrapper espera como máximo
      `--graceful-shutdown-timeout` (default 10s) a requests/WebSockets en curso;
      después Uvicorn los cancela y el lifespan shutdown (flush de recorders)
-     corre igual, así que el recibo limpio llega dentro del plazo de 30s del
-     supervisor. Sin ese tope, un request que nunca termina dejaba el backend
+     corre igual. Con un flush de recorders normal (segundos) el recibo llega
+     dentro del plazo de 30s del supervisor; el lifespan en sí no tiene tope,
+     así que un flush excepcionalmente lento todavía puede excederlo. El valor
+     debe ser finito y > 0. Sin ese tope, un request que nunca termina dejaba el backend
      con el puerto cerrado, vivo y sin recibo ("Waiting for background tasks
      to complete"), y el supervisor fail-closed no podía reiniciarlo
      (incidente 2026-11-13).

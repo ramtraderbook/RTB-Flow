@@ -34,6 +34,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import math
 import os
 import stat
 import sys
@@ -302,8 +303,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    if not args.graceful_shutdown_timeout > 0:
-        print("error: --graceful-shutdown-timeout must be > 0", file=sys.stderr)
+    # inf would reach uvicorn as wait_for(timeout=inf): no bound at all.
+    if not (math.isfinite(args.graceful_shutdown_timeout) and args.graceful_shutdown_timeout > 0):
+        print("error: --graceful-shutdown-timeout must be a finite number > 0", file=sys.stderr)
         return EXIT_USAGE
 
     stop_token = token_from_env()

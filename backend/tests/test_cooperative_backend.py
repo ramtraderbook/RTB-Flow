@@ -560,4 +560,24 @@ def test_graceful_shutdown_timeout_must_be_positive(app_dir, tmp_path):
          "--graceful-shutdown-timeout", "0"],
         env=_child_env(secrets.token_hex(16), None), capture_output=True, text=True, timeout=30)
     assert proc.returncode == 2
-    assert "--graceful-shutdown-timeout must be > 0" in proc.stderr
+    assert "--graceful-shutdown-timeout must be a finite number > 0" in proc.stderr
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan", "0", "-1"])
+def test_timeout_is_finite_positive_before_start(wrapper, tmp_path, monkeypatch, capsys, value):
+    """inf would reach uvicorn as wait_for(timeout=inf): no bound, the 2026-11-13 hang again."""
+    monkeypatch.setenv("RTB_BACKEND_STOP_TOKEN", "a" * 32)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid timeout reached Uvicorn configuration")
+
+    monkeypatch.setattr(wrapper.uvicorn, "Config", forbidden)
+    control = tmp_path / "control"
+    assert wrapper.main([
+        "--app", "unused:app", "--app-dir", str(tmp_path),
+        "--host", "127.0.0.1", "--port", "0",
+        "--control-dir", str(control),
+        "--graceful-shutdown-timeout=" + value,
+    ]) == 2
+    assert capsys.readouterr().err == "error: --graceful-shutdown-timeout must be a finite number > 0\n"
+    assert not control.exists()
