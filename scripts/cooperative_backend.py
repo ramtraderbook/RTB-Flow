@@ -56,6 +56,14 @@ MAX_TOKEN_LEN = 256
 
 # Cadencia del watcher in-process (misma escala que el main_loop de Uvicorn).
 DEFAULT_POLL_INTERVAL_S = 0.1
+# Uvicorn's default graceful shutdown waits FOREVER for in-flight request /
+# WebSocket tasks. One never-ending task left the live backend with port 8000
+# closed, the app still running, no lifespan shutdown and no receipt (incident
+# 2026-11-13), and the fail-closed supervisor could never restart it. A finite
+# bound makes Uvicorn cancel those tasks and STILL run the lifespan shutdown
+# (recorder flush). Kept well below the supervisor's 30s cooperative-stop
+# deadline so the lifespan flush fits in the remaining time.
+DEFAULT_GRACEFUL_SHUTDOWN_S = 10.0
 
 EXIT_OK = 0
 EXIT_NO_RECEIPT = 1
@@ -279,11 +287,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_POLL_INTERVAL_S,
         help="cadencia del watcher in-process (default: 0.1s)",
     )
+    parser.add_argument(
+        "--graceful-shutdown-timeout",
+        type=float,
+        default=DEFAULT_GRACEFUL_SHUTDOWN_S,
+        help=(
+            "segundos que se espera a requests/WebSockets en curso al apagar; "
+            "luego se cancelan y el lifespan shutdown corre igual (default: 10s)"
+        ),
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if not args.graceful_shutdown_timeout > 0:
+        print("error: --graceful-shutdown-timeout must be > 0", file=sys.stderr)
+        return EXIT_USAGE
 
     stop_token = token_from_env()
     if stop_token is None:
@@ -313,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         lifespan="on",  # fail-closed: un lifespan fallido se detecta siempre
         log_level="info",
+        timeout_graceful_shutdown=args.graceful_shutdown_timeout,
     )
     server = CooperativeUvicornServer(
         config, control_dir, stop_token, poll_interval_s=args.poll_interval

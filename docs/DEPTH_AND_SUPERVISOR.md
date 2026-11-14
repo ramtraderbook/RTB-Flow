@@ -262,6 +262,14 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
      con el token de parada cooperativa inyectado SOLO por env. En venv Windows
      usa el intérprete base + `__PYVENV_LAUNCHER__` para conservar el venv sin
      redirector: el PID rastreado es el runtime real del backend.
+     Al recibir la parada, el wrapper espera como máximo
+     `--graceful-shutdown-timeout` (default 10s) a requests/WebSockets en curso;
+     después Uvicorn los cancela y el lifespan shutdown (flush de recorders)
+     corre igual, así que el recibo limpio llega dentro del plazo de 30s del
+     supervisor. Sin ese tope, un request que nunca termina dejaba el backend
+     con el puerto cerrado, vivo y sin recibo ("Waiting for background tasks
+     to complete"), y el supervisor fail-closed no podía reiniciarlo
+     (incidente 2026-11-13).
   5. Polling esperando `healthy: true`, acotado por `BACKEND_STARTUP_WAIT_S` (default 90s) en un
      restart de régimen, o por `BACKEND_COLD_START_WAIT_S` (default 120s) en el arranque inicial.
      Ambos son env de PROCESO (ver más abajo). El loop late (`_beat`) durante la espera.

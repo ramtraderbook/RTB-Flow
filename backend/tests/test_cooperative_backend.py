@@ -19,6 +19,7 @@ import os
 import secrets
 import socket
 import subprocess
+import contextlib
 import sys
 import time
 import urllib.error
@@ -482,3 +483,81 @@ def test_read_stop_request_rejects_symlink(wrapper, tmp_path):
     except OSError:
         pytest.skip("symlink creation not permitted for this user")
     assert wrapper.read_stop_request(link) is None, "symlinked control file must be rejected"
+
+
+# ── Incident 2026-11-13: a never-ending request must not hang the stop ────────
+
+_HANGING_APP = (
+    "import asyncio\n"
+    "import json\n"
+    "import os\n"
+    "\n"
+    "async def app(scope, receive, send):\n"
+    "    if scope['type'] == 'lifespan':\n"
+    "        while True:\n"
+    "            message = await receive()\n"
+    "            if message['type'] == 'lifespan.startup':\n"
+    "                await send({'type': 'lifespan.startup.complete'})\n"
+    "            elif message['type'] == 'lifespan.shutdown':\n"
+    "                with open(os.environ['RTB_TEST_SHUTDOWN_MARKER'], 'w', encoding='utf-8') as fh:\n"
+    "                    json.dump({'graceful': True}, fh)\n"
+    "                await send({'type': 'lifespan.shutdown.complete'})\n"
+    "        return\n"
+    "    if scope['type'] == 'http':\n"
+    "        if scope['path'] == '/hang':\n"
+    "            await asyncio.Event().wait()  # never responds, ignores disconnect\n"
+    "        body = b'ok'\n"
+    "        await send({'type': 'http.response.start', 'status': 200,\n"
+    "                    'headers': [(b'content-length', str(len(body)).encode())]})\n"
+    "        await send({'type': 'http.response.body', 'body': body})\n"
+)
+
+
+def test_hanging_request_is_cancelled_and_lifespan_still_flushes(wrapper, tmp_path):
+    """A request task that never finishes used to keep uvicorn in
+    "Waiting for background tasks to complete" forever (port closed, process
+    alive, no receipt), so the fail-closed supervisor could never restart it.
+    The stop must now finish within the graceful-shutdown bound, still run the
+    lifespan shutdown (recorder flush) and write a clean receipt."""
+    import threading
+
+    app_dir = tmp_path / "hang_app"
+    app_dir.mkdir()
+    (app_dir / "synth_app_hang.py").write_text(_HANGING_APP, encoding="utf-8")
+    control_dir = tmp_path / "control"
+    shutdown_marker = tmp_path / "shutdown_marker.json"
+    token = secrets.token_hex(16)
+    port = _free_port()
+    child = _Child(_launch(app_dir, "synth_app_hang", port, control_dir, token, shutdown_marker))
+
+    def _hang():
+        with contextlib.suppress(Exception):
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/hang", timeout=60)
+
+    hanger = threading.Thread(target=_hang, daemon=True)
+    try:
+        _wait_http_ready(port)
+        hanger.start()
+        time.sleep(0.5)  # the /hang request is in flight
+        started = time.monotonic()
+        wrapper.write_stop_request(control_dir, child.pid, token)
+        returncode = child.wait_exit(timeout=wrapper.DEFAULT_GRACEFUL_SHUTDOWN_S + 15)
+        elapsed = time.monotonic() - started
+        assert returncode == 0
+        assert elapsed < wrapper.DEFAULT_GRACEFUL_SHUTDOWN_S + 10
+        assert wrapper.receipt_path(control_dir, child.pid).exists()
+        assert _read_json(shutdown_marker) == {"graceful": True}
+        _assert_no_token_leak(child, token)
+    finally:
+        child.cleanup()
+        hanger.join(timeout=5)
+
+
+def test_graceful_shutdown_timeout_must_be_positive(app_dir, tmp_path):
+    proc = subprocess.run(
+        [sys.executable, str(WRAPPER_PATH), "--app", "synth_app:app", "--app-dir", str(app_dir),
+         "--host", "127.0.0.1", "--port", str(_free_port()), "--control-dir", str(tmp_path / "c"),
+         "--graceful-shutdown-timeout", "0"],
+        env=_child_env(secrets.token_hex(16), None), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 2
+    assert "--graceful-shutdown-timeout must be > 0" in proc.stderr
