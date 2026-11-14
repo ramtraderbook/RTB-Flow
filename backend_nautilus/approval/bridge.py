@@ -52,6 +52,12 @@ def stage_validated_yaml(results_root: str | Path, name: str, yaml_bytes: bytes,
     return path
 
 
-def verify_staged_yaml(path: str | Path, expected_sha256: str) -> None:
-    if sha256_bytes(Path(path).read_bytes()) != expected_sha256:
+def read_verified_staged_yaml(path: str | Path, expected_sha256: str) -> bytes:
+    yaml_bytes = Path(path).read_bytes()
+    if sha256_bytes(yaml_bytes) != expected_sha256:
         raise UnsafeArtifact("staged YAML was mutated")
+    return yaml_bytes
+
+
+def verify_staged_yaml(path: str | Path, expected_sha256: str) -> None:
+    read_verified_staged_yaml(path, expected_sha256)

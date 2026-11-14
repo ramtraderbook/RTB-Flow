@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 from backend_nautilus.approval.contracts import canonical_json, sha256_json
-from backend_nautilus.approval.bridge import verify_staged_yaml
+from backend_nautilus.approval.bridge import project_parameters, read_verified_staged_yaml
 from backend_nautilus.campaign import authoring, machine
 from backend_nautilus.campaign.gates.base import GateContext
 from backend_nautilus.campaign.states import CampaignState
@@ -61,9 +61,9 @@ class RevisedCampaignCoordinator:
         self, ctx: RevisedCampaignContext, *, now_ms: int,
         static_gate, smoke_gate, semantic_gate,
     ) -> dict[str, Any]:
-        yaml_bytes = verify_staged_yaml(ctx.staged_yaml, ctx.yaml_sha256)
+        yaml_bytes = read_verified_staged_yaml(ctx.staged_yaml, ctx.yaml_sha256)
+        parameters = dict(project_parameters(yaml_bytes))
         yaml_dict = yaml.safe_load(yaml_bytes)
-        parameters = dict(authoring.project_parameters(yaml_bytes))
         row = self.campaign_store.get_candidate(ctx.candidate_id)
 
         if row is None:
