@@ -1018,7 +1018,7 @@ export default function ConfigPanel() {
 
   const c = config.combinator
   const isRunning = status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused'
-  const hasRequiredModules = c.modules.includes('orderflow') || c.modules.includes('general') || (c.modules.includes('depth') && c.backtest_mode === 'full')
+  const hasRequiredModules = c.modules.includes('orderflow') || c.modules.includes('general')
   const strategyBrief = typeof config.llm.strategy_brief === 'string' ? config.llm.strategy_brief : ''
   const llmBriefMissing = !strategyBrief.trim()
 
@@ -1104,7 +1104,7 @@ export default function ConfigPanel() {
             ))}
           </div>
           {/* Warning si no hay módulos con indicadores required */}
-          {!c.modules.includes('orderflow') && !c.modules.includes('general') && !(c.modules.includes('depth') && c.backtest_mode === 'full') && (
+          {!hasRequiredModules && (
             <div style={{
               background: '#451a03',
               border: '1px solid #f59e0b',
@@ -1118,7 +1118,7 @@ export default function ConfigPanel() {
             </div>
           )}
           {/* Info: General solo — menos señales pero funciona */}
-          {c.modules.includes('general') && !c.modules.includes('orderflow') && !(c.modules.includes('depth') && c.backtest_mode === 'full') && (
+          {c.modules.includes('general') && !c.modules.includes('orderflow') && (
             <div style={{
               background: '#0f172a',
               border: '1px solid #1e3a5f',
@@ -1535,9 +1535,8 @@ export default function ConfigPanel() {
 
       </div>)}
 
-      {!isRunning && loading && <p role="status">Esperá a que termine la operación en curso.</p>}
-      {!isRunning && activeTab === 'llm' && llmBriefMissing && <p>Completá el brief de estrategia para iniciar.</p>}
-      {!isRunning && activeTab === 'auto' && !hasRequiredModules && <p>Seleccioná General u Order Flow para iniciar.</p>}
+      {!isRunning && loading && <p role="status" style={{ color: '#fbbf24', fontSize: 10 }}>Esperá a que termine la operación en curso.</p>}
+      {!isRunning && activeTab === 'llm' && llmBriefMissing && <p style={{ color: '#fbbf24', fontSize: 10 }}>Completá el brief de estrategia para iniciar.</p>}
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>

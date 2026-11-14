@@ -40,6 +40,15 @@ describe('ConfigPanel strategy brief', () => {
     expect(startRun).toHaveBeenCalledWith(expect.objectContaining({ combinator: expect.objectContaining({ backtest_mode: 'precise' }) }))
   })
 
+  it('keeps depth-only legacy full disabled with one styled warning', () => {
+    const current = useGeneratorStore.getState()
+    useGeneratorStore.setState({ config: { ...current.config, combinator: { ...current.config.combinator, modules: ['depth'], backtest_mode: 'full' } } })
+    render(<ConfigPanel />)
+    expect(screen.getByRole('button', { name: '▶ GENERATE & BACKTEST' })).toBeDisabled()
+    expect(screen.getByText(/Selecciona al menos General o Order Flow/)).toBeInTheDocument()
+    expect(screen.queryByText('Seleccioná General u Order Flow para iniciar.')).not.toBeInTheDocument()
+  })
+
   it('does not mark optional individual modules required', () => {
     render(<ConfigPanel />)
     expect(screen.getByRole('checkbox', { name: 'General' })).not.toBeChecked()

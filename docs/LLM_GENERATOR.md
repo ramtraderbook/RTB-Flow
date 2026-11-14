@@ -15,7 +15,7 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 ## Modo de la interfaz
 
-En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `precise` para los nuevos runs. La admisión API también normaliza `fast` a `precise` para nuevos requests; el selector legacy Fast/Precise no está disponible en la interfaz. Los runs históricos conservan su configuración persistida. Para iniciar LLM se requiere un brief no vacío; AUTO necesita General u Order Flow, no ambos individualmente.
+En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `precise` para los nuevos runs. La admisión API también normaliza `fast` a `precise` para nuevos requests; el selector legacy Fast/Precise no está disponible en la interfaz. Los runs históricos conservan su configuración persistida: al reanudar un run histórico `fast`, mantiene el modo sellado `fast` y la respuesta informa ese modo; no se convierte silenciosamente. Para iniciar LLM se requiere un brief no vacío; AUTO necesita General u Order Flow, no ambos individualmente.
 
 ## Registro de experimentos
 

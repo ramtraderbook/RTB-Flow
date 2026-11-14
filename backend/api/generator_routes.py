@@ -244,6 +244,15 @@ async def _guard_unresolved_classic(storage, *, allowed_run_id: str | None = Non
 
 # ── Modelos Pydantic ──────────────────────────────────────────────────────────
 
+def _validate_screening_mode_or_400(mode: str) -> None:
+    from backend.generator.models import LLMRunConfig
+
+    errors = LLMRunConfig(run_id="mode-check", backtest_mode=mode).validate()
+    mode_errors = [error for error in errors if error.startswith("backtest_mode=")]
+    if mode_errors:
+        raise HTTPException(status_code=400, detail="; ".join(mode_errors))
+
+
 class CombinatorConfigBody(BaseModel):
     modules: list[str] = ["orderflow", "depth", "general"]
     num_indicators: tuple[int, int] = (2, 3)
@@ -1073,6 +1082,8 @@ async def _start_run_locked(body: RunBody) -> dict:
         )
 
     _reject_legacy_engine_or_400(body.use_nautilus)
+    if body.combinator.backtest_mode == "full":
+        _validate_screening_mode_or_400(body.combinator.backtest_mode)
 
     engine = _get_engine()
     config = _body_to_generator_config(body)
@@ -1350,6 +1361,8 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
         )
 
     _reject_legacy_engine_or_400(body.use_nautilus)
+    if body.combinator.backtest_mode == "full":
+        _validate_screening_mode_or_400(body.combinator.backtest_mode)
 
     storage = _get_storage()
     engine = _get_engine()
@@ -2657,9 +2670,7 @@ async def _start_llm_run_locked(
     if screening_milestone:
         # Reject retired modes before the request assembler's stricter Literal
         # validation, using the same response as ordinary LLM admission.
-        errors = run_config.validate()
-        if errors:
-            raise HTTPException(status_code=400, detail="; ".join(errors))
+        _validate_screening_mode_or_400(run_config.backtest_mode)
         from backend.generator.request_assembler import assemble_strategy_request
 
         request = assemble_strategy_request(
@@ -2832,6 +2843,7 @@ async def _start_llm_run_locked(
                 if not await storage.prepare_request_run_retry(admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id
+                run_config = existing
         else:
             await storage.save_llm_run(run_config)
             try:

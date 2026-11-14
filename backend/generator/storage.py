@@ -1150,7 +1150,11 @@ class GeneratorStorage:
                     {"request": legacy_hash, "executable_config": legacy_stable},
                     sort_keys=True, separators=(",", ":"), default=str,
                 ).encode()).hexdigest()
-                if existing[2] == legacy_hash and stored_admission == legacy_admission:
+                if existing[2] == legacy_hash:
+                    if stored_admission != legacy_admission:
+                        raise StrategyIntentConflictError(
+                            "idempotency_key is already bound to different executable configuration"
+                        )
                     return str(existing[0]), str(existing[1]), False
             if existing[2] != request_hash:
                 raise StrategyIntentConflictError(

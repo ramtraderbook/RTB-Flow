@@ -38,7 +38,10 @@ async def context(tmp_path, monkeypatch):
     process.poll.return_value = None
     monkeypatch.setattr(routes, '_launch_nautilus_worker', lambda *a: (process, str(tmp_path / 'log')))
     monkeypatch.setattr(routes.subprocess, 'Popen', lambda *a, **k: process)
-    catalog = MagicMock(return_value={})
+    catalog = MagicMock(side_effect=lambda **kw: {'general': [{
+        'name': 'trade_aware' if kw['backtest_mode'] == 'precise' else 'legacy',
+        'module': 'general', 'type': 'float', 'description': 'fixture',
+    }]})
     monkeypatch.setattr(routes, 'build_allowed_catalog_from_registry', catalog)
     def no_task(coro, *args, **kwargs):
         coro.close()
@@ -101,6 +104,29 @@ async def test_full_rejected_by_llm_without_persistence(context):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('endpoint,extra', [('run', {}), ('run-manual', {'yaml_content': 'name: test'})])
+async def test_classic_full_matches_llm_rejection(context, endpoint, extra):
+    client, storage, engine, _ = context
+    before = await storage.get_runs()
+    llm = await client.post('llm/runs', json={'strategy_brief': 'order flow', 'run_config': {
+        'backtest_mode': 'full', 'indicator_filters': {'modules': ['general']}}})
+    response = await client.post(endpoint, json={**extra, 'combinator': {'backtest_mode': 'full'}})
+    assert response.status_code == llm.status_code == 400
+    assert response.json() == llm.json()
+    assert await storage.get_runs() == before
+    engine.combinator.generate_auto.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_milestone_omitted_modules_uses_defaults(context, monkeypatch):
+    client, storage, _, _ = context
+    monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
+    response = await client.post('llm/milestones', json={'strategy_brief': 'Trade order flow'})
+    assert response.status_code == 200, response.text
+    assert (await storage.get_llm_run_config(response.json()['run_id'])).indicator_filters['modules']
+
+
+@pytest.mark.asyncio
 async def test_structured_fast_and_precise_have_same_identity(context):
     client, storage, _, _ = context
     request = {'original_instruction': 'order flow', 'strategy_brief': 'order flow',
@@ -153,6 +179,58 @@ async def test_q1_historical_fast_request_replays_without_rewrite(context):
     changed = await client.post('llm/runs', json={'strategy_request': request})
     assert changed.status_code == 409
     assert [p.read_bytes() if p.exists() else None for p in paths] == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['staged', 'error'])
+async def test_historical_resume_reports_sealed_fast_mode(context, status):
+    client, storage, _, catalog = context
+    request = _historical_request()
+    request['ambiguities'] = []
+    body = routes.LLMRunBody.model_validate({'strategy_request': request})
+    body.strategy_request = routes.StrategyRequest.model_validate_json(json.dumps(request))
+    first = await routes.start_llm_run(body)
+    if status == 'error':
+        await storage.mark_run_error(first['run_id'], 'interrupted')
+    catalog.reset_mock()
+    response = await client.post('llm/runs', json={'strategy_request': request})
+    assert response.status_code == 200, response.text
+    assert response.json()['run_id'] == first['run_id']
+    assert response.json()['backtest_mode'] == 'fast'
+    assert (await storage.get_llm_run_config(first['run_id'])).backtest_mode == 'fast'
+    assert [call.kwargs['backtest_mode'] for call in catalog.call_args_list] == ['precise', 'fast']
+
+
+@pytest.mark.asyncio
+async def test_historical_replay_rejects_precise_catalog_for_fast(context):
+    client, storage, _, catalog = context
+    request = _historical_request()
+    body = routes.LLMRunBody.model_validate({'strategy_request': request})
+    body.strategy_request = routes.StrategyRequest.model_validate_json(json.dumps(request))
+    first = await routes.start_llm_run(body)
+    before = await storage.get_run_detail(first['run_id'])
+    catalog.side_effect = lambda **kw: {'general': [{
+        'name': 'trade_aware', 'module': 'general', 'type': 'float', 'description': 'fixture',
+    }]}
+    response = await client.post('llm/runs', json={'strategy_request': request})
+    assert response.status_code == 409
+    assert response.json() == {'detail': 'idempotency_key is already bound to different executable configuration'}
+    assert await storage.get_run_detail(first['run_id']) == before
+
+
+@pytest.mark.asyncio
+async def test_historical_admission_mismatch_reports_executable_configuration(context):
+    client, storage, _, catalog = context
+    request = _historical_request()
+    body = routes.LLMRunBody.model_validate({'strategy_request': request})
+    body.strategy_request = routes.StrategyRequest.model_validate_json(json.dumps(request))
+    first = await routes.start_llm_run(body)
+    before = await storage.get_run_detail(first['run_id'])
+    catalog.side_effect = lambda **kw: {'general': [{'name': 'changed', 'module': 'general', 'type': 'float', 'description': 'fixture'}]}
+    response = await client.post('llm/runs', json={'strategy_request': request})
+    assert response.status_code == 409
+    assert response.json() == {'detail': 'idempotency_key is already bound to different executable configuration'}
+    assert await storage.get_run_detail(first['run_id']) == before
 
 
 @pytest.mark.asyncio
