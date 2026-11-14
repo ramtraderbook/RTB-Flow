@@ -268,3 +268,24 @@ async def test_cold_cache_exact_match_returns_before_parsing_all_history(tmp_pat
         match = await storage.find_cross_run_match('current', target)
         assert match == {'kind': 'duplicate', 'run_id': 'prior', 'strategy_id': 1}
         assert len(calls) <= 501  # the probe plus at most one chunk
+
+
+@pytest.mark.asyncio
+async def test_unrelated_same_direction_strategy_is_not_same_thesis(tmp_path):
+    """JD-B-001: direction alone must not make two strategies the same thesis."""
+    from pathlib import Path
+    import aiosqlite
+
+    strategies = Path(__file__).resolve().parents[2] / 'signals' / 'strategies'
+    prior = (strategies / 'absorption_fade_long.yaml').read_text(encoding='utf-8')
+    probe = (strategies / 'momentum_long.yaml').read_text(encoding='utf-8')
+    async with aiosqlite.connect(tmp_path / 'thesis.db') as conn:
+        await conn.executescript("""
+            CREATE TABLE generator_strategies(
+                id INTEGER, run_id TEXT, yaml_content TEXT, iteration_number INTEGER);
+            CREATE TABLE llm_iterations(run_id TEXT, iteration INTEGER, outcome TEXT);
+        """)
+        await conn.execute('INSERT INTO generator_strategies VALUES (1, ?, ?, NULL)', ('prior', prior))
+        await conn.commit()
+        storage = GeneratorStorage(SimpleNamespace(_conn=conn))
+        assert await storage.find_cross_run_match('current', probe) is None

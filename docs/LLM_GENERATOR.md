@@ -19,7 +19,7 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 ## Duplicados entre runs
 
-Antes de Cribado, el loop compara el YAML efectivo (incluido sizing) con resultados evaluados persistidos de otros runs. Una coincidencia canónica exacta se registra como duplicada y no se vuelve a ejecutar ni consume `max_failures`; una coincidencia de fingerprint de diversidad solo se anota y continúa a Cribado. El resultado anterior no se reutiliza ni concede aprobación: todo finalista requiere fresh Replay Nautilus. La comparación es observacional entre resultados ya persistidos, no una reserva concurrente.
+Antes de Cribado, el loop compara el YAML efectivo (incluido sizing) con resultados evaluados persistidos de otros runs. Una coincidencia canónica exacta se registra como duplicada y no se vuelve a ejecutar ni consume `max_failures`; una coincidencia de tesis (`thesis_fingerprint`: dirección, `primary_timeframe` y el conjunto de módulo/indicador/operador/timeframe de las condiciones requeridas y opcionales; ignora nombre, umbrales, orden, sizing y exits) solo se anota y continúa a Cribado. El resultado anterior no se reutiliza ni concede aprobación: todo finalista requiere fresh Replay Nautilus. La comparación es observacional entre resultados ya persistidos, no una reserva concurrente.
 
 ## Riesgo de búsqueda por candidata
 

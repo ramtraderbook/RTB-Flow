@@ -46,6 +46,39 @@ def diversity_fingerprint(yaml_content: str) -> str:
     return _canonical_hash(hypothesis)
 
 
+def _condition_signature(condition: Any) -> Any:
+    if not isinstance(condition, dict):
+        return _canonical_hash(condition)
+    return [condition.get(key) for key in ("module", "indicator", "operator", "timeframe")]
+
+
+def thesis_fingerprint(yaml_content: str) -> str:
+    """Entry hypothesis of a YAML v2.0 strategy for cross-run "same thesis".
+
+    Direction, primary timeframe and the set of (module, indicator, operator,
+    timeframe) of required and optional conditions. Names, thresholds, order,
+    sizing and exits are ignored: a re-tuned strategy keeps its thesis, a
+    different indicator or timeframe does not.
+    """
+    payload = yaml.safe_load(yaml_content)
+    if not isinstance(payload, dict):
+        raise ValueError("strategy YAML must contain a mapping")
+    required = payload.get("required_conditions") or []
+    optional = payload.get("optional_conditions") or {}
+    optional_list = optional.get("conditions") if isinstance(optional, dict) else optional
+    def _signatures(items: Any) -> list[str]:
+        if not isinstance(items, list):
+            return [_canonical_hash(items)]
+        return sorted(_canonical_hash(_condition_signature(item)) for item in items)
+    hypothesis = {
+        "direction": payload.get("direction"),
+        "primary_timeframe": payload.get("primary_timeframe", payload.get("timeframe")),
+        "required": _signatures(required),
+        "optional": _signatures(optional_list or []),
+    }
+    return _canonical_hash(hypothesis)
+
+
 def build_screening_evidence(
     metrics: dict[str, Any], *, semantic_valid: bool, indicators_supported: bool
 ) -> dict[str, Any]:

@@ -1409,11 +1409,11 @@ class GeneratorStorage:
 
     async def find_cross_run_match(self, run_id: str, yaml_content: str) -> dict[str, Any] | None:
         """Find a persisted evaluated strategy, preferring exact identity over thesis."""
-        from backend.generator.screening_priority import canonical_yaml_sha256, diversity_fingerprint
+        from backend.generator.screening_priority import canonical_yaml_sha256, thesis_fingerprint
         import yaml
 
         identity = canonical_yaml_sha256(yaml_content)
-        thesis = diversity_fingerprint(yaml_content)
+        thesis = thesis_fingerprint(yaml_content)
         conn = self._db._conn
         assert conn is not None
         async with conn.execute(
@@ -1435,7 +1435,7 @@ class GeneratorStorage:
                 if key in cache:
                     continue
                 try:
-                    cache[key] = (canonical_yaml_sha256(text), diversity_fingerprint(text))
+                    cache[key] = (canonical_yaml_sha256(text), thesis_fingerprint(text))
                 except (ValueError, TypeError, AttributeError, yaml.YAMLError):
                     cache[key] = None
 
