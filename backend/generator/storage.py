@@ -22,6 +22,8 @@ import hashlib
 import json
 import os
 import time
+import threading
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +56,7 @@ def production_yaml_stem(strategy_name: str) -> str:
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
 SCHEMA_VERSION = 17
+CROSS_RUN_IDENTITY_CACHE_LIMIT = 50000
 
 
 class StrategyIntentConflictError(ValueError):
@@ -1410,12 +1413,37 @@ class GeneratorStorage:
     async def find_cross_run_match(self, run_id: str, yaml_content: str) -> dict[str, Any] | None:
         """Find a persisted evaluated strategy, preferring exact identity over thesis."""
         from backend.generator.screening_priority import canonical_yaml_sha256, thesis_fingerprint
+        from backend.generator.replay_approval import run_economics, operator_filters_from_run_config
+        from dataclasses import asdict
         import yaml
 
-        identity = canonical_yaml_sha256(yaml_content)
-        thesis = thesis_fingerprint(yaml_content)
+        def context(raw):
+            try:
+                config = json.loads(raw)
+                if not isinstance(config, dict):
+                    return None
+                dates = (config['date_from'], config['date_to'])
+                if not all(isinstance(x, str) and x for x in dates):
+                    return None
+                capital, leverage = config['initial_capital'], config['leverage']
+                if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not 0 < x < float('inf') for x in (capital, leverage)):
+                    return None
+                filters = operator_filters_from_run_config(config)
+                if filters is None:
+                    return None
+                extra = {name: config.get(name, {}) for name in ('screening_gates', 'indicator_filters')}
+                if any(not isinstance(value, dict) for value in extra.values()):
+                    return None
+                return json.dumps([dates, run_economics(config)[0], capital, leverage, asdict(filters), extra], sort_keys=True, allow_nan=False)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                return None
+
         conn = self._db._conn
         assert conn is not None
+        async with conn.execute('SELECT run_id, config_json FROM generator_runs') as cursor:
+            configs = await cursor.fetchall()
+        contexts = await asyncio.to_thread(lambda: {key: context(raw) for key, raw in configs})
+        current = contexts.get(run_id)
         async with conn.execute(
             """SELECT s.id, s.run_id, s.yaml_content FROM generator_strategies s
                LEFT JOIN llm_iterations i ON i.run_id=s.run_id AND i.iteration=s.iteration_number
@@ -1423,43 +1451,43 @@ class GeneratorStorage:
                ORDER BY s.id""", (run_id,)
         ) as cursor:
             rows = await cursor.fetchall()
-        # Canonical parsing costs ~1.5 ms per row (measured: 20k rows ~31 s per
-        # lookup), so identities are memoized by the raw text digest: unchanged
-        # history is parsed once per process and an edited yaml_content is
-        # re-evaluated. Uncached parsing runs off the event loop.
-        cache = self.__dict__.setdefault('_cross_run_identity_cache', {})
+        identity, thesis = await asyncio.to_thread(lambda: (canonical_yaml_sha256(yaml_content), thesis_fingerprint(yaml_content)))
+        cache = self.__dict__.setdefault('_cross_run_identity_cache', OrderedDict())
+        lock = self.__dict__.setdefault('_cross_run_identity_lock', threading.Lock())
 
-        def _identities(texts):
-            for text in texts:
-                key = hashlib.sha256(text.encode('utf-8')).hexdigest()
-                if key in cache:
-                    continue
-                try:
-                    cache[key] = (canonical_yaml_sha256(text), thesis_fingerprint(text))
-                except (ValueError, TypeError, AttributeError, yaml.YAMLError):
-                    cache[key] = None
+        def scan(chunk):
+            note = None
+            with lock:
+                for strategy_id, prior_run, text in chunk:
+                    if not isinstance(text, str):
+                        continue
+                    key = hashlib.sha256(text.encode('utf-8')).hexdigest()
+                    if key not in cache:
+                        try:
+                            cache[key] = (canonical_yaml_sha256(text), thesis_fingerprint(text))
+                        except (ValueError, TypeError, AttributeError, yaml.YAMLError):
+                            cache[key] = None
+                        if len(cache) > CROSS_RUN_IDENTITY_CACHE_LIMIT:
+                            cache.popitem(last=False)
+                    else:
+                        cache.move_to_end(key)
+                    entry = cache[key]
+                    if entry is None:
+                        continue
+                    prior_identity, prior_thesis = entry
+                    if current is not None and contexts.get(prior_run) == current and prior_identity == identity:
+                        return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}, note
+                    if note is None and prior_thesis == thesis:
+                        note = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
+            return None, note
 
-        # Rows are processed in id-ordered chunks so a cold cache still returns
-        # an exact duplicate as soon as its chunk is parsed.
         same_thesis = None
-        chunk_size = 500
-        for start in range(0, len(rows), chunk_size):
-            chunk = rows[start:start + chunk_size]
-            pending = [text for _, _, text in chunk if isinstance(text, str)
-                       and hashlib.sha256(text.encode('utf-8')).hexdigest() not in cache]
-            if pending:
-                await asyncio.to_thread(_identities, pending)
-            for strategy_id, prior_run, prior_yaml in chunk:
-                if not isinstance(prior_yaml, str):
-                    continue
-                entry = cache.get(hashlib.sha256(prior_yaml.encode('utf-8')).hexdigest())
-                if entry is None:
-                    continue
-                prior_identity, prior_thesis = entry
-                if prior_identity == identity:
-                    return {'kind': 'duplicate', 'run_id': prior_run, 'strategy_id': strategy_id}
-                if same_thesis is None and prior_thesis == thesis:
-                    same_thesis = {'kind': 'same_thesis', 'run_id': prior_run, 'strategy_id': strategy_id}
+        for start in range(0, len(rows), 500):
+            duplicate, note = await asyncio.to_thread(scan, rows[start:start + 500])
+            if duplicate:
+                return duplicate
+            if same_thesis is None:
+                same_thesis = note
         return same_thesis
 
     async def count_distinct_canonical_screening_yamls(self, run_id: str) -> int:
@@ -2421,7 +2449,7 @@ class GeneratorStorage:
                     fitness_result.get("total_trades"),
                     fitness_result.get("net_profit"),
                     json.dumps(backtest_result.get("exit_breakdown") or metrics.get("by_exit_reason") or {}, default=str),
-                    json.dumps(fitness_result, default=str),
+                    json.dumps({**fitness_result, **({'cross_run_note': backtest_result['cross_run_note']} if backtest_result.get('cross_run_note') else {})}, default=str),
                     now_iso,
                     outcome,
                     cost_usd,
@@ -2430,9 +2458,8 @@ class GeneratorStorage:
                     tokens_out,
                     strategy_yaml or "",  # raw_yaml: YAML crudo del LLM
                     audit_blob or "",     # llm_audit_json: audit del contrato v2
-                    'same_thesis' if backtest_result.get('cross_run_note') else None,
-                    json.dumps({'layer': 'same_thesis', 'summary': backtest_result['cross_run_note'], 'payload': None})
-                    if backtest_result.get('cross_run_note') else None,
+                    None,
+                    None,
                 ),
             )
             await conn.commit()
@@ -2475,6 +2502,14 @@ class GeneratorStorage:
         )
 
         if has_all:
+            # Iterations that are neither passed nor failed still count in the run.
+            async with conn.execute("SELECT COUNT(*), SUM(CASE WHEN outcome='duplicate' THEN 1 ELSE 0 END), SUM(CASE WHEN outcome='skipped' THEN 1 ELSE 0 END) FROM llm_iterations WHERE run_id=? AND outcome NOT IN ('backtesting','in_progress','prompting','validating')", (run_id,)) as cur:
+                counts = await cur.fetchone()
+            total = max(passed_count + failed_count, int(counts[0] or 0))
+            config = await self.get_run_config_dict(run_id)
+            if isinstance(config, dict):
+                config['iteration_stats'] = {'duplicate_count': int(counts[1] or 0), 'other_count': int(counts[2] or 0)}
+                await conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (json.dumps(config, default=str), run_id))
             # UPDATE directo con valores provistos
             await conn.execute(
                 """
@@ -2489,7 +2524,7 @@ class GeneratorStorage:
                 WHERE run_id = ?
                 """,
                 (
-                    passed_count + failed_count,  # total_tested
+                    total,  # includes duplicate and skipped iterations
                     passed_count,
                     failed_count,
                     passed_count,
@@ -2638,6 +2673,8 @@ class GeneratorStorage:
                             d[field] = json.loads(raw)
                         except Exception:
                             pass
+                breakdown = d.get('fitness_breakdown_json')
+                d['cross_run_note'] = breakdown.get('cross_run_note') if isinstance(breakdown, dict) else None
                 results.append(d)
             return results
 

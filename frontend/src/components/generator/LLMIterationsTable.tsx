@@ -223,6 +223,11 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
                         {reason}
                       </div>
                     )}
+                    {iter.cross_run_note && (
+                      <div title={iter.cross_run_note} style={{ fontSize: 9, color: '#a78bfa', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        Misma tesis: {iter.cross_run_note}
+                      </div>
+                    )}
                   </td>
 
                   {/* NOMBRE */}

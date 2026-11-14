@@ -9,6 +9,7 @@ const OUTCOME_META: Record<string, any> = {
   fail_parse:    { bg: '#2a0a0a', border: '#f87171', fg: '#f87171', label: 'FAIL PARSE', title: 'Respuesta LLM inválida: no se pudo extraer/parsear el YAML.' },
   fail_validate: { bg: '#2a1500', border: '#fb923c', fg: '#fb923c', label: 'FAIL VALID', title: 'YAML parseó, pero violó reglas semánticas/sintácticas: R01, RA01, fire-rate, indicador inválido, etc.' },
   skipped:       { bg: '#1f1f1f', border: '#6b7280', fg: '#9ca3af', label: 'SKIPPED', title: 'Iteración omitida; normalmente dry-run o control interno.' },
+  duplicate:     { bg: '#1f1f1f', border: '#a78bfa', fg: '#c4b5fd', label: 'DUPLICADA', title: 'Repite una estrategia ya evaluada en la misma ventana, con los mismos costos y filtros.' },
   // Estados provisionales / en curso — persisted por upsert_llm_iteration_early
   backtesting:   { bg: '#0a1a2a', border: '#3b82f6', fg: '#60a5fa', label: 'BT RUN', title: 'Backtest en ejecución para esta iteración.' },
   in_progress:   { bg: '#0a1a2a', border: '#3b82f6', fg: '#60a5fa', label: 'RUNNING', title: 'Iteración en progreso.' },

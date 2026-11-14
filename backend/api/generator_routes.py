@@ -3164,6 +3164,8 @@ async def llm_run_status(run_id: str) -> dict:
         target_passed = ft.get("target_passed")
         proc_alive = _current_process.poll() is None
         control_flags = await storage.get_llm_control_flags(run_id)
+        config = await storage.get_run_config_dict(run_id)
+        iteration_stats = config.get('iteration_stats', {}) if isinstance(config, dict) else {}
         pause_requested = bool(control_flags.get("pause_requested"))
         return {
             "run_id": run_id,
@@ -3173,6 +3175,8 @@ async def llm_run_status(run_id: str) -> dict:
             "target_passed": target_passed,
             "passed_count": run_config.passed_count,
             "failed_count": run_config.failed_count,
+            "duplicate_count": iteration_stats.get('duplicate_count', 0),
+            "other_count": iteration_stats.get('other_count', 0),
             "best_fitness": run_config.best_fitness,
             "stop_reason": getattr(run_config, "stop_reason", None),
             "subprocess_alive": proc_alive,
@@ -3192,12 +3196,16 @@ async def llm_run_status(run_id: str) -> dict:
             if active_run_cfg:
                 ft = getattr(active_run_cfg, "fitness_targets", {}) or {}
                 target_passed = ft.get("target_passed") or getattr(active_run_cfg, "target_passed", None)
+            config = await _get_storage().get_run_config_dict(run_id)
+            iteration_stats = config.get('iteration_stats', {}) if isinstance(config, dict) else {}
             return {
                 "run_id": run_id,
                 "status": "running",
                 "run_type": "llm",
                 "max_iterations": max_iters,
                 "target_passed": target_passed,
+                "duplicate_count": iteration_stats.get('duplicate_count', 0),
+                "other_count": iteration_stats.get('other_count', 0),
                 "progress": progress.to_dict() if hasattr(progress, "to_dict") else progress,
             }
 
@@ -3213,6 +3221,8 @@ async def llm_run_status(run_id: str) -> dict:
     # Extraer target_passed desde fitness_targets o config legacy
     ft = run_config.fitness_targets or {}
     target_passed = ft.get("target_passed")
+    config = await storage.get_run_config_dict(run_id)
+    iteration_stats = config.get('iteration_stats', {}) if isinstance(config, dict) else {}
 
     return {
         "run_id": run_id,
@@ -3222,6 +3232,8 @@ async def llm_run_status(run_id: str) -> dict:
         "target_passed": target_passed,
         "passed_count": run_config.passed_count,
         "failed_count": run_config.failed_count,
+        "duplicate_count": iteration_stats.get('duplicate_count', 0),
+        "other_count": iteration_stats.get('other_count', 0),
         "best_fitness": run_config.best_fitness,
         "stop_reason": getattr(run_config, "stop_reason", None),
         **({'worker_liveness': recovered[run_id]} if run_id in recovered else {}),

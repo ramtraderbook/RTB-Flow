@@ -33,7 +33,7 @@ async def test_cross_run_matching_excludes_unevaluated_and_same_run(tmp_path):
         await save('broken', 1, 'fail_fitness', 'name: [')
         strategy_id = await save('other', 2, 'fail_fitness', yaml_text)
         match = await storage.find_cross_run_match('current', 'direction: LONG\nname: alpha\n')
-        assert match == {'kind': 'duplicate', 'run_id': 'other', 'strategy_id': strategy_id}
+        assert match == {'kind': 'same_thesis', 'run_id': 'other', 'strategy_id': strategy_id}
         match = await storage.find_cross_run_match('current', 'name: beta\ndirection: LONG\n')
         assert match == {'kind': 'same_thesis', 'run_id': 'other', 'strategy_id': strategy_id}
     finally:
@@ -44,7 +44,7 @@ async def test_cross_run_matching_excludes_unevaluated_and_same_run(tmp_path):
 # The exact-duplicate case is covered realistically by
 # test_second_run_with_identical_proposal_skips_backtest (a hand-built prior YAML
 # would skip the loop's own normalization and not be an exact duplicate).
-@pytest.mark.parametrize('kind', ['same_thesis', 'unique'])
+@pytest.mark.parametrize('kind', ['same_thesis', 'unique', 'lookup_error'])
 async def test_loop_cross_run_behavior(tmp_path, kind):
     db = Database(str(tmp_path / 'loop.db'))
     await db.connect()
@@ -80,6 +80,8 @@ async def test_loop_cross_run_behavior(tmp_path, kind):
             return kwargs['yaml_dict'], kwargs['result'], False
         iterator._run_semantic_validation_with_retry = semantic
         iterator._detect_fire_rate_antipatterns = MagicMock(return_value=[])
+        if kind == 'lookup_error':
+            storage.find_cross_run_match = AsyncMock(side_effect=RuntimeError('lookup unavailable'))
         iterator._eval_via_nautilus_subprocess = AsyncMock(return_value=({}, [], None, {
             'passes_filters': 0, 'fitness_score': 0, 'filter_failures': '[]'}))
         with patch('backend.generator.llm_designer.iterator.validate_strategy_dict_with_catalog', return_value=[]), \
@@ -101,7 +103,9 @@ async def test_loop_cross_run_behavior(tmp_path, kind):
             assert iterator._eval_via_nautilus_subprocess.await_count == 1
             assert rows[0]['outcome'] == 'fail_fitness'
             if kind == 'same_thesis':
-                assert rows[0]['rejection_details']['summary'] == f'same thesis as run prior strategy {strategy_id}'
+                assert rows[0]['rejection_layer'] is None
+                assert rows[0]['rejection_details'] is None
+                assert rows[0]['cross_run_note'] == f'same thesis as run prior strategy {strategy_id}'
                 request = iterator._prompt_builder.build_request(2, [], summary.iterations[0])
                 assert 'same thesis as run prior' in request.messages[-1].content
             else:
@@ -161,6 +165,9 @@ async def test_second_run_with_identical_proposal_skips_backtest(tmp_path):
         assert second[0]['rejection_layer'] == 'duplicate'
         assert second[0]['rejection_details']['summary'].startswith('duplicate of run run_a strategy ')
         assert summary_b.failed_count == 0
+        run = await storage.get_run_detail('run_b')
+        assert run['total_tested'] == 1
+        assert run['config']['iteration_stats']['duplicate_count'] == 1
         assert build_rejection_funnel(second)['by_rejection_layer']['duplicate'] == 1
         request = it_b._prompt_builder.build_request(2, [], summary_b.iterations[0])
         assert 'duplicate of run run_a' in request.messages[-1].content
@@ -178,6 +185,9 @@ async def test_lookup_parses_each_stored_yaml_once_and_sees_edits(tmp_path, monk
     try:
         storage = GeneratorStorage(db)
         await storage.initialize()
+        cfg = dict(strategy_brief='test', date_from='2026-01-01', date_to='2026-01-10', indicator_filters={'modules': ['general']})
+        await storage.save_llm_run(LLMRunConfig(run_id='prior', **cfg))
+        await storage.save_llm_run(LLMRunConfig(run_id='current', **cfg))
         prior = {'name': 'p', 'direction': 'LONG', 'required_conditions': []}
         sid = await storage.save_llm_iteration(
             run_id='prior', iteration_number=1, strategy_yaml='', yaml_content=yaml.safe_dump(prior),
@@ -214,6 +224,9 @@ async def test_concurrent_lookup_preserves_results_and_parses_off_loop(tmp_path,
                 id INTEGER, run_id TEXT, yaml_content TEXT, iteration_number INTEGER);
             CREATE TABLE llm_iterations(run_id TEXT, iteration INTEGER, outcome TEXT);
         """)
+        await conn.execute('CREATE TABLE generator_runs(run_id TEXT, config_json TEXT)')
+        config = '{"date_from":"2026-01-01","date_to":"2026-01-10","initial_capital":1000,"leverage":1,"fitness_targets":{}}'
+        await conn.executemany('INSERT INTO generator_runs VALUES (?,?)', [(name, config) for name in ('current', 'broken', 'earliest', 'exact')])
         rows = [(1, 'broken', 'name: [', None),
                 (2, 'earliest', 'name: alpha\ndirection: LONG', None),
                 (3, 'exact', 'name: beta\ndirection: LONG', None)]
@@ -238,7 +251,7 @@ async def test_concurrent_lookup_preserves_results_and_parses_off_loop(tmp_path,
         assert all(thread != main_thread for text, thread in calls if text in stored_only)
         calls.clear()
         assert await storage.find_cross_run_match('current', probes[0]) == expected[0]
-        assert calls == [(probes[0], main_thread)]
+        assert len(calls) == 1 and calls[0][0] == probes[0] and calls[0][1] != main_thread
         await conn.execute('UPDATE generator_strategies SET yaml_content=? WHERE id=3', (probes[2],))
         await conn.commit()
         assert await storage.find_cross_run_match('current', probes[2]) == expected[0]
@@ -256,6 +269,9 @@ async def test_cold_cache_exact_match_returns_before_parsing_all_history(tmp_pat
                 id INTEGER, run_id TEXT, yaml_content TEXT, iteration_number INTEGER);
             CREATE TABLE llm_iterations(run_id TEXT, iteration INTEGER, outcome TEXT);
         """)
+        await conn.execute('CREATE TABLE generator_runs(run_id TEXT, config_json TEXT)')
+        config = '{"date_from":"2026-01-01","date_to":"2026-01-10","initial_capital":1000,"leverage":1,"fitness_targets":{}}'
+        await conn.executemany('INSERT INTO generator_runs VALUES (?,?)', [(name, config) for name in ('current', 'prior')])
         target = 'name: beta\ndirection: LONG'
         rows = [(1, 'prior', target, None)] + [
             (i, 'prior', f'name: s{i}\ndirection: SHORT\nx: {i}', None) for i in range(2, 2002)]
@@ -285,7 +301,116 @@ async def test_unrelated_same_direction_strategy_is_not_same_thesis(tmp_path):
                 id INTEGER, run_id TEXT, yaml_content TEXT, iteration_number INTEGER);
             CREATE TABLE llm_iterations(run_id TEXT, iteration INTEGER, outcome TEXT);
         """)
+        await conn.execute('CREATE TABLE generator_runs(run_id TEXT, config_json TEXT)')
         await conn.execute('INSERT INTO generator_strategies VALUES (1, ?, ?, NULL)', ('prior', prior))
         await conn.commit()
         storage = GeneratorStorage(SimpleNamespace(_conn=conn))
         assert await storage.find_cross_run_match('current', probe) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['equal', 'date_from', 'date_to', 'taker_fee', 'maker_fee', 'slippage_pct', 'initial_capital', 'leverage', 'fitness_targets', 'screening_gates', 'unreadable'])
+async def test_duplicate_requires_matching_persisted_context(tmp_path, change):
+    import json
+    db = Database(str(tmp_path / 'context.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        base = dict(strategy_brief='test', date_from='2026-01-01', date_to='2026-01-10',
+                    indicator_filters={'modules': ['general']}, fitness_targets={'min_pf': 1.2})
+        await storage.save_llm_run(LLMRunConfig(run_id='prior', **base))
+        await storage.save_llm_run(LLMRunConfig(run_id='current', **base))
+        text = 'name: alpha\ndirection: LONG\nrequired_conditions: []\n'
+        sid = await storage.save_llm_iteration(run_id='prior', iteration_number=1, strategy_yaml='', yaml_content=text,
+                    backtest_result={'outcome': 'fail_fitness'}, fitness_result={'strategy_name': 'alpha', 'passes_filters': False})
+        config = await storage.get_run_config_dict('prior')
+        values = {'date_from': '2026-01-02', 'date_to': '2026-01-11', 'taker_fee': 0.0006,
+                  'maker_fee': 0.0003, 'slippage_pct': 0.02, 'initial_capital': 2000, 'leverage': 2,
+                  'fitness_targets': {'min_pf': 1.3}, 'screening_gates': {'min_trades': 2}}
+        if change in values:
+            config[change] = values[change]
+        encoded = '{bad' if change == 'unreadable' else json.dumps(config)
+        await db._conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (encoded, 'prior'))
+        await db._conn.commit()
+        match = await storage.find_cross_run_match('current', text)
+        assert match == {'kind': 'duplicate' if change == 'equal' else 'same_thesis', 'run_id': 'prior', 'strategy_id': sid}
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_early_break_persists_reconciled_counts_in_status(tmp_path, monkeypatch):
+    from backend.api import generator_routes as routes
+    from backend.generator.llm_designer.iterator import _DuplicateOutcome
+    from backend.generator.llm_designer.models import IterationResult, IterationOutcome
+    db = Database(str(tmp_path / 'early_stats.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        cfg = LLMRunConfig(run_id='stats', strategy_brief='test', date_from='2026-01-01', date_to='2026-01-10', max_iterations=5, indicator_filters={'modules': ['general']}, catalog_snapshot={'allowed_catalog': {'general': []}})
+        await storage.save_llm_run(cfg)
+        iterator = StrategyIterator(cfg, DesignerConfig(provider='stub'), storage, MagicMock())
+        iterator._MAX_CONSECUTIVE_PROVIDER_ERRORS = 1
+        async def iteration(iteration, **kwargs):
+            outcome = _DuplicateOutcome.DUPLICATE if iteration == 1 else IterationOutcome.FAIL_PROVIDER
+            await storage.save_rejected_strategy('stats', iteration, '', '', 'duplicate' if iteration == 1 else 'provider', 'test', outcome.value)
+            return IterationResult(iteration=iteration, outcome=outcome, transient_provider_error=iteration == 2)
+        iterator._run_iteration = iteration
+        summary = await iterator.run(data_dir=str(tmp_path), output_dir=str(tmp_path))
+        detail = await storage.get_run_detail('stats')
+        stats = detail['config']['iteration_stats']
+        assert summary.total_iterations == detail['total_tested'] == 2
+        assert detail['passed_count'] + detail['failed_count'] + stats['duplicate_count'] + stats['other_count'] == 2
+        assert (detail['failed_count'], stats['duplicate_count']) == (1, 1)
+        monkeypatch.setattr(routes, '_storage', storage)
+        monkeypatch.setattr(routes, '_current_run_id', 'stats')
+        monkeypatch.setattr(routes, '_current_process', SimpleNamespace(poll=lambda: 0))
+        response = await routes.llm_run_status('stats')
+        assert response['duplicate_count'] == 1
+        assert response['failed_count'] == 1
+        monkeypatch.setattr(routes, '_current_process', None)
+        monkeypatch.setattr(routes, '_engine', SimpleNamespace(_current_run={'iteration': 2}, _current_iterator=None))
+        response = await routes.llm_run_status('stats')
+        assert response['duplicate_count'] == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_lookup_evicts_and_hashes_rows_off_event_loop(tmp_path, monkeypatch):
+    import threading
+    import backend.generator.storage as storage_module
+    import backend.generator.screening_priority as priority
+    db = Database(str(tmp_path / 'bounded.db'))
+    await db.connect()
+    try:
+        store = GeneratorStorage(db)
+        await store.initialize()
+        texts = [f'name: item{i}\ndirection: LONG\n' for i in range(3)]
+        for i, text in enumerate(texts):
+            await store.save_llm_iteration(run_id='prior', iteration_number=i+1, strategy_yaml='', yaml_content=text,
+                backtest_result={'outcome': 'fail_fitness'}, fitness_result={'strategy_name': str(i), 'passes_filters': False})
+        monkeypatch.setattr(storage_module, 'CROSS_RUN_IDENTITY_CACHE_LIMIT', 2, raising=False)
+        threads = []
+        real_hash, real_parse = storage_module.hashlib.sha256, priority.canonical_yaml_sha256
+        def traced_hash(value=b'', *args, **kwargs):
+            if isinstance(value, bytes) and value.decode('utf-8', errors='ignore') in texts:
+                threads.append(('hash', threading.get_ident()))
+            return real_hash(value, *args, **kwargs)
+        def traced_parse(value):
+            if value in texts:
+                threads.append(('parse', threading.get_ident()))
+            return real_parse(value)
+        monkeypatch.setattr(storage_module.hashlib, 'sha256', traced_hash)
+        monkeypatch.setattr(priority, 'canonical_yaml_sha256', traced_parse)
+        await store.find_cross_run_match('current', 'name: probe\ndirection: SHORT')
+        assert len(store._cross_run_identity_cache) == 2
+        assert {kind for kind, _ in threads} == {'hash', 'parse'}
+        assert all(thread != threading.get_ident() for _, thread in threads)
+        threads.clear()
+        await store.find_cross_run_match('current', 'name: probe\ndirection: SHORT')
+        assert any(kind == 'parse' for kind, _ in threads)
+    finally:
+        await db.close()

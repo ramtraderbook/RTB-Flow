@@ -653,7 +653,14 @@ class StrategyIterator:
                 )
             raise
         finally:
-            pass  # placeholder para cleanup futuro (ej: cerrar conexiones externas)
+            # Also flush the last completed iteration on early exit or cancellation.
+            try:
+                await self._storage.update_run_stats(
+                    run_id=run_id, best_fitness=summary.best_fitness,
+                    passed_count=summary.passed_count, failed_count=summary.failed_count,
+                )
+            except Exception as exc:
+                logger.warning("[StrategyIterator] No se pudo finalizar run stats: %s", exc)
 
         summary.elapsed_seconds = time.time() - start_time
 
@@ -1755,7 +1762,11 @@ class StrategyIterator:
         yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
         evaluated_yaml = yaml.dump(yaml_dict_local_n, allow_unicode=True, default_flow_style=False,
                                    sort_keys=False, width=120)
-        match = await self._storage.find_cross_run_match(run_id, evaluated_yaml)
+        try:
+            match = await self._storage.find_cross_run_match(run_id, evaluated_yaml)
+        except Exception as exc:
+            logger.warning("[StrategyIterator] Cross-run lookup failed for run %s: %s", run_id, exc)
+            match = None
         if match:
             reference = f"run {match['run_id']} strategy {match['strategy_id']}"
             if match['kind'] == 'duplicate':

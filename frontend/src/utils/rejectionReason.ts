@@ -37,10 +37,12 @@ const num = (value: any) => (typeof value === 'number'
   ? formatNumber(value, Number.isInteger(value) ? 0 : 2) : String(value ?? '—'))
 
 export function rejectionReason(iter: any): string {
-  if (!iter || (iter.outcome === 'pass' && iter.rejection_layer !== 'same_thesis')) return ''
-  const details = asObject(iter.rejection_details)
+  if (!iter || iter.outcome === 'pass') return ''
+  const rawDetails = asObject(iter.rejection_details)
+  const legacyNote = iter.rejection_layer === 'same_thesis' || rawDetails?.layer === 'same_thesis'
+  const details = legacyNote ? null : rawDetails
   const summary = details ? String(details.summary || details.message || '').trim()
-    : typeof iter.rejection_details === 'string' ? iter.rejection_details.trim() : ''
+    : !legacyNote && typeof iter.rejection_details === 'string' ? iter.rejection_details.trim() : ''
   if (summary) {
     const layer = iter.rejection_layer || details?.layer
     return layer ? `${LAYER_LABELS[layer] || layer}: ${summary}` : summary

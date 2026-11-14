@@ -55,10 +55,11 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
   const total = iters.length
   const passed = iters.filter(i => i.outcome === 'pass').length
   const skipped = iters.filter(i => i.outcome === 'skipped').length
+  const duplicates = iters.length ? iters.filter(i => i.outcome === 'duplicate').length : (runStatus.duplicate_count ?? 0)
   // Filas provisionales (en curso) no cuentan como failed ni como skipped
   const IN_PROGRESS_OUTCOMES = new Set(['backtesting', 'in_progress', 'prompting', 'validating'])
   const inProgress = iters.filter(i => IN_PROGRESS_OUTCOMES.has(i.outcome)).length
-  const failed = total - passed - skipped - inProgress
+  const failed = total - passed - skipped - inProgress - (iters.length ? duplicates : 0)
   const totalCost = iters.reduce((s, i) => s + (i.cost_usd || 0), 0)
   const totalTokens = iters.reduce((s, i) => s + (i.tokens_in || 0) + (i.tokens_out || 0), 0)
   const bestFitness = iters.length > 0
@@ -105,6 +106,11 @@ export default function LLMSummaryBar({ runStatus, iterations }: { runStatus?: a
       <div style={S.chip}>
         <span style={S.chipLabel}>FAIL</span>
         <span style={S.chipValue('#f87171')}>{failed}</span>
+      </div>
+
+      <div style={S.chip}>
+        <span style={S.chipLabel}>duplicadas</span>
+        <span style={S.chipValue('#a78bfa')}>{duplicates}</span>
       </div>
 
       {/* SKIP */}
