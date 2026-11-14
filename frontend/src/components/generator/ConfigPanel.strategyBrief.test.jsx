@@ -22,6 +22,38 @@ describe('ConfigPanel strategy brief', () => {
     useGeneratorStore.setState(initialState, true)
   })
 
+  it('shows precise screening in both tabs without legacy mode selectors', () => {
+    render(<ConfigPanel />)
+    expect(screen.getByText('Cribado Nautilus (precise)')).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Fast' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('LLM'))
+    expect(screen.getByText('Cribado Nautilus (precise)')).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Fast' })).not.toBeInTheDocument()
+  })
+
+  it('sends precise in AUTO even when the current config is legacy fast', () => {
+    const current = useGeneratorStore.getState()
+    const startRun = vi.fn()
+    useGeneratorStore.setState({ config: { ...current.config, combinator: { ...current.config.combinator, backtest_mode: 'fast' } }, startRun })
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByRole('button', { name: '▶ GENERATE & BACKTEST' }))
+    expect(startRun).toHaveBeenCalledWith(expect.objectContaining({ combinator: expect.objectContaining({ backtest_mode: 'precise' }) }))
+  })
+
+  it('does not mark optional individual modules required', () => {
+    render(<ConfigPanel />)
+    expect(screen.getByRole('checkbox', { name: 'General' })).not.toBeChecked()
+    expect(screen.queryByText('REQUERIDO')).not.toBeInTheDocument()
+  })
+
+  it('explains disabled launch requirements', () => {
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+    expect(screen.getByText('Completá el brief de estrategia para iniciar.')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('STRATEGY BRIEF'), { target: { value: 'Hypothesis' } })
+    expect(screen.queryByText('Completá el brief de estrategia para iniciar.')).not.toBeInTheDocument()
+  })
+
   it('renders a required bounded natural-language input and stores operator text', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))

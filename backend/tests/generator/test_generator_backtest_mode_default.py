@@ -1,0 +1,133 @@
+"""Public admission uses the catalog compatible with Nautilus Cribado."""
+import asyncio
+import json
+from unittest.mock import MagicMock
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from backend.api import generator_routes as routes
+from backend.generator.models import LLMRunConfig
+from backend.generator.storage import GeneratorStorage
+from backend.storage.database import Database
+
+
+@pytest_asyncio.fixture
+async def context(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / 'generator.db'))
+    await db.connect()
+    storage = GeneratorStorage(db)
+    await storage.initialize()
+    engine = MagicMock()
+    engine.data_dir = str(tmp_path)
+    engine.combinator.generate_auto.return_value = []
+    monkeypatch.setattr(routes, '_storage', storage)
+    monkeypatch.setattr(routes, '_engine', engine)
+    monkeypatch.setattr(routes, '_llm_start_lock', asyncio.Lock())
+    monkeypatch.setattr(routes, '_current_run_id', None)
+    monkeypatch.setattr(routes, '_current_process', None)
+    monkeypatch.setattr(routes, '_current_task', None)
+    monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'python')
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *a, **k: None)
+    monkeypatch.setattr(routes, '_validate_manual_yaml_or_raise', lambda *a: None)
+    monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))
+    process = MagicMock(pid=99999)
+    process.poll.return_value = None
+    monkeypatch.setattr(routes, '_launch_nautilus_worker', lambda *a: (process, str(tmp_path / 'log')))
+    monkeypatch.setattr(routes.subprocess, 'Popen', lambda *a, **k: process)
+    catalog = MagicMock(return_value={})
+    monkeypatch.setattr(routes, 'build_allowed_catalog_from_registry', catalog)
+    def no_task(coro, *args, **kwargs):
+        coro.close()
+        return MagicMock()
+    monkeypatch.setattr(routes.asyncio, 'create_task', no_task)
+    app = FastAPI()
+    app.include_router(routes.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test/api/generator') as client:
+        yield client, storage, engine, catalog
+    await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['fast', None])
+async def test_auto_admission_uses_precise(context, mode):
+    client, storage, engine, _ = context
+    response = await client.post('run', json={'combinator': {} if mode is None else {'backtest_mode': mode}})
+    assert response.status_code == 200, response.text
+    assert engine.combinator.generate_auto.call_args.args[0].backtest_mode == 'precise'
+    row = await storage.get_run_detail(response.json()['run_id'])
+    assert row['backtest_mode'] == 'precise'
+    assert json.loads(row['config_json'])['combinator']['backtest_mode'] == 'precise'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['fast', None])
+async def test_llm_admission_uses_precise(context, mode):
+    client, storage, _, catalog = context
+    response = await client.post('llm/runs', json={'strategy_brief': 'Trade order flow',
+        'run_config': {'indicator_filters': {'modules': ['orderflow']},
+                       **({} if mode is None else {'backtest_mode': mode})}})
+    assert response.status_code == 200, response.text
+    assert catalog.call_args.kwargs['backtest_mode'] == 'precise'
+    run = await storage.get_llm_run_config(response.json()['run_id'])
+    assert run.backtest_mode == 'precise'
+    assert run.catalog_snapshot['backtest_mode'] == 'precise'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['fast', None])
+async def test_manual_admission_persists_precise(context, mode):
+    client, storage, _, _ = context
+    response = await client.post('run-manual', json={'yaml_content': 'name: test',
+        'combinator': {} if mode is None else {'backtest_mode': mode}})
+    assert response.status_code == 200, response.text
+    row = await storage.get_run_detail(response.json()['run_id'])
+    assert row['backtest_mode'] == 'precise'
+    assert json.loads(row['config_json'])['combinator']['backtest_mode'] == 'precise'
+
+
+@pytest.mark.asyncio
+async def test_full_rejected_by_llm_without_persistence(context):
+    client, storage, _, _ = context
+    before = await storage.get_runs()
+    response = await client.post('llm/runs', json={'strategy_brief': 'order flow',
+        'run_config': {'backtest_mode': 'full', 'indicator_filters': {'modules': ['general']}}})
+    assert response.status_code == 400
+    assert "backtest_mode='full' RETIRADO" in response.json()['detail']
+    assert await storage.get_runs() == before
+
+
+@pytest.mark.asyncio
+async def test_structured_fast_and_precise_have_same_identity(context):
+    client, storage, _, _ = context
+    request = {'original_instruction': 'order flow', 'strategy_brief': 'order flow',
+        'direction': 'LONG', 'allowed_modules': ['general'], 'trigger_timeframes': ['5m'],
+        'context_timeframes': ['4h'], 'date_window': {'date_from': '2026-01-01', 'date_to': '2026-01-10'},
+        'economics': {'initial_capital': 1000, 'leverage': 1, 'slippage_pct': 0.01,
+                      'taker_fee': 0.00055, 'maker_fee': 0.0002},
+        'execution_constraints': {'backtest_mode': 'fast', 'max_iterations': 3, 'use_nautilus': True},
+        'mode': 'staged', 'ambiguities': ['operator decision'], 'idempotency_key': 'normalize-1'}
+    first = await client.post('llm/runs', json={'strategy_request': request})
+    assert first.status_code == 200, first.text
+    request['execution_constraints']['backtest_mode'] = 'precise'
+    second = await client.post('llm/runs', json={'strategy_request': request})
+    assert second.status_code == 200, second.text
+    assert second.json()['run_id'] == first.json()['run_id']
+    assert second.json()['request_id'] == first.json()['request_id']
+    assert second.json()['idempotent_replay'] is True
+    assert (await storage.get_llm_run_config(first.json()['run_id'])).backtest_mode == 'precise'
+
+
+@pytest.mark.asyncio
+async def test_historical_fast_remains_visible(context):
+    client, storage, _, _ = context
+    run = LLMRunConfig(run_id='llm_historical', backtest_mode='fast', status='completed',
+                       strategy_brief='order flow', indicator_filters={'modules': ['general']},
+                       date_from='2026-01-01', date_to='2026-01-03')
+    await storage.save_llm_run(run)
+    response = await client.get('runs/llm_historical')
+    assert response.status_code == 200
+    assert response.json()['backtest_mode'] == 'fast'
+    assert (await storage.get_llm_run_config('llm_historical')).backtest_mode == 'fast'

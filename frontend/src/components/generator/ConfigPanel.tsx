@@ -556,16 +556,9 @@ function LLMConfigSection() {
             ))}
           </div>
         </div>
-        <div style={{ ...S.col, maxWidth: 100 }}>
+        <div style={S.col}>
           <div style={S.label}>MODO BACKTEST</div>
-          <select
-            style={S.select}
-            value={llm.backtest_mode}
-            onChange={(e) => setLLMConfig({ backtest_mode: e.target.value })}
-          >
-            <option value="fast">Fast</option>
-            <option value="precise">Precise</option>
-          </select>
+          <div>Cribado Nautilus (precise)</div>
         </div>
       </div>
 
@@ -1048,7 +1041,7 @@ export default function ConfigPanel() {
       // Config auto: manda todo (combinator ya incluye sizing_mode y campos de sizing)
       const autoConfig = {
         mode: 'auto',
-        combinator: c,
+        combinator: { ...c, backtest_mode: 'precise' },
         date_from: config.date_from,
         date_to: config.date_to,
         initial_capital: config.initial_capital,
@@ -1095,10 +1088,10 @@ export default function ConfigPanel() {
           <div style={S.section}>MODULOS</div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 8 }}>
             {[
-              { id: 'orderflow', label: 'Order Flow', hasRequired: true },
-              { id: 'depth', label: 'Depth', hasRequired: c.backtest_mode === 'full' },
-              { id: 'general', label: 'General', hasRequired: true },
-            ].map(({ id, label, hasRequired }) => (
+              { id: 'orderflow', label: 'Order Flow' },
+              { id: 'depth', label: 'Depth' },
+              { id: 'general', label: 'General' },
+            ].map(({ id, label }) => (
               <label key={id} style={S.checkRow}>
                 <input
                   type="checkbox"
@@ -1107,7 +1100,6 @@ export default function ConfigPanel() {
                   onChange={() => handleModuleToggle(id)}
                 />
                 <span style={{ color: c.modules.includes(id) ? '#e5e7eb' : '#6b7280' }}>{label}</span>
-                {hasRequired && <span style={{ fontSize: 9, color: '#22c55e', marginLeft: 2 }}>REQUERIDO</span>}
               </label>
             ))}
           </div>
@@ -1392,14 +1384,9 @@ export default function ConfigPanel() {
                 value={c.max_strategies}
                 onChange={(e) => setCombinator({ max_strategies: +e.target.value })} />
             </div>
-            <div style={{ ...S.col, maxWidth: 80 }}>
+            <div style={S.col}>
               <div style={S.label}>MODO</div>
-              <select style={S.select}
-                value={c.backtest_mode}
-                onChange={(e) => setCombinator({ backtest_mode: e.target.value })}>
-                <option value="fast">Fast</option>
-                <option value="precise">Precise</option>
-              </select>
+              <div>Cribado Nautilus (precise)</div>
             </div>
           </div>
         </div>
@@ -1548,6 +1535,9 @@ export default function ConfigPanel() {
 
       </div>)}
 
+      {!isRunning && loading && <p role="status">Esperá a que termine la operación en curso.</p>}
+      {!isRunning && activeTab === 'llm' && llmBriefMissing && <p>Completá el brief de estrategia para iniciar.</p>}
+      {!isRunning && activeTab === 'auto' && !hasRequiredModules && <p>Seleccioná General u Order Flow para iniciar.</p>}
       {/* Botones Run / Pause / Stop */}
       {isRunning || status === 'paused' ? (
         <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>

@@ -10,6 +10,13 @@ import {
 
 
 describe('LLM run request contract', () => {
+  it('always requests the precise catalog, including legacy fast configuration', () => {
+    expect(DEFAULT_CONFIG.llm.backtest_mode).toBe('precise')
+    const config = structuredClone(DEFAULT_CONFIG)
+    config.llm.backtest_mode = 'fast'
+    expect(buildLLMRunBody(config).run_config.backtest_mode).toBe('precise')
+  })
+
   it('sends the bounded strategy brief and the API patience field name', () => {
     const config = structuredClone(DEFAULT_CONFIG)
     config.llm.strategy_brief = 'Fade a failed breakout after ask absorption.'

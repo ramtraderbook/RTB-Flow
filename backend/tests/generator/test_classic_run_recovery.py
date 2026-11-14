@@ -580,7 +580,7 @@ async def test_healthy_llm_and_milestone_public_starts(context, monkeypatch, tmp
     body = response.json()
     expected = {'run_id': body['run_id'], 'status': 'started', 'run_type': run_type,
                 'milestone_state': 'GENERATING' if run_type == 'milestone' else None,
-                'max_iterations': 25, 'direction': 'BOTH', 'backtest_mode': 'fast',
+                'max_iterations': 25, 'direction': 'BOTH', 'backtest_mode': 'precise',
                 'subprocess_pid': 1234}
     if run_type == 'milestone':
         expected['request_id'] = body['request_id']

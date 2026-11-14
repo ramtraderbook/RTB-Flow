@@ -267,6 +267,11 @@ class CombinatorConfigBody(BaseModel):
     max_pct: float = 2.5
     fixed_usd_amount: float = 100.0
 
+    @field_validator("backtest_mode")
+    @classmethod
+    def _screening_mode(cls, value: str) -> str:
+        return "precise" if value == "fast" else value
+
 
 class ScreeningGatesBody(BaseModel):
     """Controles secundarios de actividad; no cambian BacktestConfig."""
@@ -384,7 +389,7 @@ class LLMRunConfigBody(_StrictLLMBody):
     direction: str = "BOTH"
     trigger_timeframes: list[str] = ["5m", "15m", "1h"]
     context_timeframes: list[str] = ["4h", "1D"]
-    backtest_mode: str = "fast"
+    backtest_mode: str = "precise"
     date_from: str = "2026-01-01"
     date_to: str = "2026-03-10"
     max_iterations: int = 25
@@ -406,6 +411,11 @@ class LLMRunConfigBody(_StrictLLMBody):
     memory_top_n: int = 5
     memory_mode: str = "off"  # "off" | "winners" | "lessons" | "both"
     enabled_archetypes: list[str] | None = None
+
+    @field_validator("backtest_mode")
+    @classmethod
+    def _screening_mode(cls, value: str) -> str:
+        return "precise" if value == "fast" else value
 
     @model_validator(mode="after")
     def _check_activity_window(self):
@@ -458,6 +468,14 @@ class LLMRunBody(_StrictLLMBody):
         elif request_brief is not None and str(payload.get("strategy_brief", "")).strip() != str(request_brief).strip():
             raise ValueError("strategy_brief must match strategy_request.strategy_brief")
         return payload
+
+    @model_validator(mode="after")
+    def _normalize_request_mode(self) -> "LLMRunBody":
+        request = self.strategy_request
+        if request is not None and request.execution_constraints.backtest_mode == "fast":
+            constraints = request.execution_constraints.model_copy(update={"backtest_mode": "precise"})
+            self.strategy_request = request.model_copy(update={"execution_constraints": constraints})
+        return self
 
     @field_validator("strategy_brief")
     @classmethod
