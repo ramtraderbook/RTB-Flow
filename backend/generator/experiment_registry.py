@@ -28,6 +28,10 @@ def _value(value: Any) -> Any:
 def build_experiment(run: dict, strategies: list[dict], iterations: list[dict], intent: dict, attempts: list[dict]) -> dict:
     config = _object(run.get('config_json'))
     designer = _object(config.get('designer'))
+    targets = _object(config.get('fitness_targets'))
+    from backend.generator.replay_approval import FILTER_NAMES
+    filters = {key: _value(config.get(key)) for key in FILTER_NAMES}
+    filters['fitness_targets'] = {key: _value(value) for key, value in targets.items()} if targets else UNKNOWN
     outcomes = Counter(_value(item.get('outcome')) for item in iterations)
     candidates = []
     for row in sorted(strategies, key=lambda item: item['id']):
@@ -52,6 +56,7 @@ def build_experiment(run: dict, strategies: list[dict], iterations: list[dict], 
                    'prompt_reference': _value(config.get('prompt_reference'))},
         'window': {key: _value(run.get(key) if run.get(key) is not None else config.get(key)) for key in ('date_from', 'date_to')},
         'economics': {key: _value(run.get(key) if run.get(key) is not None else config.get(key)) for key in ('initial_capital', 'leverage', 'taker_fee', 'maker_fee', 'slippage_pct')},
+        'filters': filters,
         'counts': {'iterations': len(iterations), 'candidates': len(strategies), 'outcomes': dict(sorted(outcomes.items()))},
         'strategies': candidates,
         'fresh_validation_attempts': [{'attempt_id': _value(a.get('attempt_id')), 'status': _value(a.get('status')), 'nautilus_run_id': _value(a.get('nautilus_run_id')), 'artifact_dir': _value(a.get('artifact_dir')), 'receipt_sha256': _value(a.get('receipt_sha256'))} for a in attempts],

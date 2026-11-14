@@ -1,4 +1,5 @@
 import json
+import threading
 from unittest.mock import patch
 
 import httpx
@@ -36,6 +37,7 @@ async def test_registry_and_comparison_are_read_only(tmp_path, monkeypatch):
             response = await client.get('/api/generator/runs/a/experiment')
             assert response.status_code == 200
             record = response.json()
+            assert record['filters']['min_trades'] == 'unknown'
             assert record['identity']['admission_sha256'] == 'persisted'
             assert record['economics']['taker_fee'] == 0.1
             assert record['economics']['maker_fee'] == 'unknown'
@@ -55,6 +57,62 @@ async def test_registry_and_comparison_are_read_only(tmp_path, monkeypatch):
                 assert (await client.get('/api/generator/experiments/compare', params={'runs': query})).status_code == 400
         assert conn.total_changes == before
         assert (tmp_path / 'registry.sqlite').read_bytes() == before_bytes
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_filters_and_bounded_isolated_receipts(tmp_path, monkeypatch):
+    db_path = tmp_path / 'bounded.sqlite'
+    db = Database(str(db_path))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        conn = db._conn
+        for run, config in [('a', {'fitness_targets': {'min_pf': 1.2, 'min_trades': 0}, 'min_win_rate': 45}), ('b', {'fitness_targets': {'min_pf': 1.5}})]:
+            await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES (?, 'completed','auto',?,'now')", (run, json.dumps(config)))
+            for name in ('ok', 'broken', 'other'):
+                await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,created_at) VALUES (?,?,'LONG','name: x',1,'now')", (run, name))
+        await conn.commit()
+        await conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        before = db_path.read_bytes()
+        changes = conn.total_changes
+        queries = []
+        await conn.set_trace_callback(queries.append)
+        main_thread = threading.get_ident()
+        def check(stem, **kwargs):
+            assert threading.get_ident() != main_thread
+            if stem == 'broken':
+                raise RuntimeError('receipt exploded')
+        monkeypatch.setattr(routes, '_storage', storage)
+        monkeypatch.setattr(routes, '_RESULTS_DIR', tmp_path / 'results')
+        app = FastAPI(); app.include_router(routes.router)
+        with patch('backend_nautilus.live.robustness_gate.check_robustness_receipt', side_effect=check):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                response = await client.get('/api/generator/runs/a/experiment')
+                assert response.status_code == 200
+                record = response.json()
+                assert record['filters']['fitness_targets']['min_pf'] == 1.2
+                assert record['filters']['fitness_targets']['min_trades'] == 0
+                assert record['filters']['min_win_rate'] == 45
+                assert record['filters']['max_drawdown_pct'] == 'unknown'
+                states = {s['name']: s['robustness'] for s in record['strategies']}
+                assert states['ok']['fase_c'] == 'validated'
+                assert states['broken']['fase_c'] == 'error'
+                assert states['broken']['reason']
+                selects = [q for q in queries if q.lstrip().upper().startswith('SELECT')]
+                assert len(selects) == 5
+                queries.clear()
+                response = await client.get('/api/generator/experiments/compare?runs=a,b')
+                assert response.status_code == 200
+                differences = response.json()['differences']
+                assert differences['filters.fitness_targets.min_pf'] == {'a': 1.2, 'b': 1.5}
+                assert differences['filters.fitness_targets.min_trades'] == {'a': 0, 'b': 'unknown'}
+                assert differences['filters.min_win_rate'] == {'a': 45, 'b': 'unknown'}
+                assert len([q for q in queries if q.lstrip().upper().startswith('SELECT')]) == 10
+        assert conn.total_changes == changes
+        assert db_path.read_bytes() == before
     finally:
         await db.close()
 

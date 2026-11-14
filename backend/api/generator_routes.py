@@ -1744,8 +1744,12 @@ async def _experiment_record(run_id: str) -> dict:
     intents = await rows('SELECT request_payload_sha256, instruction_sha256 FROM strategy_intents WHERE run_id = ?')
     attempts = await rows('SELECT attempt_id, status, nautilus_run_id, artifact_dir, receipt_sha256 FROM fresh_validation_attempts WHERE run_id = ? ORDER BY rank, attempt_no')
     for strategy in strategies:
-        risk = await strategy_search_risk(strategy['id'])
-        strategy['robustness'] = risk['robustness']
+        try:
+            fase_c = await asyncio.to_thread(_classify_robustness, strategy)
+            strategy['robustness'] = {'fase_c': fase_c, 'wfo_oos': 'missing', 'dsr': 'missing', 'pbo': 'missing'}
+        except Exception as exc:
+            logger.exception('Experiment robustness check failed for strategy %s', strategy['id'])
+            strategy['robustness'] = {'fase_c': 'error', 'reason': type(exc).__name__, 'wfo_oos': 'missing', 'dsr': 'missing', 'pbo': 'missing'}
     return build_experiment(runs[0], strategies, iterations, intents[0] if intents else {}, attempts)
 
 
@@ -1827,12 +1831,26 @@ async def get_strategy(strategy_id: int) -> dict:
     return _sanitize_inf_metrics(strategy)
 
 
+def _classify_robustness(row: dict) -> str:
+    """Classify persisted receipt evidence; caller controls threading and errors."""
+    from backend.generator.storage import production_yaml_stem
+    from backend_nautilus.live.robustness_gate import RobustnessReceiptRejected, check_robustness_receipt
+
+    stem = production_yaml_stem(row.get('strategy_name') or '')
+    yaml = row.get('yaml_content') or ''
+    hashes = frozenset(hashlib.sha256(text.encode('utf-8')).hexdigest() for text in (yaml, yaml.replace('\n', os.linesep))) if yaml else frozenset()
+    present = any(_RESULTS_DIR.glob(f'scenarios_{stem}_*/scenarios.json'))
+    try:
+        check_robustness_receipt(stem, results_root=str(_RESULTS_DIR), lane='production-save', strategy_yaml_sha256s=hashes)
+    except RobustnessReceiptRejected as exc:
+        return 'rejected' if exc.bound_fresh_verdicts else ('stale_or_unbound' if present else 'missing')
+    return 'validated'
+
+
 @router.get("/strategies/{strategy_id}/search-risk")
 async def strategy_search_risk(strategy_id: int) -> dict:
     """Resumen descriptivo de evidencia persistida, sin alterar promoción."""
     from backend.generator.search_risk import build_search_risk
-    from backend.generator.storage import production_yaml_stem
-    from backend_nautilus.live.robustness_gate import RobustnessReceiptRejected, check_robustness_receipt
 
     storage = _get_storage()
     row = await storage.get_strategy_by_id(strategy_id)
@@ -1847,16 +1865,7 @@ async def strategy_search_risk(strategy_id: int) -> dict:
     candidates = None
     if strategies is not None and isinstance(iteration, int):
         candidates = sum(1 for item in strategies if isinstance(item.get('iteration_number'), int) and item['iteration_number'] <= iteration)
-    stem = production_yaml_stem(row.get('strategy_name') or '')
-    yaml = row.get('yaml_content') or ''
-    hashes = frozenset(hashlib.sha256(text.encode('utf-8')).hexdigest() for text in (yaml, yaml.replace('\n', os.linesep))) if yaml else frozenset()
-    present = any(_RESULTS_DIR.glob(f'scenarios_{stem}_*/scenarios.json'))
-    try:
-        check_robustness_receipt(stem, results_root=str(_RESULTS_DIR), lane='production-save', strategy_yaml_sha256s=hashes)
-    except RobustnessReceiptRejected as exc:
-        fase_c = 'rejected' if exc.bound_fresh_verdicts else ('stale_or_unbound' if present else 'missing')
-    else:
-        fase_c = 'validated'
+    fase_c = _classify_robustness(row)
     return build_search_risk(row, config, iterations, candidates, fase_c)
 
 
