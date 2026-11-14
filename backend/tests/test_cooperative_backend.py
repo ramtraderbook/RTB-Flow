@@ -505,6 +505,8 @@ _HANGING_APP = (
     "        return\n"
     "    if scope['type'] == 'http':\n"
     "        if scope['path'] == '/hang':\n"
+    "            with open(os.environ['RTB_TEST_SHUTDOWN_MARKER'] + '.entered', 'w') as fh:\n"
+    "                fh.write('entered')\n"
     "            await asyncio.Event().wait()  # never responds, ignores disconnect\n"
     "        body = b'ok'\n"
     "        await send({'type': 'http.response.start', 'status': 200,\n"
@@ -538,7 +540,11 @@ def test_hanging_request_is_cancelled_and_lifespan_still_flushes(wrapper, tmp_pa
     try:
         _wait_http_ready(port)
         hanger.start()
-        time.sleep(0.5)  # the /hang request is in flight
+        entered = Path(str(shutdown_marker) + ".entered")
+        deadline = time.monotonic() + 10
+        while not entered.exists():  # the /hang request really reached the app
+            assert time.monotonic() < deadline, "hanging request never reached the app"
+            time.sleep(0.02)
         started = time.monotonic()
         wrapper.write_stop_request(control_dir, child.pid, token)
         returncode = child.wait_exit(timeout=wrapper.DEFAULT_GRACEFUL_SHUTDOWN_S + 15)
