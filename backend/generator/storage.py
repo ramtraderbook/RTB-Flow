@@ -1444,13 +1444,29 @@ class GeneratorStorage:
             configs = await cursor.fetchall()
         contexts = await asyncio.to_thread(lambda: {key: context(raw) for key, raw in configs})
         current = contexts.get(run_id)
-        async with conn.execute(
-            """SELECT s.id, s.run_id, s.yaml_content FROM generator_strategies s
-               LEFT JOIN llm_iterations i ON i.run_id=s.run_id AND i.iteration=s.iteration_number
-               WHERE s.run_id != ? AND (s.iteration_number IS NULL OR i.outcome IN ('pass','fail_fitness'))
-               ORDER BY s.id""", (run_id,)
-        ) as cursor:
-            rows = await cursor.fetchall()
+        # Bounded lookup (S7): only runs with the same evaluation context
+        # (window, economics, filters) are read at all. Duplicates require
+        # that context by owner decision, and the same-thesis annotation is
+        # scoped to it too, so unrelated history is never fetched or parsed.
+        compatible_runs = sorted(
+            key for key, value in contexts.items()
+            if key != run_id and current is not None and value == current
+        )
+        if not compatible_runs:
+            return None
+        rows = []
+        for start in range(0, len(compatible_runs), 500):
+            batch = compatible_runs[start:start + 500]
+            placeholders = ','.join('?' for _ in batch)
+            async with conn.execute(
+                f"""SELECT s.id, s.run_id, s.yaml_content FROM generator_strategies s
+                   LEFT JOIN llm_iterations i ON i.run_id=s.run_id AND i.iteration=s.iteration_number
+                   WHERE s.run_id IN ({placeholders})
+                     AND (s.iteration_number IS NULL OR i.outcome IN ('pass','fail_fitness'))""",
+                batch,
+            ) as cursor:
+                rows.extend(await cursor.fetchall())
+        rows.sort(key=lambda row: row[0])
         identity, thesis = await asyncio.to_thread(lambda: (canonical_yaml_sha256(yaml_content), thesis_fingerprint(yaml_content)))
         cache = self.__dict__.setdefault('_cross_run_identity_cache', OrderedDict())
         lock = self.__dict__.setdefault('_cross_run_identity_lock', threading.Lock())

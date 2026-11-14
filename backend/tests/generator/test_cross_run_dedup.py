@@ -21,6 +21,12 @@ async def test_cross_run_matching_excludes_unevaluated_and_same_run(tmp_path):
         storage = GeneratorStorage(db)
         await storage.initialize()
         yaml_text = 'name: alpha\ndirection: LONG\n'
+        # S7: lookups only read runs sharing the evaluation context.
+        for run in ('current', 'other', 'broken'):
+            await storage.save_llm_run(LLMRunConfig(
+                run_id=run, strategy_brief='x', date_from='2026-01-01', date_to='2026-01-10',
+                max_iterations=1, indicator_filters={'modules': ['general']},
+                catalog_snapshot={'allowed_catalog': {'general': []}}))
         async def save(run, iteration, outcome, content):
             return await storage.save_llm_iteration(
                 run_id=run, iteration_number=iteration, strategy_yaml='', yaml_content=content,
@@ -33,7 +39,8 @@ async def test_cross_run_matching_excludes_unevaluated_and_same_run(tmp_path):
         await save('broken', 1, 'fail_fitness', 'name: [')
         strategy_id = await save('other', 2, 'fail_fitness', yaml_text)
         match = await storage.find_cross_run_match('current', 'direction: LONG\nname: alpha\n')
-        assert match == {'kind': 'same_thesis', 'run_id': 'other', 'strategy_id': strategy_id}
+        # Same context and same canonical YAML (key order ignored): exact duplicate.
+        assert match == {'kind': 'duplicate', 'run_id': 'other', 'strategy_id': strategy_id}
         match = await storage.find_cross_run_match('current', 'name: beta\ndirection: LONG\n')
         assert match == {'kind': 'same_thesis', 'run_id': 'other', 'strategy_id': strategy_id}
     finally:
@@ -64,6 +71,10 @@ async def test_loop_cross_run_behavior(tmp_path, kind):
             prior['name'] = 'other'
         if kind == 'unique':
             prior['direction'] = 'SHORT'
+        await storage.save_llm_run(LLMRunConfig(
+            run_id='prior', strategy_brief='scalping', date_from='2026-01-01', date_to='2026-01-10',
+            max_iterations=1, indicator_filters={'modules': ['general']},
+            catalog_snapshot={'allowed_catalog': {'general': []}}))  # same context (S7)
         strategy_id = await storage.save_llm_iteration(
             run_id='prior', iteration_number=1, strategy_yaml='', yaml_content=yaml.safe_dump(prior),
             backtest_result={'outcome': 'fail_fitness'},
@@ -334,7 +345,8 @@ async def test_duplicate_requires_matching_persisted_context(tmp_path, change):
         await db._conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (encoded, 'prior'))
         await db._conn.commit()
         match = await storage.find_cross_run_match('current', text)
-        assert match == {'kind': 'duplicate' if change == 'equal' else 'same_thesis', 'run_id': 'prior', 'strategy_id': sid}
+        # A different evaluation context is not read at all (S7): no duplicate and no thesis note.
+        assert match == ({'kind': 'duplicate', 'run_id': 'prior', 'strategy_id': sid} if change == 'equal' else None)
     finally:
         await db.close()
 
