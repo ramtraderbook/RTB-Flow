@@ -4,7 +4,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .authoring import (
+    AcceptanceExample,
     AcceptanceExamplesFile,
+    _DATE_RE,
     _is_valid_calendar_date,
     load_acceptance_examples,
 )
@@ -41,6 +43,26 @@ def _previous_day(value: str) -> str:
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
+def _replay_day_window(example: AcceptanceExample, *, path: str) -> ReplayDayWindow:
+    """Convierte límites canónicos sin confiar en dataclasses construidos a mano."""
+    message = (
+        f"{path!r}: example {example.example_id!r} requires ASCII UTC-midnight "
+        "[from, to) bounds with years 0001..9999; intraday windows are unsupported"
+    )
+    bounds = (example.window_from, example.window_to)
+    for bound in bounds:
+        if (not isinstance(bound, str) or not bound.isascii()
+                or len(bound) != 20 or bound[10:] != "T00:00:00Z"
+                or not _DATE_RE.fullmatch(bound[:10])):
+            raise AcceptanceExamplesInvalid(message)
+        year, month, day = map(int, bound[:10].split("-"))
+        if year == 0 or not _is_valid_calendar_date(year, month, day):
+            raise AcceptanceExamplesInvalid(message)
+    if bounds[0] >= bounds[1]:
+        raise AcceptanceExamplesInvalid(message)
+    return ReplayDayWindow(example.example_id, bounds[0][:10], _previous_day(bounds[1][:10]))
+
+
 def load_semantic_inputs(
     store: CampaignStore,
     *,
@@ -54,18 +76,10 @@ def load_semantic_inputs(
         path, expected_yaml_sha256=expected_yaml_sha256, read_bytes=read_bytes,
     )
     windows = []
-    suffix = "T00:00:00Z"
     for example in authored.examples:
-        for bound in (example.window_from, example.window_to):
-            if not bound.isascii() or not bound.endswith(suffix) or bound.startswith("0000-"):
-                raise AcceptanceExamplesInvalid(
-                    f"{path!r}: example {example.example_id!r} requires ASCII UTC-midnight "
-                    "[from, to) bounds with years 0001..9999; intraday windows are unsupported"
-                )
-        start = example.window_from.removesuffix(suffix)
-        end = _previous_day(example.window_to.removesuffix(suffix))
+        window = _replay_day_window(example, path=path)
         store.assert_window_is_in_sample(
-            campaign_id=campaign_id, window_from=start, window_to=end,
+            campaign_id=campaign_id, window_from=window.date_from, window_to=window.date_to,
         )
-        windows.append(ReplayDayWindow(example.example_id, start, end))
+        windows.append(window)
     return SemanticInputs(authored, tuple(windows))

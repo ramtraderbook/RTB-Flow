@@ -199,3 +199,11 @@ def test_original_loader_object_is_retained(store, monkeypatch):
     ))
     assert len(seen) == 1
     assert plan.examples_file is seen[0]
+
+
+def test_shared_conversion_preserves_loaded_plan_contract(store):
+    plan = load(store, document("2024-02-28T00:00:00Z", "2024-03-02T00:00:00Z"))
+    assert plan.day_windows == (ReplayDayWindow("authored", "2024-02-28", "2024-03-01"),)
+    assert plan.examples_file.strategy_yaml_sha256 == SHA
+    assert plan.examples_file.examples[0].window_to == "2024-03-02T00:00:00Z"
+    assert plan.examples_file.examples[0].count_max == 0

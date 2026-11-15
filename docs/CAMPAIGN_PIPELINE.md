@@ -18,7 +18,13 @@ The revised Campaign coordinator projects parameters from the same staged YAML b
 
 This opt-in contract requires ASCII timestamps with explicit `Z`, years 0001–9999, and midnight bounds **`[from, to)`**: the start is included and the end is excluded. For example, `2024-01-01T00:00:00Z` through `2024-01-04T00:00:00Z` produces CLI dates `2024-01-01` through `2024-01-03`, both inclusive. A single day is valid, including the final IS day. Intraday, naive or noncanonical bounds raise `AcceptanceExamplesInvalid`; they are never truncated or widened. Dates outside persisted IS raise the existing `WindowOverlapsReservedOos` without revealing the reserved dates. Loader/hash failures retain their existing exception types.
 
-The original examples are not rewritten into synthetic date-only examples. Existing loader consumers keep their prior contract. This seam does not execute or repair the existing semantic reproducer: productive composition, bounded subprocesses and CLI resumption remain pending. It does not change the 5m entry cadence, engine, cache, approvals or financial evidence.
+The original examples are not rewritten into synthetic date-only examples. Existing loader consumers keep their prior contract. This preparation API does not execute Replay; productive composition, bounded subprocesses and CLI resumption remain pending. It does not change the 5m entry cadence, engine, cache, approvals or financial evidence.
+
+### Opt-in semantic day reproduction
+
+`approval.semantic_reproducer.NautilusReproductionRunner(..., semantic_inputs=plan)` accepts the complete prepared plan, not an arbitrary date override. It rejects foreign YAML, missing/duplicate/reordered associations, altered dates and unknown or changed examples before creating output directories or invoking its executor. The same pure converter checks canonical bounds again without rewriting the original examples. CLI arguments and receipt validation use the same inclusive dates. Each opted-in call has a fresh safe output directory under the explicit output root, preserving the original public example ID without using it as a filename or reusing old receipts. The default runner contract and output naming remain unchanged when this argument is omitted.
+
+A plan is constructible data, not an approval or execution token. The caller must prepare it for the actual campaign and revalidate campaign/link ownership before execution; this adapter has no campaign identity, timeout, cancellation or cross-process lease. Existing subprocess and receipt refusals remain fail-closed. Tests use injected executors, not productive Replay.
 
 The existing strategy approval CLI stages validated YAML under its configured results root. Full Campaign orchestration integration is still pending; staging does not itself launch or approve a Campaign.
 
