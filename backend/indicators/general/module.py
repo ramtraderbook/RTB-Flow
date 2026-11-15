@@ -631,7 +631,14 @@ class GeneralModule(BaseIndicatorModule):
             self.bar_stats.update_oi(oi_current.get("oi_current", 0.0))
             # En backtest vectorizado, process_trade() no se llama → history vacío.
             # push_period_bar() construye el bar desde los datos OHLCV del periodo.
-            self.bar_stats.push_period_bar(timeframe, data)
+            # En live, bar_stats.update_trade() ya agregó esta barra cerrada al llegar
+            # el primer trade del periodo siguiente: volver a agregarla la duplicaba,
+            # y la copia sale sin OHLC (el evento de cierre live no lo trae). Solo se
+            # agrega si el periodo todavía no está en el historial.
+            _last_bar = self.bar_stats.get_history(timeframe, 1)
+            _closing_period = int(data.get("period_start", 0) or 0)
+            if not _last_bar or _last_bar[-1].get("period_start_ms") != _closing_period:
+                self.bar_stats.push_period_bar(timeframe, data)
             self._set("bar_stats_4h_history", self.bar_stats.get_history("4h"))
             _mark("bar_stats.push_period_bar", _t0)
 
