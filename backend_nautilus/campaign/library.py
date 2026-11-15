@@ -14,8 +14,8 @@ from backend_nautilus.campaign.errors import CampaignError
 from backend_nautilus.campaign.store import CampaignStore
 
 
-def import_strategy_version(store: CampaignStore, strategy_id: str, yaml_bytes: bytes, expected_sha256: str) -> str:
-    """Validate the YAML object and hash before persisting its exact bytes."""
+def validate_strategy_version(strategy_id: str, yaml_bytes: bytes, expected_sha256: str) -> None:
+    """Validate identity, exact bytes and YAML without opening a store."""
     if not isinstance(yaml_bytes, bytes):
         raise TypeError("YAML must be bytes")
     if (not isinstance(strategy_id, str) or not strategy_id.strip()
@@ -27,6 +27,11 @@ def import_strategy_version(store: CampaignStore, strategy_id: str, yaml_bytes: 
         project_parameters(yaml_bytes)
     except (UnsafeArtifact, yaml.YAMLError, UnicodeError) as exc:
         raise ValueError("invalid strategy YAML") from exc
+
+
+def import_strategy_version(store: CampaignStore, strategy_id: str, yaml_bytes: bytes, expected_sha256: str) -> str:
+    """Validate the YAML object and hash before persisting its exact bytes."""
+    validate_strategy_version(strategy_id, yaml_bytes, expected_sha256)
     return store._import_strategy_version(strategy_id, yaml_bytes, expected_sha256)
 
 
