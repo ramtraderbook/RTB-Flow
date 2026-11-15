@@ -8,7 +8,7 @@ The library-only Python intake `campaign.library.import_strategy_version` accept
 
 Smoke and Cribado reject boolean, missing or non-integer `total_trades` as technical errors, not financial failures. Reports recheck the linked artifact bytes and activity count; Cribado also checks its minted YAML binding and the recorded result class and signal flag. Missing or inconsistent evidence prevents the report from rendering. Existing zero-count behavior and Replay thresholds remain unchanged.
 
-The revised Campaign coordinator projects parameters from the same staged YAML bytes whose hash it verifies; its existing candidate-specific owner checkpoint continues to bind parameters, YAML, semantic, economics and window hashes. This is not financial approval. The legacy multi-candidate bundle repair is deferred.
+The revised Campaign coordinator projects parameters from the same staged YAML bytes whose hash it verifies; its existing candidate-specific owner checkpoint continues to bind parameters, YAML, semantic, economics and window hashes. This is not financial approval. Its shared `campaign.pre_mint.advance_pre_mint_step` dispatches only one existing IDEA, static, smoke or semantic step; unsupported states return control without side effects. The caller remains responsible for verified input, candidate creation and approval/mint. This helper does not yet provide orchestration or a CLI. The legacy multi-candidate bundle repair is deferred.
 
 The existing strategy approval CLI stages validated YAML under its configured results root. Full Campaign orchestration integration is still pending; staging does not itself launch or approve a Campaign.
 
