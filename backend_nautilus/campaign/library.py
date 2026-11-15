@@ -9,7 +9,7 @@ import yaml
 
 from backend_nautilus.approval.bridge import project_parameters
 from backend_nautilus.approval.contracts import UnsafeArtifact, sha256_bytes
-from backend_nautilus.campaign.authoring import StrategyBrief
+from backend_nautilus.campaign.authoring import StrategyBrief, compute_params_sha256
 from backend_nautilus.campaign.errors import CampaignError
 from backend_nautilus.campaign.store import CampaignStore
 
@@ -80,3 +80,63 @@ def get_strategy_config(store: CampaignStore, config_id: str) -> dict | None:
 def list_strategy_configs(store: CampaignStore) -> list[dict]:
     """Lista requests en orden de creacion, verificando cada uno."""
     return [_verified_config(store, row) for row in store._list_strategy_configs()]
+
+
+def _verified_link(store: CampaignStore, link: dict) -> dict:
+    config = get_strategy_config(store, link['config_id'])
+    campaign = store.get_campaign_full(link['campaign_id'])
+    candidate = store.get_candidate_full(link['candidate_id'])
+    if config is None or campaign is None or candidate is None:
+        raise ValueError('missing strategy link reference')
+    if candidate['campaign_id'] != link['campaign_id']:
+        raise ValueError('candidate belongs to another campaign')
+    try:
+        canonical, _ = _snapshot(campaign['brief_json'])
+        brief = config['brief']
+        if (canonical != StrategyBrief(**brief).to_json()
+                or not store._link_windows_match(link['campaign_id'], brief)):
+            raise ValueError('campaign request drift')
+        version = store.get_strategy_version(config['version_id'])
+        candidate_hash = candidate['yaml_sha256']
+        if candidate_hash is None:
+            status = 'REQUESTED_UNVERIFIED'
+        else:
+            if candidate_hash != config['version_id']:
+                raise ValueError('candidate YAML hash mismatch')
+            document = yaml.safe_load(version['yaml_bytes'])
+            if isinstance(document, dict) and isinstance(document.get('parameters'), dict):
+                embedded = json.dumps(document['parameters'], sort_keys=True)
+                if compute_params_sha256(embedded) != compute_params_sha256(candidate['params_json']):
+                    raise ValueError('candidate YAML parameters mismatch')
+            status = 'YAML_HASH_MATCH'
+    except (TypeError, KeyError, ValueError, CampaignError, yaml.YAMLError) as exc:
+        raise ValueError('invalid strategy link') from exc
+    return {**link, 'status': status}
+
+
+def attach_config_to_candidate(store: CampaignStore, config_id: str, campaign_id: str, candidate_id: str) -> dict:
+    """Associate an existing candidate with one immutable request."""
+    def operation():
+        link = {'config_id': config_id, 'campaign_id': campaign_id, 'candidate_id': candidate_id}
+        result = _verified_link(store, link)
+        store._attach_link(config_id, campaign_id, candidate_id)
+        return result
+    return store._link_transaction(operation, write=True)
+
+
+def get_config_candidate_link(store: CampaignStore, config_id: str, candidate_id: str) -> dict | None:
+    """Read a reference in one snapshot; reject an absent candidate identity."""
+    if not isinstance(candidate_id, str) or not candidate_id.strip():
+        raise ValueError('invalid candidate identity')
+    def operation():
+        rows = store._link_rows(config_id, candidate_id)
+        return _verified_link(store, rows[0]) if rows else None
+    return store._link_transaction(operation, write=False)
+
+
+def list_config_candidate_links(store: CampaignStore, config_id: str) -> list[dict]:
+    """Revalidate every reference; never silently discard a corrupt link."""
+    def operation():
+        rows = store._link_rows(config_id)
+        return [_verified_link(store, row) for row in rows]
+    return store._link_transaction(operation, write=False)

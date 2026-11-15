@@ -221,6 +221,54 @@ class CampaignStore:
             "SELECT config_id, version_id, brief_json FROM campaign_strategy_configs ORDER BY rowid"
         )]
 
+    def _link_transaction(self, operation, *, write: bool):
+        """Execute validation and link IO in one owned SQLite snapshot."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        except sqlite3.OperationalError as exc:
+            if _is_busy_error(exc):
+                raise StoreBusyError("timeout accessing strategy links") from exc
+            raise
+        try:
+            result = operation()
+            self._conn.execute("COMMIT")
+            return result
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError("error accessing strategy links") from exc
+            raise
+
+    def _link_rows(self, config_id: str, candidate_id: str | None = None) -> list[dict]:
+        sql = "SELECT config_id, campaign_id, candidate_id FROM campaign_strategy_links WHERE config_id = ?"
+        args = (config_id,)
+        if candidate_id is not None:
+            sql += " AND candidate_id = ?"
+            args += (candidate_id,)
+        return [dict(row) for row in self._conn.execute(sql + " ORDER BY rowid", args)]
+
+    def _link_windows_match(self, campaign_id: str, brief: dict) -> bool:
+        # Only a boolean leaves the store; reserved OOS dates are never exposed.
+        return self._conn.execute(
+            "SELECT 1 FROM campaigns WHERE campaign_id = ? AND symbol = ? "
+            "AND is_from = ? AND is_to = ? AND oos_from = ? AND oos_to = ?",
+            (campaign_id, brief['symbol'], brief['is_from'], brief['is_to'],
+             brief['oos_from'], brief['oos_to']),
+        ).fetchone() is not None
+
+    def _attach_link(self, config_id: str, campaign_id: str, candidate_id: str) -> None:
+        row = self._conn.execute(
+            "SELECT config_id, campaign_id FROM campaign_strategy_links WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            self._conn.execute(
+                "INSERT INTO campaign_strategy_links (config_id, campaign_id, candidate_id) VALUES (?, ?, ?)",
+                (config_id, campaign_id, candidate_id),
+            )
+        elif row['config_id'] != config_id or row['campaign_id'] != campaign_id:
+            raise ValueError("candidate already associated with another request")
+
     def list_strategies(self) -> list[str]:
         return [row[0] for row in self._conn.execute(
             "SELECT strategy_id FROM campaign_strategy_versions GROUP BY strategy_id ORDER BY MIN(rowid)"
