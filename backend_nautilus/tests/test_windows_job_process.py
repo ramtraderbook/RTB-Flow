@@ -151,18 +151,40 @@ def test_assignment_failure_never_releases_payload(tmp_path, monkeypatch):
     assert len(launched) == 1 and launched[0].poll() is not None
 
 
-def test_cleanup_uncertainty_is_not_success(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["terminate", "close"])
+def test_cleanup_uncertainty_is_not_success(tmp_path, monkeypatch, method):
     marker = tmp_path / "descendant.json"
-    with launch(tmp_path, descendant_code(marker, parent_wait=True)) as process:
+    calls = []
+    process = launch(tmp_path, descendant_code(marker, parent_wait=True))
+    try:
         binding = child_handle(ready(marker))
 
         def reject(self):
+            calls.append("terminate")
             raise OSError("injected termination failure")
 
         monkeypatch.setattr(target._WindowsJob, "terminate", reject)
-        with pytest.raises(target.ProcessCleanupError, match="cleanup"):
+        with pytest.raises(target.ProcessCleanupError, match="cleanup") as first:
             process.terminate()
         assert_dead(binding)  # closing the owned handle still requests kill-on-close
+        assert str(first.value) == (
+            "owned process cleanup unconfirmed: injected termination failure"
+        )
+        for operation in (getattr(process, method), process.poll, process.wait):
+            with pytest.raises(target.ProcessCleanupError) as repeated:
+                operation()
+            assert repeated.value is first.value
+        with pytest.raises(target.ProcessCleanupError) as context:
+            with process:
+                pass
+        assert context.value is first.value
+        assert calls == ["terminate"]
+    finally:
+        monkeypatch.undo()
+        try:
+            process.close()
+        except target.ProcessCleanupError:
+            pass  # Safety only; never suppress an assertion failure above.
 
 
 def test_controller_exit_closes_noninherited_job_handle(tmp_path):

@@ -190,7 +190,9 @@ class WindowsJobProcess:
 
     def terminate(self) -> None:
         with self._lock:
-            if self._job is None or self._broken:
+            if self._broken:
+                raise self._broken
+            if self._job is None:
                 return
             error = None
             try:
