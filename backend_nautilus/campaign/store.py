@@ -638,6 +638,7 @@ class CampaignStore:
         params_json: str | None = None,
         owner_approval_ts_ms: int | None = None,
         approved_params_sha256: str | None = None,
+        binding: tuple[str, str, str, bytes, str] | None = None,
     ) -> None:
         """INSERT de la fila `campaigns` + su candidato inicial en `IDEA`,
         atomico en una unica transaccion (design.md D-7 paso 1: "Candidato
@@ -670,6 +671,15 @@ class CampaignStore:
             ) from exc
 
         try:
+            if binding is not None:
+                config_id, version_id, strategy_id, yaml_bytes, snapshot = binding
+                row = self._conn.execute(
+                    "SELECT c.version_id, c.brief_json, v.strategy_id, v.yaml_bytes "
+                    "FROM campaign_strategy_configs c JOIN campaign_strategy_versions v "
+                    "ON c.version_id = v.version_id WHERE c.config_id = ?", (config_id,),
+                ).fetchone()
+                if row is None or tuple(row) != (version_id, snapshot, strategy_id, yaml_bytes) or brief_json != snapshot:
+                    raise ValueError('strategy configuration changed')
             self._conn.execute(
                 "INSERT INTO campaigns (campaign_id, created_at_ms, symbol, "
                 "brief_json, is_from, is_to, oos_from, oos_to) VALUES "
@@ -686,6 +696,8 @@ class CampaignStore:
                     approved_params_sha256, created_at_ms, created_at_ms,
                 ),
             )
+            if binding is not None:
+                self._attach_link(config_id, campaign_id, candidate_id)
             self._conn.execute("COMMIT;")
         except BaseException as exc:
             self._conn.execute("ROLLBACK;")

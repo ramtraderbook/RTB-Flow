@@ -1,8 +1,10 @@
 """Validate a library request before opening the shared Campaign store."""
 
-from backend_nautilus.campaign.authoring import StrategyBrief
+from pathlib import Path
+
+from backend_nautilus.campaign.authoring import StrategyBrief, create_campaign
 from backend_nautilus.campaign.library import (
-    _snapshot, import_strategy_version, register_strategy_config, validate_strategy_version,
+    _snapshot, get_strategy_config, import_strategy_version, register_strategy_config, validate_strategy_version,
 )
 from backend_nautilus.campaign.store import CampaignStore
 
@@ -25,3 +27,22 @@ def persist(db: str, strategy_id: str, yaml_bytes: bytes, digest: str, brief: St
         except Exception as exc:
             raise RuntimeError(f'configuration registration failed; version exists; retry with identical inputs: {exc}') from exc
         return {'strategy_id': strategy_id, 'version_id': version, 'config_id': config}
+
+
+def create(db: str, config_id: str, campaign_id: str, candidate_id: str, ts_ms: int) -> dict:
+    if any(not isinstance(value, str) or not value.strip() for value in (campaign_id, candidate_id)):
+        raise ValueError('invalid campaign or candidate identity')
+    if not Path(db).is_file():
+        raise ValueError('campaign database not found')
+    with CampaignStore(db) as store:
+        config = get_strategy_config(store, config_id)
+        if config is None:
+            raise ValueError('strategy configuration not found')
+        version = store.get_strategy_version(config['version_id'])
+        brief = StrategyBrief(**config['brief'])
+        binding = (config_id, config['version_id'], version['strategy_id'],
+                   version['yaml_bytes'], brief.to_json())
+        create_campaign(store, brief, campaign_id=campaign_id, candidate_id=candidate_id,
+                        ts_ms=ts_ms, binding=binding)
+        return {'campaign_id': campaign_id, 'candidate_id': candidate_id,
+                'config_id': config_id, 'state': 'IDEA', 'link_status': 'REQUESTED_UNVERIFIED'}
