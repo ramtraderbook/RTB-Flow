@@ -29,3 +29,12 @@ A plan is constructible data, not an approval or execution token. The caller mus
 The existing strategy approval CLI stages validated YAML under its configured results root. Full Campaign orchestration integration is still pending; staging does not itself launch or approve a Campaign.
 
 For `start`, supply `--strategy-name` as a single portable filename without the `.yaml` extension. Path separators, Windows reserved names and invalid filename characters are rejected, as are symlink destinations. An unsafe target returns exit code 2 with `unsafe strategy artifact` on stderr before approval state is created. A YAML hash mismatch also exits 2 before state creation, with `YAML hash does not match staged candidate` on stderr. The results root must be controlled by the operator and not modified concurrently by untrusted processes.
+
+
+## Contención de procesos Windows (primitiva interna)
+
+`approval.windows_process.WindowsJobProcess` contiene únicamente los procesos que crea: un wrapper Python aislado espera hasta quedar asignado a un Job Object no heredable con kill-on-close; recién entonces lanza el comando, sin shell ni breakaway. El wrapper usa la imagen real del intérprete actual (`GetModuleFileNameW`), no el redirector del venv que podría crear un hijo antes de la asignación; el ejecutable solicitado para el payload se conserva. No es un sandbox, otro job manager, una aprobación ni un lease entre procesos.
+
+Exige `run_timeout_s` y `cleanup_timeout_s` finitos y positivos, sin defaults. `wait()` espera el árbol completo y aplica el plazo desde la liberación del comando; `terminate()`/`close()` solicitan terminación y esperan dentro del presupuesto de limpieza. No existe watchdog autónomo: el caller debe llamar `wait()` o `close()`; creación/asignación nativas no tienen garantía hard-real-time. La incertidumbre de limpieza se informa como `ProcessCleanupError` y bloquea resultados posteriores de `wait()`/`poll()`. Los streams se heredan o se redirigen a archivos del caller; `PIPE` para captura se rechaza, evitando esperar EOF de descendientes.
+
+El PID identifica el wrapper propio, no necesariamente el CLI interno. Plataformas distintas de Windows fallan antes de lanzar procesos. La prueba usa únicamente procesos Python sintéticos; no certifica Replay, señales, dinero ni recuperación tras reinicio del controlador. Los adaptadores sync/async, el cableado opt-in de `JobManager`, la propiedad persistida y la composición del pipeline siguen pendientes; los caminos existentes permanecen sin cambios.
