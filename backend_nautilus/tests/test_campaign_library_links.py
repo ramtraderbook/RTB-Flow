@@ -289,3 +289,79 @@ def test_legacy_schema_initializer(tmp_path):
     asyncio.run(setup())
     with CampaignStore(path) as store:
         assert library.list_config_candidate_links(store, 'missing') == []
+
+
+# S3/S8/S9: reach the immutable association conflict, rather than rejecting
+# earlier because a different request brief does not match the campaign.
+def test_same_brief_different_version_reaches_association_conflict(ctx):
+    store, config, version, brief, path = ctx
+    original = attach(store, config)
+    data = b"name: alternative\nparameters: {period: 5}\n"
+    alternative_version = library.import_strategy_version(
+        store, "test", data, hashlib.sha256(data).hexdigest()
+    )
+    alternative_config = library.register_strategy_config(
+        store, alternative_version, brief
+    )
+    before = bytes_of(path)
+    state = (
+        dict(store.get_campaign_full("c")),
+        dict(store.get_candidate_full("d")),
+        store.get_strategy_version(version),
+        library.list_strategy_configs(store),
+    )
+
+    with pytest.raises(ValueError) as error:
+        attach(store, alternative_config)
+
+    assert str(error.value) == "candidate already associated with another request"
+    assert bytes_of(path) == before
+    assert library.get_config_candidate_link(store, config, "d") == original
+    assert library.list_config_candidate_links(store, alternative_config) == []
+    assert (
+        dict(store.get_campaign_full("c")),
+        dict(store.get_candidate_full("d")),
+        store.get_strategy_version(version),
+        library.list_strategy_configs(store),
+    ) == state
+
+
+# S3/S8: the first read sees one coherent snapshot; the next read detects
+# committed drift. The seam is a public accessor, not a private SQL assertion.
+@pytest.mark.parametrize("single", [False, True])
+def test_version_accessor_race_keeps_one_link_snapshot(ctx, monkeypatch, single):
+    store, config, _, _, path = ctx
+    expected = attach(store, config)
+    original = store.get_strategy_version
+    fired = []
+
+    def version_then_drift(version_id):
+        result = original(version_id)
+        if not fired:
+            fired.append(True)
+            with sqlite3.connect(str(path)) as writer:
+                writer.execute(
+                    "UPDATE campaigns SET symbol = 'ETHUSDT' "
+                    "WHERE campaign_id = 'c'"
+                )
+                writer.execute(
+                    "UPDATE campaign_candidates SET yaml_sha256 = 'wrong' "
+                    "WHERE candidate_id = 'd'"
+                )
+        return result
+
+    monkeypatch.setattr(store, "get_strategy_version", version_then_drift)
+    operation = (
+        (lambda: library.get_config_candidate_link(store, config, "d"))
+        if single else
+        (lambda: library.list_config_candidate_links(store, config))
+    )
+    assert operation() == (expected if single else [expected])
+    assert fired == [True]
+
+    monkeypatch.setattr(store, "get_strategy_version", original)
+    before = bytes_of(path)
+    with pytest.raises(ValueError) as error:
+        operation()
+    assert str(error.value) == "invalid strategy link"
+    assert bytes_of(path) == before
