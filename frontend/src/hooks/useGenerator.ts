@@ -131,9 +131,8 @@ export const DEFAULT_CONFIG = {
     // so any lower value can be stricter than it looks.
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
-    // Default elegido por el owner (2026-11-12): GPT 6.1 Sol. Se sirve por OpenCode Zen
-    // (no hay proveedor OpenAI directo en backend/llm). El usuario puede cambiarlo en la UI.
-    provider: 'opencode_zen',
+    // Default del Generator: API directa OpenAI. Otros providers siguen disponibles.
+    provider: 'openai',
     model: 'gpt-6.1-sol',
     // Temperatura: por default usa adaptativa (controlada por backend).
     // Si temperature_override=true, se respeta el valor literal de `temperature`.

@@ -56,8 +56,8 @@ class DesignerConfig:
     """
 
     # ── Proveedor LLM ─────────────────────────────────────────────────────────
-    provider: str = "anthropic"
-    """Proveedor LLM a usar: 'anthropic' | 'opencode_zen'."""
+    provider: str = "openai"
+    """Proveedor del Generator: 'openai' | 'anthropic' | 'opencode_zen'."""
 
     model: str | None = None
     """Modelo específico. Si None, usa el default_model del proveedor."""

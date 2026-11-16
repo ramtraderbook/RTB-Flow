@@ -435,7 +435,7 @@ class LLMRunConfigBody(_StrictLLMBody):
 
 class LLMDesignerConfigBody(_StrictLLMBody):
     """Parámetros del loop autónomo del LLM Designer."""
-    provider: str = "anthropic"
+    provider: str = "openai"
     model: str | None = None
     temperature: float = 0.7
     temperature_override: bool = False

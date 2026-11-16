@@ -664,7 +664,10 @@ class LLMProvider(ABC):
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
-**Default del LLM Generator en la web (2026-11-12):** `opencode_zen` / `gpt-6.1-sol`. Los
+**Default del LLM Generator (2026-11-16):** API directa `openai` / `gpt-6.1-sol`
+(web y backend). Un proveedor elegido explícitamente conserva su propio modelo por defecto
+si no se indica uno. Las configuraciones de runs anteriores no se reescriben; recargá la
+web o aplicá los defaults para un nuevo run. Los
 modelos de OpenAI se pueden usar por dos caminos: por OpenCode Zen (`OPENCODE_ZEN_API_KEY`)
 o directo con `provider: "openai"` (`OPENAI_API_KEY`, `backend/llm/openai_provider.py`).
 Los defaults de cada provider en `catalog.yaml` no cambiaron (los comparte el AI Analysis

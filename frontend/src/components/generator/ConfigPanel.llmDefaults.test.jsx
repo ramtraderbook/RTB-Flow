@@ -16,11 +16,11 @@ describe('LLM generator defaults', () => {
     useGeneratorStore.setState(initialState, true)
   })
 
-  it('starts on GPT 6.1 Sol through OpenCode Zen', () => {
-    expect(DEFAULT_CONFIG.llm.provider).toBe('opencode_zen')
+  it('starts on GPT 6.1 Sol through direct OpenAI', () => {
+    expect(DEFAULT_CONFIG.llm.provider).toBe('openai')
     expect(DEFAULT_CONFIG.llm.model).toBe('gpt-6.1-sol')
     const designer = buildLLMRunBody(DEFAULT_CONFIG).designer
-    expect(designer.provider).toBe('opencode_zen')
+    expect(designer.provider).toBe('openai')
     expect(designer.model).toBe('gpt-6.1-sol')
   })
 
