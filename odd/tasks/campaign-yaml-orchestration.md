@@ -33,6 +33,7 @@ Rama: `feat/campaign-yaml-orchestration` · Base: `3acae6ba3e91c91c335d522196beb
 - **T7** [S5-S10] `done` — L174 functional verification:parent220PASS,differential13exact,independent23PASS;42frozen/41live/42scratch preserved,HEAD/index unchanged. Original failure retained,orphan fixed. Native approval/delivery NOT claimed;T6authority hold remains.
 - **T8** [S3-S9] `done` — L186 visual correction verified:90Campaign tests/typesPASS,20independentPASS;final2CSSlines independentreadbackPASS. Playwright3views1440/390,no horizontaloverflow,hashEntertoggle/detailsfocus observed. Synthetic/isolated scope only,no nativeapproval.
 - **T9** [S1-S10] `done` — L199 composed CLI→API seam independently verified: 1 test passes, fails under a scratch mutation, passes restored; 67 bindings and HEAD/index preserved. Runbook updated. No Replay, financial or native claim.
+- **T17** [S3,S10; L203] `done` — L204 delivered: branch pushed, merged into origin/master as 42c8199 (354 Campaign backend tests passed on the merge result), temporary worktree removed. Production Desktop checkout not touched.
 - **T16** [S1-S12; L198] `done` — L202 Judgment Day APPROVED after two fix rounds: 7 findings fixed test-first, both judges clean on the final delta; backend regression 343 passed. Two warnings left as stated limits. No receipt, no delivery authority; verdict results/campaigns-audit/jd/verdict.json.
 
 - **T13** [S2-S8,S10-S12] `done` — L197 scopedfunctionalproof:backend46PASS,targetedindependent5PASS;UI97PASS/types,independentidentity3PASS after14passingcases;Playwright. NewAPI/reportfoundationsverified. Native/Git/T9holds retained,no deliveryapproval.
@@ -1451,6 +1452,14 @@ Independent final verification of the Judgment Day fixes (gentle-ai-verify mwjqu
 Cache surface check before delivery: no path under the hashed indicator directories, the 12 hashed files, backtest/config.py or backend/generator/ is touched by the feature.
 
 Work-unit commits on feat/campaign-yaml-orchestration (previously held): d8092a5 bounded job subprocesses and timeout redaction; 77b2307 CLI run/resume/status/parameters and intake rules; 8a800ca read-only executions/results/library APIs, paging and composed test; 4cb4132 Campaigns frontend and report page; then this log and the MT5 audit. The units exceed the ~400-line guide because the work was held uncommitted across T6-T16; they are split by behavior, and intermediate commits were not tested one by one. Delivery plan: push the branch, merge it with origin/master in a temporary worktree, run the Campaign backend tests on the merge result, push master. The production checkout on the Desktop (where master is checked out and the supervisor and cache builds run) is not touched; the owner pulls there when convenient.
+
+### L204 — Delivered to master
+
+Fifth commit bc1fcc7 (audit and task log). The first push was refused by the RDD pre-delivery gate (native assessment reports a due review). The owner chose «Desactivar RDD en este clon y entregar directo (recomendado)»; `gentle-ai review mode disable --scope clone` → clone-local off, global still on. Branch pushed to origin/feat/campaign-yaml-orchestration. Merge with origin/master 61d52bd in the temporary worktree campaigns-merge: clean, merge commit 42c8199, 85 files, 10,313 insertions, 129 deletions. On the merge result: 354 Campaign backend tests passed (57.44s). Frontend tests were not rerun on the merge; no frontend file changed on master since the base.
+
+Cache hash: merge worktree 0e6566fcee0db35d, the orca `master` worktree 671fa38ee0a9f268, both at the same hashed sources. Cause: two hashed indicator files (general/volume_profile_history.py, orderflow/footprint_history.py) are checked out with CRLF in the fresh worktree and LF in the other; identical ignoring CR, and `git diff origin/master HEAD` over the hashed directories, cache.py and config.py is empty. The feature does not touch the cache surface. The code hash is sensitive to checkout line endings, so two checkouts of the same commit can disagree; a pull in the production checkout does not rewrite those two files because the merge does not change them.
+
+Pushed 61d52bd..42c8199 to origin/master; temporary worktree removed. Not done: pull in the Desktop production checkout, backend/frontend restart, a real pipeline run with Replay.
 
 
 
