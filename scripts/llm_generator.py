@@ -713,7 +713,7 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
         base_pct = None
         per_extra = None
         max_pct = None
-        fixed_usd_amount = args.fixed_usd if args.fixed_usd is not None else 100.0
+        fixed_usd_amount = args.fixed_usd if args.fixed_usd is not None else 250.0
     elif args.sizing_mode == "pct_capital":
         pct = args.position_pct if args.position_pct is not None else 5.0
         base_pct = pct

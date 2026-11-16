@@ -1348,7 +1348,7 @@ def _build_position_size_dict(config: "CombinatorConfig") -> dict:
     if sizing_mode == "fixed_usd":
         return {
             "sizing_mode": "fixed_usd",
-            "fixed_usd_amount": float(getattr(config, "fixed_usd_amount", 100.0)),
+            "fixed_usd_amount": float(getattr(config, "fixed_usd_amount", 250.0)),
         }
     # convergence (default)
     return {

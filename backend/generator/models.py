@@ -5,6 +5,7 @@ Modelos de configuración para el generador de estrategias — RTB-Flow v1.0
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -373,6 +374,9 @@ class LLMRunConfig:
             try:
                 notional = float(amount) * self.leverage
             except (TypeError, ValueError):
+                notional = float("nan")
+            # bool es subclase de int y un monto infinito "supera" cualquier minimo.
+            if isinstance(amount, bool) or not math.isfinite(notional):
                 notional = float("nan")
             if not notional >= MIN_OPERABLE_NOTIONAL_USDT:
                 errors.append(
