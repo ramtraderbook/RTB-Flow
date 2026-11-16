@@ -1,0 +1,439 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "RTB-Flow: flujo completo del programa",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/ramtraderbook/RTB-Flow-v1.0.git",
+      "revision": "822f91e94aad84b57356ddda169e6b714a3fea42",
+      "link_mode": "local-only"
+    },
+    "viewBox": [
+      1340,
+      550
+    ],
+    "views": [
+      {
+        "id": "vivo",
+        "label": "1 \u00b7 Datos en vivo",
+        "focus": [
+          "binance",
+          "ingestion",
+          "analytics",
+          "api",
+          "frontend"
+        ],
+        "note": "Ruta continua: mercado, cola FIFO, libro y barras, se\u00f1ales y pantalla."
+      },
+      {
+        "id": "registro",
+        "label": "2 \u00b7 Registro local",
+        "focus": [
+          "ingestion",
+          "analytics",
+          "sqlite",
+          "parquet"
+        ],
+        "note": "SQLite guarda m\u00e9tricas; Parquet conserva capturas de mercado seg\u00fan el modo."
+      },
+      {
+        "id": "investigacion",
+        "label": "3 \u00b7 Investigaci\u00f3n",
+        "focus": [
+          "frontend",
+          "api",
+          "research",
+          "parquet",
+          "backtest"
+        ],
+        "note": "A pedido: SCREENING usa cach\u00e9; la validaci\u00f3n repite datos frescos antes del backtest."
+      },
+      {
+        "id": "paper",
+        "label": "4 \u00b7 Paper y LLM",
+        "focus": [
+          "frontend",
+          "api",
+          "paper",
+          "llm"
+        ],
+        "note": "Paper y generaci\u00f3n son acciones separadas del flujo continuo."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "binance",
+      "type": "external",
+      "label": "Binance Futures",
+      "sublabel": "Datos de mercado",
+      "pos": [
+        40,
+        230
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 1517,
+          "end_line": 1526
+        }
+      ]
+    },
+    {
+      "id": "ingestion",
+      "type": "backend",
+      "label": "Ingesta de mercado",
+      "sublabel": "WS/REST y cola FIFO",
+      "pos": [
+        290,
+        230
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 242,
+          "end_line": 252
+        },
+        {
+          "path": "backend/main.py",
+          "line": 749,
+          "end_line": 778
+        }
+      ]
+    },
+    {
+      "id": "analytics",
+      "type": "backend",
+      "label": "An\u00e1lisis en vivo",
+      "sublabel": "DOM, barras y se\u00f1ales",
+      "pos": [
+        540,
+        230
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 444,
+          "end_line": 470
+        },
+        {
+          "path": "backend/main.py",
+          "line": 1563,
+          "end_line": 1600
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "type": "backend",
+      "label": "FastAPI",
+      "sublabel": "REST + WebSocket de UI",
+      "pos": [
+        790,
+        230
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/main.py",
+          "line": 1895,
+          "end_line": 1928
+        }
+      ]
+    },
+    {
+      "id": "frontend",
+      "type": "frontend",
+      "label": "Interfaz React",
+      "sublabel": "Mercado e investigaci\u00f3n",
+      "pos": [
+        1040,
+        230
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "frontend/src/App.tsx",
+          "line": 52,
+          "end_line": 63
+        }
+      ]
+    },
+    {
+      "id": "sqlite",
+      "type": "database",
+      "label": "SQLite local",
+      "sublabel": "M\u00e9tricas, se\u00f1ales y estado",
+      "pos": [
+        540,
+        35
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/storage/database.py",
+          "line": 262,
+          "end_line": 273
+        }
+      ]
+    },
+    {
+      "id": "llm",
+      "type": "external",
+      "label": "Proveedor LLM",
+      "sublabel": "Generaci\u00f3n opcional",
+      "pos": [
+        790,
+        35
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/llm/factory.py",
+          "line": 90,
+          "end_line": 102
+        }
+      ]
+    },
+    {
+      "id": "parquet",
+      "type": "database",
+      "label": "Parquet local",
+      "sublabel": "Capturas e historial",
+      "pos": [
+        290,
+        425
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend/recorder/liquidation_recorder.py",
+          "line": 1,
+          "end_line": 14
+        },
+        {
+          "path": "scripts/run_backtest_nautilus.py",
+          "line": 1195,
+          "end_line": 1203
+        },
+        {
+          "path": "backend/main.py",
+          "line": 1574,
+          "end_line": 1585
+        }
+      ]
+    },
+    {
+      "id": "research",
+      "type": "backend",
+      "label": "Investigaci\u00f3n",
+      "sublabel": "SCREENING + validaci\u00f3n",
+      "pos": [
+        540,
+        425
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "scripts/run_batch_nautilus.py",
+          "line": 1,
+          "end_line": 22
+        },
+        {
+          "path": "scripts/benchmark_nautilus_cache.py",
+          "line": 371,
+          "end_line": 398
+        }
+      ]
+    },
+    {
+      "id": "backtest",
+      "type": "backend",
+      "label": "Backtest Nautilus",
+      "sublabel": "Subproceso separado",
+      "pos": [
+        790,
+        425
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend_nautilus/api/backtest_routes.py",
+          "line": 1131,
+          "end_line": 1140
+        }
+      ]
+    },
+    {
+      "id": "paper",
+      "type": "backend",
+      "label": "Paper Nautilus",
+      "sublabel": "Subproceso simulado",
+      "pos": [
+        1040,
+        425
+      ],
+      "size": [
+        190,
+        72
+      ],
+      "sources": [
+        {
+          "path": "backend_nautilus/api/live_routes.py",
+          "line": 805,
+          "end_line": 849
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "feed",
+      "from": "binance",
+      "to": "ingestion",
+      "label": "WS + REST",
+      "variant": "emphasis",
+      "labelDy": -33
+    },
+    {
+      "id": "process",
+      "from": "ingestion",
+      "to": "analytics",
+      "label": "Eventos FIFO",
+      "variant": "emphasis",
+      "labelDy": -30
+    },
+    {
+      "id": "uiq",
+      "from": "analytics",
+      "to": "api",
+      "label": "Cola de UI",
+      "variant": "emphasis"
+    },
+    {
+      "id": "broadcast",
+      "from": "api",
+      "to": "frontend",
+      "label": "REST + WS",
+      "variant": "emphasis",
+      "labelDy": -33
+    },
+    {
+      "id": "persist",
+      "from": "analytics",
+      "to": "sqlite",
+      "label": "Guarda m\u00e9tricas",
+      "variant": "default",
+      "fromSide": "top",
+      "toSide": "bottom"
+    },
+    {
+      "id": "record",
+      "from": "ingestion",
+      "to": "parquet",
+      "label": "Capturas",
+      "variant": "default",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 24
+    },
+    {
+      "id": "cache",
+      "from": "parquet",
+      "to": "research",
+      "label": "Datos locales",
+      "variant": "dashed",
+      "labelDy": -30
+    },
+    {
+      "id": "replay",
+      "from": "research",
+      "to": "backtest",
+      "label": "Replay fresco",
+      "variant": "dashed",
+      "labelDy": -33
+    },
+    {
+      "id": "start",
+      "from": "api",
+      "to": "paper",
+      "label": "Paper a pedido",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 24
+    },
+    {
+      "id": "generate",
+      "from": "api",
+      "to": "llm",
+      "label": "A pedido",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Continuo: mercado a pantalla",
+      "items": [
+        "Supervisor opcional; Binance env\u00eda datos por WebSocket y REST.",
+        "Cola cr\u00edtica FIFO, DOM, barras e indicadores; SignalEngine aplica YAML y riesgo.",
+        "Colas de UI, FastAPI (REST/WebSocket) y React muestran las actualizaciones."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Persistencia local",
+      "items": [
+        "SQLite guarda m\u00e9tricas y se\u00f1ales; DepthRecorder registra profundidad cada 30 s.",
+        "LiquidationRecorder guarda forceOrder en Parquet; DepthHF a 1 s es opcional.",
+        "aggTrades hist\u00f3rico es otro Parquet requerido por backtest, no el de DepthHF."
+      ]
+    },
+    {
+      "dot": "violet",
+      "title": "A pedido: pruebas y generaci\u00f3n",
+      "items": [
+        "SCREENING usa una cach\u00e9; los finalistas requieren validaci\u00f3n con replay fresco.",
+        "Backtest lee historial y guarda resultados en un subproceso Nautilus.",
+        "Paper es simulado (testnet solo cambia datos); generador/LLM es opcional y no procesa eventos en vivo."
+      ]
+    }
+  ]
+}
