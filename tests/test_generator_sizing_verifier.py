@@ -89,3 +89,14 @@ def test_historical_reconstruction_does_not_validate():
     assert restored.sizing_params == {"fixed_usd_amount": 100}
     assert restored.to_db_dict()["sizing_params"] == old.sizing_params
     assert restored.validate() == [error(100)]
+
+
+@pytest.mark.parametrize("key", ["fixed_usd_amount", "fixed_usd"])
+@pytest.mark.parametrize("amount,leverage", [
+    (-float("inf"), 1),
+    (1e308, 2),
+])
+def test_nonfinite_or_overflowing_notional_returns_error(key, amount, leverage):
+    assert config(
+        sizing_params={key: amount}, leverage=leverage
+    ).validate() == [error(float("nan"))]
