@@ -662,11 +662,20 @@ class LLMProvider(ABC):
 |----------|-----------------|---------------------|
 | `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default del provider), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5; familia Claude 5 agregada el 2026-11-12: claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
+| `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
-**Default del LLM Generator en la web (2026-11-12):** `opencode_zen` / `gpt-6.1-sol`. No hay
-proveedor OpenAI directo en `backend/llm/`: los modelos de OpenAI se sirven por OpenCode Zen
-y requieren `OPENCODE_ZEN_API_KEY`. Los defaults de cada provider en `catalog.yaml` no
-cambiaron (los comparte el AI Analysis Engine).
+**Default del LLM Generator en la web (2026-11-12):** `opencode_zen` / `gpt-6.1-sol`. Los
+modelos de OpenAI se pueden usar por dos caminos: por OpenCode Zen (`OPENCODE_ZEN_API_KEY`)
+o directo con `provider: "openai"` (`OPENAI_API_KEY`, `backend/llm/openai_provider.py`).
+Los defaults de cada provider en `catalog.yaml` no cambiaron (los comparte el AI Analysis
+Engine).
+
+**Provider `openai` (directo):** llama a `POST https://api.openai.com/v1/responses`.
+`max_tokens` se envía como `max_output_tokens`, que **incluye los tokens de razonamiento**:
+si el modelo los agota sin emitir texto, el provider falla con un error claro en vez de
+devolver vacío. Un `429` con `insufficient_quota` (cuenta sin saldo) se reporta como error
+del proveedor no reintentable, distinto del rate limit. Estado: cubierto por tests con HTTP
+simulado; **aún no llamado en vivo** desde esta app.
 
 - Los modelos agregados el 2026-11-12 salen de las tablas oficiales de modelos y precios
   (Zen y Anthropic) leídas ese día; **no se llamaron en vivo desde esta app**. En Zen se

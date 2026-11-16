@@ -484,3 +484,61 @@ providers:
         output_price_per_1m: 0.00
         capabilities: ["chat"]
         notes: "NVIDIA endpoint. Limited-time free."
+
+  # ============================================================
+  # OpenAI -- API directa (Responses API, POST /responses)
+  # ============================================================
+  # IDs y precios leidos de developers.openai.com/api/docs/pricing el 2026-11-16.
+  # Precios STANDARD de contexto corto (<=272K tokens de entrada); por encima
+  # de 272K y en los modos Fast/Batch la tarifa es otra.
+  # supports_temperature replica lo declarado para los mismos IDs bajo
+  # opencode_zen (gpt-6.1-terra replica gpt-6.1-sol). NO llamado en vivo aun
+  # desde esta app.
+  openai:
+    display_name: "OpenAI"
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "OPENAI_API_KEY"
+    auth_type: "bearer"
+    default_model: "gpt-6.1-sol"
+    notes: "Direct OpenAI API. Responses API only."
+    models:
+      - id: "gpt-6.1-sol"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Default del provider openai. Max output 128K."
+      - id: "gpt-6-astra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 10.00
+        output_price_per_1m: 50.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Flagship. Max output 128K."
+      - id: "gpt-6.1-terra"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 1.00
+        output_price_per_1m: 5.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Max output 128K."
+      - id: "gpt-6-sol"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Max output 128K."
+      - id: "gpt-6-luna"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Modelo mas barato. Max output 128K."

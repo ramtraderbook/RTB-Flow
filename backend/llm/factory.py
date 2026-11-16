@@ -28,7 +28,7 @@ def get_provider(
     Las API keys nunca se loguean.
 
     Args:
-        provider_name: 'anthropic' | 'opencode_zen'.
+        provider_name: 'anthropic' | 'opencode_zen' | 'openai'.
               Si None, usa LLM_DEFAULT_PROVIDER de settings.
         model: Modelo opcional para override del default del provider.
               La clave de cache es (provider, model_resuelto) para evitar que
@@ -92,6 +92,14 @@ def _create_provider(name: str, settings: Any, *, api_key: str | None = None, mo
         return AnthropicProvider(
             api_key=api_key or settings.anthropic_api_key,
             default_model=default_model,
+        )
+
+    if name == "openai":
+        from backend.llm.openai_provider import OpenAIProvider
+        return OpenAIProvider(
+            api_key=api_key or getattr(settings, "openai_api_key", ""),
+            default_model=default_model,
+            base_url=getattr(settings, "openai_base_url", "") or None,
         )
 
     # name == "opencode_zen"
@@ -160,6 +168,8 @@ def get_provider_info() -> list[dict[str, Any]]:
 
         if name == "anthropic":
             key_val = settings.anthropic_api_key or ""
+        elif name == "openai":
+            key_val = getattr(settings, "openai_api_key", "") or ""
         else:  # opencode_zen
             key_val = getattr(settings, "opencode_zen_api_key", "") or ""
 
