@@ -13,7 +13,12 @@ def prepare(strategy_id: str, yaml_bytes: bytes, expected_sha256: str, brief_byt
     validate_strategy_version(strategy_id, yaml_bytes, expected_sha256)
     try:
         _, data = _snapshot(brief_bytes.decode('utf-8'))
-        return StrategyBrief(**data)
+        brief = StrategyBrief(**data)
+        # The read views project the timeframe as text; anything else would make every
+        # index refuse with an integrity error after an accepted import.
+        if not isinstance(brief.timeframe, str) or not brief.timeframe.strip():
+            raise TypeError('timeframe must be non-blank text')
+        return brief
     except TypeError as exc:
         raise ValueError('invalid brief') from exc
 
@@ -30,7 +35,9 @@ def persist(db: str, strategy_id: str, yaml_bytes: bytes, digest: str, brief: St
 
 
 def create(db: str, config_id: str, campaign_id: str, candidate_id: str, ts_ms: int) -> dict:
-    if any(not isinstance(value, str) or not value.strip() for value in (campaign_id, candidate_id)):
+    # Path separators and dot segments cannot be addressed by the per-candidate routes.
+    if any(not isinstance(value, str) or not value.strip() or '/' in value or '\\' in value
+           or value in ('.', '..') for value in (campaign_id, candidate_id)):
         raise ValueError('invalid campaign or candidate identity')
     if not Path(db).is_file():
         raise ValueError('campaign database not found')

@@ -1,18 +1,122 @@
-"""Explicit library intake; no campaign execution or approval."""
+"""Library intake, parameter checkpoint and bounded execution; no financial approval."""
 import argparse
 import json
 import sqlite3
 import sys
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from backend_nautilus.campaign.authoring import approve_parameters, compute_params_sha256
+from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.errors import CampaignError
+from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.intake import create, prepare, persist
+from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config
+from backend_nautilus.campaign.reporting import build_candidate_status_report
+from backend_nautilus.campaign.store import CampaignStore
+
+
+def status(db, config_id, campaign_id, candidate_id):
+    if not Path(db).is_file():
+        raise ValueError('campaign database not found')
+    with CampaignStore(db, read_only=True) as store, store.read_snapshot():
+        link = get_config_candidate_link(store, config_id, candidate_id)
+        if link is None or link['campaign_id'] != campaign_id:
+            raise ValueError('campaign link not found')
+        try:
+            report = build_candidate_status_report(store, campaign_id=campaign_id, candidate_id=candidate_id)
+            CampaignState(report.current_state)
+            for stage in report.stages:
+                if stage.verdict is not None:
+                    Verdict(stage.verdict)
+        except (OSError, ValueError, TypeError, RuntimeError, CampaignError, sqlite3.Error):
+            raise ValueError('campaign status unavailable') from None
+        stages = [dict(gate_id=stage.gate_id, present=stage.present, verdict=stage.verdict,
+                       linked_to_transition=stage.linked_to_transition,
+                       integrity_checked=stage.integrity_checked) for stage in report.stages]
+        return dict(config_id=config_id, link_status=link['status'], campaign_id=report.campaign_id,
+                    candidate_id=report.candidate_id, current_state=report.current_state, stages=stages)
+
+
+def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, expected_hash, ts_ms):
+    raw = Path(params_path).read_text(encoding='utf-8')
+    parsed = json.loads(raw)
+    json.dumps(parsed, allow_nan=False)
+    params_hash = compute_params_sha256(raw)
+
+    def validate(store):
+        link = get_config_candidate_link(store, config_id, candidate_id)
+        if link is None or link['campaign_id'] != campaign_id:
+            raise ValueError('invalid link')
+        config = get_strategy_config(store, config_id)
+        if config is None or config['version_id'] != expected_hash:
+            raise ValueError('invalid version')
+        version = store.get_strategy_version(config['version_id'])
+        document = yaml.safe_load(version['yaml_bytes'])
+        if isinstance(document, dict) and isinstance(document.get('parameters'), dict):
+            embedded = json.dumps(document['parameters'], allow_nan=False, sort_keys=True)
+            if compute_params_sha256(embedded) != params_hash:
+                raise ValueError('parameter mismatch')
+        return store.get_candidate(candidate_id)['state']
+
+    with CampaignStore(db, read_only=True) as store, store.read_snapshot():
+        validate(store)
+    with CampaignStore(db, create=False) as store:
+        state = validate(store)
+        approve_parameters(store, campaign_id=campaign_id, candidate_id=candidate_id,
+                           params_json=raw, ts_ms=ts_ms)
+    return dict(config_id=config_id, campaign_id=campaign_id, candidate_id=candidate_id,
+                yaml_sha256=expected_hash, approved_params_sha256=params_hash, state=state)
+
+
+def _positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError('must be a positive integer')
+    return number
+
+
+def _probability(value):
+    number = float(value)
+    if not 0 <= number <= 1:
+        raise argparse.ArgumentTypeError('must be a finite probability between 0 and 1')
+    return number
+
+
+def run_candidate(args):
+    # Lazy imports keep the existing intake/checkpoint commands independent.
+    import asyncio
+    from backend_nautilus.approval.library_execution import execute_library
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds
+
+    def absolute(value):
+        return None if value is None else str(Path(value).resolve())
+
+    stage = StageInputs(
+        cribado_results_dir=absolute(args.cribado_results_dir),
+        replay_results_dir=absolute(args.replay_results_dir),
+        oos_results_dir=absolute(args.oos_results_dir),
+        wfo_json_path=absolute(args.wfo_json_path),
+        robustness_json_path=absolute(args.robustness_json_path),
+        sensitivity_n_trials=args.sensitivity_n_trials,
+        sensitivity_thresholds=None if args.dsr_min is None else SensitivityThresholds(dsr_min=args.dsr_min),
+        results_root=absolute(args.results_root if args.scenarios_results_root is None else args.scenarios_results_root),
+        latency_results_root=absolute(args.results_root if args.latency_results_root is None else args.latency_results_root))
+    return asyncio.run(execute_library(
+        db_path=absolute(args.db), config_id=args.config_id, campaign_id=args.campaign_id,
+        candidate_id=args.candidate_id, staging_root=absolute(args.staging_root),
+        results_root=absolute(args.results_root), examples_path=absolute(args.examples),
+        smoke_from=args.smoke_from, smoke_to=args.smoke_to, run_timeout_s=args.run_timeout_s,
+        cleanup_timeout_s=args.cleanup_timeout_s, max_steps=args.max_steps,
+        now_ms=lambda: args.ts_ms, actor=args.actor, stage_inputs=stage))
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Campaign library intake (not execution or approval).')
+    parser = argparse.ArgumentParser(description='Campaign library intake, explicit parameter checkpoint and bounded execution (no financial approval or live arming).')
     commands = parser.add_subparsers(dest='command', required=True)
     intake = commands.add_parser('import-yaml', description=(
         'Registers a library request only; does not create or advance a Campaign, '
@@ -24,10 +128,45 @@ def main():
     for option in ('config-id', 'campaign-id', 'candidate-id', 'db'):
         create_parser.add_argument('--' + option, required=True)
     create_parser.add_argument('--ts-ms', type=int, required=True)
+    status_parser = commands.add_parser('status', description=(
+        'Read persisted campaign progress only; no execution or approval.'))
+    for option in ('db', 'config-id', 'campaign-id', 'candidate-id'):
+        status_parser.add_argument('--' + option, required=True)
+    approval = commands.add_parser('approve-parameters', description=(
+        'Explicit operator parameter checkpoint; orchestration stops and waits. '
+        'Not financial approval, execution, promotion or arming.'))
+    for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'params', 'expected-yaml-sha256'):
+        approval.add_argument('--' + option, required=True)
+    approval.add_argument('--ts-ms', type=int, required=True)
+    run = commands.add_parser('run', description=(
+        'Start or resume a linked candidate from persisted state; no implicit parameter approval. '
+        'Stops at checkpoints, failures or APPROVED_FOR_PAPER; never executes paper/testnet/real.'))
+    for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'staging-root',
+                   'results-root', 'examples', 'smoke-from', 'smoke-to', 'actor'):
+        run.add_argument('--' + option, required=True)
+    run.add_argument('--ts-ms', type=int, required=True, help='Caller metadata timestamp for this invocation; not exchange sim-time.')
+    run.add_argument('--run-timeout-s', type=float, required=True, help='Finite positive per-process run budget; not a global deadline.')
+    run.add_argument('--cleanup-timeout-s', type=float, required=True, help='Finite positive per-process cleanup budget.')
+    run.add_argument('--max-steps', type=int, required=True, help='Positive maximum number of persisted advancement attempts.')
+    for option in ('cribado-results-dir', 'replay-results-dir', 'oos-results-dir', 'wfo-json-path',
+                   'robustness-json-path', 'scenarios-results-root', 'latency-results-root'):
+        run.add_argument('--' + option, help='Existing stage evidence path; supplying it does not generate a fresh run.')
+    run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Actual research trial count; no invented default.')
+    run.add_argument('--dsr-min', type=_probability, help='Explicit DSR probability floor [0,1]; no financial default.')
     args = parser.parse_args()
     try:
-        if args.command == 'create':
+        if args.command == 'run':
+            result = run_candidate(args)
+        elif args.command == 'approve-parameters':
+            try:
+                result = approve_checkpoint(args.db, args.config_id, args.campaign_id,
+                    args.candidate_id, args.params, args.expected_yaml_sha256, args.ts_ms)
+            except (OSError, ValueError, TypeError, RuntimeError, CampaignError, sqlite3.Error, yaml.YAMLError):
+                raise ValueError('parameter approval unavailable') from None
+        elif args.command == 'create':
             result = create(args.db, args.config_id, args.campaign_id, args.candidate_id, args.ts_ms)
+        elif args.command == 'status':
+            result = status(args.db, args.config_id, args.campaign_id, args.candidate_id)
         else:
             yaml_bytes = Path(args.yaml).read_bytes()
             brief_bytes = Path(args.brief).read_bytes()

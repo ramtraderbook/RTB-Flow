@@ -204,6 +204,27 @@ def test_rejections_preserve_populated_database(inputs, case, error):
         assert store.get_oos_status('c') == (True, True)
 
 
+@pytest.mark.parametrize('value', [5, True, ['5m'], '', ' '])
+def test_import_rejects_untyped_timeframe_before_db(inputs, value):
+    # The read views require text here; accepting anything else would make every index refuse.
+    # (symbol is already refused by the existing supported-symbol check.)
+    inputs[1].write_text(json.dumps({**BRIEF, 'timeframe': value}), encoding='utf-8')
+    result = invoke(*args(inputs))
+    assert (result.returncode, result.stdout) == (2, '')
+    assert 'invalid brief' in result.stderr
+    assert not inputs[2].exists()
+
+
+@pytest.mark.parametrize('campaign,candidate', [('a/b', 'd'), ('c', 'a/b'), ('c', 'a\\b'), ('..', 'd'), ('c', '.')])
+def test_create_rejects_ids_the_report_routes_cannot_address(inputs, campaign, candidate):
+    ids = json.loads(invoke(*args(inputs)).stdout)
+    before = inputs[2].read_bytes()
+    result = invoke(*create_args(inputs[2], ids['config_id'], campaign, candidate))
+    assert (result.returncode, result.stdout, result.stderr) == (
+        2, '', 'invalid campaign or candidate identity\n')
+    assert inputs[2].read_bytes() == before
+
+
 def create_args(db, config, campaign='new-campaign', candidate='new-candidate'):
     return ['create', '--config-id', config, '--campaign-id', campaign,
             '--candidate-id', candidate, '--ts-ms', '123', '--db', db]

@@ -1,0 +1,12 @@
+usage: run_campaign.py status [-h] --db DB --config-id CONFIG_ID
+                              --campaign-id CAMPAIGN_ID
+                              --candidate-id CANDIDATE_ID
+
+Read persisted campaign progress only; no execution or approval.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --config-id CONFIG_ID
+  --campaign-id CAMPAIGN_ID
+  --candidate-id CANDIDATE_ID
