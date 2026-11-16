@@ -9,7 +9,8 @@
 import { describe, it, expect, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 
-vi.mock('../components/campaign/CampaignGovernancePanel', () => ({
+// The page now renders CampaignWorkspace inside the boundary; crash that child.
+vi.mock('../components/campaign/CampaignWorkspace', () => ({
   default: () => {
     throw new Error('{"detail": "mismatch", "oos_from": "2026-07-01", "oos_to": "2026-07-08"}')
   },
