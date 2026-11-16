@@ -79,6 +79,23 @@ describe('ReplayApprovalPanel', () => {
       finish({ freshRunId: 'fresh_1', replayApproval: null })
     } finally { set.mockRestore() }
   })
+  it('shows gate preparation and prevents duplicate validation', async () => {
+    let finish: (value: any) => void = () => {}
+    vi.mocked(validateWithFreshReplay).mockImplementation(async (options: any) => {
+      options.onPhase('gates')
+      return new Promise(resolve => { finish = resolve })
+    })
+    render(<ReplayApprovalPanel strategyId={7} runId="run_1" />)
+    const button = screen.getByRole('button', { name: 'Validar con Replay completo' })
+    fireEvent.click(button)
+    expect(await screen.findByRole('status')).toHaveTextContent('Verificando fidelidad del motor')
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    expect(validateWithFreshReplay).toHaveBeenCalledTimes(1)
+    finish({ freshRunId: 'fresh_1', replayApproval: APPROVED })
+    expect(await screen.findByText('APROBADA · Replay completo')).toBeInTheDocument()
+  })
+
   it('shows a stored verdict without launching anything', () => {
     render(<ReplayApprovalPanel strategyId={7} runId="run_1" initialApproval={APPROVED} />)
     expect(screen.getByText('APROBADA · Replay completo')).toBeInTheDocument()

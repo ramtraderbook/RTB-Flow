@@ -204,6 +204,7 @@ export default function ResultsTable() {
 
   // PR3: promotion state (SCREENING fresh replay trigger)
   const [promotingId, setPromotingId] = useState(null)
+  const [promotionPhase, setPromotionPhase] = useState('')
   // Batch top-N validation state
   const [topN, setTopN] = useState(3)
   const [batchValidating, setBatchValidating] = useState(false)
@@ -292,7 +293,7 @@ export default function ResultsTable() {
     const { freshRunId, replayApproval } = await validateWithFreshReplay({
       strategyId: strategy.id,
       runId: selectedRunId,
-      onPhase: (phase) => { if (phase === 'running') setPromotingId(strategy.id) },
+      onPhase: (phase) => { setPromotionPhase(phase); setPromotingId(strategy.id) },
     })
     return { freshRunId, replayApproval }
   }
@@ -721,7 +722,7 @@ export default function ResultsTable() {
                            disabled={promotingId === s.id}
                            title="Launch fresh Nautilus replay (no cache) for this SCREENING result. This is the required step to VALIDATED (per promotion ladder). Reuses nautilus /run machinery."
                          >
-                           {promotingId === s.id ? '...' : 'Validate fresh'}
+                           {promotingId === s.id ? (promotionPhase === 'gates' ? 'Verificando fidelidad…' : '...') : 'Validate fresh'}
                          </button>
                        )}
                     </td>

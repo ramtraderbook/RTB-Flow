@@ -96,6 +96,7 @@ export function ReplayApprovalTable({ approval }: { approval: ReplayApproval }) 
 }
 
 const PHASE_TEXT: Record<FreshReplayPhase, string> = {
+  gates: 'Verificando fidelidad del motor; si hace falta se actualizan las pruebas (puede tardar unos 30 minutos)…',
   launching: 'Lanzando Replay Nautilus…',
   running: 'Replay en curso (tick por tick, puede tardar horas en ventanas largas)…',
   approving: 'Aplicando tus filtros sobre el Replay…',

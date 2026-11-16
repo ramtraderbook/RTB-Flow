@@ -24,6 +24,8 @@ function installFetch(overrides: Record<string, any> = {}) {
     if (u.endsWith('/api/generator/strategies/7/replay-approval-preflight')) {
       return overrides.preflight ?? json({ ready: true })
     }
+    if (u.endsWith('/prepare-replay')) return json(overrides.gateStart ?? { status: 'ready' })
+    if (u.endsWith('/fidelity-gates')) return json(overrides.gateStatus ?? { status: 'ready' })
     if (u.endsWith('/api/generator/runs/run_1')) {
       return json(overrides.run ?? { date_from: '2026-03-01', date_to: '2026-03-31', initial_capital: 1000, leverage: 3 })
     }
@@ -75,6 +77,21 @@ describe('validateWithFreshReplay', () => {
     })
     const promote = calls.find((c) => c.url.endsWith('/promote'))
     expect(promote?.body).toEqual({ nautilus_run_id: 'fresh_1' })
+  })
+
+  it('waits for integrated gates before launching or promoting', async () => {
+    const calls = installFetch({ preflight: { ok: true, json: async () => ({ ready: true, fidelity_refresh: true }) }, gateStart: { status: 'running' } })
+    const phases: string[] = []
+    await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep, onPhase: p => phases.push(p) })
+    expect(phases).toContain('gates')
+    expect(calls.findIndex(c => c.url.endsWith('/fidelity-gates'))).toBeLessThan(calls.findIndex(c => c.url.endsWith('/backtest/run')))
+    expect(calls.filter(c => c.url.endsWith('/prepare-replay'))).toHaveLength(1)
+  })
+
+  it.each(['failed', 'interrupted', 'invalid'])('blocks Replay and promotion when gates are %s', async status => {
+    const calls = installFetch({ preflight: { ok: true, json: async () => ({ ready: true, fidelity_refresh: true }) }, gateStart: { status, message: 'gate problem' } })
+    await expect(validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })).rejects.toThrow()
+    expect(calls.some(c => c.url.endsWith('/backtest/run') || c.url.endsWith('/promote'))).toBe(false)
   })
 
   it('uses the persisted run economics for the associated launch', async () => {

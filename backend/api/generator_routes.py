@@ -2155,7 +2155,32 @@ async def replay_approval_preflight(strategy_id: int) -> dict:
         validate_operator_filters(filters)
     except ReplayApprovalError:
         return {**result, "ready": False, "reason": "invalid_operator_filters"}
-    return {**result, "ready": True, "filters": asdict(filters)}
+    return {**result, "ready": True, "filters": asdict(filters), "fidelity_refresh": True}
+
+
+async def _fidelity_state(*, start: bool = False) -> dict:
+    from backend.generator.fidelity_refresh import request_status
+    from backend_nautilus.api.backtest_routes import _resolve_nautilus_python
+    try:
+        return await asyncio.to_thread(request_status, _resolve_nautilus_python(), start=start)
+    except Exception:
+        logger.exception("Generator fidelity preparation unavailable")
+        raise HTTPException(status_code=503, detail="Fidelity preparation unavailable; check the Nautilus environment and server log")
+
+
+@router.get("/fidelity-gates")
+async def fidelity_gates_status() -> dict:
+    """Estado observable; nunca inicia pruebas desde un GET."""
+    return await _fidelity_state()
+
+
+@router.post("/strategies/{strategy_id}/prepare-replay")
+async def prepare_candidate_replay(strategy_id: int) -> dict:
+    """Actualiza gates si hace falta; el cliente espera ready antes del Replay."""
+    preflight = await replay_approval_preflight(strategy_id)
+    if not preflight["ready"]:
+        raise HTTPException(status_code=422, detail=preflight["reason"])
+    return await _fidelity_state(start=True)
 
 
 @router.post("/strategies/{strategy_id}/promote")

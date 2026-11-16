@@ -985,6 +985,38 @@ de nuevo sobre números fieles.
   implementa un piso opcional (PF/DD con muestra mínima), apagado y sin cablear; el
   prefiltro de arriba usa los filtros del operador, no ese piso.
 
+### Fidelidad integrada antes del Replay
+
+Al pedir **Validar con Replay completo** (LLM) o **Validate fresh** (AUTO),
+el Generator comprueba la evidencia de fidelidad con el Python Nautilus del equipo.
+Si falta, venció o no pasó, ejecuta una actualización y muestra **Verificando fidelidad**.
+Sólo después de un pase comprobado comienza el Replay; fallos o interrupciones
+se muestran como error sin lanzar Replay ni registrar aprobación. No requiere
+Programador de tareas de Windows ni cron. La tarea local `RTB-Flow-Fidelity-Gates`
+se retiró; no forma parte de la instalación.
+
+- **Requisitos en otra computadora:** instalar las dependencias de desarrollo/tests
+  y Nautilus en `.venv-nautilus` (Windows o POSIX), o configurar `RTB_NAUTILUS_PYTHON`.
+  También hacen falta los datos de mercado para el Replay. Clonar código no copia datos.
+- **API:** `POST /api/generator/strategies/{id}/prepare-replay` inicia o comparte la
+  preparación; `GET /api/generator/fidelity-gates` sólo consulta. Estados: `needed`,
+  `running`, `ready`, `failed`, `interrupted`. El preflight anuncia `fidelity_refresh`;
+  clientes contra backends anteriores conservan su comportamiento anterior.
+- **Evidencia:** reutiliza los criterios nativos de vigencia y entorno. Corre la suite
+  PR en un proceso independiente, con un lock del SO compartido entre solicitudes.
+  La suite escribe un summary aislado y sólo reemplaza atómicamente el vigente si
+  pasa; nunca borra el summary operativo para intentar un refresco. No cambia los
+  gates de promoción, robustez ni ejecución real. La espera puede durar unos 30 minutos.
+- **Diagnóstico:** junto al summary (por defecto `fidelity_gates_summary.json`) queda
+  `fidelity_gates_summary.json.refresh/`, con `state.json`, `worker.log` y `gates.log`.
+  Un fallo normal puede reintentarse pulsando validar; no hay bucle de reintentos.
+  Si muere el worker, `interrupted` bloquea el relanzamiento automático: revisar los
+  procesos y logs antes de recuperar. Una ejecución manual exitosa del runner canónico
+  restaura evidencia válida. No borrar un lock para forzar otra suite.
+- **Límite operativo:** el lock evita suites integradas duplicadas, no serializa
+  runners CLI externos. No ejecutar gates manuales ni mantenimiento de datos/cache
+  simultáneamente. Esta integración no programa trabajos ni abre órdenes de trading.
+
 ## Position Sizing — Inyección desde `LLMRunConfig`
 
 El `StrategyIterator` SIEMPRE sobreescribe el `position_size` del YAML generado por el LLM con los
