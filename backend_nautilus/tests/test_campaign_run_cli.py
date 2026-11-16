@@ -1,0 +1,130 @@
+"""Public CLI checks: owned fixtures only; never launch productive Replay."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from backend_nautilus.approval import library_execution
+from backend_nautilus.campaign.driver import StageInputs
+from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds
+from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.tests.test_campaign_library_execution import inputs
+from scripts import run_campaign as cli
+
+SCRIPT = Path(__file__).resolve().parents[2]/'scripts/run_campaign.py'
+HELP = Path(__file__).parent/'fixtures/campaign_cli_help'
+
+
+def invoke(cwd, *args):
+    return subprocess.run([sys.executable, '-B', str(SCRIPT), *map(str, args)], cwd=cwd,
+        env={**os.environ, 'COLUMNS':'80'}, capture_output=True, text=True, timeout=15)
+
+
+def command(inputs):
+    # Relative paths must bind to the operator cwd, not the replay script cwd.
+    return ['run', '--db', 'campaign.db', '--config-id', inputs['config_id'],
+        '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', 'stage',
+        '--results-root', 'results', '--examples', 'examples.json',
+        '--smoke-from', '2024-01-01', '--smoke-to', '2024-01-01',
+        '--run-timeout-s', '2', '--cleanup-timeout-s', '1', '--max-steps', '1',
+        '--actor', 'cli-test', '--ts-ms', '0']
+
+
+def inventory(root):
+    return {str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob('*') if p.is_file() and not p.name.endswith('-shm')}
+
+
+def test_run_then_resume_real_service_without_replay(inputs, tmp_path):
+    for state in ('GENERATED', 'STATIC_VALIDATED'):
+        result = invoke(tmp_path, *command(inputs))
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, json.dumps(dict(state=state, status='STEP_LIMIT', steps=1),
+                          sort_keys=True, separators=(',', ':'))+'\n', '')
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        row = store.get_candidate_full('d')
+        assert row['state'] == 'STATIC_VALIDATED'
+        assert row['owner_approval_ts_ms'] is None and row['approved_params_sha256'] is None
+        assert len(store.list_transitions('d')) == 2
+        assert [(r['gate_id'],r['verdict']) for r in store.list_gate_results('d')] == [('static_validation','PASS')]
+        assert store.get_oos_status('c') == (False, False)
+    assert not inputs['results_root'].exists()
+
+
+@pytest.mark.parametrize('status,dsr', [('AWAITING_APPROVAL',0.9),('BLOCKED',0.0),('BLOCKED',1.0),('AWAITING_APPROVAL',None)])
+def test_run_forwards_explicit_inputs_and_preserves_outcome(inputs, tmp_path, monkeypatch, capsys, status, dsr):
+    seen = {}
+    result = dict(status=status, state='SEMANTIC_VERIFIED', steps=1)
+    async def service(**kwargs):
+        seen.update(kwargs)
+        return result
+    monkeypatch.setattr(library_execution, 'execute_library', service)
+    monkeypatch.chdir(tmp_path)
+    args = command(inputs) + ['--results-root','job-output']
+    if dsr is not None:
+        args += ['--cribado-results-dir','c-input','--replay-results-dir','r-input',
+            '--oos-results-dir','o-input','--wfo-json-path','wfo.json','--robustness-json-path','robust.json',
+            '--sensitivity-n-trials','12','--dsr-min',str(dsr),'--scenarios-results-root','results',
+            '--latency-results-root','results/latency_stress']
+    monkeypatch.setattr(sys, 'argv', [str(SCRIPT), *args])
+    assert cli.main() == 0
+    output = capsys.readouterr()
+    assert (output.out, output.err) == (json.dumps(result,sort_keys=True,separators=(',',':'))+'\n','')
+    assert seen.pop('now_ms')() == 0
+    stage = seen.pop('stage_inputs')
+    expected_stage = StageInputs(results_root=str(tmp_path/'job-output'), latency_results_root=str(tmp_path/'job-output'))
+    if dsr is not None:
+        expected_stage = StageInputs(cribado_results_dir=str(tmp_path/'c-input'),
+            replay_results_dir=str(tmp_path/'r-input'), oos_results_dir=str(tmp_path/'o-input'),
+            wfo_json_path=str(tmp_path/'wfo.json'), robustness_json_path=str(tmp_path/'robust.json'),
+            sensitivity_n_trials=12, sensitivity_thresholds=SensitivityThresholds(dsr_min=dsr),
+            results_root=str(tmp_path/'results'), latency_results_root=str(tmp_path/'results/latency_stress'))
+    assert stage == expected_stage
+    assert seen == dict(db_path=str(inputs['db_path']), config_id=inputs['config_id'], campaign_id='c',
+        candidate_id='d', staging_root=str(inputs['staging_root']), results_root=str(tmp_path/'job-output'),
+        examples_path=str(inputs['examples_path']), smoke_from='2024-01-01', smoke_to='2024-01-01',
+        run_timeout_s=2.0, cleanup_timeout_s=1.0, max_steps=1, actor='cli-test')
+
+
+@pytest.mark.parametrize('option,value,error', [
+    ('--max-steps','0','max_steps must be a positive integer'),
+    ('--run-timeout-s','nan','run_timeout_s must be finite and positive'),
+    ('--ts-ms','-1','clock must return nonnegative integer milliseconds'),
+])
+def test_run_rejects_before_effects(inputs, tmp_path, option, value, error):
+    before = inventory(tmp_path)
+    result = invoke(tmp_path, *command(inputs), option, value)
+    assert (result.returncode,result.stdout,result.stderr) == (2,'',error+'\n')
+    assert inventory(tmp_path) == before
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert store.get_candidate('d')['state'] == 'IDEA'
+        assert store.list_gate_results('d') == store.list_transitions('d') == []
+
+
+@pytest.mark.parametrize('option,value,message', [
+    ('--dsr-min','nan','must be a finite probability between 0 and 1'),
+    ('--dsr-min','inf','must be a finite probability between 0 and 1'),
+    ('--dsr-min','-0.1','must be a finite probability between 0 and 1'),
+    ('--dsr-min','1.1','must be a finite probability between 0 and 1'),
+    ('--sensitivity-n-trials','0','must be a positive integer'),
+])
+def test_run_rejects_invalid_stage_configuration(inputs, tmp_path, option, value, message):
+    before = inventory(tmp_path)
+    help_result = invoke(tmp_path, 'run', '--help')
+    assert (help_result.returncode,help_result.stderr) == (0,'')
+    usage = help_result.stdout.split('\n\n',1)[0]+'\n'
+    result = invoke(tmp_path, *command(inputs), option, value)
+    assert (result.returncode,result.stdout,result.stderr) == (
+        2,'',usage+f'run_campaign.py run: error: argument {option}: {message}\n')
+    assert inventory(tmp_path) == before
+
+
+@pytest.mark.parametrize('name', ['import-yaml','create','status','approve-parameters'])
+def test_existing_command_help_is_unchanged(tmp_path, name):
+    result = invoke(tmp_path, name, '--help')
+    assert (result.returncode,result.stdout,result.stderr) == (0,(HELP/(name+'.txt')).read_text(encoding='utf-8'),'')
+    assert list(tmp_path.iterdir()) == []

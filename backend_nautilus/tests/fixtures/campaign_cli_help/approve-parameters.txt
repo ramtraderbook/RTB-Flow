@@ -1,0 +1,19 @@
+usage: run_campaign.py approve-parameters [-h] --db DB --config-id CONFIG_ID
+                                          --campaign-id CAMPAIGN_ID
+                                          --candidate-id CANDIDATE_ID
+                                          --params PARAMS
+                                          --expected-yaml-sha256 EXPECTED_YAML_SHA256
+                                          --ts-ms TS_MS
+
+Explicit operator parameter checkpoint; orchestration stops and waits. Not
+financial approval, execution, promotion or arming.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --config-id CONFIG_ID
+  --campaign-id CAMPAIGN_ID
+  --candidate-id CANDIDATE_ID
+  --params PARAMS
+  --expected-yaml-sha256 EXPECTED_YAML_SHA256
+  --ts-ms TS_MS

@@ -1,0 +1,15 @@
+usage: run_campaign.py create [-h] --config-id CONFIG_ID
+                              --campaign-id CAMPAIGN_ID
+                              --candidate-id CANDIDATE_ID --db DB
+                              --ts-ms TS_MS
+
+Create an IDEA and an unverified request link; no mint, evaluation or
+financial approval.
+
+options:
+  -h, --help            show this help message and exit
+  --config-id CONFIG_ID
+  --campaign-id CAMPAIGN_ID
+  --candidate-id CANDIDATE_ID
+  --db DB
+  --ts-ms TS_MS

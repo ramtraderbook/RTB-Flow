@@ -1,0 +1,15 @@
+usage: run_campaign.py import-yaml [-h] --yaml YAML
+                                   --expected-sha256 EXPECTED_SHA256
+                                   --strategy-id STRATEGY_ID --brief BRIEF
+                                   --db DB
+
+Registers a library request only; does not create or advance a Campaign, mint,
+evaluate, or grant approval.
+
+options:
+  -h, --help            show this help message and exit
+  --yaml YAML
+  --expected-sha256 EXPECTED_SHA256
+  --strategy-id STRATEGY_ID
+  --brief BRIEF
+  --db DB

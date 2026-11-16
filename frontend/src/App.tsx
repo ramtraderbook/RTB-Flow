@@ -19,6 +19,7 @@ import RobustnessPage from './pages/RobustnessPage'
 import FleetPage from './pages/FleetPage'
 import SetupProbabilityPage from './pages/SetupProbabilityPage'
 import CampaignPage from './pages/CampaignPage'
+import CampaignReportPage from './pages/CampaignReportPage'
 
 export default function App() {
   useWebSocket()
@@ -61,6 +62,7 @@ export default function App() {
           <Route path="/setup-probability" element={<SetupProbabilityPage />} />
           <Route path="/fleet" element={<FleetPage />} />
           <Route path="/campaigns" element={<CampaignPage />} />
+          <Route path="/campaigns/:campaignId/candidates/:candidateId/report" element={<CampaignReportPage />} />
         </Routes>
       </main>
 

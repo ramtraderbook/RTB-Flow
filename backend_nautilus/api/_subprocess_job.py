@@ -152,12 +152,15 @@ class JobManager:
         logs_dir: Path,
         scratch_dirname: str,
         jobs_max_keep: int = 30,
+        process_factory=None,
     ):
         self.job_id_prefix = job_id_prefix
         self.results_root = results_root
         self.logs_dir = logs_dir
         self.scratch_dirname = scratch_dirname
         self.jobs_max_keep = jobs_max_keep
+        self.process_factory = process_factory
+        self._containment_failed = False
 
         self.jobs: dict[str, Job] = {}
         # GROUP I2 (judgment-day round 3, inherited from robustness_routes.py):
@@ -240,6 +243,8 @@ class JobManager:
         manager is still `running` -- minimal, per-feed, no auth/global
         scope added (out of scope for this fix).
         """
+        if self._containment_failed:
+            raise HTTPException(status_code=409, detail="Prior subprocess cleanup unconfirmed")
         if any(j.status == "running" for j in self.jobs.values()):
             raise HTTPException(
                 status_code=409,
@@ -281,7 +286,8 @@ class JobManager:
 
         fh = open(job.log_path, "w", encoding="utf-8", buffering=1)
         try:
-            proc = subprocess.Popen(
+            factory = subprocess.Popen if self.process_factory is None else self.process_factory
+            proc = factory(
                 cmd,
                 cwd=str(PROJECT_ROOT),
                 stdout=fh,
@@ -290,6 +296,8 @@ class JobManager:
                 creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
             )
         except Exception as exc:
+            if self.process_factory is not None:
+                self._containment_failed = True
             # Mirrors D2 (judgment-day round 2): `_watch`'s `finally` is the
             # ONLY place that used to close `fh`, but `_watch` is scheduled
             # AFTER a successful Popen — a Popen failure leaked the handle.
@@ -314,7 +322,9 @@ class JobManager:
                 # Una cancelacion explicita gana sobre el rc: un proceso
                 # terminado por `cancel()` sale no-cero, pero ese no-cero NO es
                 # un `error` legitimo — es el estado terminal `cancelled`.
-                if job.cancelled:
+                if self.process_factory is not None and job.status == "error":
+                    pass  # A concurrent cancellation could not confirm cleanup.
+                elif job.cancelled:
                     job.status = "cancelled"
                 elif rc == 0:
                     job.status = "done"
@@ -342,9 +352,20 @@ class JobManager:
                     else:
                         job.error = f"Subprocess exited with code {rc}"
             except Exception as exc:
-                job.status = "cancelled" if job.cancelled else "error"
-                if not job.cancelled:
-                    job.error = str(exc)
+                if self.process_factory is not None:
+                    # Only TimeoutExpired from the bounded contract confirms
+                    # cleanup; all other wait failures may leave ownership unknown.
+                    if not isinstance(exc, subprocess.TimeoutExpired):
+                        self._containment_failed = True
+                    job.status = "error"
+                    # str(TimeoutExpired) repeats the whole command line, which can carry a
+                    # reserved window as --from/--to; persist only the budget that expired.
+                    job.error = (f"Subprocess timed out after {exc.timeout:g} seconds"
+                                 if isinstance(exc, subprocess.TimeoutExpired) else str(exc))
+                else:
+                    job.status = "cancelled" if job.cancelled else "error"
+                    if not job.cancelled:
+                        job.error = str(exc)
                 job.finished_at = time.time()
             finally:
                 if job.ended_at is None:
@@ -396,6 +417,32 @@ class JobManager:
         if job is None:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
         if job.status in TERMINAL_STATUSES:
+            return job.to_status_dict()
+
+        if self.process_factory is not None:
+            # The opt-in process contract confirms tree cleanup or raises.
+            # Do not publish cancellation, release single-flight, or delete an
+            # output while cleanup is uncertain.
+            job.cancelled = True
+            try:
+                if job.proc is None:
+                    raise RuntimeError("process unavailable for cleanup")
+                job.proc.terminate()
+            except Exception as exc:
+                self._containment_failed = True
+                job.status = "error"
+                job.error = f"Subprocess cleanup unconfirmed: {exc}"
+                job.finished_at = time.time()
+                job.ended_at = _utc_iso()
+                return job.to_status_dict()
+            job.status = "cancelled"
+            job.finished_at = time.time()
+            job.ended_at = _utc_iso()
+            if job.output_path is not None:
+                try:
+                    Path(job.output_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
             return job.to_status_dict()
 
         # Marcar ANTES de terminar: el watcher lee este flag al desbloquearse

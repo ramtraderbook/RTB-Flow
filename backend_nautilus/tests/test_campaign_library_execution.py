@@ -1,0 +1,249 @@
+import asyncio
+import hashlib
+import json
+
+import pytest
+
+from backend_nautilus.approval.library_execution import execute_library
+from backend_nautilus.campaign import library
+from backend_nautilus.campaign.authoring import StrategyBrief, StaticValidationOutcome, ReproducedOutcome, approve_parameters
+from backend_nautilus.campaign.intake import create
+from backend_nautilus.campaign.store import CampaignStore
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    db = tmp_path / 'campaign.db'
+    data = b'''name: test_valid_strategy
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: vwap_position_5m
+    operator: "=="
+    value: "above"
+    description: Price above VWAP
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.5
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 100
+# preserve original
+'''
+    brief = StrategyBrief(symbol='BTCUSDT', timeframe='5m', directions='both',
+        reference_capital=1000, sizing={}, execution={}, is_from='2024-01-01',
+        is_to='2024-02-01', oos_from='2024-03-01', oos_to='2024-04-01',
+        parameters={}, logic='test')
+    with CampaignStore(str(db)) as store:
+        store.ensure_schema()
+        version = library.import_strategy_version(store, 's', data, hashlib.sha256(data).hexdigest())
+        config = library.register_strategy_config(store, version, brief)
+    create(str(db), config, 'c', 'd', 0)
+    examples = tmp_path / 'examples.json'
+    examples.write_text(json.dumps({'schema_version': 1, 'meta': {'strategy_yaml_sha256': version,
+        'generated_at': '2024-01-01T00:00:00Z'}, 'examples': [{
+            'example_id': 'e', 'description': 'test',
+            'window': {'from': '2024-01-01T00:00:00Z', 'to': '2024-01-02T00:00:00Z'},
+            'expectation': 'no_signal'}]}))
+    return dict(db_path=db, config_id=config, campaign_id='c', candidate_id='d',
+        staging_root=tmp_path/'stage', results_root=tmp_path/'results', examples_path=examples,
+        smoke_from='2024-01-01', smoke_to='2024-01-01', run_timeout_s=1,
+        cleanup_timeout_s=1, max_steps=1, now_ms=lambda: 0, actor='test')
+
+
+def test_writable_store_is_existing_only_and_rechecked(inputs, monkeypatch):
+    from backend_nautilus.approval import library_execution as execution
+    original = execution.CampaignStore
+    calls = []
+    def tracked(path, **kwargs):
+        calls.append(kwargs)
+        return original(path, **kwargs)
+    monkeypatch.setattr(execution, 'CampaignStore', tracked)
+    assert asyncio.run(execute_library(**inputs))['state'] == 'GENERATED'
+    assert calls == [{'read_only': True}, {'create': False}]
+
+
+def test_step_bound_and_no_early_replay(inputs):
+    result = asyncio.run(execute_library(**inputs))
+    assert result['state'] == 'GENERATED'
+    assert result['status'] == 'STEP_LIMIT'
+    assert not inputs['results_root'].exists()
+
+
+def test_real_static_adapter(inputs):
+    inputs['max_steps'] = 2
+    result = asyncio.run(execute_library(**inputs))
+    assert result['state'] == 'STATIC_VALIDATED'
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        gates = store.list_gate_results('d')
+        assert len(gates) == 1
+        assert gates[0]['gate_id'] == 'static_validation'
+        assert gates[0]['verdict'] == 'PASS'
+
+
+@pytest.mark.parametrize('field,value', [
+    ('config_id', 'wrong'), ('campaign_id', 'wrong'), ('candidate_id', 'wrong'),
+    ('run_timeout_s', 0), ('cleanup_timeout_s', float('nan')),
+    ('max_steps', 0), ('now_ms', lambda: -1),
+])
+def test_invalid_preflight_has_no_effect(inputs, field, value):
+    inputs[field] = value
+    with pytest.raises(Exception):
+        asyncio.run(execute_library(**inputs))
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert store.get_candidate('d')['state'] == 'IDEA'
+        assert not store.list_transitions('d')
+        assert not store.list_gate_results('d')
+    assert not inputs['staging_root'].exists() and not inputs['results_root'].exists()
+
+
+def test_invalid_examples_have_no_effect(inputs):
+    inputs['examples_path'].write_text('{}')
+    with pytest.raises(Exception):
+        asyncio.run(execute_library(**inputs))
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert store.get_candidate('d')['state'] == 'IDEA'
+        assert not store.list_transitions('d')
+    assert not inputs['staging_root'].exists() and not inputs['results_root'].exists()
+
+
+def test_invalid_window_has_no_effect(inputs):
+    inputs['smoke_from'] = '2024-03-01'
+    with pytest.raises(Exception):
+        asyncio.run(execute_library(**inputs))
+    with CampaignStore(str(inputs['db_path'])) as store:
+        assert store.get_candidate('d')['state'] == 'IDEA'
+    assert not inputs['staging_root'].exists()
+    assert not inputs['results_root'].exists()
+
+
+def test_checkpoint_then_approved_empty_parameters(inputs, monkeypatch):
+    from backend_nautilus.approval import library_execution as execution
+    import subprocess
+    from pathlib import Path
+
+    outputs = []
+    class FakeRunner:
+        def __init__(self, **kwargs):
+            pass
+        def __call__(self, args, **kwargs):
+            output = Path(args[args.index('--output') + 1])
+            outputs.append(output)
+            assert '--use-nautilus-cache' not in args
+            staged = Path(args[args.index('--strategies-dir') + 1]) / (args[args.index('--strategy') + 1] + '.yaml')
+            (output / 'metrics.json').write_text(json.dumps({
+                'strategy': args[args.index('--strategy') + 1],
+                'date_from': args[args.index('--from') + 1], 'date_to': args[args.index('--to') + 1],
+                'total_trades': 1, 'gate_status': 'passed', 'validation_status': 'OK',
+                'entry_signal_observations': {'strategy_yaml_sha256': hashlib.sha256(staged.read_bytes()).hexdigest(),
+                                              'observations': [], 'count': 0}}))
+            return subprocess.CompletedProcess(args, 0, '', '')
+    monkeypatch.setattr(execution, 'BoundedSubprocessRunner', FakeRunner)
+    inputs['max_steps'] = 10
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'AWAITING_APPROVAL'
+    assert result['state'] == 'SEMANTIC_VERIFIED'
+    assert len(outputs) == 2 and outputs[0] != outputs[1]
+    with CampaignStore(str(inputs['db_path'])) as store:
+        assert store.get_candidate_full('d')['approved_params_sha256'] is None
+        approve_parameters(store, campaign_id='c', candidate_id='d', params_json='{}', ts_ms=0)
+    inputs['max_steps'] = 1
+    assert asyncio.run(execute_library(**inputs))['state'] == 'MINTED'
+    assert len(outputs) == 2
+
+
+def test_failed_smoke_is_technical_and_uses_fresh_directories(inputs, monkeypatch):
+    from backend_nautilus.approval import library_execution as execution
+    import subprocess
+    outputs = []
+    class FailingRunner:
+        def __init__(self, **kwargs):
+            pass
+        def __call__(self, args, **kwargs):
+            outputs.append(args[args.index('--output') + 1])
+            return subprocess.CompletedProcess(args, 2, '', 'failure')
+    monkeypatch.setattr(execution, 'BoundedSubprocessRunner', FailingRunner)
+    monkeypatch.setattr(execution, 'validate_static', lambda _: StaticValidationOutcome(True))
+    inputs['max_steps'] = 5
+    for _ in range(2):
+        result = asyncio.run(execute_library(**inputs))
+        assert result['status'] == 'BLOCKED'
+        assert result['state'] == 'STATIC_VALIDATED'
+    assert len(set(outputs)) == 2
+    with CampaignStore(str(inputs['db_path'])) as store:
+        assert store.get_candidate('d')['state'] == 'STATIC_VALIDATED'
+
+
+@pytest.mark.parametrize('verdict,next_state,expected', [
+    ('PASS', 'APPROVED_FOR_PAPER', 'STOPPED'),
+    ('FAIL', 'CANDIDATE_REJECTED', 'STOPPED'),
+    ('ENGINE_ERROR', 'MINTED', 'BLOCKED'),
+])
+def test_postmint_stops_at_outcome(inputs, monkeypatch, verdict, next_state, expected):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.contracts import Verdict
+    with sqlite3.connect(str(inputs['db_path'])) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (inputs['config_id'],))
+    # Fix the simulated candidate's hash to its version, not its configuration id.
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(str(inputs['db_path'])) as db:
+        db.execute('UPDATE campaign_candidates SET yaml_sha256=?', (version,))
+    calls = []
+    from backend_nautilus.campaign.driver import StageInputs
+    inputs['stage_inputs'] = StageInputs(sensitivity_n_trials=2)
+    class Driver:
+        def __init__(self, store, **kwargs):
+            calls.append(kwargs)
+        async def resume(self, **kwargs):
+            assert kwargs['stage_inputs'].results_root == str(inputs['results_root'])
+            assert kwargs['stage_inputs'].latency_results_root == str(inputs['results_root'])
+            with sqlite3.connect(str(inputs['db_path'])) as db:
+                db.execute('UPDATE campaign_candidates SET state=?', (next_state,))
+            return SimpleNamespace(verdict=Verdict(verdict))
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    inputs['max_steps'] = 5
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == expected and result['state'] == next_state
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('cancel_result,throws', [('cancelled', False), ('error', True)])
+def test_interruption_cleans_owned_jobs_or_fails(inputs, monkeypatch, cancel_result, throws):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(str(inputs['db_path'])) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    cancelled = []
+    class Jobs:
+        def __init__(self, **kwargs):
+            self.jobs = {'owned': SimpleNamespace(status='running', job_id='owned')}
+        def cancel(self, job_id):
+            cancelled.append(job_id)
+            return {'status': cancel_result}
+    class Driver:
+        def __init__(self, store, **kwargs):
+            pass
+        async def resume(self, **kwargs):
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(execution, 'JobManager', Jobs)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    with pytest.raises(RuntimeError if throws else asyncio.CancelledError):
+        asyncio.run(execute_library(**inputs))
+    assert cancelled == ['owned']
+
+
+def test_paper_boundary_never_runs_driver(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with sqlite3.connect(str(inputs['db_path'])) as db:
+        db.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER'")
+    monkeypatch.setattr(execution, 'CampaignDriver', lambda **kw: pytest.fail('driver called'))
+    assert asyncio.run(execute_library(**inputs))['state'] == 'APPROVED_FOR_PAPER'
+    assert not inputs['results_root'].exists()

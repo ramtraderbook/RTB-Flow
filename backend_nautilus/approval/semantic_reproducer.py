@@ -3,10 +3,17 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from backend_nautilus.campaign.authoring import AcceptanceExample, ReproducedOutcome
+from backend_nautilus.campaign.authoring import (
+    AcceptanceExample, AcceptanceExamplesFile, ReproducedOutcome,
+)
+from backend_nautilus.campaign.errors import AcceptanceExamplesInvalid
+from backend_nautilus.campaign.semantic_inputs import (
+    ReplayDayWindow, SemanticInputs, _replay_day_window,
+)
 
 from .bridge import verify_staged_yaml
 from .contracts import UnsafeArtifact, sha256_bytes
@@ -39,6 +46,33 @@ def read_signal_receipt(
     return {"count": len(observations), "sides": sides, "receipt": receipt}
 
 
+def _bind_day_windows(
+    inputs: SemanticInputs, yaml_sha256: str,
+) -> dict[str, tuple[AcceptanceExample, ReplayDayWindow]]:
+    """Liga el plan completo a sus ejemplos y YAML, sin conceder autoridad."""
+    if not isinstance(inputs, SemanticInputs) or not isinstance(inputs.examples_file, AcceptanceExamplesFile):
+        raise UnsafeArtifact("prepared semantic inputs are malformed")
+    if inputs.examples_file.strategy_yaml_sha256 != yaml_sha256:
+        raise UnsafeArtifact("prepared semantic inputs are not bound to YAML")
+    examples, windows = inputs.examples_file.examples, inputs.day_windows
+    if not isinstance(examples, tuple) or not isinstance(windows, tuple) or not examples or len(examples) != len(windows):
+        raise UnsafeArtifact("prepared semantic inputs have inconsistent example windows")
+    bound = {}
+    for example, window in zip(examples, windows):
+        if (not isinstance(example, AcceptanceExample)
+                or not isinstance(example.example_id, str) or not example.example_id.strip()
+                or not isinstance(window, ReplayDayWindow) or example.example_id in bound):
+            raise UnsafeArtifact("prepared semantic inputs have inconsistent example windows")
+        try:
+            expected = _replay_day_window(example, path="prepared semantic inputs")
+        except AcceptanceExamplesInvalid as exc:
+            raise UnsafeArtifact("prepared semantic inputs contain invalid day windows") from exc
+        if window != expected:
+            raise UnsafeArtifact("prepared semantic inputs have inconsistent example windows")
+        bound[example.example_id] = (example, window)
+    return bound
+
+
 class NautilusReproductionRunner:
     """Run each example through the canonical fresh Nautilus CLI."""
 
@@ -51,6 +85,7 @@ class NautilusReproductionRunner:
         output_root: str | Path,
         python: str | Path = sys.executable,
         run_process=None,
+        semantic_inputs: SemanticInputs | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.staged_yaml = Path(staged_yaml).resolve()
@@ -59,10 +94,25 @@ class NautilusReproductionRunner:
         self.python = str(python)
         self._run_process = run_process or subprocess.run
         self.yaml_sha256 = sha256_bytes(self.staged_yaml.read_bytes())
+        self._day_windows = (
+            _bind_day_windows(semantic_inputs, self.yaml_sha256)
+            if semantic_inputs is not None else None
+        )
 
     def __call__(self, example: AcceptanceExample) -> ReproducedOutcome:
         verify_staged_yaml(self.staged_yaml, self.yaml_sha256)
-        output = self.output_root / example.example_id
+        window_from, window_to = example.window_from, example.window_to
+        if self._day_windows is None:
+            output = self.output_root / example.example_id
+        else:
+            if not isinstance(example.example_id, str):
+                raise UnsafeArtifact("example does not match prepared semantic inputs")
+            bound = self._day_windows.get(example.example_id)
+            if bound is None or example != bound[0]:
+                raise UnsafeArtifact("example does not match prepared semantic inputs")
+            window_from, window_to = bound[1].date_from, bound[1].date_to
+            self.output_root.mkdir(parents=True, exist_ok=True)
+            output = Path(tempfile.mkdtemp(prefix="semantic-", dir=self.output_root))
         completed = self._run_process(
             [
                 self.python,
@@ -72,9 +122,9 @@ class NautilusReproductionRunner:
                 "--strategies-dir",
                 str(self.staged_yaml.parent),
                 "--from",
-                example.window_from,
+                window_from,
                 "--to",
-                example.window_to,
+                window_to,
                 "--output",
                 str(output),
                 "--yes",
@@ -96,7 +146,7 @@ class NautilusReproductionRunner:
         observed = read_signal_receipt(
             candidates[0],
             self.yaml_sha256,
-            {"from": example.window_from, "to": example.window_to},
+            {"from": window_from, "to": window_to},
         )
         sides = observed["sides"]
         return ReproducedOutcome(

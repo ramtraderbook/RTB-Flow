@@ -482,6 +482,7 @@ def create_campaign(
     campaign_id: str,
     candidate_id: str,
     ts_ms: int,
+    binding: tuple[str, str, str, bytes, str] | None = None,
 ) -> CampaignEcho:
     """`authoring.create_campaign()` (design.md D-7 paso 1). `campaign_id`/
     `candidate_id`/`ts_ms` son SIEMPRE del caller -- este modulo no genera
@@ -523,6 +524,7 @@ def create_campaign(
         params_json=params_json,
         owner_approval_ts_ms=owner_approval_ts_ms,
         approved_params_sha256=approved_params_sha256,
+        **({'binding': binding} if binding is not None else {}),
     )
     return CampaignEcho(
         campaign_id=campaign_id,

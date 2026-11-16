@@ -123,6 +123,64 @@ export interface RunReport {
   minted_yaml_sha256: string | null
 }
 
+// T7 indexes are state/request metadata, not validated financial evidence.
+export interface ConfigurationLink {
+  config_id: string
+  strategy_id: string
+  yaml_sha256: string
+  symbol: string
+  primary_timeframe: string
+  entry_cadence: '5m'
+  link_status: 'REQUESTED_UNVERIFIED' | 'YAML_HASH_MATCH'
+}
+export interface ExecutionIndex {
+  campaign_id: string
+  candidate_id: string
+  state: string
+  latest_gate: { gate_result_id: number; gate_id: string; verdict: string } | null
+  configurations: ConfigurationLink[]
+  integrity_checked: false
+}
+export interface ResultIndex {
+  campaign_id: string
+  candidate_id: string
+  kind: 'candidate_result' | 'gate_attempt'
+  candidate_outcome: string | null
+  gate_result_id?: number
+  gate_id?: string
+  verdict?: string
+  currentness?: 'unknown'
+  configurations: ConfigurationLink[]
+  integrity_checked: false
+}
+export interface LibraryStrategy {
+  strategy_id: string
+  versions: {
+    yaml_sha256: string
+    configurations: {
+      config_id: string; symbol: string; primary_timeframe: string; entry_cadence: '5m'
+      links: { campaign_id: string; candidate_id: string; status: ConfigurationLink['link_status'] }[]
+    }[]
+  }[]
+}
+export interface IndexPage<T> {
+  items: T[]; page: number; page_size: number; total: number; total_pages: number
+}
+export interface IndexQuery {
+  page: number; page_size: number; q: string; state: string; sort: 'newest' | 'oldest'
+}
+export function fetchIndexPage(view: 'executions' | 'results', query: IndexQuery) {
+  const params = new URLSearchParams({ page: String(query.page), page_size: String(query.page_size),
+    q: query.q, sort: query.sort })
+  if (query.state) params.set('state', query.state)
+  return getJson<IndexPage<ExecutionIndex | ResultIndex>>(`${API_BASE}/api/campaigns/${view}/page?${params}`)
+}
+export const fetchExecutionIndex = () => getJson<ExecutionIndex[]>(`${API_BASE}/api/campaigns/executions`)
+export const fetchResultIndex = () => getJson<ResultIndex[]>(`${API_BASE}/api/campaigns/results`)
+export const fetchLibraryIndex = () => getJson<LibraryStrategy[]>(`${API_BASE}/api/campaigns/library`)
+export const libraryYamlUrl = (strategyId: string, hash: string) =>
+  `${API_BASE}/api/campaigns/library/${encodeURIComponent(strategyId)}/versions/${encodeURIComponent(hash)}/yaml`
+
 // ── Endpoints ────────────────────────────────────────────────────────────
 
 export function fetchCampaigns(): Promise<Campaign[]> {

@@ -15,9 +15,9 @@ from typing import Any
 import yaml
 
 from backend_nautilus.approval.contracts import canonical_json, sha256_json
-from backend_nautilus.approval.bridge import verify_staged_yaml
+from backend_nautilus.approval.bridge import project_parameters, read_verified_staged_yaml
 from backend_nautilus.campaign import authoring, machine
-from backend_nautilus.campaign.gates.base import GateContext
+from backend_nautilus.campaign.pre_mint import advance_pre_mint_step
 from backend_nautilus.campaign.states import CampaignState
 
 
@@ -61,9 +61,9 @@ class RevisedCampaignCoordinator:
         self, ctx: RevisedCampaignContext, *, now_ms: int,
         static_gate, smoke_gate, semantic_gate,
     ) -> dict[str, Any]:
-        yaml_bytes = verify_staged_yaml(ctx.staged_yaml, ctx.yaml_sha256)
+        yaml_bytes = read_verified_staged_yaml(ctx.staged_yaml, ctx.yaml_sha256)
+        parameters = dict(project_parameters(yaml_bytes))
         yaml_dict = yaml.safe_load(yaml_bytes)
-        parameters = dict(authoring.project_parameters(yaml_bytes))
         row = self.campaign_store.get_candidate(ctx.candidate_id)
 
         if row is None:
@@ -77,41 +77,17 @@ class RevisedCampaignCoordinator:
             return self._advanced(CampaignState.IDEA)
 
         state = CampaignState(row["state"])
-        if state == CampaignState.IDEA:
-            machine.transition(
-                self.campaign_store, campaign_id=ctx.campaign_id,
-                candidate_id=ctx.candidate_id, from_state=state,
-                to_state=CampaignState.GENERATED, ts_ms=now_ms,
-                actor="codex-revised-approval",
-            )
-            return self._advanced(CampaignState.GENERATED)
-
-        if state == CampaignState.GENERATED:
-            result = static_gate.evaluate(
-                campaign_id=ctx.campaign_id, candidate_id=ctx.candidate_id,
-                yaml_dict=yaml_dict, produced_at_ms=now_ms,
-            )
-            machine.apply_gate_result(self.campaign_store, result, ts_ms=now_ms)
-            return self._gate_result(ctx.candidate_id, result.verdict)
-
-        if state == CampaignState.STATIC_VALIDATED:
-            result = smoke_gate.evaluate(
-                GateContext(
-                    ctx.campaign_id, ctx.candidate_id, ctx.staged_yaml.stem,
-                    str(ctx.staged_yaml.parent), now_ms,
-                ),
-                results_dir=ctx.smoke_results_dir,
-            )
-            machine.apply_gate_result(self.campaign_store, result, ts_ms=now_ms)
-            return self._gate_result(ctx.candidate_id, result.verdict)
-
-        if state == CampaignState.SMOKE_PASSED:
-            result = semantic_gate.evaluate(
-                campaign_id=ctx.campaign_id, candidate_id=ctx.candidate_id,
-                examples=ctx.acceptance_examples, produced_at_ms=now_ms,
-            )
-            machine.apply_gate_result(self.campaign_store, result, ts_ms=now_ms)
-            return self._gate_result(ctx.candidate_id, result.verdict)
+        step = advance_pre_mint_step(
+            self.campaign_store, state=state, campaign_id=ctx.campaign_id,
+            candidate_id=ctx.candidate_id, yaml_dict=yaml_dict,
+            staged_yaml=ctx.staged_yaml, now_ms=now_ms,
+            smoke_results_dir=ctx.smoke_results_dir,
+            acceptance_examples=ctx.acceptance_examples, static_gate=static_gate,
+            smoke_gate=smoke_gate, semantic_gate=semantic_gate,
+            actor="codex-revised-approval",
+        )
+        if step is not None:
+            return step
 
         if state == CampaignState.SEMANTIC_VERIFIED:
             subject = candidate_parameter_vector(
@@ -156,16 +132,6 @@ class RevisedCampaignCoordinator:
             return self._advanced(CampaignState.MINTED)
 
         return self._advanced(state)
-
-    def _gate_result(self, candidate_id: str, verdict) -> dict[str, Any]:
-        state = CampaignState(self.campaign_store.get_candidate(candidate_id)["state"])
-        if state == CampaignState.CANDIDATE_REJECTED:
-            status = "PRODUCT_REJECTED"
-        elif state.value in {"GENERATED", "STATIC_VALIDATED", "SMOKE_PASSED"}:
-            status = "BLOCKED" if verdict.value in {"ENGINE_ERROR", "INCONCLUSIVE"} else "ADVANCED"
-        else:
-            status = "ADVANCED"
-        return {"status": status, "state": state.value, "downstream_calls": 0}
 
     @staticmethod
     def _advanced(state: CampaignState) -> dict[str, Any]:

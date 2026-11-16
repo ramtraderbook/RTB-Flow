@@ -2,6 +2,13 @@
 (`backend_nautilus/campaign/`, Fase 5 de `campaign-governance-layer`).
 
 Routes:
+- GET /api/campaigns/executions — state-only execution index and config links.
+- GET /api/campaigns/results — terminal states and historical INCONCLUSIVE attempts.
+- GET /api/campaigns/library — immutable versions, request metadata and links.
+- GET /api/campaigns/library/{strategy_id}/versions/{yaml_sha256}/yaml
+      Exact stored bytes; identifiers are URL-encoded, not filesystem paths.
+      404 missing pair; 409 corrupt binding. See docs/CAMPAIGN_LIBRARY_API.md.
+      All routes use existing-only read-only connections and owned snapshots.
 - GET /api/campaigns
       Lista todas las campanas conocidas (`campaigns`), orden `created_at_ms`.
 
@@ -87,12 +94,13 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import sqlite3
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from backend_nautilus.api._subprocess_job import PROJECT_ROOT
-from backend_nautilus.campaign import reporting
+from backend_nautilus.campaign import reporting, execution_views, library_views, paged_views
+from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.errors import (
     CampaignNotFound,
     CandidateNotFound,
@@ -116,7 +124,7 @@ def _open_store() -> CampaignStore:
     legacy en caliente -- el schema se asume ya creado por el path de
     escritura. Ver `_translate_missing_schema` para el fallo limpio cuando
     no lo esta."""
-    return CampaignStore(_DB_PATH)
+    return CampaignStore(_DB_PATH, read_only=True)
 
 
 _MISSING_SCHEMA_MARKERS = ("no such table", "no such column")
@@ -161,16 +169,68 @@ def _store_session() -> Iterator[CampaignStore]:
     del round 2) sin importar en QUE punto del cuerpo de la ruta se dispare
     el `sqlite3.OperationalError` -- primer SELECT del guard de existencia,
     o un SELECT posterior dentro de `campaign.reporting.build_*`."""
-    store = _open_store()
     try:
-        yield store
+        with _open_store() as store:
+            with store.read_snapshot():
+                yield store
+    except ReportIntegrityError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except sqlite3.OperationalError as exc:
         message = str(exc).lower()
-        if any(marker in message for marker in _MISSING_SCHEMA_MARKERS):
+        if (getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_CANTOPEN
+                or any(marker in message for marker in _MISSING_SCHEMA_MARKERS)):
             raise _translate_missing_schema(exc) from exc
         raise
-    finally:
-        store.close()
+
+
+@router.get('/executions')
+def execution_index():
+    """Candidate state metadata; use existing reports for validated evidence."""
+    with _store_session() as store:
+        return execution_views.list_executions(store)
+
+
+@router.get('/results')
+def result_index():
+    """Terminal states and historical attempts without invented currentness."""
+    with _store_session() as store:
+        return execution_views.list_results(store)
+
+
+@router.get('/executions/page')
+@router.get('/results/page')
+def paged_index(
+    request: Request,
+    page: int = Query(1, ge=1, le=10000),
+    page_size: int = Query(25, ge=1, le=100),
+    q: str | None = Query(None, max_length=128),
+    state: CampaignState | None = None,
+    sort: Literal['newest', 'oldest'] = 'newest',
+):
+    with _store_session() as store:
+        return paged_views.page_index(store, results=request.url.path.endswith('/results/page'),
+            page=page, page_size=page_size, q=q, state=state.value if state else None, sort=sort)
+
+
+@router.get('/library')
+def library_index():
+    """Immutable versions and request links, not a promotion or arming path."""
+    with _store_session() as store:
+        return library_views.list_library(store)
+
+
+@router.get('/library/{strategy_id:path}/versions/{yaml_sha256}/yaml')
+def library_yaml(strategy_id: str, yaml_sha256: str):
+    """Export stored exact bytes, never resolve a caller-provided filesystem path."""
+    with _store_session() as store:
+        try:
+            data = library_views.read_library_yaml(
+                store, strategy_id=strategy_id, yaml_sha256=yaml_sha256)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail='strategy version not found') from exc
+        return Response(content=data, media_type='application/yaml', headers={
+            'Content-Disposition': f'attachment; filename="{yaml_sha256}.yaml"',
+        })
 
 
 def _row_to_campaign_dict(row: Any) -> dict[str, Any]:

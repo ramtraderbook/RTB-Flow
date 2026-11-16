@@ -4,7 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .bridge import project_parameters, stage_validated_yaml, verify_staged_yaml
+from .bridge import project_parameters, stage_validated_yaml, validate_staging_input, verify_staged_yaml
 from .contracts import StaleDecision, sha256_json
 from .store import ApprovalStore
 from .terminal_verdict import TerminalVerdictStore
@@ -18,6 +18,7 @@ class ApprovalService:
         self.results_root = Path(results_root)
 
     def start(self, idempotency_key: str, candidate_id: str, name: str, yaml_bytes: bytes, yaml_sha256: str) -> dict[str, Any]:
+        validate_staging_input(self.results_root, name, yaml_bytes, yaml_sha256)
         operation = self.store.start(idempotency_key, candidate_id, yaml_sha256)
         staged = stage_validated_yaml(self.results_root, name, yaml_bytes, yaml_sha256)
         verify_staged_yaml(staged, yaml_sha256)

@@ -1,0 +1,183 @@
+"""Bounded composition of the existing campaign gates and driver."""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from datetime import date
+from dataclasses import replace
+from pathlib import Path
+
+from backend.signals.campaign_static_validation_adapter import validate_static
+from backend_nautilus.api._subprocess_job import JobManager, PROJECT_ROOT
+from backend_nautilus.approval.bounded_job_process import BoundedJobProcessFactory
+from backend_nautilus.approval.bounded_subprocess import BoundedSubprocessRunner
+from backend_nautilus.approval.bridge import read_verified_staged_yaml, stage_validated_yaml, validate_staging_input
+from backend_nautilus.approval.semantic_reproducer import NautilusReproductionRunner
+from backend_nautilus.approval.contracts import ApprovalError
+from backend_nautilus.campaign.authoring import StaticValidationGate, SemanticVerificationGate
+from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.driver import CampaignDriver, StageInputs
+from backend_nautilus.campaign.gates.backtest_gates import SmokeGate
+from backend_nautilus.campaign.gates.base import engine_error_result
+from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, validate_strategy_version
+from backend_nautilus.campaign.library_runner import advance_library_step
+from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
+from backend_nautilus.campaign.states import CampaignState
+from backend_nautilus.campaign.store import CampaignStore
+
+
+async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
+                          results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
+                          cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None):
+    """Advance at most max_steps, never past the paper-approval boundary.
+
+    Time is supplied by the caller; budgets apply per process, not globally.
+    """
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        raise ValueError('max_steps must be a positive integer')
+    factory = BoundedJobProcessFactory(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
+    runner = BoundedSubprocessRunner(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
+    for value in (smoke_from, smoke_to):
+        if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+            raise ValueError('smoke dates must be ISO UTC days')
+    if smoke_from > smoke_to:
+        raise ValueError('smoke window is reversed')
+    if not Path(db_path).is_file():
+        raise ValueError('existing database required')
+    if not callable(now_ms) or not isinstance(actor, str) or not actor:
+        raise ValueError('caller clock and actor required')
+    timestamp = now_ms()
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+        raise ValueError('clock must return nonnegative integer milliseconds')
+    results_root, staging_root = Path(results_root), Path(staging_root)
+    if stage_inputs is None:
+        stage_inputs = StageInputs(results_root=str(results_root), latency_results_root=str(results_root))
+    elif isinstance(stage_inputs, StageInputs):
+        stage_inputs = replace(stage_inputs,
+            results_root=str(results_root) if stage_inputs.results_root == 'results' else stage_inputs.results_root,
+            latency_results_root=str(results_root) if stage_inputs.latency_results_root == 'results/latency_stress' else stage_inputs.latency_results_root)
+    else:
+        raise ValueError('stage_inputs must be StageInputs')
+    with CampaignStore(str(db_path), read_only=True) as check:
+        link = get_config_candidate_link(check, config_id, candidate_id)
+        config = get_strategy_config(check, config_id)
+        candidate = check.get_candidate_full(candidate_id)
+        if link is None or link['campaign_id'] != campaign_id or config is None or candidate is None or candidate['campaign_id'] != campaign_id:
+            raise ValueError('campaign/config/candidate binding mismatch')
+        version = check.get_strategy_version(config['version_id'])
+        if version is None:
+            raise ValueError('version missing')
+        data = version['yaml_bytes']
+        validate_strategy_version(version['strategy_id'], data, config['version_id'])
+        if candidate['yaml_sha256'] is not None and candidate['yaml_sha256'] != config['version_id']:
+            raise ValueError('minted YAML does not match library version')
+        check.assert_window_is_in_sample(campaign_id=campaign_id, window_from=smoke_from, window_to=smoke_to)
+        semantic = load_semantic_inputs(check, campaign_id=campaign_id, path=str(examples_path),
+                                        expected_yaml_sha256=config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
+    # This is the stable name established by advance_library_step; the stage
+    # writer and verifier remain the existing authorities.
+    name = 'campaign_' + hashlib.sha256(json.dumps([config_id, campaign_id, candidate_id], ensure_ascii=True).encode('utf-8')).hexdigest()
+    validate_staging_input(staging_root, name, data, config['version_id'])
+    jobs = JobManager(job_id_prefix='campaign', results_root=results_root,
+                      logs_dir=results_root / 'logs', scratch_dirname='_campaign_jobs', process_factory=factory)
+
+    class FreshSmoke:
+        def evaluate(self, ctx, *, results_dir):
+            try:
+                results_root.mkdir(parents=True, exist_ok=True)
+                output = Path(tempfile.mkdtemp(prefix='smoke-', dir=results_root))
+                result = runner([str(sys.executable), str(PROJECT_ROOT / 'scripts/run_backtest_nautilus.py'),
+                                 '--strategy', ctx.strategy_name, '--strategies-dir', ctx.results_root,
+                                 '--from', smoke_from, '--to', smoke_to, '--output', str(output), '--yes'],
+                                cwd=PROJECT_ROOT, text=True, capture_output=True, check=False)
+                metrics = list(output.rglob('metrics.json'))
+                if result.returncode != 0 or len(metrics) != 1:
+                    raise RuntimeError('smoke replay failed or lacks unique metrics')
+                receipt = json.loads(metrics[0].read_text(encoding='utf-8'))
+                if not isinstance(receipt, dict) or (receipt.get('date_from'), receipt.get('date_to')) != (smoke_from, smoke_to):
+                    raise RuntimeError('smoke replay window mismatch')
+                return SmokeGate(store).evaluate(ctx, results_dir=str(metrics[0].parent))
+            except Exception as exc:
+                # str(TimeoutExpired) repeats the command line; record only that it expired.
+                reason = 'smoke replay timed out' if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+                return engine_error_result(gate_id='smoke', ctx=ctx, artifact_path=None,
+                                           artifact_sha256=None, reason=reason)
+
+    class Semantic:
+        def evaluate(self, **kwargs):
+            staged = staging_root / (name + '.yaml')
+            reproduce = NautilusReproductionRunner(project_root=PROJECT_ROOT, staged_yaml=staged,
+                strategy_name=name, output_root=results_root, run_process=runner, semantic_inputs=semantic)
+            return SemanticVerificationGate(reproduce).evaluate(**kwargs)
+
+    with CampaignStore(str(db_path), create=False) as store:
+        # Recheck the actual writable connection before staging or spawning.
+        actual_link = get_config_candidate_link(store, config_id, candidate_id)
+        actual_config = get_strategy_config(store, config_id)
+        actual_candidate = store.get_candidate_full(candidate_id)
+        if (actual_link is None or actual_link['campaign_id'] != campaign_id
+                or actual_config is None or actual_config['version_id'] != config['version_id']
+                or actual_candidate is None or actual_candidate['campaign_id'] != campaign_id):
+            raise ValueError('campaign/config/candidate binding changed')
+        actual_version = store.get_strategy_version(actual_config['version_id'])
+        if actual_version is None:
+            raise ValueError('version missing')
+        validate_strategy_version(actual_version['strategy_id'], actual_version['yaml_bytes'], actual_config['version_id'])
+        if actual_version['yaml_bytes'] != data or (actual_candidate['yaml_sha256'] is not None
+                                                    and actual_candidate['yaml_sha256'] != actual_config['version_id']):
+            raise ValueError('campaign YAML binding changed')
+        store.assert_window_is_in_sample(campaign_id=campaign_id, window_from=smoke_from, window_to=smoke_to)
+        semantic = load_semantic_inputs(store, campaign_id=campaign_id, path=str(examples_path),
+                                        expected_yaml_sha256=actual_config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
+        steps = 0
+        try:
+            while steps < max_steps:
+                row = store.get_candidate_full(candidate_id)
+                state = CampaignState(row['state'])
+                if state in {CampaignState.APPROVED_FOR_PAPER, CampaignState.PAPER_PASSED,
+                             CampaignState.TESTNET_PASSED, CampaignState.APPROVED_FOR_REAL,
+                             CampaignState.CANDIDATE_REJECTED}:
+                    return {'status': 'STOPPED', 'state': state.value, 'steps': steps}
+                if steps:
+                    timestamp = now_ms()
+                    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+                        raise ValueError('clock must return nonnegative integer milliseconds')
+                if state in {CampaignState.IDEA, CampaignState.GENERATED, CampaignState.STATIC_VALIDATED,
+                             CampaignState.SMOKE_PASSED, CampaignState.SEMANTIC_VERIFIED}:
+                    try:
+                        outcome = advance_library_step(store, config_id=config_id, campaign_id=campaign_id,
+                            candidate_id=candidate_id, staging_root=staging_root, now_ms=timestamp, actor=actor,
+                            smoke_results_dir='', acceptance_examples=semantic.examples_file,
+                            static_gate=StaticValidationGate(validate_static), smoke_gate=FreshSmoke(), semantic_gate=Semantic())
+                    except subprocess.TimeoutExpired:
+                        # Its text repeats the command line; report only that the budget expired.
+                        return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': 'step timed out'}
+                    except (OSError, RuntimeError, ApprovalError) as exc:
+                        return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': str(exc)}
+                    steps += 1
+                    if outcome['status'] != 'ADVANCED':
+                        return {**outcome, 'steps': steps}
+                else:
+                    staged = stage_validated_yaml(staging_root, name, data, config['version_id'])
+                    read_verified_staged_yaml(staged, config['version_id'])
+                    driver = CampaignDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
+                        strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
+                        logs_dir=str(results_root / 'logs'), job_manager=jobs)
+                    outcome = await driver.resume(now_ms=timestamp, actor=actor,
+                        stage_inputs=stage_inputs)
+                    steps += 1
+                    if outcome.verdict in {Verdict.ENGINE_ERROR, Verdict.INCONCLUSIVE}:
+                        return {'status': 'BLOCKED', 'state': store.get_candidate(candidate_id)['state'], 'steps': steps}
+                after = store.get_candidate(candidate_id)['state']
+                if after == state.value:
+                    return {'status': 'NO_PROGRESS', 'state': after, 'steps': steps}
+            return {'status': 'STEP_LIMIT', 'state': store.get_candidate(candidate_id)['state'], 'steps': steps}
+        finally:
+            for job in jobs.jobs.values():
+                if job.status == 'running':
+                    result = jobs.cancel(job.job_id)
+                    if result['status'] != 'cancelled':
+                        raise RuntimeError('owned job cleanup unconfirmed')

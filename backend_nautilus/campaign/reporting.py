@@ -58,11 +58,9 @@ explicitamente `present=False` ("ABSENT"), nunca se completa con un
 `verdict` fabricado ni se omite en silencio del reporte.
 
 REGLA DE IMPORTS (design.md, tabla de capas): `contracts`, `errors`, `store`
--- NUNCA `campaign.gates.*` ("no re-ejecuta gates: re-verifica evidencia" --
-la re-verificacion de este modulo es puramente aritmetica sobre columnas ya
-persistidas, jamas una segunda invocacion de `Gate.evaluate()`), NUNCA
-`campaign.driver`, NUNCA I/O de artefactos (ni `pathlib.Path.read_*`, ni
-`open()`) -- todo lo que este modulo lee viene de `CampaignStore`.
+-- utiliza predicados puros y content-bind de `campaign.gates`, sin invocar
+`Gate.evaluate()`; revalida bytes de artefactos ligados. NUNCA importa
+`campaign.driver` ni el motor de replay.
 """
 
 from __future__ import annotations
@@ -77,9 +75,12 @@ from backend_nautilus.campaign.contracts import GATE_TARGETS, Verdict
 from backend_nautilus.campaign.errors import (
     CampaignNotFound,
     CandidateNotFound,
+    ContentMismatchError,
     ReportIntegrityError,
 )
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count
+from backend_nautilus.campaign.gates.base import assert_content_bound
 
 # Literales del estado OOS expuesto por el reporte de run -- NUNCA las
 # fechas `oos_from`/`oos_to` en si (Finding A, judgment day round de fix --
@@ -556,7 +557,7 @@ def _recompute_verdict(
     return None
 
 
-def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, Any]) -> None:
+def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, Any]) -> bytes:
     """Refuse a persisted artifact result when its exact file bytes changed."""
     path = row["artifact_path"]
     expected_hash = row["artifact_sha256"]
@@ -565,7 +566,8 @@ def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, 
             f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact path/hash missing"
         )
     try:
-        actual_hash = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        data = Path(path).read_bytes()
+        actual_hash = hashlib.sha256(data).hexdigest()
     except OSError as exc:
         raise ReportIntegrityError(
             f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact is unreadable"
@@ -574,6 +576,27 @@ def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, 
         raise ReportIntegrityError(
             f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact hash changed"
         )
+    return data
+
+
+def _verify_activity_artifact(*, candidate_id: str, gate_id: str, row: Mapping[str, Any], details: Mapping[str, Any], minted_yaml_sha256: str | None) -> None:
+    data = _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ReportIntegrityError(f"candidate_id={candidate_id!r} gate_id={gate_id!r}: invalid metrics artifact") from exc
+    count = payload.get("total_trades") if isinstance(payload, Mapping) else None
+    if not _is_integer_count(count):
+        raise ReportIntegrityError(f"candidate_id={candidate_id!r} gate_id={gate_id!r}: invalid total_trades")
+    if gate_id == "smoke" and (count < 0 or not _is_integer_count(details.get("total_trades")) or details["total_trades"] != count):
+        raise ReportIntegrityError("smoke total_trades disagrees with artifact")
+    if gate_id == "cribado":
+        try:
+            assert_content_bound(artifact_path=row["artifact_path"], stored_hash=payload.get("strategy_yaml_sha256"), expected_yaml_sha256=minted_yaml_sha256)
+        except ContentMismatchError as exc:
+            raise ReportIntegrityError("cribado artifact content binding disagrees") from exc
+        if details.get("result_class") != payload.get("result_class") or details.get("signals_present") != (count >= 1):
+            raise ReportIntegrityError("cribado details disagree with artifact")
 
 
 def _verify_artifact_refs(*, candidate_id: str, gate_id: str, refs: Mapping[str, Any], required: tuple[str, ...]) -> None:
@@ -867,6 +890,8 @@ def build_candidate_status_report(
             _check_smoke_verdict_domain(candidate_id=candidate_id, stored_verdict=stored_verdict)
 
         integrity_checked = False
+        if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id in {"smoke", "cribado"}:
+            _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])
         if stored_verdict != Verdict.ENGINE_ERROR.value:
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
             if recomputed is not None:
@@ -949,6 +974,15 @@ def build_run_report(
             continue
         if latest_smoke_row is None or row["id"] > latest_smoke_row["id"]:
             latest_smoke_row = row
+
+    latest_activity = {}
+    for row in gate_rows:
+        if row["gate_id"] in {"smoke", "cribado"}:
+            latest_activity[row["gate_id"]] = row
+    for gate_id, row in latest_activity.items():
+        if row["verdict"] != Verdict.ENGINE_ERROR.value:
+            details = _parse_details_json(candidate_id=candidate_id, gate_id=gate_id, details_json=row["details_json"])
+            _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])
 
     in_sample_metrics: Optional[Mapping[str, Any]] = None
     if latest_smoke_row is not None:
