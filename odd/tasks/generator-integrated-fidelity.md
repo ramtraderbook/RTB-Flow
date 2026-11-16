@@ -1,6 +1,6 @@
 # Generator integrated fidelity refresh
 Replace machine-local scheduled gates with on-demand evidence refresh before candidate Replay validation.
-Status: reviewed, published and deployed; running backend needs operator restart. No cache producer changes or trading activation.
+Status: reviewed, published, deployed and verified through the live API after operator restart. No cache producer changes or trading activation.
 
 ## Specs
 - **S1** — "y que pasa si instalo en programa en otra computadora? no me gusta la solucion implantada.... y si, ya reinicie el backend warp"
@@ -11,7 +11,7 @@ Status: reviewed, published and deployed; running backend needs operator restart
 - **T1 [done]** — S1–S3 | inline | Portable single-flight gate refresh and API, isolated evidence, test-first. Commit: d9f0b65.
 - **T2 [done]** — S1–S3 | inline | Wire shared Replay validation flow and visible phase, tests/docs. Commit: d9f0b65.
 - **T3 [done]** — S1–S3 | independent verifier + parent | Verify, native review, publish/deploy and retire Windows task. Commit: d9f0b65.
-- **T4 [blocked]** — S1–S3 | operator + parent | Operator restart in Warp, then live API smoke. Waiting for restart; endpoint still HTTP 404, 0 active Replays. Commit: d9f0b65.
+- **T4 [done]** — S1–S3 | operator + parent | Operator restarted in Warp; live status, candidate preflight and preparation endpoints all HTTP 200, ready. Commit: d9f0b65.
 
 ## Log
 - **L1** — User: "y que pasa si instalo en programa en otra computadora? no me gusta la solucion implantada.... y si, ya reinicie el backend warp". Proposed replacing the Windows task with integrated gate checks/refresh before validating a candidate, visible state and fail-closed approval; user: "si pues". Follow-up: "haslo pues porque te paras".
@@ -21,3 +21,4 @@ Status: reviewed, published and deployed; running backend needs operator restart
 - **L5** — Independent verifier preparation requires ordinary Git root rather than this linked worktree. Parent prepared a source-only ordinary clone under ignored results/generator_exercise/fidelity-verifier-source and is adding a bounded dependency subset for its one corrected preparation attempt. No application mutation by verifier. Corrected preparation succeeded (217,927,207 bytes); independent checks: 4 lifecycle/native-checker tests, 10 frontend tests and typecheck passed. No product blockers. Independent API execution unavailable because bounded payload lacked opentelemetry; parent reran 50 actual API/promotion/lifecycle tests successfully. Lifecycle probes used a fake gate suite, not a full native gate run.
 - **L6** — Native review review-a908d4800b103838 initially blocked on Claude quota. User selected OpenAI reviewer in session and said "ya lo hice, intente de nuevo". Four lenses (risk/resilience/readability/reliability) approved, acknowledgement consumed authority for target sha256:89123996a71564caa886a1880283f4f0151a904fd168bb8b52db568860512036. Informational R2-001/R4-001: refresh catch-all suppresses traceback despite directing operator to logs; no correction requested, separate later work.
 - **L7** — Reviewed slice d9f0b65: 429 authored changed lines, single cohesive feature, direct owner-authorized delivery. Pushed feature and master, Desktop fast-forwarded; unrelated EOL modifications and architecture artifacts preserved. Desktop `python -B -m backend.generator.fidelity_refresh --status` -> ready. Cache hash unchanged: 671fa38ee0a9f268. Live API /api/generator/fidelity-gates -> 404 because process still old; 0 active Replay jobs. No build, market download, trading activation or scheduled task created. Remaining action: operator restart in Warp, then verify new endpoint; a fresh full gate run is not needed while current evidence is ready.
+- **L8** — User confirmed "listo ya reinicie el backend'". Live smoke passed: GET /api/generator/fidelity-gates -> HTTP 200, ready; candidate 18 replay-approval-preflight -> HTTP 200, ready with fidelity_refresh=true; POST /api/generator/strategies/18/prepare-replay -> HTTP 200, ready. Existing passing evidence was reused; no new Replay or trading order launched. T4 closed.
