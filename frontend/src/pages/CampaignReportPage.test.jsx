@@ -1,0 +1,62 @@
+import { it, expect, vi, afterEach } from 'vitest'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter, Routes, Route } from 'react-router-dom'
+import CampaignReportPage from './CampaignReportPage'
+import { reportUrl } from '../components/campaign/reportUrl'
+
+const stage = { gate_id: 'wfo', present: true, verdict: 'INCONCLUSIVE', gate_result_id: 0,
+  artifact_path: null, artifact_sha256: null, produced_at_ms: 0, linked_to_transition: false,
+  details: {}, integrity_checked: false }
+const report = { campaign_id: 'camp 1', candidate_id: 'cand-1', current_state: 'IDEA', stages: [stage] }
+const run = { campaign_id: 'camp 1', candidate_id: 'cand-1', is_from: '2026-01-01', is_to: '2026-01-31',
+  oos_status: 'reserved', in_sample_metrics: {}, unsatisfiable_risk_skips: 'not_modeled',
+  inferred_parameters_json: null, inferred_parameters_approved: false, owner_approval_ts_ms: 0, minted_yaml_sha256: 'a'.repeat(64) }
+function setup(overrides = {}) {
+  const data = { report, 'run-report': run, transitions: [], ...overrides }
+  vi.stubGlobal('fetch', vi.fn(async url => {
+    const name = String(url).split('/').pop()
+    return { ok: true, status: 200, json: async () => data[name] }
+  }))
+  render(<MemoryRouter initialEntries={[reportUrl('camp 1', 'cand-1')]}><Routes>
+    <Route path="/campaigns/:campaignId/candidates/:candidateId/report" element={<CampaignReportPage />} />
+  </Routes></MemoryRouter>)
+  return userEvent.setup()
+}
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
+
+it('loads the exact evaluation by shareable URL and organizes real evidence without invented series', async () => {
+  setup()
+  await screen.findByRole('heading', { name: 'Informe de cand-1' })
+  await waitFor(() => expect(fetch.mock.calls).toHaveLength(3))
+  expect(fetch.mock.calls.every(([url]) => String(url).includes('/camp%201/candidates/cand-1/'))).toBe(true)
+  for (const title of ['Backtesting IS', 'Walk-forward', 'Sensibilidad y Monte Carlo', 'Escenarios de robustez', 'Out-of-sample', 'Trazabilidad']) {
+    expect(screen.getByRole('heading', { name: title })).toBeInTheDocument()
+  }
+  expect(screen.getByText(/series de operaciones y curvas/)).toBeInTheDocument()
+  expect(screen.getByText(/muestras ni distribuciones Monte Carlo/)).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'Volver a resultados' })).toHaveAttribute('href', '/campaigns?view=results')
+  expect(document.querySelector('h1')).toHaveFocus()
+  expect(fetch.mock.calls.every(([, options]) => !options || options.method === 'GET')).toBe(true)
+})
+
+it('keeps independent failures visible without discarding the available run report', async () => {
+  const user = setup()
+  fetch.mockImplementation(async url => String(url).endsWith('/report')
+    ? { ok: false, status: 409, json: async () => ({ detail: 'evidence refused' }) }
+    : { ok: true, status: 200, json: async () => String(url).endsWith('/run-report') ? run : [] })
+  expect(await screen.findByRole('alert')).toHaveTextContent('409')
+  expect(await screen.findByTestId('unsatisfiable-risk-skips')).toHaveTextContent('not_modeled')
+  const before = fetch.mock.calls.length
+  await user.click(screen.getByRole('button', { name: 'Actualizar informe' }))
+  await waitFor(() => expect(fetch.mock.calls.length).toBe(before + 3))
+})
+
+it('refuses mismatched identity and never renders reserved OOS values', async () => {
+  setup({ report: { ...report, candidate_id: 'another', stages: [{ ...stage, details: { pnl: 999999 } }] },
+    'run-report': { ...run, in_sample_metrics: { oos_from: '2099-12-24', observed: 0 } } })
+  expect(await screen.findByRole('alert', { name: 'Identidad del informe' })).toHaveTextContent('no corresponde')
+  await waitFor(() => expect(screen.getByTestId('unsatisfiable-risk-skips')).toBeInTheDocument())
+  expect(screen.queryByText('999999')).not.toBeInTheDocument()
+  expect(document.body.textContent).not.toContain('2099-12-24')
+})

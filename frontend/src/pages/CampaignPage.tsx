@@ -1,8 +1,8 @@
 import { Component } from 'react'
-import CampaignGovernancePanel from '../components/campaign/CampaignGovernancePanel'
+import CampaignWorkspace from '../components/campaign/CampaignWorkspace'
 import { redactReservedWindowKeys } from '../components/campaign/reservedWindowGuard'
 
-class CampaignErrorBoundary extends Component<any, any> {
+export class CampaignErrorBoundary extends Component<any, any> {
   constructor(props) {
     super(props)
     this.state = { error: null, errorInfo: null }
@@ -72,7 +72,7 @@ export default function CampaignPage() {
       }}
     >
       <CampaignErrorBoundary>
-        <CampaignGovernancePanel />
+        <CampaignWorkspace />
       </CampaignErrorBoundary>
     </div>
   )
