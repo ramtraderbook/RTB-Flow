@@ -220,7 +220,10 @@ class WindowsJobProcess:
             except BaseException as exc:
                 error = error or exc
             if error is not None:
-                self._broken = ProcessCleanupError(f"owned process cleanup unconfirmed: {error}")
+                # str(TimeoutExpired) repeats the command line; name only what expired.
+                detail = ("process did not exit within the cleanup budget"
+                          if isinstance(error, subprocess.TimeoutExpired) else str(error))
+                self._broken = ProcessCleanupError(f"owned process cleanup unconfirmed: {detail}")
                 raise self._broken from error
 
     def close(self) -> None:

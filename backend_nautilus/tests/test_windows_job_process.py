@@ -151,6 +151,53 @@ def test_assignment_failure_never_releases_payload(tmp_path, monkeypatch):
     assert len(launched) == 1 and launched[0].poll() is not None
 
 
+def test_cleanup_timeout_message_never_repeats_the_command(tmp_path, monkeypatch):
+    # str(TimeoutExpired) carries the full command line, which may hold a reserved window.
+    process = launch(tmp_path, "import time; time.sleep(30)")
+    try:
+        def expire(self):
+            raise subprocess.TimeoutExpired(["replay", "--from", "2026-02-01", "--to", "2026-02-28"], 3)
+        monkeypatch.setattr(target._WindowsJob, "terminate", expire)
+        with pytest.raises(target.ProcessCleanupError) as raised:
+            process.terminate()
+        assert str(raised.value) == (
+            "owned process cleanup unconfirmed: process did not exit within the cleanup budget")
+    finally:
+        monkeypatch.undo()
+        try:
+            process.close()
+        except target.ProcessCleanupError:
+            pass  # Safety only; never suppress an assertion failure above.
+
+
+def test_expired_cleanup_wait_redacts_command():
+    # The real path: Popen.wait expires during cleanup (not an injected terminate failure).
+    import threading
+
+    class Job:
+        def terminate(self): pass
+        def active(self): return 0
+        def close(self): pass
+
+    class Process:
+        stdin = None
+
+        def wait(self, **kwargs):
+            raise subprocess.TimeoutExpired(["replay", "--from", "2026-02-01", "--to", "2026-02-28"], 3)
+
+    process = object.__new__(target.WindowsJobProcess)
+    process._lock = threading.RLock()
+    process._broken = None
+    process._job = Job()
+    process._proc = Process()
+    process._assigned = True
+    process.cleanup_timeout_s = 3
+    with pytest.raises(target.ProcessCleanupError) as raised:
+        process.terminate()
+    assert str(raised.value) == (
+        "owned process cleanup unconfirmed: process did not exit within the cleanup budget")
+
+
 @pytest.mark.parametrize("method", ["terminate", "close"])
 def test_cleanup_uncertainty_is_not_success(tmp_path, monkeypatch, method):
     marker = tmp_path / "descendant.json"

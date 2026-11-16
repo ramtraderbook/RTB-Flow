@@ -1,0 +1,5 @@
+# Campaign bounded job process seam
+
+`JobManager` keeps its existing default `subprocess.Popen` behavior. A caller may explicitly inject `BoundedJobProcessFactory(run_timeout_s=..., cleanup_timeout_s=...)`; both budgets must be finite positive numbers. The adapter uses `WindowsJobProcess` and the manager's caller-owned log file, without a fallback to an uncontained process. It is Windows-only. No CampaignDriver wiring is included in this unit.
+
+For the opt-in contract, `wait()` must return only after the owned tree has exited or raise; `terminate()` must confirm cleanup or raise. A timeout is an error even if an output file exists. An unconfirmed cleanup is an error and permanently blocks further launches by that manager instance; it is not a successful cancellation. Cancellation is synchronous and can take up to the cleanup budget. This in-memory latch is not a durable lease, cross-manager concurrency control, recovery protocol, or proof after a process crash. Campaign ownership, composition and CLI resume remain separate work; this seam does not approve a strategy.
