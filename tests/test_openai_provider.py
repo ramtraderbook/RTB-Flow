@@ -229,6 +229,19 @@ def test_unknown_model_is_rejected_before_any_request():
     assert calls == []
 
 
+def test_stop_sequences_are_rejected_before_any_request():
+    handler, calls = _error_handler(200)
+
+    with pytest.raises(LLMConfigError) as excinfo:
+        _generate(_provider(handler), _request(stop_sequences=["END"]))
+
+    assert str(excinfo.value) == (
+        "openai: stop_sequences no esta soportado por la Responses API; "
+        "quitalo de la solicitud o usa otro provider"
+    )
+    assert calls == []
+
+
 def test_base_url_override_is_used():
     seen: list[httpx.Request] = []
 

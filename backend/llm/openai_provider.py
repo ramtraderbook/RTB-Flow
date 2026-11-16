@@ -171,8 +171,14 @@ class OpenAIProvider(LLMProvider):
         """Body de la Responses API.
 
         ``max_output_tokens`` incluye los tokens de razonamiento del modelo. La
-        Responses API no acepta ``stop``: ``stop_sequences`` se ignora.
+        Responses API no acepta ``stop``: se rechaza en vez de ignorarlo, para
+        no devolver texto mas alla del corte que pidio el caller.
         """
+        if req.stop_sequences:
+            raise LLMConfigError(
+                "openai: stop_sequences no esta soportado por la Responses API; "
+                "quitalo de la solicitud o usa otro provider"
+            )
         messages: list[dict[str, str]] = []
         if req.system_prompt:
             messages.append({"role": "system", "content": req.system_prompt})
