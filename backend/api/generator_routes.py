@@ -274,7 +274,7 @@ class CombinatorConfigBody(BaseModel):
     base_pct: float = 1.0
     per_extra_optional: float = 0.25
     max_pct: float = 2.5
-    fixed_usd_amount: float = 100.0
+    fixed_usd_amount: float = 250.0
 
     @field_validator("backtest_mode")
     @classmethod

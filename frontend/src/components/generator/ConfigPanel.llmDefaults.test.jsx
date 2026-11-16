@@ -24,6 +24,12 @@ describe('LLM generator defaults', () => {
     expect(designer.model).toBe('gpt-6.1-sol')
   })
 
+  it('sizes fixed-USD entries at 250 so Replay can clear the venue minimum', () => {
+    expect(DEFAULT_CONFIG.llm.sizing_params.fixed_usd_amount).toBe(250)
+    expect(DEFAULT_CONFIG.combinator.fixed_usd_amount).toBe(250)
+    expect(buildLLMRunBody(DEFAULT_CONFIG).run_config.sizing_params.fixed_usd_amount).toBe(250)
+  })
+
   it('only keeps the filters the operator turned on: WR, average PnL and payout start off', () => {
     const targets = DEFAULT_CONFIG.llm.fitness_targets
     expect(targets.min_win_rate).toBe(0)

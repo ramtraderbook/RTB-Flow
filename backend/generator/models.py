@@ -8,6 +8,17 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+# Minimo operable de una entrada en el Replay Nautilus para BTCUSDT-PERP: el
+# min_notional de Binance (100 USDT, CANONICAL_BTCUSDT_MIN_NOTIONAL_USDT en
+# backend_nautilus/data/catalog_helpers.py) mas el buffer de 0.1% que aplica
+# YAMLSignalStrategy. Se replica aca porque ese modulo importa nautilus_trader,
+# que no existe en el interprete del backend Legacy.
+MIN_OPERABLE_NOTIONAL_USDT: float = 100.0 * 1.001
+
+# Monto fijo por defecto. 250 y no 100: el Replay redondea la cantidad hacia
+# abajo a 0.001 BTC, asi que el monto debe superar el minimo mas un paso entero.
+DEFAULT_FIXED_USD_AMOUNT: float = 250.0
+
 
 def default_llm_exit_constraints() -> dict[str, Any]:
     """Defaults permisivos para runs LLM de scalping/intradía."""
@@ -93,7 +104,7 @@ class CombinatorConfig:
     max_pct: float = 10.0
     """[convergence] Tope máximo % (base 5 + 3 extras × 2, cappado a 10)."""
 
-    fixed_usd_amount: float = 100.0
+    fixed_usd_amount: float = DEFAULT_FIXED_USD_AMOUNT
     """[fixed_usd] Monto fijo en USDT por operación."""
 
     # ── Generación ────────────────────────────────────────────────────────────
@@ -352,6 +363,23 @@ class LLMRunConfig:
                 errors.append(f"backtest_mode='{self.backtest_mode}' inválido")
         if self.sizing_mode not in ("fixed_usd", "pct_capital", "convergence"):
             errors.append(f"sizing_mode='{self.sizing_mode}' inválido")
+        if self.sizing_mode == "fixed_usd" and self.leverage > 0:
+            # El Replay Nautilus redondea la cantidad al paso del instrumento y
+            # exige el minimo del venue; el Cribado no redondea. Un nocional por
+            # debajo del minimo nunca opera en Replay, a ningun precio.
+            amount = self.sizing_params.get(
+                "fixed_usd_amount", self.sizing_params.get("fixed_usd", DEFAULT_FIXED_USD_AMOUNT)
+            )
+            try:
+                notional = float(amount) * self.leverage
+            except (TypeError, ValueError):
+                notional = float("nan")
+            if not notional >= MIN_OPERABLE_NOTIONAL_USDT:
+                errors.append(
+                    f"sizing fixed_usd: el nocional {notional:.2f} USDT (monto x leverage) queda por "
+                    f"debajo del minimo operable de Binance ({MIN_OPERABLE_NOTIONAL_USDT:.2f} USDT); "
+                    "el Replay Nautilus rechazaria todas las entradas. Subi el monto o el leverage."
+                )
         if self.max_iterations < 1:
             errors.append("max_iterations debe ser >= 1")
         if self.initial_capital <= 0:

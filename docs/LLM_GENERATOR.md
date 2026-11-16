@@ -673,6 +673,17 @@ o directo con `provider: "openai"` (`OPENAI_API_KEY`, `backend/llm/openai_provid
 Los defaults de cada provider en `catalog.yaml` no cambiaron (los comparte el AI Analysis
 Engine).
 
+**Tamaño fijo por defecto: 250 USD (2026-11-16).** Antes era 100. El Replay Nautilus
+redondea la cantidad hacia abajo al paso del instrumento (0,001 BTC) y exige el mínimo de
+Binance (100 USDT + 0,1 %); el Cribado no redondea (decisión de diseño del carril compat).
+Con 100 USD a leverage 1 el Cribado contaba trades y el Replay rechazaba **todas** las
+entradas (`notional 78.67 USDT < required 100.10 USDT`, run `naut_1794845271_e1652e`).
+Además `LLMRunConfig.validate()` rechaza al lanzar (y lo muestra el preflight en
+`launch.config_errors`) un `fixed_usd` cuyo monto × leverage quede por debajo de
+100,10 USDT. **Límite conocido:** entre 100,10 USDT y "100,10 + un paso (0,001 × precio)"
+el resultado depende del precio y no se valida al lanzar; ahí el Cribado todavía puede
+contar trades que el Replay rechaza. Con 250 USD hay margen hasta BTC ≈ 150.000.
+
 **Provider `openai` (directo):** llama a `POST https://api.openai.com/v1/responses`.
 `max_tokens` se envía como `max_output_tokens`, que **incluye los tokens de razonamiento**:
 Las respuestas `incomplete` (incluso con texto parcial), `refusal` o sin texto se

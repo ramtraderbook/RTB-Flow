@@ -607,7 +607,7 @@ class TestFixedUsdAmountKey:
         )
 
     def test_fixed_usd_amount_default_fallback(self) -> None:
-        """sizing_params vacío → default 100.0 (backward compat)."""
+        """sizing_params vacío → default 250.0 (100 no opera en Replay: mínimo de Binance)."""
         from backend.generator.llm_designer.iterator import _apply_position_size_override
         from backend.generator.models import LLMRunConfig
 
@@ -618,7 +618,7 @@ class TestFixedUsdAmountKey:
         )
         result = _apply_position_size_override({}, run_config)
         ps = result.get("position_size", {})
-        assert ps.get("fixed_usd_amount") == 100.0, (
+        assert ps.get("fixed_usd_amount") == 250.0, (
             "Sin sizing_params, fixed_usd_amount debe defaultear a 100.0"
         )
 

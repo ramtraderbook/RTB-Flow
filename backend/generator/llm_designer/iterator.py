@@ -219,7 +219,7 @@ def _apply_position_size_override(yaml_data: dict, run_config: LLMRunConfig) -> 
     if sizing_mode == "fixed_usd":
         ps = {
             "sizing_mode": "fixed_usd",
-            "fixed_usd_amount": float(sp.get("fixed_usd_amount", sp.get("fixed_usd", 100.0))),
+            "fixed_usd_amount": float(sp.get("fixed_usd_amount", sp.get("fixed_usd", 250.0))),
         }
     elif sizing_mode == "pct_capital":
         pct = float(sp.get("position_pct", sp.get("base_pct", 5.0)))
