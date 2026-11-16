@@ -27,7 +27,7 @@ export type ReplayApproval = {
   checks: ReplayApprovalCheck[]
 }
 
-export type FreshReplayPhase = 'launching' | 'running' | 'approving'
+export type FreshReplayPhase = 'gates' | 'launching' | 'running' | 'approving'
 
 export type FreshReplayOptions = {
   strategyId: number | string
@@ -93,6 +93,23 @@ export async function validateWithFreshReplay(
       throw new Error(
         `This strategy cannot be approved by a Replay: ${PREFLIGHT_REASONS[preflight.reason] || preflight.reason || 'unknown reason'}. No Replay was launched.`,
       )
+    }
+    if (preflight.fidelity_refresh === true) {
+      onPhase?.('gates')
+      let response = await fetch(`/api/generator/strategies/${strategyId}/prepare-replay`, { method: 'POST' })
+      let ready = false
+      for (let i = 0; i < Math.max(1, Math.ceil(maxWaitMs / pollMs)); i++) {
+        const gate = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(detailMessage(gate, 'Fidelity preparation unavailable; no Replay launched'))
+        if (gate.status === 'ready') { ready = true; break }
+        if (!['running', 'needed'].includes(gate.status)) {
+          throw new Error(gate.message || 'Fidelity gates did not pass; no Replay launched')
+        }
+        await sleep(pollMs)
+        response = await fetch('/api/generator/fidelity-gates')
+      }
+      if (!ready) throw new Error('Fidelity gates still pending; no Replay launched. Check again later.')
+      onPhase?.('launching')
     }
   }
 

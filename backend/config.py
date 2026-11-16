@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     # ── Claves de proveedores LLM ──────────────────────────────────────────────
     opencode_zen_api_key: str = ""
+    # OpenAI directo (Responses API). openai_base_url vacío = base_url del catalog.
+    openai_api_key: str = ""
+    openai_base_url: str = ""
     opencode_zen_base_url: str = "https://opencode.ai/zen/v1"
     # ── AI Analysis Engine — API key y modelo dedicados ───────────────────────
     ai_analysis_zen_api_key: str = ""

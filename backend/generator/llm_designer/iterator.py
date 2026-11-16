@@ -95,6 +95,30 @@ def next_consecutive_failures(current: int, result: IterationResult) -> int:
     return current + int(counts_toward_consecutive_failures(result))
 
 
+def classify_llm_request_failure(exc: BaseException) -> tuple[IterationOutcome, bool]:
+    """Clasifica una excepción de ``provider.generate`` como ``(outcome, transitorio)``.
+
+    Credenciales/config rotas, cualquier error HTTP del proveedor (incluidos 4xx
+    como saldo insuficiente), timeout y red son ``FAIL_PROVIDER``: el LLM nunca
+    respondió, así que no hay nada que parsear. ``transitorio`` es True solo para
+    lo que conviene reintentar (timeout, red, rate limit, 5xx) y no consume
+    max_failures. El resto (respuesta mal formada, error inesperado) queda como
+    ``FAIL_PARSE``.
+    """
+    from backend.llm.exceptions import (
+        LLMAPIError, LLMConfigError, LLMConnectionError, LLMRateLimitError,
+        LLMTimeoutError,
+    )
+
+    status_code = getattr(exc, "status_code", None)
+    transient = isinstance(exc, (LLMTimeoutError, LLMConnectionError, LLMRateLimitError)) or (
+        isinstance(exc, LLMAPIError) and isinstance(status_code, int) and status_code >= 500
+    )
+    if transient or isinstance(exc, (LLMConfigError, LLMAPIError)):
+        return IterationOutcome.FAIL_PROVIDER, transient
+    return IterationOutcome.FAIL_PARSE, False
+
+
 def _make_fitness_filters(run_config: LLMRunConfig) -> FitnessFilters:
     """Convierte fitness_targets dict → FitnessFilters."""
     t = run_config.fitness_targets
@@ -195,7 +219,7 @@ def _apply_position_size_override(yaml_data: dict, run_config: LLMRunConfig) -> 
     if sizing_mode == "fixed_usd":
         ps = {
             "sizing_mode": "fixed_usd",
-            "fixed_usd_amount": float(sp.get("fixed_usd_amount", sp.get("fixed_usd", 100.0))),
+            "fixed_usd_amount": float(sp.get("fixed_usd_amount", sp.get("fixed_usd", 250.0))),
         }
     elif sizing_mode == "pct_capital":
         pct = float(sp.get("position_pct", sp.get("base_pct", 5.0)))
@@ -645,6 +669,7 @@ class StrategyIterator:
                     best_fitness=self._best_fitness if self._best_fitness else None,
                     passed_count=self._passed_count,
                     failed_count=self._failed_count,
+                    stop_reason=StopReason.ERROR.value,
                 )
             except Exception as storage_exc:
                 logger.warning(
@@ -1252,8 +1277,10 @@ class StrategyIterator:
             )
             # ── Clasificación de errores del PROVIDER (no del LLM) ──────────
             # Tres categorías:
-            #   A) LLMConfigError (401, 403): config rota → abortar run
-            #      (credenciales inválidas no se resuelven reintentando)
+            #   A) LLMConfigError (401, 403): config rota → FAIL_PROVIDER y
+            #      abortar run (credenciales inválidas no se resuelven reintentando)
+            #   A2) LLMAPIError 4xx (p. ej. saldo insuficiente): FAIL_PROVIDER no
+            #      transitorio → sí cuenta contra max_failures.
             #   B) 5xx, timeout, rate limit, connection error: error TRANSITORIO
             #      del servidor/red → FAIL_PROVIDER con rejection_layer='provider'
             #      NO cuenta contra max_failures (no es falla del LLM/YAML).
@@ -1262,14 +1289,8 @@ class StrategyIterator:
             # Bug original: runs llm_6170811c7c59 / llm_25d43a904f39 usaron
             # opencode_zen/minimax-m2.5 → HTTP 500 en todos los reintentos →
             # se guardaban como fail_backtest/FAIL_BT confundiendo la causa.
-            is_transient_api_error = (
-                isinstance(exc, LLMAPIError)
-                and isinstance(getattr(exc, "status_code", None), int)
-                and getattr(exc, "status_code", 0) >= 500
-            )
-            is_provider_error = isinstance(exc, (
-                LLMTimeoutError, LLMConnectionError, LLMRateLimitError,
-            )) or is_transient_api_error
+            failure_outcome, is_transient = classify_llm_request_failure(exc)
+            is_provider_error = failure_outcome == IterationOutcome.FAIL_PROVIDER
 
             # Extraer status_code y error_type para persistencia
             _status_code: int | None = getattr(exc, "status_code", None)
@@ -1281,14 +1302,19 @@ class StrategyIterator:
                 if is_provider_error
                 else f"LLM error: {exc}"
             )
-            result.outcome = (
-                IterationOutcome.FAIL_PROVIDER if is_provider_error
-                else IterationOutcome.FAIL_PARSE
-            )
-            result.transient_provider_error = is_provider_error
+            result.outcome = failure_outcome
+            # Algunas respuestas facturadas fallan antes de producir texto util.
+            # Conservar su uso en persistencia y en el presupuesto del run.
+            from backend.llm.base import LLMUsage
+            billed_usage = getattr(exc, "usage", None)
+            if isinstance(billed_usage, LLMUsage):
+                result.prompt_tokens = billed_usage.prompt_tokens
+                result.completion_tokens = billed_usage.completion_tokens
+                result.cost_usd = billed_usage.estimated_cost_usd
+            result.transient_provider_error = is_transient
             result.latency_ms = (time.time() - t0) * 1000
 
-            if is_provider_error:
+            if is_transient:
                 logger.warning(
                     "[StrategyIterator] FAIL_PROVIDER iter=%d "
                     "(tipo=%s status=%s provider=%s) — NO consume max_failures: %s",
@@ -2350,6 +2376,12 @@ class StrategyIterator:
             try:
                 retry_response = await self._provider.generate(retry_request)
             except Exception as exc:
+                from backend.llm.base import LLMUsage
+                billed_usage = getattr(exc, "usage", None)
+                if isinstance(billed_usage, LLMUsage):
+                    result.prompt_tokens += billed_usage.prompt_tokens
+                    result.completion_tokens += billed_usage.completion_tokens
+                    result.cost_usd += billed_usage.estimated_cost_usd
                 logger.warning(
                     "[StrategyIterator] Error LLM en semantic retry iter=%d intento=%d: %s",
                     iteration, attempt + 1, exc,

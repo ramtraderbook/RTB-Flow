@@ -660,7 +660,7 @@ estrategias correctamente.
         help="Modo de sizing fijo del run. Default: fixed_usd"
     )
     p.add_argument("--fixed-usd", type=float, default=None,
-                   help="Monto fijo por operación si sizing-mode=fixed_usd. Default: 100")
+                   help="Monto fijo por operación si sizing-mode=fixed_usd. Default: 250")
     p.add_argument("--position-pct", type=float, default=None,
                    help="%% del capital actual por trade si sizing-mode=pct_capital. Default: 5")
     p.add_argument("--base-pct", type=float, default=None,
@@ -713,7 +713,7 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
         base_pct = None
         per_extra = None
         max_pct = None
-        fixed_usd_amount = args.fixed_usd if args.fixed_usd is not None else 100.0
+        fixed_usd_amount = args.fixed_usd if args.fixed_usd is not None else 250.0
     elif args.sizing_mode == "pct_capital":
         pct = args.position_pct if args.position_pct is not None else 5.0
         base_pct = pct
@@ -864,7 +864,7 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
     print(f"{'─'*W}")
     if args.sizing_mode == "fixed_usd":
         print(f"  sizing_mode    : fixed_usd")
-        print(f"  fixed_usd      : ${fixed_usd_amount or 100.0:.2f}")
+        print(f"  fixed_usd      : ${fixed_usd_amount or 250.0:.2f}")
     elif args.sizing_mode == "pct_capital":
         print(f"  sizing_mode    : pct_capital")
         print(f"  position_pct   : {base_pct or 5.0}%")
@@ -977,7 +977,7 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
     if args.sizing_mode == "fixed_usd":
         ps_example = f"""position_size:
   sizing_mode: fixed_usd
-  fixed_usd_amount: {fixed_usd_amount or 100.0}"""
+  fixed_usd_amount: {fixed_usd_amount or 250.0}"""
     elif args.sizing_mode == "pct_capital":
         ps_example = f"""position_size:
   sizing_mode: convergence

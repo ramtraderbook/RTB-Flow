@@ -28,7 +28,7 @@ def get_provider(
     Las API keys nunca se loguean.
 
     Args:
-        provider_name: 'anthropic' | 'opencode_zen'.
+        provider_name: 'anthropic' | 'opencode_zen' | 'openai'.
               Si None, usa LLM_DEFAULT_PROVIDER de settings.
         model: Modelo opcional para override del default del provider.
               La clave de cache es (provider, model_resuelto) para evitar que
@@ -50,17 +50,7 @@ def get_provider(
     # Resolver el modelo efectivo ANTES de consultar el cache para que
     # (provider, "claude-sonnet-4-6") y (provider, None→"claude-sonnet-4-6")
     # compartan la misma entrada.
-    effective_model: str
-    if model:
-        effective_model = model
-    elif settings.llm_default_model:
-        effective_model = settings.llm_default_model
-    else:
-        try:
-            pinfo = catalog_provider_info(resolved)
-            effective_model = pinfo.default_model
-        except Exception:
-            effective_model = ""
+    effective_model: str = model or _default_model_for(resolved, settings)
 
     cache_key = (resolved, effective_model)
 
@@ -71,6 +61,25 @@ def get_provider(
     _provider_cache[cache_key] = provider
     logger.info("Proveedor LLM inicializado: %s model=%s", resolved, effective_model)
     return provider
+
+
+def _default_model_for(name: str, settings: Any) -> str:
+    """Modelo a usar cuando el caller no indica uno.
+
+    ``LLM_DEFAULT_MODEL`` es global: solo se aplica si el provider lo ofrece.
+    Si pertenece a otro provider (p. ej. un modelo Claude con provider openai)
+    manda el default del catalogo de ese provider.
+    """
+    from backend.llm.catalog import get_provider_info as catalog_provider_info
+
+    configured = settings.llm_default_model or ""
+    try:
+        pinfo = catalog_provider_info(name)
+    except Exception:
+        return configured
+    if configured in pinfo.models:
+        return configured
+    return pinfo.default_model
 
 
 def _create_provider(name: str, settings: Any, *, api_key: str | None = None, model: str | None = None) -> LLMProvider:
@@ -85,13 +94,21 @@ def _create_provider(name: str, settings: Any, *, api_key: str | None = None, mo
         )
 
     pinfo = catalog_provider_info(name)
-    default_model = model or settings.llm_default_model or pinfo.default_model
+    default_model = model or _default_model_for(name, settings)
 
     if name == "anthropic":
         from backend.llm.anthropic_provider import AnthropicProvider
         return AnthropicProvider(
             api_key=api_key or settings.anthropic_api_key,
             default_model=default_model,
+        )
+
+    if name == "openai":
+        from backend.llm.openai_provider import OpenAIProvider
+        return OpenAIProvider(
+            api_key=api_key or getattr(settings, "openai_api_key", ""),
+            default_model=default_model,
+            base_url=getattr(settings, "openai_base_url", "") or None,
         )
 
     # name == "opencode_zen"
@@ -160,6 +177,8 @@ def get_provider_info() -> list[dict[str, Any]]:
 
         if name == "anthropic":
             key_val = settings.anthropic_api_key or ""
+        elif name == "openai":
+            key_val = getattr(settings, "openai_api_key", "") or ""
         else:  # opencode_zen
             key_val = getattr(settings, "opencode_zen_api_key", "") or ""
 

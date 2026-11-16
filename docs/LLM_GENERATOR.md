@@ -662,11 +662,38 @@ class LLMProvider(ABC):
 |----------|-----------------|---------------------|
 | `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default del provider), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5; familia Claude 5 agregada el 2026-11-12: claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
+| `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
-**Default del LLM Generator en la web (2026-11-12):** `opencode_zen` / `gpt-6.1-sol`. No hay
-proveedor OpenAI directo en `backend/llm/`: los modelos de OpenAI se sirven por OpenCode Zen
-y requieren `OPENCODE_ZEN_API_KEY`. Los defaults de cada provider en `catalog.yaml` no
-cambiaron (los comparte el AI Analysis Engine).
+**Default del LLM Generator (2026-11-16):** API directa `openai` / `gpt-6.1-sol`
+(web y backend). Un proveedor elegido explícitamente conserva su propio modelo por defecto
+si no se indica uno. Las configuraciones de runs anteriores no se reescriben; recargá la
+web o aplicá los defaults para un nuevo run. Los
+modelos de OpenAI se pueden usar por dos caminos: por OpenCode Zen (`OPENCODE_ZEN_API_KEY`)
+o directo con `provider: "openai"` (`OPENAI_API_KEY`, `backend/llm/openai_provider.py`).
+Los defaults de cada provider en `catalog.yaml` no cambiaron (los comparte el AI Analysis
+Engine).
+
+**Tamaño fijo por defecto: 250 USD (2026-11-16).** Antes era 100. El Replay Nautilus
+redondea la cantidad hacia abajo al paso del instrumento (0,001 BTC) y exige el mínimo de
+Binance (100 USDT + 0,1 %); el Cribado no redondea (decisión de diseño del carril compat).
+Con 100 USD a leverage 1 el Cribado contaba trades y el Replay rechazaba **todas** las
+entradas (`notional 78.67 USDT < required 100.10 USDT`, run `naut_1794845271_e1652e`).
+Además `LLMRunConfig.validate()` rechaza al lanzar (y lo muestra el preflight en
+`launch.config_errors`) un `fixed_usd` cuyo monto × leverage quede por debajo de
+100,10 USDT. **Límite conocido:** entre 100,10 USDT y "100,10 + un paso (0,001 × precio)"
+el resultado depende del precio y no se valida al lanzar; ahí el Cribado todavía puede
+contar trades que el Replay rechaza. Con 250 USD hay margen hasta BTC ≈ 150.000.
+
+**Provider `openai` (directo):** llama a `POST https://api.openai.com/v1/responses`.
+`max_tokens` se envía como `max_output_tokens`, que **incluye los tokens de razonamiento**:
+Las respuestas `incomplete` (incluso con texto parcial), `refusal` o sin texto se
+registran como `fail_provider`, no como errores de parseo de YAML. El uso facturado
+se registra antes de validar el texto y se conserva en la iteración y el presupuesto
+del run; el límite de gasto se comprueba entre solicitudes, no garantiza un techo exacto.
+`stop_sequences` no vacías se rechazan antes del HTTP. La temperatura no soportada
+se omite con un aviso explícito en el log (incluido el override manual). Un `429` con `insufficient_quota` (cuenta sin saldo) se reporta como error
+del proveedor no reintentable, distinto del rate limit. Estado: cubierto por tests con HTTP
+simulado; **aún no llamado en vivo** desde esta app.
 
 - Los modelos agregados el 2026-11-12 salen de las tablas oficiales de modelos y precios
   (Zen y Anthropic) leídas ese día; **no se llamaron en vivo desde esta app**. En Zen se
@@ -957,6 +984,38 @@ de nuevo sobre números fieles.
 - **Piso económico interno:** `backend/generator/screening_gates.py` también
   implementa un piso opcional (PF/DD con muestra mínima), apagado y sin cablear; el
   prefiltro de arriba usa los filtros del operador, no ese piso.
+
+### Fidelidad integrada antes del Replay
+
+Al pedir **Validar con Replay completo** (LLM) o **Validate fresh** (AUTO),
+el Generator comprueba la evidencia de fidelidad con el Python Nautilus del equipo.
+Si falta, venció o no pasó, ejecuta una actualización y muestra **Verificando fidelidad**.
+Sólo después de un pase comprobado comienza el Replay; fallos o interrupciones
+se muestran como error sin lanzar Replay ni registrar aprobación. No requiere
+Programador de tareas de Windows ni cron. La tarea local `RTB-Flow-Fidelity-Gates`
+se retiró; no forma parte de la instalación.
+
+- **Requisitos en otra computadora:** instalar las dependencias de desarrollo/tests
+  y Nautilus en `.venv-nautilus` (Windows o POSIX), o configurar `RTB_NAUTILUS_PYTHON`.
+  También hacen falta los datos de mercado para el Replay. Clonar código no copia datos.
+- **API:** `POST /api/generator/strategies/{id}/prepare-replay` inicia o comparte la
+  preparación; `GET /api/generator/fidelity-gates` sólo consulta. Estados: `needed`,
+  `running`, `ready`, `failed`, `interrupted`. El preflight anuncia `fidelity_refresh`;
+  clientes contra backends anteriores conservan su comportamiento anterior.
+- **Evidencia:** reutiliza los criterios nativos de vigencia y entorno. Corre la suite
+  PR en un proceso independiente, con un lock del SO compartido entre solicitudes.
+  La suite escribe un summary aislado y sólo reemplaza atómicamente el vigente si
+  pasa; nunca borra el summary operativo para intentar un refresco. No cambia los
+  gates de promoción, robustez ni ejecución real. La espera puede durar unos 30 minutos.
+- **Diagnóstico:** junto al summary (por defecto `fidelity_gates_summary.json`) queda
+  `fidelity_gates_summary.json.refresh/`, con `state.json`, `worker.log` y `gates.log`.
+  Un fallo normal puede reintentarse pulsando validar; no hay bucle de reintentos.
+  Si muere el worker, `interrupted` bloquea el relanzamiento automático: revisar los
+  procesos y logs antes de recuperar. Una ejecución manual exitosa del runner canónico
+  restaura evidencia válida. No borrar un lock para forzar otra suite.
+- **Límite operativo:** el lock evita suites integradas duplicadas, no serializa
+  runners CLI externos. No ejecutar gates manuales ni mantenimiento de datos/cache
+  simultáneamente. Esta integración no programa trabajos ni abre órdenes de trading.
 
 ## Position Sizing — Inyección desde `LLMRunConfig`
 

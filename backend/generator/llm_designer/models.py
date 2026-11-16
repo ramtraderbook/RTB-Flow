@@ -38,7 +38,7 @@ class IterationOutcome(str, Enum):
     FAIL_PARSE    = "fail_parse"     # YAML inválido o no parseable
     FAIL_VALIDATE = "fail_validate"  # YAML parseable pero estrategia inválida
     SKIPPED       = "skipped"        # dry_run=True, no se ejecutó backtest
-    FAIL_PROVIDER = "fail_provider"  # Error del provider LLM (5xx, timeout, red)
+    FAIL_PROVIDER = "fail_provider"  # Error del provider LLM (credenciales, 4xx, 5xx, timeout, red)
                                      # NO es falla del YAML ni del backtest.
                                      # rejection_layer='provider' en DB.
 
@@ -56,8 +56,8 @@ class DesignerConfig:
     """
 
     # ── Proveedor LLM ─────────────────────────────────────────────────────────
-    provider: str = "anthropic"
-    """Proveedor LLM a usar: 'anthropic' | 'opencode_zen'."""
+    provider: str = "openai"
+    """Proveedor del Generator: 'openai' | 'anthropic' | 'opencode_zen'."""
 
     model: str | None = None
     """Modelo específico. Si None, usa el default_model del proveedor."""

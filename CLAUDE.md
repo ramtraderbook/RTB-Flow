@@ -275,6 +275,8 @@ USE_TESTNET=false
 BACKEND_HOST=0.0.0.0
 BACKEND_PORT=8000
 ANTHROPIC_API_KEY=...
+# Opcional: provider `openai` directo del LLM Generator (Responses API).
+OPENAI_API_KEY=...
 
 # ── MAINNET execution (Paso 8, --real/--mainnet-exec — BUILT, HARD-GATED OFF ──
 # WARNING: these are STRICTLY SEPARATE from TESTNET_*/BINANCE_FUTURES_TESTNET_*

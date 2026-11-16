@@ -78,7 +78,8 @@ export const DEFAULT_CONFIG = {
     base_pct: 5.0,
     per_extra_optional: 2.0,
     max_pct: 10.0,
-    fixed_usd_amount: 100.0,
+    // 250: el Replay redondea a 0.001 BTC y exige >= 100 USDT de nocional (Binance).
+    fixed_usd_amount: 250.0,
   },
   date_from: '2025-10-01',
   date_to: '2026-04-10',
@@ -113,7 +114,9 @@ export const DEFAULT_CONFIG = {
     initial_capital: 1000,
     leverage: 1,
     sizing_mode: 'fixed_usd',
-    sizing_params: { fixed_usd_amount: 100 },
+    // 250, no 100: con 100 USD el Replay Nautilus rechaza todas las entradas
+    // (0.001 BTC queda por debajo del minimo de 100 USDT de Binance).
+    sizing_params: { fixed_usd_amount: 250 },
     exit_constraints: {
       sl_range: [0.3, 1.5],
       tp1_range: [2.0, 3.5],
@@ -131,9 +134,8 @@ export const DEFAULT_CONFIG = {
     // so any lower value can be stricter than it looks.
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
-    // Default elegido por el owner (2026-11-12): GPT 6.1 Sol. Se sirve por OpenCode Zen
-    // (no hay proveedor OpenAI directo en backend/llm). El usuario puede cambiarlo en la UI.
-    provider: 'opencode_zen',
+    // Default del Generator: API directa OpenAI. Otros providers siguen disponibles.
+    provider: 'openai',
     model: 'gpt-6.1-sol',
     // Temperatura: por default usa adaptativa (controlada por backend).
     // Si temperature_override=true, se respeta el valor literal de `temperature`.

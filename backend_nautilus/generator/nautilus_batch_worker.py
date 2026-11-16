@@ -488,6 +488,14 @@ def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
         if strat is None:
             return "empty or unparseable YAML"
         validate_and_normalize_strategy(strat, data, source=name)
+        if not strat.enabled:
+            # YAMLSignalStrategy salta una estrategia deshabilitada antes de
+            # evaluarla: sin este rechazo quedaria puntuada como "cero senales",
+            # indistinguible de una tesis que nunca dispara.
+            return (
+                "strategy is disabled (enabled: false); the engine would skip it "
+                "and report zero signals"
+            )
     except StrategyValidationError as exc:
         # Structural config error (base_pct<=0, bad operator, missing stop_loss, ...).
         return str(exc)

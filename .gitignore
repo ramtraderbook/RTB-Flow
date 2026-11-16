@@ -59,6 +59,7 @@ data/probability_books/
 # Resultados de backtests (output generado)
 results/
 fidelity_gates_summary.json
+fidelity_gates_summary.json.refresh/
 
 # Claude Code (configuración local de la máquina)
 .claude/

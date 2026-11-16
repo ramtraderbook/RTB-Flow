@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from backend.llm.base import LLMUsage
+
 
 # ── Base ──────────────────────────────────────────────────────────────────────
 
@@ -39,6 +44,15 @@ class LLMAPIError(LLMError):
         self.status_code = status_code
         self.provider = provider
         self.retry_after = retry_after
+
+
+class LLMResponseError(LLMAPIError):
+    """Respuesta facturada pero inutilizable; conserva uso para el presupuesto."""
+
+    def __init__(self, message: str, *, usage: LLMUsage, reason: str, provider: str) -> None:
+        super().__init__(message, provider=provider)
+        self.usage = usage
+        self.reason = reason
 
 
 class LLMRateLimitError(LLMAPIError):

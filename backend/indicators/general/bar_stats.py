@@ -203,7 +203,11 @@ class BarStatsCalculator:
                     else None
                 )
                 closed = acc.to_dict(oi_change)
-                self._history[tf].append(closed)
+                history = self._history[tf]
+                if history and history[-1]["period_start_ms"] == acc.period_start_ms:
+                    history[-1] = closed
+                else:
+                    history.append(closed)
 
                 # Nueva barra
                 acc2 = _BarAccumulator()
@@ -270,6 +274,15 @@ class BarStatsCalculator:
         llama y los OHLCV llegan directamente en el evento de cierre de periodo.
         """
         if tf not in self._history:
+            return
+        acc = self._current[tf]
+        if acc.trade_count and acc.period_start_ms == int(data.get("period_start", 0) or 0):
+            oi_change = (
+                self._last_oi - self._period_oi_start[tf]
+                if self._oi_updated[tf] else None
+            )
+            self._history[tf].append(acc.to_dict(oi_change))
+            self._cache_dirty[tf] = True
             return
         high = data.get("high", 0.0)
         low  = data.get("low",  0.0)
