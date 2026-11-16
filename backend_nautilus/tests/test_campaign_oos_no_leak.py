@@ -21,12 +21,15 @@ from __future__ import annotations
 import inspect
 import json
 import sqlite3
+import hashlib
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("fastapi")
 
 from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.library import import_strategy_version
 from backend_nautilus.campaign.gates.backtest_gates import OosGate
 from backend_nautilus.campaign.gates.base import GateContext
 from backend_nautilus.campaign.states import CampaignState
@@ -34,6 +37,8 @@ from backend_nautilus.campaign.store import CampaignStore
 
 _IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
 _OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
+_LIBRARY_BYTES = b'name: example\nparameters: {}\n'
+_LIBRARY_SHA = hashlib.sha256(_LIBRARY_BYTES).hexdigest()
 
 # The ONE accessor the spec permits to return the dates -- excluded from the
 # "must never leak" enumeration below, and instead used as a positive
@@ -50,6 +55,7 @@ _SOLE_OOS_DATE_ACCESSOR = "reveal_oos_window"
 # return them).
 _NOT_A_PLAIN_READ_METHOD = frozenset({
     "close",
+    "read_snapshot",  # Transaction ownership only; yields the same store, no data.
     "ensure_schema",
     "compare_and_swap_transition",
     "record_gate_evidence_only",
@@ -76,6 +82,14 @@ _EXPECTED_READ_METHODS = frozenset({
     "list_candidates_for_campaign",
     "get_oos_status",
     "get_in_sample_window",
+    "get_strategy_version",
+    "list_strategies",
+    "list_strategy_versions",
+    # Index reads added with the paged views: state/gate metadata only.
+    "select_campaign_page",
+    "first_invalid_index_metadata",
+    "latest_gate_metadata",
+    "has_candidate_without_campaign",
 })
 
 
@@ -145,12 +159,20 @@ def _insert_gate_result(
     db_path: str, *, campaign_id: str, candidate_id: str, gate_id: str,
     verdict: str, details: dict,
 ) -> int:
+    # Valid synthetic Cribado artifact: reporting re-hashes and revalidates it.
+    # The retained old NULL artifact fixture failed integrity before disclosure checks.
+    with CampaignStore(db_path, read_only=True) as reader:
+        candidate = reader.get_candidate(candidate_id)
+    artifact = Path(db_path).parent / 'cribado-metrics.json'
+    artifact.write_text(json.dumps({'total_trades': 1, 'result_class': 'SCREENING',
+        'strategy_yaml_sha256': candidate['yaml_sha256']}), encoding='utf-8')
     con = sqlite3.connect(db_path)
     cur = con.execute(
         "INSERT INTO campaign_gate_results (campaign_id, candidate_id, gate_id, "
         "verdict, artifact_path, artifact_sha256, details_json, produced_at_ms) "
-        "VALUES (?, ?, ?, ?, NULL, NULL, ?, 0)",
-        (campaign_id, candidate_id, gate_id, verdict, json.dumps(details)),
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        (campaign_id, candidate_id, gate_id, verdict, str(artifact),
+         hashlib.sha256(artifact.read_bytes()).hexdigest(), json.dumps(details)),
     )
     con.commit()
     gate_result_id = cur.lastrowid
@@ -269,6 +291,7 @@ def _seeded_store(tmp_path):
     db_path = str(tmp_path / "campaign.db")
     store = CampaignStore(db_path)
     store.ensure_schema()
+    import_strategy_version(store, 'example', _LIBRARY_BYTES, _LIBRARY_SHA)
 
     _seed_campaign(db_path, "camp1")
     _seed_candidate_at(
@@ -316,6 +339,20 @@ _READ_METHOD_ARGS = {
     "list_candidates_for_campaign": ("camp1",),
     "get_oos_status": ("camp1",),
     "get_in_sample_window": ("camp1",),
+    "get_strategy_version": (_LIBRARY_SHA,),
+    "list_strategies": (),
+    "list_strategy_versions": ('example',),
+    "select_campaign_page": (),
+    "first_invalid_index_metadata": (),
+    "latest_gate_metadata": ("cand1",),
+    "has_candidate_without_campaign": (),
+}
+
+# Keyword-only reads. The metadata check gets empty-match domains on purpose, so it
+# returns a real row (state, gate id, verdict) for the leak scan instead of None.
+_READ_METHOD_KWARGS = {
+    "select_campaign_page": dict(results=True, page=1, page_size=25, q=None, state=None, sort='newest'),
+    "first_invalid_index_metadata": dict(gate_ids=('none',), verdicts=('none',), states=('none',), results=True),
 }
 
 
@@ -323,7 +360,17 @@ _READ_METHOD_ARGS = {
 def test_no_plain_read_method_leaks_oos_dates(_seeded_store, method_name):
     _db_path, store = _seeded_store
     args = _READ_METHOD_ARGS[method_name]
-    result = getattr(store, method_name)(*args)
+    kwargs = _READ_METHOD_KWARGS.get(method_name, {})
+    if method_name == 'select_campaign_page':
+        # Paged selection refuses to run outside a read snapshot, as the routes use it.
+        with CampaignStore(_db_path, read_only=True) as reader, reader.read_snapshot():
+            result = reader.select_campaign_page(**kwargs)
+    else:
+        result = getattr(store, method_name)(*args, **kwargs)
+    if method_name in {'get_strategy_version', 'list_strategies', 'list_strategy_versions'}:
+        assert result, 'library read must be exercised with a real stored version'
+    if method_name in {'select_campaign_page', 'first_invalid_index_metadata', 'latest_gate_metadata'}:
+        assert result is not None and _flatten_to_str(result), 'index read must return real rows'
     rendered = _flatten_to_str(result)
     assert _OOS_FROM not in rendered, f"{method_name}() leaked oos_from"
     assert _OOS_TO not in rendered, f"{method_name}() leaked oos_to"
@@ -383,6 +430,7 @@ def test_no_http_response_body_leaks_oos_dates(tmp_path, monkeypatch):
 
     store = CampaignStore(db_path)
     store.ensure_schema()
+    import_strategy_version(store, 'example', _LIBRARY_BYTES, _LIBRARY_SHA)
     _seed_campaign(db_path, "camp1")
     _seed_candidate_at(
         db_path, "camp1", "cand1", CampaignState.MINTED.value, yaml_sha256="hash123"
@@ -418,6 +466,10 @@ def test_no_http_response_body_leaks_oos_dates(tmp_path, monkeypatch):
     with TestClient(app) as client:
         responses = [
             client.get("/api/campaigns"),
+            client.get("/api/campaigns/executions"),
+            client.get("/api/campaigns/results"),
+            client.get("/api/campaigns/library"),
+            client.get(f"/api/campaigns/library/example/versions/{_LIBRARY_SHA}/yaml"),
             client.get("/api/campaigns/camp1/candidates"),
             client.get("/api/campaigns/camp1/candidates/cand1/transitions"),
             client.get("/api/campaigns/camp1/candidates/cand1/report"),

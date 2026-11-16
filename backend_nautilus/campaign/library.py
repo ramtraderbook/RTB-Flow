@@ -139,6 +139,13 @@ def get_config_candidate_link(store: CampaignStore, config_id: str, candidate_id
     return store._link_transaction(operation, write=False)
 
 
+def list_strategy_links(store: CampaignStore) -> list[dict]:
+    """Validate every stored association, including orphaned references."""
+    def operation():
+        return [_verified_link(store, row) for row in store._all_link_rows()]
+    return store._link_transaction(operation, write=False)
+
+
 def list_config_candidate_links(store: CampaignStore, config_id: str) -> list[dict]:
     """Revalidate every reference; never silently discard a corrupt link."""
     def operation():

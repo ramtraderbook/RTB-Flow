@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
 from types import TracebackType
 
 from backend_nautilus.campaign.errors import (
@@ -64,7 +66,8 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     return any(marker in message for marker in _BUSY_MESSAGE_MARKERS)
 
 
-def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
+             read_only: bool = False, create: bool = True) -> sqlite3.Connection:
     """Abre una conexion sqlite3 con WAL + `busy_timeout` + `row_factory`.
 
     Modo autocommit (`isolation_level=None`): el store controla las
@@ -72,10 +75,17 @@ def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -
     en vez de dejar que el driver las infiera -- necesario para que el CAS
     (design.md D-2) sea una unica transaccion atomica de punta a punta.
     """
-    conn = sqlite3.connect(
-        db_path, timeout=busy_timeout_ms / 1000.0, isolation_level=None
-    )
-    conn.execute("PRAGMA journal_mode=WAL;")
+    if read_only or not create:
+        mode = 'ro' if read_only else 'rw'
+        conn = sqlite3.connect(
+            Path(db_path).resolve().as_uri() + '?mode=' + mode, uri=True,
+            timeout=busy_timeout_ms / 1000.0, isolation_level=None,
+        )
+    else:
+        conn = sqlite3.connect(
+            db_path, timeout=busy_timeout_ms / 1000.0, isolation_level=None
+        )
+        conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
     conn.row_factory = sqlite3.Row
     return conn
@@ -89,10 +99,26 @@ class CampaignStore:
     segundos); el default (10000ms) cumple el piso de la spec.
     """
 
-    def __init__(self, db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -> None:
+    def __init__(self, db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
+                 read_only: bool = False, create: bool = True) -> None:
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
-        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms)
+        self._read_only = read_only
+        self._read_snapshot_active = False
+        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms, read_only=read_only, create=create)
+
+    @contextmanager
+    def read_snapshot(self):
+        """Group public reads in one owned snapshot on a read-only store."""
+        if not self._read_only or self._conn.in_transaction:
+            raise ValueError('read snapshot requires an idle read-only store')
+        self._conn.execute('BEGIN')
+        self._read_snapshot_active = True
+        try:
+            yield self
+        finally:
+            self._read_snapshot_active = False
+            self._conn.execute('ROLLBACK')
 
     def close(self) -> None:
         self._conn.close()
@@ -223,6 +249,10 @@ class CampaignStore:
 
     def _link_transaction(self, operation, *, write: bool):
         """Execute validation and link IO in one owned SQLite snapshot."""
+        if self._read_snapshot_active:
+            if write:
+                raise ValueError('cannot write in a read snapshot')
+            return operation()
         try:
             self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         except sqlite3.OperationalError as exc:
@@ -238,6 +268,12 @@ class CampaignStore:
             if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
                 raise StoreBusyError("error accessing strategy links") from exc
             raise
+
+    def _all_link_rows(self) -> list[dict]:
+        """Enumera asociaciones incluso si su configuracion ya no existe."""
+        return [dict(row) for row in self._conn.execute(
+            "SELECT config_id, campaign_id, candidate_id FROM campaign_strategy_links ORDER BY rowid"
+        )]
 
     def _link_rows(self, config_id: str, candidate_id: str | None = None) -> list[dict]:
         sql = "SELECT config_id, campaign_id, candidate_id FROM campaign_strategy_links WHERE config_id = ?"
@@ -268,6 +304,84 @@ class CampaignStore:
             )
         elif row['config_id'] != config_id or row['campaign_id'] != campaign_id:
             raise ValueError("candidate already associated with another request")
+
+    def select_campaign_page(self, *, results: bool, page: int, page_size: int,
+                             q: str | None, state: str | None, sort: str):
+        """Count and select index rows in the caller's read snapshot."""
+        if not self._read_snapshot_active:
+            raise ValueError('paged selection requires a read snapshot')
+        if sort not in ('newest', 'oldest'):
+            raise ValueError('invalid sort')
+        self._conn.create_function('campaign_casefold', 1,
+                                   lambda value: value.casefold() if isinstance(value, str) else '')
+        filters = []
+        args = []
+        if state is not None:
+            filters.append('c.state = ?')
+            args.append(state)
+        if q:
+            filters.append('''(instr(campaign_casefold(c.campaign_id), ?) > 0
+                OR instr(campaign_casefold(c.candidate_id), ?) > 0
+                OR EXISTS (SELECT 1 FROM campaign_strategy_links l
+                    JOIN campaign_strategy_configs cfg ON cfg.config_id = l.config_id
+                    JOIN campaign_strategy_versions v ON v.version_id = cfg.version_id
+                    WHERE l.candidate_id = c.candidate_id AND l.campaign_id = c.campaign_id
+                    AND (instr(campaign_casefold(l.config_id), ?) > 0
+                         OR instr(campaign_casefold(v.strategy_id), ?) > 0)))''')
+            args.extend([q.casefold()] * 4)
+        where = ' AND '.join(filters) if filters else '1'
+        base = '''SELECT c.campaign_id, c.candidate_id, c.state, c.created_at_ms,
+                         'candidate_result' AS kind, NULL AS gate_result_id,
+                         NULL AS gate_id, NULL AS verdict
+                  FROM campaign_candidates c JOIN campaigns p ON p.campaign_id = c.campaign_id
+                  WHERE ''' + where
+        if results:
+            base += " AND c.state IN ('CANDIDATE_REJECTED','APPROVED_FOR_PAPER','APPROVED_FOR_REAL')"
+            base += ''' UNION ALL SELECT c.campaign_id, c.candidate_id, c.state, c.created_at_ms,
+                         'gate_attempt', g.id, g.gate_id, g.verdict
+                  FROM campaign_candidates c JOIN campaigns p ON p.campaign_id = c.campaign_id
+                  JOIN campaign_gate_results g ON g.candidate_id = c.candidate_id
+                  WHERE ''' + where + " AND g.verdict = 'INCONCLUSIVE'"
+            args = args * 2
+        direction = 'DESC' if sort == 'newest' else 'ASC'
+        total = self._conn.execute('SELECT count(*) FROM (' + base + ')', args).fetchone()[0]
+        rows = self._conn.execute('SELECT * FROM (' + base + ') ORDER BY created_at_ms '
+            + direction + ', campaign_id ' + direction + ', candidate_id ' + direction
+            + ', kind ' + direction + ', gate_result_id ' + direction + ' LIMIT ? OFFSET ?',
+            (*args, page_size, (page - 1) * page_size)).fetchall()
+        return total, [dict(row) for row in rows]
+
+    def first_invalid_index_metadata(self, *, gate_ids, verdicts, states, results):
+        """Detecta metadata inválida sin materializar historiales ni sus payloads."""
+        slots = lambda values: ','.join('?' for _ in values)
+        latest = '' if results else """ AND g.id = (
+            SELECT MAX(last.id) FROM campaign_gate_results last
+            WHERE last.candidate_id = c.candidate_id)"""
+        return self._conn.execute("""
+            SELECT c.state, g.id, g.gate_id, g.verdict
+            FROM campaign_candidates c JOIN campaigns p ON p.campaign_id = c.campaign_id
+            LEFT JOIN campaign_gate_results g ON g.candidate_id = c.candidate_id
+            """ + latest + """
+            WHERE c.state IS NULL OR c.state NOT IN (""" + slots(states) + """)
+               OR (g.id IS NOT NULL AND (
+                   g.gate_id IS NULL OR g.gate_id NOT IN (""" + slots(gate_ids) + """)
+                   OR g.verdict IS NULL OR g.verdict NOT IN (""" + slots(verdicts) + """)))
+            ORDER BY c.created_at_ms, c.campaign_id, c.candidate_id, g.id LIMIT 1
+            """, (*states, *gate_ids, *verdicts)).fetchone()
+
+    def has_candidate_without_campaign(self) -> bool:
+        """Indexes enumerate through campaigns; a candidate outside them would be hidden."""
+        return self._conn.execute(
+            "SELECT 1 FROM campaign_candidates c LEFT JOIN campaigns p "
+            "ON p.campaign_id = c.campaign_id WHERE p.campaign_id IS NULL LIMIT 1"
+        ).fetchone() is not None
+
+    def latest_gate_metadata(self, candidate_id: str):
+        """Lee sólo metadata del último intento, sin cargar detalles ni historial."""
+        return self._conn.execute(
+            "SELECT id, gate_id, verdict FROM campaign_gate_results "
+            "WHERE candidate_id = ? ORDER BY id DESC LIMIT 1", (candidate_id,),
+        ).fetchone()
 
     def list_strategies(self) -> list[str]:
         return [row[0] for row in self._conn.execute(
