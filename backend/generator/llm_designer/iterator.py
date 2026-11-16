@@ -1303,6 +1303,14 @@ class StrategyIterator:
                 else f"LLM error: {exc}"
             )
             result.outcome = failure_outcome
+            # Algunas respuestas facturadas fallan antes de producir texto util.
+            # Conservar su uso en persistencia y en el presupuesto del run.
+            from backend.llm.base import LLMUsage
+            billed_usage = getattr(exc, "usage", None)
+            if isinstance(billed_usage, LLMUsage):
+                result.prompt_tokens = billed_usage.prompt_tokens
+                result.completion_tokens = billed_usage.completion_tokens
+                result.cost_usd = billed_usage.estimated_cost_usd
             result.transient_provider_error = is_transient
             result.latency_ms = (time.time() - t0) * 1000
 
@@ -2368,6 +2376,12 @@ class StrategyIterator:
             try:
                 retry_response = await self._provider.generate(retry_request)
             except Exception as exc:
+                from backend.llm.base import LLMUsage
+                billed_usage = getattr(exc, "usage", None)
+                if isinstance(billed_usage, LLMUsage):
+                    result.prompt_tokens += billed_usage.prompt_tokens
+                    result.completion_tokens += billed_usage.completion_tokens
+                    result.cost_usd += billed_usage.estimated_cost_usd
                 logger.warning(
                     "[StrategyIterator] Error LLM en semantic retry iter=%d intento=%d: %s",
                     iteration, attempt + 1, exc,

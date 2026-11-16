@@ -24,6 +24,7 @@ from backend.llm.exceptions import (
     LLMInvalidResponseError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMResponseError,
 )
 from backend.llm.openai_provider import OpenAIProvider
 
@@ -266,10 +267,10 @@ def test_response_without_output_text_raises_instead_of_returning_empty(body):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=body)
 
-    with pytest.raises(LLMInvalidResponseError) as excinfo:
+    with pytest.raises(LLMResponseError) as excinfo:
         _generate(_provider(handler))
 
-    assert "sin texto de salida" in str(excinfo.value)
+    assert ("sin texto de salida" in str(excinfo.value) or "respuesta incompleta" in str(excinfo.value))
     assert f"status={body['status']}" in str(excinfo.value)
 
 
@@ -280,10 +281,40 @@ def test_incomplete_reason_is_reported():
             "output": [], "usage": {},
         })
 
-    with pytest.raises(LLMInvalidResponseError) as excinfo:
+    with pytest.raises(LLMResponseError) as excinfo:
         _generate(_provider(handler))
 
     assert "max_output_tokens" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("status, blocks, expected_reason", [
+    ("incomplete", [{"type": "output_text", "text": "name: partial"}], "incomplete"),
+    ("completed", [{"type": "refusal", "refusal": "denied"}], "refusal"),
+    ("completed", [], "empty_output"),
+])
+def test_billed_unusable_output_records_usage_and_raises_provider_error(status, blocks, expected_reason):
+    body = {"status": status, "output": [{"type": "message", "content": blocks}],
+            "usage": {"input_tokens": 1000, "output_tokens": 500},
+            "incomplete_details": {"reason": "max_output_tokens"}}
+    handler, calls = _error_handler(200, body)
+    with patch("backend.llm.openai_provider.cost_tracker.record") as record:
+        with pytest.raises(LLMAPIError) as caught:
+            _generate(_provider(handler))
+    assert len(calls) == 1
+    assert caught.value.reason == expected_reason
+    assert caught.value.usage.estimated_cost_usd == pytest.approx(0.007)
+    assert (caught.value.usage.prompt_tokens, caught.value.usage.completion_tokens) == (1000, 500)
+    record.assert_called_once()
+    assert record.call_args.args[0] == caught.value.usage
+    assert record.call_args.kwargs["provider"] == "openai"
+
+
+def test_unsupported_temperature_is_reported_and_omitted(caplog):
+    handler, calls = _error_handler(200, _OK_BODY)
+    with caplog.at_level("WARNING"):
+        _generate(_provider(handler), _request(temperature=0.9))
+    assert "temperature" not in json.loads(calls[0].content)
+    assert "temperature no soportada" in caplog.text
 
 
 # ── Error mapping ────────────────────────────────────────────────────────────
@@ -422,7 +453,7 @@ def test_raw_response_and_empty_output_error_cannot_preserve_echoed_credentials(
     assert response.content == "name: demo\n"
 
     empty = {"status": f"failed {_FAKE_KEY}", "output": [], "usage": {}}
-    with pytest.raises(LLMInvalidResponseError) as excinfo:
+    with pytest.raises(LLMResponseError) as excinfo:
         _generate(_provider(lambda request: httpx.Response(200, json=empty)))
     assert _FAKE_KEY not in str(excinfo.value)
 

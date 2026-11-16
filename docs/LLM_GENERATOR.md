@@ -675,8 +675,12 @@ Engine).
 
 **Provider `openai` (directo):** llama a `POST https://api.openai.com/v1/responses`.
 `max_tokens` se envía como `max_output_tokens`, que **incluye los tokens de razonamiento**:
-si el modelo los agota sin emitir texto, el provider falla con un error claro en vez de
-devolver vacío. Un `429` con `insufficient_quota` (cuenta sin saldo) se reporta como error
+Las respuestas `incomplete` (incluso con texto parcial), `refusal` o sin texto se
+registran como `fail_provider`, no como errores de parseo de YAML. El uso facturado
+se registra antes de validar el texto y se conserva en la iteración y el presupuesto
+del run; el límite de gasto se comprueba entre solicitudes, no garantiza un techo exacto.
+`stop_sequences` no vacías se rechazan antes del HTTP. La temperatura no soportada
+se omite con un aviso explícito en el log (incluido el override manual). Un `429` con `insufficient_quota` (cuenta sin saldo) se reporta como error
 del proveedor no reintentable, distinto del rate limit. Estado: cubierto por tests con HTTP
 simulado; **aún no llamado en vivo** desde esta app.
 

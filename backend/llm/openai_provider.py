@@ -22,7 +22,7 @@ from backend.llm.catalog import get_model_info, get_provider_info
 from backend.llm.cost_tracker import cost_tracker
 from backend.llm.exceptions import (
     LLMAPIError, LLMConfigError, LLMConnectionError, LLMInvalidResponseError,
-    LLMRateLimitError, LLMTimeoutError,
+    LLMRateLimitError, LLMTimeoutError, LLMResponseError,
 )
 from backend.llm.retry import retry_llm
 from backend.utils.logger import get_logger
@@ -133,7 +133,6 @@ class OpenAIProvider(LLMProvider):
         if not isinstance(data, dict):
             raise LLMInvalidResponseError("openai: respuesta JSON inesperada (no es un objeto)")
 
-        content = self._extract_text(data)
         usage_raw = data.get("usage") or {}
         prompt_tokens = int(usage_raw.get("input_tokens", 0) or 0)
         completion_tokens = int(usage_raw.get("output_tokens", 0) or 0)
@@ -155,6 +154,30 @@ class OpenAIProvider(LLMProvider):
             self.provider_name, model_id, prompt_tokens, completion_tokens,
             latency_ms, usage.estimated_cost_usd,
         )
+        # El costo existe aunque la respuesta no pueda usarse como estrategia.
+        if data.get("status") == "incomplete":
+            details = data.get("incomplete_details") or {}
+            reason = details.get("reason") if isinstance(details, dict) else None
+            raise LLMResponseError(
+                f"openai: respuesta incompleta (status=incomplete, reason={reason}); "
+                "max_tokens incluye razonamiento, subi el limite si se agoto.",
+                usage=usage, reason="incomplete", provider=_PROVIDER,
+            )
+        if any(
+            isinstance(block, dict) and block.get("type") == "refusal"
+            for item in data.get("output") or [] if isinstance(item, dict)
+            for block in item.get("content") or []
+        ):
+            raise LLMResponseError(
+                "openai: respuesta rechazada por el proveedor (refusal).",
+                usage=usage, reason="refusal", provider=_PROVIDER,
+            )
+        try:
+            content = self._extract_text(data)
+        except LLMInvalidResponseError as exc:
+            raise LLMResponseError(
+                str(exc), usage=usage, reason="empty_output", provider=_PROVIDER,
+            ) from exc
         return LLMResponse(
             content=content,
             model=model_id,
@@ -196,6 +219,8 @@ class OpenAIProvider(LLMProvider):
         }
         if supports_temperature:
             body["temperature"] = req.temperature
+        else:
+            logger.warning("openai: temperature no soportada por %s; se omite.", model)
         if req.response_format == ResponseFormat.JSON:
             body["text"] = {"format": {"type": "json_object"}}
         return body

@@ -16,6 +16,8 @@ import pytest
 from backend.generator.llm_designer.iterator import (
     StrategyIterator,
     classify_llm_request_failure,
+    counts_toward_consecutive_failures,
+    next_consecutive_failures,
 )
 from backend.generator.llm_designer.models import DesignerConfig, IterationOutcome
 from backend.generator.models import LLMRunConfig
@@ -101,6 +103,10 @@ def _run_one_iteration(iterator: StrategyIterator) -> Any:
 )
 def test_classify_llm_request_failure(exc, outcome, transient):
     assert classify_llm_request_failure(exc) == (outcome, transient)
+    from backend.generator.llm_designer.models import IterationResult
+    result = IterationResult(iteration=1, outcome=outcome, transient_provider_error=transient)
+    assert counts_toward_consecutive_failures(result) is (not transient)
+    assert next_consecutive_failures(2, result) == (2 if transient else 3)
 
 
 def test_billing_error_is_recorded_as_provider_failure_not_parse():
