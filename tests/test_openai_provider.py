@@ -356,6 +356,86 @@ def test_transport_failures_map_to_timeout_and_connection_errors(raised, expecte
     assert excinfo.value.provider == "openai"
 
 
+# ── Confidencialidad de la credencial ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 429, 503])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_upstream_errors_cannot_echo_credentials(status, as_json, caplog):
+    def handler(request: httpx.Request) -> httpx.Response:
+        message = f"Incorrect API key provided: {_FAKE_KEY}. Authorization: Bearer {_FAKE_KEY}"
+        if as_json:
+            return httpx.Response(status, json={"error": {"message": message}})
+        return httpx.Response(status, text=message)
+
+    with caplog.at_level("DEBUG"):
+        with pytest.raises((LLMConfigError, LLMAPIError)) as excinfo:
+            _generate(_provider(handler))
+
+    assert _FAKE_KEY not in str(excinfo.value)
+    assert _FAKE_KEY not in caplog.text
+    assert "[REDACTED]" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.ProxyError],
+)
+def test_other_network_failures_are_retried_connection_errors(error_type):
+    from backend.generator.llm_designer.iterator import classify_llm_request_failure
+    from backend.generator.llm_designer.models import IterationOutcome
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise error_type(f"transport failed with Bearer {_FAKE_KEY}")
+
+    with pytest.raises(LLMConnectionError) as excinfo:
+        _generate(_provider(handler))
+
+    assert len(calls) == 3
+    assert excinfo.value.provider == "openai"
+    assert str(excinfo.value) == f"openai: error de conexion ({error_type.__name__})"
+    assert classify_llm_request_failure(excinfo.value) == (IterationOutcome.FAIL_PROVIDER, True)
+
+
+def test_raw_response_and_empty_output_error_cannot_preserve_echoed_credentials():
+    echoed = {**_OK_BODY, "diagnostics": {"authorization": f"Bearer {_FAKE_KEY}"}}
+    response = _generate(_provider(lambda request: httpx.Response(200, json=echoed)))
+
+    assert _FAKE_KEY not in json.dumps(response.raw_response)
+    assert response.raw_response["diagnostics"] == {"authorization": "Bearer [REDACTED]"}
+    assert response.content == "name: demo\n"
+
+    empty = {"status": f"failed {_FAKE_KEY}", "output": [], "usage": {}}
+    with pytest.raises(LLMInvalidResponseError) as excinfo:
+        _generate(_provider(lambda request: httpx.Response(200, json=empty)))
+    assert _FAKE_KEY not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("bad_key", ["sk-abc\ndef", "sk-abc def", " sk-abc", "sk-abc\t"])
+def test_key_with_whitespace_or_control_characters_is_rejected_without_echoing_it(bad_key):
+    with pytest.raises(LLMConfigError) as excinfo:
+        OpenAIProvider(api_key=bad_key)
+
+    assert str(excinfo.value) == (
+        "OPENAI_API_KEY tiene espacios o caracteres de control. "
+        "Revisa el valor en el archivo .env"
+    )
+
+
+def test_health_check_reports_no_credential_material():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"refused Bearer {_FAKE_KEY}")
+
+    result = asyncio.run(_provider(handler).health_check())
+
+    assert result["ok"] is False
+    assert result["detail"] == "ConnectError"
+    assert _FAKE_KEY not in json.dumps(result)
+
+
 def test_non_json_success_body_is_an_invalid_response():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="<html>gateway</html>")

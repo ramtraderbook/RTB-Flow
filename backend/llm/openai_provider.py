@@ -9,6 +9,7 @@ Las API keys nunca se loguean ni se incluyen en mensajes de error.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -30,6 +31,8 @@ logger = get_logger(__name__)
 
 _PROVIDER = "openai"
 _CHARS_PER_TOKEN = 4
+_REDACTED = "[REDACTED]"
+_BEARER_RE = re.compile(r"(?i)(bearer)\s+\S+")
 
 
 class OpenAIProvider(LLMProvider):
@@ -50,6 +53,14 @@ class OpenAIProvider(LLMProvider):
                 "OPENAI_API_KEY no configurada. "
                 "Agrega OPENAI_API_KEY=sk-... al archivo .env"
             )
+        # Una key pegada con espacios/saltos rompe el header HTTP y la libreria
+        # de transporte cita el valor ilegal en su error: se rechaza antes.
+        if any(ch.isspace() or not ch.isprintable() for ch in api_key):
+            raise LLMConfigError(
+                "OPENAI_API_KEY tiene espacios o caracteres de control. "
+                "Revisa el valor en el archivo .env"
+            )
+        self._api_key = api_key
         info = get_provider_info(_PROVIDER)
         self._catalog_info = info
         self.base_url = (base_url or info.base_url).rstrip("/")
@@ -104,17 +115,23 @@ class OpenAIProvider(LLMProvider):
             resp = await self._client.post(endpoint, json=body)
         except httpx.TimeoutException as exc:
             raise LLMTimeoutError(f"openai: timeout en {endpoint}", provider=_PROVIDER) from exc
-        except httpx.ConnectError as exc:
-            raise LLMConnectionError(f"openai: error de conexion: {exc}", provider=_PROVIDER) from exc
+        except httpx.RequestError as exc:
+            # Red, proxy o protocolo (ConnectError, ReadError, RemoteProtocolError...).
+            # Solo el tipo: el texto de la excepcion no es un limite de confidencialidad.
+            raise LLMConnectionError(
+                f"openai: error de conexion ({type(exc).__name__})", provider=_PROVIDER
+            ) from exc
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
         self._raise_for_status(resp)
         try:
-            data = resp.json()
+            data = self._redact_json(resp.json())
         except Exception as exc:
             raise LLMInvalidResponseError(
-                f"openai: respuesta no-JSON desde {endpoint}: {exc}"
+                f"openai: respuesta no-JSON desde {endpoint} ({type(exc).__name__})"
             ) from exc
+        if not isinstance(data, dict):
+            raise LLMInvalidResponseError("openai: respuesta JSON inesperada (no es un objeto)")
 
         content = self._extract_text(data)
         usage_raw = data.get("usage") or {}
@@ -208,6 +225,25 @@ class OpenAIProvider(LLMProvider):
 
     # ── Errores ───────────────────────────────────────────────────────────────
 
+    def _redact(self, text: Any) -> str:
+        """Quita la API key y cualquier ``Bearer <token>`` de texto ajeno.
+
+        Un proxy o el propio upstream pueden devolver la credencial en el cuerpo
+        del error; ese texto termina en excepciones, logs y la DB del Generator.
+        """
+        cleaned = _BEARER_RE.sub(rf"\1 {_REDACTED}", str(text))
+        return cleaned.replace(self._api_key, _REDACTED)
+
+    def _redact_json(self, value: Any) -> Any:
+        """Aplica ``_redact`` a todos los strings de una respuesta JSON."""
+        if isinstance(value, str):
+            return self._redact(value)
+        if isinstance(value, list):
+            return [self._redact_json(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self._redact_json(item) for key, item in value.items()}
+        return value
+
     def _raise_for_status(self, resp: httpx.Response) -> None:
         if resp.status_code < 400:
             return
@@ -221,6 +257,7 @@ class OpenAIProvider(LLMProvider):
                 msg = str(err)
         except Exception:
             msg = resp.text[:500]
+        msg = self._redact(msg)
 
         status = resp.status_code
         if status in (401, 403):
