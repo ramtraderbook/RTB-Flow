@@ -135,6 +135,31 @@ def test_factory_builds_openai_provider_with_its_own_key_and_default_model():
     assert provider.base_url == "https://api.openai.com/v1"
 
 
+@pytest.mark.parametrize(
+    "provider, expected",
+    [
+        # El default global es de otro provider: manda el default del catalogo.
+        ("openai", "gpt-6.1-sol"),
+        # El default global pertenece al provider: se respeta como antes.
+        ("anthropic", "claude-sonnet-4-5"),
+        ("opencode_zen", "claude-sonnet-4-5"),
+    ],
+)
+def test_global_default_model_only_applies_to_a_provider_that_offers_it(provider, expected):
+    settings = _settings(
+        anthropic_api_key="a", opencode_zen_api_key="z", openai_api_key=_FAKE_KEY,
+        llm_default_model="claude-sonnet-4-5",
+    )
+
+    assert factory._create_provider(provider, settings).default_model == expected
+
+    fake_config = SimpleNamespace(settings=settings)
+    with patch.dict(sys.modules, {"backend.config": fake_config}):
+        assert factory.get_provider(provider, force_new=True).default_model == expected
+        assert factory.get_provider(provider, model="gpt-6-luna" if provider == "openai" else "claude-opus-4-5",
+                                    force_new=True).default_model != expected
+
+
 def test_factory_openai_without_key_raises_config_error_naming_the_variable():
     with pytest.raises(LLMConfigError) as excinfo:
         factory._create_provider("openai", _settings())
