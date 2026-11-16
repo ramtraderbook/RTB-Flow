@@ -125,8 +125,45 @@ def _print_summary(rows: list[dict]) -> None:
     print(sep)
 
 
+def _disabled_strategies(names: list[str], strategies_dir: str) -> list[str]:
+    """Nombres pedidos cuyo YAML declara ``enabled: false``.
+
+    El motor salta una estrategia deshabilitada antes de evaluarla, asi que el
+    batch la reportaria como "0 trades". Un YAML ausente o ilegible no se juzga
+    aca: el evaluador ya lo maneja.
+    """
+    import yaml
+
+    root = Path(strategies_dir) if strategies_dir else (
+        Path(PROJECT_ROOT) / "backend" / "signals" / "strategies"
+    )
+    disabled: list[str] = []
+    for name in names:
+        # Mismas extensiones que acepta strategy_loader.load_strategies.
+        for extension in (".yaml", ".yml"):
+            try:
+                data = yaml.safe_load((root / f"{name}{extension}").read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                continue
+            if isinstance(data, dict) and data.get("enabled", True) is False:
+                disabled.append(name)
+                break
+    return disabled
+
+
 def main() -> None:
     args = _parse_args()
+
+    disabled = _disabled_strategies(args.strategy_list, args.strategies_dir)
+    if disabled:
+        print(
+            f"ERROR: {len(disabled)} requested strategy/ies have 'enabled: false' "
+            "and would be skipped by the engine (reported as 0 trades): "
+            f"{', '.join(disabled)}\n"
+            "  Set 'enabled: true' in the YAML, or remove them from --strategy-list.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     from backend_nautilus.backtest.nautilus_cache_evaluator import (
         batch_evaluate_from_nautilus_cache,

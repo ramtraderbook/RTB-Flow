@@ -680,6 +680,21 @@ def test_validate_candidate_config_rejects_invalid_base_pct():
     assert reason is not None and isinstance(reason, str) and reason.strip()
 
 
+def test_validate_candidate_config_rejects_disabled_candidate():
+    """enabled: false -> the engine would skip it and score it as zero-signal."""
+    disabled = _VALID_YAML.replace('direction: LONG', 'direction: LONG\nenabled: false')
+    assert _validate_candidate_config(disabled, "strat_disabled") == (
+        "strategy is disabled (enabled: false); the engine would skip it "
+        "and report zero signals"
+    )
+
+
+def test_validate_candidate_config_accepts_explicitly_enabled():
+    """enabled: true keeps passing, same as an omitted field."""
+    enabled = _VALID_YAML.replace('direction: LONG', 'direction: LONG\nenabled: true')
+    assert _validate_candidate_config(enabled, "strat_enabled") is None
+
+
 def test_validate_candidate_config_rejects_unparseable_yaml():
     """Empty/garbage YAML → labeled reason, never a crash."""
     assert _validate_candidate_config("", "strat_empty") is not None
