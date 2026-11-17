@@ -438,6 +438,27 @@ function LLMConfigSection() {
 
   return (
     <div>
+      <fieldset style={{ border: '1px solid #374151', borderRadius: 4, margin: '0 0 10px', padding: 8 }}>
+        <legend>Modo de ejecución LLM</legend>
+        <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
+        <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
+        <div style={{ color: '#9ca3af', lineHeight: 1.5 }}>Classic explora sin la identidad ni los gates del milestone; no constituye aprobación financiera. Los finalistas requieren Replay fresco.</div>
+        {llm.launch_lane === 'classic' && <div style={{ marginTop: 8 }}>
+          {([
+            ['exploration_progress_v1', 'Progreso exploratorio'],
+            ['memory_evidence_tiers_v1', 'Memoria por evidencia'],
+            ['hypothesis_planner_v1', 'Planificador de hipótesis'],
+            ['structured_strategy_draft_v1', 'Borrador estructurado'],
+            ['hypothesis_critic_v1', 'Crítico causal'],
+            ['research_record_v1', 'Registro de investigación'],
+            ['quality_dashboard_v1', 'Panel de calidad'],
+          ] as const).map(([key, label]) => <label key={key} style={S.checkRow}>
+            <input type="checkbox" style={S.checkBox} checked={llm.features?.[key] === true}
+              onChange={(e) => setLLMConfig({ features: { ...llm.features, [key]: e.target.checked } })} /> {label}
+          </label>)}
+          {llm.features?.hypothesis_planner_v1 && <div style={{ color: '#9ca3af' }}>Planificador: separate (una llamada adicional, incluida en el presupuesto).</div>}
+        </div>}
+      </fieldset>
       {/* Provider + Model */}
       <div style={S.section}>MODELO LLM</div>
       <div style={S.row}>

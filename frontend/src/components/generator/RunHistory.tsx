@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { useGeneratorStore } from '../../hooks/useGenerator'
+import { useState, useEffect, useRef } from 'react'
+import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 
 const S: Record<string, any> = {
   wrap: {
@@ -124,12 +124,14 @@ const TYPE_BADGE_META: Record<string, any> = {
   llm:     { bg: '#2d1f4a', color: '#a78bfa', label: 'LLM' },
   manual:  { bg: '#0a2a30', color: '#22d3ee', label: 'MANUAL' },
   auto:    { bg: '#1e3a5f', color: '#60a5fa', label: 'AUTO' },
+  unknown: { bg: '#1f2937', color: '#9ca3af', label: 'TIPO DESCONOCIDO' },
 }
 
-function getTypeMeta(runId: any) {
-  if (runId?.startsWith('llm_')) return TYPE_BADGE_META.llm
-  if (runId?.startsWith('gen_manual_')) return TYPE_BADGE_META.manual
-  return TYPE_BADGE_META.auto
+function getTypeMeta(run: any) {
+  if (run.run_type === 'llm') return TYPE_BADGE_META.llm
+  if (run.run_type === 'manual' || run.mode === 'manual') return TYPE_BADGE_META.manual
+  if (run.run_type === 'auto' || run.run_type === 'combinator') return TYPE_BADGE_META.auto
+  return TYPE_BADGE_META.unknown
 }
 
 function fmtDate(iso: any) {
@@ -148,11 +150,23 @@ function fmtElapsed(seconds: any) {
   return m > 0 ? `${m}m ${s}s` : `${s}s`
 }
 
+// Mismo contrato que loadStatus: sólo los estados terminales se muestran como
+// completados; los intermedios siguen en curso y cualquier otro valor se rechaza.
+const MILESTONE_STATUS: Record<string, string> = {
+  VALIDATED: 'completed',
+  COMPLETED_NO_VALIDATED_CANDIDATE: 'completed',
+  FAILED: 'error',
+  GENERATING: 'generating',
+  SHORTLISTED: 'generating',
+  VALIDATING: 'generating',
+}
+
 export default function RunHistory() {
   const { runHistory, llmHistory, selectedRunId, loadHistory, loadRun, deleteRun, selectLLMRun } = useGeneratorStore()
   const [open, setOpen] = useState(false)
   const [histTab, setHistTab] = useState('all')
   const [confirmDeleteId, setConfirmDeleteId] = useState(null)
+  const selection = useRef(0)
 
   useEffect(() => {
     loadHistory()
@@ -160,11 +174,36 @@ export default function RunHistory() {
 
   const rows = histTab === 'llm' ? (llmHistory || []) : (runHistory || [])
 
-  const handleLoad = (run) => {
-    if (run.run_id?.startsWith('llm_')) {
-      selectLLMRun(run.run_id)
+  const handleLoad = async (run) => {
+    const token = ++selection.current
+    const busy = () => ['started', 'generating', 'backtesting', 'paused', 'running'].includes(useGeneratorStore.getState().status)
+    const isLegacyRun = run.run_type === 'combinator' || run.run_type === 'auto' || run.run_type === 'manual'
+    if (busy()) {
+      // Como antes: ver resultados AUTO/MANUAL sin reemplazar la identidad del run activo.
+      if (isLegacyRun) { await loadRun(run.run_id); return }
+      useGeneratorStore.getState().showToast?.('Hay un run activo: esperá a que termine para abrir otro run LLM del historial.', 'info')
+      return
+    }
+    if (run.run_type === 'llm') {
+      try {
+        const res = await fetch(`/api/generator/llm/milestones/${encodeURIComponent(run.run_id)}`)
+        if (token !== selection.current || busy()) return
+        if (res.status === 404) { selectLLMRun(run.run_id); return }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const milestone = await res.json()
+        if (token !== selection.current || busy()) return
+        const status = MILESTONE_STATUS[milestone?.state as string]
+        if (!Array.isArray(milestone.shortlist) || typeof milestone.state !== 'string' || !status) throw new Error('respuesta inválida')
+        const rows = projectMilestoneResults(milestone.shortlist)
+        useGeneratorStore.setState({ runId: run.run_id, selectedRunId: run.run_id, runType: 'milestone', results: rows, allResults: rows, status, error: null })
+      } catch (err: any) {
+        if (token === selection.current) useGeneratorStore.setState({ error: `No se pudo verificar el tipo de run: ${err.message}` })
+      }
+    } else if (isLegacyRun) {
+      useGeneratorStore.setState({ runType: run.mode === 'manual' || run.run_type === 'manual' ? 'manual' : 'auto', runId: run.run_id })
+      await loadRun(run.run_id)
     } else {
-      loadRun(run.run_id)
+      useGeneratorStore.setState({ error: 'Tipo de run desconocido; no se puede seleccionar.' })
     }
   }
 
@@ -218,8 +257,8 @@ export default function RunHistory() {
           ) : (
             rows.map((run) => {
               const isSelected = run.run_id === selectedRunId
-              const typeMeta = getTypeMeta(run.run_id)
-              const isLLM = run.run_id?.startsWith('llm_')
+              const typeMeta = getTypeMeta(run)
+              const isLLM = run.run_type === 'llm'
               return (
                 <div
                   key={run.run_id}

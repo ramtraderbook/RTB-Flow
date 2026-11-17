@@ -105,6 +105,8 @@ export const DEFAULT_CONFIG = {
   shuffle: true,
   llm: {
     strategy_brief: '',
+    launch_lane: 'milestone',
+    features: {} as Record<string, boolean>,
     direction: 'LONG',
     trigger_timeframes: ['5m', '15m', '1h'],
     context_timeframes: ['4h', '1D'],
@@ -162,7 +164,12 @@ export type GeneratorConfig = typeof DEFAULT_CONFIG
 
 export function buildLLMRunBody(config: GeneratorConfig) {
   const llm = config.llm
+  const classic = llm.launch_lane === 'classic'
+  const featureNames = ['exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1',
+    'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1']
+  const selected = Object.fromEntries(featureNames.filter((name) => llm.features?.[name] === true).map((name) => [name, true]))
   return {
+    ...(classic && Object.keys(selected).length ? { generator_features: selected } : {}),
     strategy_brief: llm.strategy_brief,
     run_config: {
       direction: llm.direction,
@@ -189,6 +196,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
         : null,
     },
     designer: {
+      ...(classic && selected.hypothesis_planner_v1 ? { planner_mode: 'separate' } : {}),
       provider: llm.provider,
       model: llm.model || null,
       temperature: llm.temperature,
@@ -400,7 +408,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   syncProgress: (data) => {
     // The durable server DTO outranks a historical run-id naming convention.
     let runType = data.run_type || get().runType
-    if (!data.run_type && data.run_id) {
+    if (!data.run_type && data.run_id && data.run_id !== get().runId) {
       if (data.run_id.startsWith('llm_')) runType = 'llm'
       else if (data.run_id.startsWith('gen_manual_')) runType = 'manual'
       else if (data.run_id.startsWith('gen_')) runType = 'auto'
@@ -825,14 +833,15 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       if (failure) throw new Error(failure)
       set({ llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
       const body = buildLLMRunBody(config)
-      const res = await fetch(`${API}${LLM_MILESTONE_ENDPOINT}`, {
+      const isClassic = llm.launch_lane === 'classic'
+      const res = await fetch(`${API}${isClassic ? '/llm/runs' : LLM_MILESTONE_ENDPOINT}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      set({ runId: data.run_id, status: 'generating', runType: 'milestone' })
+      set({ runId: data.run_id, status: 'generating', runType: isClassic ? 'llm' : 'milestone' })
       try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) { /* ignore */ }
       get().showToast(`LLM run iniciado: ${data.run_id}`, 'info')
     } catch (err: any) {
