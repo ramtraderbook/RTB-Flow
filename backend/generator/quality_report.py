@@ -54,6 +54,7 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
     authority['VALIDATED'] = sum(r.get('result_class') == 'VALIDATED' for r in replay)
     authority['APPROVED'] = sum(r.get('result_class') == 'VALIDATED' and r.get('approval') == 'APPROVED' and r.get('yaml_binding') == 'VERIFIED' for r in replay)
     authority['REJECTED'] = sum(r.get('result_class') == 'VALIDATED' and r.get('approval') == 'REJECTED' and r.get('yaml_binding') == 'VERIFIED' for r in replay)
+    authority['BINDING_UNVERIFIED'] = sum(r.get('result_class') == 'VALIDATED' and r.get('yaml_binding') != 'VERIFIED' for r in replay)
     return _safe({
         'schema_version': 1,
         'funnel': {

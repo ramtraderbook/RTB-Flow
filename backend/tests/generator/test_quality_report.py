@@ -23,6 +23,7 @@ def test_full_report_and_financial_exclusion():
     assert report['authority']['VALIDATED'] == 2
     assert report['authority']['SCREENING'] == 2
     assert report['authority']['APPROVED'] == 1
+    assert report['authority']['BINDING_UNVERIFIED'] == 1
     def scan(value):
         if isinstance(value, dict):
             for key, item in value.items():
@@ -33,6 +34,21 @@ def test_full_report_and_financial_exclusion():
                 scan(item)
     scan(report)
     assert render_quality_markdown(report) == render_quality_markdown(report)
+
+
+def test_replay_authority_distinguishes_rejection_and_unverified_bindings():
+    replay = [
+        {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'yaml_binding': 'VERIFIED'},
+        {'result_class': 'VALIDATED', 'approval': 'REJECTED', 'yaml_binding': 'VERIFIED'},
+        {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'yaml_binding': 'MISMATCH'},
+        {'result_class': 'VALIDATED', 'approval': 'REJECTED'},
+        {'result_class': 'UNKNOWN', 'yaml_binding': 'MISMATCH'},
+    ]
+    authority = build_quality_report({}, [], [{'fresh_replay': r} for r in replay])['authority']
+    assert authority['VALIDATED'] == 4
+    assert authority['APPROVED'] == 1
+    assert authority['REJECTED'] == 1
+    assert authority['BINDING_UNVERIFIED'] == 2
 
 
 def test_cost_percentiles_and_excluded_failures():
