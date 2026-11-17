@@ -62,7 +62,7 @@ describe('shortlist actions', () => {
     fireEvent.click(await screen.findByRole('button', { name: /guardar estrategia/i }))
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/generator/strategies/42/save', { method: 'POST' }))
     await waitFor(() => expect(useGeneratorStore.getState().toast?.msg).toContain('strategy.yaml'))
-    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk'))).toHaveLength(2)
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk') && !String(url).endsWith('/research'))).toHaveLength(2)
     expect(screen.getByText('Riesgo de búsqueda: sin evidencia disponible.')).toBeInTheDocument()
   })
 
@@ -77,7 +77,7 @@ describe('shortlist actions', () => {
     fireEvent.click(screen.getByRole('button', { name: /detalle.*Alpha/i }))
     expect(await screen.findByText('RECHAZADA · Replay completo')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /guardar/i })).toBeDisabled()
-    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk'))).toHaveLength(1)
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk') && !String(url).endsWith('/research'))).toHaveLength(1)
     expect(screen.getByText('Riesgo de búsqueda: sin evidencia disponible.')).toBeInTheDocument()
     view.unmount()
     unavailable = true
@@ -85,6 +85,6 @@ describe('shortlist actions', () => {
     fireEvent.click(screen.getByRole('button', { name: /detalle.*Alpha/i }))
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/no.*disponible/i))
     expect(screen.queryByRole('button', { name: /validar con replay/i })).not.toBeInTheDocument()
-    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk'))).toHaveLength(2)
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => !String(url).endsWith('/search-risk') && !String(url).endsWith('/research'))).toHaveLength(2)
   })
 })
