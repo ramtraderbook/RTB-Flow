@@ -35,6 +35,11 @@ def _stats(rows, key):
             'p90': values[math.ceil(len(values) * .9) - 1]}
 
 
+def _parsed(row):
+    outcome = row.get('outcome')
+    return outcome in ('pass', 'fail_fitness', 'fail_backtest', 'duplicate') or (outcome == 'fail_validate' and row.get('rejection_layer') not in ('parse', 'provider', 'hypothesis_planner', 'schema'))
+
+
 def build_quality_report(run: dict, iterations: list[dict], research_records: list[dict]) -> dict:
     audits = [_object(row.get('llm_audit_json')) for row in iterations]
     drafts = [_object(a.get('structured_draft')) for a in audits]
@@ -49,7 +54,17 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
         fingerprint = _object(record.get('research')).get('thesis_fingerprint')
         if isinstance(fingerprint, str) and fingerprint and fingerprint != 'UNKNOWN':
             fingerprints.add(fingerprint)
-    applicable_rows = [r for r in iterations if r.get('outcome') not in ('fail_parse', 'fail_provider')]
+    applicable_rows = [r for r, a, d in zip(iterations, audits, drafts) if _parsed(r) and ('structured_draft' not in a or _object(d.get('metrics')).get('schema_success') is True)]
+    designer = _object(_object(run.get('config') or run.get('config_json')).get('designer'))
+    attribution = {'run_id': run.get('run_id')}
+    for key in ('provider', 'model'):
+        value = run.get(key) or designer.get(key)
+        if isinstance(value, str) and value:
+            attribution[key] = value
+    critic_applicable = any(isinstance(a.get('critic_issues'), list) for a in audits)
+    def unavailable(a):
+        issues = a.get('critic_issues')
+        return isinstance(issues, list) and any(isinstance(i, dict) and i.get('code') == 'critic_unavailable' for i in issues)
     authority = {name: sum(s.get('result_class') == name for s in screening) for name in ('SCREENING', 'UNKNOWN')}
     authority['VALIDATED'] = sum(r.get('result_class') == 'VALIDATED' for r in replay)
     authority['APPROVED'] = sum(r.get('result_class') == 'VALIDATED' and r.get('approval') == 'APPROVED' and r.get('yaml_binding') == 'VERIFIED' for r in replay)
@@ -57,17 +72,19 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
     authority['BINDING_UNVERIFIED'] = sum(r.get('result_class') == 'VALIDATED' and r.get('yaml_binding') != 'VERIFIED' for r in replay)
     return _safe({
         'schema_version': 1,
+        **attribution,
         'funnel': {
             'planned': sum(isinstance(a.get('hypothesis_card'), dict) for a in audits) if any('hypothesis_card' in a for a in audits) else 'not_applicable',
-            'parsed': sum(r.get('outcome') != 'fail_parse' for r in iterations),
+            'parsed': sum(_parsed(r) for r in iterations),
             'schema_ok': sum(_object(d.get('metrics')).get('schema_success') is True for d in drafts) if any('structured_draft' in a for a in audits) else 'not_applicable',
-            'semantic_ok': sum((_object(d.get('metrics')).get('semantic_success') is True) if 'structured_draft' in a else r.get('outcome') not in ('fail_parse', 'fail_validate', 'fail_provider') for r, a, d in zip(iterations, audits, drafts)),
-            'critic_ok': sum(isinstance(a.get('critic_issues'), list) and not any(isinstance(i, dict) and i.get('severity') == 'error' for i in a['critic_issues']) for a in audits) if any('critic_issues' in a for a in audits) else 'not_applicable',
-            'cribado_eligible': sum(s.get('eligibility') == 'candidate' for s in screening) if any('eligibility' in s for s in screening) else 'not_applicable',
-            'replay_observed': sum(r.get('result_class') == 'VALIDATED' for r in replay) if any('result_class' in r for r in replay) else 'not_applicable',
+            'semantic_ok': sum((_object(d.get('metrics')).get('semantic_success') is True) if 'structured_draft' in a else _parsed(r) for r, a, d in zip(iterations, audits, drafts)),
+            'critic_ok': sum(isinstance(a.get('critic_issues'), list) and not unavailable(a) and not any(isinstance(i, dict) and i.get('severity') == 'error' for i in a['critic_issues']) for a in audits) if critic_applicable else 'not_applicable',
+            'critic_unavailable': sum(unavailable(a) for a in audits) if critic_applicable else 'not_applicable',
+            'cribado_eligible': sum(s.get('eligibility') == 'candidate' for s in screening) if any(s.get('eligibility') not in (None, '', 'unknown') for s in screening) else 'not_applicable',
+            'replay_observed': sum(r.get('result_class') == 'VALIDATED' for r in replay) if any(r.get('result_class') not in (None, '', 'UNKNOWN') for r in replay) else 'not_applicable',
         },
         'rejections': build_rejection_funnel(iterations),
-        'cost_latency': {key: _stats(applicable_rows, key) for key in ('cost_usd', 'latency_ms')},
+        'cost_latency': {'per_parsed_candidate': {key: _stats(applicable_rows, key) for key in ('cost_usd', 'latency_ms')}},
         'diversity': {'distinct_thesis_fingerprints': len(fingerprints), 'exact_duplicates': sum(r.get('outcome') == 'duplicate' for r in iterations)},
         'authority': authority,
     })

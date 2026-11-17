@@ -8,7 +8,7 @@ from backend.generator.rejection_funnel import build_rejection_funnel
 def test_historical_and_invalid_audits():
     rows = [{'outcome': 'pass', 'llm_audit_json': ''}, {'outcome': 'fail_parse', 'llm_audit_json': '{'}]
     report = build_quality_report({}, rows, [])
-    assert report['funnel'] == {'planned': 'not_applicable', 'parsed': 1, 'schema_ok': 'not_applicable', 'semantic_ok': 1, 'critic_ok': 'not_applicable', 'cribado_eligible': 'not_applicable', 'replay_observed': 'not_applicable'}
+    assert report['funnel'] == {'planned': 'not_applicable', 'parsed': 1, 'schema_ok': 'not_applicable', 'semantic_ok': 1, 'critic_ok': 'not_applicable', 'critic_unavailable': 'not_applicable', 'cribado_eligible': 'not_applicable', 'replay_observed': 'not_applicable'}
     assert report['rejections'] == build_rejection_funnel(rows)
 
 
@@ -18,7 +18,7 @@ def test_full_report_and_financial_exclusion():
     records = [{'research': {'thesis_fingerprint': 'b'}, 'screening': {'result_class': 'SCREENING', 'eligibility': 'candidate'}, 'fresh_replay': {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'yaml_binding': 'VERIFIED', 'net_profit': 3, 'profit_factor': 2}}, {'screening': {'result_class': 'SCREENING', 'eligibility': 'rejected'}, 'fresh_replay': {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'yaml_binding': 'MISMATCH'}}]
     report = build_quality_report({'net_profit': 1}, rows, records)
     assert report['schema_version'] == 1
-    assert report['funnel'] == {'planned': 1, 'parsed': 2, 'schema_ok': 1, 'semantic_ok': 1, 'critic_ok': 1, 'cribado_eligible': 1, 'replay_observed': 2}
+    assert report['funnel'] == {'planned': 1, 'parsed': 2, 'schema_ok': 1, 'semantic_ok': 1, 'critic_ok': 1, 'critic_unavailable': 0, 'cribado_eligible': 1, 'replay_observed': 2}
     assert report['diversity'] == {'distinct_thesis_fingerprints': 2, 'exact_duplicates': 1}
     assert report['authority']['VALIDATED'] == 2
     assert report['authority']['SCREENING'] == 2
@@ -55,9 +55,27 @@ def test_cost_percentiles_and_excluded_failures():
     rows = [{'outcome': 'pass', 'cost_usd': n, 'latency_ms': n * 10} for n in range(1, 11)]
     rows += [{'outcome': 'fail_parse', 'cost_usd': 999, 'latency_ms': 999}, {'outcome': 'fail_provider', 'cost_usd': 999, 'latency_ms': 999}]
     report = build_quality_report({}, rows, [])
-    assert report['cost_latency']['cost_usd'] == {'mean': 5.5, 'p50': 5, 'p90': 9}
-    assert report['cost_latency']['latency_ms'] == {'mean': 55, 'p50': 50, 'p90': 90}
-    assert build_quality_report({}, [], [])['cost_latency']['cost_usd'] == {'mean': None, 'p50': None, 'p90': None}
+    assert report['cost_latency']['per_parsed_candidate']['cost_usd'] == {'mean': 5.5, 'p50': 5, 'p90': 9}
+    assert report['cost_latency']['per_parsed_candidate']['latency_ms'] == {'mean': 55, 'p50': 50, 'p90': 90}
+    assert build_quality_report({}, [], [])['cost_latency']['per_parsed_candidate']['cost_usd'] == {'mean': None, 'p50': None, 'p90': None}
+
+
+def test_evidence_boundaries_and_attribution():
+    rows = [{'outcome': outcome, 'cost_usd': 100, 'latency_ms': 100} for outcome in ('fail_provider', 'prompting', 'skipped', None)]
+    rows += [{'outcome': 'fail_validate', 'rejection_layer': layer, 'cost_usd': 100} for layer in ('parse', 'provider', 'hypothesis_planner', 'schema')]
+    rows += [{'outcome': 'fail_validate', 'rejection_layer': 'semantic', 'cost_usd': 2, 'latency_ms': 20},
+             {'outcome': 'pass', 'cost_usd': 4, 'latency_ms': 40, 'llm_audit_json': json.dumps({'structured_draft': {'metrics': {'schema_success': False}}, 'critic_issues': [{'code': 'critic_unavailable', 'severity': 'warning'}]})},
+             {'outcome': 'pass', 'cost_usd': 6, 'latency_ms': 60, 'llm_audit_json': json.dumps({'structured_draft': {'metrics': {'schema_success': True}}, 'critic_issues': []})}]
+    records = [{'screening': {'eligibility': 'unknown'}, 'fresh_replay': {'result_class': 'UNKNOWN'}}]
+    report = build_quality_report({'run_id': 'run1', 'provider': 'p', 'model': 'm', 'secret': 'hidden'}, rows, records)
+    assert (report['run_id'], report['provider'], report['model']) == ('run1', 'p', 'm')
+    assert 'secret' not in report
+    assert report['funnel']['parsed'] == 3
+    assert report['funnel']['semantic_ok'] == 1
+    assert report['funnel']['critic_ok'] == 1
+    assert report['funnel']['critic_unavailable'] == 1
+    assert report['funnel']['cribado_eligible'] == report['funnel']['replay_observed'] == 'not_applicable'
+    assert report['cost_latency']['per_parsed_candidate']['cost_usd'] == {'mean': 4, 'p50': 2, 'p90': 6}
 
 
 @pytest.mark.asyncio
