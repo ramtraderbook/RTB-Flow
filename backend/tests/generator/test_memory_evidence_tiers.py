@@ -13,7 +13,8 @@ def entry(name, pf, result_class=None):
             'validated_at': '2026-01-01', 'geometry': {'sl_pct': 1, 'max_hold_seconds': 60},
             'validation': {'pf': pf, 'win_rate': 50, 'total_trades': 30,
                            'period_from': '2026-01-01', 'period_to': '2026-01-10',
-                           'backtest_mode': 'precise'},
+                           'backtest_mode': 'precise',
+                           **({'replay_receipt_ref': 'test-receipt'} if result_class == 'VALIDATED' else {})},
             **({'result_class': result_class} if result_class else {})}
 
 
@@ -146,3 +147,38 @@ def test_tiered_nearmiss_writer_records_authority(tmp_path):
         fitness_score=0, metrics={}, geometry={}, saved_at='2026-01-01', run_id='r', backtest_mode='precise'))
     saved = yaml.safe_load(path.read_text(encoding='utf-8'))['entries'][0]
     assert (saved['origin'], saved['result_class'], saved['saved_at']) == ('generator_llm', 'SCREENING', '2026-01-01')
+
+
+def test_exploration_sorted_by_date_then_name_and_limited(tmp_path):
+    path = tmp_path / 'winners.yaml'
+    a, b, c = entry('alpha', 2, 'SCREENING'), entry('beta', 2, 'SCREENING'), entry('zeta', 2, 'SCREENING')
+    a['validated_at'] = '2025-01-01T00:00:00Z'
+    b['validated_at'] = c['validated_at'] = '2026-01-01T00:00:00Z'
+    write_entries(path, [a, c, b])
+    selected = MemoryReader(path).recent_winners(evidence_tier='EXPLORATION', top_n=2)
+    assert [x['strategy_name'] for x in selected] == ['beta', 'zeta']
+
+
+def test_unbound_validated_is_unknown_and_not_replay(tmp_path):
+    path = tmp_path / 'winners.yaml'
+    unbound, bound = entry('unbound', 2, 'VALIDATED'), entry('bound', 3, 'VALIDATED')
+    del unbound['validation']['replay_receipt_ref']
+    bound['validation']['replay_receipt_ref'] = 'receipt-123'
+    write_entries(path, [unbound, bound])
+    reader = MemoryReader(path)
+    replay = reader.recent_winners(evidence_tier='REPLAY_CONFIRMED')
+    explore = reader.recent_winners(evidence_tier='EXPLORATION')
+    assert [e['strategy_name'] for e in replay] == ['bound']
+    assert [e['strategy_name'] for e in explore] == ['unbound']
+    assert '[UNKNOWN]' in reader.render_for_prompt(explore, evidence_tier='EXPLORATION')
+    assert 'unbound' not in reader.render_for_prompt([unbound], evidence_tier='REPLAY_CONFIRMED')
+
+
+@pytest.mark.parametrize('bad', [None, 'bad', '1.5'])
+def test_tiered_analyzer_ignores_invalid_pf(tmp_path, bad):
+    path = tmp_path / 'winners.yaml'
+    a, b = entry('a', bad, 'VALIDATED'), entry('b', 2, 'VALIDATED')
+    a['validation']['replay_receipt_ref'] = b['validation']['replay_receipt_ref'] = 'receipt'
+    write_entries(path, [a, b])
+    lessons = MemoryAnalyzer(path, tmp_path / 'near.yaml').compute_lessons(evidence_tiers=True)
+    assert lessons['archetypes'][0]['avg_pf'] == 2

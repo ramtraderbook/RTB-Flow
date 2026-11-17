@@ -32,6 +32,8 @@ En `POST /api/generator/llm/runs`, el campo opcional de nivel superior `generato
 {"strategy_brief":"Scalp order flow", "generator_features":{"exploration_progress_v1":true,"memory_evidence_tiers_v1":true}}
 ```
 
+Con tiers ON, `validation.replay_receipt_ref` es la referencia no vacía que liga una entrada a un recibo de Replay; `VALIDATED` sin ella se trata como `UNKNOWN`. La presencia de la referencia no verifica por sí sola el recibo ni concede robustez. Las pistas exploratorias se ordenan por fecha descendente y nombre, sin ranking financiero. Un rechazo explícito del gate de actividad consume paciencia exploratoria; un prefiltro financiero aproximado, evidencia ambigua o `gate_unavailable` permanece `unknown`.
+
 Ambas flags default `false`; ausencia conserva el comportamiento anterior. `exploration_progress_v1` usa novedad de tesis, señales y cobertura para paciencia/temperatura; evidencia desconocida y errores técnicos no alteran el contador. `memory_evidence_tiers_v1` separa pistas SCREENING/UNKNOWN de candidatas Replay VALIDATED y excluye métricas financieras aproximadas de las pistas. No habilita Campaigns. La configuración se persiste en `designer` y el worker la reconstruye; no integra `BacktestConfig` ni la clave de cache. Las otras seis flags reservadas siguen OFF por defecto y aún no implementan las fases futuras.
 
 ## Benchmark sintético offline (M5a)

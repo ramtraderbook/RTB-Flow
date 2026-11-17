@@ -86,6 +86,14 @@ async def test_old_persisted_designer_config_defaults_off(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('flags', [None, [], {'unknown_flag': True}, {'exploration_progress_v1': 1}])
+async def test_malformed_persisted_features_fall_back_with_warning(monkeypatch, caplog, flags):
+    cfg = await reconstructed(json.dumps({'use_nautilus': True, 'designer': {'features': flags}}), monkeypatch)
+    assert cfg.features == GeneratorFeatures()
+    assert 'features' in caplog.text.lower()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('flags', 'key'), [({'not_a_flag': True}, 'not_a_flag'),
                                             ({'exploration_progress_v1': 1}, 'exploration_progress_v1'),
                                             ({'memory_evidence_tiers_v1': 'true'}, 'memory_evidence_tiers_v1')])

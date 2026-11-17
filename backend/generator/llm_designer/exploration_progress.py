@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Collection
 
 import yaml
@@ -25,7 +26,7 @@ class ExplorationProgress:
 
     @classmethod
     def from_iteration(cls, result: IterationResult, seen_fingerprints: Collection[str]) -> "ExplorationProgress":
-        outcome = result.outcome.value if isinstance(result.outcome, IterationOutcome) else str(result.outcome)
+        outcome = result.outcome.value if isinstance(result.outcome, Enum) else str(result.outcome)
         if result.transient_provider_error:
             outcome = IterationOutcome.FAIL_PROVIDER.value
         technical = outcome in {
@@ -49,12 +50,24 @@ class ExplorationProgress:
         count = count if type(count) is int and count >= 0 else None
         clean = evidence.get('eval_clean') is True
         eligible = evidence.get('eligible') is True and clean
+        activity = evidence.get('activity_gate')
+        # The fixed projection has no gate field; preserve the non-financial
+        # rejection as an explicit outcome. Unavailable/ambiguous stays unknown.
+        if (outcome in (IterationOutcome.PASS.value, IterationOutcome.FAIL_FITNESS.value)
+                and clean and coverage is not None and count is not None and count > 0
+                and evidence.get('eligible') is False and isinstance(activity, dict)
+                and activity.get('verdict') == 'rejected' and activity.get('failed_tier') == 'activity'
+                and activity.get('rule') not in (None, 'gate_unavailable')
+                and activity.get('coverage_unavailable') is not True):
+            outcome = 'activity_rejected'
         return cls(1, outcome, valid_yaml, semantic_valid, eligible,
                    coverage is not None and clean, coverage, count, fingerprint,
                    fingerprint not in seen_fingerprints if fingerprint is not None else None)
 
     def progress_event(self) -> str:
-        if self.outcome in {IterationOutcome.FAIL_PARSE.value, IterationOutcome.FAIL_VALIDATE.value}:
+        if self.outcome == 'duplicate':
+            return 'same_hypothesis'
+        if self.outcome in {IterationOutcome.FAIL_PARSE.value, IterationOutcome.FAIL_VALIDATE.value, 'activity_rejected'}:
             return 'rejected'
         if self.outcome not in {IterationOutcome.PASS.value, IterationOutcome.FAIL_FITNESS.value}:
             return 'unknown'

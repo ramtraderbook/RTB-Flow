@@ -15,6 +15,7 @@ Anti-overfit por diseño:
 from __future__ import annotations
 
 import logging
+import math
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -129,7 +130,15 @@ class MemoryAnalyzer:
             from backend.generator.memory.reader import result_class
             winners = [e for e in winners if result_class(e) != "CAMPAIGN_EVIDENCE"]
             near_misses = [e for e in near_misses if result_class(e) != "CAMPAIGN_EVIDENCE"]
-            replay = [e for e in winners if result_class(e) == "VALIDATED"]
+            replay = []
+            for entry in winners:
+                if result_class(entry) != 'VALIDATED':
+                    continue
+                validation = dict(entry.get('validation') or {})
+                pf = validation.get('pf')
+                if isinstance(pf, bool) or not isinstance(pf, (int, float)) or not math.isfinite(pf):
+                    validation['pf'] = 0
+                replay.append({**entry, 'validation': validation})
             # Compute frequencies from all evidence, but PF solely from Replay.
             semantic_entries = [{**e, 'validation': {}} for e in winners]
             archetypes = self._analyze_archetypes(semantic_entries)

@@ -202,6 +202,15 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
                 "config_json ilegible para run %s — usando defaults (use_nautilus=True)", run_id
             )
 
+        try:
+            feature_payload = designer_payload.get('features', {})
+            if not isinstance(feature_payload, dict):
+                raise ValueError('features must be a mapping')
+            features = GeneratorFeatures.from_mapping(feature_payload)
+        except ValueError as exc:
+            logger.warning('Invalid persisted features for run %s; defaults OFF: %s', run_id, exc)
+            features = GeneratorFeatures()
+
         designer_config = DesignerConfig(
             provider=designer_payload.get("provider", "anthropic"),
             model=designer_payload.get("model"),
@@ -217,7 +226,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             dry_run=bool(designer_payload.get("dry_run", False)),
             context_window_budget=float(designer_payload.get("context_window_budget", 0.85)),
             max_context_turns=int(designer_payload.get("max_context_turns", 20)),
-            features=GeneratorFeatures.from_mapping(designer_payload.get("features", {})),
+            features=features,
         )
 
         # 5. Construir GeneratorStorage apuntando al mismo DB

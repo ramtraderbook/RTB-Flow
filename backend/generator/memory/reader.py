@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any
 
 import yaml
@@ -16,7 +17,10 @@ logger = logging.getLogger(__name__)
 def result_class(entry: dict) -> str:
     """Preserve explicit authority; unclassified legacy entries remain unknown."""
     value = entry.get("result_class") or (entry.get("validation") or {}).get("result_class")
-    if value in ("SCREENING", "VALIDATED", "CAMPAIGN_EVIDENCE"):
+    if value == 'VALIDATED':
+        ref = (entry.get('validation') or {}).get('replay_receipt_ref')
+        return 'VALIDATED' if isinstance(ref, str) and ref.strip() else 'UNKNOWN'
+    if value in ("SCREENING", "CAMPAIGN_EVIDENCE"):
         return value
     return "UNKNOWN"
 
@@ -86,6 +90,16 @@ class MemoryReader:
                         and (not direction or e.get("direction") == direction)
                         and (not archetype or e.get("archetype") in (None, archetype))]
             selected.sort(key=lambda e: (str(e.get("strategy_name") or ""), str(e.get("id") or "")))
+            if evidence_tier == 'EXPLORATION':
+                def date_key(e: dict) -> float:
+                    try:
+                        date = datetime.fromisoformat(str(e.get('validated_at') or e.get('saved_at') or '').replace('Z', '+00:00'))
+                        if date.tzinfo is None:
+                            date = date.replace(tzinfo=timezone.utc)
+                        return date.timestamp()
+                    except (ValueError, OverflowError, OSError):
+                        return float('-inf')
+                selected.sort(key=date_key, reverse=True)
             if dedupe:
                 seen = set()
                 unique = []

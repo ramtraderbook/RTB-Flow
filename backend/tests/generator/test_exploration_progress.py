@@ -37,6 +37,10 @@ def test_fields_and_frozen():
     (result(evidence={**EVIDENCE, 'entry_signal_count': float('nan')}), set(), 'unknown'),
     (result(), {thesis_fingerprint(YAML)}, 'same_hypothesis'),
     (result(), set(), 'exploration_progress'),
+    (result(outcome=__import__('backend.generator.llm_designer.iterator', fromlist=['_DuplicateOutcome'])._DuplicateOutcome.DUPLICATE), set(), 'same_hypothesis'),
+    (result(evidence={**EVIDENCE, 'eligible': False, 'activity_gate': {'verdict': 'rejected', 'failed_tier': 'activity', 'rule': 'min_trades'}}), set(), 'rejected'),
+    (result(evidence={**EVIDENCE, 'eligible': False, 'activity_gate': {'verdict': 'candidate'}, 'financial_prefilter': {'verdict': 'rejected', 'approximate': True}}), set(), 'unknown'),
+    (result(evidence={**EVIDENCE, 'eligible': False, 'activity_gate': {'verdict': 'rejected', 'failed_tier': 'activity', 'rule': 'gate_unavailable', 'coverage_unavailable': True}}), set(), 'unknown'),
 ])
 def test_progress_classification(item, seen, event):
     assert ExplorationProgress.from_iteration(item, seen).progress_event() == event

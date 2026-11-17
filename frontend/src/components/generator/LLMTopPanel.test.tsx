@@ -15,6 +15,10 @@ const candidate = { strategy_id: 42, strategy_name: 'Alpha', rank: 1 }
 const detail = { id: 42, run_id: 'original-run', strategy_name: 'Alpha', yaml_content: 'name: Alpha', metrics: { profit_factor: 1.25 }, equity_curve_json: [], exit_reasons_json: {} }
 
 describe('shortlist actions', () => {
+  it('labels an empty shortlist as Cribado candidates', () => {
+    render(<LLMTopPanel topResults={[]} />)
+    expect(screen.getByText('Sin candidatas de Cribado aún.')).toBeInTheDocument()
+  })
   beforeEach(() => {
     resetReplayValidations()
     useGeneratorStore.setState({ runType: 'milestone', toast: null })

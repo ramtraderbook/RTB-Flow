@@ -4,7 +4,7 @@ import { formatNumber } from '../../utils/format'
 // early: true = terminó ANTES de MAX_ITERATIONS por razón interna del loop
 
 const STOP_REASON_META: Record<string, any> = {
-  target_reached:   { color: '#22c55e', label: 'Target alcanzado',           icon: '✓', early: false, hint: 'El run alcanzó las estrategias aprobadas requeridas.' },
+  target_reached:   { color: '#22c55e', label: 'Candidatas de Cribado alcanzadas', icon: '✓', early: false, hint: 'El run alcanzó las candidatas de Cribado requeridas.' },
   max_iterations:   { color: '#3b82f6', label: 'Completado',                 icon: '✓', early: false, hint: 'El run completó todas las iteraciones configuradas.' },
   budget_exceeded:  { color: '#fbbf24', label: 'Budget agotado',             icon: '⚠', early: true,  hint: 'El run se detuvo porque superó el presupuesto USD configurado.' },
   max_failures:     { color: '#f87171', label: 'Fallos consecutivos',        icon: '✕', early: true,  hint: 'El run se detuvo porque acumuló demasiados fallos seguidos (max_failures).' },

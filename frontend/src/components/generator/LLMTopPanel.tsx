@@ -86,7 +86,7 @@ export default function LLMTopPanel({ topResults, onSelectIteration }: { topResu
   if (!topResults || topResults.length === 0) {
     return (
       <div style={S.wrap}>
-        <div style={S.emptyMsg}>Sin iteraciones aprobadas aun.</div>
+        <div style={S.emptyMsg}>Sin candidatas de Cribado aún.</div>
       </div>
     )
   }

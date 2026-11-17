@@ -235,7 +235,7 @@ export default function RunHistory() {
                     <div style={S.meta}>
                       {fmtDate(run.created_at)} &nbsp;|&nbsp;
                       {isLLM
-                        ? `${run.iters_passed ?? 0}/${run.iters_total ?? 0} aprobadas`
+                        ? `${run.iters_passed ?? 0}/${run.iters_total ?? 0} candidatas de Cribado`
                         : `Modo: ${run.mode?.toUpperCase()} | ${run.total_passed ?? 0}/${run.total_tested ?? 0} pasaron`
                       } &nbsp;|&nbsp;
                       {fmtElapsed(run.elapsed_seconds)}
