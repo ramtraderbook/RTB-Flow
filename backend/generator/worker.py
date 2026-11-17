@@ -227,6 +227,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             context_window_budget=float(designer_payload.get("context_window_budget", 0.85)),
             max_context_turns=int(designer_payload.get("max_context_turns", 20)),
             features=features,
+            planner_mode=designer_payload.get("planner_mode", "off"),
         )
 
         # 5. Construir GeneratorStorage apuntando al mismo DB

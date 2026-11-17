@@ -450,6 +450,7 @@ class LLMDesignerConfigBody(_StrictLLMBody):
     dry_run: bool = False
     context_window_budget: float = 0.85
     max_context_turns: int = 6
+    planner_mode: Literal["off", "separate"] = "off"
 
 
 class LLMRunBody(_StrictLLMBody):
@@ -663,6 +664,7 @@ def _build_designer_config(body: LLMRunBody):
         context_window_budget=d.context_window_budget,
         max_context_turns=d.max_context_turns,
         features=GeneratorFeatures.from_mapping(getattr(body, 'generator_features', None) or {}),
+        planner_mode=d.planner_mode,
     )
 
 
@@ -2850,6 +2852,8 @@ async def _start_llm_run_locked(
             "context_window_budget": designer_config.context_window_budget,
             "max_context_turns": designer_config.max_context_turns,
         }
+        if 'planner_mode' in body.designer.model_fields_set:
+            designer_dict['planner_mode'] = designer_config.planner_mode
         if getattr(body, 'generator_features', None) is not None:
             from dataclasses import asdict
             designer_dict['features'] = asdict(designer_config.features)
@@ -2916,8 +2920,8 @@ async def _start_llm_run_locked(
                     "use_nautilus": body.use_nautilus,
                 })
             except Exception as exc:
-                if getattr(body, 'generator_features', None) is not None:
-                    raise HTTPException(status_code=500, detail="No se pudieron persistir generator_features") from exc
+                if getattr(body, 'generator_features', None) is not None or 'planner_mode' in body.designer.model_fields_set:
+                    raise HTTPException(status_code=500, detail="No se pudieron persistir generator_features o planner_mode") from exc
                 logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
     except StrategyIntentConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))

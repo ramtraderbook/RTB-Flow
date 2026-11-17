@@ -145,6 +145,11 @@ class DesignerConfig:
     """
 
     features: GeneratorFeatures = field(default_factory=GeneratorFeatures)
+    planner_mode: str = "off"
+
+    def __post_init__(self) -> None:
+        if self.planner_mode not in ("off", "separate"):
+            raise ValueError("planner_mode must be 'off' or 'separate'; 'embedded' is deferred")
 
 
 # ─── IterationResult ──────────────────────────────────────────────────────────

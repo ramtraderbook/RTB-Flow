@@ -26,6 +26,8 @@ En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `p
 
 ### Flags opcionales de Generator
 
+**M2 en desarrollo:** `designer.planner_mode` acepta `off` (default) o `separate`; `embedded` está diferido a M3. El cableado del planner aún no está completo: no activar `separate` hasta que se complete y verifique la integración.
+
 En `POST /api/generator/llm/runs`, el campo opcional de nivel superior `generator_features` acepta booleanos estrictos, por ejemplo:
 
 ```json
