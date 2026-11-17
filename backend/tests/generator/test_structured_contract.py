@@ -1,6 +1,13 @@
 """Contract-level checks for structured strategy drafts."""
+from dataclasses import asdict
+from pathlib import Path
+
 import pytest
+import yaml
 from pydantic import ValidationError
+
+from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+from backend_nautilus.signals.strategy_validator import validate_and_normalize_strategy
 
 from backend.generator.llm_designer.structured_contract import (
     StrategyDraftV1,
@@ -9,6 +16,47 @@ from backend.generator.llm_designer.structured_contract import (
     existing_yaml_dict_to_draft,
     validate_round_trip,
 )
+
+
+STRATEGY_DIR = Path(__file__).resolve().parents[2] / "signals" / "strategies"
+PRODUCTION_YAMLS = sorted(STRATEGY_DIR.glob("*.yaml"))
+UNSUPPORTED_PRODUCTION_YAMLS = {}
+
+
+def _normalized_executable(data):
+    strategy = parse_strategy_dict(data)
+    validate_and_normalize_strategy(strategy, data)
+    result = asdict(strategy)
+    # Identity and descriptive metadata are not executable; size is run-owned.
+    for key in ("name", "description", "version", "tags", "position_size"):
+        result.pop(key)
+    return result
+
+
+def test_production_fixture_set():
+    assert len(PRODUCTION_YAMLS) == 31
+    rejected = set()
+    for path in PRODUCTION_YAMLS:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        try:
+            existing_yaml_dict_to_draft(data)
+        except ValidationError:
+            rejected.add(path.name)
+    assert rejected == set(UNSUPPORTED_PRODUCTION_YAMLS)
+    assert all(UNSUPPORTED_PRODUCTION_YAMLS.values())
+
+
+@pytest.mark.parametrize("path", PRODUCTION_YAMLS, ids=lambda p: p.name)
+def test_production_yaml_equivalence(path):
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    expected = _normalized_executable(data)
+    if path.name in UNSUPPORTED_PRODUCTION_YAMLS:
+        with pytest.raises(ValidationError):
+            existing_yaml_dict_to_draft(data)
+        return
+    draft = existing_yaml_dict_to_draft(data)
+    compiled = yaml.safe_load(dump_canonical_yaml(draft_to_existing_yaml_dict(draft)))
+    assert _normalized_executable(compiled) == expected
 
 
 @pytest.fixture

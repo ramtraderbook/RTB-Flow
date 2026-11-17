@@ -34,6 +34,13 @@ class StopLossDraft(StrictModel):
     offset_pct: float | None = None
 
 
+class TakeProfitDraft(StrictModel):
+    type: Literal["rr_ratio", "fixed_pct", "percentage", "indicator_level", "none"]
+    value: float
+    indicator: str | None = None
+    module: str | None = None
+
+
 class TrailingDraft(StrictModel):
     enabled: bool | None = None
     type: str | None = None
@@ -45,7 +52,7 @@ class TrailingDraft(StrictModel):
 
 
 class ExitConfigDraft(StrictModel):
-    stop_loss: StopLossDraft
+    stop_loss: StopLossDraft | None = None
     tp1_rr: float | None = None
     tp2_rr: float | None = None
     tp1_close_pct: float | None = None
@@ -69,8 +76,17 @@ class StrategyDraftV1(StrictModel):
     required_conditions: list[ConditionDraft] = Field(min_length=1)
     optional_min_required: int = Field(ge=0)
     optional_conditions: list[ConditionDraft]
+    optional_present: bool = True
     exit_conditions: list[ConditionDraft] = Field(default_factory=list)
     exit_config: ExitConfigDraft
+    stop_loss: StopLossDraft | None = None
+    take_profit: TakeProfitDraft | None = None
+    take_profit_2: TakeProfitDraft | None = None
+    allowed_market_modes: list[Literal["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"]] | None = None
+    cooldown_seconds: int | None = None
+    max_daily_trades: int | None = None
+    macro_entry_gate_enabled: bool | None = None
+    tags: list[str] | None = None
     hypothesis_id: str | None = None
     audit: dict[str, str] = Field(default_factory=dict)
 
@@ -86,7 +102,16 @@ def draft_to_existing_yaml_dict(draft: StrategyDraftV1) -> dict:
     for key in ("schema_version", "hypothesis_id", "audit"):
         data.pop(key, None)
     minimum = data.pop("optional_min_required")
-    data["optional_conditions"] = {"min_required": minimum, "conditions": data.pop("optional_conditions")}
+    optional_present = data.pop("optional_present")
+    optional = data.pop("optional_conditions")
+    for condition, source in zip(data["required_conditions"], draft.required_conditions):
+        condition["value"] = source.value
+    for condition, source in zip(optional, draft.optional_conditions):
+        condition["value"] = source.value
+    for condition, source in zip(data["exit_conditions"], draft.exit_conditions):
+        condition["value"] = source.value
+    if optional_present:
+        data["optional_conditions"] = {"min_required": minimum, "conditions": optional}
     return data
 
 
@@ -94,7 +119,8 @@ def existing_yaml_dict_to_draft(data: dict) -> StrategyDraftV1:
     """Convert the supported existing YAML subset without mutating its input."""
     result = dict(data)
     result.pop("position_size", None)
-    optional = result.pop("optional_conditions", {})
+    result["optional_present"] = result.get("optional_conditions") is not None
+    optional = result.pop("optional_conditions", None) or {}
     result["optional_min_required"] = optional.get("min_required", 0)
     result["optional_conditions"] = optional.get("conditions", [])
     return StrategyDraftV1.model_validate(result)
