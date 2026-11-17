@@ -64,6 +64,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Caracteres de la respuesta cruda del LLM que se conservan cuando no se pudo
+# parsear: sin esto un fail_parse deja pagada una respuesta que nadie puede leer.
+PARSE_FAILURE_EXCERPT_CHARS = 2000
+
 # ─── Helpers internos ─────────────────────────────────────────────────────────
 
 
@@ -1462,7 +1466,13 @@ class StrategyIterator:
                 iteration_number=iteration,
                 rejection_layer="parse",
                 rejection_details=parse_result.error,
-                rejection_payload={"error": parse_result.error},
+                rejection_payload={
+                    "error": parse_result.error,
+                    "raw_response_excerpt": (response.content or "")[:PARSE_FAILURE_EXCERPT_CHARS],
+                    "raw_response_chars": len(response.content or ""),
+                    "raw_response_truncated": len(response.content or "") > PARSE_FAILURE_EXCERPT_CHARS,
+                    "finish_reason": response.finish_reason,
+                },
             )
             # NO llamar inject_error_feedback: _build_iterate_user_prompt ya reconstruye
             # el error desde last_result.error_msg / last_result.outcome, por lo que
