@@ -12,7 +12,7 @@ import yaml
 from backend.generator.llm_designer.response_parser import ParseResult
 
 from backend.generator.llm_designer.structured_contract import (
-    StrategyDraftV1, draft_to_existing_yaml_dict, dump_canonical_yaml,
+    StrategyDraftV1, draft_to_existing_yaml_dict, dump_canonical_yaml, validate_round_trip,
 )
 
 
@@ -69,5 +69,9 @@ class GeneratorStructuredAdapter:
                         for item in exc.errors(include_url=False, include_input=False)]
             return StructuredResult(False, 'schema_error', '; '.join(messages))
         yaml_dict = draft_to_existing_yaml_dict(draft)
+        try:
+            validate_round_trip(yaml_dict)
+        except (ValueError, TypeError, KeyError) as exc:
+            return StructuredResult(False, 'schema_error', str(exc))
         return StructuredResult(True, draft=draft, yaml_dict=yaml_dict,
                                 yaml_content=dump_canonical_yaml(yaml_dict))

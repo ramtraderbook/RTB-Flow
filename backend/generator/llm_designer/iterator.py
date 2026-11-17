@@ -2960,13 +2960,13 @@ class StrategyIterator:
 
     @staticmethod
     def _structured_request(request: Any, adapter: Any) -> Any:
-        """JSON mode (sin prefill YAML) + contrato tipado en el último mensaje USER."""
+        """Texto sin prefill de proveedor; el contrato exige JSON en el mensaje USER."""
         from backend.llm.base import ResponseFormat as _RF
         messages = list(request.messages)
         if messages:
             last = messages[-1]
             messages[-1] = replace(last, content=f"{last.content}\n\n{adapter.instructions()}")
-        return replace(request, response_format=_RF.JSON, messages=messages)
+        return replace(request, response_format=_RF.TEXT, messages=messages)
 
     @classmethod
     def _cap_structured_text(cls, text: str) -> str:

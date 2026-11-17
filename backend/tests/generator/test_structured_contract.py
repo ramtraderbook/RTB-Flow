@@ -91,11 +91,31 @@ def test_reject_unknown_fields(draft_data):
         StrategyDraftV1(**draft_data)
 
 
-def test_reject_loader_normalization(draft_data):
-    draft_data["exit_config"]["trailing"] = {"activation_rr": -1.0}
+@pytest.mark.parametrize("exit_config", [
+    {"trailing": {"activation_rr": -1.0}},
+    {"max_hold_seconds": -5},
+    {"tp1_close_pct": 101.0},
+])
+def test_reject_invalid_exit_values(draft_data, exit_config):
+    draft_data["exit_config"].update(exit_config)
+    with pytest.raises(ValidationError):
+        StrategyDraftV1(**draft_data)
+
+
+def test_omitted_enabled_keeps_loader_default(draft_data):
     compiled = draft_to_existing_yaml_dict(StrategyDraftV1(**draft_data))
-    with pytest.raises(ValueError, match="normaliz"):
-        validate_round_trip(compiled)
+    assert compiled["enabled"] is True
+    compiled.pop("enabled")
+    converted = draft_to_existing_yaml_dict(existing_yaml_dict_to_draft(compiled))
+    assert _normalized_executable(compiled) == _normalized_executable(converted)
+
+
+@pytest.mark.parametrize("minimum,conditions", [(0, True), (1, True), (1, False)])
+def test_absent_optional_gate_rejects_content(draft_data, minimum, conditions):
+    draft_data.update(optional_present=False, optional_min_required=minimum,
+                      optional_conditions=draft_data["required_conditions"] if conditions else [])
+    with pytest.raises(ValidationError):
+        StrategyDraftV1(**draft_data)
 
 
 def test_existing_yaml_conversion(draft_data):

@@ -44,7 +44,7 @@ class TakeProfitDraft(StrictModel):
 class TrailingDraft(StrictModel):
     enabled: bool | None = None
     type: str | None = None
-    activation_rr: float | None = None
+    activation_rr: float | None = Field(default=None, gt=0)
     pct: float | None = None
     use_vpoc: bool | None = None
     use_swing: bool | None = None
@@ -55,12 +55,12 @@ class ExitConfigDraft(StrictModel):
     stop_loss: StopLossDraft | None = None
     tp1_rr: float | None = None
     tp2_rr: float | None = None
-    tp1_close_pct: float | None = None
+    tp1_close_pct: float | None = Field(default=None, gt=0, le=100)
     trailing: TrailingDraft | None = None
     trailing_type: str | None = None
     trailing_pct: float | None = None
-    trailing_activation_rr: float | None = None
-    max_hold_seconds: int | None = None
+    trailing_activation_rr: float | None = Field(default=None, gt=0)
+    max_hold_seconds: int | None = Field(default=None, ge=0)
     context_invalidation: bool | None = None
     exit_on_exhaustion: bool | None = None
 
@@ -71,7 +71,7 @@ class StrategyDraftV1(StrictModel):
     version: str = "2.0"
     description: str = ""
     direction: Literal["LONG", "SHORT"]
-    enabled: bool = False
+    enabled: bool = True
     primary_timeframe: Literal["5m", "15m", "1h", "4h", "1D"]
     required_conditions: list[ConditionDraft] = Field(min_length=1)
     optional_min_required: int = Field(ge=0)
@@ -92,6 +92,8 @@ class StrategyDraftV1(StrictModel):
 
     @model_validator(mode="after")
     def valid_optional_count(self):
+        if not self.optional_present and (self.optional_conditions or self.optional_min_required):
+            raise ValueError("absent optional gate cannot contain conditions or a minimum")
         if self.optional_min_required > len(self.optional_conditions):
             raise ValueError("optional_min_required exceeds conditions")
         return self
@@ -141,16 +143,33 @@ def validate_round_trip(d: dict) -> dict:
     errors = validate_strategy_dict(loaded)
     if errors:
         raise ValueError(str(errors))
-    strategy = parse_strategy_dict(loaded)
+    import copy
+    strategy = parse_strategy_dict(copy.deepcopy(loaded))
     validate_and_normalize_strategy(strategy, loaded)
     # Check explicit values against their effective loader representation; extend
     # this projection before treating the helper as complete equivalence proof.
     exit_config = loaded.get("exit_config", {})
     trailing = exit_config.get("trailing") or {}
-    for yaml_key, attr in (("activation_rr", "trailing_activation_rr"),
+    for yaml_key, attr in (("enabled", "trailing_enabled"), ("type", "trailing_type"),
+                           ("use_vpoc", "trailing_use_vpoc"), ("use_swing", "trailing_use_swing"),
+                           ("activation_rr", "trailing_activation_rr"),
                            ("pct", "trailing_pct"), ("offset_pct", "trailing_offset_pct")):
         if yaml_key in trailing and trailing[yaml_key] != getattr(strategy.exit_config, attr):
             raise ValueError(f"loader normalization changed trailing.{yaml_key}")
+    for yaml_key, attr in (("trailing_type", "trailing_type"),
+                           ("trailing_pct", "trailing_pct"),
+                           ("trailing_activation_rr", "trailing_activation_rr")):
+        if yaml_key in exit_config and exit_config[yaml_key] != getattr(strategy.exit_config, attr):
+            raise ValueError(f"loader normalization changed {yaml_key}")
+    for yaml_key, attr in (("context_invalidation", "exit_on_context_invalidation"),
+                           ("exit_on_exhaustion", "exit_on_exhaustion")):
+        if yaml_key in exit_config and exit_config[yaml_key] != getattr(strategy.exit_config, attr):
+            raise ValueError(f"loader normalization changed {yaml_key}")
+    for yaml_key, attr in (("tp1_rr", "take_profit"), ("tp2_rr", "take_profit_2")):
+        if yaml_key in exit_config:
+            effective = getattr(strategy, attr)
+            if effective is None or effective.type != "rr_ratio" or effective.value != exit_config[yaml_key]:
+                raise ValueError(f"loader normalization changed {yaml_key}")
     for yaml_key in ("tp1_close_pct", "max_hold_seconds"):
         if yaml_key in exit_config and exit_config[yaml_key] != getattr(strategy.exit_config, yaml_key):
             raise ValueError(f"loader normalization changed {yaml_key}")

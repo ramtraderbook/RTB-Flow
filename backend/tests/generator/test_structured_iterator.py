@@ -73,7 +73,7 @@ def _capture_requests(provider):
 
 
 @pytest.mark.asyncio
-async def test_on_valid_draft_compiles_to_canonical_yaml_in_json_mode(tmp_path):
+async def test_on_valid_draft_compiles_to_canonical_yaml_in_text_mode(tmp_path):
     from backend.llm.base import ResponseFormat
     off_iterator, off_provider, _, _ = setup_iterator(False, 'off', PlannerResult())
     off_seen = _capture_requests(off_provider)
@@ -92,7 +92,7 @@ async def test_on_valid_draft_compiles_to_canonical_yaml_in_json_mode(tmp_path):
     request = seen[0]
 
     assert request.system_prompt == off_request.system_prompt
-    assert request.response_format == ResponseFormat.JSON
+    assert request.response_format == ResponseFormat.TEXT
     # Solo el último mensaje USER recibe el contrato; system y el resto intactos.
     assert [m.content for m in request.messages[:-1]] == [m.content for m in off_request.messages[:-1]]
     assert request.messages[-1].content.startswith(off_request.messages[-1].content)
