@@ -1859,6 +1859,14 @@ class StrategyIterator:
                 pass
             return result
 
+        # ── 4a-critic. Crítico causal determinístico (M6, hypothesis_critic_v1) ──
+        # Solo cubre huecos no cubiertos por R01-R08/RA01/fire-rate (ver
+        # docs/generator_evals/M6_INVARIANT_MAP.md). Errores bloquean antes del
+        # Cribado; warnings/info quedan en el audit. Nunca afirma rentabilidad.
+        if getattr(getattr(self._cfg, 'features', None), 'hypothesis_critic_v1', False):
+            if await self._apply_hypothesis_critic(result, yaml_dict, iteration):
+                return result
+
         # ── 4a-gate. Nautilus Cribado gate — ANTES del early-return de dry_run ──
         # Fail the iteration loud if the strategy references indicators unsupported
         # by Nautilus Cribado (unported depth / always-None keys). Va ANTES del
@@ -2934,7 +2942,8 @@ class StrategyIterator:
         raw = result.audit_blob or ''
         card = getattr(result, '_hypothesis_card', None)
         structured = getattr(result, '_structured_draft_audit', None)
-        if card is None and structured is None:
+        critic = getattr(result, '_critic_issues', None)
+        if card is None and structured is None and critic is None:
             return raw
         try:
             audit = json.loads(raw)
@@ -2952,7 +2961,46 @@ class StrategyIterator:
         if structured is not None:
             StrategyIterator._update_final_yaml_hash(result)
             audit['structured_draft'] = structured
+        if critic is not None:
+            audit['critic_issues'] = critic
         return json.dumps(audit, ensure_ascii=False)
+
+    async def _apply_hypothesis_critic(self, result: IterationResult, yaml_dict: dict, iteration: int) -> bool:
+        """Corre el crítico; True si hubo error bloqueante (iteración ya persistida)."""
+        from dataclasses import asdict
+
+        from backend.generator.llm_designer.hypothesis import HypothesisCard
+        from backend.generator.llm_designer.hypothesis_critic import HypothesisCritic
+
+        card = None
+        stored = getattr(result, '_hypothesis_card', None)
+        if stored is not None:
+            try:
+                card = HypothesisCard.model_validate(stored['card'])
+            except Exception:
+                card = None
+        try:
+            catalog = self._prompt_builder._get_allowed_catalog()
+        except Exception:
+            catalog = {}
+        issues = HypothesisCritic().inspect(card, yaml_dict, catalog)
+        result._critic_issues = [asdict(issue) for issue in issues]
+        errors = [issue for issue in issues if issue.severity == 'error']
+        if not errors:
+            return False
+        codes = [issue.code for issue in errors]
+        result.outcome = IterationOutcome.FAIL_VALIDATE
+        result.error_msg = 'critic: ' + '; '.join(codes)
+        result.filter_failures = codes
+        await self._persist_iteration(result, iteration)
+        await self._persist_rejected(
+            result=result,
+            iteration_number=iteration,
+            rejection_layer='critic',
+            rejection_details=result.error_msg,
+            rejection_payload={'issues': result._critic_issues},
+        )
+        return True
 
     # ── Structured strategy draft (M3, flag structured_strategy_draft_v1) ────
 

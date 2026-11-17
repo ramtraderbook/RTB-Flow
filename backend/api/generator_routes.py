@@ -3391,12 +3391,18 @@ async def llm_run_iterations(
     # fitness_breakdown_json blobs) to a finite sentinel so the UI renders "∞" green
     # instead of null/red — same helper/sentinel as the strategies endpoints.
     from backend.generator.llm_designer.hypothesis import read_hypothesis_card
+    from backend.generator.llm_designer.hypothesis_critic import read_critic_issues
 
     iterations = await storage.get_run_iterations(run_id, only_passed=only_passed)
     result = []
     for iteration in iterations:
         row = dict(iteration)
-        row['hypothesis_card'] = read_hypothesis_card(row.pop('llm_audit_json', ''))
+        audit_json = row.pop('llm_audit_json', '')
+        row['hypothesis_card'] = read_hypothesis_card(audit_json)
+        critic_issues = read_critic_issues(audit_json)
+        if critic_issues is not None:
+            # Aditivo: solo aparece cuando hypothesis_critic_v1 corrió (M6).
+            row['critic_issues'] = critic_issues
         result.append(_sanitize_inf_metrics(row))
     return result
 

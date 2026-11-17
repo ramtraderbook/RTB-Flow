@@ -27,3 +27,19 @@ describe('hypothesis card', () => {
     expect(screen.queryByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).not.toBeInTheDocument()
   })
 })
+
+describe('critic issues', () => {
+  it('renders critic issues as plain text with a non-approval title', () => {
+    const issues = [{ code: 'incompatible_conditions', severity: 'error', evidence: '<b>x</b> ranges', suggestion: 'Review ranges.' }]
+    const { container } = render(<LLMReasoningPanel iteration={{ critic_issues: issues }} />)
+    expect(screen.getByText('Crítico causal (no es aprobación)')).toBeInTheDocument()
+    expect(screen.getByText('error · incompatible_conditions')).toBeInTheDocument()
+    expect(screen.getByText('<b>x</b> ranges')).toBeInTheDocument()
+    expect(container.querySelector('b')).toBeNull()
+  })
+
+  it('hides the section when the critic did not run', () => {
+    render(<LLMReasoningPanel iteration={{}} />)
+    expect(screen.queryByText('Crítico causal (no es aprobación)')).not.toBeInTheDocument()
+  })
+})

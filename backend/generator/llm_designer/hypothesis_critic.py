@@ -123,3 +123,18 @@ class HypothesisCritic:
             if isinstance(text, str) and _FUTURE.search(text):
                 issues.append(CriticIssue('lookahead_wording', 'warning', f'{field}: possible future wording', 'Review manually with scripts/audit_strategy_lookahead.py.'))
         return issues
+
+
+def read_critic_issues(llm_audit_json: str) -> list[dict] | None:
+    """Lee critic_issues del audit; filas viejas o malformadas → None (unknown)."""
+    import json
+    try:
+        audit = json.loads(llm_audit_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(audit, dict):
+        return None
+    issues = audit.get('critic_issues')
+    if not isinstance(issues, list):
+        return None
+    return [issue for issue in issues if isinstance(issue, dict)]

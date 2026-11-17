@@ -173,6 +173,27 @@ function SectionHeader({ title }: { title?: any }) {
   return <div style={S.sectionHeader}>{title}</div>
 }
 
+const CRITIC_SEVERITY_COLOR: Record<string, string> = { error: '#f87171', warning: '#fbbf24', info: '#9ca3af' }
+
+function CriticIssuesPanel({ issues }: { issues: any[] }) {
+  if (issues.length === 0) {
+    return <div style={S.empty}>Sin observaciones del crítico</div>
+  }
+  return (
+    <div>
+      {issues.map((issue, index) => (
+        <div key={`${String(issue?.code)}-${index}`} style={{ marginBottom: 6 }}>
+          <span style={{ color: CRITIC_SEVERITY_COLOR[String(issue?.severity)] ?? '#9ca3af', fontWeight: 600 }}>
+            {String(issue?.severity ?? '')} · {String(issue?.code ?? '')}
+          </span>
+          <div>{String(issue?.evidence ?? '')}</div>
+          <div style={{ opacity: 0.8 }}>{String(issue?.suggestion ?? '')}</div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function HypothesisPanel({ hypothesis }: { hypothesis?: any }) {
   const card = hypothesis?.card
   if (!card || typeof card !== 'object' || Array.isArray(card)) {
@@ -368,6 +389,12 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
             <div style={S.section}>
               <SectionHeader title="Hipótesis" />
               <HypothesisPanel hypothesis={iteration.hypothesis_card} />
+            </div>
+          )}
+          {Array.isArray(iteration.critic_issues) && (
+            <div style={S.section}>
+              <SectionHeader title="Crítico causal (no es aprobación)" />
+              <CriticIssuesPanel issues={iteration.critic_issues} />
             </div>
           )}
           <div style={S.section}>
