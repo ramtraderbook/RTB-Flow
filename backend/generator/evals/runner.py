@@ -14,6 +14,7 @@ import yaml
 
 from backend.generator.evals.dataset import GeneratorEvalCase, manifest
 from backend.generator.llm_designer.archetypes import validate_strategy_for_archetype
+from backend.generator.llm_designer.exit_policy import apply_exit_policy, normalize_exit_policy
 from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.nautilus_indicator_gate import find_unsupported_nautilus_indicators
 from backend.generator.screening_priority import canonical_yaml_sha256, thesis_fingerprint
@@ -68,12 +69,24 @@ def _evaluate(text: str, case: GeneratorEvalCase, catalog: dict, guard: Any) -> 
         record['details'] = errors + unsupported
         return record
     record['strict'] = True
+    policy = normalize_exit_policy(case.exit_constraints)
+    strategy, policy_errors = apply_exit_policy(strategy, policy)
+    if policy_errors:
+        record.update(error_class='exit_policy', rule_codes=['EXIT_POLICY'], details=policy_errors)
+        return record
     semantics = validate_strategy_for_archetype(strategy, case.archetype, catalog)
     record['semantic'] = semantics.is_valid
     record['rule_codes'] = sorted({issue.rule_id for issue in semantics.issues})
     if not semantics.is_valid:
         record['error_class'] = 'semantic_rejection'
         return record
+    strategy, policy_errors = apply_exit_policy(strategy, policy)
+    if policy_errors:
+        record.update(error_class='exit_policy', rule_codes=['EXIT_POLICY'], details=policy_errors)
+        return record
+    normalized = yaml.safe_dump(strategy, sort_keys=False, allow_unicode=True)
+    record['canonical_sha256'] = canonical_yaml_sha256(normalized)
+    record['fingerprint'] = thesis_fingerprint(normalized)
     fire = guard._detect_fire_rate_antipatterns(strategy)
     if fire:
         record.update(error_class='fire_rate', details=fire)

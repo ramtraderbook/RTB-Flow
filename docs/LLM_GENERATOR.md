@@ -27,8 +27,8 @@ son valores **sintéticos determinísticos**, no facturación ni mediciones real
 No ejecuta Cribado ni mide señales: `screening_eligible_rate` es `not_measured`.
 No concede aprobación financiera. Las diferencias respecto a las expectativas de
 los casos se reportan como datos, no como fallos del runner. El evaluador usa el
-validador con catálogo sin registry; no reproduce el loop completo del iterator
-ni ejecuta su política de exits del operador. `--real-api` siempre se rechaza;
+validador con catálogo sin registry y aplica la política tri-state de exits;
+no reproduce el loop completo del iterator ni verifica límites numéricos de SL/TP. `--real-api` siempre se rechaza;
 se requiere presupuesto positivo incluso para solicitar ese modo reservado.
 
 ## Registro de experimentos

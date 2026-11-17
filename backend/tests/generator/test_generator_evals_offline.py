@@ -126,6 +126,35 @@ def test_split_and_repair_are_reported(tmp_path):
     assert summary['metrics']['completion_tokens'] > 0
 
 
+def test_runner_enforces_explicit_exit_policy(tmp_path):
+    from backend.generator.evals.runner import run_benchmark
+
+    case = next(c for c in load_cases() if c.case_id == '03_breakout')
+    response = case.scripted_responses[0].replace('sl_pct: 0.5', 'context_invalidation: true, sl_pct: 0.5')
+    case = dataclasses.replace(case, exit_constraints={'context_invalidation': 'deny'}, scripted_responses=[response])
+    run_benchmark([case], tmp_path)
+    row = json.loads((tmp_path / 'cases.jsonl').read_text(encoding='utf-8'))
+    assert row['attempts'][0]['error_class'] == 'exit_policy'
+    assert row['attempts'][0]['rule_codes'] == ['EXIT_POLICY']
+
+
+def test_runner_uses_coerced_exit_policy_for_canonical_hash(tmp_path):
+    from backend.generator.evals.runner import run_benchmark
+    from backend.generator.llm_designer.exit_policy import apply_exit_policy, normalize_exit_policy
+    from backend.generator.llm_designer.response_parser import ResponseParser
+    from backend.generator.screening_priority import canonical_yaml_sha256
+
+    case = next(c for c in load_cases() if c.case_id == '03_breakout')
+    case = dataclasses.replace(case, exit_constraints={'context_invalidation': 'deny'})
+    strategy = ResponseParser().parse(case.scripted_responses[0]).yaml_dict
+    coerced, errors = apply_exit_policy(strategy, normalize_exit_policy(case.exit_constraints))
+    assert not errors
+    expected = canonical_yaml_sha256(yaml.safe_dump(coerced))
+    run_benchmark([case], tmp_path)
+    row = json.loads((tmp_path / 'cases.jsonl').read_text(encoding='utf-8'))
+    assert row['attempts'][0]['canonical_sha256'] == expected
+
+
 def test_rejected_but_parseable_duplicates_remain_visible(tmp_path):
     from backend.generator.evals.runner import run_benchmark
 
