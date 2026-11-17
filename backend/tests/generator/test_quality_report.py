@@ -70,12 +70,41 @@ def test_evidence_boundaries_and_attribution():
     report = build_quality_report({'run_id': 'run1', 'provider': 'p', 'model': 'm', 'secret': 'hidden'}, rows, records)
     assert (report['run_id'], report['provider'], report['model']) == ('run1', 'p', 'm')
     assert 'secret' not in report
-    assert report['funnel']['parsed'] == 3
+    # skipped (dry-run / Stop during Cribado) is reached only after parse and validation.
+    assert report['funnel']['parsed'] == 4
+    # A semantically rejected YAML was parsed but did not pass the validator (JD-A-001/JD-B-003).
     assert report['funnel']['semantic_ok'] == 1
     assert report['funnel']['critic_ok'] == 1
     assert report['funnel']['critic_unavailable'] == 1
     assert report['funnel']['cribado_eligible'] == report['funnel']['replay_observed'] == 'not_applicable'
-    assert report['cost_latency']['per_parsed_candidate']['cost_usd'] == {'mean': 4, 'p50': 2, 'p90': 6}
+    assert report['cost_latency']['per_parsed_candidate']['cost_usd'] == {'mean': 36, 'p50': 6, 'p90': 100}
+
+
+def test_semantic_stage_counts_only_outcomes_after_the_validator():
+    rows = [{'outcome': outcome} for outcome in ('pass', 'fail_fitness', 'fail_backtest', 'duplicate', 'skipped')]
+    # Rejected after the validator: still a validator pass.
+    rows += [{'outcome': 'fail_validate', 'rejection_layer': layer} for layer in ('critic', 'fire_rate', 'cribado_gate')]
+    # Rejected by (or possibly before) the validator.
+    rows += [{'outcome': 'fail_validate', 'rejection_layer': layer}
+             for layer in ('semantic', 'syntactic', 'archetype', 'exit_policy', 'hypothesis_direction_mismatch')]
+    funnel = build_quality_report({}, rows, [])['funnel']
+    assert funnel['parsed'] == 13
+    assert funnel['semantic_ok'] == 8
+
+
+def test_all_attempts_cost_includes_failed_attempts():
+    rows = [{'outcome': 'pass', 'cost_usd': 0.25, 'latency_ms': 10},
+            {'outcome': 'fail_parse', 'cost_usd': 0.5, 'latency_ms': 30},
+            {'outcome': 'fail_provider', 'cost_usd': None},
+            {'outcome': 'fail_validate', 'rejection_layer': 'semantic', 'cost_usd': float('nan')},
+            {'outcome': 'fail_validate', 'rejection_layer': 'semantic', 'cost_usd': -1},
+            {'outcome': 'backtesting', 'cost_usd': 9}]  # in progress: not an attempt yet
+    cost = build_quality_report({}, rows, [])['cost_latency']
+    # Per-candidate stats stay on structurally valid candidates (plan 5.7.2).
+    assert cost['per_parsed_candidate']['cost_usd'] == {'mean': 0.25, 'p50': 0.25, 'p90': 0.25}
+    assert cost['all_attempts'] == {'attempts': 5, 'cost_unknown_attempts': 3, 'total_cost_usd': 0.75,
+                                    'cost_usd': {'mean': 0.375, 'p50': 0.25, 'p90': 0.5},
+                                    'latency_ms': {'mean': 20, 'p50': 10, 'p90': 30}}
 
 
 @pytest.mark.asyncio

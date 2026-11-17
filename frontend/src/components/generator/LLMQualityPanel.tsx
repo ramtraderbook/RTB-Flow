@@ -2,19 +2,38 @@ import { useEffect, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 
 type Stats = { mean: number | null; p50: number | null; p90: number | null }
+type AllAttempts = { attempts?: number; cost_unknown_attempts?: number; total_cost_usd?: number; cost_usd?: Stats; latency_ms?: Stats }
 type QualityReport = {
-  funnel: Record<string, number | 'not_applicable'>
-  rejections: { by_rejection_layer: Record<string, number> }
-  cost_latency: { per_parsed_candidate: { cost_usd: Stats; latency_ms: Stats } }
-  diversity: { distinct_thesis_fingerprints: number; exact_duplicates: number }
-  authority: { SCREENING: number; VALIDATED: number; UNKNOWN: number; APPROVED?: number; REJECTED?: number; BINDING_UNVERIFIED?: number }
+  funnel?: Record<string, unknown>
+  rejections?: { by_rejection_layer?: Record<string, unknown> }
+  cost_latency?: { per_parsed_candidate?: { cost_usd?: Stats; latency_ms?: Stats }; all_attempts?: AllAttempts }
+  diversity?: { distinct_thesis_fingerprints?: unknown; exact_duplicates?: unknown }
+  authority?: Record<string, unknown>
 }
 
-const formatCount = (value: number | undefined) => formatNumber(value, 0)
-const stages = [ ['planned', 'Plan'], ['parsed', 'Parseo'], ['schema_ok', 'Schema'], ['semantic_ok', 'Semántica'], ['critic_ok', 'Crítico'], ['cribado_eligible', 'Elegible Cribado'], ['replay_observed', 'Replay observado (no es aprobación)'] ] as const
+const NO_DATA = 'Sin datos'
+// Secciones ausentes, null o de otro tipo se tratan igual: evidencia faltante.
+const asObject = <T extends object>(value: unknown): Partial<T> =>
+  (value && typeof value === 'object' && !Array.isArray(value) ? (value as Partial<T>) : {})
+const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+// Evidencia ausente o corrupta se muestra como faltante, nunca como cero.
+const formatCount = (value: unknown) => (isNumber(value) ? formatNumber(value, 0) : NO_DATA)
+const formatStage = (value: unknown) => (value === 'not_applicable' ? 'No aplica' : formatCount(value))
+const formatStat = (value: unknown, decimals: number) => (value === null || isNumber(value) ? formatNumber(value as number | null, decimals) : NO_DATA)
+// Orden y nombres del embudo del plan (5.7.2): plan → parseo → validador → crítico → Cribado → Replay.
+const stages = [
+  ['planned', 'Plan creado'], ['parsed', 'YAML parseado'], ['schema_ok', 'Schema válido'],
+  ['semantic_ok', 'Validador semántico'], ['critic_ok', 'Crítico sin errores'],
+  ['cribado_eligible', 'Elegible Cribado'], ['replay_observed', 'Replay observado (no es aprobación)'],
+] as const
+
+function StatsLine({ label, stats, decimals }: { label: string; stats: Stats | undefined; decimals: number }) {
+  if (!stats || typeof stats !== 'object') return <div>{label}: {NO_DATA}</div>
+  return <div>{label}: media {formatStat(stats.mean, decimals)} · p50 {formatStat(stats.p50, decimals)} · p90 {formatStat(stats.p90, decimals)}</div>
+}
 
 export default function LLMQualityPanel({ runId }: { runId: string }) {
-  const [result, setResult] = useState<{ runId: string; report: QualityReport } | null>(null)
+  const [result, setResult] = useState<{ runId: string; report: QualityReport; stale: boolean } | null>(null)
   const url = `/api/generator/llm/runs/${encodeURIComponent(runId)}/quality`
 
   useEffect(() => {
@@ -23,30 +42,54 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
     setResult(null)
     const refresh = () => {
       const request = ++token
+      const current = () => active && token === request
+      // Un refresco fallido (red o 5xx) conserva el último reporte del mismo run y lo avisa.
+      // Un 404 es definitivo (run borrado o dashboard deshabilitado): se oculta el panel.
+      const failed = () => { if (current()) setResult(prev => (prev && prev.runId === runId ? { ...prev, stale: true } : null)) }
       fetch(url)
-        .then(async response => response.ok ? response.json() : null)
-        .then(report => { if (active && token === request) setResult(report ? { runId, report } : null) })
-        .catch(() => { if (active && token === request) setResult(null) })
+        .then(async response => {
+          if (response.status === 404) { if (current()) setResult(null); return undefined }
+          return response.ok ? response.json() : null
+        })
+        .then(report => {
+          if (!current() || report === undefined) return
+          if (report && typeof report === 'object' && !Array.isArray(report)) setResult({ runId, report, stale: false })
+          else failed()
+        })
+        .catch(failed)
     }
     refresh()
     const interval = setInterval(refresh, 10000)
     return () => { active = false; clearInterval(interval) }
   }, [runId, url])
 
-  if (!result || result.runId !== runId || !result.report.funnel || !result.report.rejections?.by_rejection_layer || !result.report.cost_latency?.per_parsed_candidate?.cost_usd || !result.report.cost_latency?.per_parsed_candidate?.latency_ms || !result.report.diversity || !result.report.authority) return null
-  const { funnel, rejections, cost_latency, diversity, authority } = result.report
+  if (!result || result.runId !== runId) return null
+  const report = result.report
+  const funnel = asObject<Record<string, unknown>>(report.funnel) as Record<string, unknown>
+  const authority = asObject<Record<string, unknown>>(report.authority) as Record<string, unknown>
+  const diversity = asObject<NonNullable<QualityReport['diversity']>>(report.diversity)
+  const rawLayers = asObject<NonNullable<QualityReport['rejections']>>(report.rejections).by_rejection_layer
+  const layers = rawLayers && typeof rawLayers === 'object' && !Array.isArray(rawLayers) ? rawLayers : null
+  const costLatency = asObject<NonNullable<QualityReport['cost_latency']>>(report.cost_latency)
+  const perCandidate = asObject<NonNullable<NonNullable<QualityReport['cost_latency']>['per_parsed_candidate']>>(costLatency.per_parsed_candidate)
+  const allAttempts = costLatency.all_attempts && typeof costLatency.all_attempts === 'object' ? costLatency.all_attempts : null
+  const unknownCost = isNumber(allAttempts?.cost_unknown_attempts) && allAttempts.cost_unknown_attempts > 0 ? allAttempts.cost_unknown_attempts : 0
   return (
-    <details style={{ border: '1px solid #1e293b', borderRadius: 6, padding: 12, color: '#e2e8f0', background: '#0d1117' }}>
-      <summary>Calidad del generador</summary>
+    <details aria-label="Calidad del generador" style={{ border: '1px solid #1e293b', borderRadius: 6, padding: 12, color: '#e2e8f0', background: '#0d1117' }}>
+      {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
+      <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
+      {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
       <h4>Embudo</h4>
-      {stages.map(([stage, label]) => <div key={stage}>{label} → {funnel[stage] === 'not_applicable' ? 'No aplica' : formatCount(funnel[stage])}</div>)}
-      <div>Crítico no disponible: {funnel.critic_unavailable === 'not_applicable' ? 'No aplica' : formatCount(funnel.critic_unavailable)}</div>
+      {stages.map(([stage, label]) => <div key={stage} data-stage={stage}>{label} → {formatStage(funnel[stage])}</div>)}
+      <div>Crítico no disponible: {formatStage(funnel.critic_unavailable)}</div>
       <h4>Rechazos por capa</h4>
-      {Object.entries(rejections.by_rejection_layer).map(([layer, count]) => <div key={layer}>{layer}: {formatCount(count)}</div>)}
+      {layers ? Object.entries(layers).map(([layer, count]) => <div key={layer}>{layer}: {formatCount(count)}</div>) : <div>{NO_DATA}</div>}
       <h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
-      {([['Costo (USD)', cost_latency.per_parsed_candidate.cost_usd, 4], ['Latencia (ms)', cost_latency.per_parsed_candidate.latency_ms, 0]] as const).map(([label, stats, decimals]) => (
-        <div key={label}>{label}: media {formatNumber(stats.mean, decimals)} · p50 {formatNumber(stats.p50, decimals)} · p90 {formatNumber(stats.p90, decimals)}</div>
-      ))}
+      <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={4} />
+      <StatsLine label="Latencia (ms)" stats={perCandidate.latency_ms} decimals={0} />
+      {allAttempts && (
+        <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, 4) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
+      )}
       <h4>Diversidad de tesis</h4>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
       <h4>Autoridad</h4>

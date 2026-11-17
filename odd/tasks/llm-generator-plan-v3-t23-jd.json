@@ -1,0 +1,109 @@
+{
+  "target": "T23 uncommitted M7 follow-up diff at 0d57937c",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:91",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Without a typed draft, semantic_ok excludes genuine semantic successes. iterator.py runs fire-rate and critic checks after successful semantic validation, but their fail_validate outcomes now count as zero. Valid dry-run and operator-stopped Cribado iterations also become skipped and count as zero. Consequently, reported semantic success depends on later outcomes and whether typed drafts are enabled, rather than validator results; the new test incorrectly enshrines the fire-rate/critic undercount."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:60",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Destructuring defaults handle undefined but not null. An accepted historical response containing funnel:null or authority:null throws during rendering at funnel[stage] or authority.SCREENING instead of displaying Sin datos. Removing the previous presence guard introduces a render crash for these malformed reports; the partial-report test covers only omitted sections."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:46",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Every non-OK response uses the stale-data fallback, including 404. After one successful fetch, deleting the run or disabling its quality flag leaves its previous report and download link displayed indefinitely as a temporary refresh failure. This masks the endpoint's explicit unavailable/disabled state. The existing 404 test exercises only the first request."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:49",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "_total_cost silently omits missing or invalid costs while presenting the result as total spend across all attempts. A persisted attempt with cost_usd=null produces total_cost_usd=0 and the panel displays 0,0000 USD; mixed known/unknown costs similarly appear complete. Historical or interrupted runs therefore show unknown expenditure as zero or an understated total without any completeness indicator."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:46",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`_AFTER_SEMANTIC` omits `skipped`, yet both skipped paths (dry-run at iterator.py:2016, operator stop during Cribado at iterator.py:2095) happen after the semantic validator, fire-rate guard and critic. A synthetic run of 2 skipped rows with `critic_issues: []` returns parsed=0, semantic_ok=0, critic_ok=2. A dry-run or stopped run therefore shows \"Validador semántico → 0\" under \"Crítico sin errores → N\", a non-monotonic funnel that contradicts the docs claim that the stage counts outcomes after the validator."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:91",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`semantic_ok` means different things depending on `structured_strategy_draft_v1`. With a typed draft, `semantic_success=True` is set at iterator.py:1870, before the fire-rate guard (1915), critic (3157) and direction-mismatch check (2077), so those `fail_validate` rows count. Without a draft the same rows are excluded although they passed R01-R08/RA01. Synthetic check: two identical `fail_validate`/`fire_rate` rows, one with a draft, give semantic_ok=1. Runs with the flag ON and OFF are not comparable on this stage, the legacy path under-reports validator passes, and docs/LLM_GENERATOR.md:45 (\"un fail_validate parseado no la suma\") is inaccurate for post-validator layers. The new test at test_quality_report.py:82 locks this in."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:101",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`all_attempts.attempts = len(iterations)` counts in-progress rows (`backtesting`) and `skipped` rows, while `rejections.attempts` in the same JSON excludes both. A synthetic run of 2 skipped + 1 backtesting + 1 fail_backtest gives all_attempts.attempts=4 against rejections.attempts=1. While a run is live the panel polls every 10 s and reports the unfinished iteration as a completed attempt (\"USD en N intentos\"), and the export carries two contradictory `attempts` fields with no stated definition."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:60",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The destructuring defaults `funnel = {}` and `authority = {}` only apply to `undefined`. A report with `funnel: null` or `authority: null` passes the new object check at line 49 and then throws a TypeError at `funnel[stage]` (line 69) or `authority.SCREENING` (line 82); confirmed with node. The removed guard used to return null for that shape, so a malformed report now crashes the render (no ErrorBoundary found in the generator components) instead of showing \"Sin datos\". The new partial-report test covers only missing keys, not null or non-object sections. The current backend never emits null here, so this affects only corrupted or foreign payloads."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:44",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`failed()` handles every non-ok response the same way, so a definitive 404 (run deleted, or dashboard no longer applicable) is treated like a transient network error. The panel keeps showing the old report indefinitely under \"No se pudo actualizar; se muestran los datos anteriores\", with no age or timestamp, and keeps offering a Markdown download link that now returns 404. No test covers a 404 after a successful load."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:67",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The `role=status` notice is mounted inside a `<details>` that is closed by default. Content of a closed details is neither rendered nor exposed to assistive technology, so the stale warning is not announced and not visible when the refresh fails while collapsed. The summary line gives no stale hint. The test passes only because jsdom ignores details visibility."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:46",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`fail_backtest` in `_AFTER_SEMANTIC` also covers rows rewritten by discard-on-resume (storage.py:778, `rejection_layer='interrupted'`), whose SQL accepts any of `backtesting`/`in_progress`/`prompting`/`validating`. Today only `backtesting` is persisted (iterator.py:2062), so the count is correct, but nothing in the report or tests pins that. If an earlier in-progress state is ever persisted, interrupted pre-validator rows would count as parsed and semantic_ok; `test_exploration_resume.py:106` already parametrizes such outcomes."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "terminal_judgment": "APPROVED",
+  "note": "No severe rows. Warnings/suggestions addressed as ordinary implementation (semantic definition with post-validator layers and skipped, null sections, 404 after success clears, stale hint in summary, cost_unknown_attempts, finished-only attempts). JD-B-007 (pin of interrupted rewrite outcomes) not changed: only 'backtesting' is persisted today.",
+  "frozen_rows_sha256": "713dd664443dc25223b2d741248cc1459c552962a918293e70d664c66bb742f6"
+}

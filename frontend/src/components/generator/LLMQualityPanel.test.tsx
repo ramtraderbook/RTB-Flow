@@ -22,11 +22,11 @@ describe('LLMQualityPanel', () => {
     const view = render(<LLMQualityPanel runId="old" />)
     view.rerender(<LLMQualityPanel runId="new" />)
     await act(async () => {})
-    expect(screen.getByText('Parseo → 2')).toBeInTheDocument()
+    expect(screen.getByText('YAML parseado → 2')).toBeInTheDocument()
     await act(async () => { resolveOld({ ok: true, json: async () => report(99) }) })
-    expect(screen.queryByText('Parseo → 99')).toBeNull()
+    expect(screen.queryByText('YAML parseado → 99')).toBeNull()
     await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
-    expect(screen.getByText('Parseo → 3')).toBeInTheDocument()
+    expect(screen.getByText('YAML parseado → 3')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledTimes(3)
     view.unmount()
     await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
@@ -62,5 +62,88 @@ describe('LLMQualityPanel', () => {
     expect(screen.getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument()
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('a')).toHaveAttribute('href', '/api/generator/llm/runs/run-1/quality.md')
+  })
+
+  it('shows funnel stages in plan order with plan wording', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => report(2) }))
+    const { container } = render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    const lines = Array.from(container.querySelectorAll('[data-stage]')).map(node => node.getAttribute('data-stage'))
+    expect(lines).toEqual(['planned', 'parsed', 'schema_ok', 'semantic_ok', 'critic_ok', 'cribado_eligible', 'replay_observed'])
+    for (const label of ['Plan creado → 1', 'Schema válido → 1', 'Validador semántico → 1', 'Crítico sin errores → 1', 'Elegible Cribado → 1']) {
+      expect(screen.getByText(label)).toBeInTheDocument()
+    }
+    expect(screen.getByRole('heading', { name: 'Embudo' })).toBeInTheDocument()
+  })
+
+  it('keeps the last report and announces it when a later refresh fails', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => report(2) })
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValue({ ok: true, json: async () => report(4) })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LLMQualityPanel runId="run-1" />)
+    await act(async () => {})
+    expect(screen.getByText('YAML parseado → 2')).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(screen.getByText('YAML parseado → 2')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('No se pudo actualizar; se muestran los datos anteriores.')
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(screen.getByText('YAML parseado → 4')).toBeInTheDocument()
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('renders a partial historical report instead of hiding it', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      funnel: { parsed: 'garbage', semantic_ok: 1 },
+      authority: { SCREENING: 2 },
+    }) }))
+    render(<LLMQualityPanel runId="run-1" />)
+    expect(await screen.findByText('Validador semántico → 1')).toBeInTheDocument()
+    expect(screen.getByText('YAML parseado → Sin datos')).toBeInTheDocument()
+    expect(screen.getByText(/SCREENING: 2/)).toBeInTheDocument()
+    expect(screen.getAllByText(/Sin datos/).length).toBeGreaterThan(1)
+  })
+
+  it('shows total spend across all attempts, including failed ones', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      ...report(1),
+      cost_latency: { ...report(1).cost_latency, all_attempts: { attempts: 5, total_cost_usd: 0.75, cost_usd: { mean: 0.375, p50: 0.25, p90: 0.5 }, latency_ms: { mean: 20, p50: 10, p90: 30 } } },
+    }) }))
+    render(<LLMQualityPanel runId="run-1" />)
+    expect(await screen.findByText('Gasto total (todos los intentos, incluidos fallidos): 0,7500 USD en 5 intentos')).toBeInTheDocument()
+  })
+
+  it('renders null or non-object sections as missing data instead of crashing', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      funnel: null, authority: null, rejections: { by_rejection_layer: null }, cost_latency: null, diversity: 'x',
+    }) }))
+    render(<LLMQualityPanel runId="run-1" />)
+    expect(await screen.findByText('YAML parseado → Sin datos')).toBeInTheDocument()
+    expect(screen.getByText(/SCREENING: Sin datos/)).toBeInTheDocument()
+  })
+
+  it('clears the report when the endpoint later answers 404, but keeps it on server errors', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => report(2) })
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValue({ ok: false, status: 404 })
+    vi.stubGlobal('fetch', fetchMock)
+    const { container } = render(<LLMQualityPanel runId="run-1" />)
+    await act(async () => {})
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(screen.getByText('YAML parseado → 2')).toBeInTheDocument()
+    expect(screen.getByText(/Calidad del generador \(datos desactualizados\)/)).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('declares attempts without recorded cost so the total is a minimum', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      ...report(1),
+      cost_latency: { ...report(1).cost_latency, all_attempts: { attempts: 5, cost_unknown_attempts: 3, total_cost_usd: 0.75, cost_usd: { mean: 0.375, p50: 0.25, p90: 0.5 }, latency_ms: { mean: 20, p50: 10, p90: 30 } } },
+    }) }))
+    render(<LLMQualityPanel runId="run-1" />)
+    expect(await screen.findByText(/al menos 0,7500 USD en 5 intentos \(3 sin costo registrado\)/)).toBeInTheDocument()
   })
 })
