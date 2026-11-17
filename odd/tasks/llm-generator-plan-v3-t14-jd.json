@@ -1,0 +1,113 @@
+{
+  "baseline": "4d34cd83 + uncommitted continuation",
+  "round": 1,
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:546",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The restored provider-error streak is never checked before executing another iteration. Synthetic execution stopped after three consecutive provider errors, but resuming executed iteration four despite the limit remaining three. Each resume can grant another provider call until max_iterations, violating the no-extra-attempts invariant."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1595",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The new CLI claims the run before the iterator validates unfinished rows and persisted totals. When validation refuses, its finally block releases the claim as interrupted instead of preserving the original record. A temporary-DB CLI reproduction with NaN cost changed completed to interrupted, erased completed_at, and changed updated_at despite returning failure. This newly bypasses the iterator's read-only refusal protection."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/storage.py:714",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A CLI resume acquires no worker nonce or liveness lease. Consequently, the existing resolve-interrupted endpoint cannot recognize its live owner and permits marking it interrupted. A second CLI can then claim the same run while the first continues. The claim→resolve_worker_interrupted→claim sequence succeeds in a temporary DB; between completed iterations this permits concurrent provider calls and competing writes."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/storage.py:727",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "release_classic_resume is not bound to the owner that claimed the run. After owner A finalizes and owner B claims the terminal row, A's unconditional CLI finally can release B's active claim. A third claimant then succeeds while B still owns execution. Temporary-DB reproduction confirmed B claim, stale A release, and C claim all return true."
+    }
+  ],
+  "duplicates": {
+    "JD-B-004": "JD-A-002",
+    "JD-B-005": "JD-A-003, JD-A-004"
+  },
+  "informational": [
+    {
+      "id": "JD-A-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/hypothesis_critic.py:140",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A malformed binding with status=[] or status={} raises TypeError during set membership rather than returning None. Because the iterations endpoint invokes this helper without catching that exception, one malformed audit causes the entire iterations request to fail instead of omitting the invalid binding."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1607",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A CLI-resumed run keeps stale terminal metadata. The iterator's success path calls `mark_run_completed` without `stop_reason`, and storage.py:2914 keeps the old value via COALESCE. The API worker overwrites `stop_reason` after the loop (worker.py:~330), but the resume path has no equivalent, and the claim does not clear `stop_reason`, `error_message`, `stop_requested` or `pause_requested`. Reproduced: a run with status `failed` and stop_reason `error`, resumed until it stopped on max_failures, ends as status `completed` with stop_reason `error`. History and status then show a wrong stop reason for every resumed run."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1602",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "A CLI resume shows up in the web as an uncontrollable active run. With `in_progress` and a NULL nonce, `reconcile_classic` reports it as worker 'unknown', so `_guard_unresolved_classic` (generator_routes.py:236) returns 409 for every web launch while it runs. The resume path starts no stop/pause DB watcher (the worker has one at worker.py:~290), so the web stop button writes `stop_requested` that nothing reads. If the CLI process is hard-killed, the `finally` release never runs: the run stays `in_progress`, web launches stay blocked and `--resume` refuses, until someone calls `resolve-interrupted` manually. The resume path also omits the worker's `backtest_mode == 'full'` fail-loud guard."
+    },
+    {
+      "id": "JD-B-008",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:498",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The most common interruption can never be resumed. `upsert_llm_iteration_early` writes a `backtesting` row before the long Cribado subprocess (iterator.py:2029), and nothing ever finalizes or removes it: no cleanup exists in storage, run_recovery or the worker. A run killed mid-Cribado, which is the usual case behind `mark_worker_interrupted`, therefore fails the unfinished-iteration check on every resume attempt, with no documented or CLI remedy. Combined with JD-B-004, each attempt also rewrites its status. The S17 recovery works only for runs that stopped cleanly between iterations."
+    },
+    {
+      "id": "JD-B-009",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/RunHistory.tsx:180",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "History clicks are now silently ignored whenever the store status is started, generating, backtesting, paused or running. This applies to the default milestone, AUTO and MANUAL flows, with no toast or error. Before, an AUTO or MANUAL history row loaded its results through `loadRun` without touching the active `runId`, so past results could be reviewed during a long run. Separately, selecting a history milestone whose state is GENERATING, SHORTLISTED or VALIDATING sets the store to `status='generating'` with that `runId` (line 192). If that milestone is actually dead, `busy()` stays true and no other history row can be opened until a page reload. The new test 'does not replace an active run when selecting history' encodes the silent no-op as intended."
+    }
+  ],
+  "corroborating": [
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1595",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A refused `auto-run --resume` mutates the run. `claim_classic_resume` flips the run to `in_progress` and sets `completed_at=NULL` before the iterator's read-only preflight runs (iterator.py:498-502). When the preflight raises, the `finally` at line 1611 calls `release_classic_resume`, which writes `interrupted`. Reproduced on a temp DB through `cli.cmd_auto_run`: a `completed` run with one `backtesting` row, and separately one with an `inf` `cost_usd` row, both exit 1 and go from ('completed', completed_at set) to ('interrupted', None). The same happens for any post-claim failure, such as an unknown provider or missing API key in `StrategyIterator.__init__`. docs/LLM_GENERATOR.md:827 says these cases are rejected 'sin ... modificar el run'. tests/test_llm_generator_cli_resume.py stubs `run_llm`, so no test drives a real refusal after the claim."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/storage.py:722",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The resume claim carries no owner identity or liveness lease, so two processes can own one run. Reproduced with storage calls on a temp DB. Sequence 1: A claims, A's loop finalizes the run as `completed`, B claims, A's `finally` release returns True and flips B's live claim to `interrupted`, then C's claim returns True, so B and C run concurrently. Sequence 2: while a CLI resume is live (`worker_nonce` NULL), `POST /llm/runs/{id}/resolve-interrupted` has no lease to probe (generator_routes.py:3712-3716) and `resolve_worker_interrupted(run, None, 0)` succeeds, after which a second `--resume` claim succeeds. The first loop keeps writing, and `update_run_stats` rewrites `interrupted` back to `in_progress`. Both owners restore the same persisted totals, so each spends up to the full remaining budget and they overwrite each other's rows via INSERT OR REPLACE. Sequence 1 needs a narrow timing window; sequence 2 needs an operator resolve followed by a second resume."
+    }
+  ]
+}

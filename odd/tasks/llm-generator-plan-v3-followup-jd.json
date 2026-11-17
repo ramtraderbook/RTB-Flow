@@ -1,0 +1,92 @@
+{
+  "baseline": "4d34cd83",
+  "status": "awaiting_bounded_correction_authorization",
+  "rows": [
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/exploration_checkpoint.py:50",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Resume drops patience for every pre-Cribado rejection. The checkpoint hashes result.yaml_content (exploration_checkpoint.py:23), but _persist_rejected stores result.yaml_raw as the row's yaml_content (iterator.py:2794); the real parse path always sets yaml_raw (iterator.py:1529, 1589). restore_progress therefore discards parse, validate, fire-rate, critic and duplicate rows as byte-mismatched. Reproduced in memory: a FAIL_PARSE row with yaml_raw plus a rejected row with a checkpoint restore to (0, set()). A resumed run under-counts patience and makes paid provider calls past the configured limit. test_exploration_resume.py passes only because its fixtures never set yaml_raw."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3013",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The critic binding reports status 'verified' and a persisted_sha256 for bytes that are not the ones stored on the rejected persistence path. _iteration_audit_blob hashes result.yaml_content, while _persist_rejected (iterator.py:2794) writes result.yaml_raw into llm_iterations.yaml_content. This covers critic-blocked rows (whose earlier _persist_iteration row is replaced), duplicates, cribado_gate and hypothesis_direction_mismatch rows. Reproduced in memory: the audit says persisted_sha256=4953e38c… status=verified while the stored yaml_content hashes to 77122b5b…. The audit asserts an exact byte binding that is false on one of the two persistence paths. test_critic_yaml_binding.py only exercises the blob helper and never reads a persisted row."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:530",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A refused resume overwrites the run's durable record. The 'unfinished iteration' ValueError is raised inside the loop's try before any counters are restored, so the except handler calls mark_run_completed(final_status='failed', best_fitness=None, passed_count=0, failed_count=0). Its direct-write branch sets status=failed, best_fitness=0.0, passed_count=0, failed_count=0, stop_reason=error; the finally block then calls update_run_stats with zeros. A run that crashed mid-Cribado (leaving the early 'backtesting' row from iterator.py:2008) or has a NULL or unknown outcome row loses its passed and best-fitness counters and is flipped to failed. The doc describes this case only as 'prevents automatic restart'. No test covers the side effects of the refusal."
+    }
+  ],
+  "informational": [
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:587",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "With exploration_progress_v1 ON, save_exploration_checkpoint is the only unguarded storage write in the loop; update_run_stats, _persist_iteration and _persist_rejected are all fail-soft. A transient SQLite error (the worker and the API process share the DB), an identity mismatch, or NaN in the evidence JSON aborts the whole run as failed after the iteration's provider cost is already spent, and before that iteration's counters are applied. Separately, the UPDATE never checks rowcount, so a missing or outcome-mismatched row silently gets no checkpoint."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:537",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Resume restores cost, tokens, pass/fail counts and patience, but not consecutive_failures (reset to 0 at iterator.py:466), consecutive_provider_errors or best_strategy_name. Each resume therefore grants a fresh max_failures and provider-unavailable allowance, so a failing run can spend more than its configured stop criteria allow. Restored cost comes only from persisted row cost_usd, so an iteration whose fail-soft persistence was lost is missing from the budget on resume."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "backend/generator/worker.py:337",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "No shipped entry point reaches the resume reconstruction with the flag ON. The web worker is spawned only from the start routes for a new run_id (generator_routes.py:3109), and the one caller that reuses an existing run_id, CLI auto-run (scripts/llm_generator.py:1572), builds DesignerConfig without features. The S17 'recuperación al reanudar' deliverable is exercised only by tests that stub _run_iteration. The flags-ON tests do not cover a real resume, nor the real 4a-critic block where sizing is applied before the critic."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/RunHistory.tsx:180",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Selecting a milestone from history maps every state other than 'FAILED' to status 'completed'. Validation is only truthiness of milestone.state, so a non-terminal milestone (for example SHORTLISTED or mid-validation; terminal states are VALIDATED, COMPLETED_NO_VALIDATED_CANDIDATE, FAILED) or an unrecognised state value is shown as a completed run with its shortlist. loadStatus (useGenerator.ts:613-616) correctly distinguishes terminal states. Tests cover only VALIDATED, 404 and 503."
+    },
+    {
+      "id": "JD-B-008",
+      "lens": "judgment-day",
+      "location": "backend/api/generator_routes.py:3529",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The iterations API returns critic_issues via read_critic_issues but never exposes critic_yaml_binding. A 'mismatch' or 'unavailable' binding, documented as making findings diagnostic only, is invisible to the web user, who sees the findings as if they applied to the stored YAML."
+    },
+    {
+      "id": "JD-B-009",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3065",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The new equality guard (safe_load of the dumped YAML must equal yaml_dict) turns any value that does not round-trip, such as NaN or a non-safe Python object emitted by yaml.dump, into critic_unavailable. The iteration then proceeds to Cribado with the blocking critic skipped, and only a warning is logged. No test covers a non-round-trippable dict."
+    }
+  ],
+  "duplicates": {
+    "JD-A-001": "JD-B-002"
+  }
+}
