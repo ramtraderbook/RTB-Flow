@@ -1897,6 +1897,39 @@ def _classify_robustness(row: dict) -> str:
     return 'validated'
 
 
+@router.get("/strategies/{strategy_id}/research")
+async def strategy_research(strategy_id: int) -> dict:
+    """Proyección informativa, habilitada por la configuración persistida del run."""
+    from backend.generator.research_record import build_candidate_research_record
+
+    storage = _get_storage()
+    row = await storage.get_strategy_by_id(strategy_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    config = await storage.get_run_config_dict(row.get('run_id') or '')
+    designer = config.get('designer') if isinstance(config, dict) else None
+    features = designer.get('features') if isinstance(designer, dict) else None
+    if not isinstance(features, dict) or features.get('research_record_v1') is not True:
+        raise HTTPException(status_code=404, detail="Not Found")
+    iterations = await storage.get_run_iterations(row.get('run_id') or '')
+    iteration = next((item for item in iterations if item.get('iteration') == row.get('iteration_number') and item.get('strategy_id') == strategy_id), {})
+    try:
+        fitness = json.loads(row.get('fitness_json') or '{}')
+    except (ValueError, TypeError):
+        fitness = {}
+    fitness = fitness if isinstance(fitness, dict) else {}
+    receipt = fitness.get('replay_approval')
+    replay = {}
+    if (isinstance(receipt, dict) and receipt.get('source') == 'fresh_replay'
+            and receipt.get('nautilus_run_id')
+            and receipt.get('nautilus_run_id') == fitness.get('promoted_to_nautilus_run_id')):
+        replay = {'result_class': 'VALIDATED', 'approval': receipt.get('verdict'),
+                  'raw_yaml_sha256': receipt.get('raw_yaml_sha256')}
+    elif row.get('result_class') == 'VALIDATED':
+        replay = {'result_class': 'VALIDATED'}
+    return build_candidate_research_record(row, iteration, config, replay)
+
+
 @router.get("/strategies/{strategy_id}/search-risk")
 async def strategy_search_risk(strategy_id: int) -> dict:
     """Resumen descriptivo de evidencia persistida, sin alterar promoción."""

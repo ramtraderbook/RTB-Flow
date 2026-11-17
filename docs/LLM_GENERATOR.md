@@ -56,6 +56,10 @@ validador con catálogo sin registry y aplica la política tri-state de exits;
 no reproduce el loop completo del iterator ni verifica límites numéricos de SL/TP. `--real-api` siempre se rechaza;
 se requiere presupuesto positivo incluso para solicitar ese modo reservado.
 
+## Ficha de investigación de candidata
+
+`GET /api/generator/strategies/{id}/research` es una proyección de solo lectura habilitada únicamente si el run persistió `designer.features.research_record_v1: true`; en otro caso devuelve el 404 anterior. Distingue hashes raw/canónico y evidencia de Cribado y Replay; no ejecuta Replay, Robustez ni Campaigns. El recibo clásico no suele incluir hash raw y su veredicto no prueba identidad actual del YAML. El export milestone verificado existente sigue siendo el camino de transferencia validada. Ver `docs/generator_evals/M4_EVIDENCE_MODEL.md`.
+
 ## Registro de experimentos
 
 `GET /api/generator/runs/{run_id}/experiment` presenta identidad y evidencia persistida; `GET /api/generator/experiments/compare?runs=a,b` compara entre dos y cinco IDs distintos e informa hashes YAML compartidos. Valores no disponibles se muestran como `unknown`. Los hashes de admisión y solicitud son los persistidos, no identidades reconstruidas para runs históricos. Por candidata reutiliza la clasificación de riesgo existente: Fase C validado/rechazado/obsoleto o no vinculado/sin evidencia; WFO/OOS, DSR y PBO permanecen sin evidencia vinculada. La comparación incluye, para cada par de runs, hashes exclusivos y compartidos y diferencias de veredicto Replay o estado de robustez. Los filtros del operador se muestran y comparan campo por campo tal como se persistieron: `fitness_targets` de LLM y umbrales de nivel superior de AUTO; lo ausente es `unknown`, sin inferir defaults. Las consultas cargan cada run una sola vez y verifican recibos fuera del event loop; un fallo inesperado de una candidata se informa como Fase C `error` con su razón sin impedir el resto del registro. Los enlaces y veredictos son descriptivos y no conceden promoción. Ambos endpoints son de solo lectura.
