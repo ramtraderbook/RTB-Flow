@@ -828,6 +828,29 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    async def save_stopped_llm_iteration(
+        self, *, run_id: str, iteration: int, strategy_name: str,
+        yaml_content: str, cost_usd: float, latency_ms: float,
+        tokens_in: int, tokens_out: int, audit_blob: str,
+    ) -> None:
+        """Cierra una evaluación detenida sin crear estrategia ni silenciar errores."""
+        conn = self._db._conn
+        assert conn is not None
+        await conn.execute(
+            """INSERT OR REPLACE INTO llm_iterations (
+                run_id, iteration, strategy_name, yaml_content, raw_yaml,
+                passes_filters, accepted, created_at, outcome, rejection_layer,
+                rejection_details, cost_usd, latency_ms, tokens_in, tokens_out, llm_audit_json
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, 'skipped', 'stopped', ?, ?, ?, ?, ?, ?)""",
+            (run_id, iteration, strategy_name, yaml_content, yaml_content,
+             datetime.now(timezone.utc).isoformat(),
+             json.dumps({'layer': 'stopped', 'summary': 'stopped by operator during Cribado evaluation',
+                         'payload': None}),
+             cost_usd, latency_ms, tokens_in, tokens_out, audit_blob),
+        )
+        # Fail-closed: si no se pudo persistir, el loop no informa STOPPED exitoso.
+        await conn.commit()
+
     async def save_rejected_strategy(
         self,
         run_id: str,

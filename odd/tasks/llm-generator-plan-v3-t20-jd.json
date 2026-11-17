@@ -1,0 +1,108 @@
+{
+  "target": "T20 initial uncommitted diff at c12dc95b",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2092",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Classifying operator cancellation as FAIL_BACKTEST consumes max_failures: next_consecutive_failures increments the streak, and restore_streaks preserves it on resume without considering rejection_layer='stopped'. A stop at the failure limit therefore prevents further generation on resume despite no evaluation failure. Synthetic reproduction with max_failures=1 returns max_failures after the first operator stop."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2096",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Returning the stopped result does not guarantee STOPPED. On the final iteration, the loop's else sets MAX_ITERATIONS; otherwise budget/failure criteria execute before the stop check. Synthetic probes produce max_iterations and budget_exceeded for operator-cancelled evaluations. Both the worker and record_classic_resume_stop consequently persist completed rather than stopped, contradicting the documented behavior."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2087",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The stop flag does not identify the cancellation's source. If task.cancel() arrives after stop() but before the subprocess polling loop notices the flag, this handler suppresses the external cancellation too. _eval_via_nautilus_subprocess terminates the process only in its cooperative-stop branch; its finally merely deletes the micro-run. This sequence now persists a terminal stopped iteration and finalizes normally while the Cribado subprocess can remain alive, changing shutdown cancellation behavior."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2093",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The 'stopped' row is persisted as FAIL_BACKTEST, which next_consecutive_failures (iterator.py:95-103) and restore_streaks count as an LLM/pipeline failure, and the loop checks _check_stop_criteria (iterator.py:579) before the external stop flag (iterator.py:587). When the operator's stop lands with the streak at max_failures-1, the run ends as MAX_FAILURES and the worker records status 'completed', not 'stopped' as docs/LLM_GENERATOR.md and RESUME_AND_CRITIC_BINDING.md promise. A later auto-run --resume then exits MAX_FAILURES with zero provider calls. Synthetic probe with max_failures=1: first run stop_reason=MAX_FAILURES, restore_streaks=(1,0), resume made 0 provider calls. An operator stop on a valid YAML therefore consumes a max_failures slot and adds 1 to failed_count; patience is not consumed (event 'unknown')."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2094",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The stop handler calls _persist_iteration with no metrics, so save_llm_iteration inserts a generator_strategies row for a strategy that was never evaluated, stamped result_class='LEGACY' (probe: 1 row, 'LEGACY', iteration 1). POST /strategies/{id}/save (generator_routes.py:2122-2123) exempts an explicit 'LEGACY' from the SCREENING fresh-Replay production gate and has no passes_filters check, so every operator Stop now mints a strategy id that can be saved to the production strategies directory without a fresh Replay Nautilus. Existing FAIL_BACKTEST paths have the same weakness; this change adds a new operator-triggered source of such rows. The _persist_iteration call is otherwise redundant, because _persist_rejected immediately INSERT OR REPLACEs the same llm_iterations row."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2095",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "With hypothesis_critic_v1 ON, the 'stopped' row's critic_yaml_binding is 'mismatch' (probe confirmed). _persist_rejected replaces the row written by _persist_iteration with result.yaml_raw (the raw LLM response) and recomputes the binding against those bytes, although the critic inspected the YAML that was actually sent to Cribado. A normal fail_backtest row persists the evaluated YAML and reads 'verified'. An operator stop therefore loses the S17 reviewed-YAML traceability for that iteration, and the stored yaml_content is not the YAML that was being evaluated."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2087",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The handler tells an operator stop from a real task cancellation only by _stop_flag.is_set(). A genuine cancellation (Ctrl+C through asyncio.run, engine or worker shutdown) that reaches the subprocess wait after the flag is set but before the 2 s poll sees it is swallowed: a probe that set the flag and called task.cancel() got a normal STOPPED return instead of CancelledError. On that path proc.terminate() is never called, so the row is closed as 'stopped' while the Cribado child may still be running. This changes cancellation semantics for the ON lane in a narrow window."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:1174",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "Child termination is neither awaited nor verified before the new terminal persistence: proc.terminate() errors are swallowed and there is no wait or kill escalation. _persist_iteration and _persist_rejected are fail-soft, so if the dying child still holds the shared SQLite write lock (or terminate failed), both writes can fail silently. The loop would still report STOPPED while the row stays 'backtesting', which is the orphan this change is meant to remove, now with only a warning logged."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "backend/tests/generator/test_stop_during_cribado.py:51",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The new test replaces _eval_via_nautilus_subprocess with a mock that raises CancelledError, so it never exercises the real poll, terminate, or micro-run delete_run finally block. It also has no case for resume after the stopped row (streak, budget, start iteration), the max_failures ordering in JD-B-001, critic ON, the worker/CLI final status with record_classic_resume_stop, or a non-stop cancellation with the flag ON. The regressions in JD-B-001 to JD-B-004 pass the suite undetected."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "note": "No severe IDs; informational rows addressed by ordinary implementation, not JD correction rounds. Independent risk execution unavailable (worktree preparer), static inspection only; T20 not complete.",
+  "frozen_rows_sha256": "09628b87f383515e40b0991d6d46018f988d80ab69813269dafe1e6479c6638a",
+  "terminal_judgment": "APPROVED",
+  "final_verification": {
+    "focused_tests": 11,
+    "generator_cli_passed": 1029,
+    "backend_exit_code": 0,
+    "backend_total": "unavailable: reporter UnicodeEncodeError after pytest exit 0",
+    "root_passed": 1058,
+    "root_skipped": 1,
+    "cache_code_hash": "671fa38ee0a9f268",
+    "cache_schema": 1,
+    "off_benchmark_sha256": "172f9f4db5dddffa9b6db7cecb607fea069fa8845c67744e026ff6b7ef532e69",
+    "off_cli_api_differential": "identical against HEAD c12dc95b (CLI iterator stubbed)",
+    "protected_paths": [],
+    "job_19": "reporter failure after completed Generator/CLI and backend",
+    "job_20_exit": 0,
+    "independent_execution": "unavailable, not passed",
+    "real_cribado_provider_browser": "not run"
+  }
+}

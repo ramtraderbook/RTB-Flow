@@ -14,6 +14,8 @@ Loop autónomo de generación de estrategias. Orquesta:
 from __future__ import annotations
 
 import asyncio
+
+from backend.generator.llm_designer.cribado_control import CribadoStopped as _CribadoStopped, wait_for_cribado
 import json
 import logging
 import os
@@ -631,6 +633,11 @@ class StrategyIterator:
                 summary.total_latency_ms += iter_result.latency_ms
                 self._total_cost = summary.total_cost_usd
 
+                if exploration_enabled and getattr(iter_result, '_operator_stopped', False):
+                    # El costo ya se contabilizó; una parada no consume fallos ni paciencia.
+                    summary.stop_reason = StopReason.STOPPED
+                    break
+
                 consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
@@ -1165,7 +1172,10 @@ class StrategyIterator:
             # Esperar con polling del stop_flag
             POLL_S = 2.0
             ret_code: int | None = None
-            while True:
+            cooperative_stop = getattr(getattr(self._cfg, 'features', None), 'exploration_progress_v1', False)
+            if cooperative_stop:
+                ret_code = await wait_for_cribado(proc, self._stop_flag)
+            while not cooperative_stop:
                 if self._stop_flag.is_set():
                     logger.info(
                         "[StrategyIterator] Stop detectado durante wait Nautilus iter=%d — terminando proceso",
@@ -2070,14 +2080,29 @@ class StrategyIterator:
             actual = {name for _, name in _iter_condition_refs(yaml_dict_local_n) if name}
             result._hypothesis_warnings = sorted(actual - set(hypothesis_card['card']['indicator_requirements']))
             self._prior_hypotheses.append(hypothesis_card['fingerprint'])
-        _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
-            await self._eval_via_nautilus_subprocess(
-                yaml_dict_local=yaml_dict_local_n,
-                strategy_name=result.strategy_name,
-                iteration=iteration,
-                output_dir=output_dir,
+        try:
+            _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
+                await self._eval_via_nautilus_subprocess(
+                    yaml_dict_local=yaml_dict_local_n,
+                    strategy_name=result.strategy_name,
+                    iteration=iteration,
+                    output_dir=output_dir,
+                )
             )
-        )
+        except _CribadoStopped:
+            # Señal privada: el hijo ya terminó. Nunca capturar CancelledError aquí.
+            result.yaml_content = evaluated_yaml
+            result.outcome = IterationOutcome.SKIPPED
+            result._operator_stopped = True
+            result.error_msg = 'stopped by operator during Cribado evaluation'
+            await self._storage.save_stopped_llm_iteration(
+                run_id=run_id, iteration=iteration, strategy_name=result.strategy_name,
+                yaml_content=evaluated_yaml, cost_usd=result.cost_usd,
+                latency_ms=result.latency_ms, tokens_in=result.prompt_tokens,
+                tokens_out=result.completion_tokens,
+                audit_blob=self._iteration_audit_blob(result, evaluated_yaml),
+            )
+            return result
 
         yaml_content_n = yaml.dump(
             yaml_dict_local_n,

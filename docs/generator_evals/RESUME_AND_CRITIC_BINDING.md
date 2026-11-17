@@ -71,6 +71,13 @@ ensure the supplied bound covers actual spend; the program cannot verify it.
 If the loop does not start, the owning resume restores both the original iteration
 values and the run snapshot; after loop start the discard persists.
 
+An operator Stop (web button or CLI watcher) that arrives during a Cribado
+evaluation no longer leaves such a row when `exploration_progress_v1` is ON: the
+in-flight iteration is closed as `skipped` with layer `stopped` and its known
+LLM cost, without creating a saveable strategy or consuming failures/patience, the loop ends as `stopped`, and the run resumes without
+`--discard-unfinished`. The orphan path above remains for real crashes. With the
+flag OFF the previous behavior (the cancellation propagates) is unchanged.
+
 In the web history, a non-terminal milestone (GENERATING/SHORTLISTED/VALIDATING) is
 shown as in progress only when `/llm/runs/active` confirms that exact milestone is
 live; otherwise it is shown as stopped with a notice, so a dead milestone no longer
