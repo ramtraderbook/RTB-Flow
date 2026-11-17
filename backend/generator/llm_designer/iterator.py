@@ -2446,7 +2446,13 @@ class StrategyIterator:
                 error_names,
             )
 
-            if attempt >= max_retries:
+            features = getattr(self._cfg, 'features', None)
+            budget_exhausted = (
+                (getattr(features, 'hypothesis_planner_v1', False)
+                 or getattr(features, 'structured_strategy_draft_v1', False))
+                and self._total_cost + (result.cost_usd or 0.0) >= self._cfg.max_budget_usd
+            )
+            if attempt >= max_retries or budget_exhausted:
                 # P4 — Populate validation_blacklist con los indicadores ofensivos
                 # antes de rechazar definitivamente. La próxima iter va a recibir
                 # un aviso explícito de que estos indicadores ya fallaron.
@@ -2963,6 +2969,19 @@ class StrategyIterator:
             audit['structured_draft'] = structured
         if critic is not None:
             audit['critic_issues'] = critic
+        if structured is not None:
+            def redact(value):
+                if isinstance(value, str):
+                    return StrategyIterator._redact_structured(value)
+                if isinstance(value, list):
+                    return [redact(item) for item in value]
+                if isinstance(value, dict):
+                    import re
+                    return {StrategyIterator._redact_structured(str(key)):
+                            ('[redacted]' if re.fullmatch(r'(?i)api[_-]?key', str(key)) else redact(item))
+                            for key, item in value.items()}
+                return value
+            audit = redact(audit)
         return json.dumps(audit, ensure_ascii=False)
 
     async def _apply_hypothesis_critic(self, result: IterationResult, yaml_dict: dict, iteration: int) -> bool:

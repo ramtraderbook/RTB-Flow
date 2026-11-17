@@ -1,0 +1,49 @@
+{
+  "initial_review_tree": "55838bb7229e9f2a2331e37c25e489377bdeee43",
+  "round": 1,
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/hypothesis_planner.py:127",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Enabling planner plus structured output bypasses M3's provider-compatibility fix: the planner still requests ResponseFormat.JSON before the structured designer runs. AnthropicProvider translates this into betas passed to client.messages.create; binding against the installed SDK deterministically raises unexpected keyword argument 'betas'. Consequently, direct-Anthropic combined runs repeatedly fail in planning and never reach structured generation, regardless of its TEXT override."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2553",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Semantic repair launches another paid request without checking accumulated planner-plus-designer cost against the run budget. An in-memory combined-flags reproduction with budget $0.30, planner cost $0.20 and designer cost $0.15 still invoked a $0.15 repair, reaching $0.50. This is an additional request after reported expenditure already exceeded the limit, not merely unavoidable overshoot by one in-flight call."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2957",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Combined audit serialization sanitizes the structured payload and then inserts the entire hypothesis card without redaction. A synthetic api_key=SYNTHETIC_CREDENTIAL is redacted from structured raw_response but survives unchanged in hypothesis_card.card.mechanism in the same persisted audit. If planning echoes a credential from the brief, it is stored and subsequently exposed through the iterations API despite structured-output redaction being enabled."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/api/generator_routes.py:3524",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The iterations endpoint changes historical and all-flags-OFF responses unconditionally: it adds hypothesis_card:null where master returned no such field. It also exposes hypothesis_card and critic_issues from arbitrary existing audit content without checking the persisted flags, enabling their UI sections for runs that never enabled these features. An in-memory historical-run reproduction confirms the response change, violating the explicitly required OFF API/UI equivalence."
+    }
+  ],
+  "duplicates": {
+    "JD-B-001": "JD-A-001",
+    "JD-B-002": "JD-A-003"
+  },
+  "informational": {
+    "JD-B-003": "Corroborates JD-A-004"
+  }
+}

@@ -24,6 +24,10 @@ async def test_iteration_card_response_is_additive_read_only_and_handles_old_row
                                  (4, json.dumps({'critic_issues': critic}))]:
             await storage.save_rejected_strategy('run', iteration, f's{iteration}', 'bad yaml', 'parse', 'bad', 'fail_parse', audit_blob=audit)
         before = db._conn.total_changes
+        from unittest.mock import AsyncMock
+        monkeypatch.setattr(storage, 'get_run_config_dict', AsyncMock(return_value={
+            'designer': {'features': {'hypothesis_planner_v1': True, 'hypothesis_critic_v1': True}}
+        }))
         monkeypatch.setattr(routes, '_storage', storage)
         app = FastAPI()
         app.include_router(routes.router)
