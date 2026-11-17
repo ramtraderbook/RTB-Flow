@@ -20,12 +20,7 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
     let current = true
     setDetail(null)
     setRisk(null)
-    setResearch(null)
     setError('')
-    fetch(`/api/generator/strategies/${strategyId}/research`)
-      .then((response) => { if (!response.ok) throw new Error('research unavailable'); return response.json() })
-      .then((data) => { if (current && data?.research && data?.yaml && data?.screening && data?.fresh_replay) setResearch({ id: String(strategyId), data }) })
-      .catch(() => { if (current) setResearch(null) })
     fetch(`/api/generator/strategies/${strategyId}/search-risk`)
       .then((response) => { if (!response.ok) throw new Error('risk unavailable'); return response.json() })
       .then((data) => { if (current && data?.attempts && data?.robustness && Array.isArray(data?.sample_warnings)) setRisk(data) })
@@ -39,6 +34,17 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
       .catch(() => { if (current) setError('Detalle de estrategia no disponible.') })
     return () => { current = false }
   }, [strategyId])
+
+  useEffect(() => {
+    let current = true
+    setResearch(null)
+    const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+    fetch(`/api/generator/strategies/${strategyId}/research`)
+      .then((response) => { if (!response.ok) throw new Error('research unavailable'); return response.json() })
+      .then((data) => { if (current && isObject(data) && isObject(data.research) && isObject(data.yaml) && isObject(data.screening) && isObject(data.fresh_replay)) setResearch({ id: String(strategyId), data }) })
+      .catch(() => { if (current) setResearch(null) })
+    return () => { current = false }
+  }, [strategyId, replay.phase, replay.approval])
 
   if (error) return <div role="alert">{error}</div>
   if (!detail) return <div role="status">Cargando detalle…</div>
@@ -70,7 +76,9 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
         <div>Replay: {research.data.fresh_replay.result_class ?? 'UNKNOWN'} · {research.data.fresh_replay.approval ?? 'MISSING'}</div>
         <div>Vínculo YAML: {research.data.fresh_replay.yaml_binding ?? 'UNVERIFIED'}{research.data.fresh_replay.yaml_binding !== 'VERIFIED' ? ' · no verificado' : ''}</div>
         <div>No lanzado por el Generador</div>
-        <a href={`/api/generator/strategies/${strategyId}/research/export-manifest`} download>Descargar manifest</a>
+        {research.data.fresh_replay.yaml_binding === 'MISMATCH'
+          ? <div>Bytes distintos a los validados — aprobación inválida</div>
+          : <a href={`/api/generator/strategies/${strategyId}/research/export-manifest`} download>Descargar manifest</a>}
       </section>}
       <button type="button" onClick={handleSave} disabled={!validIdentity || rejected || !!replay.phase || saving}>Guardar estrategia</button>
       {rejected && <div>Replay rechazado: no se puede guardar.</div>}

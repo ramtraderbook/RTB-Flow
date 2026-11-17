@@ -16,9 +16,15 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
 it('hides the research section when the endpoint is disabled', async () => {
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/research') ? response({}, 404) : response(detail)))
+  let resolveResearch!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { resolveResearch = resolve })
+  const fetcher = vi.fn((url: string) => url.endsWith('/research') ? pending : Promise.resolve(response(detail)))
+  vi.stubGlobal('fetch', fetcher)
   render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
   await screen.findByRole('button', { name: 'Guardar estrategia' })
+  resolveResearch(response({}, 404))
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/strategies/42/research'))
+  await pending
   await waitFor(() => expect(screen.queryByText('Registro de investigación')).not.toBeInTheDocument())
 })
 
@@ -35,6 +41,23 @@ it('displays research evidence and clearly labels unverified binding', async () 
   expect(screen.getByText(/UNVERIFIED.*no verificado/i)).toBeInTheDocument()
   expect(screen.getByText('No lanzado por el Generador')).toBeInTheDocument()
   expect(screen.getByRole('link', { name: /manifest/i })).toHaveAttribute('href', '/api/generator/strategies/42/research/export-manifest')
+})
+
+it('hides manifest and invalidates approval on mismatched bytes', async () => {
+  const record = { research: {}, yaml: {}, screening: {}, fresh_replay: { result_class: 'VALIDATED', approval: 'INVALIDATED_BY_MISMATCH', yaml_binding: 'MISMATCH' } }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/research') ? response(record) : response(detail)))
+  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  expect(await screen.findByText('Bytes distintos a los validados — aprobación inválida')).toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: /manifest/i })).not.toBeInTheDocument()
+})
+
+it.each([response({}, 500), response({ research: 'invalid', yaml: [], screening: {}, fresh_replay: {} })])('hides unavailable or malformed research', async (researchResponse) => {
+  const fetcher = vi.fn(async (url: string) => url.endsWith('/research') ? researchResponse : response(detail))
+  vi.stubGlobal('fetch', fetcher)
+  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  await screen.findByRole('button', { name: 'Guardar estrategia' })
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/strategies/42/research'))
+  expect(screen.queryByText('Registro de investigación')).not.toBeInTheDocument()
 })
 
 it('loads search risk for the selected candidate', async () => {
@@ -75,20 +98,23 @@ it('shows the server save rejection message and allows a later retry without dup
 })
 
 it('launches the public Replay API with persisted owning-run identity, dates and faithful mode', async () => {
+  let promoted = false
   const fetcher = vi.fn(async (url: string, _options?: RequestInit) => {
+    if (url.endsWith('/research')) return promoted ? response({ hypothesis_id: 'after-replay', research: {}, yaml: {}, screening: {}, fresh_replay: {} }) : response({}, 404)
     if (url.endsWith('/replay-approval-preflight')) return response({ ready: true })
     if (url === '/api/generator/strategies/42') return response(detail)
     if (url === '/api/generator/runs/owning-run') return response({
       date_from: '2026-03-01', date_to: '2026-03-10', initial_capital: 250, leverage: 2 })
     if (url === '/api/nautilus/backtest/run') return response({ run_id: 'fresh' })
     if (url.endsWith('/fresh/status')) return response({ status: 'done' })
-    if (url.endsWith('/42/promote')) return response({ replay_approval: { verdict: 'APPROVED', checks: [] } })
+    if (url.endsWith('/42/promote')) { promoted = true; return response({ replay_approval: { verdict: 'APPROVED', checks: [] } }) }
     throw new Error('Unexpected mocked request: ' + url)
   })
   vi.stubGlobal('fetch', fetcher)
   render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Validar con Replay completo' }))
   expect(await screen.findByText('APROBADA · Replay completo')).toBeInTheDocument()
+  expect(await screen.findByText(/after-replay/)).toBeInTheDocument()
   const launch = fetcher.mock.calls.find(([url]) => url === '/api/nautilus/backtest/run')
   expect(launch).toBeDefined()
   expect(JSON.parse(launch![1]!.body as string)).toMatchObject({

@@ -30,7 +30,8 @@ def test_projection_evidence_and_hashes():
         assert build_candidate_research_record(row, {}, {}, facts)['fresh_replay']['approval'] == verdict
     mismatch = build_candidate_research_record(row, {}, {}, {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'raw_yaml_sha256': 'incorrect'})
     assert mismatch['fresh_replay']['hash_mismatch'] is True
-    assert mismatch['fresh_replay']['approval'] == 'APPROVED'
+    assert mismatch['fresh_replay']['approval'] == 'INVALIDATED_BY_MISMATCH'
+    assert mismatch['fresh_replay']['persisted_approval'] == 'APPROVED'
     assert mismatch['fresh_replay']['yaml_binding'] == 'MISMATCH'
     verified = build_candidate_research_record(row, {}, {}, {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'raw_yaml_sha256': record['yaml']['raw_sha256']})
     assert verified['fresh_replay']['yaml_binding'] == 'VERIFIED'
@@ -76,7 +77,7 @@ async def test_restart_replay_and_persisted_flag(tmp_path, monkeypatch):
     try:
         storage = GeneratorStorage(db); await storage.initialize()
         conn = db._conn
-        config = {'designer': {'features': {'research_record_v1': True}}}
+        config = {'designer': {'features': {'research_record_v1': True}}, 'date_from': '2026-01-01', 'date_to': '2026-01-02'}
         await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES ('r','completed','llm',?,'now')", (json.dumps(config),))
         await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,result_class,fitness_json,created_at) VALUES ('r','s','LONG','name: s',1,'SCREENING','{}','now')")
         await conn.commit()
@@ -110,10 +111,13 @@ async def test_restart_replay_and_persisted_flag(tmp_path, monkeypatch):
             storage = GeneratorStorage(db); monkeypatch.setattr(routes, '_storage', storage)
             again = await client.get('/api/generator/strategies/1/research')
             assert again.json() == first.json()
-            receipt = {'source': 'fresh_replay', 'nautilus_run_id': 'n', 'verdict': 'APPROVED', 'raw_yaml_sha256': 'bad'}
+            receipt = {'source': 'fresh_replay', 'nautilus_run_id': 'n', 'verdict': 'APPROVED', 'raw_yaml_sha256': 'bad', 'date_from': '2026-01-01', 'date_to': '2026-01-02'}
             await storage.record_strategy_promotion(1, 'n', receipt)
             second = await client.get('/api/generator/strategies/1/research')
-            assert second.json()['fresh_replay']['approval'] == 'APPROVED'
+            assert second.json()['fresh_replay']['approval'] == 'INVALIDATED_BY_MISMATCH'
+            assert second.json()['fresh_replay']['persisted_approval'] == 'APPROVED'
+            blocked = await client.get('/api/generator/strategies/1/research/export-manifest')
+            assert (blocked.status_code, blocked.json()) == (409, {'detail': 'yaml_binding_mismatch'})
             assert second.json()['fresh_replay']['yaml_binding'] == 'MISMATCH'
             config['designer']['features']['research_record_v1'] = False
             await db._conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (json.dumps(config), 'r')); await db._conn.commit()
@@ -151,11 +155,37 @@ async def test_verified_milestone_export_is_read_only(tmp_path, monkeypatch):
             assert result.json()['fresh_replay']['yaml_binding'] == 'VERIFIED'
             assert result.json()['fresh_replay']['approval'] == 'MISSING'
         assert conn.total_changes == changes
+        await conn.execute("UPDATE generator_runs SET config_json=? WHERE run_id='r'", (json.dumps({'designer': {'features': {'research_record_v1': True}}, 'date_from': '2026-01-01', 'date_to': '2026-01-02'}),))
+        await conn.commit()
+        classic = {'source': 'fresh_replay', 'nautilus_run_id': 'n', 'verdict': 'APPROVED', 'date_from': '2026-01-01', 'date_to': '2026-01-02'}
+        await storage.record_strategy_promotion(1, 'n', classic)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            combined = (await client.get('/api/generator/strategies/1/research')).json()['fresh_replay']
+            assert combined['approval'] == 'APPROVED' and combined['yaml_binding'] == 'UNVERIFIED'
+        await conn.execute("UPDATE generator_strategies SET fitness_json='{}' WHERE id=1")
         await conn.execute("UPDATE generator_strategies SET yaml_content='name: altered' WHERE id=1")
         await conn.commit()
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             result = await client.get('/api/generator/strategies/1/research')
             assert result.json()['fresh_replay']['yaml_binding'] == 'MISMATCH'
+            assert result.json()['fresh_replay']['binding_reason'] != 'UNKNOWN'
+            assert (await client.get('/api/generator/strategies/1/research/export-manifest')).status_code == 409
+            async def broken(_run): raise AttributeError('bad receipt')
+            monkeypatch.setattr(storage, 'get_validated_candidate_export', broken)
+            result = await client.get('/api/generator/strategies/1/research')
+            assert result.status_code == 200
+            assert result.json()['fresh_replay']['yaml_binding'] == 'MISMATCH'
+            assert result.json()['fresh_replay']['binding_reason'] == 'AttributeError'
+            await conn.execute("UPDATE generator_runs SET config_json=? WHERE run_id='r'", (json.dumps({'designer': {'features': {'research_record_v1': True}}, 'date_from': '2026-01-01', 'date_to': '2026-01-02'}),))
+            await conn.commit()
+            classic = {'source': 'fresh_replay', 'nautilus_run_id': 'n', 'verdict': 'APPROVED', 'date_from': '2026-01-01', 'date_to': '2026-01-02'}
+            await storage.record_strategy_promotion(1, 'n', classic)
+            combined = (await client.get('/api/generator/strategies/1/research')).json()['fresh_replay']
+            assert combined['approval'] == 'APPROVED' and combined['yaml_binding'] == 'UNVERIFIED'
+            await conn.execute("UPDATE generator_strategies SET fitness_json='{}' WHERE id=1")
+            await conn.execute("UPDATE validated_candidates SET strategy_id=2 WHERE candidate_id='c'"); await conn.commit()
+            other = (await client.get('/api/generator/strategies/1/research')).json()['fresh_replay']
+            assert other['result_class'] == 'UNKNOWN' and other['approval'] == 'MISSING'
     finally:
         await db.close()
 
@@ -195,6 +225,36 @@ async def test_manifest_projects_persisted_is_economics_and_exact_yaml(tmp_path,
             assert (await client.get('/api/generator/strategies/999/research/export-manifest')).status_code == 404
         assert changes == conn.total_changes
         assert not any(name.startswith('backend_nautilus.campaign') for name in set(sys.modules) - before)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_receipt_authority_window_audit_and_manifest(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / 'authority.sqlite')); await db.connect()
+    try:
+        storage = GeneratorStorage(db); await storage.initialize(); conn = db._conn
+        config = {'designer': {'features': {'research_record_v1': True}}, 'date_from': '2026-01-01', 'date_to': '2026-01-02', 'initial_capital': 100, 'fees_pct': 0.1}
+        await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES ('r','completed','llm',?,'now')", (json.dumps(config),))
+        await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,result_class,iteration_number,fitness_json,created_at) VALUES ('r','s','LONG','name: s',1,'VALIDATED',1,'{}','now')")
+        audit = {'hypothesis_card': {'card': {'thesis_id': 'h', 'archetype': 'a', 'provenance': {'planner_template_version': 'v42'}}, 'fingerprint': 'f'}}
+        await conn.execute("INSERT INTO llm_iterations (run_id,iteration,strategy_name,created_at,llm_audit_json) VALUES ('r',1,'s','now',?)", (json.dumps(audit),))
+        await conn.commit(); monkeypatch.setattr(routes, '_storage', storage)
+        app = FastAPI(); app.include_router(routes.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            async def fetch(): return (await client.get('/api/generator/strategies/1/research')).json()
+            base = await fetch()
+            assert base['research']['prompt_version'] == 'v42' and base['hypothesis_id'] == 'h'
+            assert base['screening']['result_class'] == 'UNKNOWN' and base['fresh_replay']['result_class'] == 'UNKNOWN'
+            good = {'source': 'fresh_replay', 'nautilus_run_id': 'n', 'verdict': 'APPROVED', 'date_from': '2026-01-01', 'date_to': '2026-01-02', 'economics': {'fees_pct': 0.25}}
+            for patch in ({'source': 'other'}, {'nautilus_run_id': 'other'}, {'date_from': '2025-01-01'}):
+                await conn.execute('UPDATE generator_strategies SET fitness_json=? WHERE id=1', (json.dumps({'promoted_to_nautilus_run_id': 'n', 'replay_approval': {**good, **patch}}),)); await conn.commit()
+                assert (await fetch())['fresh_replay']['result_class'] == 'UNKNOWN'
+            await storage.record_strategy_promotion(1, 'n', good)
+            manifest = (await client.get('/api/generator/strategies/1/research/export-manifest')).json()
+            assert manifest['nautilus_run_id'] == 'n'
+            assert manifest['candidate_id'] == manifest['attempt_id'] == manifest['receipt_sha256'] == 'UNKNOWN'
+            assert manifest['economics']['fees_pct'] == 0.25
     finally:
         await db.close()
 

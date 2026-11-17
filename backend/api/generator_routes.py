@@ -1922,36 +1922,32 @@ async def strategy_research(strategy_id: int) -> dict:
     replay = {}
     if (isinstance(receipt, dict) and receipt.get('source') == 'fresh_replay'
             and receipt.get('nautilus_run_id')
-            and receipt.get('nautilus_run_id') == fitness.get('promoted_to_nautilus_run_id')):
+            and receipt.get('nautilus_run_id') == fitness.get('promoted_to_nautilus_run_id')
+            and config.get('date_from') and config.get('date_to')
+            and receipt.get('date_from') == config['date_from']
+            and receipt.get('date_to') == config['date_to']):
         replay = {'result_class': 'VALIDATED', 'approval': receipt.get('verdict'),
-                  'raw_yaml_sha256': receipt.get('raw_yaml_sha256')}
-    elif row.get('result_class') == 'VALIDATED':
-        replay = {'result_class': 'VALIDATED'}
-    # The milestone exporter validates receipt authority and both YAML hashes.
-    # A different candidate from the same run is never evidence for this row.
+                  'raw_yaml_sha256': receipt.get('raw_yaml_sha256'),
+                  'nautilus_run_id': receipt.get('nautilus_run_id'),
+                  'receipt_sha256': receipt.get('receipt_sha256'), 'economics': receipt.get('economics')}
+    # Never mix a classic verdict and a different milestone's binding.
     candidate = await storage.get_validated_candidate(row.get('run_id') or '')
-    if candidate and candidate.get('strategy_id') == strategy_id:
-        from backend.generator.storage import ValidatedCandidateExportError
+    if not replay and candidate and candidate.get('strategy_id') == strategy_id:
         try:
             export = await storage.get_validated_candidate_export(row.get('run_id') or '')
-        except (ValidatedCandidateExportError, ValueError, TypeError, KeyError):
-            export = None
-            # A failed export cannot certify a match, but the linked persisted
-            # artifact hash can still expose a definite mismatch.
-            try:
-                attempts = await storage.get_validation_attempts(row.get('run_id') or '')
-                attempt = next((item for item in attempts if item.get('attempt_id') == candidate.get('attempt_id') and item.get('strategy_id') == strategy_id), {})
-                receipt_data = attempt.get('receipt') or {}
-                hashes = receipt_data.get('artifact_hashes') or {}
-                expected = hashes.get('strategy.yaml')
-                text = row.get('yaml_content')
-                if isinstance(expected, str) and expected and isinstance(text, str) and text and expected != hashlib.sha256(text.encode('utf-8')).hexdigest():
-                    replay = {**replay, 'raw_yaml_sha256': expected}
-            except (ValueError, TypeError, AttributeError):
-                pass
-        if export and export.get('strategy_id') == strategy_id:
-            replay = {**replay, 'result_class': 'VALIDATED',
-                      'raw_yaml_sha256': export.get('fresh_artifact_raw_yaml_sha256')}
+            if export and export.get('strategy_id') == strategy_id:
+                fresh = export.get('fresh_receipt') or {}
+                replay = {'result_class': 'VALIDATED', 'raw_yaml_sha256': export.get('fresh_artifact_raw_yaml_sha256'),
+                          'candidate_id': export.get('candidate_id'), 'attempt_id': export.get('attempt_id'),
+                          'receipt_sha256': export.get('receipt_sha256'),
+                          'nautilus_run_id': fresh.get('nautilus_run_id'), 'economics': fresh.get('economics')}
+        except Exception as exc:
+            replay = {'binding_error': type(exc).__name__}
+    # Only explicit scalar economics are exposed, never arbitrary receipt content.
+    economics = replay.get('economics')
+    replay['economics'] = {key: value for key, value in economics.items()
+                           if key in ('initial_capital', 'leverage', 'taker_fee', 'maker_fee', 'slippage_pct', 'fees_pct', 'maker_fees_pct')
+                           and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)} if isinstance(economics, dict) else {}
     return build_candidate_research_record(row, iteration, config, replay)
 
 
@@ -1959,12 +1955,15 @@ async def strategy_research(strategy_id: int) -> dict:
 async def strategy_research_export_manifest(strategy_id: int) -> dict:
     """Artefacto descriptivo de transferencia; no es aprobación de Campaigns."""
     record = await strategy_research(strategy_id)
+    if record['fresh_replay']['yaml_binding'] == 'MISMATCH':
+        raise HTTPException(status_code=409, detail='yaml_binding_mismatch')
     config = await _get_storage().get_run_config_dict(record['generator_run_id'])
     config = config if isinstance(config, dict) else {}
+    receipt_economics = record['fresh_replay']['economics']
     # Only scalar, explicitly named IS/economics fields may leave the Generator.
     def persisted(key: str, kinds: tuple) -> object:
-        value = config.get(key)
-        return value if isinstance(value, kinds) and not isinstance(value, bool) else 'UNKNOWN'
+        value = receipt_economics.get(key, config.get(key)) if kinds == (int, float) else config.get(key)
+        return value if isinstance(value, kinds) and not isinstance(value, bool) and (not isinstance(value, (int, float)) or math.isfinite(value)) else 'UNKNOWN'
 
     return {
         'schema_version': 1,
@@ -1977,6 +1976,8 @@ async def strategy_research_export_manifest(strategy_id: int) -> dict:
         'window': {key: persisted(key, (str,)) for key in ('date_from', 'date_to')},
         'economics': {key: persisted(key, (int, float)) for key in
                       ('initial_capital', 'leverage', 'taker_fee', 'maker_fee', 'slippage_pct', 'fees_pct', 'maker_fees_pct')},
+        **{key: record['fresh_replay'][key] for key in ('nautilus_run_id', 'candidate_id', 'attempt_id', 'receipt_sha256')},
+        'economics_units': {'initial_capital': 'USDT', 'leverage': 'multiplier', 'taker_fee': 'fraction', 'maker_fee': 'fraction', 'slippage_pct': 'percent', 'fees_pct': 'percent', 'maker_fees_pct': 'percent'},
         'generated_by': 'generator_llm',
     }
 

@@ -36,7 +36,7 @@ def build_candidate_research_record(strategy_row: dict, iteration_row: dict,
         canonical = canonical_yaml_sha256(text) if isinstance(text, str) and text else 'UNKNOWN'
     except (TypeError, ValueError, yaml.YAMLError):
         canonical = 'UNKNOWN'
-    screening_class = strategy_row.get('result_class') or 'UNKNOWN'
+    screening_class = 'SCREENING' if strategy_row.get('result_class') == 'SCREENING' else 'UNKNOWN'
     eligibility = 'unknown'
     if screening_class == 'SCREENING':
         if evidence.get('eligible') is True:
@@ -50,7 +50,12 @@ def build_candidate_research_record(strategy_row: dict, iteration_row: dict,
     binding = 'UNVERIFIED'
     if isinstance(expected, str) and expected and raw != 'UNKNOWN':
         binding = 'VERIFIED' if expected == raw else 'MISMATCH'
+    if replay_facts.get('binding_error'):
+        binding = 'MISMATCH'
     mismatch = binding == 'MISMATCH'
+    persisted_approval = approval
+    if mismatch:
+        approval = 'INVALIDATED_BY_MISMATCH'
     return {
         'schema_version': 1, 'origin': 'generator_llm',
         'generator_run_id': strategy_row.get('run_id') or 'UNKNOWN',
@@ -60,8 +65,15 @@ def build_candidate_research_record(strategy_row: dict, iteration_row: dict,
         'yaml': {'raw_sha256': raw, 'canonical_sha256': canonical},
         'research': {'archetype': card.get('archetype') or 'UNKNOWN',
                      'thesis_fingerprint': card_info.get('fingerprint') or 'UNKNOWN',
-                     'prompt_version': card.get('provenance', {}).get('prompt_version', 'UNKNOWN') if isinstance(card.get('provenance'), dict) else 'UNKNOWN'},
+                     'prompt_version': card.get('provenance', {}).get('planner_template_version', 'UNKNOWN') if isinstance(card.get('provenance'), dict) else 'UNKNOWN'},
         'screening': {'result_class': screening_class, 'eligibility': eligibility},
-        'fresh_replay': {'result_class': replay_class, 'approval': approval, 'yaml_binding': binding, 'hash_mismatch': mismatch},
+        'fresh_replay': {'result_class': replay_class, 'approval': approval, 'persisted_approval': persisted_approval,
+                         'yaml_binding': binding, 'hash_mismatch': mismatch,
+                         'binding_reason': replay_facts.get('binding_error') or 'UNKNOWN',
+                         'nautilus_run_id': replay_facts.get('nautilus_run_id') or 'UNKNOWN',
+                         'candidate_id': replay_facts.get('candidate_id') or 'UNKNOWN',
+                         'attempt_id': replay_facts.get('attempt_id') or 'UNKNOWN',
+                         'receipt_sha256': replay_facts.get('receipt_sha256') or 'UNKNOWN',
+                         'economics': _object(replay_facts.get('economics'))},
         'campaigns': {'state': 'NOT_LAUNCHED_BY_GENERATOR'},
     }
