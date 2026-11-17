@@ -291,33 +291,8 @@ class PromptBuilder:
 
     # ── Interfaz pública ──────────────────────────────────────────────────────
 
-    def build_request(
-        self,
-        iteration: int,
-        history: list[LLMMessage],
-        last_result: IterationResult | None = None,
-        validation_blacklist: dict[str, list[int]] | None = None,
-        archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
-        required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
-        stall_signal: dict | None = None,
-        last_directions: list[str] | None = None,
-        hypothesis_context: str | None = None,
-    ) -> LLMRequest:
-        """Construye el LLMRequest para la iteración dada.
-
-        Args:
-            iteration: Número de iteración (1-based).
-            history:   Historial de mensajes previos (ya trimado por ContextManager).
-            last_result: Resultado de la iteración anterior (None en la primera).
-            validation_blacklist: Memoria intra-run de combos R01/RA01 que ya fallaron.
-                                   Se inyecta en el iterate prompt para que el LLM no repita.
-            archetype_slot_blacklist: Memoria de RA01 missing slot (arquetipo+family
-                                       que repitió). Distinto del anterior porque RA01
-                                       missing no tiene "indicador ofensivo".
-            stall_signal: Señal de estancamiento por familia detectada por P6 en
-                          iterator.py. Formato: {family, count, best_fitness, iters}.
-                          Si None, no se inyecta aviso de stall.
-        """
+    def prepare_iteration(self, iteration: int, last_result: IterationResult | None) -> str:
+        """Resolve the archetype exactly once using the existing rotation policy."""
         # Avanzar arquetipo en iteraciones > 1 con política anti-stall:
         # - Si el outcome anterior fue FAIL_VALIDATE (semántico), NO rotar
         #   para que el feedback sea accionable en el mismo arquetipo.
@@ -352,7 +327,24 @@ class PromptBuilder:
                 # Outcome no-semántico: rotar normalmente y resetear streak
                 self._semantic_fail_streak = 0
                 self.advance_archetype()
+        return self._current_archetype
 
+    def build_request(
+        self,
+        iteration: int,
+        history: list[LLMMessage],
+        last_result: IterationResult | None = None,
+        validation_blacklist: dict[str, list[int]] | None = None,
+        archetype_slot_blacklist: dict[tuple[str, str], list[int]] | None = None,
+        required_fingerprints: dict[tuple, list[tuple[int, str, float]]] | None = None,
+        stall_signal: dict | None = None,
+        last_directions: list[str] | None = None,
+        hypothesis_context: str | None = None,
+        archetype_prepared: bool = False,
+    ) -> LLMRequest:
+        """Construye el LLMRequest para la iteración dada."""
+        if not archetype_prepared:
+            self.prepare_iteration(iteration, last_result)
         system = self._build_system_prompt()
 
         if iteration == 1 or last_result is None:

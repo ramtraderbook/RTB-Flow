@@ -1251,7 +1251,7 @@ class StrategyIterator:
             planner.max_budget_usd = max(0.0, self._cfg.max_budget_usd - self._total_cost)
             allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
             catalog = {name: value for name, value in self._get_semantic_catalog().items() if name in allowed}
-            archetypes = ([self._run.archetype] if self._run.archetype else self._prompt_builder._all_archetypes)
+            archetypes = [self._prompt_builder.prepare_iteration(iteration, last_result)]
             planned = await planner.plan_brief(
                 {'direction': self._run.direction, 'archetypes': archetypes, 'strategy_brief': self._run.strategy_brief},
                 self._strategy_intent, catalog, self._prior_hypotheses,
@@ -1275,7 +1275,14 @@ class StrategyIterator:
                 'card_sha256': card_sha256(planned.card), 'fingerprint': fingerprint_card(planned.card, catalog),
             }
             self._prior_hypotheses.append(result._hypothesis_card['fingerprint'])
+            if self._total_cost + result.cost_usd >= self._cfg.max_budget_usd:
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_planner: Remaining run budget exhausted'
+                result.latency_ms = (time.time() - t0) * 1000
+                await self._persist_iteration(result, iteration)
+                return result
             hypothesis_kwargs['hypothesis_context'] = planner.serialize_card_for_strategy_prompt(planned.card)
+            hypothesis_kwargs['archetype_prepared'] = True
         request = self._prompt_builder.build_request(
             iteration=iteration,
             history=history,
