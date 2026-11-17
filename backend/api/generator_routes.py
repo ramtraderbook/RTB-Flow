@@ -1897,21 +1897,32 @@ def _classify_robustness(row: dict) -> str:
     return 'validated'
 
 
+def _run_feature_enabled(config: object, flag: str) -> bool:
+    """Flag de Generator persistido en el run (designer.features); ausente ⇒ OFF."""
+    designer = config.get('designer') if isinstance(config, dict) else None
+    features = designer.get('features') if isinstance(designer, dict) else None
+    return isinstance(features, dict) and features.get(flag) is True
+
+
 @router.get("/strategies/{strategy_id}/research")
 async def strategy_research(strategy_id: int) -> dict:
     """Proyección informativa, habilitada por la configuración persistida del run."""
-    from backend.generator.research_record import build_candidate_research_record
-
     storage = _get_storage()
     row = await storage.get_strategy_by_id(strategy_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Not Found")
     config = await storage.get_run_config_dict(row.get('run_id') or '')
-    designer = config.get('designer') if isinstance(config, dict) else None
-    features = designer.get('features') if isinstance(designer, dict) else None
-    if not isinstance(features, dict) or features.get('research_record_v1') is not True:
+    if not _run_feature_enabled(config, 'research_record_v1'):
         raise HTTPException(status_code=404, detail="Not Found")
     iterations = await storage.get_run_iterations(row.get('run_id') or '')
+    return await _research_record_for(storage, row, config, iterations)
+
+
+async def _research_record_for(storage: Any, row: dict, config: dict, iterations: list[dict]) -> dict:
+    """Arma el research record de una estrategia (sin gate: lo aplica el llamador)."""
+    from backend.generator.research_record import build_candidate_research_record
+
+    strategy_id = row.get('id')
     iteration = next((item for item in iterations if item.get('iteration') == row.get('iteration_number') and item.get('strategy_id') == strategy_id), {})
     try:
         fitness = json.loads(row.get('fitness_json') or '{}')
@@ -1980,6 +1991,33 @@ async def strategy_research_export_manifest(strategy_id: int) -> dict:
         'economics_units': {'initial_capital': 'USDT', 'leverage': 'multiplier', 'taker_fee': 'fraction', 'maker_fee': 'fraction', 'slippage_pct': 'percent', 'fees_pct': 'percent', 'maker_fees_pct': 'percent'},
         'generated_by': 'generator_llm',
     }
+
+
+@router.get("/llm/runs/{run_id}/quality")
+async def llm_run_quality(run_id: str) -> dict:
+    """Reporte de calidad del Generador (M7): solo datos persistidos, sin métricas financieras."""
+    from backend.generator.quality_report import build_quality_report
+
+    storage = _get_storage()
+    run = await storage.get_run_detail(run_id)
+    config = await storage.get_run_config_dict(run_id) if run else None
+    if not run or not _run_feature_enabled(config, 'quality_dashboard_v1'):
+        raise HTTPException(status_code=404, detail="Not Found")
+    iterations = await storage.get_run_iterations(run_id)
+    records = []
+    for strategy in run.get('strategies', []) if isinstance(run, dict) else []:
+        row = await storage.get_strategy_by_id(strategy.get('id')) if strategy.get('id') is not None else None
+        if row is not None:
+            records.append(await _research_record_for(storage, row, config, iterations))
+    return build_quality_report(run, iterations, records)
+
+
+@router.get("/llm/runs/{run_id}/quality.md", response_class=PlainTextResponse)
+async def llm_run_quality_markdown(run_id: str) -> str:
+    """Mismo reporte de calidad en Markdown determinístico."""
+    from backend.generator.quality_report import render_quality_markdown
+
+    return render_quality_markdown(await llm_run_quality(run_id))
 
 
 @router.get("/strategies/{strategy_id}/search-risk")

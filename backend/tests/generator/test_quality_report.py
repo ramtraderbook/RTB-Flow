@@ -1,4 +1,5 @@
 import json
+import pytest
 
 from backend.generator.quality_report import build_quality_report, render_quality_markdown
 from backend.generator.rejection_funnel import build_rejection_funnel
@@ -41,3 +42,58 @@ def test_cost_percentiles_and_excluded_failures():
     assert report['cost_latency']['cost_usd'] == {'mean': 5.5, 'p50': 5, 'p90': 9}
     assert report['cost_latency']['latency_ms'] == {'mean': 55, 'p50': 50, 'p90': 90}
     assert build_quality_report({}, [], [])['cost_latency']['cost_usd'] == {'mean': None, 'p50': None, 'p90': None}
+
+
+@pytest.mark.asyncio
+async def test_quality_endpoints_gated_read_only_and_non_financial(tmp_path, monkeypatch):
+    import json
+
+    import httpx
+    from fastapi import FastAPI
+
+    from backend.api import generator_routes as routes
+    from backend.generator.storage import GeneratorStorage
+    from backend.storage.database import Database
+
+    db = Database(str(tmp_path / 'quality.sqlite'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        conn = db._conn
+        for run, enabled in [('on', True), ('off', False)]:
+            config = {'designer': {'features': {'quality_dashboard_v1': enabled}}}
+            await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES (?,'completed','llm',?,'now')", (run, json.dumps(config)))
+            await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,result_class,net_profit,profit_factor,fitness_json,created_at) VALUES (?,'s','LONG','name: s',1,'SCREENING',123.0,2.5,'{}','now')", (run,))
+        await conn.commit()
+        before = conn.total_changes
+        monkeypatch.setattr(routes, '_storage', storage)
+        app = FastAPI(); app.include_router(routes.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            for path in ('/api/generator/llm/runs/off/quality', '/api/generator/llm/runs/off/quality.md',
+                         '/api/generator/llm/runs/missing/quality'):
+                response = await client.get(path)
+                assert (response.status_code, response.content) == (404, b'{"detail":"Not Found"}')
+            response = await client.get('/api/generator/llm/runs/on/quality')
+            assert response.status_code == 200
+            report = response.json()
+            assert report['schema_version'] == 1
+            assert report['authority'].get('SCREENING', 0) == 1
+
+            def keys(value):
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        yield str(key).lower()
+                        yield from keys(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        yield from keys(item)
+
+            forbidden = ('pnl', 'profit', 'win_rate', 'sharpe', 'equity', 'drawdown')
+            assert not [key for key in keys(report) if any(word in key for word in forbidden)]
+            markdown = await client.get('/api/generator/llm/runs/on/quality.md')
+            assert markdown.status_code == 200
+            assert markdown.text == (await client.get('/api/generator/llm/runs/on/quality.md')).text
+        assert conn.total_changes == before
+    finally:
+        await db.close()
