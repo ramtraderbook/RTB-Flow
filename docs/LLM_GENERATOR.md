@@ -58,7 +58,7 @@ se requiere presupuesto positivo incluso para solicitar ese modo reservado.
 
 ## Ficha de investigación de candidata
 
-`GET /api/generator/strategies/{id}/research` es una proyección de solo lectura habilitada únicamente si el run persistió `designer.features.research_record_v1: true`; en otro caso devuelve el 404 anterior. Distingue hashes raw/canónico y evidencia de Cribado y Replay; no ejecuta Replay, Robustez ni Campaigns. El recibo clásico no suele incluir hash raw y su veredicto no prueba identidad actual del YAML. El export milestone verificado existente sigue siendo el camino de transferencia validada. Ver `docs/generator_evals/M4_EVIDENCE_MODEL.md`.
+`GET /api/generator/strategies/{id}/research` es una proyección de solo lectura habilitada únicamente si el run persistió `designer.features.research_record_v1: true`; en otro caso devuelve el 404 anterior. Distingue hashes raw/canónico y evidencia de Cribado y Replay; no ejecuta Replay, Robustez ni Campaigns. `fresh_replay.approval` informa únicamente el veredicto persistido, no una aprobación verificada. `yaml_binding` indica `VERIFIED` solo si un hash raw persistido coincide con los bytes actuales; `MISMATCH` indica diferencia y `UNVERIFIED` ausencia o imposibilidad de verificar. Los recibos clásicos suelen carecer de hash raw; ningún veredicto con binding `UNVERIFIED` o `MISMATCH` es una aprobación verificada. Para candidatos milestone se reutiliza el export verificado existente cuando aplica; ese export sigue siendo el camino de transferencia validada. Ver `docs/generator_evals/M4_EVIDENCE_MODEL.md`.
 
 ## Registro de experimentos
 

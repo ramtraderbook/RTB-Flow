@@ -1,3 +1,4 @@
+import builtins
 import hashlib
 import json
 import sys
@@ -28,7 +29,13 @@ def test_projection_evidence_and_hashes():
         assert build_candidate_research_record(row, {}, {}, facts)['fresh_replay']['approval'] == verdict
     mismatch = build_candidate_research_record(row, {}, {}, {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'raw_yaml_sha256': 'incorrect'})
     assert mismatch['fresh_replay']['hash_mismatch'] is True
-    assert mismatch['fresh_replay']['approval'] == 'MISSING'
+    assert mismatch['fresh_replay']['approval'] == 'APPROVED'
+    assert mismatch['fresh_replay']['yaml_binding'] == 'MISMATCH'
+    verified = build_candidate_research_record(row, {}, {}, {'result_class': 'VALIDATED', 'approval': 'APPROVED', 'raw_yaml_sha256': record['yaml']['raw_sha256']})
+    assert verified['fresh_replay']['yaml_binding'] == 'VERIFIED'
+    unverified = build_candidate_research_record(row, {}, {}, {'result_class': 'VALIDATED', 'approval': 'APPROVED'})
+    assert unverified['fresh_replay']['yaml_binding'] == 'UNVERIFIED'
+    assert unverified['fresh_replay']['approval'] == 'APPROVED'
 
 
 @pytest.mark.asyncio
@@ -57,6 +64,97 @@ async def test_endpoint_flag_and_read_only(tmp_path, monkeypatch):
             assert response.json()['strategy_id'] == 1
             assert (await client.get('/api/generator/strategies/999/research')).status_code == 404
         assert conn.total_changes == before
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_replay_and_persisted_flag(tmp_path, monkeypatch):
+    path = tmp_path / 'restart.sqlite'
+    db = Database(str(path)); await db.connect()
+    try:
+        storage = GeneratorStorage(db); await storage.initialize()
+        conn = db._conn
+        config = {'designer': {'features': {'research_record_v1': True}}}
+        await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES ('r','completed','llm',?,'now')", (json.dumps(config),))
+        await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,result_class,fitness_json,created_at) VALUES ('r','s','LONG','name: s',1,'SCREENING','{}','now')")
+        await conn.commit()
+        monkeypatch.setattr(routes, '_storage', storage)
+        monkeypatch.setattr(routes, '_get_engine', lambda: pytest.fail('runner called'))
+        monkeypatch.setattr(routes, '_classify_robustness', lambda *a: pytest.fail('robustness called'))
+        before_modules = set(sys.modules)
+        for module_name, functions in {
+            'backend_nautilus.backtest.engine_runner': ('run_replay_loop',),
+            'backend_nautilus.backtest.l2_runner': ('run_l2_replay', 'run_validated_l2_replay'),
+            'backend_nautilus.live.robustness_gate': ('check_robustness_receipt',),
+        }.items():
+            module = sys.modules.get(module_name)
+            if module is not None:
+                for function in functions:
+                    if hasattr(module, function):
+                        monkeypatch.setattr(module, function, lambda *a, **kw: pytest.fail('external runner called'))
+        original_import = builtins.__import__
+        def guarded_import(name, *args, **kwargs):
+            if name.startswith(('backend_nautilus.campaign', 'backend_nautilus.analysis', 'backend_nautilus.backtest.engine_runner', 'backend_nautilus.live.robustness')):
+                pytest.fail('forbidden import: ' + name)
+            return original_import(name, *args, **kwargs)
+        monkeypatch.setattr(builtins, '__import__', guarded_import)
+        app = FastAPI(); app.include_router(routes.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            first = await client.get('/api/generator/strategies/1/research')
+            assert first.status_code == 200
+            assert first.json()['fresh_replay']['yaml_binding'] == 'UNVERIFIED'
+            await db.close()
+            db = Database(str(path)); await db.connect()
+            storage = GeneratorStorage(db); monkeypatch.setattr(routes, '_storage', storage)
+            again = await client.get('/api/generator/strategies/1/research')
+            assert again.json() == first.json()
+            receipt = {'source': 'fresh_replay', 'nautilus_run_id': 'n', 'verdict': 'APPROVED', 'raw_yaml_sha256': 'bad'}
+            await storage.record_strategy_promotion(1, 'n', receipt)
+            second = await client.get('/api/generator/strategies/1/research')
+            assert second.json()['fresh_replay']['approval'] == 'APPROVED'
+            assert second.json()['fresh_replay']['yaml_binding'] == 'MISMATCH'
+            config['designer']['features']['research_record_v1'] = False
+            await db._conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (json.dumps(config), 'r')); await db._conn.commit()
+            disabled = await client.get('/api/generator/strategies/1/research')
+            assert (disabled.status_code, disabled.content) == (404, b'{"detail":"Not Found"}')
+        assert not any(name.startswith(('backend_nautilus.campaign', 'backend_nautilus.analysis', 'backend_nautilus.backtest.engine_runner', 'backend_nautilus.live.robustness')) for name in set(sys.modules) - before_modules)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_verified_milestone_export_is_read_only(tmp_path, monkeypatch):
+    from backend.generator.screening_priority import canonical_yaml_sha256
+    db = Database(str(tmp_path / 'milestone.sqlite')); await db.connect()
+    try:
+        storage = GeneratorStorage(db); await storage.initialize()
+        conn = db._conn
+        config = {'designer': {'features': {'research_record_v1': True}}}
+        await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES ('r','completed','llm',?,'now')", (json.dumps(config),))
+        await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,result_class,created_at) VALUES ('r','s','LONG','name: s',1,'SCREENING','now')")
+        raw = hashlib.sha256(b'name: s').hexdigest()
+        body = {'accepted': True, 'result_class': 'VALIDATED', 'artifact_hashes': {'strategy.yaml': raw}}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        receipt = {**body, 'receipt_sha256': digest}
+        binding = {'yaml_sha256': canonical_yaml_sha256('name: s')}
+        await conn.execute("INSERT INTO fresh_validation_attempts (attempt_id,run_id,rank,attempt_no,strategy_id,status,expected_binding_json,receipt_json,receipt_sha256,created_at) VALUES ('a','r',1,1,1,'ACCEPTED',?,?,?,'now')", (json.dumps(binding), json.dumps(receipt), digest))
+        await conn.execute("INSERT INTO validated_candidates (candidate_id,run_id,strategy_id,attempt_id,status,receipt_sha256,created_at) VALUES ('c','r',1,'a','VALIDATED',?,'now')", (digest,))
+        await conn.commit()
+        changes = conn.total_changes
+        monkeypatch.setattr(routes, '_storage', storage)
+        app = FastAPI(); app.include_router(routes.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            result = await client.get('/api/generator/strategies/1/research')
+            assert result.status_code == 200
+            assert result.json()['fresh_replay']['yaml_binding'] == 'VERIFIED'
+            assert result.json()['fresh_replay']['approval'] == 'MISSING'
+        assert conn.total_changes == changes
+        await conn.execute("UPDATE generator_strategies SET yaml_content='name: altered' WHERE id=1")
+        await conn.commit()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            result = await client.get('/api/generator/strategies/1/research')
+            assert result.json()['fresh_replay']['yaml_binding'] == 'MISMATCH'
     finally:
         await db.close()
 

@@ -1927,6 +1927,31 @@ async def strategy_research(strategy_id: int) -> dict:
                   'raw_yaml_sha256': receipt.get('raw_yaml_sha256')}
     elif row.get('result_class') == 'VALIDATED':
         replay = {'result_class': 'VALIDATED'}
+    # The milestone exporter validates receipt authority and both YAML hashes.
+    # A different candidate from the same run is never evidence for this row.
+    candidate = await storage.get_validated_candidate(row.get('run_id') or '')
+    if candidate and candidate.get('strategy_id') == strategy_id:
+        from backend.generator.storage import ValidatedCandidateExportError
+        try:
+            export = await storage.get_validated_candidate_export(row.get('run_id') or '')
+        except (ValidatedCandidateExportError, ValueError, TypeError, KeyError):
+            export = None
+            # A failed export cannot certify a match, but the linked persisted
+            # artifact hash can still expose a definite mismatch.
+            try:
+                attempts = await storage.get_validation_attempts(row.get('run_id') or '')
+                attempt = next((item for item in attempts if item.get('attempt_id') == candidate.get('attempt_id') and item.get('strategy_id') == strategy_id), {})
+                receipt_data = attempt.get('receipt') or {}
+                hashes = receipt_data.get('artifact_hashes') or {}
+                expected = hashes.get('strategy.yaml')
+                text = row.get('yaml_content')
+                if isinstance(expected, str) and expected and isinstance(text, str) and text and expected != hashlib.sha256(text.encode('utf-8')).hexdigest():
+                    replay = {**replay, 'raw_yaml_sha256': expected}
+            except (ValueError, TypeError, AttributeError):
+                pass
+        if export and export.get('strategy_id') == strategy_id:
+            replay = {**replay, 'result_class': 'VALIDATED',
+                      'raw_yaml_sha256': export.get('fresh_artifact_raw_yaml_sha256')}
     return build_candidate_research_record(row, iteration, config, replay)
 
 

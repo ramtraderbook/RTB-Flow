@@ -47,9 +47,10 @@ def build_candidate_research_record(strategy_row: dict, iteration_row: dict,
     approval = replay_facts.get('approval') if replay_class == 'VALIDATED' else None
     approval = approval if approval in ('APPROVED', 'REJECTED') else 'MISSING'
     expected = replay_facts.get('raw_yaml_sha256')
-    mismatch = bool(expected and expected != raw)
-    if mismatch:
-        approval = 'MISSING'
+    binding = 'UNVERIFIED'
+    if isinstance(expected, str) and expected and raw != 'UNKNOWN':
+        binding = 'VERIFIED' if expected == raw else 'MISMATCH'
+    mismatch = binding == 'MISMATCH'
     return {
         'schema_version': 1, 'origin': 'generator_llm',
         'generator_run_id': strategy_row.get('run_id') or 'UNKNOWN',
@@ -61,6 +62,6 @@ def build_candidate_research_record(strategy_row: dict, iteration_row: dict,
                      'thesis_fingerprint': card_info.get('fingerprint') or 'UNKNOWN',
                      'prompt_version': card.get('provenance', {}).get('prompt_version', 'UNKNOWN') if isinstance(card.get('provenance'), dict) else 'UNKNOWN'},
         'screening': {'result_class': screening_class, 'eligibility': eligibility},
-        'fresh_replay': {'result_class': replay_class, 'approval': approval, 'hash_mismatch': mismatch},
+        'fresh_replay': {'result_class': replay_class, 'approval': approval, 'yaml_binding': binding, 'hash_mismatch': mismatch},
         'campaigns': {'state': 'NOT_LAUNCHED_BY_GENERATOR'},
     }
