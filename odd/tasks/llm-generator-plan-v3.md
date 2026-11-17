@@ -15,7 +15,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 
 ## Tasks
 - T0 WU-00 baseline (S3) — inline — done (no commit; recorded here)
-- T1 M1 exploration progress + memory tiers (S6, S3-S5) — worker — slices `abe335e`, `89e17c8`, `f82461e`; slice 3 pending parent commit and frontend verification.
+- T1 M1 exploration progress + memory tiers (S6, S3-S5) — worker — done: abe335e, 89e17c8, f82461e, ebefdb6, cf36078 (JD APPROVED, L10)
 - T2 M5a synthetic benchmark (S7, Annex B1/F) — worker — done: de29ee2, 72cd5da, 2482b7c (report docs/generator_evals/BASELINE_M5A.md)
 - T3 M2 hypothesis planner (S8) — pending
 - T4 M3 typed draft → YAML (S9) — pending
