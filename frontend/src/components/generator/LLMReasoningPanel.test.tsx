@@ -1,0 +1,29 @@
+import { render, screen } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import LLMReasoningPanel from './LLMReasoningPanel'
+
+describe('hypothesis card', () => {
+  it('renders all card fields and fingerprint as plain text', () => {
+    const card = {
+      title: '<img src=x onerror=alert(1)>', mechanism: 'causal mechanism', market_condition: 'market condition',
+      expected_behavior: 'expected behavior', falsification_condition: 'falsification condition',
+      direction: 'LONG', horizon: 'scalping', archetype: 'momentum_continuation',
+      indicator_requirements: ['delta', 'cvd'], novelty_rationale: 'novelty rationale', risks: ['risk one', 'risk two'],
+    }
+    const { container } = render(<LLMReasoningPanel iteration={{ hypothesis_card: { schema_version: 1, card, fingerprint: 'abc123' } }} />)
+    expect(screen.getByText('Hipótesis')).toBeInTheDocument()
+    for (const value of [card.title, card.mechanism, card.market_condition, card.expected_behavior,
+      card.falsification_condition, card.direction, card.horizon, card.archetype, 'delta', 'cvd',
+      card.novelty_rationale, 'risk one', 'risk two', 'abc123']) {
+      expect(screen.getByText(value)).toBeInTheDocument()
+    }
+    expect(container.querySelector('img')).toBeNull()
+    expect(screen.queryByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).not.toBeInTheDocument()
+  })
+
+  it('explains absent historical or disabled planner cards', () => {
+    render(<LLMReasoningPanel iteration={{ hypothesis_card: null }} />)
+    expect(screen.getByText('Hipótesis')).toBeInTheDocument()
+    expect(screen.getByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).toBeInTheDocument()
+  })
+})

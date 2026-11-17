@@ -3386,8 +3386,15 @@ async def llm_run_iterations(
     # FIX 1a: sanitize non-finite profit_factor/sortino (top-level + fitness_json /
     # fitness_breakdown_json blobs) to a finite sentinel so the UI renders "∞" green
     # instead of null/red — same helper/sentinel as the strategies endpoints.
+    from backend.generator.llm_designer.hypothesis import read_hypothesis_card
+
     iterations = await storage.get_run_iterations(run_id, only_passed=only_passed)
-    return [_sanitize_inf_metrics(it) for it in iterations]
+    result = []
+    for iteration in iterations:
+        row = dict(iteration)
+        row['hypothesis_card'] = read_hypothesis_card(row.pop('llm_audit_json', ''))
+        result.append(_sanitize_inf_metrics(row))
+    return result
 
 
 @router.get("/llm/runs/{run_id}/funnel")

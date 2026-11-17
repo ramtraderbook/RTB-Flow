@@ -173,6 +173,34 @@ function SectionHeader({ title }: { title?: any }) {
   return <div style={S.sectionHeader}>{title}</div>
 }
 
+function HypothesisPanel({ hypothesis }: { hypothesis?: any }) {
+  const card = hypothesis?.card
+  if (!card || typeof card !== 'object' || Array.isArray(card)) {
+    return <div style={S.empty}>Sin ficha de hipótesis (planner desactivado o run histórico)</div>
+  }
+  const fields: [string, unknown][] = [
+    ['Título', card.title], ['Mecanismo', card.mechanism], ['Condición de mercado', card.market_condition],
+    ['Comportamiento esperado', card.expected_behavior], ['Condición de falsación', card.falsification_condition],
+    ['Dirección', card.direction], ['Horizonte', card.horizon], ['Arquetipo', card.archetype],
+    ['Indicadores requeridos', card.indicator_requirements], ['Justificación de novedad', card.novelty_rationale],
+    ['Riesgos', card.risks], ['Fingerprint', hypothesis.fingerprint],
+  ]
+  return (
+    <dl style={{ margin: 0, overflowWrap: 'anywhere' }}>
+      {fields.map(([label, value]) => (
+        <div key={label} style={{ marginBottom: 6 }}>
+          <dt style={S.metricLabel}>{label}</dt>
+          <dd style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
+            {Array.isArray(value)
+              ? value.length ? value.map((item, i) => <div key={i}>{String(item)}</div>) : '—'
+              : typeof value === 'string' ? value : '—'}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
 function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   if (!exitReasons || Object.keys(exitReasons).length === 0) {
     return <div style={S.empty}>Sin datos de exit reasons</div>
@@ -336,6 +364,10 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
 
       {activeTab === 'overview' && (
         <>
+          <div style={S.section}>
+            <SectionHeader title="Hipótesis" />
+            <HypothesisPanel hypothesis={iteration.hypothesis_card} />
+          </div>
           <div style={S.section}>
             <SectionHeader title="Métricas" />
             <div style={S.metricGrid}>
