@@ -19,7 +19,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - T2 M5a synthetic benchmark (S7, Annex B1/F) — worker — done: de29ee2, 72cd5da, 2482b7c (report docs/generator_evals/BASELINE_M5A.md)
 - T3 M2 hypothesis planner (S8) — worker — done: 5b9186a, 258ceb4, 3d7f2fb, c369cf0, 2e5524d, 91d0086 (JD fix), 3cb2db7, f7b6fa6 (JD APPROVED, L11; OFF differential vs master byte-identical)
 - T4 M3 typed draft → YAML (S9) — worker+parent — done: af47f52, e9c678d, 6af9814, 5dfae34, 7f96853, cd0d053 (JD fix), faad444 (JD APPROVED, L13; OFF differential L15)
-- T5 M6 critic (S10) — pending
+- T5 M6 critic (S10) — worker+parent — done: bcede09, 96d536d, d6cc6fe, e4fd2d5 (JD fix), d75dcd0 (JD APPROVED, L16)
 - T6 M4 research record/export (S11) — pending
 - T7 M7 quality panel (S12) — pending
 - T8 M5b DSPy spike (S13) — blocked: owner authorization to install
