@@ -1484,13 +1484,13 @@ Ejemplos:
     build_status_parser(sub)
     build_results_parser(sub)
     build_auto_run_parser(sub)
-    p = sub.add_parser('preflight', help='Validate JSON configuration and optionally check API readiness')
+    p = sub.add_parser('preflight', help='Valida un JSON de configuración y opcionalmente la readiness de la API')
     p.add_argument('--config', required=True, help='Launch configuration JSON file')
     p.add_argument('--api', help='Generator API base URL')
-    p = sub.add_parser('launch', help='Launch using the generator HTTP API')
+    p = sub.add_parser('launch', help='Lanza un run por la API HTTP del Generator (misma ruta que la UI)')
     p.add_argument('--config', required=True, help='Launch configuration JSON file')
     p.add_argument('--api', required=True, help='Generator API base URL')
-    p = sub.add_parser('export', help='Export verified YAML and research manifest')
+    p = sub.add_parser('export', help='Exporta el YAML verificado y su manifest de investigación')
     p.add_argument('--strategy-id', required=True, type=int, help='Strategy ID')
     p.add_argument('--api', required=True, help='Generator API base URL')
     p.add_argument('--output', required=True, help='Output directory outside data/')
@@ -1693,10 +1693,29 @@ async def cmd_export(args: argparse.Namespace) -> int:
             _err('YAML SHA-256 mismatch')
             return 1
         output.mkdir(parents=True, exist_ok=True)
-        with yaml_path.open('xb') as dest:
-            dest.write(yaml_response.content)
-        with manifest_path.open('xb') as dest:
-            dest.write(manifest_response.content)
+        # Publicación segura: ambos artefactos a temporales exclusivos y luego
+        # renombre; ante cualquier falla se borran solo los temporales propios y
+        # nunca se pisa un archivo existente.
+        staged: list[Path] = []
+        published: list[Path] = []
+        try:
+            for target, content in ((yaml_path, yaml_response.content), (manifest_path, manifest_response.content)):
+                temp = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
+                with temp.open('xb') as dest:
+                    staged.append(temp)
+                    dest.write(content)
+            for temp, target in zip(staged, (yaml_path, manifest_path)):
+                if target.exists():
+                    raise FileExistsError(f'Output file already exists: {target}')
+                os.link(temp, target) if hasattr(os, 'link') else os.replace(temp, target)
+                published.append(target)
+        except Exception:
+            for path in published:
+                path.unlink(missing_ok=True)
+            raise
+        finally:
+            for temp in staged:
+                temp.unlink(missing_ok=True)
         print(str(yaml_path))
         print(str(manifest_path))
         return 0

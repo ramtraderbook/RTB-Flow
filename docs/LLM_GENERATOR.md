@@ -820,6 +820,8 @@ python scripts/llm_generator.py status --run-id $RUN_ID
 python scripts/llm_generator.py results --run-id $RUN_ID
 ```
 
+**Comandos M8 (`preflight`, `launch`, `export`):** `--config` es el mismo JSON que la web envía a `POST /api/generator/llm/runs` (por ejemplo `{"strategy_brief":"Scalp order flow","run_config":{"indicator_filters":{"modules":["general","orderflow"]},"date_from":"2026-01-01","date_to":"2026-01-31"},"generator_features":{"exploration_progress_v1":true}}`). `preflight` imprime `{"preflight_version":1,"ok":…,"errors":[{"field","message"}]}` usando el mismo modelo de admisión de la API (`backend/generator/launch_config.py`, paridad solo de configuración); con `--api` agrega la readiness del endpoint HTTP `/llm/preflight` (caché, proveedor, runtime). Exit: 0 ok, 1 errores de configuración, 2 error de uso/archivo/red. `launch` rechaza (exit 1, imprime el reporte) si la configuración falla y si no hace POST al endpoint de la web e imprime el `run_id`; no existe un motor CLI paralelo. `export` baja los bytes exactos de `/strategies/{id}/yaml` y el manifest de `/research/export-manifest`, verifica que `sha256(yaml) == yaml_raw_sha256` y escribe `strategy_<id>.yaml` + `strategy_<id>.manifest.json` de forma atómica (temporales + link, sin pisar archivos; ante falla no deja nada). Rechaza `--output` bajo `data/` y archivos existentes (exit 1); manifest 404 (flag `research_record_v1` OFF en el run) o 409 (binding inválido) → exit 1. Nunca importa ni ejecuta Campaigns: importar la estrategia sigue siendo una acción manual del owner. `submit` sigue retirado (exit 2).
+
 ### Exit codes
 
 | Código | Significado |
