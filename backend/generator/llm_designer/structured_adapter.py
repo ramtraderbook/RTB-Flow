@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
+import yaml
+
+from backend.generator.llm_designer.response_parser import ParseResult
 
 from backend.generator.llm_designer.structured_contract import (
     StrategyDraftV1, draft_to_existing_yaml_dict, dump_canonical_yaml,
@@ -35,6 +38,20 @@ class GeneratorStructuredAdapter:
             + '\nRun-allowed catalog: '
             + json.dumps(self.allowed_catalog, ensure_ascii=False)
         )
+
+    def to_parse_result(self, content: str) -> ParseResult:
+        structured = self.parse(content)
+        result = ParseResult(
+            success=structured.success,
+            yaml_raw=structured.yaml_content,
+            yaml_content=structured.yaml_content,
+            yaml_dict=yaml.safe_load(structured.yaml_content) if structured.success else None,
+            error=f'{structured.kind}: {structured.error}' if not structured.success else '',
+            audit_blob=json.dumps(structured.draft.audit, ensure_ascii=False) if structured.draft and structured.draft.audit else '',
+        )
+        result.structured_failure_class = structured.kind
+        result.structured_draft = structured.draft
+        return result
 
     def parse(self, content: str) -> StructuredResult:
         text = content.strip()

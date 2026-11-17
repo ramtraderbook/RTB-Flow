@@ -27,3 +27,20 @@ def test_failure_classification_and_feedback():
     result = adapter.parse('{}')
     assert result.kind == 'schema_error'
     assert 'name' in result.error and 'direction' in result.error
+
+
+def test_parse_result_bridge():
+    adapter = GeneratorStructuredAdapter({})
+    invalid = adapter.to_parse_result('{}')
+    assert not invalid.success and invalid.structured_failure_class == 'schema_error'
+    assert invalid.error.startswith('schema_error: ') and 'name' in invalid.error
+    invalid = adapter.to_parse_result('no json')
+    assert not invalid.success and invalid.structured_failure_class == 'parse_error'
+    assert invalid.error.startswith('parse_error: ')
+    data = {'name': 'demo', 'direction': 'LONG', 'primary_timeframe': '5m',
+            'required_conditions': [{'module': 'general', 'indicator': 'x', 'operator': '==', 'value': True, 'description': 'x'}],
+            'optional_min_required': 0, 'optional_conditions': [], 'exit_config': {}, 'audit': {'why': 'test'}}
+    result = adapter.to_parse_result(json.dumps(data))
+    assert result.success and result.yaml_raw == result.yaml_content
+    assert result.yaml_content == dump_canonical_yaml(draft_to_existing_yaml_dict(StrategyDraftV1.model_validate(data)))
+    assert json.loads(result.audit_blob) == data['audit']

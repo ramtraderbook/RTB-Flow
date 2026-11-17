@@ -1328,6 +1328,9 @@ class StrategyIterator:
             last_directions=list(self._direction_history),
             **hypothesis_kwargs,
         )
+        structured_adapter = self._structured_adapter()
+        if structured_adapter is not None:
+            request = self._structured_request(request, structured_adapter)
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
         # del request, que es el prompt iterate construido para esta iter).
@@ -1535,7 +1538,11 @@ class StrategyIterator:
         # ── 3. Parsear la respuesta ───────────────────────────────────────────
         await self._emit_activity(run_id, iteration, "parsing", "")
         t_parse_start = time.time()
-        parse_result = self._parser.parse(response.content)
+        if structured_adapter is not None:
+            parse_result = structured_adapter.to_parse_result(response.content)
+            self._record_structured_draft(result, response.content, parse_result)
+        else:
+            parse_result = self._parser.parse(response.content)
         t_parse = time.time() - t_parse_start
         # Reasoning: priorizar el reasoning_content nativo del provider (Claude
         # thinking blocks, OSS reasoning_content). Si el modelo no lo devuelve,
@@ -1558,7 +1565,10 @@ class StrategyIterator:
 
         if not parse_result.success:
             result.error_msg = parse_result.error
-            result.outcome = IterationOutcome.FAIL_PARSE
+            # Contrato tipado (M3): JSON válido que viola el schema es una falla de
+            # validación, no de parseo. OFF: siempre FAIL_PARSE como antes.
+            schema_failure = getattr(parse_result, 'structured_failure_class', '') == 'schema_error'
+            result.outcome = IterationOutcome.FAIL_VALIDATE if schema_failure else IterationOutcome.FAIL_PARSE
             logger.warning(
                 "[StrategyIterator] FAIL_PARSE iter=%d: %s", iteration, parse_result.error
             )
@@ -1571,7 +1581,7 @@ class StrategyIterator:
             await self._persist_rejected(
                 result=result,
                 iteration_number=iteration,
-                rejection_layer="parse",
+                rejection_layer="schema" if schema_failure else "parse",
                 rejection_details=parse_result.error,
                 rejection_payload={
                     "error": parse_result.error,
@@ -1751,6 +1761,9 @@ class StrategyIterator:
         # Tradeoff: más reintentos = mayor chance de autocorrección, más costo LLM.
         # Para reducir costo en modelos caros, usar semantic_repair_attempts=0 o 1.
         _sem_retries = max(0, getattr(self._cfg, "semantic_repair_attempts", 1))
+        structured_audit = getattr(result, '_structured_draft_audit', None)
+        if structured_audit is not None:
+            structured_audit['metrics']['semantic_success'] = False
         yaml_dict, result, semantic_early_return = await self._run_semantic_validation_with_retry(
             yaml_dict=yaml_dict,
             result=result,
@@ -1764,6 +1777,9 @@ class StrategyIterator:
         )
         if semantic_early_return:
             return result
+        structured_audit = getattr(result, '_structured_draft_audit', None)
+        if structured_audit is not None:
+            structured_audit['metrics']['semantic_success'] = True
 
         # ── 5b2. Re-enforce exit policy ──────────────────────────────────────
         # El retry semántico puede REEMPLAZAR yaml_dict por un YAML recién generado
@@ -2511,6 +2527,9 @@ class StrategyIterator:
                 history=history,
                 retry_attempt=attempt + 1,
             )
+            retry_adapter = self._structured_adapter()
+            if retry_adapter is not None:
+                retry_request = self._structured_request(retry_request, retry_adapter)
 
             try:
                 retry_response = await self._provider.generate(retry_request)
@@ -2542,7 +2561,12 @@ class StrategyIterator:
             result.completion_tokens = (result.completion_tokens or 0) + (retry_response.usage.completion_tokens or 0)
 
             # Parsear nueva respuesta
-            retry_parse = self._parser.parse(retry_response.content)
+            if retry_adapter is not None:
+                retry_parse = retry_adapter.to_parse_result(retry_response.content)
+                self._record_structured_draft(result, retry_response.content, retry_parse,
+                                              repair_attempts=attempt + 1)
+            else:
+                retry_parse = self._parser.parse(retry_response.content)
             if not retry_parse.success:
                 logger.warning(
                     "[StrategyIterator] Semantic retry iter=%d intento=%d: parse fallido: %s",
@@ -2895,7 +2919,8 @@ class StrategyIterator:
     def _iteration_audit_blob(result: IterationResult) -> str:
         raw = result.audit_blob or ''
         card = getattr(result, '_hypothesis_card', None)
-        if card is None:
+        structured = getattr(result, '_structured_draft_audit', None)
+        if card is None and structured is None:
             return raw
         try:
             audit = json.loads(raw)
@@ -2903,11 +2928,75 @@ class StrategyIterator:
             audit = {'audit_raw': raw}
         if not isinstance(audit, dict):
             audit = {'audit_raw': raw}
-        audit['hypothesis_card'] = card
-        warnings = getattr(result, '_hypothesis_warnings', [])
-        if warnings:
-            audit['hypothesis_warnings'] = warnings
+        if card is not None:
+            audit['hypothesis_card'] = card
+            warnings = getattr(result, '_hypothesis_warnings', [])
+            if warnings:
+                audit['hypothesis_warnings'] = warnings
+        if structured is not None:
+            audit['structured_draft'] = structured
         return json.dumps(audit, ensure_ascii=False)
+
+    # ── Structured strategy draft (M3, flag structured_strategy_draft_v1) ────
+
+    _STRUCTURED_FIELD_CAP = 32 * 1024
+
+    def _structured_adapter(self) -> "GeneratorStructuredAdapter | None":
+        """Adapter solo con el flag ON; OFF conserva ResponseParser intacto."""
+        features = getattr(self._cfg, 'features', None)
+        if not getattr(features, 'structured_strategy_draft_v1', False):
+            return None
+        adapter = getattr(self, '_structured_adapter_instance', None)
+        if adapter is None:
+            from backend.generator.llm_designer.structured_adapter import GeneratorStructuredAdapter
+            # Catálogo compacto: solo claves por módulo, nunca el catálogo semántico completo.
+            compact = {
+                module: sorted(entry['name'] for entry in entries if isinstance(entry, dict) and entry.get('name'))
+                for module, entries in self._prompt_builder._get_allowed_catalog().items()
+            }
+            adapter = GeneratorStructuredAdapter(compact)
+            self._structured_adapter_instance = adapter
+        return adapter
+
+    @staticmethod
+    def _structured_request(request: Any, adapter: Any) -> Any:
+        """JSON mode (sin prefill YAML) + contrato tipado en el último mensaje USER."""
+        from backend.llm.base import ResponseFormat as _RF
+        messages = list(request.messages)
+        if messages:
+            last = messages[-1]
+            messages[-1] = replace(last, content=f"{last.content}\n\n{adapter.instructions()}")
+        return replace(request, response_format=_RF.JSON, messages=messages)
+
+    @classmethod
+    def _cap_structured_text(cls, text: str) -> str:
+        if len(text) <= cls._STRUCTURED_FIELD_CAP:
+            return text
+        return text[: cls._STRUCTURED_FIELD_CAP] + '[truncated]'
+
+    def _record_structured_draft(self, result: IterationResult, raw_response: str, parse_result: Any,
+                                 repair_attempts: int | None = None) -> None:
+        """Auditoría del draft tipado; métricas técnicas, nunca financieras."""
+        import hashlib
+        audit = getattr(result, '_structured_draft_audit', None) or {
+            'schema_version': 1,
+            'metrics': {'parse_success': False, 'schema_success': False,
+                        'semantic_success': None, 'repair_attempts': 0},
+        }
+        draft = getattr(parse_result, 'structured_draft', None)
+        kind = getattr(parse_result, 'structured_failure_class', '')
+        audit['raw_response'] = self._cap_structured_text(raw_response or '')
+        audit['draft'] = (self._cap_structured_text(draft.model_dump_json()) if draft is not None else None)
+        audit['failure_class'] = kind or None
+        audit['yaml_raw_sha256'] = (
+            hashlib.sha256(parse_result.yaml_raw.encode('utf-8')).hexdigest()
+            if parse_result.success else None
+        )
+        audit['metrics']['parse_success'] = bool(parse_result.success or kind == 'schema_error')
+        audit['metrics']['schema_success'] = bool(parse_result.success)
+        if repair_attempts is not None:
+            audit['metrics']['repair_attempts'] = repair_attempts
+        result._structured_draft_audit = audit
 
     async def _persist_iteration(
         self,
