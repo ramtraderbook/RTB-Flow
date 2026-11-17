@@ -1,0 +1,52 @@
+"""Configuration-only parity with the existing HTTP preflight."""
+import os
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.api import generator_routes as routes
+from backend.generator.launch_config import normalize_launch_payload
+
+
+BASE = {"strategy_brief": "scalp", "run_config": {"indicator_filters": {"modules": ["orderflow"]}}}
+
+
+@pytest.mark.parametrize("payload", [
+    {"strategy_brief": "scalp"},
+    {**BASE, "run_config": {**BASE["run_config"], "direction": "LONG", "initial_capital": 2000, "leverage": 2, "backtest_mode": "fast"}, "generator_features": {"hypothesis_planner_v1": True, "structured_strategy_draft_v1": True}, "designer": {"planner_mode": "separate", "provider": "openai", "max_budget_usd": 3}},
+    {**BASE, "generator_features": {"not_a_feature": True}},
+    {**BASE, "designer": {"planner_mode": "separate"}},
+    {**BASE, "run_config": {**BASE["run_config"], "date_from": "2026-03-10", "date_to": "2026-01-01"}},
+    BASE,
+])
+def test_configuration_parity(payload):
+    app = FastAPI()
+    app.include_router(routes.router)
+    with patch.object(routes, "_ensure_nautilus_cache_coverage_or_400"), \
+         patch.object(routes, "_get_nautilus_venv_python", return_value="python"), \
+         patch("backend.llm.factory.list_available_providers", return_value=[]), \
+         TestClient(app) as client:
+        response = client.post("/api/generator/llm/preflight", json=payload)
+    if response.status_code == 422:
+        messages = [item["msg"] for item in response.json()["detail"]]
+    else:
+        assert response.status_code == 200
+        messages = response.json()["launch"]["config_errors"]
+    normalized, errors = normalize_launch_payload(payload)
+    assert [error["message"] for error in errors] == messages
+    assert bool(errors) == bool(messages)
+    assert normalized["preflight_version"] == 1
+    if payload.get("designer", {}).get("planner_mode") == "separate" and not errors:
+        assert normalized["body"]["run_config"]["backtest_mode"] == "precise"
+        assert normalized["body"]["generator_features"] == payload["generator_features"]
+    assert all(set(error) == {"field", "message"} for error in errors)
+
+
+def test_no_nautilus_import_in_fresh_process():
+    command = [sys.executable, "-B", "-c", "import sys; from backend.generator.launch_config import normalize_launch_payload; normalize_launch_payload({'strategy_brief':'scalp'}); assert not any(x == 'backend_nautilus' or x.startswith('backend_nautilus.') for x in sys.modules)"]
+    result = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert result.returncode == 0, result.stderr
