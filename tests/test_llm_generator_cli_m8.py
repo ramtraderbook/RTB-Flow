@@ -5,6 +5,16 @@ import json
 from scripts import llm_generator as cli
 
 
+def test_top_level_help_marks_submit_retired(capsys):
+    import pytest
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(['--help'])
+    out = capsys.readouterr()
+    assert exc.value.code == 0
+    assert 'submit (retirado' in out.out
+    assert out.err == ''
+
+
 def test_preflight_invalid_config(tmp_path, capsys):
     config = tmp_path / 'config.json'
     config.write_text('{}', encoding='utf-8')

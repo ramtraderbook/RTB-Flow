@@ -1114,7 +1114,7 @@ def build_submit_parser(sub: argparse._SubParsersAction) -> None:  # type: ignor
     """Registra el subcomando submit."""
     p = sub.add_parser(
         "submit",
-        help="Envía un YAML, lo backtestea y evalúa fitness",
+        help="Retirado: no ejecuta backtests (exit 2)",
         description="""
 Toma un YAML de estrategia (desde --yaml o stdin), valida su estructura,
 lo backtestea con la configuración del run, evalúa fitness y persiste el resultado.
@@ -1467,11 +1467,7 @@ Ejemplos:
   # Solo el run_id (para scripts):
   RUN=$(python scripts/llm_generator.py start-run --date-from 2026-01-01 --date-to 2026-03-10 --quiet)
 
-  # Enviar una estrategia:
-  python scripts/llm_generator.py submit --run-id $RUN --yaml strategy.yaml
-
-  # Desde stdin:
-  cat strategy.yaml | python scripts/llm_generator.py submit --run-id $RUN
+  # submit (retirado, exit 2): no ejecuta backtests.
 
   # Estado del run:
   python scripts/llm_generator.py status --run-id $RUN
