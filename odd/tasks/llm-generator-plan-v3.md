@@ -23,7 +23,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - T6 M4 research record/export (S11) — worker — done: 3b35361, 45babc7, 1c6cb9d, 1f35a8e, 7bf14e0e (JD APPROVED, L17-L18; vitest 184 green)
 - T7 M7 quality panel (S12) — worker+parent — done: 41ed6e3f, d86cedde, 74db65a7, 97de6d54 (JD fix), 255c5618 (JD APPROVED, L19-L20)
 - T8 M5b DSPy spike (S13) — blocked: owner authorization to install
-- T9 M8 UI/CLI parity (S14) — pending
+- T9 M8 UI/CLI parity (S14) — worker+parent — done: e3087ecc, 6be6458d, a435961a, 60e77718 (JD fix), 80fedcde (JD APPROVED, L21-L23)
 - T10 final audit (S3, S15) — pending
 
 ## Log
