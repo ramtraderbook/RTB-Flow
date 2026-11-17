@@ -148,8 +148,8 @@ class DesignerConfig:
     planner_mode: str = "off"
 
     def __post_init__(self) -> None:
-        if self.planner_mode not in ("off", "separate"):
-            raise ValueError("planner_mode must be 'off' or 'separate'; 'embedded' is deferred")
+        if self.planner_mode not in ("off", "separate", "embedded"):
+            raise ValueError("planner_mode must be 'off', 'separate' or 'embedded'")
 
 
 # ─── IterationResult ──────────────────────────────────────────────────────────

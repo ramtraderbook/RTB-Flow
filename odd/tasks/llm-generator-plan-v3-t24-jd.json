@@ -1,0 +1,100 @@
+{
+  "target": "T24 uncommitted embedded planner diff at 0d57937c",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3236",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Embedded semantic retries require another hypothesis_card, but the retry handler never validates or binds that returned card. A synthetic retry with an empty falsification condition and disabled archetype passed the retry handler while retaining the original card. Consequently the repaired response can describe a different hypothesis than the persisted card and fingerprint."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/structured_adapter.py:79",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Missing or schema-invalid embedded cards return schema_error before _bind_embedded_card executes. They are persisted under schema without _planner_failure, contrary to the documented hypothesis_planner rejection contract. This also treats repeated card failures as strategy-semantic failures for archetype rotation instead of preserving planner-failure behavior."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3136",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Rejected embedded cards are persisted with their model-supplied provenance unchanged; run-owned provenance is applied only after this rejection branch. Unlike separate mode, rejected-card audit metadata can therefore claim a different run, iteration, provider or model instead of recording the actual producing run."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/tests/generator/test_embedded_planner.py:93",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The successful-binding test mocks card validation, uses nonexistent indicator x, and never asserts a successful validation outcome or arrival at Cribado. It passes even though the iteration subsequently fails indicator validation, leaving successful embedded integration and semantic-repair card handling unprotected."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/structured_adapter.py:39",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Embedded instructions tell the model to use the run-allowed catalog and state none of the card rules (archetype must equal the active one, indicators limited to the archetype-filtered catalog, no prior duplicates). A synthetic run with the real HypothesisPlanner rejected a card citing `delta_1h` as `indicator_not_allowed`, although that name is in the catalog shown to the model; for momentum_continuation 973 of 1243 allowed names fall outside the archetype filter. Separate mode shows the planner exactly the validated set and has a repair retry, so embedded burns a full generation call per avoidable rejection."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3129",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "An embedded card rejection sets `_planner_failure`, so the next prompt (prompt_builder.py:1034-1037) says «Generá una estrategia conforme a la nueva ficha». In embedded mode no new card is supplied, so the model is never told to emit a corrected card; verified by building the iteration-2 request. `prepare_iteration` (prompt_builder.py:304) also returns early on that flag, skipping rotation and the anti-stall streak, so repeated card rejections stay on one archetype until max_failures."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3136",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A rejected embedded card is persisted with the model-authored provenance: the rejection payload contained `{'model_claims': 'operator'}`. Separate mode overwrites provenance on rejected cards (iterator.py:1352-1355). This breaks the «la procedencia la fija el run, nunca el modelo» rule for rejected rows, so model-supplied authority claims reach audit and UI consumers."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:2707",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "In embedded mode the semantic-repair retry again demands the `{hypothesis_card, strategy}` wrapper, but `retry_parse.embedded_card` is never read or validated. The repaired strategy replaces the YAML while `_hypothesis_card`, its sha256 and its fingerprint stay those of the first response. The persisted card and the fingerprint added to `_prior_hypotheses` can therefore describe a thesis the final strategy no longer implements; only direction is re-checked (line 2090), indicator drift is just a warning."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "docs/LLM_GENERATOR.md:31",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The docs say an invalid or absent card is rejected as `hypothesis_planner`. An absent or schema-invalid card (missing key, bad enum, extra field) fails `EmbeddedDraftV1` in the adapter and is persisted as layer `schema` with no `rejected_card`. The `card_missing` branch at iterator.py:3125-3126 is unreachable, so operators filtering rejections by `hypothesis_planner` undercount card failures."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "backend/tests/generator/test_embedded_planner.py:68",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Every embedded iterator test mocks `validate_card`, uses `semantic_repair_attempts=0` and checks only that the snapshot has a direction and non-empty archetypes. Nothing covers snapshot parity with separate (filtered catalog, sealed intent, prior fingerprints, single `prepare_iteration` call), card-versus-strategy direction mismatch, the repair retry, the fingerprint append, or byte-identical requests for off/separate. Regressions in those paths would pass the suite."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "terminal_judgment": "APPROVED",
+  "note": "No severe rows. Warnings/suggestions addressed as ordinary implementation: semantic retry must repeat the validated card; card schema failures classified hypothesis_planner (card_error); run provenance on rejected cards; no _planner_failure flag in embedded; per-iteration card rules in the prompt; parity/direction/retry tests.",
+  "frozen_rows_sha256": "8970c336e40c6cba73d0db6b8f52c711ca33a0990484badbc4425b9dbae55c96"
+}

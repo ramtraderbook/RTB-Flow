@@ -450,7 +450,7 @@ class LLMDesignerConfigBody(_StrictLLMBody):
     dry_run: bool = False
     context_window_budget: float = 0.85
     max_context_turns: int = 6
-    planner_mode: Literal["off", "separate"] = "off"
+    planner_mode: Literal["off", "separate", "embedded"] = "off"
 
 
 class LLMRunBody(_StrictLLMBody):
@@ -491,8 +491,14 @@ class LLMRunBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _normalize_request_mode(self) -> "LLMRunBody":
-        if self.designer.planner_mode == 'separate' and not (self.generator_features or {}).get('hypothesis_planner_v1', False):
+        features = self.generator_features or {}
+        if self.designer.planner_mode == 'separate' and not features.get('hypothesis_planner_v1', False):
             raise ValueError("planner_mode='separate' requires generator_features.hypothesis_planner_v1=true")
+        # Embedded: la ficha viaja en la misma respuesta tipada que el draft (M2.6).
+        if self.designer.planner_mode == 'embedded' and not (
+                features.get('hypothesis_planner_v1', False) and features.get('structured_strategy_draft_v1', False)):
+            raise ValueError("planner_mode='embedded' requires generator_features.hypothesis_planner_v1=true "
+                             "and structured_strategy_draft_v1=true")
         request = self.strategy_request
         if request is not None and request.execution_constraints.backtest_mode == "fast":
             self._legacy_request = request
@@ -526,8 +532,8 @@ class MilestoneRunBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _require_productive_screening(self) -> "MilestoneRunBody":
-        if self.designer.planner_mode == 'separate':
-            raise ValueError("planner_mode='separate' requires generator_features.hypothesis_planner_v1=true")
+        if self.designer.planner_mode in ('separate', 'embedded'):
+            raise ValueError(f"planner_mode='{self.designer.planner_mode}' requires generator_features (classic flow only)")
         if self.designer.dry_run:
             raise ValueError("dry_run cannot produce screening evidence")
         return self

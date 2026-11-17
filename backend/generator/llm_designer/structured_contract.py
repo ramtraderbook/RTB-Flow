@@ -6,6 +6,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from backend.generator.llm_designer.hypothesis import HypothesisCard
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
@@ -97,6 +99,13 @@ class StrategyDraftV1(StrictModel):
         if self.optional_min_required > len(self.optional_conditions):
             raise ValueError("optional_min_required exceeds conditions")
         return self
+
+
+class EmbeddedDraftV1(StrictModel):
+    """planner_mode=embedded: ficha de hipótesis y draft en una sola respuesta tipada."""
+    schema_version: Literal[1] = 1
+    hypothesis_card: HypothesisCard
+    strategy: StrategyDraftV1
 
 
 def draft_to_existing_yaml_dict(draft: StrategyDraftV1) -> dict:

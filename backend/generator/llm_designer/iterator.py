@@ -45,7 +45,7 @@ from backend.generator.llm_designer.models import (
     LoopSummary,
     StopReason,
 )
-from backend.generator.llm_designer.hypothesis import card_sha256, fingerprint_card
+from backend.generator.llm_designer.hypothesis import Issue, card_sha256, fingerprint_card
 from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
 from backend.generator.llm_designer.prompt_builder import PromptBuilder
 from backend.generator.llm_designer.response_parser import ResponseParser
@@ -1396,6 +1396,22 @@ class StrategyIterator:
             hypothesis_kwargs['hypothesis_context'] = planner.serialize_card_for_strategy_prompt(planned.card)
             hypothesis_kwargs['archetype_prepared'] = True
             hypothesis_kwargs['hypothesis_direction'] = planned.card.direction
+        embedded_snapshot = None
+        if (self._cfg.features.hypothesis_planner_v1 and self._cfg.planner_mode == 'embedded'
+                and self._cfg.features.structured_strategy_draft_v1):
+            # M2.6 embedded: sin llamada previa; la ficha llega en la respuesta tipada y se
+            # valida con el mismo snapshot que usa el planner separado.
+            allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
+            embedded_snapshot = {
+                'direction': self._run.direction,
+                'archetypes': [self._prompt_builder.prepare_iteration(iteration, last_result)],
+                'filtered_catalog': {name: value for name, value in self._get_semantic_catalog().items() if name in allowed},
+                'prior_fingerprints': list(self._prior_hypotheses), 'strategy_intent': self._strategy_intent,
+            }
+            hypothesis_kwargs['archetype_prepared'] = True
+            if self._hypothesis_planner is None:
+                self._hypothesis_planner = HypothesisPlanner(self._provider)
+            hypothesis_kwargs['hypothesis_context'] = self._hypothesis_planner.embedded_card_rules(embedded_snapshot)
         request = self._prompt_builder.build_request(
             iteration=iteration,
             history=history,
@@ -1655,8 +1671,12 @@ class StrategyIterator:
             result.error_msg = parse_result.error
             # Contrato tipado (M3): JSON válido que viola el schema es una falla de
             # validación, no de parseo. OFF: siempre FAIL_PARSE como antes.
-            schema_failure = getattr(parse_result, 'structured_failure_class', '') == 'schema_error'
+            failure_class = getattr(parse_result, 'structured_failure_class', '')
+            schema_failure = failure_class in ('schema_error', 'card_error')
             result.outcome = IterationOutcome.FAIL_VALIDATE if schema_failure else IterationOutcome.FAIL_PARSE
+            if failure_class == 'card_error':
+                parse_result.error = 'hypothesis_planner: ' + parse_result.error.removeprefix('card_error: ')
+                result.error_msg = parse_result.error
             logger.warning(
                 "[StrategyIterator] %s iter=%d: %s", result.outcome.value.upper(), iteration, parse_result.error
             )
@@ -1669,7 +1689,8 @@ class StrategyIterator:
             await self._persist_rejected(
                 result=result,
                 iteration_number=iteration,
-                rejection_layer="schema" if schema_failure else "parse",
+                rejection_layer=("hypothesis_planner" if failure_class == 'card_error'
+                                 else "schema" if schema_failure else "parse"),
                 rejection_details=parse_result.error,
                 rejection_payload={
                     "error": parse_result.error,
@@ -1687,6 +1708,9 @@ class StrategyIterator:
         yaml_dict = parse_result.yaml_dict
         result.yaml_content = parse_result.yaml_content
         result.strategy_name = str(yaml_dict.get("name", f"strategy_iter_{iteration}"))
+        if embedded_snapshot is not None:
+            if await self._bind_embedded_card(result, parse_result, embedded_snapshot, iteration, t0):
+                return result
 
         hypothesis = getattr(result, '_hypothesis_card', None)
         if hypothesis is not None:
@@ -2697,6 +2721,13 @@ class StrategyIterator:
                     iteration, attempt + 1, retry_parse.error,
                 )
                 break  # no pudimos parsear el retry, continuar con lo que hay
+            if not self._embedded_retry_keeps_card(result, retry_parse):
+                # La reparación corrige la estrategia, no la tesis ya validada.
+                logger.warning(
+                    "[StrategyIterator] Semantic retry iter=%d intento=%d: la ficha embedded cambió; se descarta",
+                    iteration, attempt + 1,
+                )
+                break
 
             # Bug #4 fix: guardar yaml_dict anterior antes de sobreescribir con el del retry.
             # Si el yaml del retry falla revalidación sintáctica, revertimos al anterior.
@@ -3096,6 +3127,57 @@ class StrategyIterator:
             audit = redact(audit)
         return json.dumps(audit, ensure_ascii=False)
 
+    @staticmethod
+    def _embedded_retry_keeps_card(result: IterationResult, retry_parse: Any) -> bool:
+        """Un retry embedded sólo se acepta si repite la ficha validada (sin procedencia)."""
+        bound = getattr(result, '_hypothesis_card', None)
+        if not hasattr(retry_parse, 'embedded_card') or bound is None:
+            return True
+        card = retry_parse.embedded_card
+        if card is None:
+            return False
+        strip = lambda data: {k: v for k, v in data.items() if k != 'provenance'}
+        return strip(card.model_dump(mode='json')) == strip(bound['card'])
+
+    async def _bind_embedded_card(self, result: IterationResult, parse_result: Any, snapshot: dict,
+                                  iteration: int, t0: float) -> bool:
+        """planner_mode=embedded: valida la ficha de la misma respuesta; True si rechazó.
+
+        La ficha nunca adquiere autoridad: se valida como la del planner separado y una
+        ficha inválida rechaza la iteración antes del Cribado, sin llamada de reparación.
+        """
+        card = getattr(parse_result, 'embedded_card', None)
+        if self._hypothesis_planner is None:
+            self._hypothesis_planner = HypothesisPlanner(self._provider)
+        issues = (self._hypothesis_planner.validate_card(card, snapshot) if card is not None else
+                  [Issue(code='card_missing', severity='error', field='hypothesis_card', message='Embedded card missing')])
+        errors = [issue for issue in issues if issue.severity == 'error']
+        if card is not None:
+            # La procedencia la fija el run, nunca el modelo — también en fichas rechazadas.
+            card = card.model_copy(update={'provenance': {
+                'run_id': str(self._run.run_id), 'iteration': str(iteration),
+                'provider': str(self._cfg.provider), 'model': str(self._cfg.model or ''),
+                'planner_template_version': '1', 'card_schema_version': str(card.schema_version),
+                'planner_mode': 'embedded',
+            }})
+        if errors:
+            # Sin _planner_failure: en embedded no hay una ficha nueva que seguir; el
+            # feedback genérico del error pide corregir la ficha y la rotación sigue normal.
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.error_msg = 'hypothesis_planner: ' + errors[0].message
+            result.latency_ms = (time.time() - t0) * 1000
+            details = {'issues': [issue.model_dump(mode='json') for issue in issues], 'retry_count': 0,
+                       'planner_mode': 'embedded',
+                       'rejected_card': card.model_dump(mode='json') if card is not None else None}
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(result, iteration, 'hypothesis_planner', result.error_msg, details)
+            return True
+        result._hypothesis_card = {
+            'schema_version': 1, 'card': card.model_dump(mode='json'),
+            'card_sha256': card_sha256(card), 'fingerprint': fingerprint_card(card, snapshot['filtered_catalog']),
+        }
+        return False
+
     async def _apply_hypothesis_critic(self, result: IterationResult, yaml_dict: dict, iteration: int) -> bool:
         """Corre el crítico; True si hubo error bloqueante (iteración ya persistida)."""
         from dataclasses import asdict
@@ -3177,7 +3259,9 @@ class StrategyIterator:
                 module: sorted(entry['name'] for entry in entries if isinstance(entry, dict) and entry.get('name'))
                 for module, entries in self._prompt_builder._get_allowed_catalog().items()
             }
-            adapter = GeneratorStructuredAdapter(compact)
+            embedded = (getattr(features, 'hypothesis_planner_v1', False)
+                        and getattr(self._cfg, 'planner_mode', 'off') == 'embedded')
+            adapter = GeneratorStructuredAdapter(compact, embedded=embedded)
             self._structured_adapter_instance = adapter
         return adapter
 
