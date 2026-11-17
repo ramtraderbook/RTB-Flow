@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from backend.generator.features import GeneratorFeatures
+
 
 # ─── Enums ────────────────────────────────────────────────────────────────────
 
@@ -141,6 +143,8 @@ class DesignerConfig:
     - 2: comportamiento original (máximo autocorrección, ~2x costo semántico).
     Compatible con cualquier proveedor (anthropic, opencode_zen, etc.).
     """
+
+    features: GeneratorFeatures = field(default_factory=GeneratorFeatures)
 
 
 # ─── IterationResult ──────────────────────────────────────────────────────────
