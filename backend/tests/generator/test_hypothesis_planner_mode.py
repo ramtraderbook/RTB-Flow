@@ -15,7 +15,7 @@ def test_designer_planner_mode_defaults_and_validation():
 
 
 def test_api_planner_mode_validation_and_mapping():
-    body = LLMRunBody(strategy_brief='scalp', designer={'planner_mode': 'separate'})
+    body = LLMRunBody(strategy_brief='scalp', designer={'planner_mode': 'separate'}, generator_features={'hypothesis_planner_v1': True})
     assert _build_designer_config(body).planner_mode == 'separate'
     for value in ('embedded', 'unknown'):
         with pytest.raises(ValidationError):

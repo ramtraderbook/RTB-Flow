@@ -1268,13 +1268,24 @@ class StrategyIterator:
                         result.transient_provider_error = transient
                 result.error_msg = 'hypothesis_planner: ' + (planned.issues[0].message if planned.issues else 'no card')
                 result.latency_ms = (time.time() - t0) * 1000
-                await self._persist_iteration(result, iteration)
+                if result.outcome == IterationOutcome.FAIL_PROVIDER:
+                    exc = planned.provider_exception
+                    await self._persist_rejected(
+                        result=result, iteration_number=iteration, rejection_layer='provider',
+                        rejection_details=result.error_msg,
+                        rejection_payload={'error_type': type(exc).__name__, 'status_code': getattr(exc, 'status_code', None), 'provider': getattr(exc, 'provider', None)},
+                    )
+                    from backend.llm.exceptions import LLMConfigError
+                    if isinstance(exc, LLMConfigError):
+                        logger.error('[StrategyIterator] Error de configuración del provider — abortando run para no agotar el presupuesto en reintentos inútiles.')
+                        raise exc
+                else:
+                    await self._persist_iteration(result, iteration)
                 return result
             result._hypothesis_card = {
                 'schema_version': 1, 'card': planned.card.model_dump(mode='json'),
                 'card_sha256': card_sha256(planned.card), 'fingerprint': fingerprint_card(planned.card, catalog),
             }
-            self._prior_hypotheses.append(result._hypothesis_card['fingerprint'])
             if self._total_cost + result.cost_usd >= self._cfg.max_budget_usd:
                 result.outcome = IterationOutcome.FAIL_VALIDATE
                 result.error_msg = 'hypothesis_planner: Remaining run budget exhausted'
@@ -1906,6 +1917,9 @@ class StrategyIterator:
                 iteration, _early_exc,
             )
 
+        hypothesis_card = getattr(result, '_hypothesis_card', None)
+        if hypothesis_card is not None:
+            self._prior_hypotheses.append(hypothesis_card['fingerprint'])
         _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
             await self._eval_via_nautilus_subprocess(
                 yaml_dict_local=yaml_dict_local_n,

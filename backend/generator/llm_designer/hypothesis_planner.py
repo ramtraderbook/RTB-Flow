@@ -14,6 +14,7 @@ from backend.generator.llm_designer.brief_context import format_untrusted_strate
 from backend.generator.llm_designer.hypothesis import HypothesisCard, Issue, fingerprint_card
 from backend.generator.nautilus_indicator_gate import is_cribado_supported
 from backend.generator.strategy_intent import StrategyIntent
+from backend.signals.semantic_validator import load_semantic_catalog_module_map
 
 
 @dataclass
@@ -35,6 +36,13 @@ class HypothesisPlanner:
         self.provider = provider
         self.max_retries = max_retries
         self.max_budget_usd = max_budget_usd
+        self._module_map: dict[str, str] | None = None
+
+    def _supported(self, name: str, entry: dict) -> bool:
+        if self._module_map is None:
+            self._module_map = load_semantic_catalog_module_map()
+        module = self._module_map.get(name) or entry.get('module') or ''
+        return is_cribado_supported(module, name)
 
     def validate_card(self, card: HypothesisCard, run_snapshot: dict) -> list[Issue]:
         issues = []
@@ -65,10 +73,11 @@ class HypothesisPlanner:
             error('indicators_empty', 'indicator_requirements', 'At least one indicator is required')
         for name in card.indicator_requirements:
             entry = candidates.get(name)
-            if not isinstance(entry, dict):
-                error('indicator_not_allowed', 'indicator_requirements', f'Indicator not in filtered archetype catalog: {name}')
-            elif not is_cribado_supported(entry.get('module') or '', name):
+            original = catalog.get(name)
+            if isinstance(original, dict) and not self._supported(name, original):
                 error('indicator_unsupported', 'indicator_requirements', f'Indicator unsupported in Cribado: {name}')
+            elif not isinstance(entry, dict):
+                error('indicator_not_allowed', 'indicator_requirements', f'Indicator not in filtered archetype catalog: {name}')
         if not card.falsification_condition.strip():
             error('falsification_empty', 'falsification_condition', 'Falsification condition is required')
         prior = run_snapshot.get('prior_fingerprints', [])
@@ -89,7 +98,18 @@ class HypothesisPlanner:
                 prior.append(item)
         snapshot = {'direction': run_config.get('direction'), 'archetypes': run_config.get('archetypes'), 'filtered_catalog': filtered_catalog, 'prior_fingerprints': prior, 'strategy_intent': strategy_intent}
         brief = run_config.get('strategy_brief') or ''
-        user = format_untrusted_strategy_brief(brief) + '\nAllowed catalog: ' + json.dumps(filtered_catalog, ensure_ascii=False, sort_keys=True) + '\nEnabled archetypes: ' + json.dumps(snapshot['archetypes']) + '\nDirection: ' + str(snapshot['direction'])
+        candidates = {}
+        for archetype in snapshot['archetypes'] or []:
+            try:
+                candidates.update(filter_catalog_for_archetype(filtered_catalog, archetype))
+            except KeyError:
+                continue
+        compact = {
+            name: {'family': entry.get('family', ''),
+                   'description': ' '.join(str(entry.get('semantic_description') or entry.get('description') or '').split())[:160]}
+            for name, entry in candidates.items() if self._supported(name, entry)
+        }
+        user = format_untrusted_strategy_brief(brief) + '\nAllowed catalog: ' + json.dumps(compact, ensure_ascii=False, sort_keys=True) + '\nEnabled archetypes: ' + json.dumps(snapshot['archetypes']) + '\nDirection: ' + str(snapshot['direction'])
         for _ in range(self.max_retries + 1):
             if self.max_budget_usd is not None and result.cost_usd >= self.max_budget_usd:
                 result.issues = [Issue(code='budget_exhausted', severity='error', field='budget', message='Remaining planner budget exhausted')]

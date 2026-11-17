@@ -491,6 +491,8 @@ class LLMRunBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _normalize_request_mode(self) -> "LLMRunBody":
+        if self.designer.planner_mode == 'separate' and not (self.generator_features or {}).get('hypothesis_planner_v1', False):
+            raise ValueError("planner_mode='separate' requires generator_features.hypothesis_planner_v1=true")
         request = self.strategy_request
         if request is not None and request.execution_constraints.backtest_mode == "fast":
             self._legacy_request = request
@@ -524,6 +526,8 @@ class MilestoneRunBody(_StrictLLMBody):
 
     @model_validator(mode="after")
     def _require_productive_screening(self) -> "MilestoneRunBody":
+        if self.designer.planner_mode == 'separate':
+            raise ValueError("planner_mode='separate' requires generator_features.hypothesis_planner_v1=true")
         if self.designer.dry_run:
             raise ValueError("dry_run cannot produce screening evidence")
         return self
