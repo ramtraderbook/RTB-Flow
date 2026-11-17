@@ -90,6 +90,16 @@ def draft_to_existing_yaml_dict(draft: StrategyDraftV1) -> dict:
     return data
 
 
+def existing_yaml_dict_to_draft(data: dict) -> StrategyDraftV1:
+    """Convert the supported existing YAML subset without mutating its input."""
+    result = dict(data)
+    result.pop("position_size", None)
+    optional = result.pop("optional_conditions", {})
+    result["optional_min_required"] = optional.get("min_required", 0)
+    result["optional_conditions"] = optional.get("conditions", [])
+    return StrategyDraftV1.model_validate(result)
+
+
 def dump_canonical_yaml(d: dict) -> str:
     return yaml.safe_dump(d, sort_keys=False, allow_unicode=True, default_flow_style=False)
 
@@ -107,4 +117,15 @@ def validate_round_trip(d: dict) -> dict:
         raise ValueError(str(errors))
     strategy = parse_strategy_dict(loaded)
     validate_and_normalize_strategy(strategy, loaded)
+    # Check explicit values against their effective loader representation; extend
+    # this projection before treating the helper as complete equivalence proof.
+    exit_config = loaded.get("exit_config", {})
+    trailing = exit_config.get("trailing") or {}
+    for yaml_key, attr in (("activation_rr", "trailing_activation_rr"),
+                           ("pct", "trailing_pct"), ("offset_pct", "trailing_offset_pct")):
+        if yaml_key in trailing and trailing[yaml_key] != getattr(strategy.exit_config, attr):
+            raise ValueError(f"loader normalization changed trailing.{yaml_key}")
+    for yaml_key in ("tp1_close_pct", "max_hold_seconds"):
+        if yaml_key in exit_config and exit_config[yaml_key] != getattr(strategy.exit_config, yaml_key):
+            raise ValueError(f"loader normalization changed {yaml_key}")
     return loaded

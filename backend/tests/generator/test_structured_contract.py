@@ -1,6 +1,4 @@
 """Contract-level checks for structured strategy drafts."""
-import copy
-
 import pytest
 from pydantic import ValidationError
 
@@ -8,6 +6,7 @@ from backend.generator.llm_designer.structured_contract import (
     StrategyDraftV1,
     draft_to_existing_yaml_dict,
     dump_canonical_yaml,
+    existing_yaml_dict_to_draft,
     validate_round_trip,
 )
 
@@ -42,6 +41,21 @@ def test_reject_unknown_fields(draft_data):
     draft_data["exit_config"]["unexpected"] = 1
     with pytest.raises(ValidationError):
         StrategyDraftV1(**draft_data)
+
+
+def test_reject_loader_normalization(draft_data):
+    draft_data["exit_config"]["trailing"] = {"activation_rr": -1.0}
+    compiled = draft_to_existing_yaml_dict(StrategyDraftV1(**draft_data))
+    with pytest.raises(ValueError, match="normaliz"):
+        validate_round_trip(compiled)
+
+
+def test_existing_yaml_conversion(draft_data):
+    original = draft_to_existing_yaml_dict(StrategyDraftV1(**draft_data))
+    original["position_size"] = {"sizing_mode": "fixed_usd", "fixed_usd_amount": 100}
+    converted = draft_to_existing_yaml_dict(existing_yaml_dict_to_draft(original))
+    assert "position_size" not in converted
+    assert converted == {key: value for key, value in original.items() if key != "position_size"}
 
 
 @pytest.mark.parametrize("kind", ["fixed_pct", "pct_from_entry", "pct", "percentage", "atr_multiple", "below_indicator", "none"])
