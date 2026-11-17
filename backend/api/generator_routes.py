@@ -2002,9 +2002,13 @@ async def strategy_research_export_manifest(strategy_id: int) -> dict:
 @router.get("/llm/runs/{run_id}/quality")
 async def llm_run_quality(run_id: str) -> dict:
     """Reporte de calidad del Generador (M7): solo datos persistidos, sin métricas financieras."""
+    return (await _quality_bundle(_get_storage(), run_id))[2]
+
+
+async def _quality_bundle(storage, run_id: str) -> tuple[dict, dict, dict]:
+    """(run, config, reporte) de una sola lectura; 404 si falta el run o el flag está OFF."""
     from backend.generator.quality_report import build_quality_report
 
-    storage = _get_storage()
     run = await storage.get_run_detail(run_id)
     config = await storage.get_run_config_dict(run_id) if run else None
     if not run or not _run_feature_enabled(config, 'quality_dashboard_v1'):
@@ -2015,7 +2019,21 @@ async def llm_run_quality(run_id: str) -> dict:
         row = await storage.get_strategy_by_id(strategy.get('id')) if strategy.get('id') is not None else None
         if row is not None:
             records.append(await _research_record_for(storage, row, config, iterations))
-    return build_quality_report(run, iterations, records)
+    return run, config, build_quality_report(run, iterations, records)
+
+
+@router.get("/llm/runs/{run_id}/quality/compare/{other_run_id}")
+async def llm_run_quality_compare(run_id: str, other_run_id: str) -> dict:
+    """Compara la calidad de dos runs (M7 5.7.2); ambos con quality_dashboard_v1 persistido."""
+    from backend.generator.quality_report import compare_quality_runs
+
+    if run_id == other_run_id:
+        raise HTTPException(status_code=422, detail="Compare two distinct runs")
+    storage = _get_storage()
+    # Cada lado pasa por el mismo gate (404) y el corpus sale de la misma lectura que su reporte.
+    run_a, config_a, report_a = await _quality_bundle(storage, run_id)
+    run_b, config_b, report_b = await _quality_bundle(storage, other_run_id)
+    return compare_quality_runs(run_a, config_a, report_a, run_b, config_b, report_b)
 
 
 @router.get("/llm/runs/{run_id}/quality.md", response_class=PlainTextResponse)

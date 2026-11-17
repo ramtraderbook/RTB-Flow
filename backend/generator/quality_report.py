@@ -122,6 +122,118 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
     })
 
 
+# Identidad de corpus/snapshot y política de evaluación (plan 5.7.2): sólo runs con estos
+# campos equivalentes son comparables. Incluye todo lo que cambia el corpus del prompt o
+# cómo se cuentan sus etapas (memoria inyectada, gates de Cribado, ventana, economía del run).
+CORPUS_FIELDS = ('strategy_brief', 'strategy_request', 'direction', 'backtest_mode', 'date_from', 'date_to',
+                 'trigger_timeframes', 'context_timeframes', 'indicator_filters', 'catalog_snapshot',
+                 'enabled_archetypes', 'archetype', 'exit_constraints', 'fitness_targets', 'screening_gates',
+                 'use_memory', 'memory_mode', 'memory_top_n', 'max_iterations', 'use_nautilus',
+                 'initial_capital', 'leverage', 'sizing_mode', 'sizing_params')
+# Sin estos el corpus es desconocido; los demás admiten None/{} como valor legítimo.
+_REQUIRED_CORPUS = ('strategy_brief', 'direction', 'backtest_mode', 'date_from', 'date_to', 'catalog_snapshot')
+# Texto del operador y estructuras grandes se comparan por digest con sal por respuesta: sirve
+# para ver igualdad dentro de esta comparación sin permitir adivinar el texto por diccionario.
+_HASHED_CORPUS = ('strategy_brief', 'strategy_request', 'indicator_filters', 'catalog_snapshot',
+                  'exit_constraints', 'fitness_targets', 'screening_gates', 'sizing_params')
+_SCALAR_TEXT = ('strategy_brief', 'direction', 'backtest_mode', 'date_from', 'date_to', 'archetype',
+                'memory_mode', 'sizing_mode')
+# enabled_archetypes None y [] significan ambos "todos los arquetipos" (models.py).
+_EMPTY_IS_NONE = ('enabled_archetypes',)
+# Defaults efectivos del designer: un campo ausente se ejecuta con este valor.
+_GENERATION_DEFAULTS = {'provider': None, 'model': None, 'temperature': 0.7, 'temperature_override': False,
+                        'max_tokens': 4096, 'planner_mode': 'off', 'response_format': 'yaml_strategy',
+                        'context_window_budget': 0.85, 'max_context_turns': 6}
+_GENERATION_FIELDS = tuple(_GENERATION_DEFAULTS) + ('features_enabled',)
+
+
+def _canonical(value):
+    """Forma canónica: listas como conjuntos, números como float, texto sin bordes."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return {str(k): _canonical(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [_canonical(v) for v in value]
+        return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False, default=str))
+    return value
+
+
+def _corpus_value(run: dict, config: dict, field: str):
+    value = run.get(field)
+    if value in (None, ''):
+        value = config.get(field)
+    if isinstance(value, str) and field not in _SCALAR_TEXT:
+        try:
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            pass
+    value = _canonical(value)
+    if field in _EMPTY_IS_NONE and value == []:
+        value = None
+    return value
+
+
+def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
+                         run_b: dict, config_b: dict, report_b: dict) -> dict:
+    """Compara dos reportes de calidad declarando si el corpus es el mismo.
+
+    Nunca combina ni ordena: corpus distinto ⇒ ``comparable=False``; evidencia faltante ⇒
+    ``'unknown'``. Las diferencias de generación (prompt/modelo) son lo que se compara.
+    """
+    import hashlib
+    import hmac
+    import secrets
+
+    salt = secrets.token_bytes(16)
+
+    def digest(value):
+        if value in (None, '', {}):
+            return None
+        text = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, default=str)
+        return hmac.new(salt, text.encode('utf-8'), hashlib.sha256).hexdigest()
+
+    run_a, run_b = _object(run_a), _object(run_b)
+    config_a, config_b = _object(config_a), _object(config_b)
+    fields, differences, missing = {}, [], []
+    for field in CORPUS_FIELDS:
+        a, b = _corpus_value(run_a, config_a, field), _corpus_value(run_b, config_b, field)
+        absent = field in _REQUIRED_CORPUS and any(v in (None, '', {}) for v in (a, b))
+        equal = None if absent else a == b
+        if absent:
+            missing.append(field)
+        elif not equal:
+            differences.append(field)
+        shown = (digest(a), digest(b)) if field in _HASHED_CORPUS else (a, b)
+        fields[field] = {'a': shown[0], 'b': shown[1], 'equal': equal}
+    comparable = False if differences else ('unknown' if missing else True)
+
+    def generation(config):
+        designer = _object(config.get('designer'))
+        features = _object(designer.get('features'))
+        values = {key: _canonical(designer.get(key, default) if designer.get(key) is not None else default)
+                  for key, default in _GENERATION_DEFAULTS.items()}
+        values['features_enabled'] = sorted(k for k, v in features.items() if v is True)
+        return values
+    gen_a, gen_b = generation(config_a), generation(config_b)
+    gen_fields = {key: {'a': gen_a[key], 'b': gen_b[key], 'equal': gen_a[key] == gen_b[key]} for key in _GENERATION_FIELDS}
+    return _safe({
+        'schema_version': 1,
+        'a': {'run_id': run_a.get('run_id'), 'report': report_a},
+        'b': {'run_id': run_b.get('run_id'), 'report': report_b},
+        'corpus': {'comparable': comparable, 'differences': sorted(differences), 'missing': sorted(missing),
+                   'fields': fields, 'digest_scope': 'this_response'},
+        'generation': {'differences': sorted(k for k, v in gen_fields.items() if not v['equal']),
+                       'fields': gen_fields,
+                       # No se persiste versión de plantilla de prompt: desconocida, nunca igual.
+                       'prompt_template_version': 'unknown'},
+    })
+
+
 def render_quality_markdown(report: dict) -> str:
     """Render stable JSON as Markdown, independent of input key order."""
     return '# Quality report\n\n```json\n' + json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False) + '\n```\n'

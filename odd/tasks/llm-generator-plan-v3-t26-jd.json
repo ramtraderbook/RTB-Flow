@@ -1,0 +1,172 @@
+{
+  "target": "T26 uncommitted run comparison diff at a526a4c5",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:126",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Corpus identity excludes persisted screening_gates. Two otherwise identical runs with different min_trades_per_day return comparable=true, although those thresholds directly change Cribado eligibility and rejection counts. The comparison can attribute evaluation-policy differences to generation quality."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:135",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Generation differences omit temperature_override and run-level memory controls. Changing temperature_override from false to true produces no reported difference despite switching the iterator from adaptive to fixed temperature; changing memory_mode can alter injected prompt examples without appearing in either comparison section."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:168",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "An explicitly persisted empty indicator_filters dictionary is treated as missing evidence. This is a valid LLMRunConfig value with defined default-module behavior, so identical runs with complete catalog snapshots incorrectly return comparable='unknown'."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:169",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Raw equality treats order-insensitive selections as different corpora. Reversing indicator_filters.modules from ['general','orderflow'] to ['orderflow','general'], while retaining the same catalog and other inputs, returns comparable=false although the enabled indicator set is unchanged."
+    },
+    {
+      "id": "JD-A-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:182",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Generation extraction does not resolve persisted defaults. The API omits planner_mode unless explicitly supplied, while the worker defaults its absence to 'off'; comparing an omitted value against explicit 'off' nevertheless reports a planner_mode change. Users see a prompt-mode difference where execution used the same mode."
+    },
+    {
+      "id": "JD-A-006",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:51",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Comparison requests have no request-generation guard or pending lock. If comparisons against B and then C complete in reverse order, B overwrites C because both share runId. Previous results also remain visible while the target changes, and returned run IDs are never displayed, allowing B's metrics to appear under C's input."
+    },
+    {
+      "id": "JD-A-007",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:57",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Every comparison failure is described as a missing or disabled other run. Network failures, HTTP 500, and the documented HTTP 422 for comparing a run with itself all produce that incorrect diagnosis, preventing users from distinguishing retryable failures from invalid input or unavailable reports."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:170",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Two different corpora/prompts can be declared `comparable=true` with no generation differences: `use_memory`/`memory_mode`/`memory_top_n` (injects prior strategies into the prompt), `screening_gates` (drives `cribado_eligible`), `max_iterations`, `use_nautilus`, sizing/leverage and the sealed intent (assumptions, ambiguities, economics, execution constraints) are in neither `CORPUS_FIELDS` nor `_GENERATION_FIELDS`. Synthetic run with `use_memory=True, memory_mode='both', screening_gates, max_iterations=99, leverage=20` on one side returned `(True, [], [], [])`, so the operator attributes funnel deltas to model/prompt wrongly."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:167",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`indicator_filters` is required and `{}` counts as missing, but `{}` is the legitimate API default (`generator_routes.py:412`; modules then default to orderflow+general and are captured in `catalog_snapshot`). Two identical default-filter runs always get `comparable='unknown'` and the UI says «Corpus desconocido (falta: indicator_filters)», so the feature never yields a positive verdict for them."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:168",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Equality is raw Python `==`, so semantically identical corpora are declared not comparable: `trigger_timeframes` ['5m','15m'] vs ['15m','5m'], `indicator_filters.modules` reordered, `enabled_archetypes` None vs [] (models.py documents both as all archetypes), and a brief with trailing whitespace on runs saved outside the normalizing API path each returned `comparable=False`. No test covers order or None/[] equivalence."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:173",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`equal` uses `a == b` while the shown values are SHA-256 of the JSON text, so int vs float gives a contradictory row: `fitness_targets` {'min_trades':5} vs {'min_trades':5.0} returns `equal: True` with different `a`/`b` hashes. A consumer comparing the digests (as the docs' «por SHA-256» implies) reaches the opposite verdict from `comparable`."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:134",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Generation diff does not match what is persisted in `designer` (`generator_routes.py:2987-3006`). `semantic_repair_attempts` is never persisted, so it is always None==None although the response and `docs/LLM_GENERATOR.md` present it as compared. `planner_mode` is persisted only when explicitly sent, so absent vs explicit 'off' (identical behaviour per `designer_config_loader`) is reported as a difference (verified: `['planner_mode']`). Persisted prompt-affecting fields `temperature_override`, `max_tokens`, `context_window_budget`, `max_context_turns` are never compared."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:58",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Every failure maps to «el otro run no existe o no tiene el reporte de calidad activado»: the 422 for entering the current run's own id, a 500, a network error, and a 404 caused by the current run itself. The operator gets a false cause; no test covers 422/5xx/network on compare."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:50",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "Compare requests have no sequencing, abort or pending state, and the result never shows `comparison.b.run_id`. Clicking Comparar for X then Y lets a slower X response overwrite Y, and editing the input leaves the old result up, so the verdict and A→B funnel can be shown for a different run than the one in the field with no way to tell. A prior comparison also stays visible with no loading indicator while a new one is in flight."
+    },
+    {
+      "id": "JD-B-008",
+      "lens": "judgment-day",
+      "location": "backend/api/generator_routes.py:2032",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The route re-reads `get_run_detail`/`get_run_config_dict` after the gated reports instead of reusing one snapshot. A run deleted via `DELETE /llm/runs/{id}` in between makes `run_a`/`run_b` None and `compare_quality_runs` raises AttributeError (verified with a None run), giving a 500 instead of 404; the corpus can also come from a different read than the report."
+    },
+    {
+      "id": "JD-B-009",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:73",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "With `comparable=false` or 'unknown' the backend still returns both reports and the UI still renders the side-by-side funnel «A → B» under the verdict. Plan 5.7.2 scopes comparison to runs with the same corpus, so the operator is still shown a numeric comparison across different corpora."
+    },
+    {
+      "id": "JD-B-010",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:67",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Accessibility and format gaps: the verdict/result container has no `role=status`/aria-live so screen readers get no announcement on success (only the error has `role=alert`); input and button are not in a form so Enter does not submit; the `missing` list and per-field corpus rows are not rendered when `comparable=false`; `show()` prints temperature via `String()` («0.7») against the project's European number format."
+    },
+    {
+      "id": "JD-B-011",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:141",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "`strategy_brief` is exposed as an unsalted SHA-256 of the raw text. Short or templated briefs can be confirmed by dictionary guess from the compare response or any exported copy, which weakens «sin reproducirlos»; a truncated or keyed digest would serve the equality purpose."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "terminal_judgment": "APPROVED",
+  "note": "No severe rows. Warnings/suggestions addressed as ordinary implementation: corpus extended with screening_gates, memory, max_iterations, use_nautilus, economics/sizing, strategy_request; canonical equality (order, None/[], int/float, whitespace) with digests from the same canonical form; empty indicator_filters valid; generation defaults resolved, prompt-affecting settings added, semantic_repair_attempts removed (not persisted); single read per side (no 500 on delete race); per-response salted HMAC digests; UI sequencing, invalidation on edit, compared run id, pending state, cause-specific errors, funnel only when comparable, form submit and role=status, European number formatting.",
+  "frozen_rows_sha256": "5b9a4a14b64b5047109b7452694442b224dc7b475451c8bfd3c95a3ff09a81a6"
+}

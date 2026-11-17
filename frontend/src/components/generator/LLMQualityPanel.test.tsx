@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import LLMQualityPanel from './LLMQualityPanel'
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -145,5 +145,87 @@ describe('LLMQualityPanel', () => {
     }) }))
     render(<LLMQualityPanel runId="run-1" />)
     expect(await screen.findByText(/al menos 0,7500 USD en 5 intentos \(3 sin costo registrado\)/)).toBeInTheDocument()
+  })
+
+  it('compares with another run and shows the corpus verdict and generation differences', async () => {
+    const comparison = {
+      schema_version: 1,
+      a: { run_id: 'run-1', report: report(2) }, b: { run_id: 'run-2', report: report(5) },
+      corpus: { comparable: true, differences: [], missing: [], fields: {} },
+      generation: { differences: ['model'], fields: { model: { a: 'gpt-6.1-terra', b: 'gpt-6-luna', equal: false } }, prompt_template_version: 'unknown' },
+    }
+    const fetchMock = vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
+      ? { ok: true, status: 200, json: async () => comparison }
+      : { ok: true, status: 200, json: async () => report(2) }))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: ' run 2/x ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    expect(await screen.findByText('Mismo corpus: comparable')).toBeInTheDocument()
+    expect(screen.getByText('Comparado con: run-2')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledWith('/api/generator/llm/runs/run-1/quality/compare/run%202%2Fx')
+    expect(screen.getByText('model: gpt-6.1-terra → gpt-6-luna')).toBeInTheDocument()
+    expect(screen.getByText('YAML parseado: 2 → 5')).toBeInTheDocument()
+    expect(screen.getByText(/Versión de plantilla de prompt: desconocida/)).toBeInTheDocument()
+  })
+
+  it('explains when the other run cannot be compared', async () => {
+    const fetchMock = vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
+      ? { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) }
+      : { ok: true, status: 200, json: async () => report(2) }))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-9' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('No se puede comparar: el otro run no existe o no tiene el reporte de calidad activado.')
+    expect(screen.getByText('YAML parseado → 2')).toBeInTheDocument()
+  })
+
+  it('maps compare failures to their real cause', async () => {
+    const statuses: Array<number | 'network'> = [422, 500, 'network']
+    const fetchMock = vi.fn((url: string) => {
+      if (!url.includes('/compare/')) return Promise.resolve({ ok: true, status: 200, json: async () => report(2) })
+      const next = statuses.shift()
+      return next === 'network' ? Promise.reject(new Error('offline')) : Promise.resolve({ ok: false, status: next, json: async () => ({}) })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    // Generous timeouts: the full suite runs under heavy parallel load.
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toHaveTextContent('Elegí un run distinto del actual.')
+    fireEvent.submit(screen.getByRole('button', { name: 'Comparar' }).closest('form')!)
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('No se pudo comparar (error del servidor o de red). Reintentá.'), { timeout: 5000 })
+  })
+
+  it('shows only the latest comparison and hides the funnel across different corpora', async () => {
+    let resolveSlow!: (value: unknown) => void
+    const comparisonFor = (runId: string) => ({
+      a: { run_id: 'run-1', report: report(2) }, b: { run_id: runId, report: report(7) },
+      corpus: { comparable: false, differences: ['strategy_brief'], missing: [] },
+      generation: { differences: [], fields: {}, prompt_template_version: 'unknown' },
+    })
+    const fetchMock = vi.fn((url: string) => {
+      if (url.endsWith('/compare/slow')) return new Promise(resolve => { resolveSlow = resolve })
+      if (url.endsWith('/compare/fast')) return Promise.resolve({ ok: true, status: 200, json: async () => comparisonFor('fast') })
+      return Promise.resolve({ ok: true, status: 200, json: async () => report(2) })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    const input = screen.getByLabelText('Run a comparar')
+    fireEvent.change(input, { target: { value: 'slow' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    fireEvent.change(input, { target: { value: 'fast' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    expect(await screen.findByText('Comparado con: fast')).toBeInTheDocument()
+    await act(async () => { resolveSlow({ ok: true, status: 200, json: async () => comparisonFor('slow') }) })
+    expect(screen.queryByText('Comparado con: slow')).toBeNull()
+    expect(screen.getByText('Corpus distinto: no comparable (difiere: strategy_brief)')).toBeInTheDocument()
+    expect(screen.getByText('El embudo no se compara entre corpus distintos o desconocidos.')).toBeInTheDocument()
+    expect(screen.queryByText('YAML parseado: 2 → 7')).toBeNull()
   })
 })

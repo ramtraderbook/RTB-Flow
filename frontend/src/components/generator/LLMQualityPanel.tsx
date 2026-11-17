@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 
 type Stats = { mean: number | null; p50: number | null; p90: number | null }
@@ -26,6 +26,85 @@ const stages = [
   ['semantic_ok', 'Validador semántico'], ['critic_ok', 'Crítico sin errores'],
   ['cribado_eligible', 'Elegible Cribado'], ['replay_observed', 'Replay observado (no es aprobación)'],
 ] as const
+
+type Comparison = {
+  a?: { run_id?: string; report?: QualityReport }
+  b?: { run_id?: string; report?: QualityReport }
+  corpus?: { comparable?: boolean | 'unknown'; differences?: string[]; missing?: string[] }
+  generation?: { differences?: string[]; fields?: Record<string, { a: unknown; b: unknown }>; prompt_template_version?: string }
+}
+const show = (value: unknown) => {
+  if (Array.isArray(value)) return value.join(', ') || '∅'
+  if (value === null || value === undefined) return '∅'
+  if (isNumber(value)) return formatNumber(value, Number.isInteger(value) ? 0 : 2)
+  return String(value)
+}
+
+function verdict(corpus: Comparison['corpus']) {
+  if (corpus?.comparable === true) return 'Mismo corpus: comparable'
+  if (corpus?.comparable === false) return `Corpus distinto: no comparable (difiere: ${(corpus.differences ?? []).join(', ')})`
+  return `Corpus desconocido: no se puede afirmar que sea el mismo (falta: ${(corpus?.missing ?? []).join(', ')})`
+}
+
+const compareError = (status: number | null) => {
+  if (status === 422) return 'Elegí un run distinto del actual.'
+  if (status === 404) return 'No se puede comparar: el otro run no existe o no tiene el reporte de calidad activado.'
+  return 'No se pudo comparar (error del servidor o de red). Reintentá.'
+}
+
+function CompareRuns({ runId, url }: { runId: string; url: string }) {
+  const [other, setOther] = useState('')
+  const [state, setState] = useState<{ runId: string; target: string; comparison?: Comparison; error?: string; pending?: boolean } | null>(null)
+  const sequence = useRef(0)
+  useEffect(() => { sequence.current += 1; setState(null); setOther('') }, [runId])
+  const submit = (event?: { preventDefault: () => void }) => {
+    event?.preventDefault()
+    const target = other.trim()
+    if (!target) return
+    // Sólo la última comparación pedida puede mostrarse.
+    const request = ++sequence.current
+    setState({ runId, target, pending: true })
+    fetch(`${url}/compare/${encodeURIComponent(target)}`)
+      .then(async response => {
+        if (!response.ok) throw Object.assign(new Error('compare failed'), { status: response.status })
+        return response.json()
+      })
+      .then(comparison => { if (sequence.current === request) setState({ runId, target, comparison }) })
+      .catch(error => { if (sequence.current === request) setState({ runId, target, error: compareError(typeof error?.status === 'number' ? error.status : null) }) })
+  }
+  const onChange = (value: string) => {
+    // Editar el run invalida el resultado anterior y cualquier respuesta en vuelo.
+    sequence.current += 1
+    setOther(value)
+    setState(null)
+  }
+  const current = state && state.runId === runId ? state : null
+  const comparison = current?.comparison
+  const funnelA = asObject<Record<string, unknown>>(comparison?.a?.report?.funnel) as Record<string, unknown>
+  const funnelB = asObject<Record<string, unknown>>(comparison?.b?.report?.funnel) as Record<string, unknown>
+  const fields = comparison?.generation?.fields ?? {}
+  return (
+    <form onSubmit={submit}>
+      <h4>Comparar con otro run</h4>
+      <label>Run a comparar <input value={other} onChange={event => onChange(event.target.value)} /></label>
+      <button type="submit" disabled={Boolean(current?.pending)}>Comparar</button>
+      {current?.pending && <p role="status">Comparando…</p>}
+      {current?.error && <p role="alert">{current.error}</p>}
+      {comparison && (
+        <div role="status">
+          <div>Comparado con: {show(comparison.b?.run_id ?? current?.target)}</div>
+          <div>{verdict(comparison.corpus)}</div>
+          {(comparison.generation?.differences ?? []).map(key => <div key={key}>{key}: {show(fields[key]?.a)} → {show(fields[key]?.b)}</div>)}
+          {comparison.corpus?.comparable === true
+            ? stages.map(([stage, label]) => <div key={stage}>{label}: {formatStage(funnelA[stage])} → {formatStage(funnelB[stage])}</div>)
+            : <div>El embudo no se compara entre corpus distintos o desconocidos.</div>}
+          <div>Versión de plantilla de prompt: desconocida (no se persiste).</div>
+          <p>Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.</p>
+        </div>
+      )}
+    </form>
+  )
+}
 
 function StatsLine({ label, stats, decimals }: { label: string; stats: Stats | undefined; decimals: number }) {
   if (!stats || typeof stats !== 'object') return <div>{label}: {NO_DATA}</div>
@@ -100,6 +179,7 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
       <div>Binding no verificado / inválido: {formatCount(authority.BINDING_UNVERIFIED)}</div>
       <p>SCREENING y Replay ejecutado no implican aprobación. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.</p>
       <a href={`${url}.md`} download>Descargar Markdown</a>
+      <CompareRuns runId={runId} url={url} />
     </details>
   )
 }
