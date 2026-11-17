@@ -95,6 +95,7 @@ class MemoryAnalyzer:
         self,
         direction: str | None = None,
         archetype: str | None = None,
+        evidence_tiers: bool = False,
     ) -> dict[str, Any]:
         """Calcula todas las lecciones agregadas.
 
@@ -123,6 +124,28 @@ class MemoryAnalyzer:
                 e for e in near_misses
                 if e.get("archetype") is None or e.get("archetype") == archetype
             ]
+
+        if evidence_tiers:
+            from backend.generator.memory.reader import result_class
+            winners = [e for e in winners if result_class(e) != "CAMPAIGN_EVIDENCE"]
+            near_misses = [e for e in near_misses if result_class(e) != "CAMPAIGN_EVIDENCE"]
+            replay = [e for e in winners if result_class(e) == "VALIDATED"]
+            # Compute frequencies from all evidence, but PF solely from Replay.
+            semantic_entries = [{**e, 'validation': {}} for e in winners]
+            archetypes = self._analyze_archetypes(semantic_entries)
+            for item in archetypes:
+                values = [float(e['validation']['pf']) for e in replay
+                          if (e.get('archetype') or 'legacy') == item['archetype']
+                          and (e.get('validation') or {}).get('pf', 0) > 0]
+                item['avg_pf'] = round(sum(values) / len(values), 2) if values else None
+            return {
+                'evidence_tiers': True, 'winner_count': len(winners), 'nearmiss_count': len(near_misses),
+                'archetypes': archetypes, 'families': self._analyze_families(winners),
+                'triggers': self._analyze_triggers(winners, near_misses),
+                'near_miss_patterns': self._analyze_nearmiss_patterns(near_misses),
+                'exits': self._analyze_exits(replay),
+                'fast_vs_precise': self._analyze_mode_discrepancy(replay),
+            }
 
         return {
             "winner_count": len(winners),
@@ -379,6 +402,22 @@ class MemoryAnalyzer:
         """
         if not lessons:
             return ""
+
+        if lessons.get('evidence_tiers'):
+            lines = ['## Pistas exploratorias y lecciones semánticas',
+                     'Frecuencias y rechazos no son evidencia de edge ni robustez.']
+            for item in (lessons.get('archetypes') or [])[:max_bullets]:
+                lines.append(f"- Arquetipo `{item['archetype']}`: {item['winner_count']} observaciones")
+            for item in (lessons.get('families') or [])[:max_bullets]:
+                lines.append(f"- Familia `{item['family']}`: {item['winner_count']} observaciones")
+            for item in (lessons.get('triggers') or {}).get('frequent_winners', [])[:max_bullets]:
+                lines.append(f"- Trigger `{item['trigger']}`: {item['winner_count']} observaciones")
+            for item in (lessons.get('near_miss_patterns') or [])[:max_bullets]:
+                label = item.get('failure_reason') or item.get('rejection_layer')
+                if any(term in str(label).lower() for term in ('pf', 'profit', 'pnl', 'win_rate', 'sharpe', 'drawdown')):
+                    continue
+                lines.append(f"- Rechazo `{label}`: {item['count']} observaciones")
+            return '\n'.join(lines)
 
         w_count = lessons.get("winner_count", 0)
         nm_count = lessons.get("nearmiss_count", 0)

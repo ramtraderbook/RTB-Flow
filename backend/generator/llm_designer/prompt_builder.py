@@ -943,6 +943,7 @@ class PromptBuilder:
         archetype_filter = self._current_archetype or None
 
         sections: list[str] = []
+        tiers_enabled = getattr(getattr(self._cfg, 'features', None), 'memory_evidence_tiers_v1', False)
 
         # ── Lecciones (Nivel 2) ────────────────────────────────────────────────
         if want_lessons:
@@ -950,10 +951,10 @@ class PromptBuilder:
                 from backend.generator.memory import MemoryAnalyzer
                 analyzer = MemoryAnalyzer()
                 if analyzer.has_data():
-                    lessons = analyzer.compute_lessons(
-                        direction=direction_filter,
-                        archetype=archetype_filter,
-                    )
+                    kwargs = {'direction': direction_filter, 'archetype': archetype_filter}
+                    if tiers_enabled:
+                        kwargs['evidence_tiers'] = True
+                    lessons = analyzer.compute_lessons(**kwargs)
                     rendered = analyzer.render_for_prompt(lessons)
                     if rendered:
                         sections.append(rendered)
@@ -970,14 +971,22 @@ class PromptBuilder:
                 reader = MemoryReader()
                 if reader.is_available():
                     top_n = int(getattr(self._run, "memory_top_n", 5))
-                    winners = reader.recent_winners(
-                        direction=direction_filter,
-                        top_n=top_n,
-                        archetype=archetype_filter,
-                    )
-                    section = reader.render_for_prompt(winners)
-                    if section:
-                        sections.append(section)
+                    if tiers_enabled:
+                        for tier in ('EXPLORATION', 'REPLAY_CONFIRMED'):
+                            entries = reader.recent_winners(direction=direction_filter, top_n=top_n,
+                                                            archetype=archetype_filter, evidence_tier=tier)
+                            section = reader.render_for_prompt(entries, evidence_tier=tier)
+                            if section:
+                                sections.append(section)
+                    else:
+                        winners = reader.recent_winners(
+                            direction=direction_filter,
+                            top_n=top_n,
+                            archetype=archetype_filter,
+                        )
+                        section = reader.render_for_prompt(winners)
+                        if section:
+                            sections.append(section)
             except Exception as exc:
                 import logging as _log
                 _log.getLogger(__name__).warning(

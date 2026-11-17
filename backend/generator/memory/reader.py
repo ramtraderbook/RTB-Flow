@@ -12,6 +12,14 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+
+def result_class(entry: dict) -> str:
+    """Preserve explicit authority; unclassified legacy entries remain unknown."""
+    value = entry.get("result_class") or (entry.get("validation") or {}).get("result_class")
+    if value in ("SCREENING", "VALIDATED", "CAMPAIGN_EVIDENCE"):
+        return value
+    return "UNKNOWN"
+
 _DEFAULT_RUNTIME_MEMORY_DIR = Path(__file__).resolve().parents[3] / "data" / "generator_memory"
 _DEFAULT_MEMORY_PATH = _DEFAULT_RUNTIME_MEMORY_DIR / "winning_strategies.yaml"
 
@@ -52,6 +60,7 @@ class MemoryReader:
         min_trades: int = 20,
         archetype: str | None = None,
         dedupe: bool = True,
+        evidence_tier: str | None = None,
     ) -> list[dict]:
         """Retorna las top-N entradas ordenadas por PF descendente.
 
@@ -69,6 +78,24 @@ class MemoryReader:
                         inyectados al prompt — evita 5 winners casi idénticos.
         """
         entries = self.all_entries()
+        if evidence_tier is not None:
+            if evidence_tier not in ("EXPLORATION", "REPLAY_CONFIRMED"):
+                return []
+            allowed = {"SCREENING", "UNKNOWN"} if evidence_tier == "EXPLORATION" else {"VALIDATED"}
+            selected = [e for e in entries if isinstance(e, dict) and result_class(e) in allowed
+                        and (not direction or e.get("direction") == direction)
+                        and (not archetype or e.get("archetype") in (None, archetype))]
+            selected.sort(key=lambda e: (str(e.get("strategy_name") or ""), str(e.get("id") or "")))
+            if dedupe:
+                seen = set()
+                unique = []
+                for e in selected:
+                    key = (str(e.get("primary_trigger", "")), str(e.get("pattern", "")))
+                    if key not in seen:
+                        seen.add(key)
+                        unique.append(e)
+                selected = unique
+            return selected[:top_n]
 
         # Filtrar
         filtered = []
@@ -107,8 +134,23 @@ class MemoryReader:
 
         return filtered[:top_n]
 
-    def render_for_prompt(self, entries: list[dict]) -> str:
+    def render_for_prompt(self, entries: list[dict], evidence_tier: str | None = None) -> str:
         """Renderiza las entradas como sección markdown lista para inyectar en prompt."""
+        if evidence_tier is not None:
+            allowed = {"SCREENING", "UNKNOWN"} if evidence_tier == "EXPLORATION" else ({"VALIDATED"} if evidence_tier == "REPLAY_CONFIRMED" else set())
+            entries = [e for e in entries if isinstance(e, dict) and result_class(e) in allowed]
+            if not entries:
+                return ""
+            if evidence_tier == "EXPLORATION":
+                lines = ["## Pistas exploratorias", "No son evidencia financiera ni edge validado."]
+                for e in entries:
+                    lines.append(f"- `{e.get('strategy_name', '?')}` [{result_class(e)}]: patrón {e.get('pattern', '?')}, trigger `{e.get('primary_trigger', '?')}`")
+                return "\n".join(lines)
+            lines = ["## Candidatas de Replay", "Son candidatos de Replay, no evidencia de robustez."]
+            for e in entries:
+                val = e.get("validation") or {}
+                lines.append(f"- `{e.get('strategy_name', '?')}` [VALIDATED]: PF={float(val.get('pf') or 0.0):.2f}")
+            return "\n".join(lines)
         if not entries:
             return ""
 

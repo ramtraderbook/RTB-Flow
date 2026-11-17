@@ -2645,7 +2645,8 @@ class StrategyIterator:
         # (approximate PnL/WR) — NOT validated edge. Derived from the engine in
         # use (result.backtest_metrics does not carry result_class). This must be
         # recorded so the winners memory never presents screening as ground truth.
-        result_class = "SCREENING" if self._use_nautilus else "LEGACY"
+        tiers_enabled = getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'memory_evidence_tiers_v1', False)
+        result_class = "SCREENING" if self._use_nautilus else ("UNKNOWN" if tiers_enabled else "LEGACY")
         entry_id = f"{result.strategy_name}_{self._run.run_id}_iter{result.iteration}"
         validation = {
             "period_from": self._run.date_from,
@@ -2689,7 +2690,7 @@ class StrategyIterator:
             result_class=result_class,
         )
 
-        writer = MemoryWriter()
+        writer = MemoryWriter(evidence_tiers=True) if tiers_enabled else MemoryWriter()
         writer.append(entry)
 
     def _persist_nearmiss_to_memory(self, result: "IterationResult") -> None:
@@ -2782,7 +2783,9 @@ class StrategyIterator:
             tags=list(yaml_dict.get("tags") or []) if yaml_dict else [],
         )
 
-        writer = NearMissWriter()
+        tiers_enabled = getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'memory_evidence_tiers_v1', False)
+        writer = (NearMissWriter(evidence_tiers=True, result_class='SCREENING' if self._use_nautilus else 'UNKNOWN')
+                  if tiers_enabled else NearMissWriter())
         writer.append(entry)
 
     async def _persist_iteration(

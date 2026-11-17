@@ -135,7 +135,8 @@ class MemoryWriter:
         "sl_pct", "max_hold_seconds",
     }
 
-    def __init__(self, memory_path: Path | str | None = None) -> None:
+    def __init__(self, memory_path: Path | str | None = None, *, evidence_tiers: bool = False) -> None:
+        self.evidence_tiers = evidence_tiers
         self.memory_path = Path(memory_path) if memory_path else _DEFAULT_MEMORY_PATH
         self.memory_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -152,6 +153,9 @@ class MemoryWriter:
 
         # Append
         entry_dict = asdict(entry)
+        if self.evidence_tiers:
+            entry_dict["origin"] = "generator_llm"
+            entry_dict["result_class"] = entry.result_class or "UNKNOWN"
         data["entries"].append(entry_dict)
         data["last_updated"] = datetime.now(timezone.utc).isoformat()
 
@@ -233,7 +237,9 @@ class NearMissWriter:
     Solo se usan para análisis estadístico por MemoryAnalyzer.
     """
 
-    def __init__(self, nearmiss_path: Path | str | None = None) -> None:
+    def __init__(self, nearmiss_path: Path | str | None = None, *, evidence_tiers: bool = False, result_class: str = 'UNKNOWN') -> None:
+        self.evidence_tiers = evidence_tiers
+        self.result_class = result_class
         self.nearmiss_path = Path(nearmiss_path) if nearmiss_path else _DEFAULT_NEARMISS_PATH
         self.nearmiss_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -247,6 +253,9 @@ class NearMissWriter:
 
         data = self._load_or_init()
         entry_dict = asdict(entry)
+        if self.evidence_tiers:
+            entry_dict['origin'] = 'generator_llm'
+            entry_dict['result_class'] = self.result_class
         data["entries"].append(entry_dict)
         data["last_updated"] = datetime.now(timezone.utc).isoformat()
         self._write_atomic(data)
