@@ -187,6 +187,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
 
         # 4. Reconstruir DesignerConfig desde config_json
         from backend.generator.llm_designer.models import DesignerConfig
+        from backend.generator.features import GeneratorFeatures
         # Defaults set before the try so a corrupt config_json never leaves
         # use_nautilus undefined (would NameError at the run_llm call below).
         # Nautilus is the default engine (mirrors the API/UI default).
@@ -216,6 +217,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
             dry_run=bool(designer_payload.get("dry_run", False)),
             context_window_budget=float(designer_payload.get("context_window_budget", 0.85)),
             max_context_turns=int(designer_payload.get("max_context_turns", 20)),
+            features=GeneratorFeatures.from_mapping(designer_payload.get("features", {})),
         )
 
         # 5. Construir GeneratorStorage apuntando al mismo DB

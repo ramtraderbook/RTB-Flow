@@ -178,8 +178,8 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
     ? Math.min(100, (iterCount / maxIter) * 100) : 0
 
   const passedLabel = targetPassed != null
-    ? `${resolvedPassedCount}/${targetPassed} aprobadas`
-    : `${resolvedPassedCount} aprobadas`
+    ? `${resolvedPassedCount}/${targetPassed} candidatas de Cribado`
+    : `${resolvedPassedCount} candidatas de Cribado`
   const iterLabel = maxIter != null
     ? `${iterCount}/${maxIter} iters`
     : `${iterCount} iters`
@@ -522,7 +522,7 @@ export default function LLMResultsPanel() {
             checked={onlyPassed}
             onChange={(e) => setOnlyPassed(e.target.checked)}
           />
-          Solo aprobadas
+          Solo candidatas de Cribado
         </label>
       </div>
 

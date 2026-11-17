@@ -459,7 +459,16 @@ class LLMRunBody(_StrictLLMBody):
     designer: LLMDesignerConfigBody = Field(default_factory=LLMDesignerConfigBody)
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
     strategy_request: StrategyRequest | None = None
+    generator_features: dict[str, bool] | None = None
     _legacy_request: StrategyRequest | None = PrivateAttr(default=None)
+
+    @field_validator("generator_features", mode="before")
+    @classmethod
+    def _validate_generator_features(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            from backend.generator.features import GeneratorFeatures
+            GeneratorFeatures.from_mapping(value)
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -636,6 +645,7 @@ def _build_designer_config(body: LLMRunBody):
       enforce_diversity        → NO existe, ignorar
     """
     from backend.generator.llm_designer.models import DesignerConfig
+    from backend.generator.features import GeneratorFeatures
 
     d = body.designer
     return DesignerConfig(
@@ -652,6 +662,7 @@ def _build_designer_config(body: LLMRunBody):
         dry_run=d.dry_run,
         context_window_budget=d.context_window_budget,
         max_context_turns=d.max_context_turns,
+        features=GeneratorFeatures.from_mapping(getattr(body, 'generator_features', None) or {}),
     )
 
 
@@ -2839,6 +2850,9 @@ async def _start_llm_run_locked(
             "context_window_budget": designer_config.context_window_budget,
             "max_context_turns": designer_config.max_context_turns,
         }
+        if getattr(body, 'generator_features', None) is not None:
+            from dataclasses import asdict
+            designer_dict['features'] = asdict(designer_config.features)
         if intent is not None:
             admission = (
                 storage.admit_screening_milestone
@@ -2902,6 +2916,8 @@ async def _start_llm_run_locked(
                     "use_nautilus": body.use_nautilus,
                 })
             except Exception as exc:
+                if getattr(body, 'generator_features', None) is not None:
+                    raise HTTPException(status_code=500, detail="No se pudieron persistir generator_features") from exc
                 logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
     except StrategyIntentConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))

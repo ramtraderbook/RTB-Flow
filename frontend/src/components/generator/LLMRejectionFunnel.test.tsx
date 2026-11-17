@@ -23,6 +23,15 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
 describe('LLM rejection funnel and polling', () => {
+  it('labels screening counts and the filter as Cribado candidates', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ok(url.endsWith('/status')
+      ? { status: 'completed', target_passed: 3, passed_count: 1 }
+      : url.endsWith('/funnel') ? funnel : [])))
+    render(<LLMResultsPanel />)
+    expect(await screen.findByText('Objetivo: 1/3 candidatas de Cribado')).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: 'Solo candidatas de Cribado' })).toBeInTheDocument()
+  })
+
   it('shows the per-stage funnel and the Cribado rules that rejected strategies', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => ok(url.endsWith('/funnel') ? funnel
       : url.endsWith('/status') ? { status: 'completed' } : [])))
@@ -140,7 +149,7 @@ describe('LLM rejection funnel and polling', () => {
     vi.stubGlobal('fetch', fetcher)
     render(<LLMResultsPanel />)
     await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/llm/milestones/m1'))
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Solo aprobadas' }))
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Solo candidatas de Cribado' }))
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(fetcher.mock.calls.some(([url]) => String(url).includes('/llm/runs/'))).toBe(false)
   })

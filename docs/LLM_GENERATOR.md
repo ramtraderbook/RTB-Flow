@@ -17,6 +17,23 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `precise` para los nuevos runs. La admisión API también normaliza `fast` a `precise` para nuevos requests; el selector legacy Fast/Precise no está disponible en la interfaz. Los runs históricos conservan su configuración persistida: al reanudar un run histórico `fast`, mantiene el modo sellado `fast` y la respuesta informa ese modo; no se convierte silenciosamente. Para iniciar LLM se requiere un brief no vacío; AUTO necesita General u Order Flow, no ambos individualmente.
 
+## Autoridad de passed/passed_count/best_fitness/fitness_score/result_class
+
+- `backend_nautilus/generator/nautilus_batch_worker.py:330-352`: el `passes_filters` de Cribado expresa elegibilidad de screening (y puede estar sujeto al prefiltro financiero aproximado); `fitness_score` se fija en `0.0`. Ninguno es aprobación financiera.
+- `backend/generator/llm_designer/iterator.py:560-630`: `passed`/`passed_count` cuentan esos pases; `best_fitness` es máximo legado diagnóstico, no ranking económico. Con la flag exploratoria ON, paciencia y temperatura usan progreso no financiero.
+- `backend/generator/storage.py:1409-1411` y `backend/generator/milestone_coordinator.py:110`: el milestone selecciona filas `SCREENING` y usa la shortlist no financiera; `backend/generator/milestone_coordinator.py:224` exige receipt `VALIDATED` aceptado para Replay. `result_class` expresa procedencia, no robustez ni aprobación por sí sola.
+- `frontend/src/components/generator/LLMResultsPanel.tsx:158-182`: los conteos mostrados derivan de `passed_count`/iteraciones; son candidatas de Cribado, no estrategias económicamente aprobadas. Replay fresco y filtros del operador siguen siendo necesarios.
+
+### Flags opcionales de Generator
+
+En `POST /api/generator/llm/runs`, el campo opcional de nivel superior `generator_features` acepta booleanos estrictos, por ejemplo:
+
+```json
+{"strategy_brief":"Scalp order flow", "generator_features":{"exploration_progress_v1":true,"memory_evidence_tiers_v1":true}}
+```
+
+Ambas flags default `false`; ausencia conserva el comportamiento anterior. `exploration_progress_v1` usa novedad de tesis, señales y cobertura para paciencia/temperatura; evidencia desconocida y errores técnicos no alteran el contador. `memory_evidence_tiers_v1` separa pistas SCREENING/UNKNOWN de candidatas Replay VALIDATED y excluye métricas financieras aproximadas de las pistas. No habilita Campaigns. La configuración se persiste en `designer` y el worker la reconstruye; no integra `BacktestConfig` ni la clave de cache. Las otras seis flags reservadas siguen OFF por defecto y aún no implementan las fases futuras.
+
 ## Benchmark sintético offline (M5a)
 
 `python scripts/evaluate_llm_generator.py --output <directorio>` evalúa respuestas
