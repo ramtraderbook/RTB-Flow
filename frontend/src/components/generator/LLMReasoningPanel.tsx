@@ -364,10 +364,12 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
 
       {activeTab === 'overview' && (
         <>
-          <div style={S.section}>
-            <SectionHeader title="Hipótesis" />
-            <HypothesisPanel hypothesis={iteration.hypothesis_card} />
-          </div>
+          {iteration.hypothesis_card != null && (
+            <div style={S.section}>
+              <SectionHeader title="Hipótesis" />
+              <HypothesisPanel hypothesis={iteration.hypothesis_card} />
+            </div>
+          )}
           <div style={S.section}>
             <SectionHeader title="Métricas" />
             <div style={S.metricGrid}>

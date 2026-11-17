@@ -1259,7 +1259,25 @@ class StrategyIterator:
             result.prompt_tokens += planned.prompt_tokens
             result.completion_tokens += planned.completion_tokens
             result.cost_usd += planned.cost_usd
+            def bind_provenance(card):
+                return card.model_copy(update={'provenance': {
+                    'run_id': str(run_id), 'iteration': str(iteration),
+                    'provider': str(self._cfg.provider), 'model': str(self._cfg.model or ''),
+                    'planner_template_version': '1', 'card_schema_version': str(card.schema_version),
+                }})
             if planned.card is None:
+                result._planner_failure = True
+                result._planner_issue_messages = [issue.message for issue in planned.issues]
+                rejected = dict(planned.rejected_card) if planned.rejected_card is not None else None
+                if rejected is not None:
+                    rejected['provenance'] = {'run_id': str(run_id), 'iteration': str(iteration),
+                        'provider': str(self._cfg.provider), 'model': str(self._cfg.model or ''),
+                        'planner_template_version': '1', 'card_schema_version': '1'}
+                planner_details = {
+                    'issues': [issue.model_dump(mode='json') for issue in (planned.issue_history or planned.issues)],
+                    'retry_count': planned.retry_count,
+                    'rejected_card': rejected,
+                }
                 result.outcome = IterationOutcome.FAIL_VALIDATE
                 if planned.provider_exception is not None:
                     outcome, transient = classify_llm_request_failure(planned.provider_exception)
@@ -1273,7 +1291,7 @@ class StrategyIterator:
                     await self._persist_rejected(
                         result=result, iteration_number=iteration, rejection_layer='provider',
                         rejection_details=result.error_msg,
-                        rejection_payload={'error_type': type(exc).__name__, 'status_code': getattr(exc, 'status_code', None), 'provider': getattr(exc, 'provider', None)},
+                        rejection_payload={'error_type': type(exc).__name__, 'status_code': getattr(exc, 'status_code', None), 'provider': getattr(exc, 'provider', None), **planner_details},
                     )
                     from backend.llm.exceptions import LLMConfigError
                     if isinstance(exc, LLMConfigError):
@@ -1281,12 +1299,16 @@ class StrategyIterator:
                         raise exc
                 else:
                     await self._persist_iteration(result, iteration)
+                    await self._persist_rejected(result, iteration, 'hypothesis_planner', result.error_msg, planner_details)
                 return result
+            planned.card = bind_provenance(planned.card)
             result._hypothesis_card = {
                 'schema_version': 1, 'card': planned.card.model_dump(mode='json'),
                 'card_sha256': card_sha256(planned.card), 'fingerprint': fingerprint_card(planned.card, catalog),
             }
             if self._total_cost + result.cost_usd >= self._cfg.max_budget_usd:
+                result._planner_failure = True
+                result._planner_issue_messages = ['Remaining run budget exhausted']
                 result.outcome = IterationOutcome.FAIL_VALIDATE
                 result.error_msg = 'hypothesis_planner: Remaining run budget exhausted'
                 result.latency_ms = (time.time() - t0) * 1000
@@ -1294,6 +1316,7 @@ class StrategyIterator:
                 return result
             hypothesis_kwargs['hypothesis_context'] = planner.serialize_card_for_strategy_prompt(planned.card)
             hypothesis_kwargs['archetype_prepared'] = True
+            hypothesis_kwargs['hypothesis_direction'] = planned.card.direction
         request = self._prompt_builder.build_request(
             iteration=iteration,
             history=history,
@@ -1566,6 +1589,17 @@ class StrategyIterator:
         yaml_dict = parse_result.yaml_dict
         result.yaml_content = parse_result.yaml_content
         result.strategy_name = str(yaml_dict.get("name", f"strategy_iter_{iteration}"))
+
+        hypothesis = getattr(result, '_hypothesis_card', None)
+        if hypothesis is not None:
+            if str(yaml_dict.get('direction', '')).strip().upper() != hypothesis['card']['direction']:
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_direction_mismatch'
+                await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)
+                return result
+            from backend.generator.nautilus_indicator_gate import _iter_condition_refs
+            actual = {name for _, name in _iter_condition_refs(yaml_dict) if name}
+            result._hypothesis_warnings = sorted(actual - set(hypothesis['card']['indicator_requirements']))
 
         # Fix 3 — Registrar dirección de esta iter para el guard de diversidad
         try:
@@ -1919,6 +1953,14 @@ class StrategyIterator:
 
         hypothesis_card = getattr(result, '_hypothesis_card', None)
         if hypothesis_card is not None:
+            if str(yaml_dict_local_n.get('direction', '')).strip().upper() != hypothesis_card['card']['direction']:
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                result.error_msg = 'hypothesis_direction_mismatch'
+                await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)
+                return result
+            from backend.generator.nautilus_indicator_gate import _iter_condition_refs
+            actual = {name for _, name in _iter_condition_refs(yaml_dict_local_n) if name}
+            result._hypothesis_warnings = sorted(actual - set(hypothesis_card['card']['indicator_requirements']))
             self._prior_hypotheses.append(hypothesis_card['fingerprint'])
         _metrics_n, equity_curve_n, bt_error_n, fitness_row_n = (
             await self._eval_via_nautilus_subprocess(
@@ -2862,6 +2904,9 @@ class StrategyIterator:
         if not isinstance(audit, dict):
             audit = {'audit_raw': raw}
         audit['hypothesis_card'] = card
+        warnings = getattr(result, '_hypothesis_warnings', [])
+        if warnings:
+            audit['hypothesis_warnings'] = warnings
         return json.dumps(audit, ensure_ascii=False)
 
     async def _persist_iteration(

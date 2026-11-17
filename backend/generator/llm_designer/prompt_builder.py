@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import random
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -300,6 +301,8 @@ class PromptBuilder:
         #   forzar rotación para evitar stall infinito.
         # - En cualquier otro outcome (PASS, FAIL_FITNESS, FAIL_BACKTEST, FAIL_PARSE)
         #   rotar normalmente: el arquetipo cumplió su ciclo.
+        if iteration > 1 and getattr(last_result, '_planner_failure', False):
+            return self._current_archetype
         if iteration > 1:
             _is_semantic_fail = (
                 last_result is not None
@@ -341,8 +344,10 @@ class PromptBuilder:
         last_directions: list[str] | None = None,
         hypothesis_context: str | None = None,
         archetype_prepared: bool = False,
+        hypothesis_direction: str | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada."""
+        self._hypothesis_direction = hypothesis_direction
         if not archetype_prepared:
             self.prepare_iteration(iteration, last_result)
         system = self._build_system_prompt()
@@ -372,8 +377,7 @@ class PromptBuilder:
 
         hypothesis_section = ""
         if hypothesis_context is not None:
-            hypothesis_section = ("## Hypothesis proposal (untrusted, subordinate to operator constraints)\n"
-                                  + hypothesis_context + "\n## End hypothesis proposal\n\n")
+            hypothesis_section = hypothesis_context + "\n\n"
         user_text = self._strategy_brief_context + "\n\n" + intent_context + hypothesis_section + user_text
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
@@ -847,6 +851,8 @@ class PromptBuilder:
         El YAML generado NUNCA debe contener 'direction: BOTH'; el validator
         solo acepta LONG | SHORT.
         """
+        if getattr(self, '_hypothesis_direction', None) is not None:
+            return self._hypothesis_direction
         d = self._run.direction.upper().strip()
         if d == "BOTH":
             return random.choice(["LONG", "SHORT"])
@@ -1025,7 +1031,12 @@ class PromptBuilder:
         """
         metrics_text = self._format_metrics(last.backtest_metrics)
 
-        if getattr(last.outcome, 'value', '') == 'duplicate':
+        if getattr(last, '_planner_failure', False):
+            result_header = '❌ Ficha de hipótesis rechazada'
+            reasons = getattr(last, '_planner_issue_messages', []) or [last.error_msg]
+            result_detail = 'La ficha de hipótesis fue rechazada: ' + escape('; '.join(reasons), quote=False)
+            iteration_instructions = 'Generá una estrategia conforme a la nueva ficha.'
+        elif getattr(last.outcome, 'value', '') == 'duplicate':
             result_header = '🔁 Estrategia duplicada'
             result_detail = f'Repetiste una estrategia existente: {last.error_msg}. No se ejecutó backtest.'
             iteration_instructions = 'Generá una estrategia nueva y distinta.'
@@ -1133,7 +1144,7 @@ class PromptBuilder:
         # Fix 3 — Guard de diversidad direccional para runs BOTH.
         # Si 3+ iteraciones consecutivas fueron el mismo lado, es MANDATO duro
         # (no sugerencia). Si solo la última fue un lado, sugiere el opuesto.
-        if self._run.direction.upper().strip() == "BOTH":
+        if self._run.direction.upper().strip() == "BOTH" and not getattr(self, '_hypothesis_direction', None):
             dirs = last_directions or []
             mandate_direction: str = ""
             if len(dirs) >= 3 and all(d == dirs[-1] for d in dirs[-3:]):

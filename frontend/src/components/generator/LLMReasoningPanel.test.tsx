@@ -21,9 +21,9 @@ describe('hypothesis card', () => {
     expect(screen.queryByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).not.toBeInTheDocument()
   })
 
-  it('explains absent historical or disabled planner cards', () => {
+  it('hides the section for historical or disabled planner cards', () => {
     render(<LLMReasoningPanel iteration={{ hypothesis_card: null }} />)
-    expect(screen.getByText('Hipótesis')).toBeInTheDocument()
-    expect(screen.getByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).toBeInTheDocument()
+    expect(screen.queryByText('Hipótesis')).not.toBeInTheDocument()
+    expect(screen.queryByText('Sin ficha de hipótesis (planner desactivado o run histórico)')).not.toBeInTheDocument()
   })
 })

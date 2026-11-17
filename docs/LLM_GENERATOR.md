@@ -26,7 +26,7 @@ En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `p
 
 ### Flags opcionales de Generator
 
-**Hypothesis planner:** `designer.planner_mode` acepta `off` (default) o `separate`; `embedded` está diferido a M3. Solo con `generator_features.hypothesis_planner_v1=true` y modo `separate`, el planner propone y valida una tarjeta antes de generar YAML. Solicitar `separate` sin esa flag devuelve HTTP 422. La tarjeta es contexto no confiable subordinado a las restricciones del operador, no evidencia ni aprobación. Su uso y costo cuentan en el presupuesto; errores detienen la iteración antes de generar o ejecutar Cribado. La tarjeta y sus hashes se guardan en el audit existente; filas antiguas no tienen tarjeta.
+**Hypothesis planner:** `designer.planner_mode` acepta `off` (default) o `separate`; `embedded` está diferido a M3. Solo con `generator_features.hypothesis_planner_v1=true` y modo `separate`, el planner propone y valida una tarjeta antes de generar YAML. Solicitar `separate` sin esa flag devuelve HTTP 422. La tarjeta es contexto no confiable subordinado a las restricciones del operador, no evidencia ni aprobación. El YAML debe respetar su dirección (`hypothesis_direction_mismatch` rechaza antes de Cribado); indicadores adicionales producen solo una advertencia en el audit. Su uso y costo cuentan en el presupuesto; errores detienen la iteración antes de generar o ejecutar Cribado. La tarjeta y sus hashes se guardan en el audit existente; filas antiguas no tienen tarjeta.
 
 En `POST /api/generator/llm/runs`, el campo opcional de nivel superior `generator_features` acepta booleanos estrictos, por ejemplo:
 

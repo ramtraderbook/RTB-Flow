@@ -53,7 +53,9 @@ async def test_provider_failures_use_provider_rejection(tmp_path, exception, tra
     saved = storage.save_rejected_strategy.await_args.kwargs
     assert saved['rejection_layer'] == 'provider'
     payload = json.loads(saved['rejection_details'])['payload']
-    assert payload == {'error_type': type(exception).__name__, 'status_code': getattr(exception, 'status_code', None), 'provider': 'fake'}
+    assert {key: payload[key] for key in ('error_type', 'status_code', 'provider')} == {'error_type': type(exception).__name__, 'status_code': getattr(exception, 'status_code', None), 'provider': 'fake'}
+    assert payload['issues'][0]['code'] == 'provider_error'
+    assert payload['retry_count'] == 0 and payload['rejected_card'] is None
     provider.generate.assert_not_awaited()
     iterator._eval_via_nautilus_subprocess.assert_not_awaited()
 
