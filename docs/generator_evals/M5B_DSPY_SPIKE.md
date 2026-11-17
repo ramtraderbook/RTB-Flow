@@ -39,8 +39,12 @@ Metric calls are student-program model calls; GEPA also makes reflection-model
 calls on top of them. Each student call carries the Generator's full prompt
 (system contract, catalog snapshot and constraints), so the cost of one light
 optimization run is roughly `416 × cost_per_generator_call` plus reflection calls.
-The real per-call cost was **not measured**: the owner-run provider check (T19) is
-pending, so no USD figure is claimed here.
+Measured afterwards (T19, 2026-11-17): a real dry-run with `openai` /
+`gpt-6.1-terra` (structured draft and critic ON, no Cribado) cost **USD 0.024–0.026
+per generator call** (≈21–23k input and ≈550–610 output tokens, 8–12 s). One
+light GEPA run on the 9-case valset would therefore cost roughly **USD 10** in
+generator calls alone (416 × ≈USD 0.025), plus reflection calls, and more with a
+pricier model. Two calls are a small sample, not a pricing model.
 
 ## Why not adopt now
 
