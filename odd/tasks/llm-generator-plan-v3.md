@@ -27,6 +27,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - T10 final audit (S3, S15) — pending
 
 ## Log
+- M8 slice 2 provisional: new CLI commands use the existing HTTP generator routes and offline normalizer; this implementation is incomplete pending comprehensive public-interface tests, export failure safety, differential verification, and review. No claim of completed M8 acceptance.
 - M8 slice 1 boundary (owner decision): shared normalizer covers Pydantic admission and mapped run-configuration validation only; cache/provider/runtime readiness remains the existing HTTP preflight, which a later CLI slice must call. No claim of complete CLI/UI launch parity.
 - M4 slice 1 flag decision: `GET /strategies/{id}/research` is enabled only by the owning run's persisted `designer.features.research_record_v1`; OFF, absent and historical configurations retain the prior route-not-found 404. This preserves S5, rather than treating an ungated additive endpoint as byte-identical behavior.
 - M6 slice 1 continuation: falsification conflicts require a nonempty required-entry range that formally implies falsification; matching exits do not create a conflict. Unmatched or uncomparable expressions warn. Typed drafts and numeric range boundaries now have focused coverage; standalone availability remains explicitly confirmed-only.

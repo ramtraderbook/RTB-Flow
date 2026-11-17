@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -49,7 +50,9 @@ import textwrap
 import time
 from datetime import datetime, timezone
 from typing import Any
+from pathlib import Path
 
+import requests
 import yaml
 
 # Forzar UTF-8 en consola Windows — solo cuando se ejecuta como script, no cuando se importa
@@ -1485,6 +1488,16 @@ Ejemplos:
     build_status_parser(sub)
     build_results_parser(sub)
     build_auto_run_parser(sub)
+    p = sub.add_parser('preflight', help='Validate JSON configuration and optionally check API readiness')
+    p.add_argument('--config', required=True, help='Launch configuration JSON file')
+    p.add_argument('--api', help='Generator API base URL')
+    p = sub.add_parser('launch', help='Launch using the generator HTTP API')
+    p.add_argument('--config', required=True, help='Launch configuration JSON file')
+    p.add_argument('--api', required=True, help='Generator API base URL')
+    p = sub.add_parser('export', help='Export verified YAML and research manifest')
+    p.add_argument('--strategy-id', required=True, type=int, help='Strategy ID')
+    p.add_argument('--api', required=True, help='Generator API base URL')
+    p.add_argument('--output', required=True, help='Output directory outside data/')
 
     return parser
 
@@ -1618,6 +1631,84 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
         await db.close()
 
 
+def _load_preflight(path: str):
+    from backend.generator.launch_config import normalize_launch_payload
+    with open(path, encoding='utf-8') as source:
+        payload = json.load(source)
+    normalized, errors = normalize_launch_payload(payload)
+    return payload, {'preflight_version': normalized['preflight_version'], 'ok': not errors, 'errors': errors}
+
+
+def _url(base: str, path: str) -> str:
+    return base.rstrip('/') + '/api/generator' + path
+
+
+async def cmd_preflight(args: argparse.Namespace) -> int:
+    try:
+        payload, report = _load_preflight(args.config)
+        if args.api and report['ok']:
+            response = requests.post(_url(args.api, '/llm/preflight'), json=payload, timeout=30)
+            response.raise_for_status()
+            report['readiness'] = response.json()
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report['ok'] else 1
+    except (OSError, ValueError, requests.RequestException) as exc:
+        _err(str(exc))
+        return 2
+
+
+async def cmd_launch(args: argparse.Namespace) -> int:
+    try:
+        payload, report = _load_preflight(args.config)
+        if not report['ok']:
+            print(json.dumps(report, ensure_ascii=False))
+            return 1
+        response = requests.post(_url(args.api, '/llm/runs'), json=payload, timeout=30)
+        response.raise_for_status()
+        print(response.json()['run_id'])
+        return 0
+    except (OSError, ValueError, KeyError, requests.RequestException) as exc:
+        _err(str(exc))
+        return 2
+
+
+async def cmd_export(args: argparse.Namespace) -> int:
+    try:
+        output = Path(args.output).resolve()
+        data = (Path(__file__).resolve().parent.parent / 'data').resolve()
+        if output == data or data in output.parents:
+            _err('Output under data/ is forbidden')
+            return 1
+        yaml_path = output / f'strategy_{args.strategy_id}.yaml'
+        manifest_path = output / f'strategy_{args.strategy_id}.manifest.json'
+        if yaml_path.exists() or manifest_path.exists():
+            _err('Output file already exists')
+            return 1
+        root = f'/strategies/{args.strategy_id}'
+        yaml_response = requests.get(_url(args.api, root + '/yaml'), timeout=30)
+        yaml_response.raise_for_status()
+        manifest_response = requests.get(_url(args.api, root + '/research/export-manifest'), timeout=30)
+        if manifest_response.status_code in (404, 409):
+            _err('Research manifest unavailable (404; feature may be disabled)' if manifest_response.status_code == 404 else 'Research manifest binding mismatch (409)')
+            return 1
+        manifest_response.raise_for_status()
+        manifest = manifest_response.json()
+        if hashlib.sha256(yaml_response.content).hexdigest() != manifest.get('yaml_raw_sha256'):
+            _err('YAML SHA-256 mismatch')
+            return 1
+        output.mkdir(parents=True, exist_ok=True)
+        with yaml_path.open('xb') as dest:
+            dest.write(yaml_response.content)
+        with manifest_path.open('xb') as dest:
+            dest.write(manifest_response.content)
+        print(str(yaml_path))
+        print(str(manifest_path))
+        return 0
+    except (OSError, ValueError, requests.RequestException) as exc:
+        _err(str(exc))
+        return 2
+
+
 # ─── Dispatcher ───────────────────────────────────────────────────────────────
 
 
@@ -1632,6 +1723,9 @@ def main() -> None:
         "status": cmd_status,
         "results": cmd_results,
         "auto-run": cmd_auto_run,
+        "preflight": cmd_preflight,
+        "launch": cmd_launch,
+        "export": cmd_export,
     }
 
     fn = cmd_map.get(args.subcommand)

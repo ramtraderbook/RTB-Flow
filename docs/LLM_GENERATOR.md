@@ -789,7 +789,7 @@ providers:
 
 ## CLI — `scripts/llm_generator.py`
 
-CLI stateless para correr el LLM Designer sin servidor. Útil para pruebas directas y automatización.
+La CLI conserva los comandos históricos y ofrece acceso al mismo API de la web. `submit` está retirado y siempre sale con código 2.
 
 ### Subcomandos
 
@@ -806,12 +806,12 @@ python scripts/llm_generator.py start-run \
 # Solo el run_id (para scripts):
 RUN_ID=$(python scripts/llm_generator.py start-run ... --quiet)
 
-# 2. Enviar una estrategia YAML generada por el LLM
-python scripts/llm_generator.py submit \
-    --run-id $RUN_ID --yaml my_strategy.yaml
-
-# O desde stdin:
-echo "..." | python scripts/llm_generator.py submit --run-id $RUN_ID
+# Validar configuración localmente; --api añade readiness HTTP
+python scripts/llm_generator.py preflight --config generator_run.json --api http://localhost:8000
+# Lanzar mediante el mismo endpoint que la web
+python scripts/llm_generator.py launch --config generator_run.json --api http://localhost:8000
+# Exportar bytes YAML y manifiesto verificado, fuera de data/
+python scripts/llm_generator.py export --strategy-id 1 --api http://localhost:8000 --output exports
 
 # 3. Consultar estado del run
 python scripts/llm_generator.py status --run-id $RUN_ID
@@ -824,9 +824,9 @@ python scripts/llm_generator.py results --run-id $RUN_ID
 
 | Código | Significado |
 |--------|-------------|
-| `0` | OK (en submit: estrategia pasó fitness) |
-| `1` | Error (argumento inválido, DB fallida, YAML malformado) |
-| `2` | Fitness FAIL (backtest completado pero no pasó los filtros) |
+| `0` | OK |
+| `1` | Configuración rechazada o exportación rechazada |
+| `2` | Error de uso o I/O; `submit` retirado |
 
 ---
 
