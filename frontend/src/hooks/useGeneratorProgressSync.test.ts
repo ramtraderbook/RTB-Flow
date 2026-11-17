@@ -75,3 +75,15 @@ it('test_projects_persisted_milestone', async () => {
   expect(useGeneratorStore.getState().llmTopResults).toEqual([])
   expect(fetchMock).toHaveBeenCalledWith('/api/generator/llm/runs/active')
 })
+
+it.each([
+  [false, 'stopped'],
+  [true, 'generating'],
+])('maps a non-terminal persisted milestone with active=%s to %s on load', async (active, expected) => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ active, run_id: 'milestone_dead', run_type: 'milestone', status: 'GENERATING', milestone_state: 'GENERATING' }),
+  }))
+  await useGeneratorStore.getState().loadStatus()
+  expect(useGeneratorStore.getState()).toMatchObject({ runId: 'milestone_dead', runType: 'milestone', status: expected })
+})

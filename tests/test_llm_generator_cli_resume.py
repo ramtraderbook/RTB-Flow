@@ -283,3 +283,216 @@ def test_resume_of_retired_full_mode_run_fails_loud_before_claim(tmp_path, engin
     out = capsys.readouterr()
     assert engine == [] and "backtest_mode='full' RETIRADO" in out.err
     assert asyncio.run(_status(db)) == 'interrupted'
+
+
+async def _flags(path):
+    db = Database(str(path))
+    await db.connect()
+    try:
+        async with db._conn.execute('SELECT stop_requested, pause_requested FROM generator_runs WHERE run_id=?', ('r',)) as cur:
+            return tuple(await cur.fetchone())
+    finally:
+        await db.close()
+
+
+async def _set(path, sql, params=()):
+    db = Database(str(path))
+    await db.connect()
+    try:
+        await db._conn.execute(sql, params)
+        await db._conn.commit()
+    finally:
+        await db.close()
+
+
+def test_resume_clears_stale_stop_flags_and_runs_the_db_watcher(tmp_path, engine, monkeypatch):
+    db = tmp_path / 'g.db'
+    asyncio.run(_seed(db))
+    asyncio.run(_set(db, 'UPDATE generator_runs SET stop_requested=1, pause_requested=1 WHERE run_id=?', ('r',)))
+    seen = {}
+
+    async def watcher(conn, run_id, engine_obj, interval=5.0):
+        seen['watched'] = run_id
+        await asyncio.sleep(3600)
+    monkeypatch.setattr('backend.generator.run_control_watcher.watch_run_control', watcher)
+
+    async def run_llm(self, run_config, designer_config, storage, output_dir='results', **kwargs):
+        async with storage._db._conn.execute('SELECT stop_requested, pause_requested FROM generator_runs WHERE run_id=?', ('r',)) as cur:
+            seen['flags_during_run'] = tuple(await cur.fetchone())
+        return LoopSummary(run_id='r', stop_reason=StopReason.MAX_ITERATIONS)
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine.run_llm', run_llm)
+    assert asyncio.run(cli.cmd_auto_run(_args(db))) == 2
+    assert seen == {'watched': 'r', 'flags_during_run': (0, 0)}
+
+
+def test_pre_loop_failure_restores_original_control_flags(tmp_path, engine, monkeypatch):
+    db = tmp_path / 'g.db'
+    asyncio.run(_seed(db))
+    asyncio.run(_set(db, 'UPDATE generator_runs SET stop_requested=1 WHERE run_id=?', ('r',)))
+
+    async def boom(self, *args, **kwargs):
+        raise RuntimeError('synthetic failure before the loop')
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine.run_llm', boom)
+    assert asyncio.run(cli.cmd_auto_run(_args(db))) == 1
+    assert asyncio.run(_flags(db)) == (1, 0)
+
+
+def test_discard_unfinished_converts_orphan_rows_only_after_owning_the_run(tmp_path, engine, monkeypatch, capsys):
+    db = tmp_path / 'g.db'
+    asyncio.run(_discard_fixture(db))
+    # Without the explicit flag the resume still refuses and changes nothing.
+    assert asyncio.run(cli.cmd_auto_run(_args(db))) == 1
+    assert 'unfinished iteration' in capsys.readouterr().err and engine == []
+    async def run(self, run_config, designer_config, storage, **kwargs):
+        engine.append(True)
+        storage._classic_resume_loop_started()
+        return LoopSummary(run_id='r', stop_reason=StopReason.MAX_ITERATIONS)
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine.run_llm', run)
+    assert asyncio.run(cli.cmd_auto_run(_args(db, '--discard-unfinished', '--unrecorded-cost', '0.5'))) == 2
+    err = capsys.readouterr().err
+    assert 'discarded 1 unfinished iteration' in err and 'cost' in err
+    assert len(engine) == 1
+
+    async def row():
+        conn = Database(str(db))
+        await conn.connect()
+        try:
+            async with conn._conn.execute("SELECT outcome, rejection_layer FROM llm_iterations WHERE run_id='r' AND iteration=2") as cur:
+                return tuple(await cur.fetchone())
+        finally:
+            await conn.close()
+    assert asyncio.run(row()) == ('fail_backtest', 'interrupted')
+
+
+async def _discard_fixture(path, extra=None, cost=0.8):
+    await _seed(path)
+    db = Database(str(path))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.upsert_llm_iteration_early('r', 1, 'fail_parse', yaml_content='done')
+        await db._conn.execute('UPDATE llm_iterations SET cost_usd=? WHERE run_id=? AND iteration=1', (cost, 'r'))
+        await storage.upsert_llm_iteration_early('r', 2, 'backtesting', yaml_content='orphan')
+        if extra:
+            await storage.upsert_llm_iteration_early('r', 3, extra, yaml_content='unknown')
+        await db._conn.commit()
+    finally:
+        await db.close()
+
+
+async def _full_snapshot(path):
+    db = Database(str(path))
+    await db.connect()
+    try:
+        async with db._conn.execute('SELECT * FROM generator_runs WHERE run_id=?', ('r',)) as cur:
+            run = tuple(await cur.fetchone())
+        async with db._conn.execute('SELECT * FROM llm_iterations WHERE run_id=? ORDER BY iteration', ('r',)) as cur:
+            rows = [tuple(row) for row in await cur.fetchall()]
+        return run, rows
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize('extra,cost', [('weird', 0.8), ('null', 0.8), ('inf', 0.8)])
+def test_discard_preflight_is_read_only(tmp_path, engine, extra, cost):
+    path = tmp_path / 'g.db'
+    asyncio.run(_discard_fixture(path, extra if extra not in ('null', 'inf') else None, cost))
+    if extra == 'null':
+        asyncio.run(_set(path, 'UPDATE llm_iterations SET outcome=NULL WHERE run_id=? AND iteration=2', ('r',)))
+    elif extra == 'inf':
+        asyncio.run(_set(path, "UPDATE llm_iterations SET cost_usd='inf' WHERE run_id=? AND iteration=2", ('r',)))
+    before = asyncio.run(_full_snapshot(path))
+    assert asyncio.run(cli.cmd_auto_run(_args(path, '--discard-unfinished', '--unrecorded-cost', '0.5'))) == 1
+    assert asyncio.run(_full_snapshot(path)) == before
+    assert not engine
+
+
+def test_discard_preloop_failure_restores_rows_and_run(tmp_path, engine, monkeypatch):
+    path = tmp_path / 'g.db'
+    asyncio.run(_discard_fixture(path))
+    before = asyncio.run(_full_snapshot(path))
+    async def boom(self, *args, **kwargs):
+        raise RuntimeError('pre-loop failure')
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine.run_llm', boom)
+    assert asyncio.run(cli.cmd_auto_run(_args(path, '--discard-unfinished', '--unrecorded-cost', '0.5'))) == 1
+    assert asyncio.run(_full_snapshot(path)) == before
+
+
+def test_discard_charges_estimate_and_stops_at_budget(tmp_path, engine, monkeypatch):
+    from backend.generator.llm_designer.exploration_checkpoint import restore_totals
+    path = tmp_path / 'g.db'
+    asyncio.run(_discard_fixture(path))
+    async def budget():
+        db = Database(str(path))
+        await db.connect()
+        try:
+            storage = GeneratorStorage(db)
+            config = await storage.get_run_config_dict('r')
+            config['designer']['max_budget_usd'] = 1.5
+            await db._conn.execute('UPDATE generator_runs SET config_json=? WHERE run_id=?', (json.dumps(config), 'r'))
+            await db._conn.commit()
+        finally:
+            await db.close()
+    asyncio.run(budget())
+    seen = {}
+    async def run(self, run_config, designer_config, storage, **kwargs):
+        rows = await storage.get_run_iterations('r')
+        seen['rows'] = rows
+        seen['cost'] = restore_totals('r', rows)['cost_usd']
+        storage._classic_resume_loop_started()
+        seen['stop'] = StopReason.BUDGET_EXCEEDED if seen['cost'] >= designer_config.max_budget_usd else StopReason.MAX_ITERATIONS
+        return LoopSummary(run_id='r', stop_reason=seen['stop'])
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine.run_llm', run)
+    assert asyncio.run(cli.cmd_auto_run(_args(path, '--discard-unfinished', '--unrecorded-cost', '0.5'))) == 2
+    orphan = next(row for row in seen['rows'] if row['iteration'] == 2)
+    assert orphan['outcome'] == 'fail_backtest' and orphan['rejection_layer'] == 'interrupted'
+    assert orphan['cost_usd'] == 0.8 and seen['cost'] == pytest.approx(1.6)
+    assert orphan['rejection_details']['payload']['cost_usd_charged'] == 0.8
+    assert seen['stop'] == StopReason.BUDGET_EXCEEDED
+
+
+@pytest.mark.parametrize('value', [None, '0', '-1', 'nan', 'inf', 'nonsense'])
+def test_operator_bound_refused_before_claim(tmp_path, engine, capsys, value):
+    path = tmp_path / 'g.db'
+    asyncio.run(_discard_fixture(path))
+    before = asyncio.run(_full_snapshot(path))
+    flags = ['--discard-unfinished'] + ([] if value is None else ['--unrecorded-cost', value])
+    assert asyncio.run(cli.cmd_auto_run(_args(path, *flags))) == 1
+    assert '--unrecorded-cost' in capsys.readouterr().err
+    assert asyncio.run(_full_snapshot(path)) == before and not engine
+
+
+@pytest.mark.parametrize('history,value,charged,source', [(0.8, 1.2, 1.2, 'operator_bound'), (0.8, 0.2, 0.8, 'historical_max'), (None, 0.4, 0.4, 'operator_bound')])
+def test_operator_bound_charged(tmp_path, engine, monkeypatch, history, value, charged, source):
+    from backend.generator.llm_designer.exploration_checkpoint import restore_totals
+    path = tmp_path / 'g.db'
+    asyncio.run(_discard_fixture(path, cost=history))
+    seen = {}
+    async def run(self, run_config, designer_config, storage, **kwargs):
+        rows = await storage.get_run_iterations('r')
+        seen['row'] = next(r for r in rows if r['iteration'] == 2)
+        seen['total'] = restore_totals('r', rows)['cost_usd']
+        storage._classic_resume_loop_started()
+        return LoopSummary(run_id='r', stop_reason=StopReason.MAX_ITERATIONS)
+    monkeypatch.setattr('backend.generator.engine.GeneratorEngine.run_llm', run)
+    assert asyncio.run(cli.cmd_auto_run(_args(path, '--discard-unfinished', '--unrecorded-cost', str(value)))) == 2
+    assert seen['row']['cost_usd'] == charged
+    assert seen['row']['rejection_details']['payload'] == {'cost_usd_charged': charged, 'cost_source': source, 'operator_value': value}
+    assert seen['total'] == pytest.approx((history or 0) + charged)
+
+
+def test_unrecorded_cost_requires_discard(tmp_path, capsys):
+    path = tmp_path / 'g.db'
+    asyncio.run(_seed(path))
+    before = asyncio.run(_full_snapshot(path))
+    assert asyncio.run(cli.cmd_auto_run(_args(path, '--unrecorded-cost', '1'))) == 1
+    assert '--discard-unfinished' in capsys.readouterr().err
+    assert asyncio.run(_full_snapshot(path)) == before
+
+
+def test_discard_unfinished_requires_resume(tmp_path, capsys):
+    db = tmp_path / 'g.db'
+    asyncio.run(_seed(db))
+    args = cli.build_parser().parse_args(['auto-run', '--run-id', 'r', '--db', str(db), '-q', '--discard-unfinished'])
+    assert asyncio.run(cli.cmd_auto_run(args)) == 1
+    assert capsys.readouterr().err == '[ERROR] --discard-unfinished requires --resume\n'

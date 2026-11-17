@@ -711,7 +711,10 @@ class GeneratorStorage:
         conn = self._db._conn
         assert conn is not None
         now = datetime.now(timezone.utc).isoformat()
-        cur = await conn.execute("""UPDATE generator_runs SET status='in_progress', completed_at=NULL, updated_at=?, worker_nonce=?, worker_handshake=1
+        # Flags de control viejos (un stop de la web del run anterior) no deben
+        # frenar el resume apenas arranca; el snapshot los restaura si no arranca.
+        cur = await conn.execute("""UPDATE generator_runs SET status='in_progress', completed_at=NULL, updated_at=?, worker_nonce=?, worker_handshake=1,
+                stop_requested=0, pause_requested=0
             WHERE run_id=? AND run_type='llm' AND worker_nonce IS NULL
               AND status IN ('completed','stopped','error','failed','interrupted')
               AND (? IS NULL OR (status IS ? AND updated_at IS ? AND completed_at IS ?))
@@ -740,10 +743,11 @@ class GeneratorStorage:
         assert conn is not None
         if snapshot is not None:
             cur = await conn.execute("""UPDATE generator_runs SET status=?, completed_at=?, updated_at=?,
-                worker_nonce=NULL, worker_handshake=? WHERE run_id=? AND run_type='llm'
-                AND worker_nonce=? AND status='in_progress'""",
+                worker_nonce=NULL, worker_handshake=?, stop_requested=?, pause_requested=?
+                WHERE run_id=? AND run_type='llm' AND worker_nonce=? AND status='in_progress'""",
                 (snapshot['status'], snapshot['completed_at'], snapshot['updated_at'],
-                 snapshot.get('worker_handshake'), run_id, nonce))
+                 snapshot.get('worker_handshake'), snapshot.get('stop_requested') or 0,
+                 snapshot.get('pause_requested') or 0, run_id, nonce))
         else:
             now = datetime.now(timezone.utc).isoformat()
             cur = await conn.execute("""UPDATE generator_runs SET status='interrupted', updated_at=?,
@@ -751,6 +755,56 @@ class GeneratorStorage:
                 AND worker_nonce=? AND status='in_progress'""", (now, run_id, nonce))
         await conn.commit()
         return cur.rowcount == 1
+
+    async def discard_unfinished_iterations(self, run_id: str, nonce: str, iterations: list[int], estimate: float, operator_value: float, cost_source: str) -> list[dict]:
+        """Descarta únicamente filas planificadas bajo la propiedad del resume."""
+        conn = self._db._conn
+        assert conn is not None
+        originals = []
+        try:
+            for number in iterations:
+                async with conn.execute("""SELECT iteration, outcome, rejection_layer, rejection_details, cost_usd
+                    FROM llm_iterations WHERE run_id=? AND iteration=?
+                      AND outcome IN ('backtesting','in_progress','prompting','validating')
+                      AND EXISTS (SELECT 1 FROM generator_runs WHERE run_id=? AND worker_nonce=? AND status='in_progress')""",
+                    (run_id, number, run_id, nonce)) as cur:
+                    row = await cur.fetchone()
+                if row is None:
+                    raise ValueError('Cannot discard: iteration or ownership changed after preflight')
+                original = dict(zip(('iteration', 'outcome', 'rejection_layer', 'rejection_details', 'cost_usd'), row))
+                details = json.dumps({'layer': 'interrupted', 'payload': {'cost_usd_charged': estimate,
+                                      'cost_source': cost_source, 'operator_value': operator_value},
+                                      'summary': 'interrupted during evaluation; discarded on resume'})
+                cur = await conn.execute("""UPDATE llm_iterations SET outcome='fail_backtest', rejection_layer='interrupted',
+                    rejection_details=?, cost_usd=? WHERE run_id=? AND iteration=? AND outcome=?
+                    AND EXISTS (SELECT 1 FROM generator_runs WHERE run_id=? AND worker_nonce=? AND status='in_progress')""",
+                    (details, estimate, run_id, number, original['outcome'], run_id, nonce))
+                if cur.rowcount != 1:
+                    raise ValueError('Cannot discard: iteration or ownership changed after preflight')
+                originals.append(original)
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+        return originals
+
+    async def restore_discarded_iterations(self, run_id: str, nonce: str, originals: list[dict]) -> None:
+        """Restaura los valores originales sólo mientras el nonce conserve ownership."""
+        conn = self._db._conn
+        assert conn is not None
+        try:
+            for row in originals:
+                cur = await conn.execute("""UPDATE llm_iterations SET outcome=?, rejection_layer=?, rejection_details=?, cost_usd=?
+                    WHERE run_id=? AND iteration=? AND EXISTS
+                    (SELECT 1 FROM generator_runs WHERE run_id=? AND worker_nonce=? AND status='in_progress')""",
+                    (row['outcome'], row['rejection_layer'], row['rejection_details'], row['cost_usd'],
+                     run_id, row['iteration'], run_id, nonce))
+                if cur.rowcount != 1:
+                    raise RuntimeError('Cannot restore discarded iteration: ownership lost')
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
 
     async def resolve_worker_interrupted(self, run_id: str, nonce: str | None, handshake: int | None) -> bool:
         conn = self._db._conn

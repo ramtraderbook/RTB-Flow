@@ -1,0 +1,116 @@
+{
+  "baseline": "3baf90d5 + uncommitted T16",
+  "round": 1,
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1634",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "--discard-unfinished permits continued spending with an understated budget. The early backtesting row is created after provider calls but contains no cost; converting it to fail_backtest makes restore_totals count that iteration as costing zero. An interrupted call can therefore exhaust the actual budget while resume still authorizes further calls. Synthetic accounting confirmed the discarded iteration restores cost_usd=0.0. The stderr warning does not enforce the required no-budget-bypass invariant."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1609",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "With --discard-unfinished, preflight skips every nonterminal outcome, whereas discard only converts a fixed subset and restore_totals initially ignores those rows. Consequently, refusal can occur after persistent mutation: a backtesting row plus an unknown outcome converts the former before the iterator rejects the latter; an unfinished row with infinite cost similarly passes initial accounting and fails after conversion. Temporary-DB probes confirmed the changed outcome survives refusal. Restoring the generator_runs snapshot does not restore llm_iterations, violating read-only refusal."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1632",
+      "severity": "CRITICAL",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "With --discard-unfinished, the discard is committed right after the claim and before the engine starts, so a resume that is then refused before the loop (exit 1, '[ERROR] auto-run --resume: ...') still mutates the run. Reproduced on a temp DB with a pre-loop RuntimeError: the run row was restored to 'interrupted' with nonce NULL, but the orphan 'backtesting' iteration stayed rewritten as fail_backtest/interrupted and the run-level failed_count stayed 0. This breaks the 'a refusal never mutates the run' invariant; a later plain --resume then succeeds and counts a backtest failure that never ran. The docs describe the persistence as intended, but binding the discard to loop start would keep the invariant."
+    }
+  ],
+  "corroborating": {
+    "JD-B-003": "JD-A-001",
+    "JD-B-005": "JD-A-002"
+  },
+  "informational": [
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1649",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Web Stop during Cribado does not finalize a resumed run as stopped. The watcher calls engine.request_stop(), and iterator.py:1177 raises CancelledError during the Nautilus subprocess wait. That exception escapes this await, bypasses record_classic_resume_stop and the Exception handler, and releases the run as interrupted with its backtesting row unfinished. A synthetic CLI/watcher probe confirmed this cancellation disposition. Ordinary --resume then refuses the run until the operator discards the unfinished iteration; the existing tests cover neither this cancellation path nor terminal stop persistence."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/run_control_watcher.py:17",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The watcher lazily imports backend.generator.worker, whose module top level runs logging.basicConfig(level=INFO) and inserts into sys.path. Reproduced: in the CLI process the root logger goes from no handlers at level WARNING to a stderr StreamHandler at level INFO after the import. From the watcher's first tick, every plain-logging module (iterator, engine, watcher) starts emitting INFO to stderr mid-run, including under -q. This is a user-visible output change for auto-run --resume compared with HEAD; plain auto-run is unaffected."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/storage.py:759",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "A discarded orphan row becomes a terminal fail_backtest with cost_usd/tokens NULL, so restore_totals adds 0 for an iteration whose provider calls were already paid. The resumed loop's budget cut therefore runs against an under-counted total, and real spend can exceed max_budget_usd by that iteration's unrecorded cost, once per crash-and-discard cycle. The CLI discloses this on stderr, but nothing conservative is charged and no marker is persisted on the run for later readers. The streak side is conservative: the row adds one consecutive failure and consumes an iteration slot."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/RunHistory.tsx:209",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The dead-milestone unlock only covers history selection. On page load, useGenerator.loadStatus (frontend/src/hooks/useGenerator.ts:613-626) still maps the latest non-terminal milestone returned with active:false by /llm/runs/active to status 'generating'. busy() is then true and handleLoad exits with the 'Hay un run activo' toast before reaching the new isLiveMilestone branch. When the dead milestone is the latest one, the UI stays locked after reload and the T16(c) fix is unreachable. The same dead milestone is shown as 'generating' by loadStatus and 'stopped' by history, and no test covers the combination."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "scripts/llm_generator.py:1610",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "With --discard-unfinished the CLI preflight skips every outcome outside TERMINAL_OUTCOMES, but discard_unfinished_iterations only rewrites NULL/backtesting/in_progress/prompting/validating. A row with any other non-terminal outcome string passes the preflight, the run is claimed and its flags cleared, the other rows are discarded persistently, and then the iterator's own check raises 'unfinished iteration' before the loop. The result is a refusal after partial mutation. Separately, the 'outcome IS NULL' arm would relabel a finished legacy row with no outcome, even one with passes_filters=1, as fail_backtest."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "backend/generator/run_control_watcher.py:25",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The reused worker helpers _check_pause_requested/_check_stop_requested swallow every DB exception and return False. A transient read error while the engine is paused is therefore read as pause_requested=0 and triggers engine.request_resume(), releasing the iterator's pause wait into a new provider-spending iteration the operator had paused. The worker has the same behaviour; this change extends it to the CLI resume, and the watcher's own except branch never sees the error."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "tests/test_llm_generator_cli_resume.py:308",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Test gaps on the new control path. The CLI wiring test replaces watch_run_control with a sleeper and run_llm with a stub, so no test shows a web stop flag reaching a real StrategyIterator, producing StopReason.STOPPED and being recorded by record_classic_resume_stop, nor pause/resume through the real engine. No committed test covers the nonce binding of discard_unfinished_iterations (a wrong nonce returned 0 only in an ad-hoc check), discard followed by a pre-loop failure, or the restored totals and streaks after a discard."
+    }
+  ],
+  "round2": {
+    "rows": [
+      {
+        "id": "JD-A-001",
+        "lens": "judgment-day",
+        "location": "scripts/llm_generator.py:1634",
+        "severity": "CRITICAL",
+        "status_at_freeze": "open",
+        "evidence_class": "deterministic",
+        "evidence_claim": "--discard-unfinished permits continued spending with an understated budget. The early backtesting row is created after provider calls but contains no cost; converting it to fail_backtest makes restore_totals count that iteration as costing zero. An interrupted call can therefore exhaust the actual budget while resume still authorizes further calls. Synthetic accounting confirmed the discarded iteration restores cost_usd=0.0. The stderr warning does not enforce the required no-budget-bypass invariant."
+      }
+    ],
+    "reason": "JD-A-001 corroborated by judge A in round-1 re-judgment (mwl3roy2-39-zj4c); B verified. A-002/B-001 verified by both."
+  }
+}

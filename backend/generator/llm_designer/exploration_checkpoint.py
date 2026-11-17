@@ -9,6 +9,7 @@ from backend.generator.llm_designer.exploration_progress import ExplorationProgr
 from backend.generator.llm_designer.models import IterationOutcome, IterationResult
 
 TERMINAL_OUTCOMES = {item.value for item in IterationOutcome} | {'duplicate'}
+DISCARDABLE = {'backtesting', 'in_progress', 'prompting', 'validating'}
 
 
 def yaml_sha256(text: str) -> str:
@@ -127,8 +128,29 @@ def _non_negative(row: dict, field: str, cast) -> float | int:
     return value
 
 
-def restore_totals(run_id: str, rows: list[dict]) -> dict:
+def plan_discard(run_id: str, rows: list[dict]) -> tuple[list[dict], float]:
+    """Planifica el descarte sin mutar filas y sin inventar costo cero."""
+    orphans = []
+    seen = set()
+    for row in sorted(rows, key=lambda item: item.get('iteration') if type(item.get('iteration')) is int else 0):
+        number = row.get('iteration')
+        if row.get('run_id') != run_id or type(number) is not int or number <= 0 or number in seen:
+            continue
+        seen.add(number)
+        outcome = row.get('outcome')
+        if outcome in DISCARDABLE:
+            _non_negative(row, 'cost_usd', float)
+            orphans.append(row)
+        elif outcome not in TERMINAL_OUTCOMES:
+            raise ValueError(f'Cannot resume: iteration {number} has outcome {outcome} that cannot be discarded')
+    estimate = max((_non_negative(row, 'cost_usd', float) for _, row in final_rows(run_id, rows)), default=0.0)
+    return orphans, estimate
+
+
+def restore_totals(run_id: str, rows: list[dict], assumed: dict[int, dict] | None = None) -> dict:
     """Totales acumulados; valores no finitos o negativos rechazan el resume (fail-closed)."""
+    if assumed:
+        rows = [{**row, **assumed.get(row.get('iteration'), {})} if row.get('run_id') == run_id else row for row in rows]
     selected = final_rows(run_id, rows)
     totals = {'iterations': 0, 'cost_usd': 0.0, 'tokens_in': 0, 'tokens_out': 0, 'latency_ms': 0.0,
               'passed': 0, 'failed': 0, 'best_fitness': 0.0, 'best_strategy_name': ''}

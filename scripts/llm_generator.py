@@ -1532,7 +1532,10 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
             (proveedor, presupuesto, límites y features). Requiere
             exploration_progress_v1 persistido ON; ignora los flags de designer de
             esta línea de comando. Rechaza milestone, runs con request, motor legacy
-            y runs activos.
+            y runs activos. Para descartar filas interrumpidas, añadir
+            --discard-unfinished --unrecorded-cost USD con una cota positiva por
+            iteración verificada por el operador (por ejemplo en el proveedor).
+            Se carga el máximo entre esa cota y el máximo histórico disponible.
             """
         ),
     )
@@ -1560,6 +1563,12 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
         action="store_true",
         help="Retoma un run classic terminal con su configuración persistida (ignora flags de designer).",
     )
+    p.add_argument(
+        "--discard-unfinished",
+        action="store_true",
+        help="Con --resume: cierra iteraciones interrumpidas; requiere --unrecorded-cost si existen.",
+    )
+    p.add_argument('--unrecorded-cost', metavar='USD', help='Cota positiva del gasto no registrado por iteración, verificada por el operador.')
 
 
 # ─── auto-run: handler ────────────────────────────────────────────────────────
@@ -1595,16 +1604,37 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
     designer_config = designer_config_from_payload(designer_payload, run_id)
     if not designer_config.features.exploration_progress_v1:
         return _resume_refused('requires exploration_progress_v1 persisted ON for this run')
-    from backend.generator.llm_designer.exploration_checkpoint import TERMINAL_OUTCOMES, restore_totals
+    from backend.generator.llm_designer.exploration_checkpoint import TERMINAL_OUTCOMES, plan_discard, restore_totals
     from backend.generator.run_recovery import create_lease, remove_dead_lease
     from uuid import uuid4
 
     rows = await storage.get_run_iterations(run_id)
+    discard = bool(getattr(args, 'discard_unfinished', False))
+    orphans, estimate = [], 0.0
     try:
-        if any(row.get('outcome') not in TERMINAL_OUTCOMES for row in rows):
-            raise ValueError('Cannot resume exploration with an unfinished iteration')
+        if discard:
+            orphans, estimate = plan_discard(run_id, rows)
+            operator_value = getattr(args, 'unrecorded_cost', None)
+            if orphans and operator_value is None:
+                raise ValueError('unfinished iterations require --unrecorded-cost USD')
+            if operator_value is not None:
+                import math
+                try:
+                    operator_value = float(operator_value)
+                except (TypeError, ValueError, OverflowError):
+                    raise ValueError('--unrecorded-cost must be finite and greater than zero') from None
+                if not math.isfinite(operator_value) or operator_value <= 0:
+                    raise ValueError('--unrecorded-cost must be finite and greater than zero')
+                cost_source = 'historical_max' if estimate > operator_value else 'operator_bound'
+                estimate = max(estimate, operator_value)
+            assumed = {row['iteration']: {'outcome': 'fail_backtest', 'cost_usd': estimate} for row in orphans}
+        else:
+            assumed = None
+            if any(row.get('outcome') not in TERMINAL_OUTCOMES for row in rows):
+                raise ValueError('Cannot resume exploration with an unfinished iteration '
+                                 '(use --discard-unfinished to close it as interrupted)')
         if rows:
-            restore_totals(run_id, rows)
+            restore_totals(run_id, rows, assumed=assumed)
     except ValueError as exc:
         return _resume_refused(str(exc))
 
@@ -1612,6 +1642,7 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
     lease = create_lease(storage._db._path, nonce)
     claimed = False
     loop_started = False
+    originals = []
 
     def mark_loop_started():
         nonlocal loop_started
@@ -1622,6 +1653,12 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
         if not claimed:
             return _resume_refused('run is active, owned by a worker or not resumable')
         storage._classic_resume_loop_started = mark_loop_started
+        if discard:
+            # Acción explícita del operador y sólo con el run ya en propiedad.
+            originals = await storage.discard_unfinished_iterations(run_id, nonce, [row['iteration'] for row in orphans], estimate, operator_value, cost_source if operator_value is not None else 'operator_bound')
+            if originals:
+                print(f"WARNING: discarded {len(originals)} unfinished iteration(s) as fail_backtest (interrupted); "
+                      f"provider cost ${estimate:.4f} per iteration is charged to the budget", file=sys.stderr)
         if not args.quiet:
             print(f"\n  auto-run --resume  |  run_id: {run_id}  provider: {designer_config.provider}")
             print(f"  budget: ${designer_config.max_budget_usd:.2f} (configuración persistida)\n")
@@ -1630,8 +1667,18 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
             from backend.registry_bootstrap import build_backtest_registry
             registry, _, _ = build_backtest_registry()
             engine = GeneratorEngine(data_dir=args.data_dir, indicator_registry=registry)
-            summary = await engine.run_llm(run_config, designer_config, storage, output_dir=args.output_dir,
-                                           use_nautilus=use_nautilus, strategy_intent=None)
+            from backend.generator import run_control_watcher
+            # Mismos flags que la web: Stop/Pausa también controlan un resume del CLI.
+            watcher = asyncio.create_task(run_control_watcher.watch_run_control(storage._db._conn, run_id, engine))
+            try:
+                summary = await engine.run_llm(run_config, designer_config, storage, output_dir=args.output_dir,
+                                               use_nautilus=use_nautilus, strategy_intent=None)
+            finally:
+                watcher.cancel()
+                try:
+                    await watcher
+                except (asyncio.CancelledError, Exception):
+                    pass
             if loop_started:
                 # El loop finaliza sin stop_reason; sin esto quedaría el del run anterior.
                 await storage.record_classic_resume_stop(run_id, nonce, summary.stop_reason.value)
@@ -1640,6 +1687,8 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
     finally:
         if claimed:
             del storage._classic_resume_loop_started
+            if not loop_started and originals:
+                await storage.restore_discarded_iterations(run_id, nonce, originals)
             await storage.release_classic_resume(run_id, nonce, None if loop_started else detail)
             await storage.clear_terminal_worker_lease(run_id, nonce)
         lease.close()
@@ -1654,6 +1703,13 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
 async def cmd_auto_run(args: argparse.Namespace) -> int:
     """Loop autónomo de generación de estrategias via LLM."""
     from backend.generator.llm_designer import DesignerConfig, StrategyIterator
+
+    if getattr(args, 'unrecorded_cost', None) is not None and not getattr(args, 'discard_unfinished', False):
+        print('[ERROR] --unrecorded-cost requires --discard-unfinished', file=sys.stderr)
+        return 1
+    if getattr(args, 'discard_unfinished', False) and not getattr(args, 'resume', False):
+        print("[ERROR] --discard-unfinished requires --resume", file=sys.stderr)
+        return 1
 
     db = Database(args.db)
     await db.connect()

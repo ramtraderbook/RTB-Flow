@@ -51,11 +51,30 @@ After the loop, the CLI records the resume's own `stop_reason` (and the matching
 resumed run never keeps the previous run's stop reason. A run persisted with the
 retired `backtest_mode='full'` is refused before the claim.
 
-Known limits (not fixed): a CLI resume has no DB stop/pause watcher, so the web
-Stop/Pause buttons do not control it — stop it with Ctrl+C in its terminal. While
-it runs, the web blocks new classic launches as with any live classic owner. A run
-killed during a Cribado evaluation leaves its early `backtesting` row and cannot be
-resumed automatically; that row must be resolved by the owner first.
+The claim clears stale `stop_requested`/`pause_requested` flags (restored if the
+resume fails before the loop) and `backend/generator/run_control_watcher.py` polls
+them every 5 s, so the web Stop/Pause buttons control a CLI resume as they control a
+worker run. While it runs, the web blocks new classic launches as with any live
+classic owner.
+
+A run killed during a Cribado evaluation leaves an early `backtesting` row. Resume
+refuses it unless the operator passes `--discard-unfinished`. Before the claim, the
+CLI validates all outcomes and totals, including the would-be terminal rows; unknown
+or NULL outcomes are refused, not relabeled. Each orphan requires `--unrecorded-cost USD`,
+a finite positive per-iteration upper bound supplied by the operator, for example from
+the provider dashboard; the flag without `--discard-unfinished` is refused. Each charge
+is the greater of that bound and the historical maximum terminal iteration cost, if any.
+After the nonce-bound claim, planned rows become `fail_backtest`/`interrupted`, with the
+charge in `cost_usd` and its source and operator value in `rejection_details`. They count
+as failures and toward the budget, but carry no exploration evidence. The operator must
+ensure the supplied bound covers actual spend; the program cannot verify it.
+If the loop does not start, the owning resume restores both the original iteration
+values and the run snapshot; after loop start the discard persists.
+
+In the web history, a non-terminal milestone (GENERATING/SHORTLISTED/VALIDATING) is
+shown as in progress only when `/llm/runs/active` confirms that exact milestone is
+live; otherwise it is shown as stopped with a notice, so a dead milestone no longer
+locks the UI until reload.
 
 This recovery restores exploration accounting, not full conversational history,
 planner context or a guarantee of identical provider responses after restart.

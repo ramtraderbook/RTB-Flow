@@ -161,6 +161,17 @@ const MILESTONE_STATUS: Record<string, string> = {
   VALIDATING: 'generating',
 }
 
+async function isLiveMilestone(runId: string): Promise<boolean> {
+  try {
+    const res = await fetch('/api/generator/llm/runs/active')
+    if (!res.ok) return false
+    const data = await res.json()
+    return data?.active === true && data?.run_id === runId && data?.run_type === 'milestone'
+  } catch {
+    return false
+  }
+}
+
 export default function RunHistory() {
   const { runHistory, llmHistory, selectedRunId, loadHistory, loadRun, deleteRun, selectLLMRun } = useGeneratorStore()
   const [open, setOpen] = useState(false)
@@ -192,8 +203,15 @@ export default function RunHistory() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const milestone = await res.json()
         if (token !== selection.current || busy()) return
-        const status = MILESTONE_STATUS[milestone?.state as string]
+        let status = MILESTONE_STATUS[milestone?.state as string]
         if (!Array.isArray(milestone.shortlist) || typeof milestone.state !== 'string' || !status) throw new Error('respuesta inválida')
+        if (status === 'generating' && !(await isLiveMilestone(run.run_id))) {
+          // Un milestone no terminal sin proceso vivo no debe bloquear la UI como "en curso".
+          if (token !== selection.current || busy()) return
+          status = 'stopped'
+          useGeneratorStore.getState().showToast?.(`Milestone en estado ${milestone.state} sin proceso activo verificable: se muestra como detenido.`, 'info')
+        }
+        if (token !== selection.current || busy()) return
         const rows = projectMilestoneResults(milestone.shortlist)
         useGeneratorStore.setState({ runId: run.run_id, selectedRunId: run.run_id, runType: 'milestone', results: rows, allResults: rows, status, error: null })
       } catch (err: any) {

@@ -47,10 +47,18 @@ it('fails closed if milestone metadata cannot be read', async () => {
   expect(useGeneratorStore.getState().runType).not.toBe('llm')
 })
 
-const selectMilestone = async (metadata: unknown) => {
-  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => metadata })))
+const LIVE = { active: true, run_id: 'opaque', run_type: 'milestone' }
+const selectMilestone = async (metadata: unknown, active: unknown = LIVE, showToast = vi.fn()) => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/llm/runs/active')) {
+      if (active === 'fail') throw new Error('offline')
+      return { ok: true, status: 200, json: async () => active }
+    }
+    return { ok: true, status: 200, json: async () => metadata }
+  }))
+  useGeneratorStore.setState({ showToast })
   useGeneratorStore.setState({ ...initial, status: 'completed', runId: 'previous', selectedRunId: 'previous', runType: 'auto',
-    results: [{ id: 99 }], allResults: [{ id: 99 }], runHistory: [{ run_id: 'opaque', run_type: 'llm' }], loadHistory: vi.fn() }, true)
+    results: [{ id: 99 }], allResults: [{ id: 99 }], runHistory: [{ run_id: 'opaque', run_type: 'llm' }], loadHistory: vi.fn(), showToast }, true)
   render(<RunHistory />)
   fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
   fireEvent.click(screen.getByText('opaque'))
@@ -101,4 +109,17 @@ it('tells the user why an LLM history row cannot open during an active run', () 
   fireEvent.click(screen.getByText('other'))
   expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/run activo/), 'info')
   expect(useGeneratorStore.getState().runId).toBe('active')
+})
+
+
+it.each([
+  ['another live run', { active: true, run_id: 'someone-else', run_type: 'milestone' }],
+  ['no live run', { active: false, run_id: null }],
+  ['unverifiable liveness', 'fail'],
+])('shows a non-terminal milestone with %s as stopped instead of locking the UI', async (_label, active) => {
+  const showToast = vi.fn()
+  await selectMilestone({ state: 'VALIDATING', shortlist: [] }, active, showToast)
+  await waitFor(() => expect(useGeneratorStore.getState().runId).toBe('opaque'))
+  expect(useGeneratorStore.getState()).toMatchObject({ runType: 'milestone', status: 'stopped' })
+  expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/VALIDATING/), 'info')
 })

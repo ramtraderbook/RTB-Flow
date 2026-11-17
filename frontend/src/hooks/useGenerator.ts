@@ -614,7 +614,8 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       const milestoneState = backendMilestoneState || String(backendStatus).slice('milestone:'.length)
       const completed = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE'].includes(milestoneState)
       set({
-        status: completed ? 'completed' : milestoneState === 'FAILED' ? 'error' : 'generating',
+        // Un milestone no terminal sin proceso vivo se muestra detenido (no bloquea la UI).
+        status: completed ? 'completed' : milestoneState === 'FAILED' ? 'error' : backendActive ? 'generating' : 'stopped',
         runId: backendRunId,
         runType: 'milestone',
         progress: null,
