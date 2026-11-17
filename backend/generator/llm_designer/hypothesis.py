@@ -42,6 +42,18 @@ def _hash(value: object) -> str:
     return hashlib.sha256(data.encode('utf-8')).hexdigest()
 
 
+def read_hypothesis_card(llm_audit_json: str) -> dict | None:
+    """Read card metadata from an audit row; old or malformed rows are unknown."""
+    try:
+        audit = json.loads(llm_audit_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(audit, dict):
+        return None
+    card = audit.get('hypothesis_card')
+    return card if isinstance(card, dict) else None
+
+
 def card_sha256(card: HypothesisCard) -> str:
     return _hash(card.model_dump(mode='json'))
 

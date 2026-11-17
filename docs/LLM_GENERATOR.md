@@ -26,7 +26,7 @@ En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `p
 
 ### Flags opcionales de Generator
 
-**M2 en desarrollo:** `designer.planner_mode` acepta `off` (default) o `separate`; `embedded` está diferido a M3. El cableado del planner aún no está completo: no activar `separate` hasta que se complete y verifique la integración.
+**Hypothesis planner:** `designer.planner_mode` acepta `off` (default) o `separate`; `embedded` está diferido a M3. Solo con `features.hypothesis_planner_v1=true` y modo `separate`, el planner propone y valida una tarjeta antes de generar YAML. La tarjeta es contexto no confiable subordinado a las restricciones del operador, no evidencia ni aprobación. Su uso y costo cuentan en el presupuesto; errores detienen la iteración antes de generar o ejecutar Cribado. La tarjeta y sus hashes se guardan en el audit existente; filas antiguas no tienen tarjeta.
 
 En `POST /api/generator/llm/runs`, el campo opcional de nivel superior `generator_features` acepta booleanos estrictos, por ejemplo:
 

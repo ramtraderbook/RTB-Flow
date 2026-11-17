@@ -43,6 +43,8 @@ from backend.generator.llm_designer.models import (
     LoopSummary,
     StopReason,
 )
+from backend.generator.llm_designer.hypothesis import card_sha256, fingerprint_card
+from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
 from backend.generator.llm_designer.prompt_builder import PromptBuilder
 from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.models import LLMRunConfig
@@ -290,6 +292,7 @@ class StrategyIterator:
         # Legacy BacktestReplay only when a caller explicitly passes False.
         use_nautilus: bool = True,
         strategy_intent: "StrategyIntent | None" = None,
+        hypothesis_planner: HypothesisPlanner | None = None,
     ) -> None:
         self._run = run_config
         self._cfg = designer_config
@@ -297,6 +300,8 @@ class StrategyIterator:
         self._indicator_registry = indicator_registry
         self._use_nautilus = use_nautilus
         self._strategy_intent = strategy_intent
+        self._hypothesis_planner = hypothesis_planner
+        self._prior_hypotheses: list[str] = []
 
         # Proveedor LLM
         self._provider: LLMProvider = provider or get_provider(
@@ -1237,6 +1242,40 @@ class StrategyIterator:
         # Pasamos la memoria intra-run para que el prompt iterate avise al LLM
         # de combos R01/RA01 que ya fallaron en este run (P4).
         history = self._ctx_manager.get_history_for_request()
+        hypothesis_kwargs = {}
+        if self._cfg.features.hypothesis_planner_v1 and self._cfg.planner_mode == "separate":
+            if self._hypothesis_planner is None:
+                self._hypothesis_planner = HypothesisPlanner(self._provider)
+            planner = self._hypothesis_planner
+            # Respect the remaining run budget, including retries inside the planner.
+            planner.max_budget_usd = max(0.0, self._cfg.max_budget_usd - self._total_cost)
+            allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
+            catalog = {name: value for name, value in self._get_semantic_catalog().items() if name in allowed}
+            archetypes = ([self._run.archetype] if self._run.archetype else self._prompt_builder._all_archetypes)
+            planned = await planner.plan_brief(
+                {'direction': self._run.direction, 'archetypes': archetypes, 'strategy_brief': self._run.strategy_brief},
+                self._strategy_intent, catalog, self._prior_hypotheses,
+            )
+            result.prompt_tokens += planned.prompt_tokens
+            result.completion_tokens += planned.completion_tokens
+            result.cost_usd += planned.cost_usd
+            if planned.card is None:
+                result.outcome = IterationOutcome.FAIL_VALIDATE
+                if planned.provider_exception is not None:
+                    outcome, transient = classify_llm_request_failure(planned.provider_exception)
+                    if outcome == IterationOutcome.FAIL_PROVIDER:
+                        result.outcome = outcome
+                        result.transient_provider_error = transient
+                result.error_msg = 'hypothesis_planner: ' + (planned.issues[0].message if planned.issues else 'no card')
+                result.latency_ms = (time.time() - t0) * 1000
+                await self._persist_iteration(result, iteration)
+                return result
+            result._hypothesis_card = {
+                'schema_version': 1, 'card': planned.card.model_dump(mode='json'),
+                'card_sha256': card_sha256(planned.card), 'fingerprint': fingerprint_card(planned.card, catalog),
+            }
+            self._prior_hypotheses.append(result._hypothesis_card['fingerprint'])
+            hypothesis_kwargs['hypothesis_context'] = planner.serialize_card_for_strategy_prompt(planned.card)
         request = self._prompt_builder.build_request(
             iteration=iteration,
             history=history,
@@ -1246,6 +1285,7 @@ class StrategyIterator:
             required_fingerprints=self._required_fingerprints,
             stall_signal=self._active_stall_signal,
             last_directions=list(self._direction_history),
+            **hypothesis_kwargs,
         )
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
@@ -1338,9 +1378,9 @@ class StrategyIterator:
             from backend.llm.base import LLMUsage
             billed_usage = getattr(exc, "usage", None)
             if isinstance(billed_usage, LLMUsage):
-                result.prompt_tokens = billed_usage.prompt_tokens
-                result.completion_tokens = billed_usage.completion_tokens
-                result.cost_usd = billed_usage.estimated_cost_usd
+                result.prompt_tokens += billed_usage.prompt_tokens
+                result.completion_tokens += billed_usage.completion_tokens
+                result.cost_usd += billed_usage.estimated_cost_usd
             result.transient_provider_error = is_transient
             result.latency_ms = (time.time() - t0) * 1000
 
@@ -1382,9 +1422,9 @@ class StrategyIterator:
             return result
         t_llm_call = time.time() - t_llm_start
 
-        result.prompt_tokens = response.usage.prompt_tokens
-        result.completion_tokens = response.usage.completion_tokens
-        result.cost_usd = response.usage.estimated_cost_usd
+        result.prompt_tokens += response.usage.prompt_tokens
+        result.completion_tokens += response.usage.completion_tokens
+        result.cost_usd += response.usage.estimated_cost_usd
         result.latency_ms = response.latency_ms
 
         # ── Guardrail de truncamiento: detectar respuesta cortada por max_tokens ──
@@ -1394,7 +1434,7 @@ class StrategyIterator:
         # feedback de "generar YAML más corto, sin razonamiento largo".
         # No rompe proveedores que no exponen finish_reason (comprobamos ambos).
         _max_tokens_cfg = getattr(self._cfg, "max_tokens", 0) or 0
-        _completion_toks = result.completion_tokens or 0
+        _completion_toks = response.usage.completion_tokens or 0
         _finish_reason = getattr(response, "finish_reason", None) or ""
         _finish_reason_lower = _finish_reason.lower() if isinstance(_finish_reason, str) else ""
         _is_truncated = (
@@ -2610,7 +2650,7 @@ class StrategyIterator:
                 latency_ms=result.latency_ms if result.latency_ms else None,
                 tokens_in=result.prompt_tokens if result.prompt_tokens else None,
                 tokens_out=result.completion_tokens if result.completion_tokens else None,
-                audit_blob=result.audit_blob or "",
+                audit_blob=self._iteration_audit_blob(result),
             )
         except Exception as exc:
             logger.warning(
@@ -2788,6 +2828,21 @@ class StrategyIterator:
                   if tiers_enabled else NearMissWriter())
         writer.append(entry)
 
+    @staticmethod
+    def _iteration_audit_blob(result: IterationResult) -> str:
+        raw = result.audit_blob or ''
+        card = getattr(result, '_hypothesis_card', None)
+        if card is None:
+            return raw
+        try:
+            audit = json.loads(raw)
+        except (TypeError, ValueError):
+            audit = {'audit_raw': raw}
+        if not isinstance(audit, dict):
+            audit = {'audit_raw': raw}
+        audit['hypothesis_card'] = card
+        return json.dumps(audit, ensure_ascii=False)
+
     async def _persist_iteration(
         self,
         result: IterationResult,
@@ -2860,7 +2915,7 @@ class StrategyIterator:
             # legacy (sin campo `audit`), se persiste "" — NO se guarda el
             # fallback {feedback, reasoning} en llm_audit_json porque mezcla
             # datos de control interno con datos de auditoría del modelo.
-            audit_blob = result.audit_blob or ""
+            audit_blob = self._iteration_audit_blob(result)
 
             await self._storage.save_llm_iteration(
                 run_id=self._run.run_id,
