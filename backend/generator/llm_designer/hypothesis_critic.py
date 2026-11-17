@@ -48,6 +48,29 @@ def _empty(a: tuple[str, float], b: tuple[str, float]) -> bool:
     return False
 
 
+def _empty_intersection(conditions: list[tuple[str, float]]) -> bool:
+    """Determine emptiness of a finite conjunction of numeric comparisons."""
+    lower, lower_closed = -math.inf, False
+    upper, upper_closed = math.inf, False
+    excluded = set()
+    for op, value in conditions:
+        if op == '!=':
+            excluded.add(value)
+        if op in ('>', '>=', '=='):
+            closed = op != '>'
+            if value > lower:
+                lower, lower_closed = value, closed
+            elif value == lower:
+                lower_closed = lower_closed and closed
+        if op in ('<', '<=', '=='):
+            closed = op != '<'
+            if value < upper:
+                upper, upper_closed = value, closed
+            elif value == upper:
+                upper_closed = upper_closed and closed
+    return lower > upper or (lower == upper and (not lower_closed or not upper_closed or lower in excluded))
+
+
 class HypothesisCritic:
     def inspect(self, hypothesis: HypothesisCard | None, strategy: dict | StrategyDraftV1, available_catalog: Mapping[str, Any]) -> list[CriticIssue]:
         data = draft_to_existing_yaml_dict(strategy) if isinstance(strategy, StrategyDraftV1) else strategy
@@ -65,14 +88,22 @@ class HypothesisCritic:
                         issues.append(CriticIssue('incompatible_conditions', 'error', f"required_conditions: incompatible ranges for {left['indicator']}", 'Review the required ranges.'))
         if hypothesis:
             match = _EXPR.fullmatch(hypothesis.falsification_condition)
+            comparable = False
             if match:
-                key, op, value = match.groups()
-                for condition in required + [c for c in exits if isinstance(c, dict)]:
-                    numeric = _numeric(condition)
-                    if condition.get('indicator') == key and not condition.get('timeframe') and numeric == (op, float(value)):
-                        issues.append(CriticIssue('invalidation_conflict', 'error', f'falsification_condition duplicates condition {key} {op} {value}', 'Separate invalidation from the matching entry or exit.'))
-            else:
-                issues.append(CriticIssue('invalidation_uncertain', 'warning', 'falsification_condition cannot be compared formally', 'Specify an explicit indicator, operator and value for manual review.'))
+                key, op, raw_value = match.groups()
+                value = float(raw_value)
+                matching = [c for c in required if c.get('indicator') == key]
+                # The free-text expression does not identify a timeframe or module.
+                # Do not equate distinct qualified indicators by name alone.
+                modules = {c.get('module') for c in matching}
+                numeric = [_numeric(c) for c in matching]
+                comparable = bool(matching) and len(modules) == 1 and all(not c.get('timeframe') for c in matching) and all(n is not None for n in numeric) and math.isfinite(value)
+                if comparable:
+                    opposite = {'>': '<=', '>=': '<', '<': '>=', '<=': '>', '==': '!=', '!=': '=='}[op]
+                    if not _empty_intersection(numeric) and _empty_intersection(numeric + [(opposite, value)]):
+                        issues.append(CriticIssue('invalidation_conflict', 'error', f'entry conditions imply falsification {key} {op} {raw_value}', 'Separate invalidation from the entry conditions.'))
+            if not comparable:
+                issues.append(CriticIssue('falsification_unverifiable', 'warning', 'falsification_condition cannot be compared formally with entry conditions', 'Specify an explicit indicator, operator and value for manual review.'))
             if not _CAUSAL.search(hypothesis.mechanism):
                 issues.append(CriticIssue('mechanism_restatement', 'warning', 'mechanism has no recognized causal wording', 'Explain the causal mechanism.'))
             if _RARE.search(hypothesis.mechanism) and not _STRUCTURAL.search(hypothesis.market_condition + ' ' + hypothesis.mechanism):

@@ -15,11 +15,11 @@ Existing checks are not reimplemented by the standalone critic.
 
 ## Gaps for the critic
 
-- Formally comparable falsification conflicting with an entry or existing exit; otherwise uncertainty.
+- Falsification provably implied by the required entry conditions is a conflict; an identical exit alone is not. Uncomparable expressions produce `falsification_unverifiable`.
 - Mechanism without identifiable causal language (heuristic warning).
 - Proposed rare event lacking structural context (hypothetical warning, not a frequency claim).
 - Required conditions with provably empty same-key ranges.
 - Availability for the requested window not confirmed: unknown, never an approval.
 - Obvious future wording: recommend the existing manual lookahead audit, never certify absence of leakage.
 
-The standalone catalog contract conservatively recognizes only an explicit `availability_confirmed: true`; mere catalog membership is not window evidence. Free-text falsification comparisons are deliberately limited to exact, unqualified numeric expressions. These checks do not repair a proposal or invoke a replay.
+The standalone catalog contract conservatively recognizes only an explicit `availability_confirmed: true`; mere catalog membership is not window evidence. Free-text falsification comparisons are deliberately limited to unqualified numeric expressions and same-module unqualified required conditions; inconsistent required conditions do not imply a conflict by vacuous truth. These checks do not repair a proposal or invoke a replay.

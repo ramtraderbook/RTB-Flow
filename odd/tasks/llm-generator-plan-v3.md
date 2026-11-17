@@ -27,6 +27,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - T10 final audit (S3, S15) — pending
 
 ## Log
+- M6 slice 1 continuation: falsification conflicts require a nonempty required-entry range that formally implies falsification; matching exits do not create a conflict. Unmatched or uncomparable expressions warn. Typed drafts and numeric range boundaries now have focused coverage; standalone availability remains explicitly confirmed-only.
 - M6 slice 1 provisional: catalog membership alone is not window availability; the standalone critic recognizes only explicit `availability_confirmed: true`. Falsification comparisons are restricted to exact unqualified numeric expressions. This is not integration or complete M6 acceptance; the heuristic and contradiction coverage need further review and tests.
 - M3 slice 1 partial: standalone draft uses only nested `exit_config.stop_loss` and does not accept run-owned `position_size`. It is not ready for integration: the equivalence table is provisional, accepted loader variants and tagged exit models remain unmapped, and the current tests do not establish production-shape coverage or complete round-trip equivalence. No iterator or flag behavior changed.
 - M2 slice 2: `embedded` planner mode is deferred to M3's typed response contract; accepted values are `off` and `separate`. Integration remains incomplete until the iterator, persistence and end-to-end tests are implemented.
