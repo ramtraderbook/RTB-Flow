@@ -16,7 +16,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 ## Tasks
 - T0 WU-00 baseline (S3) — inline — done (no commit; recorded here)
 - T1 M1 exploration progress + memory tiers (S6, S3-S5) — worker — pending (after T2, per L4)
-- T2 M5a synthetic benchmark (S7, Annex B1/F) — worker — in progress: slices A/B committed `de29ee2`, `72cd5da`; slice C uncommitted and awaiting parent review/disposition (runs first, per L4)
+- T2 M5a synthetic benchmark (S7, Annex B1/F) — worker — done: de29ee2, 72cd5da, 2482b7c (report docs/generator_evals/BASELINE_M5A.md)
 - T3 M2 hypothesis planner (S8) — pending
 - T4 M3 typed draft → YAML (S9) — pending
 - T5 M6 critic (S10) — pending
@@ -32,3 +32,4 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - L3 Decision: judgment-day per phase (errors compound across M2→M3→M6→M4 contracts); final audit at the end.
 - L4 Sequencing conflict found by T1 worker: plan §6 lists M1 before M5a, but Annex F (later V3 revision) says verbatim "**Secuencia obligatoria:** primero WU-00 baseline/caché; después **M5a** para medir la referencia; luego mejoras M1/M2/M3/M6/M4/M7/M8 según §6". Decision (technical, parent): the newer Annex F governs ⇒ T2 (M5a) runs before T1 (M1). B1/B2 require an explicit no-regression proof with flags OFF.
 - L5 M5a synthetic baseline, slice C uncommitted: 13 cases, valid YAML 12/13, strict schema 9/13, semantic pass 8/13, first-pass success 3/13, expectation match 12/13; one numeric-exit case remains a runner limitation, not a proven generator defect. Dataset SHA-256 `379f480ffca93006f6a951c7ae0f885e813ec27f192b1aa7d2f9dc1b66fa9b9b`; two summary files SHA-256 `172f9f4db5dddffa9b6db7cecb607fea069fa8845c67744e026ff6b7ef532e69`. Focused tests 12 passed; generator suite 695 passed; cache hash `671fa38ee0a9f268`. Report: `docs/generator_evals/BASELINE_M5A.md`. T2 remains in progress pending parent review, final commit identity and disposition; no fresh Replay, financial evidence or independent review is implied.
+- L6 Review-policy refinement: M5a changed no production module (`git diff --name-only master...HEAD` lists only evals/, script, fixtures, tests, docs), so its review is the parent check; judgment-day runs after each production-changing phase (M1, M2, M3, M6, M4, M7, M8) and once more over the whole branch at T10.
