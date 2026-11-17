@@ -57,6 +57,8 @@ class _Resp:
             raise requests.HTTPError(f'HTTP {self.status_code}')
 
     def json(self):
+        if self._payload is None:
+            raise ValueError('no json')
         return self._payload
 
 
@@ -66,7 +68,9 @@ def _export_args(tmp_path, out='out'):
 
 def _fake_get(yaml_bytes, manifest_status=200, manifest=None):
     import hashlib
-    manifest = manifest if manifest is not None else {'yaml_raw_sha256': hashlib.sha256(yaml_bytes).hexdigest()}
+    if manifest is None:
+        manifest = {'yaml_raw_sha256': hashlib.sha256(yaml_bytes).hexdigest(), 'yaml_binding': 'VERIFIED',
+                    'fresh_replay': {'result_class': 'VALIDATED', 'approval': 'APPROVED'}}
 
     def get(url, **kwargs):
         if url.endswith('/yaml'):
@@ -176,3 +180,74 @@ def test_preflight_mode_rejects_classic_features(tmp_path, capsys):
         args = cli.build_parser().parse_args(['preflight', '--mode', mode, '--config', str(config)])
         assert asyncio.run(cli.cmd_preflight(args)) == expected
         assert json.loads(capsys.readouterr().out)['ok'] == (expected == 0)
+
+
+def _manifest(yaml_bytes, **overrides):
+    import hashlib
+    base = {'yaml_raw_sha256': hashlib.sha256(yaml_bytes).hexdigest(), 'yaml_binding': 'VERIFIED',
+            'fresh_replay': {'result_class': 'VALIDATED', 'approval': 'APPROVED'}}
+    base.update(overrides)
+    return base
+
+
+def test_export_requires_fresh_replay_approval(tmp_path, monkeypatch, capsys):
+    yaml_bytes = b'name: x\n'
+    manifest = _manifest(yaml_bytes, fresh_replay={'result_class': 'UNKNOWN', 'approval': 'MISSING'}, yaml_binding='UNVERIFIED')
+    monkeypatch.setattr(cli.requests, 'get', _fake_get(yaml_bytes, manifest=manifest))
+    assert asyncio.run(cli.cmd_export(_export_args(tmp_path))) == 1
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ('', 'ERROR: Export requires a fresh Replay approval (approval=MISSING)\n')
+    assert not (tmp_path / 'out').exists()
+
+
+def test_export_unverified_binding_warns_but_exports(tmp_path, monkeypatch, capsys):
+    yaml_bytes = b'name: x\n'
+    monkeypatch.setattr(cli.requests, 'get', _fake_get(yaml_bytes, manifest=_manifest(yaml_bytes, yaml_binding='UNVERIFIED')))
+    assert asyncio.run(cli.cmd_export(_export_args(tmp_path))) == 0
+    out = capsys.readouterr()
+    assert out.err == 'WARNING: Replay approval is not bound to these YAML bytes (yaml_binding=UNVERIFIED)\n'
+    assert (tmp_path / 'out' / 'strategy_7.yaml').read_bytes() == yaml_bytes
+
+
+def test_export_non_object_manifest_and_yaml_404(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.requests, 'get', lambda url, **kw: _Resp(content=b'name: x\n') if url.endswith('/yaml') else _Resp(content=b'[1]', payload=[1]))
+    assert asyncio.run(cli.cmd_export(_export_args(tmp_path, 'a'))) == 2
+    assert capsys.readouterr().err == 'ERROR: API response is not a JSON object\n'
+    monkeypatch.setattr(cli.requests, 'get', lambda url, **kw: _Resp(status=404, payload={'detail': 'Estrategia 7 no encontrada'}))
+    assert asyncio.run(cli.cmd_export(_export_args(tmp_path, 'b'))) == 1
+    assert capsys.readouterr().err == 'ERROR: HTTP 404: Estrategia 7 no encontrada\n'
+    assert not (tmp_path / 'a').exists() and not (tmp_path / 'b').exists()
+
+
+def test_export_refuses_repo_code_dirs_and_file_output(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    monkeypatch.setattr(cli.requests, 'get', _fake_get(b'name: x\n'))
+    strategies = Path(cli.__file__).resolve().parent.parent / 'backend' / 'signals' / 'strategies'
+    args = argparse.Namespace(strategy_id=7, api='http://example', output=str(strategies))
+    assert asyncio.run(cli.cmd_export(args)) == 1
+    assert capsys.readouterr().err == 'ERROR: Output under data/ is forbidden\n'
+    as_file = tmp_path / 'file'
+    as_file.write_text('x')
+    args = argparse.Namespace(strategy_id=7, api='http://example', output=str(as_file))
+    assert asyncio.run(cli.cmd_export(args)) == 1
+    assert capsys.readouterr().err == 'ERROR: Output path is not a directory\n'
+
+
+def test_preflight_api_not_ready_blocks(tmp_path, monkeypatch, capsys):
+    payload = {'strategy_brief': 'Scalp order flow', 'run_config': {'indicator_filters': {'modules': ['general', 'orderflow']}, 'date_from': '2026-01-01', 'date_to': '2026-01-31'}}
+    config = tmp_path / 'ok.json'
+    config.write_text(json.dumps(payload), encoding='utf-8-sig')  # BOM de PowerShell aceptado
+    monkeypatch.setattr(cli.requests, 'post', lambda url, **kw: _Resp(payload={'ready': False, 'cache': {'ready': False}}))
+    code = asyncio.run(cli.cmd_preflight(cli.build_parser().parse_args(['preflight', '--config', str(config), '--api', 'http://example'])))
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1 and report['ok'] is False and report['readiness']['ready'] is False
+
+
+def test_launch_api_rejection_shows_detail(tmp_path, monkeypatch, capsys):
+    payload = {'strategy_brief': 'Scalp order flow', 'run_config': {'indicator_filters': {'modules': ['general', 'orderflow']}, 'date_from': '2026-01-01', 'date_to': '2026-01-31'}}
+    config = tmp_path / 'ok.json'
+    config.write_text(json.dumps(payload), encoding='utf-8')
+    monkeypatch.setattr(cli.requests, 'post', lambda url, **kw: _Resp(status=409, payload={'detail': 'run already in progress'}))
+    code = asyncio.run(cli.cmd_launch(cli.build_parser().parse_args(['launch', '--config', str(config), '--api', 'http://example'])))
+    out = capsys.readouterr()
+    assert code == 1 and out.out == '' and out.err == 'ERROR: HTTP 409: run already in progress\n'

@@ -52,7 +52,10 @@ from datetime import datetime, timezone
 from typing import Any
 from pathlib import Path
 
-import requests
+try:  # Solo lo usan preflight/launch/export; los comandos previos no dependen de requests.
+    import requests
+except ImportError:  # pragma: no cover - entorno sin requests
+    requests = None
 import yaml
 
 # Forzar UTF-8 en consola Windows — solo cuando se ejecuta como script, no cuando se importa
@@ -1631,9 +1634,14 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
 
 def _load_preflight(path: str, mode: str):
     from backend.generator.launch_config import normalize_launch_payload
-    with open(path, encoding='utf-8') as source:
+    with open(path, encoding='utf-8-sig') as source:
         payload = json.load(source)
-    normalized, errors = normalize_launch_payload(payload, mode=mode)
+    if not isinstance(payload, dict):
+        raise ValueError('Config must be a JSON object')
+    try:
+        normalized, errors = normalize_launch_payload(payload, mode=mode)
+    except (TypeError, AttributeError) as exc:
+        normalized, errors = {'preflight_version': 1}, [{'field': 'config', 'message': f'{type(exc).__name__}: {exc}'}]
     return payload, {'preflight_version': normalized['preflight_version'], 'ok': not errors, 'errors': errors}
 
 
@@ -1641,16 +1649,82 @@ def _url(base: str, path: str) -> str:
     return base.rstrip('/') + '/api/generator' + path
 
 
+class _ApiRejected(Exception):
+    """Rechazo HTTP 4xx/5xx de la API, con el `detail` del servidor."""
+
+
+def _require_requests() -> None:
+    if requests is None:
+        raise ValueError('The requests package is required for preflight/launch/export')
+
+
+def _json_object(response) -> dict:
+    """Valida status y que el cuerpo sea un objeto JSON; conserva el detail de la API."""
+    if response.status_code >= 400:
+        try:
+            detail = response.json().get('detail')
+        except Exception:
+            detail = None
+        raise _ApiRejected(f'HTTP {response.status_code}: {detail if detail is not None else "request rejected"}')
+    body = response.json()
+    if not isinstance(body, dict):
+        raise ValueError('API response is not a JSON object')
+    return body
+
+
+def _forbidden_output_roots() -> list[str]:
+    repo = Path(__file__).resolve().parent.parent
+    roots = [repo / name for name in ('data', 'backend', 'backend_nautilus', 'frontend', 'scripts')]
+    cache_dir = os.environ.get('NAUTILUS_CACHE_DIR')
+    if cache_dir:
+        roots.append(Path(cache_dir))
+    return [_canonical_path(str(root)) for root in roots]
+
+
+def _canonical_path(path: str) -> str:
+    real = os.path.realpath(path)
+    # Alias de Windows (\\?\C:\..., \\?\UNC\host\...) se reducen a la forma normal.
+    for prefix, replacement in ((r'\\?\UNC' + '\\', '\\\\'), (r'\\?' + '\\', '')):
+        if real.startswith(prefix):
+            real = replacement + real[len(prefix):]
+    return os.path.normcase(os.path.normpath(real))
+
+
+def _is_forbidden_output(path: Path) -> bool:
+    roots = _forbidden_output_roots()
+    target = _canonical_path(str(path))
+    if any(target == root or target.startswith(root.rstrip(os.sep) + os.sep) for root in roots):
+        return True
+    # Alias que el texto no revela (\\localhost\C$\..., junctions): compara identidad
+    # de archivo de cada ancestro existente contra cada raíz protegida.
+    existing_roots = [root for root in roots if os.path.exists(root)]
+    for ancestor in [path, *path.parents]:
+        if os.path.exists(ancestor):
+            for root in existing_roots:
+                try:
+                    if os.path.samefile(ancestor, root):
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
 async def cmd_preflight(args: argparse.Namespace) -> int:
     try:
         payload, report = _load_preflight(args.config, args.mode)
         if args.api and report['ok']:
-            response = requests.post(_url(args.api, '/llm/preflight'), json=payload, timeout=30)
-            response.raise_for_status()
-            report['readiness'] = response.json()
+            _require_requests()
+            readiness = _json_object(requests.post(_url(args.api, '/llm/preflight'), json=payload, timeout=30))
+            report['readiness'] = readiness
+            # Readiness negativa (cache/proveedor) también bloquea, como en la web.
+            if readiness.get('ready') is False:
+                report['ok'] = False
         print(json.dumps(report, ensure_ascii=False))
         return 0 if report['ok'] else 1
-    except (OSError, ValueError, requests.RequestException) as exc:
+    except _ApiRejected as exc:
+        _err(str(exc))
+        return 1
+    except Exception as exc:
         _err(str(exc))
         return 2
 
@@ -1662,11 +1736,16 @@ async def cmd_launch(args: argparse.Namespace) -> int:
             print(json.dumps(report, ensure_ascii=False))
             return 1
         endpoint = '/llm/milestones' if args.mode == 'milestone' else '/llm/runs'
-        response = requests.post(_url(args.api, endpoint), json=payload, timeout=30)
-        response.raise_for_status()
-        print(response.json()['run_id'])
+        _require_requests()
+        body = _json_object(requests.post(_url(args.api, endpoint), json=payload, timeout=120))
+        if not isinstance(body.get('run_id'), str):
+            raise ValueError('API response has no run_id')
+        print(body['run_id'])
         return 0
-    except (OSError, ValueError, KeyError, requests.RequestException) as exc:
+    except _ApiRejected as exc:
+        _err(str(exc))
+        return 1
+    except Exception as exc:
         _err(str(exc))
         return 2
 
@@ -1674,27 +1753,38 @@ async def cmd_launch(args: argparse.Namespace) -> int:
 async def cmd_export(args: argparse.Namespace) -> int:
     try:
         output = Path(args.output).resolve()
-        data = (Path(__file__).resolve().parent.parent / 'data').resolve()
-        if output == data or data in output.parents:
+        if _is_forbidden_output(output):
             _err('Output under data/ is forbidden')
+            return 1
+        if output.exists() and not output.is_dir():
+            _err('Output path is not a directory')
             return 1
         yaml_path = output / f'strategy_{args.strategy_id}.yaml'
         manifest_path = output / f'strategy_{args.strategy_id}.manifest.json'
         if yaml_path.exists() or manifest_path.exists():
             _err('Output file already exists')
             return 1
+        _require_requests()
         root = f'/strategies/{args.strategy_id}'
         yaml_response = requests.get(_url(args.api, root + '/yaml'), timeout=30)
-        yaml_response.raise_for_status()
+        if yaml_response.status_code >= 400:
+            _json_object(yaml_response)
         manifest_response = requests.get(_url(args.api, root + '/research/export-manifest'), timeout=30)
         if manifest_response.status_code in (404, 409):
             _err('Research manifest unavailable (404; feature may be disabled)' if manifest_response.status_code == 404 else 'Research manifest binding mismatch (409)')
             return 1
-        manifest_response.raise_for_status()
-        manifest = manifest_response.json()
+        manifest = _json_object(manifest_response)
         if hashlib.sha256(yaml_response.content).hexdigest() != manifest.get('yaml_raw_sha256'):
             _err('YAML SHA-256 mismatch')
             return 1
+        fresh = manifest.get('fresh_replay') if isinstance(manifest.get('fresh_replay'), dict) else {}
+        if fresh.get('approval') != 'APPROVED':
+            # El Generador solo transfiere candidatas con Replay fresco aprobado por filtros.
+            _err('Export requires a fresh Replay approval (approval=%s)' % fresh.get('approval', 'MISSING'))
+            return 1
+        if manifest.get('yaml_binding') != 'VERIFIED':
+            print('WARNING: Replay approval is not bound to these YAML bytes (yaml_binding=%s)'
+                  % manifest.get('yaml_binding', 'UNKNOWN'), file=sys.stderr)
         output.mkdir(parents=True, exist_ok=True)
         # Publicación segura: ambos artefactos a temporales exclusivos y luego
         # renombre; ante cualquier falla se borran solo los temporales propios y
@@ -1710,9 +1800,9 @@ async def cmd_export(args: argparse.Namespace) -> int:
             for temp, target in zip(staged, (yaml_path, manifest_path)):
                 if target.exists():
                     raise FileExistsError(f'Output file already exists: {target}')
-                os.link(temp, target) if hasattr(os, 'link') else os.replace(temp, target)
+                os.link(temp, target)  # falla si el destino existe: nunca pisa
                 published.append(target)
-        except Exception:
+        except BaseException:
             for path in published:
                 path.unlink(missing_ok=True)
             raise
@@ -1722,7 +1812,10 @@ async def cmd_export(args: argparse.Namespace) -> int:
         print(str(yaml_path))
         print(str(manifest_path))
         return 0
-    except (OSError, ValueError, requests.RequestException) as exc:
+    except _ApiRejected as exc:
+        _err(str(exc))
+        return 1
+    except Exception as exc:
         _err(str(exc))
         return 2
 
