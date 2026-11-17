@@ -64,7 +64,6 @@ def test_duplicate_examples_use_existing_thesis_fingerprint():
     assert thesis_fingerprint(cases['12_thresholds'].scripted_responses[0]) == baseline
 
 
-@pytest.mark.skip(reason='Slice B: CLI runner not implemented yet')
 def test_offline_run_is_reproducible_and_reports_stages(tmp_path):
     def run(output):
         return subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/evaluate_llm_generator.py'),
@@ -80,15 +79,59 @@ def test_offline_run_is_reproducible_and_reports_stages(tmp_path):
                    'prompt_tokens', 'completion_tokens', 'cost_usd', 'latency_ms'):
         assert metric in summary['metrics']
     rows = [json.loads(line) for line in (a / 'cases.jsonl').read_text(encoding='utf-8').splitlines()]
-    assert len(rows) >= 15
+    assert len(rows) == len(load_cases())
     assert all('case_id' in row and 'attempts' in row for row in rows)
     assert 'pnl' not in json.dumps(summary).lower()
 
 
-@pytest.mark.skip(reason='Slice B: real-API budget refusal belongs to CLI runner')
 def test_real_api_never_runs_without_explicit_budget(tmp_path):
     result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/evaluate_llm_generator.py'),
                              '--real-api', '--output', str(tmp_path)],
                             cwd=ROOT, text=True, capture_output=True)
-    assert result.returncode != 0
-    assert 'budget' in result.stderr.lower()
+    assert result.returncode == 2
+    assert result.stderr == 'error: --real-api requires --max-budget-usd > 0\n'
+
+
+def test_real_api_with_budget_is_still_refused(tmp_path):
+    result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/evaluate_llm_generator.py'),
+                             '--real-api', '--max-budget-usd', '1', '--output', str(tmp_path)],
+                            cwd=ROOT, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert result.stderr == 'real API mode not implemented in M5a\n'
+
+
+def test_data_output_is_refused():
+    result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/evaluate_llm_generator.py'),
+                             '--output', str(ROOT / 'data' / 'benchmark')],
+                            cwd=ROOT, text=True, capture_output=True)
+    assert result.returncode == 2
+    assert result.stderr == 'error: output under data/ is forbidden\n'
+
+
+def test_split_and_repair_are_reported(tmp_path):
+    from backend.generator.evals.runner import run_benchmark
+
+    base = load_cases()[0]
+    case = dataclasses.replace(base, case_id='repair', scripted_responses=['', base.scripted_responses[0]])
+    summary = run_benchmark([case], tmp_path)
+    row = json.loads((tmp_path / 'cases.jsonl').read_text(encoding='utf-8'))
+    assert len(row['attempts']) == 2
+    assert summary['metrics']['repair_rate'] == 1.0
+    assert summary['metrics']['avg_repair_calls'] == 1.0
+    assert summary['splits'][case.split]['case_count'] == 1
+    assert row['attempts'][0]['error_class'] == 'parse_error'
+    assert row['attempts'][1]['structural'] is True
+    assert summary['metrics']['screening_eligible_rate'] == 'not_measured'
+    assert summary['metrics']['prompt_tokens'] > 0
+    assert summary['metrics']['completion_tokens'] > 0
+
+
+def test_rejected_but_parseable_duplicates_remain_visible(tmp_path):
+    from backend.generator.evals.runner import run_benchmark
+
+    cases = {case.case_id: case for case in load_cases()}
+    summary = run_benchmark([cases['01_momentum'], cases['11_rename'], cases['12_thresholds']], tmp_path)
+    assert summary['metrics']['duplicate_counts'] == {'exact': 0, 'same_thesis': 2}
+    rows = [json.loads(line) for line in (tmp_path / 'cases.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert [row['duplicate'] for row in rows] == ['novel', 'same_thesis', 'same_thesis']
+    assert all(row['attempts'][0]['error_class'] == 'fire_rate' for row in rows)

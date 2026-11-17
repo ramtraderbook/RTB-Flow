@@ -17,6 +17,20 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `precise` para los nuevos runs. La admisión API también normaliza `fast` a `precise` para nuevos requests; el selector legacy Fast/Precise no está disponible en la interfaz. Los runs históricos conservan su configuración persistida: al reanudar un run histórico `fast`, mantiene el modo sellado `fast` y la respuesta informa ese modo; no se convierte silenciosamente. Para iniciar LLM se requiere un brief no vacío; AUTO necesita General u Order Flow, no ambos individualmente.
 
+## Benchmark sintético offline (M5a)
+
+`python scripts/evaluate_llm_generator.py --output <directorio>` evalúa respuestas
+scripted contra los validadores y fingerprints existentes; `--split` acepta `all`,
+`dev`, `eval` o `holdout`. El directorio de salida no puede estar bajo `data/`.
+Produce `cases.jsonl`, `summary.json` y `summary.md`. Tokens, costo y latencia
+son valores **sintéticos determinísticos**, no facturación ni mediciones reales.
+No ejecuta Cribado ni mide señales: `screening_eligible_rate` es `not_measured`.
+No concede aprobación financiera. Las diferencias respecto a las expectativas de
+los casos se reportan como datos, no como fallos del runner. El evaluador usa el
+validador con catálogo sin registry; no reproduce el loop completo del iterator
+ni ejecuta su política de exits del operador. `--real-api` siempre se rechaza;
+se requiere presupuesto positivo incluso para solicitar ese modo reservado.
+
 ## Registro de experimentos
 
 `GET /api/generator/runs/{run_id}/experiment` presenta identidad y evidencia persistida; `GET /api/generator/experiments/compare?runs=a,b` compara entre dos y cinco IDs distintos e informa hashes YAML compartidos. Valores no disponibles se muestran como `unknown`. Los hashes de admisión y solicitud son los persistidos, no identidades reconstruidas para runs históricos. Por candidata reutiliza la clasificación de riesgo existente: Fase C validado/rechazado/obsoleto o no vinculado/sin evidencia; WFO/OOS, DSR y PBO permanecen sin evidencia vinculada. La comparación incluye, para cada par de runs, hashes exclusivos y compartidos y diferencias de veredicto Replay o estado de robustez. Los filtros del operador se muestran y comparan campo por campo tal como se persistieron: `fitness_targets` de LLM y umbrales de nivel superior de AUTO; lo ausente es `unknown`, sin inferir defaults. Las consultas cargan cada run una sola vez y verifican recibos fuera del event loop; un fallo inesperado de una candidata se informa como Fase C `error` con su razón sin impedir el resto del registro. Los enlaces y veredictos son descriptivos y no conceden promoción. Ambos endpoints son de solo lectura.
