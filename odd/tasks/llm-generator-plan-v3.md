@@ -15,8 +15,8 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 
 ## Tasks
 - T0 WU-00 baseline (S3) — inline — done (no commit; recorded here)
-- T1 M1 exploration progress + memory tiers (S6, S3-S5) — worker — pending
-- T2 M5a synthetic benchmark (S7) — pending
+- T1 M1 exploration progress + memory tiers (S6, S3-S5) — worker — pending (after T2, per L4)
+- T2 M5a synthetic benchmark (S7, Annex B1/F) — worker — in progress (runs first, per L4)
 - T3 M2 hypothesis planner (S8) — pending
 - T4 M3 typed draft → YAML (S9) — pending
 - T5 M6 critic (S10) — pending
@@ -30,3 +30,4 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - L1 (owner request, verbatim): "analiza, interpeta y aplica lo que esta en el siguiente documento. no corrompas el programa ni te desvies de los objetivos estabelcidos. y algo no va acorde de los objetivos del programa pues me lo dices. trabaja de manera autonoma, solo cuando el riesgo es alto pues paras y lo dices.... organiza todo el trabajo, mira si lanzamos al finalizar skill dia del juicio o lanzamos luego de cada fase.... no corrompas ni danes el programa. receurda que tenemos data cacheada que no costo 5 dias de trabajo... documento:  C:\Users\Administrator\Desktop\RTB-Flow-v1.0\docs RTB_FLOW_LLM_GENERATOR_PLAN_MAESTRO_CONSOLIDADO_V3"
 - L2 Baseline evidence: HEAD b30275d matches plan baseline. Hypothesis §2.3.1 CONFIRMED by reading: `nautilus_batch_worker.py:330-352` forces `fitness_score=0.0`; `iterator.py:620-624` patience improves only on `fitness_score > best_fitness_seen` ⇒ under Cribado every iteration increments `no_improvement_count`; `iterator.py:2926` stops at iteration 11 with default `patience=10` (`models.py:94`) regardless of exploration progress. Temperature (`iterator.py:156-215`) also reads it as stagnation.
 - L3 Decision: judgment-day per phase (errors compound across M2→M3→M6→M4 contracts); final audit at the end.
+- L4 Sequencing conflict found by T1 worker: plan §6 lists M1 before M5a, but Annex F (later V3 revision) says verbatim "**Secuencia obligatoria:** primero WU-00 baseline/caché; después **M5a** para medir la referencia; luego mejoras M1/M2/M3/M6/M4/M7/M8 según §6". Decision (technical, parent): the newer Annex F governs ⇒ T2 (M5a) runs before T1 (M1). B1/B2 require an explicit no-regression proof with flags OFF.
