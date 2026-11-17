@@ -32,7 +32,7 @@ def test_incompatible_ranges():
 
 
 def test_invalidation():
-    assert codes(card(falsification_condition='delta > 0'), strategy())['invalidation_conflict'].severity == 'error'
+    assert codes(card(falsification_condition='delta > 0'), strategy())['invalidation_conflict'].severity == 'warning'
     assert 'invalidation_conflict' not in codes(card(falsification_condition='delta < 0'), strategy())
     assert codes(card(falsification_condition='the pressure changes'), strategy())['falsification_unverifiable'].severity == 'warning'
     assert codes(card(falsification_condition='other > 0'), strategy())['falsification_unverifiable'].severity == 'warning'
@@ -40,9 +40,28 @@ def test_invalidation():
     exit_only = strategy([cond(op='<', value=0)], exit_conditions=[cond(op='>', value=0)])
     assert 'invalidation_conflict' not in codes(card(falsification_condition='delta > 0'), exit_only)
     assert 'falsification_unverifiable' not in codes(card(falsification_condition='delta > 0'), exit_only)
-    assert codes(card(falsification_condition='delta >= 0'), strategy())['invalidation_conflict'].severity == 'error'
-    assert codes(card(falsification_condition='delta == 0'), strategy([cond(op='>=', value=0), cond(op='<=', value=0)]))['invalidation_conflict'].severity == 'error'
+    assert codes(card(falsification_condition='delta >= 0'), strategy())['invalidation_conflict'].severity == 'warning'
+    assert codes(card(falsification_condition='delta == 0'), strategy([cond(op='>=', value=0), cond(op='<=', value=0)]))['invalidation_conflict'].severity == 'warning'
     assert 'invalidation_conflict' not in codes(card(falsification_condition='delta == 0'), strategy([cond(op='>', value=0), cond(op='<', value=0)]))
+
+
+def test_falsification_large_integer_precision():
+    h = card(falsification_condition='trade_count_5m == 9007199254740993')
+    s = strategy([cond('trade_count_5m', '==', 9007199254740992)])
+    assert 'invalidation_conflict' not in codes(h, s)
+    assert 'invalidation_conflict' in codes(
+        card(falsification_condition='trade_count_5m == 9007199254740992'), s
+    )
+    assert 'incompatible_conditions' in codes(None, strategy([
+        cond('trade_count_5m', '==', 9007199254740992),
+        cond('trade_count_5m', '==', 9007199254740993),
+    ]))
+
+
+def test_short_fade_falsification_is_nonblocking():
+    h = card(direction='SHORT', falsification_condition='delta_5m > 0')
+    issue = codes(h, strategy([cond('delta_5m', '>', 500)]))['invalidation_conflict']
+    assert issue.severity == 'warning'
 
 
 def test_mechanism_and_injection():

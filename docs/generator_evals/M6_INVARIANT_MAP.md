@@ -15,7 +15,7 @@ Existing checks are not reimplemented by the standalone critic.
 
 ## Gaps for the critic
 
-- Falsification provably implied by the required entry conditions is a conflict; an identical exit alone is not. Uncomparable expressions produce `falsification_unverifiable`.
+- Falsification implied at entry by required conditions produces an `invalidation_conflict` warning, not an error: free text does not specify when falsification is evaluated. An identical exit alone is not a conflict. Uncomparable expressions produce `falsification_unverifiable`.
 - Mechanism without identifiable causal language (heuristic warning).
 - Proposed rare event lacking structural context (hypothetical warning, not a frequency claim).
 - Required conditions with provably empty same-key ranges.

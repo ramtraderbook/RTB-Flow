@@ -1,9 +1,9 @@
 """Cheap, deterministic, non-authoritative checks on a proposed thesis."""
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Literal, Mapping
 
 from backend.generator.llm_designer.hypothesis import HypothesisCard
@@ -25,15 +25,16 @@ _RARE = re.compile(r'\b(?:rare|extremely rare|raro|muy raro)\b', re.I)
 _STRUCTURAL = re.compile(r'\b(?:structure|structural|support|resistance|vwap|vpoc|estructura|soporte|resistencia)\b', re.I)
 
 
-def _numeric(condition: dict) -> tuple[str, float] | None:
+def _numeric(condition: dict) -> tuple[str, Decimal] | None:
     op, value = condition.get('operator'), condition.get('value')
-    if op not in ('>', '>=', '<', '<=', '==', '!=') or isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if op not in ('>', '>=', '<', '<=', '==', '!=') or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return op, value
+    value = Decimal(str(value))
+    return (op, value) if value.is_finite() else None
 
 
-def _empty(a: tuple[str, float], b: tuple[str, float]) -> bool:
-    def accepts(op: str, x: float, v: float) -> bool:
+def _empty(a: tuple[str, Decimal], b: tuple[str, Decimal]) -> bool:
+    def accepts(op: str, x: Decimal, v: Decimal) -> bool:
         return {'>': x > v, '>=': x >= v, '<': x < v, '<=': x <= v, '==': x == v, '!=': x != v}[op]
     op1, x = a
     op2, y = b
@@ -48,10 +49,10 @@ def _empty(a: tuple[str, float], b: tuple[str, float]) -> bool:
     return False
 
 
-def _empty_intersection(conditions: list[tuple[str, float]]) -> bool:
+def _empty_intersection(conditions: list[tuple[str, Decimal]]) -> bool:
     """Determine emptiness of a finite conjunction of numeric comparisons."""
-    lower, lower_closed = -math.inf, False
-    upper, upper_closed = math.inf, False
+    lower, lower_closed = Decimal('-Infinity'), False
+    upper, upper_closed = Decimal('Infinity'), False
     excluded = set()
     for op, value in conditions:
         if op == '!=':
@@ -91,17 +92,17 @@ class HypothesisCritic:
             comparable = False
             if match:
                 key, op, raw_value = match.groups()
-                value = float(raw_value)
+                value = Decimal(raw_value)
                 matching = [c for c in required if c.get('indicator') == key]
                 # The free-text expression does not identify a timeframe or module.
                 # Do not equate distinct qualified indicators by name alone.
                 modules = {c.get('module') for c in matching}
                 numeric = [_numeric(c) for c in matching]
-                comparable = bool(matching) and len(modules) == 1 and all(not c.get('timeframe') for c in matching) and all(n is not None for n in numeric) and math.isfinite(value)
+                comparable = bool(matching) and len(modules) == 1 and all(not c.get('timeframe') for c in matching) and all(n is not None for n in numeric) and value.is_finite()
                 if comparable:
                     opposite = {'>': '<=', '>=': '<', '<': '>=', '<=': '>', '==': '!=', '!=': '=='}[op]
                     if not _empty_intersection(numeric) and _empty_intersection(numeric + [(opposite, value)]):
-                        issues.append(CriticIssue('invalidation_conflict', 'error', f'entry conditions imply falsification {key} {op} {raw_value}', 'Separate invalidation from the entry conditions.'))
+                        issues.append(CriticIssue('invalidation_conflict', 'warning', f'entry conditions imply falsification {key} {op} {raw_value} at entry', 'Review the intended evaluation time of the falsification.'))
             if not comparable:
                 issues.append(CriticIssue('falsification_unverifiable', 'warning', 'falsification_condition cannot be compared formally with entry conditions', 'Specify an explicit indicator, operator and value for manual review.'))
             if not _CAUSAL.search(hypothesis.mechanism):
