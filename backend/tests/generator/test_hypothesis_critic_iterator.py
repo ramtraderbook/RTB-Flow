@@ -31,7 +31,8 @@ async def test_critic_error_blocks_before_cribado(tmp_path):
     blocked = await iterator._apply_hypothesis_critic(result, _yaml([_cond('>', 3), _cond('<=', 3)]), 1)
     assert blocked is True
     assert result.outcome == IterationOutcome.FAIL_VALIDATE
-    assert result.error_msg == 'critic: incompatible_conditions'
+    assert result.error_msg.startswith('critic: incompatible_conditions (')
+    assert result.filter_failures == ['incompatible_conditions']
     kwargs = storage.save_rejected_strategy.await_args.kwargs
     audit = json.loads(kwargs['audit_blob'])
     assert [issue['code'] for issue in audit['critic_issues'] if issue['severity'] == 'error'] == ['incompatible_conditions']
@@ -68,3 +69,29 @@ async def test_critic_off_never_runs(tmp_path, monkeypatch):
 def test_audit_blob_unchanged_without_critic():
     result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PARSE, audit_blob='{"a": 1}')
     assert StrategyIterator._iteration_audit_blob(result) == '{"a": 1}'
+
+
+@pytest.mark.asyncio
+async def test_critic_exception_never_blocks_or_aborts(monkeypatch):
+    from backend.generator.llm_designer import hypothesis_critic
+    iterator, _, _, storage = setup_iterator(False, 'off', PlannerResult())
+
+    def _boom(self, *args, **kwargs):
+        raise OverflowError('huge int')
+
+    monkeypatch.setattr(hypothesis_critic.HypothesisCritic, 'inspect', _boom)
+    result = IterationResult(iteration=1, outcome=IterationOutcome.PASS)
+    assert await iterator._apply_hypothesis_critic(result, _yaml([_cond('>', 3)]), 1) is False
+    assert result.outcome == IterationOutcome.PASS
+    assert result._critic_issues[0]['code'] == 'critic_unavailable'
+    storage.save_rejected_strategy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_module_keyed_catalog_is_flattened_for_availability(monkeypatch):
+    iterator, _, _, _ = setup_iterator(False, 'off', PlannerResult())
+    monkeypatch.setattr(iterator._prompt_builder, '_get_allowed_catalog',
+                        lambda: {'general': [{'name': 'delta_5m', 'availability_confirmed': True}]})
+    result = IterationResult(iteration=1, outcome=IterationOutcome.PASS)
+    await iterator._apply_hypothesis_critic(result, _yaml([_cond('>', 3)]), 1)
+    assert 'unknown_availability' not in [issue['code'] for issue in result._critic_issues]

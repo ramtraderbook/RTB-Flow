@@ -2980,17 +2980,31 @@ class StrategyIterator:
             except Exception:
                 card = None
         try:
-            catalog = self._prompt_builder._get_allowed_catalog()
+            by_module = self._prompt_builder._get_allowed_catalog()
         except Exception:
-            catalog = {}
-        issues = HypothesisCritic().inspect(card, yaml_dict, catalog)
+            by_module = {}
+        # El crítico busca por nombre de indicador; el catálogo del run es {módulo: [entries]}.
+        catalog = {
+            entry['name']: entry
+            for entries in (by_module or {}).values() for entry in (entries or [])
+            if isinstance(entry, dict) and entry.get('name')
+        }
+        try:
+            issues = HypothesisCritic().inspect(card, yaml_dict, catalog)
+        except Exception as exc:  # crítico no autoritativo: nunca aborta el run
+            logger.warning('[StrategyIterator] critic unavailable iter=%d: %s', iteration, exc)
+            result._critic_issues = [{'code': 'critic_unavailable', 'severity': 'warning',
+                                      'evidence': type(exc).__name__, 'suggestion': 'Critic skipped for this iteration.'}]
+            return False
         result._critic_issues = [asdict(issue) for issue in issues]
         errors = [issue for issue in issues if issue.severity == 'error']
         if not errors:
             return False
-        codes = [issue.code for issue in errors]
+        codes = list(dict.fromkeys(issue.code for issue in errors))
         result.outcome = IterationOutcome.FAIL_VALIDATE
-        result.error_msg = 'critic: ' + '; '.join(codes)
+        # Feedback accionable para la próxima iteración: código + evidencia concreta.
+        result.error_msg = 'critic: ' + '; '.join(
+            dict.fromkeys(f'{issue.code} ({issue.evidence})' for issue in errors))
         result.filter_failures = codes
         await self._persist_iteration(result, iteration)
         await self._persist_rejected(

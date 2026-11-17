@@ -17,6 +17,11 @@ describe('rejectionReason', () => {
       .toBe('Schema tipado: draft inválido')
   })
 
+  it('labels critic rejections', () => {
+    expect(rejectionReason({ outcome: 'fail_validate', rejection_layer: 'critic', rejection_details: { summary: 'incompatible_conditions' } }))
+      .toBe('Crítico causal: incompatible_conditions')
+  })
+
   it('explains the exact Cribado activity rule with observed and required values', () => {
     expect(rejectionReason({ outcome: 'fail_fitness', fitness_json: { screening_evidence: activity } }))
       .toBe('Actividad min_trades: 3 (requerido 5)')
