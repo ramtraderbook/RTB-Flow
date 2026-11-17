@@ -162,4 +162,17 @@ def test_launch_refuses_invalid_and_posts_valid(tmp_path, monkeypatch, capsys):
     good.write_text(json.dumps(payload), encoding='utf-8')
     assert asyncio.run(cli.cmd_launch(cli.build_parser().parse_args(['launch', '--config', str(good), '--api', 'http://example/']))) == 0
     assert capsys.readouterr().out == 'llm_abc\n'
-    assert posted == [('http://example/api/generator/llm/runs', payload)]
+    assert posted == [('http://example/api/generator/llm/milestones', payload)]
+    assert asyncio.run(cli.cmd_launch(cli.build_parser().parse_args(['launch', '--mode', 'classic', '--config', str(good), '--api', 'http://example']))) == 0
+    assert capsys.readouterr().out == 'llm_abc\n'
+    assert posted[-1] == ('http://example/api/generator/llm/runs', payload)
+
+
+def test_preflight_mode_rejects_classic_features(tmp_path, capsys):
+    payload = {'strategy_brief': 'Scalp', 'run_config': {'indicator_filters': {'modules': ['orderflow']}}, 'generator_features': {'exploration_progress_v1': True}}
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps(payload), encoding='utf-8')
+    for mode, expected in [('milestone', 1), ('classic', 0)]:
+        args = cli.build_parser().parse_args(['preflight', '--mode', mode, '--config', str(config)])
+        assert asyncio.run(cli.cmd_preflight(args)) == expected
+        assert json.loads(capsys.readouterr().out)['ok'] == (expected == 0)

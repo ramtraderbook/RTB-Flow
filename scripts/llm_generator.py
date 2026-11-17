@@ -1487,9 +1487,11 @@ Ejemplos:
     p = sub.add_parser('preflight', help='Valida un JSON de configuración y opcionalmente la readiness de la API')
     p.add_argument('--config', required=True, help='Launch configuration JSON file')
     p.add_argument('--api', help='Generator API base URL')
-    p = sub.add_parser('launch', help='Lanza un run por la API HTTP del Generator (misma ruta que la UI)')
+    p.add_argument('--mode', choices=('milestone', 'classic'), default='milestone')
+    p = sub.add_parser('launch', help='Lanza por la API HTTP (milestone como la UI, o classic)')
     p.add_argument('--config', required=True, help='Launch configuration JSON file')
     p.add_argument('--api', required=True, help='Generator API base URL')
+    p.add_argument('--mode', choices=('milestone', 'classic'), default='milestone')
     p = sub.add_parser('export', help='Exporta el YAML verificado y su manifest de investigación')
     p.add_argument('--strategy-id', required=True, type=int, help='Strategy ID')
     p.add_argument('--api', required=True, help='Generator API base URL')
@@ -1627,11 +1629,11 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
         await db.close()
 
 
-def _load_preflight(path: str):
+def _load_preflight(path: str, mode: str):
     from backend.generator.launch_config import normalize_launch_payload
     with open(path, encoding='utf-8') as source:
         payload = json.load(source)
-    normalized, errors = normalize_launch_payload(payload)
+    normalized, errors = normalize_launch_payload(payload, mode=mode)
     return payload, {'preflight_version': normalized['preflight_version'], 'ok': not errors, 'errors': errors}
 
 
@@ -1641,7 +1643,7 @@ def _url(base: str, path: str) -> str:
 
 async def cmd_preflight(args: argparse.Namespace) -> int:
     try:
-        payload, report = _load_preflight(args.config)
+        payload, report = _load_preflight(args.config, args.mode)
         if args.api and report['ok']:
             response = requests.post(_url(args.api, '/llm/preflight'), json=payload, timeout=30)
             response.raise_for_status()
@@ -1655,11 +1657,12 @@ async def cmd_preflight(args: argparse.Namespace) -> int:
 
 async def cmd_launch(args: argparse.Namespace) -> int:
     try:
-        payload, report = _load_preflight(args.config)
+        payload, report = _load_preflight(args.config, args.mode)
         if not report['ok']:
             print(json.dumps(report, ensure_ascii=False))
             return 1
-        response = requests.post(_url(args.api, '/llm/runs'), json=payload, timeout=30)
+        endpoint = '/llm/milestones' if args.mode == 'milestone' else '/llm/runs'
+        response = requests.post(_url(args.api, endpoint), json=payload, timeout=30)
         response.raise_for_status()
         print(response.json()['run_id'])
         return 0

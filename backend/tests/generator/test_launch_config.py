@@ -36,7 +36,7 @@ def test_configuration_parity(payload):
     else:
         assert response.status_code == 200
         messages = response.json()["launch"]["config_errors"]
-    normalized, errors = normalize_launch_payload(payload)
+    normalized, errors = normalize_launch_payload(payload, mode="classic")
     assert [error["message"] for error in errors] == messages
     assert bool(errors) == bool(messages)
     assert normalized["preflight_version"] == 1
@@ -44,6 +44,41 @@ def test_configuration_parity(payload):
         assert normalized["body"]["run_config"]["backtest_mode"] == "precise"
         assert normalized["body"]["generator_features"] == payload["generator_features"]
     assert all(set(error) == {"field", "message"} for error in errors)
+
+
+@pytest.mark.parametrize("payload", [
+    BASE,
+    {},
+    {**BASE, "designer": {"dry_run": True}, "generator_features": {"exploration_progress_v1": True}},
+    {**BASE, "designer": {"planner_mode": "separate"}},
+    {**BASE, "run_config": {**BASE["run_config"], "date_from": "2026-03-10", "date_to": "2026-01-01"}},
+])
+def test_milestone_http_admission_parity(payload):
+    from fastapi import HTTPException
+
+    async def admission(body, *, screening_milestone):
+        assert screening_milestone
+        try:
+            _, config = routes._build_milestone_request(body, "llm_preflight")
+            routes._build_designer_config(body)
+            errors = list(config.validate())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Configuración inválida: {exc}")
+        if errors:
+            raise HTTPException(status_code=400, detail="; ".join(errors))
+        return {"run_id": "test"}
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    with patch.object(routes, "_milestone_coordinator", object()), \
+         patch.object(routes, "_start_llm_run_locked", admission), TestClient(app) as client:
+        response = client.post("/api/generator/llm/milestones", json=payload)
+    _, errors = normalize_launch_payload(payload)
+    assert bool(errors) == (response.status_code != 200)
+    if response.status_code == 422:
+        assert [e["message"] for e in errors] == [e["msg"] for e in response.json()["detail"]]
+    elif response.status_code == 400:
+        assert "; ".join(e["message"] for e in errors) == response.json()["detail"]
 
 
 def test_no_nautilus_import_in_fresh_process():
