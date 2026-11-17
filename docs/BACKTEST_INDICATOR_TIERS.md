@@ -360,6 +360,15 @@ operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
 
 ---
 
+## Aceptado por Cribado pero no validable en Replay (gap conocido del planner)
+
+Algunas keys del catálogo las publica su actor y las aceptan el validador de YAML y el Cribado, pero el planner del Replay (`_actors_for_ref` en `backend_nautilus/backtest/actor_planner.py`) no las enruta a ningún actor. El Replay corre igual y la estrategia opera con ellas, pero el run termina `EXPERIMENTAL` (`indicator_coverage.unsupported_indicators`) y **no se puede aprobar ni promover**.
+
+Caso medido (2026-11-16): `value_area_state_1D` generó 46 operaciones en un Replay de 14 días y el run quedó `EXPERIMENTAL`. Familias del catálogo sin ruta en el planner, entre otras: `value_area_state_{tf}`, `price_vs_vpoc_{tf}_pct`, `price_vs_vah_{tf}_pct`, `hvn_nearest_{tf}`, `lvn_nearest_{tf}`, `price_prev_high_*`/`price_prev_low_*`, `price_position_*_pct`, `vwap_1m`/`vwap_6m`/`vwap_1y` y derivadas, `ob_depth_*`, `whale_*_{tf}`. Un sondeo del catálogo contra el planner marcó 127 de 1486 keys; es aproximado porque asumió `module: general` para todas.
+
+- **Aviso temprano:** `GET /api/generator/strategies/{id}/replay-approval-preflight` responde `ready: false`, `reason: "replay_cannot_validate"` y la lista, así que "Validar con Replay completo" se niega antes de gastar horas. Usa el mismo planner que el CLI del Replay.
+- **Corrección de fondo pendiente:** agregar las rutas en `actor_planner.py`. Ese archivo está en la superficie hasheada del cache Cribado, así que requiere autorización del owner; conviene incluirlo en el próximo rebuild que haya que hacer de todos modos.
+
 ## Tier 3 — DEUDA TÉCNICA (no usar)
 
 **Deuda remanente de Módulo 3.2:** `lthttf_*` y validación live empírica. `refreshing_*` tiene actor raw y API privada de observación, sin ejecución live ni promoción. El feed raw L2 existente no implementa esos detectores por sí solo. No confundir `lthttf_*` con las 12 claves explícitas LTHT/STHT/channeling ya portadas.

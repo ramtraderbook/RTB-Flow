@@ -89,6 +89,12 @@ export async function validateWithFreshReplay(
   const preflightResp = await fetch(`/api/generator/strategies/${strategyId}/replay-approval-preflight`)
   if (preflightResp.ok) {
     const preflight: any = await preflightResp.json().catch(() => ({}))
+    if (preflight && preflight.ready === false && preflight.reason === 'replay_cannot_validate') {
+      const keys = Array.isArray(preflight.unsupported_indicators) ? preflight.unsupported_indicators.join(', ') : ''
+      throw new Error(
+        `This strategy cannot be approved by a Replay: it uses indicators the Replay does not validate (${keys}), so the run would end EXPERIMENTAL. No Replay was launched.`,
+      )
+    }
     if (preflight && preflight.ready === false) {
       throw new Error(
         `This strategy cannot be approved by a Replay: ${PREFLIGHT_REASONS[preflight.reason] || preflight.reason || 'unknown reason'}. No Replay was launched.`,

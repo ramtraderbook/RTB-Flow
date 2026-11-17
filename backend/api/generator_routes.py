@@ -2155,7 +2155,32 @@ async def replay_approval_preflight(strategy_id: int) -> dict:
         validate_operator_filters(filters)
     except ReplayApprovalError:
         return {**result, "ready": False, "reason": "invalid_operator_filters"}
+    unsupported = _replay_unvalidatable_indicators(row.get("yaml_content") or "")
+    if unsupported:
+        return {**result, "ready": False, "reason": "replay_cannot_validate",
+                "unsupported_indicators": unsupported}
     return {**result, "ready": True, "filters": asdict(filters), "fidelity_refresh": True}
+
+
+def _replay_unvalidatable_indicators(yaml_content: str) -> list[str]:
+    """Indicadores que el planner del Replay no mapea: el run terminaría EXPERIMENTAL.
+
+    Usa el mismo planner y los mismos argumentos que el CLI del Replay, así que
+    anticipa su `unsupported_indicators` sin correr el motor. Si la estrategia no
+    se puede planear acá, no bloquea: el Replay sigue siendo la autoridad.
+    """
+    try:
+        from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+        from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+
+        strategy = parse_strategy_dict(yaml.safe_load(yaml_content), source="replay-preflight")
+        if strategy is None:
+            return []
+        plan = plan_for_strategies([strategy], mode="precise", planner_mode=PlannerMode.WARN)
+        return sorted({ref.key for ref in plan.unsupported})
+    except Exception:
+        logger.warning("Replay preflight: no se pudo planear la estrategia", exc_info=True)
+        return []
 
 
 async def _fidelity_state(*, start: bool = False) -> dict:

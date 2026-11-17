@@ -210,6 +210,20 @@ describe('validateWithFreshReplay', () => {
     expect(calls.some((c) => c.url.endsWith('/api/nautilus/backtest/run'))).toBe(false)
   })
 
+  it('names the indicators a Replay cannot validate and does not launch', async () => {
+    const calls = installFetch({
+      preflight: {
+        ok: true,
+        status: 200,
+        json: async () => ({ ready: false, reason: 'replay_cannot_validate', unsupported_indicators: ['value_area_state_1D'] }),
+      },
+    })
+    await expect(validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })).rejects.toThrow(
+      /Replay does not validate.*value_area_state_1D.*No Replay was launched/,
+    )
+    expect(calls.some((c) => c.url.endsWith('/api/nautilus/backtest/run'))).toBe(false)
+  })
+
   it('does not block on a backend without the preflight endpoint', async () => {
     installFetch({ preflight: { ok: false, status: 404, json: async () => ({}) } })
     const result = await validateWithFreshReplay({ strategyId: 7, runId: 'run_1', sleep: noSleep })

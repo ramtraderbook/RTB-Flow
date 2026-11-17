@@ -308,10 +308,10 @@ def test_promote_fails_closed_on_an_empty_equity_curve():
 
 # ── preflight: know BEFORE the hours-long Replay whether approval is possible ─
 
-def _call_preflight(run_config, strategy=True):
+def _call_preflight(run_config, strategy=True, yaml_content=None):
     storage = MagicMock()
     storage.get_strategy_by_id = AsyncMock(
-        return_value={"id": 42, "run_id": "gen_1", "yaml_content": YAML} if strategy else None
+        return_value={"id": 42, "run_id": "gen_1", "yaml_content": yaml_content or YAML} if strategy else None
     )
     storage.get_run_config_dict = AsyncMock(return_value=run_config)
     _gr.set_generator_components(MagicMock(), storage, ws_manager=None)
@@ -319,6 +319,42 @@ def _call_preflight(run_config, strategy=True):
     app.include_router(_gr.router)
     with TestClient(app) as client:
         return client.get("/api/generator/strategies/42/replay-approval-preflight")
+
+
+UNMAPPED_YAML = """
+name: unmapped_probe
+version: "1.0"
+direction: LONG
+enabled: true
+primary_timeframe: 5m
+required_conditions:
+  - module: general
+    indicator: value_area_state_1D
+    operator: "=="
+    value: ABOVE_VA
+    description: above value area
+  - module: general
+    indicator: volume_5m_percentile
+    operator: ">="
+    value: 25
+    description: volume floor
+stop_loss: {type: fixed_pct, value: 0.5}
+take_profit: {type: rr_ratio, value: 1.5}
+"""
+
+
+def test_preflight_refuses_a_strategy_the_replay_cannot_validate():
+    response = _call_preflight({**WINDOW, **AUTO_FILTERS}, yaml_content=UNMAPPED_YAML)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["reason"] == "replay_cannot_validate"
+    assert body["unsupported_indicators"] == ["value_area_state_1D"]
+
+
+def test_preflight_does_not_block_when_the_strategy_cannot_be_planned():
+    response = _call_preflight({**WINDOW, **AUTO_FILTERS}, yaml_content="not: [a, strategy")
+    assert response.json()["ready"] is True
 
 
 def test_preflight_reports_ready_with_the_filters_that_will_apply():
