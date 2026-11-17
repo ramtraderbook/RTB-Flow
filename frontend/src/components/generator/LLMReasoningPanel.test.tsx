@@ -38,6 +38,20 @@ describe('critic issues', () => {
     expect(container.querySelector('b')).toBeNull()
   })
 
+  it.each([
+    ['verified', 'Findings sobre el YAML guardado (bytes verificados)'],
+    ['mismatch', 'El YAML guardado difiere del inspeccionado: findings sólo diagnósticos'],
+    ['unavailable', 'Binding del YAML no disponible: findings sólo diagnósticos'],
+  ])('shows the %s YAML binding of the critic findings', (status, label) => {
+    render(<LLMReasoningPanel iteration={{ critic_issues: [], critic_yaml_binding: { status } }} />)
+    expect(screen.getByText(label)).toBeInTheDocument()
+  })
+
+  it('omits the binding line for old rows without binding', () => {
+    render(<LLMReasoningPanel iteration={{ critic_issues: [] }} />)
+    expect(screen.queryByText(/findings sólo diagnósticos|bytes verificados/)).not.toBeInTheDocument()
+  })
+
   it('hides the section when the critic did not run', () => {
     render(<LLMReasoningPanel iteration={{}} />)
     expect(screen.queryByText('Crítico causal (no es aprobación)')).not.toBeInTheDocument()

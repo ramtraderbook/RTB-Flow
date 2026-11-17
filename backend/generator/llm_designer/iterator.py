@@ -487,6 +487,20 @@ class StrategyIterator:
             run_id, max_iter, self._cfg.target_passed, self._cfg.max_budget_usd,
         )
 
+        # Refusal is a read-only preflight, before any run finalization.
+        rows = []
+        restored_totals = None
+        if exploration_enabled:
+            from backend.generator.llm_designer.exploration_checkpoint import (
+                TERMINAL_OUTCOMES, restore_progress, restore_streaks, restore_totals,
+            )
+            rows = await self._storage.get_run_iterations(run_id)
+            if any(row.get('outcome') not in TERMINAL_OUTCOMES for row in rows):
+                raise ValueError('Cannot resume exploration with an unfinished iteration')
+            # Totales inválidos (NaN/inf/negativos) rechazan el resume antes de
+            # cualquier finalización: un costo NaN desactivaría el corte de presupuesto.
+            restored_totals = restore_totals(run_id, rows) if rows else None
+
         # ── Guardrail de fechas: abortar antes del primer LLM call ───────────
         # Un rango inválido/inverso causa FAIL_BACKTEST en TODAS las iteraciones,
         # quemando tokens LLM sin posibilidad de producir un PASS.
@@ -504,25 +518,62 @@ class StrategyIterator:
                     )
                     logger.error("[StrategyIterator] %s", _err_range)
                     summary.stop_reason = StopReason.ERROR
-                    try:
-                        await self._storage.mark_run_completed(
-                            run_id=run_id,
-                            final_status="failed",
-                            best_fitness=0.0,
-                            passed_count=0,
-                            failed_count=0,
-                            stop_reason="error",
-                        )
-                    except Exception:
-                        pass
+                    if getattr(self._storage, '_classic_resume_loop_started', None) is None:
+                        try:
+                            await self._storage.mark_run_completed(
+                                run_id=run_id,
+                                final_status="failed",
+                                best_fitness=0.0,
+                                passed_count=0,
+                                failed_count=0,
+                                stop_reason="error",
+                            )
+                        except Exception:
+                            pass
                     raise ValueError(_err_range)
             except ValueError:
                 raise
             except Exception as exc_dates:
                 logger.warning("[StrategyIterator] No se pudo validar rango de fechas: %s", exc_dates)
 
+        # Sólo el hook asignado explícitamente por `auto-run --resume` en esta instancia;
+        # getattr haría aparecer uno falso en storages mockeados y cambiaría la finalización.
+        resume_started = vars(self._storage).get('_classic_resume_loop_started')
+        if not callable(resume_started):
+            resume_started = None
+        loop_entered = False
         try:
-            for iteration in range(1, max_iter + 1):
+            start_iteration = 1
+            if exploration_enabled:
+                # Las filas se deduplican por iteración (el JOIN de estrategias puede repetirlas).
+                iterations_without_exploration_progress, seen_exploration_fingerprints = restore_progress(run_id, rows)
+                no_improvement_count = iterations_without_exploration_progress
+                self._no_improvement_count = no_improvement_count
+                # Las rachas se restauran para que reanudar no otorgue intentos extra.
+                consecutive_failures, consecutive_provider_errors = restore_streaks(run_id, rows)
+                if restored_totals is not None:
+                    start_iteration = restored_totals['iterations'] + 1
+                    summary.total_iterations = restored_totals['iterations']
+                    summary.total_cost_usd = restored_totals['cost_usd']
+                    summary.total_prompt_tokens = restored_totals['tokens_in']
+                    summary.total_completion_tokens = restored_totals['tokens_out']
+                    summary.total_latency_ms = restored_totals['latency_ms']
+                    summary.passed_count = restored_totals['passed']
+                    summary.failed_count = restored_totals['failed']
+                    summary.best_fitness = restored_totals['best_fitness']
+                    summary.best_strategy_name = restored_totals['best_strategy_name']
+                    self._total_cost = summary.total_cost_usd
+                    self._best_fitness = summary.best_fitness
+                    self._passed_count, self._failed_count = summary.passed_count, summary.failed_count
+            if resume_started is not None:
+                resume_started()
+            loop_entered = True
+            for iteration in range(start_iteration, max_iter + 1):
+
+                # Una racha restaurada no concede una llamada extra al provider.
+                if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS:
+                    summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
+                    break
 
                 # ── Check criterios de parada ANTES de la iteración ──────────────
                 stop = await self._check_stop_criteria(
@@ -557,6 +608,19 @@ class StrategyIterator:
                     data_dir=data_dir,
                     output_dir=output_dir,
                 )
+
+                if exploration_enabled:
+                    from backend.generator.llm_designer.exploration_checkpoint import checkpoint
+                    # Fail-soft como el resto de la persistencia: sin checkpoint, un resume
+                    # trata esa iteración como evidencia desconocida (no inventa progreso).
+                    try:
+                        if not await self._storage.save_exploration_checkpoint(
+                                run_id, iteration, checkpoint(run_id, iter_result)):
+                            logger.warning(
+                                "[StrategyIterator] exploration checkpoint matched no final row iter=%d", iteration)
+                    except Exception as exc:
+                        logger.warning(
+                            "[StrategyIterator] exploration checkpoint not persisted iter=%d: %s", iteration, exc)
 
                 # ── Actualizar contadores ──────────────────────────────────────────
                 summary.iterations.append(iter_result)
@@ -683,8 +747,10 @@ class StrategyIterator:
                 )
 
             else:
-                # Loop terminó por max_iterations
-                summary.stop_reason = StopReason.MAX_ITERATIONS
+                # Una racha restaurada en la última iteración conserva su causa.
+                summary.stop_reason = (StopReason.PROVIDER_UNAVAILABLE
+                                       if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS
+                                       else StopReason.MAX_ITERATIONS)
                 summary.total_iterations = max_iter
 
         except Exception as exc:
@@ -692,6 +758,8 @@ class StrategyIterator:
                 "[StrategyIterator] Loop LLM abortado por excepción no manejada en run %s",
                 run_id,
             )
+            if resume_started is not None and not loop_entered:
+                raise
             try:
                 await self._storage.mark_run_completed(
                     run_id=run_id,
@@ -709,13 +777,14 @@ class StrategyIterator:
             raise
         finally:
             # Also flush the last completed iteration on early exit or cancellation.
-            try:
-                await self._storage.update_run_stats(
-                    run_id=run_id, best_fitness=summary.best_fitness,
-                    passed_count=summary.passed_count, failed_count=summary.failed_count,
-                )
-            except Exception as exc:
-                logger.warning("[StrategyIterator] No se pudo finalizar run stats: %s", exc)
+            if resume_started is None or loop_entered:
+                try:
+                    await self._storage.update_run_stats(
+                        run_id=run_id, best_fitness=summary.best_fitness,
+                        passed_count=summary.passed_count, failed_count=summary.failed_count,
+                    )
+                except Exception as exc:
+                    logger.warning("[StrategyIterator] No se pudo finalizar run stats: %s", exc)
 
         summary.elapsed_seconds = time.time() - start_time
 
@@ -1864,6 +1933,11 @@ class StrategyIterator:
         # docs/generator_evals/M6_INVARIANT_MAP.md). Errores bloquean antes del
         # Cribado; warnings/info quedan en el audit. Nunca afirma rentabilidad.
         if getattr(getattr(self._cfg, 'features', None), 'hypothesis_critic_v1', False):
+            # El sizing es run-owned; inspeccionarlo antes del Cribado para ligar
+            # findings al mismo YAML que será evaluado y persistido.
+            yaml_dict = _apply_position_size_override(yaml_dict, self._run)
+            result.yaml_content = yaml.dump(yaml_dict, allow_unicode=True, default_flow_style=False,
+                                            sort_keys=False, width=120)
             if await self._apply_hypothesis_critic(result, yaml_dict, iteration):
                 return result
 
@@ -1946,7 +2020,8 @@ class StrategyIterator:
         # (El gate de indicadores no soportados YA corrió antes del early-return
         # de dry_run — ver bloque 4a-gate arriba — así que acá la estrategia ya
         # tiene indicadores válidos para Cribado.)
-        yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
+        yaml_dict_local_n = (yaml_dict if getattr(getattr(self._cfg, 'features', None), 'hypothesis_critic_v1', False)
+                             else _apply_position_size_override(yaml_dict, self._run))
         evaluated_yaml = yaml.dump(yaml_dict_local_n, allow_unicode=True, default_flow_style=False,
                                    sort_keys=False, width=120)
         try:
@@ -2753,11 +2828,13 @@ class StrategyIterator:
                 pass  # mantener el details_json original
 
         try:
+            persisted_yaml = result.yaml_raw or result.yaml_content or ''
+            result._checkpoint_persisted_yaml = persisted_yaml
             await self._storage.save_rejected_strategy(
                 run_id=self._run.run_id,
                 iteration_number=iteration_number,
                 strategy_name=result.strategy_name or f"iter_{iteration_number}",
-                raw_yaml=result.yaml_raw or result.yaml_content,
+                raw_yaml=persisted_yaml,
                 rejection_layer=rejection_layer,
                 rejection_details=details_json,
                 outcome=result.outcome.value,
@@ -2765,7 +2842,7 @@ class StrategyIterator:
                 latency_ms=result.latency_ms if result.latency_ms else None,
                 tokens_in=result.prompt_tokens if result.prompt_tokens else None,
                 tokens_out=result.completion_tokens if result.completion_tokens else None,
-                audit_blob=self._iteration_audit_blob(result),
+                audit_blob=self._iteration_audit_blob(result, persisted_yaml),
             )
         except Exception as exc:
             logger.warning(
@@ -2944,7 +3021,7 @@ class StrategyIterator:
         writer.append(entry)
 
     @staticmethod
-    def _iteration_audit_blob(result: IterationResult) -> str:
+    def _iteration_audit_blob(result: IterationResult, persisted_yaml: str | None = None) -> str:
         raw = result.audit_blob or ''
         card = getattr(result, '_hypothesis_card', None)
         structured = getattr(result, '_structured_draft_audit', None)
@@ -2969,6 +3046,16 @@ class StrategyIterator:
             audit['structured_draft'] = structured
         if critic is not None:
             audit['critic_issues'] = critic
+            binding = getattr(result, '_critic_yaml_binding', None)
+            if binding is not None:
+                import hashlib
+                stored_text = (result.yaml_content or '') if persisted_yaml is None else persisted_yaml
+                current_hash = hashlib.sha256(stored_text.encode('utf-8')).hexdigest()
+                audit['critic_yaml_binding'] = {
+                    **binding, 'persisted_sha256': current_hash,
+                    'status': ('unavailable' if binding.get('unavailable') else
+                               'verified' if binding['inspected_sha256'] == current_hash else 'mismatch'),
+                }
         if structured is not None:
             def redact(value):
                 if isinstance(value, str):
@@ -3008,9 +3095,22 @@ class StrategyIterator:
             for entries in (by_module or {}).values() for entry in (entries or [])
             if isinstance(entry, dict) and entry.get('name')
         }
+        import hashlib
+        # Inspeccionar exactamente los bytes que se ligan al audit, no otro dict.
+        inspected = result.yaml_content or ''
+        result._critic_yaml_binding = {'schema_version': 1,
+                                      'inspected_sha256': hashlib.sha256(inspected.encode('utf-8')).hexdigest()}
         try:
-            issues = HypothesisCritic().inspect(card, yaml_dict, catalog)
+            inspected_dict = yaml.safe_load(inspected) if inspected else yaml_dict
+            if not inspected:
+                # Los callers históricos del helper pueden aportar sólo un dict.
+                # Conservar el diagnóstico, pero nunca afirmar binding de bytes.
+                result._critic_yaml_binding['unavailable'] = True
+            if not isinstance(inspected_dict, dict) or inspected_dict != yaml_dict:
+                raise ValueError('Critic input does not match YAML bytes')
+            issues = HypothesisCritic().inspect(card, inspected_dict, catalog)
         except Exception as exc:  # crítico no autoritativo: nunca aborta el run
+            result._critic_yaml_binding['unavailable'] = True
             logger.warning('[StrategyIterator] critic unavailable iter=%d: %s', iteration, exc)
             result._critic_issues = [{'code': 'critic_unavailable', 'severity': 'warning',
                                       'evidence': type(exc).__name__, 'suggestion': 'Critic skipped for this iteration.'}]

@@ -175,6 +175,13 @@ function SectionHeader({ title }: { title?: any }) {
 
 const CRITIC_SEVERITY_COLOR: Record<string, string> = { error: '#f87171', warning: '#fbbf24', info: '#9ca3af' }
 
+// Indica si los findings aplican a los bytes YAML guardados; nunca es aprobación.
+const CRITIC_BINDING_LABEL: Record<string, string> = {
+  verified: 'Findings sobre el YAML guardado (bytes verificados)',
+  mismatch: 'El YAML guardado difiere del inspeccionado: findings sólo diagnósticos',
+  unavailable: 'Binding del YAML no disponible: findings sólo diagnósticos',
+}
+
 function CriticIssuesPanel({ issues }: { issues: any[] }) {
   if (issues.length === 0) {
     return <div style={S.empty}>Sin observaciones del crítico</div>
@@ -394,6 +401,11 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
           {Array.isArray(iteration.critic_issues) && (
             <div style={S.section}>
               <SectionHeader title="Crítico causal (no es aprobación)" />
+              {CRITIC_BINDING_LABEL[iteration.critic_yaml_binding?.status] && (
+                <div style={{ fontSize: 11, color: iteration.critic_yaml_binding.status === 'verified' ? '#9ca3af' : '#f59e0b', marginBottom: 4 }}>
+                  {CRITIC_BINDING_LABEL[iteration.critic_yaml_binding.status]}
+                </div>
+              )}
               <CriticIssuesPanel issues={iteration.critic_issues} />
             </div>
           )}

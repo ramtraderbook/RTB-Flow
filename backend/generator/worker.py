@@ -186,8 +186,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
         run_config = LLMRunConfig.from_db_row(row)
 
         # 4. Reconstruir DesignerConfig desde config_json
-        from backend.generator.llm_designer.models import DesignerConfig
-        from backend.generator.features import GeneratorFeatures
+        from backend.generator.designer_config_loader import designer_config_from_payload
         # Defaults set before the try so a corrupt config_json never leaves
         # use_nautilus undefined (would NameError at the run_llm call below).
         # Nautilus is the default engine (mirrors the API/UI default).
@@ -202,33 +201,7 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
                 "config_json ilegible para run %s — usando defaults (use_nautilus=True)", run_id
             )
 
-        try:
-            feature_payload = designer_payload.get('features', {})
-            if not isinstance(feature_payload, dict):
-                raise ValueError('features must be a mapping')
-            features = GeneratorFeatures.from_mapping(feature_payload)
-        except ValueError as exc:
-            logger.warning('Invalid persisted features for run %s; defaults OFF: %s', run_id, exc)
-            features = GeneratorFeatures()
-
-        designer_config = DesignerConfig(
-            provider=designer_payload.get("provider", "anthropic"),
-            model=designer_payload.get("model"),
-            temperature=float(designer_payload.get("temperature", 0.7)),
-            # M-4: reconstruir el override manual de temperatura (antes se ignoraba).
-            temperature_override=bool(designer_payload.get("temperature_override", False)),
-            max_tokens=int(designer_payload.get("max_tokens", 4096)),
-            response_format=designer_payload.get("response_format", "yaml_strategy"),
-            target_passed=int(designer_payload.get("target_passed", 1)),
-            max_budget_usd=float(designer_payload.get("max_budget_usd", 1.0)),
-            max_failures=int(designer_payload.get("max_failures", 12)),
-            patience=int(designer_payload.get("patience", 10)),
-            dry_run=bool(designer_payload.get("dry_run", False)),
-            context_window_budget=float(designer_payload.get("context_window_budget", 0.85)),
-            max_context_turns=int(designer_payload.get("max_context_turns", 20)),
-            features=features,
-            planner_mode=designer_payload.get("planner_mode", "off"),
-        )
+        designer_config = designer_config_from_payload(designer_payload, run_id)
 
         # 5. Construir GeneratorStorage apuntando al mismo DB
         from backend.storage.database import Database

@@ -1526,6 +1526,13 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
               python scripts/llm_generator.py auto-run --run-id $RUN
               python scripts/llm_generator.py auto-run --run-id $RUN --max-budget 2.0 --target-passed 3
               python scripts/llm_generator.py auto-run --run-id $RUN --dry-run
+              python scripts/llm_generator.py auto-run --run-id $RUN --resume
+
+            --resume retoma un run classic terminal con su configuración persistida
+            (proveedor, presupuesto, límites y features). Requiere
+            exploration_progress_v1 persistido ON; ignora los flags de designer de
+            esta línea de comando. Rechaza milestone, runs con request, motor legacy
+            y runs activos.
             """
         ),
     )
@@ -1548,9 +1555,100 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
     p.add_argument("--output-dir", default="results", help="Directorio de resultados (default: results).")
     p.add_argument("--db", default=DB_PATH, help=f"Ruta a la base de datos SQLite (default: {DB_PATH}).")
     p.add_argument("-q", "--quiet", action="store_true", help="Solo imprime el resumen final.")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Retoma un run classic terminal con su configuración persistida (ignora flags de designer).",
+    )
 
 
 # ─── auto-run: handler ────────────────────────────────────────────────────────
+
+
+def _resume_refused(reason: str) -> int:
+    print(f"[ERROR] auto-run --resume: {reason}", file=sys.stderr)
+    return 1
+
+
+async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> int:  # type: ignore[no-untyped-def]
+    """Retoma un run classic con su config persistida, por el mismo motor que el worker."""
+    from backend.generator.designer_config_loader import designer_config_from_payload
+    from backend.generator.engine_policy import is_legacy_engine_requested
+
+    run_id = args.run_id
+    if await storage.get_milestone(run_id) is not None:
+        return _resume_refused('milestone runs are resumed only by the milestone coordinator')
+    detail = await storage.get_run_detail(run_id) or {}
+    if detail.get('request_id'):
+        # Su procedencia inmutable sólo se verifica en el worker de la API.
+        return _resume_refused('request-aware runs cannot be resumed from the CLI')
+    config = await storage.get_run_config_dict(run_id)
+    designer_payload = config.get('designer') if isinstance(config, dict) else None
+    if not isinstance(designer_payload, dict):
+        return _resume_refused('the run has no persisted designer configuration')
+    use_nautilus = bool(config.get('use_nautilus', True))
+    if is_legacy_engine_requested(use_nautilus):
+        return _resume_refused('legacy engine retired (use_nautilus=false)')
+    if run_config.backtest_mode == 'full':
+        # Misma guarda fail-loud que el worker: modo legacy no determinístico.
+        return _resume_refused("backtest_mode='full' RETIRADO (legacy, no determinístico); usar el motor Nautilus")
+    designer_config = designer_config_from_payload(designer_payload, run_id)
+    if not designer_config.features.exploration_progress_v1:
+        return _resume_refused('requires exploration_progress_v1 persisted ON for this run')
+    from backend.generator.llm_designer.exploration_checkpoint import TERMINAL_OUTCOMES, restore_totals
+    from backend.generator.run_recovery import create_lease, remove_dead_lease
+    from uuid import uuid4
+
+    rows = await storage.get_run_iterations(run_id)
+    try:
+        if any(row.get('outcome') not in TERMINAL_OUTCOMES for row in rows):
+            raise ValueError('Cannot resume exploration with an unfinished iteration')
+        if rows:
+            restore_totals(run_id, rows)
+    except ValueError as exc:
+        return _resume_refused(str(exc))
+
+    nonce = uuid4().hex
+    lease = create_lease(storage._db._path, nonce)
+    claimed = False
+    loop_started = False
+
+    def mark_loop_started():
+        nonlocal loop_started
+        loop_started = True
+
+    try:
+        claimed = await storage.claim_classic_resume(run_id, nonce, detail)
+        if not claimed:
+            return _resume_refused('run is active, owned by a worker or not resumable')
+        storage._classic_resume_loop_started = mark_loop_started
+        if not args.quiet:
+            print(f"\n  auto-run --resume  |  run_id: {run_id}  provider: {designer_config.provider}")
+            print(f"  budget: ${designer_config.max_budget_usd:.2f} (configuración persistida)\n")
+        try:
+            from backend.generator.engine import GeneratorEngine
+            from backend.registry_bootstrap import build_backtest_registry
+            registry, _, _ = build_backtest_registry()
+            engine = GeneratorEngine(data_dir=args.data_dir, indicator_registry=registry)
+            summary = await engine.run_llm(run_config, designer_config, storage, output_dir=args.output_dir,
+                                           use_nautilus=use_nautilus, strategy_intent=None)
+            if loop_started:
+                # El loop finaliza sin stop_reason; sin esto quedaría el del run anterior.
+                await storage.record_classic_resume_stop(run_id, nonce, summary.stop_reason.value)
+        except Exception as exc:
+            return _resume_refused(str(exc))
+    finally:
+        if claimed:
+            del storage._classic_resume_loop_started
+            await storage.release_classic_resume(run_id, nonce, None if loop_started else detail)
+            await storage.clear_terminal_worker_lease(run_id, nonce)
+        lease.close()
+        remove_dead_lease(storage._db._path, nonce)
+    print(f"  Stop reason: {summary.stop_reason.value}  iteraciones: {summary.total_iterations}  "
+          f"PASS: {summary.passed_count}  costo: ${summary.total_cost_usd:.4f}")
+    if summary.stop_reason.value == "error":
+        return 1
+    return 0 if summary.passed_count >= 1 else 2
 
 
 async def cmd_auto_run(args: argparse.Namespace) -> int:
@@ -1568,6 +1666,12 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
         if run_config is None:
             print(f"[ERROR] Run ID '{args.run_id}' no encontrado en la base de datos.", file=sys.stderr)
             return 1
+
+        if getattr(args, 'resume', False):
+            try:
+                return await _resume_classic_run(args, storage, run_config)
+            except Exception as exc:
+                return _resume_refused(str(exc))
 
         designer_config = DesignerConfig(
             provider=args.provider,

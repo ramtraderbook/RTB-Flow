@@ -703,6 +703,55 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    async def claim_classic_resume(self, run_id: str, nonce: str, snapshot: dict | None = None) -> bool:
+        """Compare-and-set terminal → in_progress para `auto-run --resume` (exclusivo).
+
+        Sólo runs LLM classic terminales, sin worker de la API asociado y sin milestone.
+        """
+        conn = self._db._conn
+        assert conn is not None
+        now = datetime.now(timezone.utc).isoformat()
+        cur = await conn.execute("""UPDATE generator_runs SET status='in_progress', completed_at=NULL, updated_at=?, worker_nonce=?, worker_handshake=1
+            WHERE run_id=? AND run_type='llm' AND worker_nonce IS NULL
+              AND status IN ('completed','stopped','error','failed','interrupted')
+              AND (? IS NULL OR (status IS ? AND updated_at IS ? AND completed_at IS ?))
+              AND NOT EXISTS (SELECT 1 FROM generator_milestones WHERE run_id=generator_runs.run_id)""",
+            (now, nonce, run_id, snapshot and snapshot.get('status'), snapshot and snapshot.get('status'),
+             snapshot and snapshot.get('updated_at'), snapshot and snapshot.get('completed_at')))
+        await conn.commit()
+        return cur.rowcount == 1
+
+    async def record_classic_resume_stop(self, run_id: str, nonce: str, stop_reason: str) -> bool:
+        """Registra el stop_reason del resume (como el worker), sólo para el owner indicado."""
+        conn = self._db._conn
+        assert conn is not None
+        now = datetime.now(timezone.utc).isoformat()
+        status = 'stopped' if stop_reason in ('stopped', 'error') else 'completed'
+        cur = await conn.execute("""UPDATE generator_runs SET status=?, stop_reason=?, updated_at=?
+            WHERE run_id=? AND run_type='llm' AND worker_nonce=?
+              AND status IN ('completed','stopped','error','failed','interrupted')""",
+            (status, stop_reason, now, run_id, nonce))
+        await conn.commit()
+        return cur.rowcount == 1
+
+    async def release_classic_resume(self, run_id: str, nonce: str, snapshot: dict | None = None) -> bool:
+        """Liberar solamente el owner indicado; restaurar snapshot si no arrancó."""
+        conn = self._db._conn
+        assert conn is not None
+        if snapshot is not None:
+            cur = await conn.execute("""UPDATE generator_runs SET status=?, completed_at=?, updated_at=?,
+                worker_nonce=NULL, worker_handshake=? WHERE run_id=? AND run_type='llm'
+                AND worker_nonce=? AND status='in_progress'""",
+                (snapshot['status'], snapshot['completed_at'], snapshot['updated_at'],
+                 snapshot.get('worker_handshake'), run_id, nonce))
+        else:
+            now = datetime.now(timezone.utc).isoformat()
+            cur = await conn.execute("""UPDATE generator_runs SET status='interrupted', updated_at=?,
+                worker_nonce=NULL, worker_handshake=0 WHERE run_id=? AND run_type='llm'
+                AND worker_nonce=? AND status='in_progress'""", (now, run_id, nonce))
+        await conn.commit()
+        return cur.rowcount == 1
+
     async def resolve_worker_interrupted(self, run_id: str, nonce: str | None, handshake: int | None) -> bool:
         conn = self._db._conn
         now = datetime.now(timezone.utc).isoformat()
@@ -2682,6 +2731,27 @@ class GeneratorStorage:
 
         if commit:
             await conn.commit()
+
+    async def save_exploration_checkpoint(self, run_id: str, iteration: int, checkpoint: dict) -> bool:
+        """Agrega evidencia ligada a una fila final sin reemplazar el resto de su audit.
+
+        Retorna False si ninguna fila final coincide (run, iteración y outcome).
+        """
+        if checkpoint.get('run_id') != run_id or checkpoint.get('iteration') != iteration:
+            raise ValueError('Exploration checkpoint identity mismatch')
+        conn = self._db._conn
+        assert conn is not None
+        # JSON_SET conserva los campos existentes y evita un read/modify/write del audit.
+        cur = await conn.execute(
+            """UPDATE llm_iterations SET llm_audit_json = json_set(
+                CASE WHEN json_valid(llm_audit_json) AND json_type(llm_audit_json) = 'object'
+                     THEN llm_audit_json ELSE json_object('audit_raw', COALESCE(llm_audit_json, '')) END,
+                '$.exploration_checkpoint', json(?))
+               WHERE run_id = ? AND iteration = ? AND outcome = ?""",
+            (json.dumps(checkpoint, ensure_ascii=False), run_id, iteration, checkpoint['outcome']),
+        )
+        await conn.commit()
+        return cur.rowcount > 0
 
     async def get_run_iterations(
         self, run_id: str, only_passed: bool = False

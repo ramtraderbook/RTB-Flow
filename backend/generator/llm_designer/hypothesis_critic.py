@@ -126,6 +126,24 @@ class HypothesisCritic:
         return issues
 
 
+_BINDING_STATUSES = {'verified', 'mismatch', 'unavailable'}
+
+
+def read_critic_yaml_binding(llm_audit_json: str) -> dict | None:
+    """Lee critic_yaml_binding del audit; ausente o malformado → None (desconocido)."""
+    import json
+    try:
+        audit = json.loads(llm_audit_json)
+    except (TypeError, ValueError):
+        return None
+    binding = audit.get('critic_yaml_binding') if isinstance(audit, dict) else None
+    status = binding.get('status') if isinstance(binding, dict) else None
+    # Un status no hasheable (lista/dict) no debe tirar el endpoint completo.
+    if not isinstance(status, str) or status not in _BINDING_STATUSES:
+        return None
+    return binding
+
+
 def read_critic_issues(llm_audit_json: str) -> list[dict] | None:
     """Lee critic_issues del audit; filas viejas o malformadas → None (unknown)."""
     import json
