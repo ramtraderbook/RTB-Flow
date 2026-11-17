@@ -1328,6 +1328,7 @@ class StrategyIterator:
             last_directions=list(self._direction_history),
             **hypothesis_kwargs,
         )
+        history_user_msg = request.messages[-1] if request.messages else None
         structured_adapter = self._structured_adapter()
         if structured_adapter is not None:
             request = self._structured_request(request, structured_adapter)
@@ -1498,6 +1499,10 @@ class StrategyIterator:
             result.error_msg = _trunc_msg
             result.outcome = IterationOutcome.FAIL_PARSE
             result.yaml_raw = response.content[:500] if response.content else ""
+            if structured_adapter is not None:
+                from types import SimpleNamespace
+                self._record_structured_draft(result, response.content, SimpleNamespace(
+                    success=False, structured_failure_class='truncated', structured_draft=None, yaml_raw=''))
             await self._persist_iteration(result, iteration)
             await self._persist_rejected(
                 result=result,
@@ -1511,7 +1516,7 @@ class StrategyIterator:
 
         # Añadir el prompt del usuario al historial
         # (el último mensaje USER del request, que es el nuevo turno)
-        user_msg = request.messages[-1] if request.messages else None
+        user_msg = history_user_msg
         if user_msg:
             self._ctx_manager.add_message(user_msg)
         # Añadir la respuesta del asistente al historial.
@@ -1551,7 +1556,11 @@ class StrategyIterator:
         provider_reasoning = (response.reasoning or "").strip()
         result.llm_reasoning = provider_reasoning or parse_result.reasoning
         result.audit_blob = parse_result.audit_blob or ""
+        if structured_adapter is not None:
+            result.audit_blob = self._safe_draft_audit(result.audit_blob)
         result.yaml_raw = parse_result.yaml_raw
+        if structured_adapter is not None:
+            self._update_final_yaml_hash(result)
 
         # Fix C (light) — snippet del reasoning al log INFO. Source ('provider'
         # = thinking nativo, 'parser' = prose pre-YAML) ayuda a debug.
@@ -1570,12 +1579,12 @@ class StrategyIterator:
             schema_failure = getattr(parse_result, 'structured_failure_class', '') == 'schema_error'
             result.outcome = IterationOutcome.FAIL_VALIDATE if schema_failure else IterationOutcome.FAIL_PARSE
             logger.warning(
-                "[StrategyIterator] FAIL_PARSE iter=%d: %s", iteration, parse_result.error
+                "[StrategyIterator] %s iter=%d: %s", result.outcome.value.upper(), iteration, parse_result.error
             )
             logger.info(
                 "[StrategyIterator][TIMING] iter=%d t_llm_call=%.2fs t_parse=%.2fs "
-                "outcome=FAIL_PARSE total=%.2fs",
-                iteration, t_llm_call, t_parse, time.time() - t0,
+                "outcome=%s total=%.2fs",
+                iteration, t_llm_call, t_parse, result.outcome.value.upper(), time.time() - t0,
             )
             await self._persist_iteration(result, iteration)
             await self._persist_rejected(
@@ -2527,6 +2536,7 @@ class StrategyIterator:
                 history=history,
                 retry_attempt=attempt + 1,
             )
+            retry_history_user = retry_request.messages[-1]
             retry_adapter = self._structured_adapter()
             if retry_adapter is not None:
                 retry_request = self._structured_request(retry_request, retry_adapter)
@@ -2548,7 +2558,7 @@ class StrategyIterator:
                 break
 
             # Actualizar historial con el par retry (user=feedback, assistant=nueva resp)
-            self._ctx_manager.add_message(retry_request.messages[-1])
+            self._ctx_manager.add_message(retry_history_user)
             from backend.llm.base import ResponseFormat as _RF
             retry_content = retry_response.content
             if retry_request.response_format == _RF.YAML_STRATEGY and not retry_content.startswith("---"):
@@ -2585,6 +2595,8 @@ class StrategyIterator:
             result.yaml_content = retry_parse.yaml_content
             result.strategy_name = str(yaml_dict.get("name", result.strategy_name))
             result.yaml_raw = retry_parse.yaml_raw
+            if retry_adapter is not None:
+                self._update_final_yaml_hash(result)
 
             # Bug #4 fix: revalidar sintácticamente después de que el retry parsee.
             # El LLM podría haber corregido errores semánticos pero introducido un
@@ -2622,6 +2634,8 @@ class StrategyIterator:
                 yaml_dict = _prev_yaml_dict
                 result.yaml_content = _prev_yaml_content
                 result.yaml_raw = _prev_yaml_raw
+                if retry_adapter is not None:
+                    self._update_final_yaml_hash(result)
                 result.strategy_name = _prev_strategy_name
                 break
 
@@ -2928,12 +2942,15 @@ class StrategyIterator:
             audit = {'audit_raw': raw}
         if not isinstance(audit, dict):
             audit = {'audit_raw': raw}
+        if structured is not None:
+            audit = json.loads(StrategyIterator._safe_draft_audit(json.dumps(audit, ensure_ascii=False)))
         if card is not None:
             audit['hypothesis_card'] = card
             warnings = getattr(result, '_hypothesis_warnings', [])
             if warnings:
                 audit['hypothesis_warnings'] = warnings
         if structured is not None:
+            StrategyIterator._update_final_yaml_hash(result)
             audit['structured_draft'] = structured
         return json.dumps(audit, ensure_ascii=False)
 
@@ -2965,11 +2982,46 @@ class StrategyIterator:
         messages = list(request.messages)
         if messages:
             last = messages[-1]
-            messages[-1] = replace(last, content=f"{last.content}\n\n{adapter.instructions()}")
-        return replace(request, response_format=_RF.TEXT, messages=messages)
+            content = last.content
+            if 'SEMANTIC VALIDATION FAILED (intento ' in content:
+                content = content.replace('Corrige TODOS estos errores y reemite el YAML.',
+                                          'Corrige TODOS estos errores y reemite el objeto JSON.')
+                content = content.replace('Output ONLY valid YAML, no markdown fences, no explanation outside the YAML.',
+                                          'Output only the JSON object, without markdown or explanation.')
+            messages[-1] = replace(last, content=f"{content}\n\n{adapter.instructions()}")
+        # Preserve all trading rules; this last system paragraph supersedes only output format.
+        system = request.system_prompt + ('\n\nOUTPUT FORMAT OVERRIDE: respond with one JSON object '
+                  'per the schema in the last user message; ignore earlier instructions to emit YAML.')
+        return replace(request, response_format=_RF.TEXT, messages=messages, system_prompt=system)
+
+    @staticmethod
+    def _redact_structured(text: str) -> str:
+        import re
+        return re.sub(r'(?i)\b(?:sk-[a-z0-9_-]+|api[_-]?key["\']?\s*[=:]\s*["\']?[^\s,}"\']+|bearer\s+[a-z0-9._~+/-]+)', '[redacted]', text)
+
+    @classmethod
+    def _safe_draft_audit(cls, raw: str) -> str:
+        try:
+            data = json.loads(raw or '{}')
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        safe = {cls._redact_structured(str(k))[:2048]: cls._redact_structured(
+            json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v)[:2048]
+            for k, v in list(data.items())[:16]}
+        return json.dumps(safe, ensure_ascii=False)
+
+    @staticmethod
+    def _update_final_yaml_hash(result: IterationResult) -> None:
+        import hashlib
+        audit = getattr(result, '_structured_draft_audit', None)
+        if audit is not None:
+            audit['final_yaml_raw_sha256'] = hashlib.sha256((result.yaml_raw or '').encode('utf-8')).hexdigest()
 
     @classmethod
     def _cap_structured_text(cls, text: str) -> str:
+        text = cls._redact_structured(text)
         if len(text) <= cls._STRUCTURED_FIELD_CAP:
             return text
         return text[: cls._STRUCTURED_FIELD_CAP] + '[truncated]'
@@ -2986,17 +3038,28 @@ class StrategyIterator:
         draft = getattr(parse_result, 'structured_draft', None)
         kind = getattr(parse_result, 'structured_failure_class', '')
         audit['raw_response'] = self._cap_structured_text(raw_response or '')
-        audit['draft'] = (self._cap_structured_text(draft.model_dump_json()) if draft is not None else None)
+        if draft is not None:
+            draft_data = draft.model_dump(mode='json')
+            draft_data['audit'] = json.loads(self._safe_draft_audit(json.dumps(draft_data.get('audit') or {}, ensure_ascii=False)))
+            audit['draft'] = self._cap_structured_text(json.dumps(draft_data, ensure_ascii=False))
+        else:
+            audit['draft'] = None
         audit['failure_class'] = kind or None
         audit['yaml_raw_sha256'] = (
             hashlib.sha256(parse_result.yaml_raw.encode('utf-8')).hexdigest()
             if parse_result.success else None
         )
+        audit.setdefault('attempts', []).append({
+            'attempt': (repair_attempts or 0) + 1, 'raw_response': audit['raw_response'],
+            'draft': audit['draft'], 'failure_class': audit['failure_class'],
+            'yaml_raw_sha256': audit['yaml_raw_sha256'],
+        })
         audit['metrics']['parse_success'] = bool(parse_result.success or kind == 'schema_error')
         audit['metrics']['schema_success'] = bool(parse_result.success)
         if repair_attempts is not None:
             audit['metrics']['repair_attempts'] = repair_attempts
         result._structured_draft_audit = audit
+        self._update_final_yaml_hash(result)
 
     async def _persist_iteration(
         self,

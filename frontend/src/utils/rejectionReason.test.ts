@@ -12,6 +12,11 @@ describe('rejectionReason', () => {
       .toBe('Gate Cribado: depth no disponible')
   })
 
+  it('labels typed schema failures', () => {
+    expect(rejectionReason({ outcome: 'fail_validate', rejection_layer: 'schema', rejection_details: { summary: 'draft inválido' } }))
+      .toBe('Schema tipado: draft inválido')
+  })
+
   it('explains the exact Cribado activity rule with observed and required values', () => {
     expect(rejectionReason({ outcome: 'fail_fitness', fitness_json: { screening_evidence: activity } }))
       .toBe('Actividad min_trades: 3 (requerido 5)')

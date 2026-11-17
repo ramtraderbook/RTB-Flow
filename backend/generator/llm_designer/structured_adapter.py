@@ -68,6 +68,11 @@ class GeneratorStructuredAdapter:
             messages = ['.'.join(str(part) for part in item['loc']) + ': ' + item['msg']
                         for item in exc.errors(include_url=False, include_input=False)]
             return StructuredResult(False, 'schema_error', '; '.join(messages))
+        allowed = {entry.get('name') if isinstance(entry, dict) else entry
+                   for entries in self.allowed_catalog.values() for entry in entries}
+        for condition in (*draft.required_conditions, *draft.optional_conditions):
+            if condition.indicator not in allowed:
+                return StructuredResult(False, 'schema_error', f'indicator_not_allowed: {condition.indicator}')
         yaml_dict = draft_to_existing_yaml_dict(draft)
         try:
             validate_round_trip(yaml_dict)

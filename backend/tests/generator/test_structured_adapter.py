@@ -23,9 +23,18 @@ def test_adapter_rejects_loader_normalization():
             'required_conditions': [{'module': 'general', 'indicator': 'x', 'operator': '==', 'value': True, 'description': 'x'}],
             'optional_min_required': 0, 'optional_conditions': [],
             'exit_config': {'stop_loss': {'type': 'fixed_pct', 'value': 0.5}, 'trailing': {'pct': 1.0}, 'trailing_pct': 2.0}}
-    result = GeneratorStructuredAdapter({}).parse(json.dumps(data))
+    result = GeneratorStructuredAdapter({'general': ['x']}).parse(json.dumps(data))
     assert not result.success and result.kind == 'schema_error'
     assert 'normalization changed trailing_pct' in result.error
+
+
+def test_rejects_indicators_outside_allowed_catalog():
+    data = {'name': 'demo', 'direction': 'LONG', 'primary_timeframe': '5m',
+            'required_conditions': [{'module': 'general', 'indicator': 'x', 'operator': '==', 'value': True, 'description': 'x'}],
+            'optional_min_required': 0, 'optional_conditions': [],
+            'exit_config': {'stop_loss': {'type': 'fixed_pct', 'value': 0.5}}}
+    result = GeneratorStructuredAdapter({'general': ['y']}).parse(json.dumps(data))
+    assert (result.kind, result.error) == ('schema_error', 'indicator_not_allowed: x')
 
 
 def test_failure_classification_and_feedback():
@@ -50,6 +59,7 @@ def test_parse_result_bridge():
     data = {'name': 'demo', 'direction': 'LONG', 'primary_timeframe': '5m',
             'required_conditions': [{'module': 'general', 'indicator': 'x', 'operator': '==', 'value': True, 'description': 'x'}],
             'optional_min_required': 0, 'optional_conditions': [], 'exit_config': {'max_hold_seconds': 60, 'stop_loss': {'type': 'fixed_pct', 'value': 0.5}}, 'audit': {'why': 'test'}}
+    adapter.allowed_catalog = {'general': ['x']}
     result = adapter.to_parse_result(json.dumps(data))
     assert result.success and result.yaml_raw == result.yaml_content
     assert result.yaml_content == dump_canonical_yaml(draft_to_existing_yaml_dict(StrategyDraftV1.model_validate(data)))

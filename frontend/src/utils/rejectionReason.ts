@@ -6,7 +6,7 @@
 import { formatNumber } from './format'
 
 const LAYER_LABELS: Record<string, string> = {
-  provider: 'Proveedor', parse: 'Parse', syntactic: 'Validación', archetype: 'Arquetipo',
+  provider: 'Proveedor', parse: 'Parse', schema: 'Schema tipado', syntactic: 'Validación', archetype: 'Arquetipo',
   fire_rate: 'Frecuencia', cribado_gate: 'Gate Cribado', exit_policy: 'Política de salida',
   duplicate: 'Duplicada', same_thesis: 'Misma tesis',
 }

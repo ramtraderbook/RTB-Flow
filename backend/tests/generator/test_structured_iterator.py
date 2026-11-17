@@ -85,13 +85,18 @@ async def test_on_valid_draft_compiles_to_canonical_yaml_in_text_mode(tmp_path):
     iterator, provider, _, _ = setup_iterator(False, 'off', PlannerResult())
     _enable_structured(iterator)
     draft_json, compiled = _valid_draft_json()
+    import json
+    names = [c['indicator'] for group in ('required_conditions', 'optional_conditions') for c in json.loads(draft_json)[group]]
+    iterator._structured_adapter().allowed_catalog = {'general': names}
     provider.generate.return_value.content = '```json\n' + draft_json + '\n```'
     seen = _capture_requests(provider)
     random.seed(1234)
     result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
     request = seen[0]
 
-    assert request.system_prompt == off_request.system_prompt
+    assert request.system_prompt.startswith(off_request.system_prompt)
+    assert 'OUTPUT FORMAT OVERRIDE' in request.system_prompt
+    assert iterator._ctx_manager.history[0].content == off_request.messages[-1].content
     assert request.response_format == ResponseFormat.TEXT
     # Solo el último mensaje USER recibe el contrato; system y el resto intactos.
     assert [m.content for m in request.messages[:-1]] == [m.content for m in off_request.messages[:-1]]
@@ -134,6 +139,62 @@ def test_audit_blob_merges_structured_draft_and_caps_size():
     assert audit['hypothesis'] == 'h'
     raw = audit['structured_draft']['raw_response']
     assert raw.endswith('[truncated]') and len(raw) == 32 * 1024 + len('[truncated]')
+
+
+@pytest.mark.asyncio
+async def test_truncation_has_structured_audit(tmp_path):
+    iterator, provider, _, _ = setup_iterator(False, 'off', PlannerResult())
+    _enable_structured(iterator)
+    provider.generate.return_value.finish_reason = 'length'
+    result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
+    assert result._structured_draft_audit['attempts'][0]['failure_class'] == 'truncated'
+    import hashlib
+    assert result._structured_draft_audit['final_yaml_raw_sha256'] == hashlib.sha256(result.yaml_raw.encode()).hexdigest()
+
+
+def test_retry_feedback_and_audit_are_sanitized():
+    import json
+    import hashlib
+    from backend.generator.llm_designer.models import IterationOutcome, IterationResult
+    iterator, _, _, _ = setup_iterator(False, 'off', PlannerResult())
+    _enable_structured(iterator)
+    retry = iterator._prompt_builder.build_semantic_retry_request([], [], 1)
+    transformed = iterator._structured_request(retry, iterator._structured_adapter())
+    assert 'Output ONLY valid YAML' not in transformed.messages[-1].content
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PARSE, yaml_raw='kept', audit_blob=json.dumps({str(i): 'api_key=abcdef' + 'x' * 3000 for i in range(20)}))
+    from types import SimpleNamespace
+    failed = SimpleNamespace(success=False, structured_failure_class='parse_error', structured_draft=None, yaml_raw='')
+    iterator._record_structured_draft(result, 'Bearer abcdef sk-secretvalue', failed)
+    iterator._record_structured_draft(result, 'bad', failed, repair_attempts=1)
+    blob = json.loads(iterator._iteration_audit_blob(result))
+    assert len(blob['structured_draft']['attempts']) == 2
+    assert blob['structured_draft']['final_yaml_raw_sha256'] == hashlib.sha256(b'kept').hexdigest()
+    assert len([k for k in blob if k != 'structured_draft']) <= 16
+    assert 'abcdef' not in json.dumps(blob) and 'sk-secretvalue' not in json.dumps(blob)
+
+
+@pytest.mark.asyncio
+async def test_failed_semantic_retry_preserves_original_yaml_and_attempts(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    iterator, provider, _, storage = setup_iterator(False, 'off', PlannerResult())
+    _enable_structured(iterator)
+    draft_json, compiled = _valid_draft_json()
+    names = [c['indicator'] for group in ('required_conditions', 'optional_conditions') for c in json.loads(draft_json)[group]]
+    iterator._structured_adapter().allowed_catalog = {'general': names}
+    provider.generate.side_effect = [SimpleNamespace(content=draft_json, reasoning='', latency_ms=1, finish_reason='', usage=provider.generate.return_value.usage),
+                                     SimpleNamespace(content='broken', reasoning='', latency_ms=1, finish_reason='', usage=provider.generate.return_value.usage)]
+    import backend.generator.llm_designer.iterator as module
+    issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
+    monkeypatch.setattr(module, 'validate_strategy_for_archetype', lambda **kwargs: SimpleNamespace(is_valid=False, errors=[issue]))
+    result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
+    audit = result._structured_draft_audit
+    assert result.yaml_raw == compiled
+    assert [a['failure_class'] for a in audit['attempts']] == [None, 'parse_error']
+    assert audit['final_yaml_raw_sha256'] == hashlib.sha256(result.yaml_raw.encode()).hexdigest()
+    assert 'Return only one JSON object matching this schema' not in iterator._ctx_manager.history[-2].content
+    assert storage.save_rejected_strategy.await_count == 1
 
 
 def test_audit_blob_unchanged_when_flag_off():
