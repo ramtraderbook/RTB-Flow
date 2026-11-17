@@ -19,6 +19,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from dataclasses import replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -30,6 +31,7 @@ from backend.generator.nautilus_indicator_gate import (
     build_unsupported_error_message,
 )
 from backend.generator.llm_designer.context_manager import ContextManager
+from backend.generator.llm_designer.exploration_progress import ExplorationProgress
 from backend.generator.llm_designer.exit_policy import (
     apply_exit_policy,
     normalize_exit_policy,
@@ -458,6 +460,9 @@ class StrategyIterator:
         # Contadores de parada
         consecutive_failures = 0
         no_improvement_count = 0
+        iterations_without_exploration_progress = 0
+        seen_exploration_fingerprints: set[str] = set()
+        exploration_enabled = getattr(getattr(self._cfg, "features", None), "exploration_progress_v1", False)
         best_fitness_seen = 0.0
         last_result: IterationResult | None = None
 
@@ -616,8 +621,24 @@ class StrategyIterator:
                     summary.best_fitness = iter_result.fitness_score
                     summary.best_strategy_name = iter_result.strategy_name
 
-                # Paciencia: mejora del fitness (espejo de summary.best_fitness arriba)
-                if iter_result.fitness_score > best_fitness_seen:
+                if exploration_enabled:
+                    # Feedback is flattened by _summarize_metrics_for_feedback; restore
+                    # the evidence envelope only for this non-financial projection.
+                    metrics = iter_result.backtest_metrics
+                    if isinstance(metrics, dict) and "screening_evidence" not in metrics:
+                        metrics = {"screening_evidence": metrics}
+                    progress = ExplorationProgress.from_iteration(
+                        replace(iter_result, backtest_metrics=metrics), seen_exploration_fingerprints,
+                    )
+                    event = progress.progress_event()
+                    if event == "exploration_progress":
+                        iterations_without_exploration_progress = 0
+                        seen_exploration_fingerprints.add(progress.thesis_fingerprint)
+                    elif event in ("same_hypothesis", "rejected"):
+                        iterations_without_exploration_progress += 1
+                    # Unknown, including provider errors, neither resets nor increments.
+                    no_improvement_count = iterations_without_exploration_progress
+                elif iter_result.fitness_score > best_fitness_seen:
                     best_fitness_seen = iter_result.fitness_score
                     no_improvement_count = 0
                 else:
@@ -846,6 +867,11 @@ class StrategyIterator:
         un rango de mercado. Solo detecta estancamiento funcional dentro del run
         (el LLM que repite la misma hipotesis sin explorar).
         """
+        # Cribado forces fitness to 0.0; its legacy fitness stall is misleading.
+        if getattr(getattr(self._cfg, "features", None), "exploration_progress_v1", False):
+            self._active_stall_signal = None
+            return
+
         # Extraer familia del primer required (indicador clave/trigger)
         required = yaml_dict.get("required_conditions") or []
         primary_family: str | None = None
