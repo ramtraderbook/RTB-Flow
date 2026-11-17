@@ -15,6 +15,28 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
+it('hides the research section when the endpoint is disabled', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/research') ? response({}, 404) : response(detail)))
+  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  await screen.findByRole('button', { name: 'Guardar estrategia' })
+  await waitFor(() => expect(screen.queryByText('Registro de investigación')).not.toBeInTheDocument())
+})
+
+it('displays research evidence and clearly labels unverified binding', async () => {
+  const research = { hypothesis_id: 'idea-1', research: { archetype: 'momentum', thesis_fingerprint: 'fingerprint-1' },
+    yaml: { raw_sha256: 'raw-hash', canonical_sha256: 'canonical-hash' },
+    screening: { result_class: 'SCREENING', eligibility: 'candidate' },
+    fresh_replay: { result_class: 'VALIDATED', approval: 'APPROVED', yaml_binding: 'UNVERIFIED' },
+    campaigns: { state: 'NOT_LAUNCHED_BY_GENERATOR' } }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/research') ? response(research) : response(detail)))
+  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  expect(await screen.findByText('Registro de investigación')).toBeInTheDocument()
+  for (const value of ['idea-1', 'momentum', 'fingerprint-1', 'raw-hash', 'canonical-hash', 'SCREENING', 'candidate', 'VALIDATED', 'APPROVED']) expect(screen.getByText(new RegExp(value))).toBeInTheDocument()
+  expect(screen.getByText(/UNVERIFIED.*no verificado/i)).toBeInTheDocument()
+  expect(screen.getByText('No lanzado por el Generador')).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: /manifest/i })).toHaveAttribute('href', '/api/generator/strategies/42/research/export-manifest')
+})
+
 it('loads search risk for the selected candidate', async () => {
   const fetcher = vi.fn(async (url: string) => response(url.endsWith('/search-risk') ? {
     attempts: { iterations: 1, candidates: 1, rejections: {} },

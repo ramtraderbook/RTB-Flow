@@ -1955,6 +1955,32 @@ async def strategy_research(strategy_id: int) -> dict:
     return build_candidate_research_record(row, iteration, config, replay)
 
 
+@router.get("/strategies/{strategy_id}/research/export-manifest")
+async def strategy_research_export_manifest(strategy_id: int) -> dict:
+    """Artefacto descriptivo de transferencia; no es aprobación de Campaigns."""
+    record = await strategy_research(strategy_id)
+    config = await _get_storage().get_run_config_dict(record['generator_run_id'])
+    config = config if isinstance(config, dict) else {}
+    # Only scalar, explicitly named IS/economics fields may leave the Generator.
+    def persisted(key: str, kinds: tuple) -> object:
+        value = config.get(key)
+        return value if isinstance(value, kinds) and not isinstance(value, bool) else 'UNKNOWN'
+
+    return {
+        'schema_version': 1,
+        'artifact_kind': 'generator_transfer_artifact_not_campaign_approval',
+        'strategy_id': strategy_id, 'run_id': record['generator_run_id'],
+        'yaml_raw_sha256': record['yaml']['raw_sha256'],
+        'canonical_sha256': record['yaml']['canonical_sha256'],
+        'yaml_binding': record['fresh_replay']['yaml_binding'],
+        'fresh_replay': {key: record['fresh_replay'][key] for key in ('result_class', 'approval')},
+        'window': {key: persisted(key, (str,)) for key in ('date_from', 'date_to')},
+        'economics': {key: persisted(key, (int, float)) for key in
+                      ('initial_capital', 'leverage', 'taker_fee', 'maker_fee', 'slippage_pct', 'fees_pct', 'maker_fees_pct')},
+        'generated_by': 'generator_llm',
+    }
+
+
 @router.get("/strategies/{strategy_id}/search-risk")
 async def strategy_search_risk(strategy_id: int) -> dict:
     """Resumen descriptivo de evidencia persistida, sin alterar promoción."""

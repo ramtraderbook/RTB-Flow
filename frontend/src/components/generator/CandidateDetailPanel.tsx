@@ -10,6 +10,7 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
   const [detail, setDetail] = useState<any>(null)
   const [error, setError] = useState('')
   const [risk, setRisk] = useState<Parameters<typeof SearchRiskCard>[0]['risk'] | null>(null)
+  const [research, setResearch] = useState<{ id: string; data: any } | null>(null)
   const [saving, setSaving] = useState(false)
   const saveLock = useRef(false)
   const saveStrategy = useGeneratorStore((s) => s.saveStrategy)
@@ -19,7 +20,12 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
     let current = true
     setDetail(null)
     setRisk(null)
+    setResearch(null)
     setError('')
+    fetch(`/api/generator/strategies/${strategyId}/research`)
+      .then((response) => { if (!response.ok) throw new Error('research unavailable'); return response.json() })
+      .then((data) => { if (current && data?.research && data?.yaml && data?.screening && data?.fresh_replay) setResearch({ id: String(strategyId), data }) })
+      .catch(() => { if (current) setResearch(null) })
     fetch(`/api/generator/strategies/${strategyId}/search-risk`)
       .then((response) => { if (!response.ok) throw new Error('risk unavailable'); return response.json() })
       .then((data) => { if (current && data?.attempts && data?.robustness && Array.isArray(data?.sample_warnings)) setRisk(data) })
@@ -53,6 +59,19 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
       {!validIdentity && <div role="alert">Identidad o run de la estrategia no disponible.</div>}
       <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
       {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}
+      {research?.id === String(strategyId) && <section aria-label="Registro de investigación">
+        <h3>Registro de investigación</h3>
+        <div>Hipótesis: {research.data.hypothesis_id ?? 'UNKNOWN'}</div>
+        <div>Arquetipo: {research.data.research.archetype ?? 'UNKNOWN'}</div>
+        <div>Fingerprint: {research.data.research.thesis_fingerprint ?? 'UNKNOWN'}</div>
+        <div>SHA-256 raw: {research.data.yaml.raw_sha256 ?? 'UNKNOWN'}</div>
+        <div>SHA-256 canónico: {research.data.yaml.canonical_sha256 ?? 'UNKNOWN'}</div>
+        <div>Cribado: {research.data.screening.result_class ?? 'UNKNOWN'} · {research.data.screening.eligibility ?? 'unknown'}</div>
+        <div>Replay: {research.data.fresh_replay.result_class ?? 'UNKNOWN'} · {research.data.fresh_replay.approval ?? 'MISSING'}</div>
+        <div>Vínculo YAML: {research.data.fresh_replay.yaml_binding ?? 'UNVERIFIED'}{research.data.fresh_replay.yaml_binding !== 'VERIFIED' ? ' · no verificado' : ''}</div>
+        <div>No lanzado por el Generador</div>
+        <a href={`/api/generator/strategies/${strategyId}/research/export-manifest`} download>Descargar manifest</a>
+      </section>}
       <button type="button" onClick={handleSave} disabled={!validIdentity || rejected || !!replay.phase || saving}>Guardar estrategia</button>
       {rejected && <div>Replay rechazado: no se puede guardar.</div>}
       {showDetails && <>

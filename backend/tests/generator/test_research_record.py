@@ -24,6 +24,7 @@ def test_projection_evidence_and_hashes():
     assert record['yaml']['raw_sha256'] != lf['yaml']['raw_sha256']
     assert record['yaml']['canonical_sha256'] == lf['yaml']['canonical_sha256']
     assert build_candidate_research_record({}, {}, {}, {})['screening']['eligibility'] == 'unknown'
+    assert build_candidate_research_record({'yaml_content': ''}, {}, {}, {})['yaml']['raw_sha256'] == hashlib.sha256(b'').hexdigest()
     for verdict in ('APPROVED', 'REJECTED'):
         facts = {'result_class': 'VALIDATED', 'approval': verdict}
         assert build_candidate_research_record(row, {}, {}, facts)['fresh_replay']['approval'] == verdict
@@ -155,6 +156,45 @@ async def test_verified_milestone_export_is_read_only(tmp_path, monkeypatch):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             result = await client.get('/api/generator/strategies/1/research')
             assert result.json()['fresh_replay']['yaml_binding'] == 'MISMATCH'
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_manifest_projects_persisted_is_economics_and_exact_yaml(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / 'manifest.sqlite')); await db.connect()
+    try:
+        storage = GeneratorStorage(db); await storage.initialize()
+        conn = db._conn
+        config = {'designer': {'features': {'research_record_v1': True}}, 'date_from': '2026-01-01', 'date_to': '2026-01-05', 'initial_capital': 500, 'leverage': 2, 'taker_fee': 0.00055, 'oos_date_from': '2030-01-01', 'api_token': 'do-not-export'}
+        for run, cfg in [('on', config), ('off', {})]:
+            await conn.execute("INSERT INTO generator_runs (run_id,status,mode,config_json,created_at) VALUES (?,'completed','llm',?,'now')", (run, json.dumps(cfg)))
+            await conn.execute("INSERT INTO generator_strategies (run_id,strategy_name,direction,yaml_content,passes_filters,result_class,fitness_json,created_at) VALUES (?,'s','LONG',?,1,'SCREENING',?, 'now')", (run, 'name: s\r\n', json.dumps({'screening_evidence': {'eligible': True}})))
+        await conn.commit(); changes = conn.total_changes
+        monkeypatch.setattr(routes, '_storage', storage)
+        before = set(sys.modules)
+        app = FastAPI(); app.include_router(routes.router)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            manifest = await client.get('/api/generator/strategies/1/research/export-manifest')
+            yaml_response = await client.get('/api/generator/strategies/1/yaml')
+            assert manifest.status_code == 200 and yaml_response.status_code == 200
+            data = manifest.json()
+            assert data['schema_version'] == 1
+            assert data['artifact_kind'] == 'generator_transfer_artifact_not_campaign_approval'
+            assert data['generated_by'] == 'generator_llm'
+            assert data['strategy_id'] == 1 and data['run_id'] == 'on'
+            assert data['yaml_raw_sha256'] == hashlib.sha256(yaml_response.content).hexdigest()
+            assert data['canonical_sha256'] != 'UNKNOWN'
+            assert data['yaml_binding'] == 'UNVERIFIED'
+            assert data['fresh_replay'] == {'result_class': 'UNKNOWN', 'approval': 'MISSING'}
+            assert data['window'] == {'date_from': '2026-01-01', 'date_to': '2026-01-05'}
+            assert data['economics']['initial_capital'] == 500 and data['economics']['taker_fee'] == 0.00055
+            assert '2030-01-01' not in manifest.text and 'do-not-export' not in manifest.text
+            off = await client.get('/api/generator/strategies/2/research/export-manifest')
+            assert (off.status_code, off.content) == (404, b'{"detail":"Not Found"}')
+            assert (await client.get('/api/generator/strategies/999/research/export-manifest')).status_code == 404
+        assert changes == conn.total_changes
+        assert not any(name.startswith('backend_nautilus.campaign') for name in set(sys.modules) - before)
     finally:
         await db.close()
 

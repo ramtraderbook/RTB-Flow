@@ -31,7 +31,7 @@ def build_candidate_research_record(strategy_row: dict, iteration_row: dict,
     card_info = _object(audit.get('hypothesis_card'))
     card = _object(card_info.get('card'))
     text = strategy_row.get('yaml_content')
-    raw = hashlib.sha256(text.encode('utf-8')).hexdigest() if isinstance(text, str) and text else 'UNKNOWN'
+    raw = hashlib.sha256(text.encode('utf-8')).hexdigest() if isinstance(text, str) else 'UNKNOWN'
     try:
         canonical = canonical_yaml_sha256(text) if isinstance(text, str) and text else 'UNKNOWN'
     except (TypeError, ValueError, yaml.YAMLError):
