@@ -24,6 +24,32 @@ class Fake:
         return LLMResponse(content=json.dumps(value), model='fake', provider='fake', usage=LLMUsage.from_counts(2, 3, 0.1))
 
 
+@pytest.mark.asyncio
+async def test_schema_in_prompt_and_field_feedback_on_retry():
+    invalid = payload()
+    del invalid['mechanism']
+    provider = Fake([invalid, payload()])
+    result = await HypothesisPlanner(provider).plan_brief(snapshot(), None, CATALOG, [])
+    assert result.card is not None
+    prompt = provider.requests[0].system_prompt
+    schema = json.loads(prompt.split('JSON Schema: ', 1)[1])
+    assert schema == HypothesisCard.model_json_schema()
+    assert 'mechanism' in schema['required']
+    assert 'mechanism' in provider.requests[1].get_user_text()
+    assert 'Field required' in provider.requests[1].get_user_text()
+
+
+@pytest.mark.asyncio
+async def test_fenced_json_response_is_accepted():
+    class Fenced(Fake):
+        async def generate(self, request):
+            self.requests.append(request)
+            return LLMResponse(content='```json\n' + json.dumps(payload()) + '\n```', model='fake', provider='fake', usage=LLMUsage.from_counts(2, 3, 0.1))
+    provider = Fenced([])
+    result = await HypothesisPlanner(provider).plan_brief(snapshot(), None, CATALOG, [])
+    assert result.card is not None and len(provider.requests) == 1
+
+
 def snapshot(**extra):
     return dict(direction='BOTH', archetypes=['momentum_continuation'], filtered_catalog=CATALOG, **extra)
 
