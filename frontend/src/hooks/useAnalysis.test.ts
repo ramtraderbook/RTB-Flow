@@ -11,6 +11,22 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import useAnalysis from './useAnalysis'
 
+describe('analysis endpoint profile', () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); vi.restoreAllMocks() })
+
+  it.each([['lab', '/api/analysis/status'], ['data', 'http://localhost:8000/api/analysis/status'], ['', 'http://localhost:8000/api/analysis/status']])(
+    'routes %s profile to %s', async (profile, expected) => {
+      vi.stubEnv('VITE_APP_PROFILE', profile)
+      vi.resetModules()
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: false } as Response)
+      const { default: hook } = await import('./useAnalysis')
+      const { unmount } = renderHook(() => hook())
+      expect(fetchMock.mock.calls.map(call => call[0])).toContain(expected)
+      unmount()
+    },
+  )
+})
+
 function deferred() {
   let _resolve: (v: any) => void
   const promise = new Promise((res) => { _resolve = res })

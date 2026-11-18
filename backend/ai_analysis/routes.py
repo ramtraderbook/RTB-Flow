@@ -22,6 +22,15 @@ from backend.ai_analysis.claude_client import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/analysis", tags=["AI Analysis"])
+snapshot_router = APIRouter(prefix="/api/analysis", tags=["AI Analysis"])
+
+class DataInputsUnavailable(HTTPException):
+    """Lab-only failure when the Data market snapshot cannot be obtained."""
+
+    def __init__(self):
+        super().__init__(status_code=503, detail="Data market inputs unavailable",
+                         headers={"Cache-Control": "no-store"})
+
 
 # Referencia al módulo IA (inyectada desde main.py)
 _ai_module: Any = None
@@ -119,6 +128,8 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
             use_memory=use_memory,
         )
         return result
+    except DataInputsUnavailable:
+        raise
     except AnalysisInProgressError as exc:
         logger.warning("AnalysisInProgressError: %s", exc)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -227,7 +238,13 @@ async def reset_analysis() -> dict:
     return {"reset": True, "was_in_progress": was_in_progress}
 
 
+# Reuse the existing handlers while excluding the Data-owned snapshot endpoint.
+lab_router = APIRouter()
+lab_router.routes.extend(router.routes)
+
+
 @router.get("/snapshot")
+@snapshot_router.get("/snapshot")
 async def get_snapshot(include_persistence: bool = False) -> dict:
     """Retorna solo el snapshot de datos del mercado (sin llamar al LLM).
 

@@ -66,6 +66,6 @@ describe('Vite split proxy', () => {
     expect(proxy['/api'].target).toBe('http://127.0.0.1:8000')
     expect(proxy['/api'].bypass({ url: '/api/%64ata//v1/private' })).toBe(false)
     expect(proxy['/api'].bypass({ url: '/api/price' })).toBeUndefined()
-    expect(proxy['/api/analysis']).toBeUndefined()
+    expect(proxy['/api/analysis']).toEqual({ target, changeOrigin: true })
   })
 })

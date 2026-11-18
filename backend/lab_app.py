@@ -1,6 +1,7 @@
 """Aplicación Lab separable, sin iniciar la captura de Data."""
 
 import os
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,12 +11,25 @@ from backend.api.lab_routers import available_lab_routers
 
 def create_lab_app():
     generator_enabled = os.environ.get("RTB_LAB_GENERATOR") == "1"
+    ai_enabled = os.environ.get("RTB_LAB_AI") == "1"
     if generator_enabled:
         from backend.api.lab_generator import generator_lifespan, generator_websocket_router
         from backend.api.generator_routes import router as generator_router
-        app = FastAPI(title="RTB-Flow Lab", lifespan=generator_lifespan)
-    else:
-        app = FastAPI(title="RTB-Flow Lab")
+    if ai_enabled:
+        from backend.api.lab_ai import ai_lifespan, lab_ai_data_port
+        from backend.ai_analysis.routes import lab_router as ai_router
+        lab_ai_data_port()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with AsyncExitStack() as stack:
+            if generator_enabled:
+                await stack.enter_async_context(generator_lifespan(app))
+            if ai_enabled:
+                await stack.enter_async_context(ai_lifespan(app))
+            yield
+
+    app = FastAPI(title="RTB-Flow Lab", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"],
@@ -36,6 +50,8 @@ def create_lab_app():
     if "RTB_LAB_RESEARCH_DATA_PORT" in os.environ:
         from backend.api.lab_research_context import create_lab_research_context_router
         app.include_router(create_lab_research_context_router(os.environ["RTB_LAB_RESEARCH_DATA_PORT"]))
+    if ai_enabled:
+        app.include_router(ai_router)
     if generator_enabled:
         app.include_router(generator_router)
         app.include_router(generator_websocket_router())

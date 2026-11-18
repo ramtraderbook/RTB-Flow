@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback, useRef, type Dispatch, type SetStateAction } from 'react'
-import { API_BASE } from '../config/endpoints'
+import { API_BASE as DATA_API_BASE } from '../config/endpoints'
+
+// Only the Lab profile uses the same-origin proxy; existing profiles remain direct.
+const API_BASE = import.meta.env.VITE_APP_PROFILE === 'lab' ? '' : DATA_API_BASE
 
 // AI Analysis REST payloads are intentionally loosely typed — shape is
 // defined by the backend LLM pipeline and can evolve without a hard contract.

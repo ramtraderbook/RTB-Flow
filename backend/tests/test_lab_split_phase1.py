@@ -54,7 +54,10 @@ def test_external_lab_removes_only_lab_routes_in_same_order():
     baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert not any(map(is_lab, actual))
     assert not any(route[1].startswith('/api/generator') for route in actual)
-    assert actual == [route for route in baseline if not is_lab(route) and not route[1].startswith('/api/generator')]
+    assert [route for route in actual if route[1] == '/api/analysis' or route[1].startswith('/api/analysis/')] == [
+        ['APIRoute', '/api/analysis/snapshot', ['GET']],
+    ]
+    assert actual == [route for route in baseline if not is_lab(route) and not route[1].startswith('/api/generator') and (not route[1].startswith('/api/analysis') or route[1] == '/api/analysis/snapshot')]
 
 
 def test_lab_routes_and_health(monkeypatch):

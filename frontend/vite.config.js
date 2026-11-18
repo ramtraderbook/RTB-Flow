@@ -36,7 +36,7 @@ export default defineConfig(({ mode }) => {
       ...(labTarget ? Object.fromEntries([
         '/api/cache', '/api/nautilus/backtest', '/api/nautilus/live',
         '/api/nautilus/fleet', '/api/robustness', '/api/campaigns',
-        ...(isLab ? ['/api/generator', '/api/research'] : []),
+        ...(isLab ? ['/api/generator', '/api/research', '/api/analysis'] : []),
       ].map(path => [path, { target: labTarget, changeOrigin: true }])) : {}),
       ...(labTarget ? {
         '/ws/nautilus/live': { target: labTarget, ws: true, changeOrigin: true },

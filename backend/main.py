@@ -39,7 +39,7 @@ from backend.recorder.depth_l2_raw_recorder import DepthL2RawRecorder
 from backend.recorder.liquidation_recorder import LiquidationRecorder
 from backend.indicators.depth.wall_persistence import WallPersistenceAnalyzer
 from backend.ai_analysis.module import AIAnalysisModule
-from backend.ai_analysis.routes import router as analysis_router, set_ai_module
+from backend.ai_analysis.routes import router as analysis_router, snapshot_router as analysis_snapshot_router, set_ai_module
 from backend.generator.engine import GeneratorEngine
 from backend.generator.storage import GeneratorStorage
 from backend.api.generator_routes import (
@@ -48,6 +48,7 @@ from backend.api.generator_routes import (
     set_generator_components,
 )
 from backend.api.research_routes import router as research_router, set_research_components, mount_data_research_inputs
+from backend.api.data_ai_inputs import mount_data_ai_inputs
 from backend.api.lab_routers import (
     available_lab_routers,
     warn_if_live_api_unprotected as _warn_if_live_api_unprotected,
@@ -1966,7 +1967,7 @@ app.add_middleware(
 app.add_middleware(DataNetworkAllowlistMiddleware, networks=load_allowed_networks())
 
 app.include_router(routes.router)
-app.include_router(analysis_router)
+app.include_router(analysis_snapshot_router if os.environ.get("RTB_LAB_EXTERNAL") == "1" else analysis_router)
 if os.environ.get("RTB_LAB_EXTERNAL") != "1":
     app.include_router(generator_router)
 lab_routers = available_lab_routers() if os.environ.get("RTB_LAB_EXTERNAL") != "1" else []
@@ -1975,6 +1976,7 @@ if lab_routers:
     app.include_router(lab_routers[0])
 app.include_router(research_router)
 mount_data_research_inputs(app)
+mount_data_ai_inputs(app, state)
 for router in lab_routers[1:]:
     app.include_router(router)
 

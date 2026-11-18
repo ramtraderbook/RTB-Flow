@@ -19,6 +19,7 @@ from backend.ai_analysis.collector import MarketDataCollector
 from backend.ai_analysis.dom_processor import DOMProcessor, compute_noise_band
 from backend.ai_analysis.prompt_builder import AnalysisPromptBuilder
 from backend.ai_analysis.response_parser import AnalysisResponseParser
+from backend.ai_analysis.routes import DataInputsUnavailable
 
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
@@ -396,6 +397,29 @@ class AIAnalysisModule:
             logger.warning("Muros persistentes: fallo del análisis: %s", _e)
             return None
 
+    async def _gather_market_inputs(self) -> tuple[dict, dict, dict | None]:
+        # 1. Recopilar snapshot de indicadores
+        snapshot = self.collector.collect()
+        snapshot["system_uptime_hours"] = self._get_uptime()
+        logger.info(
+            "Snapshot recopilado — %d indicadores, %d gaps",
+            len(snapshot),
+            len(snapshot.get("data_gaps", [])),
+        )
+
+        # 2. Procesar DOM (con pisos de distancia y peso — horizonte swing)
+        dom_analysis = self._process_dom(snapshot)
+
+        # 2.2 Muros persistentes del historial (DepthRecorder 30s/SQLite).
+        # Es la sección PRIMARIA del bloque DOM: un muro que lleva horas o días
+        # en el libro es un nivel estructural; el snapshot live solo dice qué
+        # hay en este instante. Fail-soft: si el recorder no está o la query
+        # falla, el análisis sigue con el snapshot live.
+        persistent_walls = await self._fetch_persistent_walls(
+            snapshot.get("price_last")
+        )
+        return snapshot, dom_analysis, persistent_walls
+
     async def generate_analysis(self, user_context: str = "", model: str | None = None, temperature: float | None = None, use_memory: bool = True) -> dict:
         """Genera el análisis completo llamando al LLM.
 
@@ -425,26 +449,7 @@ class AIAnalysisModule:
             self._last_generated_at = datetime.now(timezone.utc)
             logger.info("Iniciando análisis IA (uptime: %.1fh, token: %d)", self._get_uptime(), my_token)
 
-            # 1. Recopilar snapshot de indicadores
-            snapshot = self.collector.collect()
-            snapshot["system_uptime_hours"] = self._get_uptime()
-            logger.info(
-                "Snapshot recopilado — %d indicadores, %d gaps",
-                len(snapshot),
-                len(snapshot.get("data_gaps", [])),
-            )
-
-            # 2. Procesar DOM (con pisos de distancia y peso — horizonte swing)
-            dom_analysis = self._process_dom(snapshot)
-
-            # 2.2 Muros persistentes del historial (DepthRecorder 30s/SQLite).
-            # Es la sección PRIMARIA del bloque DOM: un muro que lleva horas o días
-            # en el libro es un nivel estructural; el snapshot live solo dice qué
-            # hay en este instante. Fail-soft: si el recorder no está o la query
-            # falla, el análisis sigue con el snapshot live.
-            persistent_walls = await self._fetch_persistent_walls(
-                snapshot.get("price_last")
-            )
+            snapshot, dom_analysis, persistent_walls = await self._gather_market_inputs()
 
             # 2.5 Scorecard: evaluar si el call anterior se cumplió (antes de construir
             # el prompt, para que el modelo pueda autoevaluarse con el veredicto real).
@@ -455,6 +460,8 @@ class AIAnalysisModule:
                         self._evaluate_prev_scorecard(snapshot.get("price_last")),
                         timeout=15.0,
                     )
+                except DataInputsUnavailable:
+                    raise
                 except asyncio.TimeoutError:
                     logger.warning("Scorecard: timeout, se omite el veredicto del call anterior")
                 except Exception as _e:
@@ -960,6 +967,8 @@ class AIAnalysisModule:
                 if highs and lows:
                     period_high = max(highs)
                     period_low = min(lows)
+            except DataInputsUnavailable:
+                raise
             except Exception as _e:
                 logger.warning("Scorecard: fallo al traer klines, degradando a discreto: %s", _e)
 
