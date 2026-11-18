@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import useAnalysis from '../hooks/useAnalysis'
 import { stripSignalEmoji } from '../utils/textFormat'
+import { getAppProfile, getDataUiUrl } from '../config/appProfile'
 
 // ── Vista activa: 'current' | 'history' ──────────────────────────────────────
 const VIEWS = { CURRENT: 'current', HISTORY: 'history' }
@@ -414,14 +415,17 @@ function ExecRow({ label, value, children }: { label: any; value?: any; children
 
 // ── EvidenceBlocks ────────────────────────────────────────────────────────────
 
-function EvidenceChip({ block, onClick }) {
+function EvidenceChip({ block, onClick, lab, dataUiUrl }) {
   const panelId = SECTION_TO_PANEL[block.frontend_section]
   const color = SECTION_COLOR[block.frontend_section] || '#64748b'
-  const isClickable = block.verifiable && panelId
+  const isClickable = Boolean(block.verifiable && panelId && (!lab || dataUiUrl))
+  const Chip: any = lab ? (isClickable ? 'a' : 'span') : 'button'
+  const href = lab && isClickable ? `${dataUiUrl}/#${panelId}` : undefined
 
   return (
-    <button
-      onClick={isClickable ? onClick : undefined}
+    <Chip
+      href={href}
+      onClick={!lab && isClickable ? onClick : undefined}
       title={
         isClickable
           ? `Ir al panel "${block.frontend_section}" en el dashboard`
@@ -480,7 +484,7 @@ function EvidenceChip({ block, onClick }) {
       <span style={{ opacity: 0.85, maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
         {formatEvidenceValue(block.value)}
       </span>
-    </button>
+    </Chip>
   )
 }
 
@@ -507,6 +511,8 @@ function formatEvidenceValue(value) {
 
 function EvidenceBlocks({ blocks, navigate }) {
   const [open, setOpen] = useState(false)
+  const lab = getAppProfile() === 'lab'
+  const dataUiUrl = lab ? getDataUiUrl() : null
 
   // Agrupar por frontend_section
   const grouped: Record<string, any[]> = useMemo(() => {
@@ -566,7 +572,7 @@ function EvidenceBlocks({ blocks, navigate }) {
             <span style={{ color: '#22d3ee' }}>↗ verificable en dashboard</span>
             <span>~ solo via snapshot</span>
             <span>·</span>
-            <span>Click en chip → ir al panel</span>
+            <span>{lab && !dataUiUrl ? 'Configura VITE_DATA_UI_URL para abrir paneles de Trading.' : 'Click en chip → ir al panel'}</span>
           </div>
 
           {/* Chips agrupados por sección */}
@@ -577,6 +583,8 @@ function EvidenceBlocks({ blocks, navigate }) {
                   <EvidenceChip
                     key={`${block.indicator}-${i}`}
                     block={block}
+                    lab={lab}
+                    dataUiUrl={dataUiUrl}
                     onClick={() => handleChipClick(block)}
                   />
                 ))}

@@ -7,6 +7,7 @@ import AlertsMenu from './alerts/AlertsMenu'
 import LayoutPresetSelector from './LayoutPresetSelector'
 import { WorkspaceModeToggleButton, WorkspaceResetButton } from './WorkspaceControls'
 import { pickByPrefix } from '../utils/selectors'
+import { getAppProfile } from '../config/appProfile'
 
 const HEARTBEAT_STALE_TIMEOUT = 60000
 const MARKET_DATA_STALE_TIMEOUT = 90000
@@ -31,6 +32,7 @@ function fmtCountdown(seconds) {
 const HEADER_GENERAL_PREFIXES = ['funding_', 'next_funding_']
 
 export default function Header() {
+  const profile = getAppProfile()
   const price = useStore((s) => s.price)
   const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, HEADER_GENERAL_PREFIXES)))
   const connected = useStore((s) => s.connected)
@@ -100,7 +102,7 @@ export default function Header() {
           <span className="text-sm text-fg-muted">v1.0</span>
         </div>
         <div className="flex items-center" style={{ borderLeft: '1px solid #1e293b', paddingLeft: '12px', gap: '4px' }}>
-          <NavLink
+          {profile !== 'lab' && <NavLink
             to="/"
             end
             style={({ isActive }) => ({
@@ -117,7 +119,8 @@ export default function Header() {
             })}
           >
             TRADING
-          </NavLink>
+          </NavLink>}
+          {profile !== 'data' && <>
           <NavLink
             to="/analysis"
             style={({ isActive }) => ({
@@ -289,6 +292,7 @@ export default function Header() {
           >
             CAMPAIGNS
           </NavLink>
+          </>}
         </div>
       </div>
 

@@ -5,6 +5,7 @@ import useSignalDetector from './hooks/useSignalDetector'
 import useAlertDetector from './hooks/useAlertDetector'
 import useSparklineSampler from './hooks/useSparklineSampler'
 import useGeneratorProgressSync from './hooks/useGeneratorProgressSync'
+import { getAppProfile } from './config/appProfile'
 import Header from './components/Header'
 import Footer from './components/Footer'
 import ToastStack from './components/alerts/ToastStack'
@@ -21,12 +22,17 @@ import SetupProbabilityPage from './pages/SetupProbabilityPage'
 import CampaignPage from './pages/CampaignPage'
 import CampaignReportPage from './pages/CampaignReportPage'
 
+function GeneratorProgressSync() {
+  useGeneratorProgressSync()
+  return null
+}
+
 export default function App() {
   useWebSocket()
   useSignalDetector()
   useAlertDetector()
   useSparklineSampler()
-  useGeneratorProgressSync()
+  const profile = getAppProfile()
   const connected = useStore((s) => s.connected)
 
   return (
@@ -40,6 +46,7 @@ export default function App() {
         transition: 'opacity 0.3s ease',
       }}
     >
+      {profile !== 'data' && <GeneratorProgressSync />}
       <Header />
 
       <main
@@ -51,7 +58,8 @@ export default function App() {
         }}
       >
         <Routes>
-          <Route path="/" element={<TradingPage />} />
+          <Route path="/" element={profile === 'lab' ? <GeneratorPage /> : <TradingPage />} />
+          {profile !== 'data' && <>
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/generator" element={<GeneratorPage />} />
           <Route path="/indicator-cache" element={<IndicatorCachePage />} />
@@ -63,6 +71,7 @@ export default function App() {
           <Route path="/fleet" element={<FleetPage />} />
           <Route path="/campaigns" element={<CampaignPage />} />
           <Route path="/campaigns/:campaignId/candidates/:candidateId/report" element={<CampaignReportPage />} />
+          </>}
         </Routes>
       </main>
 
