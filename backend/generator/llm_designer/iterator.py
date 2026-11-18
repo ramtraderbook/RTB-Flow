@@ -392,6 +392,25 @@ class StrategyIterator:
         # lado y forzar el opuesto como mandato duro (no sugerencia).
         self._direction_history: list[str] = []
 
+    def _validate_strategy(self, yaml_dict: dict, *, retry: bool = False) -> list[str]:
+        """Valida con las fuentes actuales, conservando el fallback de cada etapa."""
+        allowed_modules = list(self._run.indicator_filters.get("modules", ["general", "orderflow"]))
+        registry = getattr(self, "_indicator_registry", None)
+        if registry is not None:
+            if retry:
+                # El retry históricamente resuelve este símbolo al momento de validar.
+                from backend.signals.strategy_validator import validate_strategy_dict_strict as strict
+            else:
+                strict = validate_strategy_dict_strict
+            return strict(yaml_dict, allowed_modules=allowed_modules,
+                          indicator_registry=registry, use_nautilus=self._use_nautilus)
+        catalog = self._get_semantic_catalog()
+        if catalog:
+            return validate_strategy_dict_with_catalog(
+                yaml_dict, allowed_names=set(catalog.keys()), catalog=catalog,
+            )
+        return [] if retry else validate_strategy_dict(yaml_dict)
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -1789,29 +1808,7 @@ class StrategyIterator:
             module_corrections = []
 
         try:
-            allowed_modules: list[str] = list(
-                self._run.indicator_filters.get("modules", ["general", "orderflow"])
-            )
-            if self._indicator_registry is not None:
-                validate_errors = validate_strategy_dict_strict(
-                    yaml_dict,
-                    allowed_modules=allowed_modules,
-                    indicator_registry=self._indicator_registry,
-                    use_nautilus=self._use_nautilus,
-                )
-            else:
-                # Sin registry: validar nombres contra el catálogo semántico
-                catalog = self._get_semantic_catalog()
-                if catalog:
-                    allowed_names: set[str] = set(catalog.keys())
-                    validate_errors = validate_strategy_dict_with_catalog(
-                        yaml_dict,
-                        allowed_names=allowed_names,
-                        catalog=catalog,
-                    )
-                else:
-                    # Sin catálogo disponible: solo validación estructural
-                    validate_errors = validate_strategy_dict(yaml_dict)
+            validate_errors = self._validate_strategy(yaml_dict)
             if validate_errors:
                 # Formatear como lista numerada para que el LLM vea cada error claramente
                 numbered = "\n".join(f"{i+1}. {e}" for i, e in enumerate(validate_errors))
@@ -2747,27 +2744,7 @@ class StrategyIterator:
             # El LLM podría haber corregido errores semánticos pero introducido un
             # indicador inventado que pasa el parse YAML pero viola el registry.
             # Si falla la revalidación sintáctica, revertimos al yaml anterior y salimos.
-            _allowed_modules = list(self._run.indicator_filters.get("modules", ["general", "orderflow"]))
-            _indicator_registry = getattr(self, "_indicator_registry", None)
-            if _indicator_registry is not None:
-                from backend.signals.strategy_validator import validate_strategy_dict_strict as _strict_val
-                _strict_errors = _strict_val(
-                    yaml_dict,
-                    allowed_modules=_allowed_modules,
-                    indicator_registry=_indicator_registry,
-                    use_nautilus=self._use_nautilus,
-                )
-            else:
-                # Sin registry: usar catálogo semántico para revalidar
-                _catalog_local = self._get_semantic_catalog()
-                if _catalog_local:
-                    _strict_errors = validate_strategy_dict_with_catalog(
-                        yaml_dict,
-                        allowed_names=set(_catalog_local.keys()),
-                        catalog=_catalog_local,
-                    )
-                else:
-                    _strict_errors = []
+            _strict_errors = self._validate_strategy(yaml_dict, retry=True)
             if _strict_errors:
                 logger.info(
                     "[StrategyIterator] Semantic retry iter=%d intento=%d: "

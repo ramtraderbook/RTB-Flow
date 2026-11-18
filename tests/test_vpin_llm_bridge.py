@@ -238,62 +238,64 @@ class TestVpinStrictValidatorFallback:
 
 
 class TestBothIteratorCallSitesFixed:
-    """iterator.py tiene DOS call sites de validate_strategy_dict_strict
-    (validación inicial ~L1436 y revalidación en el retry semántico ~L2072).
-    Ambos deben delegar a la MISMA función (fixture arriba) — este test
-    confirma por código fuente que ningún call site tiene un bypass o una
-    copia divergente de la lógica de validación."""
+    """Exercise both stages through the iterator with the real strict validator."""
 
-    def test_iterator_has_exactly_two_strict_validator_call_sites_both_wired(self) -> None:
-        import os
-
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        iterator_path = os.path.join(
-            repo_root, "backend", "generator", "llm_designer", "iterator.py"
-        )
-        with open(iterator_path, encoding="utf-8") as fh:
-            source = fh.read()
-
-        # Ambos call sites terminan invocando la MISMA función
-        # validate_strategy_dict_strict (call site 2 la importa con un alias
-        # local `_strict_val`) — si un futuro cambio agrega un bypass o
-        # hardcodea el fallback distinto en uno de los dos, este test debe
-        # fallar al dejar de encontrar ambos patrones de invocación.
-        call_count = source.count("validate_strategy_dict_strict(") + source.count("_strict_val(")
-        assert call_count >= 2, (
-            f"Se esperaban >=2 call sites de validate_strategy_dict_strict en "
-            f"iterator.py (validación inicial + retry semántico), encontrados: {call_count}"
-        )
-        assert source.count("indicator_registry=") >= 2
-
-    def test_initial_and_retry_validation_produce_same_result_for_vpin(
-        self, registry_without_vpin: IndicatorRegistry
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initial,retry", [
+        ("totally_made_up_indicator_xyz", None),
+        ("vpin_toxicity_active", "totally_made_up_indicator_xyz"),
+        ("vpin_toxicity_active", "vpin_toxicity_active"),
+    ])
+    async def test_initial_and_retry_validation(
+        self, registry_without_vpin, tmp_path, monkeypatch, initial, retry
     ) -> None:
-        """Simula ambos call sites (mismos kwargs que iterator.py L1436-1440 y
-        L2072-2077) directamente contra la función compartida — confirma que
-        ambos aceptan VPIN de forma idéntica."""
-        yaml_dict = _minimal_strategy("vpin_toxicity_active")
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
 
-        # Call site 1 (validación inicial, iterator.py ~L1436)
-        errors_initial = validate_strategy_dict_strict(
-            yaml_dict,
-            allowed_modules=["orderflow", "general"],
-            indicator_registry=registry_without_vpin,
-        )
+        from backend.generator.llm_designer.hypothesis_planner import PlannerResult
+        from backend.tests.generator.test_hypothesis_planner_iterator import setup_iterator
+        import backend.generator.llm_designer.iterator as module
+        import backend.signals.strategy_validator as validator
 
-        # Call site 2 (revalidación tras retry semántico, iterator.py ~L2072)
-        from backend.signals.strategy_validator import validate_strategy_dict_strict as _strict_val
+        iterator, provider, _, storage = setup_iterator(False, 'off', PlannerResult())
+        iterator._indicator_registry = registry_without_vpin
+        iterator._run.indicator_filters['modules'] = ['orderflow', 'general']
+        iterator._use_nautilus = True
+        original = _minimal_strategy(initial)
+        repaired = _minimal_strategy(retry or initial)
+        repaired['name'] = 'retry'
+        def parsed(strategy, label):
+            return SimpleNamespace(success=True, yaml_dict=strategy, yaml_content=label,
+                                   yaml_raw=label + ' raw', reasoning='', audit_blob='')
+        iterator._parser.parse = MagicMock(side_effect=[parsed(original, 'original'),
+                                                        parsed(repaired, 'retry')])
+        iterator._get_semantic_catalog = MagicMock(return_value={'vpin_toxicity_active': {}})
+        monkeypatch.setattr(validator, 'autocorrect_modules_from_catalog', lambda data: ([], []))
+        issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
+        semantic = MagicMock(return_value=SimpleNamespace(is_valid=False, errors=[issue]))
+        monkeypatch.setattr(module, 'validate_strategy_for_archetype', semantic)
 
-        errors_retry = _strict_val(
-            yaml_dict,
-            allowed_modules=["orderflow", "general"],
-            indicator_registry=registry_without_vpin,
-        )
-
-        vpin_errors_initial = [e for e in errors_initial if "vpin_toxicity_active" in e and "no existe" in e]
-        vpin_errors_retry = [e for e in errors_retry if "vpin_toxicity_active" in e and "no existe" in e]
-        assert not vpin_errors_initial
-        assert not vpin_errors_retry
+        result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
+        assert result.outcome.value == 'fail_validate'
+        assert storage.save_rejected_strategy.await_count == 1
+        assert iterator._eval_via_nautilus_subprocess.await_count == 0
+        if retry is None:
+            assert 'totally_made_up_indicator_xyz' in result.error_msg
+            assert 'no existe' in result.error_msg
+            assert provider.generate.await_count == 1
+            assert semantic.call_count == 0
+        elif retry == 'totally_made_up_indicator_xyz':
+            assert provider.generate.await_count == 2
+            assert semantic.call_count == 1
+            assert result.strategy_name == original['name']
+            assert result.yaml_content == 'original'
+            assert result.yaml_raw == 'original raw'
+        else:
+            assert provider.generate.await_count == 2
+            assert semantic.call_count == 2
+            assert result.strategy_name == 'retry'
+            assert result.yaml_content == 'retry'
+            assert result.yaml_raw == 'retry raw'
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
