@@ -47,3 +47,30 @@ it('uses the launched run type for controls after changing the form lane', async
   expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/generator/llm/runs/llm_new/pause')
   expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/generator/llm/runs/llm_new/stop')
 })
+
+it.each([
+  [{ hypothesis_planner_v1: true }, 'embedded', 'separate'],
+  [{ hypothesis_planner_v1: true, structured_strategy_draft_v1: true }, 'embedded', 'embedded'],
+  [{ hypothesis_planner_v1: true, structured_strategy_draft_v1: true }, 'separate', 'separate'],
+])('builds planner_mode only from valid combinations (%o, %s)', (features, mode, expected) => {
+  useGeneratorStore.getState().setLLMConfig({ launch_lane: 'classic', features, planner_mode: mode as 'separate' | 'embedded' })
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).designer.planner_mode).toBe(expected)
+})
+
+it.each([
+  ['openai', { hypothesis_critic_v1: true }, true, 'llm'],
+  ['anthropic', { hypothesis_critic_v1: true }, true, undefined],
+  ['openai', {}, true, undefined],
+  ['openai', { hypothesis_critic_v1: true }, false, undefined],
+])('sends critic_mode=llm only for openai with the critic on (%s)', (provider, features, critic_llm, expected) => {
+  useGeneratorStore.getState().setLLMConfig({ launch_lane: 'classic', provider, features, critic_llm })
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).designer.critic_mode).toBe(expected)
+})
+
+it('never sends planner_mode or critic_mode on the milestone lane', () => {
+  useGeneratorStore.getState().setLLMConfig({ launch_lane: 'milestone', features: { hypothesis_planner_v1: true, hypothesis_critic_v1: true },
+    planner_mode: 'embedded', critic_llm: true, provider: 'openai' })
+  const body = buildLLMRunBody(useGeneratorStore.getState().config)
+  expect(body.designer).not.toHaveProperty('planner_mode')
+  expect(body.designer).not.toHaveProperty('critic_mode')
+})

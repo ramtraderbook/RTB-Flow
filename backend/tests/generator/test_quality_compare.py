@@ -163,3 +163,13 @@ def test_generation_defaults_and_prompt_affecting_settings():
     result = compare(designer_b={**DESIGNER, 'temperature_override': True, 'max_tokens': 2048})
     assert result['generation']['differences'] == ['max_tokens', 'temperature_override']
     assert 'semantic_repair_attempts' not in result['generation']['fields']  # not persisted per run
+
+
+def test_catalog_drift_names_the_dynamic_indicators():
+    a = {'allowed_catalog': {'orderflow': [{'name': n} for n in ('delta', 'cvd', 'zone_live_5m')], 'general': [{'name': 'vwap'}]}}
+    b = {'allowed_catalog': {'orderflow': [{'name': n} for n in ('delta', 'cvd')], 'general': [{'name': 'vwap'}]}}
+    result = compare(run_a={'catalog_snapshot': a}, run_b={'catalog_snapshot': b})
+    assert result['corpus']['comparable'] is False and result['corpus']['differences'] == ['catalog_snapshot']
+    assert result['corpus']['catalog_drift'] == {'orderflow': {'only_a': ['zone_live_5m'], 'only_b': [], 'only_a_count': 1,
+                                                               'only_b_count': 0, 'shared_count': 2}}
+    assert compare()['corpus']['catalog_drift'] == {}

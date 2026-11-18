@@ -2,9 +2,10 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import RunHistory from './RunHistory'
 import { useGeneratorStore } from '../../hooks/useGenerator'
+import { clearCapabilitiesCache } from '../../utils/runCapabilities'
 
 const initial = useGeneratorStore.getState()
-afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
+afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true); clearCapabilitiesCache() })
 
 it('labels LLM history counts as Cribado candidates', () => {
   useGeneratorStore.setState({ runHistory: [{ run_id: 'llm_a', run_type: 'llm', iters_passed: 2, iters_total: 4 }], loadHistory: vi.fn() })
@@ -122,4 +123,23 @@ it.each([
   await waitFor(() => expect(useGeneratorStore.getState().runId).toBe('opaque'))
   expect(useGeneratorStore.getState()).toMatchObject({ runType: 'milestone', status: 'stopped' })
   expect(showToast).toHaveBeenCalledWith(expect.stringMatching(/VALIDATING/), 'info')
+})
+
+it.each([
+  [false, 'llm'],
+  [true, 'milestone'],
+])('uses run capabilities so a classic run is never probed as a milestone (milestone=%s)', async (milestone, expected) => {
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url.endsWith('/capabilities')) return { ok: true, status: 200, json: async () => ({ run_id: 'cap-id', milestone, quality_dashboard: false }) }
+    if (url.includes('/milestones/')) return { ok: true, status: 200, json: async () => ({ state: 'VALIDATED', shortlist: [] }) }
+    return { ok: true, status: 200, json: async () => [] }
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  useGeneratorStore.setState({ ...initial, status: 'idle', runHistory: [{ run_id: 'cap-id', run_type: 'llm' }], loadHistory: vi.fn() }, true)
+  render(<RunHistory />)
+  fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
+  fireEvent.click(screen.getByText('cap-id'))
+  await waitFor(() => expect(useGeneratorStore.getState().runType).toBe(expected))
+  const probed = fetchMock.mock.calls.some(([url]) => String(url).includes('/llm/milestones/'))
+  expect(probed).toBe(milestone)
 })

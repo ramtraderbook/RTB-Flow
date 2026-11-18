@@ -121,3 +121,31 @@ def test_preflight_ignores_a_finished_process_without_clearing_it(monkeypatch):
     body = call_preflight().json()
     assert body['launch']['run_in_progress'] is None
     assert routes._current_run_id == 'llm_done'
+
+
+def _preflight_payload(payload):
+    app = FastAPI()
+    app.include_router(routes.router)
+    routes.set_generator_components(MagicMock(), MagicMock(), ws_manager=None)
+    with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400'), \
+            patch.object(routes, '_milestone_coordinator', MagicMock()), \
+            patch.object(routes, '_get_nautilus_venv_python', return_value='python'), \
+            patch.object(LLMRunConfig, 'validate', return_value=[]), \
+            patch('backend.llm.factory.list_available_providers', return_value=[dict(provider='openai', configured=True)]), \
+            TestClient(app) as client:
+        return client.post('/api/generator/llm/preflight', json=payload).json()['cost']
+
+
+def test_preflight_upper_output_cost_includes_the_llm_critic_call():
+    designer = dict(provider='openai', model='gpt-6.1-terra', max_tokens=1000, max_budget_usd=5)
+    base = {**BODY, 'designer': designer}
+    off = _preflight_payload(base)
+    on = _preflight_payload({**base, 'generator_features': {'hypothesis_critic_v1': True},
+                             'designer': {**designer, 'critic_mode': 'llm'}})
+    assert off['output_only_upper_usd'] == pytest.approx(10 * 1000 * 5 / 1e6)
+    assert on['output_only_upper_usd'] == pytest.approx(10 * 2000 * 5 / 1e6)
+    assert off['note'] == 'Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.'
+    assert 'advisory LLM critic' in on['note']
+    planner = _preflight_payload({**base, 'generator_features': {'hypothesis_planner_v1': True},
+                                  'designer': {**designer, 'planner_mode': 'separate'}})
+    assert 'separate planner' in planner['note'] and planner['output_only_upper_usd'] == off['output_only_upper_usd']

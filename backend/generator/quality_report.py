@@ -181,6 +181,30 @@ def _corpus_value(run: dict, config: dict, field: str):
     return value
 
 
+def _catalog_drift(a, b) -> dict | None:
+    """Qué indicadores difieren entre dos snapshots (el catálogo sale del registry en vivo).
+
+    Los nombres de indicadores no son datos del operador: se muestran tal cual (hasta 20
+    por lado y módulo) para que se vea si la diferencia es sólo deriva de claves dinámicas.
+    """
+    def names(snapshot):
+        catalog = snapshot.get('allowed_catalog') if isinstance(snapshot, dict) else None
+        if not isinstance(catalog, dict):
+            return None
+        return {str(module): {str(e.get('name')) if isinstance(e, dict) else str(e) for e in (entries or [])}
+                for module, entries in catalog.items() if isinstance(entries, list)}
+    na, nb = names(a), names(b)
+    if na is None or nb is None:
+        return None
+    drift = {}
+    for module in sorted(set(na) | set(nb)):
+        sa, sb = na.get(module, set()), nb.get(module, set())
+        if sa != sb:
+            drift[module] = {'only_a': sorted(sa - sb)[:20], 'only_b': sorted(sb - sa)[:20],
+                             'only_a_count': len(sa - sb), 'only_b_count': len(sb - sa), 'shared_count': len(sa & sb)}
+    return drift
+
+
 def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
                          run_b: dict, config_b: dict, report_b: dict) -> dict:
     """Compara dos reportes de calidad declarando si el corpus es el mismo.
@@ -214,6 +238,8 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
         shown = (digest(a), digest(b)) if field in _HASHED_CORPUS else (a, b)
         fields[field] = {'a': shown[0], 'b': shown[1], 'equal': equal}
     comparable = False if differences else ('unknown' if missing else True)
+    catalog_drift = _catalog_drift(_corpus_value(run_a, config_a, 'catalog_snapshot'),
+                                   _corpus_value(run_b, config_b, 'catalog_snapshot'))
 
     def generation(config):
         designer = _object(config.get('designer'))
@@ -229,7 +255,7 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
         'a': {'run_id': run_a.get('run_id'), 'report': report_a},
         'b': {'run_id': run_b.get('run_id'), 'report': report_b},
         'corpus': {'comparable': comparable, 'differences': sorted(differences), 'missing': sorted(missing),
-                   'fields': fields, 'digest_scope': 'this_response'},
+                   'fields': fields, 'digest_scope': 'this_response', 'catalog_drift': catalog_drift},
         'generation': {'differences': sorted(k for k, v in gen_fields.items() if not v['equal']),
                        'fields': gen_fields,
                        # No se persiste versión de plantilla de prompt: desconocida, nunca igual.

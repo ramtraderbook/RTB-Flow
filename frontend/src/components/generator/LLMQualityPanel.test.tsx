@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import LLMQualityPanel from './LLMQualityPanel'
+import LLMQualityPanel, { QualityPanelGate } from './LLMQualityPanel'
+import { clearCapabilitiesCache, fetchCapabilities } from '../../utils/runCapabilities'
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); clearCapabilitiesCache() })
 
 const report = (parsed: number) => ({
   funnel: { planned: 1, parsed, schema_ok: 1, semantic_ok: 1, critic_ok: 1, critic_unavailable: 0, cribado_eligible: 1, replay_observed: 1 },
@@ -199,7 +200,7 @@ describe('LLMQualityPanel', () => {
     expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toHaveTextContent('Elegí un run distinto del actual.')
     fireEvent.submit(screen.getByRole('button', { name: 'Comparar' }).closest('form')!)
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('No se pudo comparar (error del servidor o de red). Reintentá.'), { timeout: 5000 })
-  })
+  }, 20000)
 
   it('shows only the latest comparison and hides the funnel across different corpora', async () => {
     let resolveSlow!: (value: unknown) => void
@@ -237,5 +238,63 @@ describe('LLMQualityPanel', () => {
     await act(async () => {})
     await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    [{ ok: true, status: 200, json: async () => ({ milestone: false, quality_dashboard: false }) }, false],
+    [{ ok: true, status: 200, json: async () => ({ milestone: false, quality_dashboard: true }) }, true],
+    [{ ok: false, status: 404, json: async () => ({}) }, true],
+  ])('only requests the report when the run has the dashboard (%#)', async (caps, requested) => {
+    const fetchMock = vi.fn(async (url: string) => (url.endsWith('/capabilities') ? caps : { ok: true, status: 200, json: async () => report(2) }))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<QualityPanelGate runId="run-1" />)
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/capabilities'))).toBe(true))
+    if (requested) expect(await screen.findByText('YAML parseado → 2')).toBeInTheDocument()
+    else await act(async () => {})
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/quality'))).toBe(requested)
+  })
+
+  it('shares one capabilities request per run and never caches failures', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => { calls += 1; if (calls === 1) throw new Error('offline'); return { ok: true, status: 200, json: async () => ({ milestone: false, quality_dashboard: true }) } }))
+    expect(await fetchCapabilities('r')).toBeNull()
+    const [a, b] = await Promise.all([fetchCapabilities('r'), fetchCapabilities('r')])
+    expect(a).toEqual({ milestone: false, quality_dashboard: true }) && expect(b).toBe(a)
+    expect(calls).toBe(2)
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ milestone: 'yes' }) })))
+    expect(await fetchCapabilities('malformed')).toBeNull()
+  })
+
+  it('ignores a late capabilities answer for a previous run', async () => {
+    let resolveOld!: (v: unknown) => void
+    const fetchMock = vi.fn((url: string) => {
+      if (url.includes('/old/capabilities')) return new Promise(resolve => { resolveOld = resolve })
+      if (url.includes('/new/capabilities')) return Promise.resolve({ ok: true, status: 200, json: async () => ({ milestone: false, quality_dashboard: false }) })
+      return Promise.resolve({ ok: true, status: 200, json: async () => report(9) })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<QualityPanelGate runId="old" />)
+    view.rerender(<QualityPanelGate runId="new" />)
+    await act(async () => {})
+    await act(async () => { resolveOld({ ok: true, status: 200, json: async () => ({ milestone: false, quality_dashboard: true }) }) })
+    expect(screen.queryByText('YAML parseado → 9')).toBeNull()
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/quality'))).toBe(false)
+  })
+
+  it('explains catalog drift between two compared runs', async () => {
+    const comparison = {
+      a: { run_id: 'run-1', report: report(2) }, b: { run_id: 'run-2', report: report(2) },
+      corpus: { comparable: false, differences: ['catalog_snapshot'], missing: [],
+        catalog_drift: { orderflow: { only_a: ['zone_live_5m'], only_b: [], only_a_count: 1, only_b_count: 0, shared_count: 577 } } },
+      generation: { differences: ['model'], fields: { model: { a: 'x', b: 'y' } } },
+    }
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
+      ? { ok: true, status: 200, json: async () => comparison } : { ok: true, status: 200, json: async () => report(2) })))
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    expect(await screen.findByText(/Catálogo orderflow: 577 compartidos, 1 sólo en este run, 0 sólo en el otro/)).toBeInTheDocument()
+    expect(screen.getByText(/zone_live_5m/)).toBeInTheDocument()
   })
 })

@@ -6,7 +6,7 @@ import LLMTopPanel from './LLMTopPanel'
 import LLMIterationsTable from './LLMIterationsTable'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import LLMFunnel from './LLMFunnel'
-import LLMQualityPanel from './LLMQualityPanel'
+import { QualityPanelGate } from './LLMQualityPanel'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
@@ -508,7 +508,7 @@ export default function LLMResultsPanel() {
       )}
 
       {runType !== 'milestone' && <LLMFunnel funnel={funnel} />}
-      {runType !== 'milestone' && <LLMQualityPanel runId={runId} />}
+      {runType !== 'milestone' && <QualityPanelGate runId={runId} />}
 
       <LLMTopPanel topResults={llmTopResults} onSelectIteration={handleSelectIteration} />
 

@@ -2009,6 +2009,26 @@ async def strategy_research_export_manifest(strategy_id: int) -> dict:
     }
 
 
+@router.get("/llm/runs/{run_id}/capabilities")
+async def llm_run_capabilities(run_id: str) -> dict:
+    """Qué vistas tiene un run, para que la UI no pida endpoints que sólo darían 404.
+
+    Solo lectura y aditivo: los endpoints gateados conservan su 404 con el flag OFF.
+    """
+    storage = _get_storage()
+    milestone = await storage.get_milestone(run_id) is not None
+    # Un milestone puede existir sin fila en generator_runs: sigue siendo un milestone.
+    if not milestone and not await storage.get_run_config_dict(run_id) and not await storage.get_run_detail(run_id):
+        raise HTTPException(status_code=404, detail="Not Found")
+    config = await storage.get_run_config_dict(run_id) if not milestone else {}
+    return {
+        'run_id': run_id,
+        'milestone': milestone,
+        'quality_dashboard': _run_feature_enabled(config, 'quality_dashboard_v1'),
+        'research_record': _run_feature_enabled(config, 'research_record_v1'),
+    }
+
+
 @router.get("/llm/runs/{run_id}/quality")
 async def llm_run_quality(run_id: str) -> dict:
     """Reporte de calidad del Generador (M7): solo datos persistidos, sin métricas financieras."""
@@ -2687,15 +2707,27 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
     configured = any(p["provider"] == body.designer.provider and p["configured"]
                      for p in list_available_providers())
     model_available = model is not None and not model.deprecated
+    critic_tokens = (max(64, min(1500, body.designer.max_tokens))
+                     if body.designer.critic_mode == 'llm' else 0)
     cost = {
         "currency": "USD", "max_budget_usd": body.designer.max_budget_usd,
         "total_estimate_available": False,
         "output_only_upper_usd": (
-            body.run_config.max_iterations * body.designer.max_tokens
+            body.run_config.max_iterations * (body.designer.max_tokens + critic_tokens)
             * model.output_price_per_1m / 1_000_000 if model_available else None
         ),
         "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
     }
+    # Modos que agregan llamadas por iteración: el crítico LLM (tope conocido) se suma;
+    # el planner separate se declara porque su tope de salida no es del designer.
+    extra = []
+    if critic_tokens:
+        extra.append("includes the advisory LLM critic call per iteration")
+    if body.designer.planner_mode == 'separate':
+        extra.append("excludes the separate planner call per iteration")
+    if extra:
+        text = "; ".join(extra)
+        cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
     launch_ready = (launch["milestone_configured"] and launch["engine_available"]
                     and launch["run_in_progress"] is None and not launch["config_errors"])

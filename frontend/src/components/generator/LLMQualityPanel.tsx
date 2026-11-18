@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatNumber } from '../../utils/format'
+import { fetchCapabilities } from '../../utils/runCapabilities'
 
 type Stats = { mean: number | null; p50: number | null; p90: number | null }
 type AllAttempts = { attempts?: number; cost_unknown_attempts?: number; total_cost_usd?: number; cost_usd?: Stats; latency_ms?: Stats }
@@ -30,7 +31,8 @@ const stages = [
 type Comparison = {
   a?: { run_id?: string; report?: QualityReport }
   b?: { run_id?: string; report?: QualityReport }
-  corpus?: { comparable?: boolean | 'unknown'; differences?: string[]; missing?: string[] }
+  corpus?: { comparable?: boolean | 'unknown'; differences?: string[]; missing?: string[];
+    catalog_drift?: Record<string, { only_a_count: number; only_b_count: number; shared_count: number; only_a: string[]; only_b: string[] }> | null }
   generation?: { differences?: string[]; fields?: Record<string, { a: unknown; b: unknown }>; prompt_template_version?: string }
 }
 const show = (value: unknown) => {
@@ -94,6 +96,13 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
         <div role="status">
           <div>Comparado con: {show(comparison.b?.run_id ?? current?.target)}</div>
           <div>{verdict(comparison.corpus)}</div>
+          {Object.entries(comparison.corpus?.catalog_drift ?? {}).map(([module, drift]) => (
+            <div key={module}>
+              Catálogo {module}: {formatCount(drift.shared_count)} compartidos, {formatCount(drift.only_a_count)} sólo en este run, {formatCount(drift.only_b_count)} sólo en el otro
+              {(drift.only_a.length > 0 || drift.only_b.length > 0) && <> ({[...drift.only_a, ...drift.only_b].slice(0, 6).join(', ')}{drift.only_a_count + drift.only_b_count > 6 ? '…' : ''})</>}
+              {' '}— el catálogo sale del registry en vivo; claves dinámicas pueden aparecer o desaparecer entre runs.
+            </div>
+          ))}
           {(comparison.generation?.differences ?? []).map(key => <div key={key}>{key}: {show(fields[key]?.a)} → {show(fields[key]?.b)}</div>)}
           {comparison.corpus?.comparable === true
             ? stages.map(([stage, label]) => <div key={stage}>{label}: {formatStage(funnelA[stage])} → {formatStage(funnelB[stage])}</div>)
@@ -109,6 +118,22 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
 function StatsLine({ label, stats, decimals }: { label: string; stats: Stats | undefined; decimals: number }) {
   if (!stats || typeof stats !== 'object') return <div>{label}: {NO_DATA}</div>
   return <div>{label}: media {formatStat(stats.mean, decimals)} · p50 {formatStat(stats.p50, decimals)} · p90 {formatStat(stats.p90, decimals)}</div>
+}
+
+/** Monta el panel sólo si el run lo tiene activado, sin pedir un /quality que daría 404. */
+export function QualityPanelGate({ runId }: { runId: string }) {
+  const [state, setState] = useState<{ runId: string; show: boolean } | null>(null)
+  useEffect(() => {
+    let active = true
+    setState(null)
+    fetchCapabilities(runId).then(caps => {
+      // Sin capabilities (backend viejo) se conserva el comportamiento anterior.
+      if (active) setState({ runId, show: caps === null ? true : caps.quality_dashboard })
+    })
+    return () => { active = false }
+  }, [runId])
+  if (!state || state.runId !== runId || !state.show) return null
+  return <LLMQualityPanel runId={runId} />
 }
 
 export default function LLMQualityPanel({ runId }: { runId: string }) {

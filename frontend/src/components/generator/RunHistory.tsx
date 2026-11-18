@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { fetchCapabilities } from '../../utils/runCapabilities'
 import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 
 const S: Record<string, any> = {
@@ -197,6 +198,11 @@ export default function RunHistory() {
     }
     if (run.run_type === 'llm') {
       try {
+        // Capabilities dice si es milestone sin provocar un 404 para runs clásicos;
+        // si no está disponible (backend viejo, run sin fila) se usa la sonda de siempre.
+        const caps = await fetchCapabilities(run.run_id)
+        if (token !== selection.current || busy()) return
+        if (caps && !caps.milestone) { selectLLMRun(run.run_id); return }
         const res = await fetch(`/api/generator/llm/milestones/${encodeURIComponent(run.run_id)}`)
         if (token !== selection.current || busy()) return
         if (res.status === 404) { selectLLMRun(run.run_id); return }

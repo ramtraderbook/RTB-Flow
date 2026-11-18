@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import ConfigPanel from './ConfigPanel'
 import { DEFAULT_CONFIG, useGeneratorStore } from '../../hooks/useGenerator'
 
@@ -22,5 +22,45 @@ it('exposes classic exploration explicitly with seven initially disabled feature
   expect(screen.queryByText(/unified_cli_v1/)).not.toBeInTheDocument()
   fireEvent.click(screen.getByLabelText('Planificador de hipótesis'))
   expect(screen.getByLabelText('Planificador de hipótesis')).toBeChecked()
-  expect(screen.getByText(/separate/)).toBeInTheDocument()
+  expect(screen.getByText(/Planificador: separate/)).toBeInTheDocument()
+})
+
+it('offers embedded planning and the advisory LLM critic only when they can run', () => {
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByLabelText('Exploración clásica experimental'))
+  fireEvent.click(screen.getByLabelText('Planificador de hipótesis'))
+  const mode = screen.getByLabelText(/Modo del planificador/)
+  expect(screen.getByRole('option', { name: /embedded/ })).toBeDisabled()
+  fireEvent.click(screen.getByLabelText('Borrador estructurado'))
+  expect(screen.getByRole('option', { name: /embedded/ })).not.toBeDisabled()
+  fireEvent.change(mode, { target: { value: 'embedded' } })
+  expect(useGeneratorStore.getState().config.llm.planner_mode).toBe('embedded')
+  expect(screen.getByText(/ficha y estrategia en una sola respuesta/)).toBeInTheDocument()
+  expect(screen.queryByLabelText(/Crítico LLM consultivo/)).not.toBeInTheDocument()
+  fireEvent.click(screen.getByLabelText('Crítico causal'))
+  const critic = screen.getByLabelText(/Crítico LLM consultivo/)
+  expect(critic).not.toBeChecked()
+  fireEvent.click(critic)
+  expect(useGeneratorStore.getState().config.llm.critic_llm).toBe(true)
+  act(() => useGeneratorStore.getState().setLLMConfig({ provider: 'anthropic' }))
+  expect(screen.getByLabelText(/Crítico LLM consultivo/)).toBeDisabled()
+  expect(screen.getByLabelText(/Crítico LLM consultivo/)).not.toBeChecked()
+})
+
+it('clears hidden choices when their dependency is turned off', () => {
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByLabelText('Exploración clásica experimental'))
+  fireEvent.click(screen.getByLabelText('Planificador de hipótesis'))
+  fireEvent.click(screen.getByLabelText('Borrador estructurado'))
+  fireEvent.change(screen.getByLabelText(/Modo del planificador/), { target: { value: 'embedded' } })
+  fireEvent.click(screen.getByLabelText('Borrador estructurado'))
+  expect(useGeneratorStore.getState().config.llm.planner_mode).toBe('separate')
+  fireEvent.click(screen.getByLabelText('Crítico causal'))
+  fireEvent.click(screen.getByLabelText(/Crítico LLM consultivo/))
+  fireEvent.click(screen.getByLabelText('Crítico causal'))
+  expect(useGeneratorStore.getState().config.llm.critic_llm).toBe(false)
+  fireEvent.click(screen.getByLabelText('Crítico causal'))
+  expect(screen.getByLabelText(/Crítico LLM consultivo/)).not.toBeChecked()
 })

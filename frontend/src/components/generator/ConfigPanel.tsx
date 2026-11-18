@@ -454,9 +454,29 @@ function LLMConfigSection() {
             ['quality_dashboard_v1', 'Panel de calidad'],
           ] as const).map(([key, label]) => <label key={key} style={S.checkRow}>
             <input type="checkbox" style={S.checkBox} checked={llm.features?.[key] === true}
-              onChange={(e) => setLLMConfig({ features: { ...llm.features, [key]: e.target.checked } })} /> {label}
+              onChange={(e) => setLLMConfig({
+                features: { ...llm.features, [key]: e.target.checked },
+                // Apagar una dependencia limpia la opción que habilitaba: no se reactiva sola.
+                ...(!e.target.checked && key === 'structured_strategy_draft_v1' ? { planner_mode: 'separate' as const } : {}),
+                ...(!e.target.checked && key === 'hypothesis_critic_v1' ? { critic_llm: false } : {}),
+              })} /> {label}
           </label>)}
-          {llm.features?.hypothesis_planner_v1 && <div style={{ color: '#9ca3af' }}>Planificador: separate (una llamada adicional, incluida en el presupuesto).</div>}
+          {llm.features?.hypothesis_planner_v1 && <div style={{ color: '#9ca3af', marginTop: 4 }}>
+            <label>Modo del planificador{' '}
+              <select style={S.select} aria-describedby="planner-mode-hint" value={llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded' : 'separate'}
+                onChange={(e) => setLLMConfig({ planner_mode: e.target.value as 'separate' | 'embedded' })}>
+                <option value="separate">separate (una llamada adicional)</option>
+                <option value="embedded" disabled={!llm.features?.structured_strategy_draft_v1}>embedded (misma llamada; requiere Borrador estructurado)</option>
+              </select>
+            </label>
+            {!llm.features?.structured_strategy_draft_v1 && <div id="planner-mode-hint">embedded requiere activar «Borrador estructurado».</div>}
+            <div>Planificador: {llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded (ficha y estrategia en una sola respuesta)' : 'separate (una llamada adicional, incluida en el presupuesto)'}.</div>
+          </div>}
+          {llm.features?.hypothesis_critic_v1 && <label style={S.checkRow}>
+            <input type="checkbox" style={S.checkBox} checked={llm.critic_llm === true && llm.provider === 'openai'}
+              disabled={llm.provider !== 'openai'}
+              onChange={(e) => setLLMConfig({ critic_llm: e.target.checked })} /> Crítico LLM consultivo (sólo OpenAI; una llamada más por iteración, nunca bloquea)
+          </label>}
         </div>}
       </fieldset>
       {/* Provider + Model */}
@@ -467,7 +487,9 @@ function LLMConfigSection() {
           <select
             style={S.select}
             value={llm.provider}
-            onChange={(e) => setLLMConfig({ provider: e.target.value, model: null })}
+            onChange={(e) => setLLMConfig({ provider: e.target.value, model: null,
+              // El crítico LLM sólo está verificado con OpenAI: cambiar de proveedor lo apaga.
+              ...(e.target.value !== 'openai' ? { critic_llm: false } : {}) })}
             disabled={llmLoadingProviders}
           >
             {llmLoadingProviders && <option value="">Cargando...</option>}

@@ -157,6 +157,9 @@ export const DEFAULT_CONFIG = {
     // Arquetipos habilitados para round-robin. null = todos los canónicos.
     enabled_archetypes: null as string[] | null,
     dry_run: false,
+    // Carril clásico: modo del planificador y crítico LLM consultivo (sólo OpenAI).
+    planner_mode: 'separate' as 'separate' | 'embedded',
+    critic_llm: false,
   },
 }
 
@@ -196,7 +199,14 @@ export function buildLLMRunBody(config: GeneratorConfig) {
         : null,
     },
     designer: {
-      ...(classic && selected.hypothesis_planner_v1 ? { planner_mode: 'separate' } : {}),
+      // embedded exige el borrador estructurado: la ficha viaja en la misma respuesta tipada.
+      ...(classic && selected.hypothesis_planner_v1
+        ? { planner_mode: llm.planner_mode === 'embedded' && selected.structured_strategy_draft_v1 ? 'embedded' : 'separate' }
+        : {}),
+      // Crítico LLM consultivo: requiere el crítico causal y OpenAI (único proveedor verificado).
+      ...(classic && selected.hypothesis_critic_v1 && llm.critic_llm === true && llm.provider === 'openai'
+        ? { critic_mode: 'llm' }
+        : {}),
       provider: llm.provider,
       model: llm.model || null,
       temperature: llm.temperature,
