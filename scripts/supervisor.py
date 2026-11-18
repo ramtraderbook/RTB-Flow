@@ -2452,6 +2452,8 @@ def _start_uvicorn(
         state["backend_coop_token"] = coop_token
         state["backend_coop_control_dir"] = str(COOP_CONTROL_DIR)
     child_env = os.environ.copy()
+    if state is not None and state.get("split_mode") is True:
+        child_env["RTB_LAB_EXTERNAL"] = "1"
     child_env["RTB_BACKEND_INSTANCE_TOKEN"] = instance_token
     child_env["RTB_BACKEND_STOP_TOKEN"] = coop_token
     # CS-02b: el hijo es el wrapper cooperativo (mismo cwd/app-dir/host/port;
@@ -4413,7 +4415,7 @@ def _stamp_session_boot(state: dict) -> None:
         )
 
 
-def _run_supervisor_loop() -> None:
+def _run_supervisor_loop(split: bool | None = None) -> None:
     """Bucle principal: health check cada 30s, reinicio automático, cooldown."""
     global _stop_flag
 
@@ -4424,6 +4426,8 @@ def _run_supervisor_loop() -> None:
         signal.signal(signal.SIGBREAK, _on_stop_signal)
 
     state = _load_state()
+    if split is not None:
+        state["split_mode"] = split
     # H1/W7: detectar el gap ANTES de sellar un heartbeat nuevo — la secuencia
     # detect→stamp→report vive en _boot_detect_and_stamp (helper testeado; el
     # orden es el invariante crítico: sellar primero mataría la detección).
@@ -4638,6 +4642,9 @@ def _run_supervisor_loop() -> None:
         if _stop_flag:
             logger.info("Iniciando apagado limpio...")
             state = _load_state()
+            if split is not None:
+                # The requested mode is authoritative even if a state write was skipped.
+                state["split_mode"] = split
             if _graceful_shutdown(state):
                 logger.info("Supervisor detenido.")
                 return
@@ -4658,6 +4665,9 @@ def _run_supervisor_loop() -> None:
             continue
 
         state = _load_state()
+        if split is not None:
+            # The requested mode is authoritative even if a state write was skipped.
+            state["split_mode"] = split
 
         # Refresh the ownership heartbeat every cycle, BEFORE any `continue`
         # (fixes E). The cooldown branch below `continue`s early — the heartbeat
@@ -5046,7 +5056,7 @@ def _run_supervisor_loop() -> None:
 
 
 # ── CLI Commands ─────────────────────────────────────────────────────────────
-def cmd_start(daemon: bool) -> None:
+def cmd_start(daemon: bool, split: bool = False) -> None:
     _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     if daemon:
         state = _load_state()
@@ -5071,7 +5081,7 @@ def cmd_start(daemon: bool) -> None:
 
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "start"],
+            [sys.executable, str(Path(__file__).resolve()), "start"] + (["--split"] if split else []),
             creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -5095,6 +5105,7 @@ def cmd_start(daemon: bool) -> None:
         # reused by another process before a WMI lookup. The child records its own
         # PID + creation time in _stamp_session_boot.
         state["started_at"] = _now_iso()
+        state["split_mode"] = split
         # H2 — guard del race F6: si este snapshot stale del padre pisa el
         # init del hijo, que al menos NO resucite el contador de sesión viejo.
         state["session_restart_count"] = 0
@@ -5128,7 +5139,7 @@ def cmd_start(daemon: bool) -> None:
             sys.exit(1)
 
     _setup_logging()
-    _run_supervisor_loop()
+    _run_supervisor_loop(split=split)
 
 
 def _fmt_n(n: int) -> str:
@@ -5150,6 +5161,7 @@ def cmd_status() -> None:
     print(sep)
     print(" RTB-Flow Supervisor — Estado")
     print("─" * 44)
+    print(f" Modo:        {'split' if state.get('split_mode') is True else 'all-in-one'}")
 
     # Supervisor
     sup_pid = state.get("supervisor_pid")
@@ -5805,6 +5817,8 @@ def main() -> None:
         help="Ejecutar en background (proceso desacoplado, Windows)"
     )
 
+    start_p.add_argument("--split", action="store_true", help="Separar rutas Lab del backend Data")
+
     sub.add_parser("status", help="Estado del supervisor, backend, frontend y recorder")
 
     log_p = sub.add_parser("log", help="Ver las últimas N líneas del log")
@@ -5845,7 +5859,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "start":
-        cmd_start(daemon=getattr(args, "daemon", False))
+        cmd_start(daemon=getattr(args, "daemon", False), split=getattr(args, "split", False))
     elif args.command == "status":
         cmd_status()
     elif args.command == "log":

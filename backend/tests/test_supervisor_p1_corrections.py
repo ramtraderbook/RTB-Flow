@@ -178,8 +178,10 @@ def test_stop_cli_exit_and_state(monkeypatch, capsys, failure):
 
 
 @pytest.mark.parametrize("args,handler,kwargs", [
-    (["start"], "cmd_start", {"daemon": False}),
-    (["start", "--daemon"], "cmd_start", {"daemon": True}),
+    # Plain start keeps the all-in-one mode explicitly (split=False clears a saved split flag).
+    (["start"], "cmd_start", {"daemon": False, "split": False}),
+    (["start", "--daemon"], "cmd_start", {"daemon": True, "split": False}),
+    (["start", "--split"], "cmd_start", {"daemon": False, "split": True}),
     (["status"], "cmd_status", {}),
     (["log", "--lines", "3"], "cmd_log", {"lines": 3}),
     (["clear-l2-marker", "--force"], "cmd_clear_l2_marker", {"force": True}),

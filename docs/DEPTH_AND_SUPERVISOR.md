@@ -393,6 +393,16 @@ debe pasar.
 > `LOGS_DIR`/`STATE_PATH` resueltos y emite un WARNING ruidoso si detecta la var seteada.
 
 ### Comandos
+
+Hoy `python scripts/supervisor.py start` inicia all-in-one. El split es opt-in:
+`python scripts/supervisor.py start --split` persiste el modo Data; el watchdog
+lo conserva y un `start` sin `--split` limpia solo el flag guardado. Un
+`RTB_LAB_EXTERNAL=1` heredado sigue aplicando (legacy). El modo guardado no
+describe un backend ya activo ni lo reinicia para aplicar el cambio. Lab se controla independientemente con
+`python scripts/lab_supervisor.py start|stop|status|log` (start admite `--daemon`).
+Perfiles del frontend: `frontend/README.md`. Producción sigue all-in-one hasta
+que el owner autorice el cutover.
+
 ```bash
 python scripts/supervisor.py start              # Foreground (Ctrl+C para apagado limpio)
 python scripts/supervisor.py start --daemon     # Background (Windows — DETACHED_PROCESS)

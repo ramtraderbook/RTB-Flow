@@ -529,7 +529,7 @@ def _clear_foreign_supervisor_ref(probed_pid: int) -> str:
 
 
 # ── Lanzamiento desacoplado ──────────────────────────────────────────────────
-def _spawn_supervisor() -> subprocess.Popen:
+def _spawn_supervisor(split: bool = False) -> subprocess.Popen:
     """Lanza ``supervisor.py start`` DESACOPLADO de este proceso — mismo
     recipe que ``cmd_start --daemon`` (DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP).
     Crítico: un hijo NORMAL de este watchdog moriría con él en cuanto el
@@ -541,7 +541,7 @@ def _spawn_supervisor() -> subprocess.Popen:
     se solapa)."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     return subprocess.Popen(
-        [sys.executable, str(SUPERVISOR_PY), "start"],
+        [sys.executable, str(SUPERVISOR_PY), "start"] + (["--split"] if split else []),
         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -649,7 +649,7 @@ def run_once(dry_run: bool = False) -> str:
             # `start` humano), NO spawnear — sería un segundo supervisor.
             if _clear_foreign_supervisor_ref(tracked_pid) == CLEAR_PID_CHANGED:
                 return decision
-        proc = _spawn_supervisor()
+        proc = _spawn_supervisor(split=True) if is_dict_state and state.get("split_mode") is True else _spawn_supervisor()
         logger.info("supervisor lanzado (PID subprocess=%d) — esperando %ds", proc.pid, POST_SPAWN_WAIT_S)
         time.sleep(POST_SPAWN_WAIT_S)
         reloaded = _load_state()

@@ -5049,7 +5049,7 @@ class TestCmdStartLivenessGate:
         monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
         monkeypatch.setattr("scripts.supervisor.os.getpid", lambda: 999999)
         monkeypatch.setattr("scripts.supervisor._setup_logging", lambda: None)
-        monkeypatch.setattr("scripts.supervisor._run_supervisor_loop", lambda: loop_calls.append("ran"))
+        monkeypatch.setattr("scripts.supervisor._run_supervisor_loop", lambda **kw: loop_calls.append("ran"))
 
         cmd_start(daemon=False)   # must NOT raise SystemExit
 

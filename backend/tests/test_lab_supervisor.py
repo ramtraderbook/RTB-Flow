@@ -1,0 +1,276 @@
+import importlib
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def lab(monkeypatch, tmp_path):
+    monkeypatch.setenv('RTB_LAB_SUPERVISOR_LOGS_DIR', str(tmp_path))
+    monkeypatch.setenv('RTB_LAB_RESEARCH_DATA_PORT', '12345')
+    from scripts import lab_supervisor
+    return importlib.reload(lab_supervisor)
+
+
+def test_launch(lab, monkeypatch):
+    calls = []
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: calls.append((a, kw)) or SimpleNamespace(pid=42))
+    proc = lab.launch_child()
+    args, kw = calls[0]
+    assert proc.pid == 42
+    assert args[0] == [sys.executable, '-m', 'backend.lab_app']
+    assert kw['cwd'] == lab.ROOT
+    assert kw['env']['RTB_LAB_PORT'] == '8001'
+    assert kw['env']['RTB_LAB_RESEARCH_DATA_PORT'] == '12345'
+
+
+def test_venv_launcher(lab, monkeypatch):
+    monkeypatch.setattr(lab, 'WINDOWS', True)
+    monkeypatch.setattr(lab.sys, 'prefix', 'venv')
+    monkeypatch.setattr(lab.sys, 'base_prefix', 'base')
+    monkeypatch.setattr(lab.sys, '_base_executable', 'base-python', raising=False)
+    executable, env = lab.child_environment()
+    assert executable == 'base-python'
+    assert env['__PYVENV_LAUNCHER__'] == sys.executable
+
+
+def test_restart_backoff_and_cooldown(lab, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(lab.time, 'sleep', sleeps.append)
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: 100)
+    history = []
+    for count in range(1, lab.COOLDOWN_RESTARTS + 1):
+        lab.restart_delay(count, history)
+    assert sleeps[:2] == [lab.BACKOFF_BASE, lab.BACKOFF_BASE * 2]
+    assert sleeps[-1] == lab.COOLDOWN_SECONDS
+    assert history == []
+
+
+def test_exit_causes_restart(lab, monkeypatch):
+    launched = []
+    monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'save_state', lambda state: None)
+    monkeypatch.setattr(lab, 'restart_delay', lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        lab.supervise()
+    assert launched == [1]
+
+
+@pytest.mark.parametrize('command,expected', [('other process', 1), ('python -m backend.lab_app', 0), (None, 1)])
+def test_stop_identity(lab, monkeypatch, capsys, command, expected):
+    lab.save_state({'pid': 42, 'pid_created': 123, 'supervisor_pid': None, 'restart_count': 0})
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123 if pid == 42 else None)
+    killed = []
+    monkeypatch.setattr(lab, 'process_command', lambda pid: command)
+    monkeypatch.setattr(lab, 'terminate_pid', lambda pid, created=None: killed.append(pid))
+    assert lab.stop() == expected
+    assert killed == ([42] if expected == 0 else [])
+    assert capsys.readouterr().out
+
+
+def test_status(lab, monkeypatch, capsys):
+    lab.save_state({'pid': 42, 'pid_created': 123, 'restart_count': 3})
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
+    monkeypatch.setattr(lab, 'healthy', lambda: True)
+    lab.status()
+    out = capsys.readouterr().out
+    assert all(part in out for part in ('42', 'True', '3'))
+
+
+def test_stop_during_restart_delay_wins(lab, monkeypatch):
+    launched = []
+    monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
+    monkeypatch.setattr(lab, 'terminate_pid', lambda pid, created=None: None)
+    original_save = lab.save_state
+    def racing_save(state):
+        if state.get('restart_count') == 1:
+            assert lab.stop() == 0
+        original_save(state)
+    monkeypatch.setattr(lab, 'save_state', racing_save)
+    monkeypatch.setattr(lab, 'restart_delay', lambda *args: None)
+    lab.supervise()
+    assert launched == [1]
+    assert lab.load_state().get('stopped') is True
+
+
+@pytest.mark.parametrize('field,command', [('pid', 'python -m backend.lab_app'), ('supervisor_pid', 'python scripts/lab_supervisor.py start')])
+def test_duplicate_start_refused(lab, monkeypatch, capsys, field, command):
+    lab.save_state({field: 42, 'pid_created' if field == 'pid' else 'supervisor_created': 123})
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
+    monkeypatch.setattr(lab, 'process_command', lambda pid: command)
+    monkeypatch.setattr(lab, 'supervise', lambda: pytest.fail('duplicate launched'))
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 1
+    assert capsys.readouterr().out
+
+
+def test_stop_during_backoff_when_child_is_dead(lab, monkeypatch):
+    launched = []
+    monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python lab_supervisor.py start' if pid == lab.os.getpid() else None)
+    monkeypatch.setattr(lab, 'pid_alive', lambda pid: pid == lab.os.getpid())
+    monkeypatch.setattr(lab, 'terminate_pid', lambda pid, created=None: pytest.fail('dead child signalled'))
+    def stop_once(*args):
+        assert lab.stop() == 0
+    monkeypatch.setattr(lab, 'restart_delay', stop_once)
+    lab.supervise()
+    assert launched == [1]
+    assert lab.load_state()['stopped'] is True
+
+
+def test_health_failure_restarts_child(lab, monkeypatch):
+    events = []
+    child = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: events.append('terminate'), wait=lambda timeout: events.append(('wait', timeout)))
+    monkeypatch.setattr(lab, 'launch_child', lambda: child)
+    monkeypatch.setattr(lab.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(lab, 'healthy', lambda: False)
+    monkeypatch.setattr(lab, 'restart_delay', lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        lab.supervise()
+    assert events == ['terminate', ('wait', 10)]
+    assert lab.load_state()['restart_count'] == 1
+
+
+def test_daemon_launch_arguments(lab, monkeypatch):
+    calls = []
+    monkeypatch.setattr(lab, 'WINDOWS', False)
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start', '--daemon'])
+    assert lab.main() == 0
+    args, kwargs = calls[0]
+    assert args[0] == [sys.executable, str(lab.Path(lab.__file__).resolve()), 'start']
+    assert kwargs == {'cwd': lab.ROOT, 'stdin': lab.subprocess.DEVNULL, 'stdout': lab.subprocess.DEVNULL, 'stderr': lab.subprocess.DEVNULL, 'start_new_session': True}
+
+
+def test_start_refuses_held_lock(lab, monkeypatch, capsys):
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: None, raising=False)
+    monkeypatch.setattr(lab, 'supervise', lambda: pytest.fail('launched'))
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 1
+    assert capsys.readouterr().out
+
+
+def test_stop_during_launch_waits_and_kills_on_timeout(lab, monkeypatch):
+    events = []
+    def wait(timeout):
+        events.append(('wait', timeout))
+        if len(events) == 2:
+            raise lab.subprocess.TimeoutExpired('child', timeout)
+    child = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: events.append('terminate'), kill=lambda: events.append('kill'), wait=wait)
+    def launch():
+        state = lab.load_state()
+        lab.STOP.write_text(lab.json.dumps({'session': state['session']}), encoding='utf-8')
+        return child
+    monkeypatch.setattr(lab, 'launch_child', launch)
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123, raising=False)
+    lab.supervise()
+    assert events == ['terminate', ('wait', 10), 'kill', ('wait', 10)]
+
+
+@pytest.mark.parametrize('actual', [None, 456])
+def test_stop_rejects_missing_or_changed_creation_time(lab, monkeypatch, actual):
+    lab.save_state({'pid': 42, 'pid_created': 123})
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: actual, raising=False)
+    monkeypatch.setattr(lab, 'terminate_pid', lambda pid, created=None: pytest.fail('wrong process killed'))
+    assert lab.stop() == 1
+    assert not lab.STOP.exists()
+
+
+@pytest.mark.parametrize('port', ['8000', '08000', '0', '65536', '-1', '1.2', 'abc', ' 8001'])
+def test_start_rejects_invalid_port(lab, monkeypatch, capsys, port):
+    monkeypatch.setenv('RTB_LAB_PORT', port)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    monkeypatch.setattr(lab, 'supervise', lambda: pytest.fail('started'))
+    assert lab.main() == 2
+    assert 'RTB_LAB_PORT' in capsys.readouterr().err
+
+
+def test_health_no_redirect(lab, monkeypatch):
+    calls = []
+    monkeypatch.setenv('RTB_LAB_PORT', '8001')
+    sessions = []
+
+    class FakeSession:
+        trust_env = True
+
+        def __enter__(self):
+            sessions.append(self)
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, *a, **kw):
+            calls.append((a, kw, self.trust_env))
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(lab.requests, 'Session', FakeSession)
+    assert lab.healthy()
+    assert calls == [(('http://127.0.0.1:8001/api/lab/health',), {'timeout': 5, 'allow_redirects': False}, False)]
+
+
+def test_status_does_not_probe_stale_identity(lab, monkeypatch, capsys):
+    lab.save_state({'pid': 42, 'pid_created': 123})
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 456)
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
+    monkeypatch.setattr(lab, 'healthy', lambda: pytest.fail('stale identity probed'))
+    lab.status()
+    assert 'alive: False' in capsys.readouterr().out
+
+
+def test_health_cannot_target_data_port(lab, monkeypatch):
+    monkeypatch.setenv("RTB_LAB_PORT", "8000")
+    urls = []
+
+    def fake_send(adapter, request, **kwargs):
+        urls.append(request.url)
+        raise lab.requests.ConnectionError("test transport")
+
+    monkeypatch.setattr(lab.requests.adapters.HTTPAdapter, "send", fake_send)
+    assert not lab.healthy()
+    assert all(not url.startswith("http://127.0.0.1:8000/") for url in urls)
+
+
+def test_stop_rejects_data_with_lab_text_in_app_dir(lab, monkeypatch):
+    lab.save_state({"pid": 42, "pid_created": 123})
+    monkeypatch.setattr(lab, "process_creation_time",
+                        lambda pid: 123 if pid == 42 else None)
+    monkeypatch.setattr(
+        lab, "process_command",
+        lambda pid: ("python -m uvicorn backend.main:app "
+                     "--app-dir /fixture/backend.lab_app --port 8000")
+        if pid == 42 else None,
+    )
+    monkeypatch.setattr(lab, "terminate_pid",
+                        lambda pid, created=None: pytest.fail("Data PID signalled"))
+    assert lab.stop() == 1
+    assert not lab.STOP.exists()
+
+
+def test_no_data_targets(lab):
+    source = lab.Path(lab.__file__).read_text(encoding='utf-8')
+    import inspect
+    assert 'backend.main' not in inspect.getsource(lab.launch_child)
+    import re
+    assert not re.search(r'(?<![\da-fA-F])8000(?![\da-fA-F])', source)
+
+
+def test_terminate_refuses_when_handle_identity_changed(lab, monkeypatch):
+    """A recycled PID (e.g. Data) has another creation time: never signal it."""
+    if lab.WINDOWS:
+        import os
+        own = lab.process_creation_time(os.getpid())
+        with pytest.raises(OSError):
+            lab.terminate_pid(os.getpid(), (own or 0) + 1)
+    else:
+        monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 1)
+        monkeypatch.setattr(lab.os, 'pidfd_open', lambda pid: 99, raising=False)
+        monkeypatch.setattr(lab.os, 'close', lambda fd: None)
+        monkeypatch.setattr(lab.signal, 'pidfd_send_signal', lambda *a: pytest.fail('signalled'), raising=False)
+        with pytest.raises(OSError):
+            lab.terminate_pid(42, 2)

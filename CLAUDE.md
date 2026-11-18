@@ -507,7 +507,13 @@ Para indicadores con sufijo `_{tf}` (ej: trapped, delta_accum), usar `indicator:
 ## Comandos Útiles
 
 ```bash
-# Supervisor 24/7
+# Supervisor 24/7 — hoy all-in-one; producción sigue así hasta autorización del owner
+# Split opt-in: watchdog conserva el modo guardado; start sin --split solo limpia ese flag.
+# RTB_LAB_EXTERNAL=1 heredado sigue aplicando; el modo guardado no describe el backend activo.
+# Un backend ya activo NO se reinicia para aplicar el modo.
+python scripts/supervisor.py start --split      # Data (opt-in)
+python scripts/lab_supervisor.py start          # Lab independiente (stop|status|log)
+# Perfiles del frontend: frontend/README.md
 python scripts/supervisor.py start              # foreground
 python scripts/supervisor.py start --daemon     # background (Windows)
 python scripts/supervisor.py status
