@@ -28,6 +28,13 @@ RTB_SYNTHETIC_REHEARSAL=1 python -B -m pytest -p no:cacheprovider backend/tests/
 
 El ensayo pasó en un archivo aislado de fuentes con Python base (`job-13`) y con el entorno virtual Nautilus de Windows (`job-14`). Sin el opt-in, la prueba se omite (`job-12`). La prueba sintética no establece continuidad con el navegador TRADING, Binance, el backend Data real, el acceso privado, los consumidores externos ni la paridad de libros. T7 sigue abierto.
 
+## Consumidores y exposición reales (relevado 2026-11-18)
+
+- **RTB Flow Public** (`Desktop/RTB-Flow-Public`) consulta a Data directamente en `http://127.0.0.1:8000`, sin proxy: `/api/price`, `/api/metrics`, `/api/indicators/general` (+ VWAP, VP, VPOC/VAH/VAL, naked VPOCs, OI), `/api/indicators/orderflow`, `/api/indicators/depth/ob-depth`, `/api/internal/mark-source`, `/api/research/books/latest`, `/api/research/books/{...}` y `/api/research/live/scenarios`. Publica hacia la web por FTPS; no recibe conexiones entrantes. Por eso **Data debe seguir sirviendo esas rutas research** aunque el Probabilístico de la UI pase a Lab.
+- **Hermes**: no se encontró en esta máquina código que consulte a Data (la configuración local es de su dashboard remoto). Su contrato sigue sin verificar.
+- No hay proxy de producción en el repositorio. El único reenvío es el proxy de Vite (`127.0.0.1:5173`), que **bloquea** `/api/data/v1/*` incluso con variantes codificadas, mayúsculas, barras repetidas o segmentos `.`/`..` (`frontend/src/config/viteProxy.test.js`).
+- Data escucha en `0.0.0.0:8000` y el firewall de Windows tiene los perfiles Privado y Público **apagados**. Sin proxy delante, el chequeo de loopback de la ruta privada ve la IP real del cliente. Pero eso deja **toda la API de Data alcanzable desde la red**, incluido el control live. Recomendación (decisión del owner, no se cambió): escuchar en `127.0.0.1` si ningún consumidor remoto lo necesita, o permitir 8000 solo desde IPs conocidas.
+
 ## Antes de activar en producción
 
 - Verificar contratos reales de Hermes y RTB Flow Public en sus repositorios y después en el punto de entrada que usan. El ensayo sintético no prueba la continuidad de esos consumidores.

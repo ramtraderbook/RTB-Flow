@@ -2,6 +2,25 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
+// Data's private Lab contract must never be reachable through this browser proxy:
+// Data's loopback check would see the proxy, not the browser. Normalize like the
+// server would (percent-decoding, case, repeated slashes, dot segments).
+export function isPrivateDataPath(url = '') {
+  let path = url.split('?')[0]
+  try {
+    path = decodeURIComponent(path)
+  } catch {
+    return true
+  }
+  const segments = []
+  for (const part of path.toLowerCase().split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') segments.pop()
+    else segments.push(part)
+  }
+  return segments[0] === 'api' && segments[1] === 'data' && segments[2] === 'v1'
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
@@ -29,6 +48,7 @@ export default defineConfig({
         // generator/manual/cache POST from the UI time out. The websocket
         // upgrade is handled by the more specific `/api/ws` block above.
         changeOrigin: true,
+        bypass: (req) => (isPrivateDataPath(req.url) ? false : undefined),
       },
     },
   },
