@@ -594,6 +594,12 @@ async def get_live_context() -> dict:
 @router.get("/live/scenarios")
 async def get_live_scenarios() -> dict:
     context, prior_day_book = await _build_live_context()
+    return await _assemble_live_scenarios(context, prior_day_book, _freshest_data_book_by_recency_for_study)
+
+
+async def _assemble_live_scenarios(context: Any, prior_day_book: ProbabilityBook | None,
+                                   select_other_book: Any) -> dict:
+    """Assemble the shared live board using the caller's read-only selector."""
     scenarios: list[dict] = []
     for study in studies_registry.list_studies():
         book_stale = False
@@ -622,7 +628,7 @@ async def get_live_scenarios() -> dict:
             # DATA RECENCY instead (no `live_prior_day_vp` requirement) and
             # attach THIS book's own staleness so a stale non-B book is
             # warned or hidden — never silently shown as fresh.
-            book = await _freshest_data_book_by_recency_for_study(study.id)
+            book = await select_other_book(study.id)
             if book is not None:
                 source_date, stale_days = book_recency_staleness(book)
                 book_source_date = source_date

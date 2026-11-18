@@ -12,9 +12,11 @@ import httpx
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
-from backend.api.research_routes import DISCLAIMER, _safe_load_book
+from backend.api.research_routes import DISCLAIMER, _assemble_live_scenarios, _safe_load_book
 from backend.probability import book_store
-from backend.probability.live_context import classify_live_context, select_freshest_data_book
+from backend.probability.live_context import (
+    classify_live_context, select_freshest_data_book, select_freshest_data_book_by_recency,
+)
 from backend.probability.live_market_inputs import LiveMarketInputs, _GENERAL_KEYS
 
 _INPUT_PATH = "/api/data/v1/research/live-inputs"
@@ -104,15 +106,23 @@ async def _fetch(url: str, transport: httpx.AsyncBaseTransport | None) -> tuple[
             return _decode(bytes(body))
 
 
-def _select_filesystem_book():
-    # Use the canonical book-store readers and the same pure selector as Data.
-    # Do not use the Data presenter's DB-backed global selection cache.
+def _filesystem_books(study_id: str):
+    # No DB-backed index or Data presenter cache in Lab.
     books = []
-    for book_id in book_store.list_books("B"):
-        book = _safe_load_book("B", book_id)
+    for book_id in book_store.list_books(study_id):
+        book = _safe_load_book(study_id, book_id)
         if book is not None:
             books.append(book)
-    return select_freshest_data_book(books)
+    return books
+
+
+def _select_filesystem_book():
+    return select_freshest_data_book(_filesystem_books("B"))
+
+
+async def _select_other_filesystem_book(study_id: str):
+    books = await asyncio.to_thread(_filesystem_books, study_id)
+    return select_freshest_data_book_by_recency(books)
 
 
 def create_lab_research_context_router(port: str, *, transport: httpx.AsyncBaseTransport | None = None) -> APIRouter:
@@ -132,6 +142,21 @@ def create_lab_research_context_router(port: str, *, transport: httpx.AsyncBaseT
                                        general_values=inputs.general_values, orderflow_values=inputs.orderflow_values,
                                        prior_day_book=book).to_dict()
         result["disclaimer"] = DISCLAIMER
+        return JSONResponse(result, headers=_HEADERS)
+
+    @router.get("/api/research/live/scenarios")
+    async def scenarios() -> JSONResponse:
+        try:
+            inputs, captured_at_ms = await asyncio.wait_for(_fetch(url, transport), timeout=_REQUEST_DEADLINE_S)
+            book = await asyncio.to_thread(_select_filesystem_book)
+            context = classify_live_context(symbol=inputs.symbol, is_stale=inputs.is_stale, price=inputs.price,
+                                            general_values=inputs.general_values,
+                                            orderflow_values=inputs.orderflow_values, prior_day_book=book)
+            result = await _assemble_live_scenarios(context, book, _select_other_filesystem_book)
+            if not _is_current(captured_at_ms):
+                raise ValueError("stale research inputs")
+        except (httpx.HTTPError, asyncio.TimeoutError, ValueError, TypeError, UnicodeError, RecursionError):
+            return JSONResponse({"detail": "Research market inputs unavailable"}, status_code=503, headers=_HEADERS)
         return JSONResponse(result, headers=_HEADERS)
 
     return router
