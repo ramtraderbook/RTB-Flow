@@ -1,0 +1,138 @@
+"""Optional read-only Data monitor; no application imports or process control."""
+import argparse
+from collections import deque
+import http.client
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def classify(hot, recorder, expect_recorder):
+    if not isinstance(hot, dict):
+        return 'health_unreachable'
+    age = hot.get('aggtrade_age_ms')
+    if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age) or age < 0:
+        return 'trade_unknown'
+    if age > 15000:
+        return 'trade_stale'
+    ws = hot.get('websocket')
+    if not isinstance(ws, dict) or not isinstance(ws.get('connected'), bool):
+        return 'ws_unknown'
+    if not ws['connected']:
+        return 'ws_disconnected'
+    if hot.get('healthy') is not True:
+        return 'health_degraded'
+    if expect_recorder:
+        if not isinstance(recorder, dict) or not isinstance(recorder.get('running'), bool):
+            return 'recorder_unknown'
+        if not recorder['running']:
+            return 'recorder_stopped'
+    return 'ok'
+
+
+class Incidents:
+    def __init__(self, threshold, sender):
+        self.threshold = threshold
+        self.sender = sender
+        self.count = 0
+        self.incident = None
+        self.queue = deque()
+
+    def enqueue(self, message):
+        if len(self.queue) >= 128:
+            print('Monitor notification queue full; notification dropped', file=sys.stderr)
+            return
+        self.queue.append(message)
+
+    def observe(self, result):
+        if result == 'ok':
+            if self.incident is not None:
+                self.enqueue('RECOVERY: ' + self.incident)
+            self.count = 0
+            self.incident = None
+        else:
+            self.count += 1
+            if self.count >= self.threshold and self.incident is None:
+                self.incident = result
+                self.enqueue('ALERT: ' + result)
+        if self.queue and self.sender(self.queue[0]):
+            self.queue.popleft()
+
+
+def read_json(url, timeout):
+    try:
+        with OPENER.open(url, timeout=timeout) as response:
+            return json.loads(response.read(65537))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
+def telegram(token, chat, message, timeout):
+    data = urllib.parse.urlencode({'chat_id': chat, 'text': message}).encode()
+    request = urllib.request.Request('https://api.telegram.org/bot' + token + '/sendMessage', data=data, method='POST')
+    try:
+        with OPENER.open(request, timeout=timeout) as response:
+            return json.loads(response.read(65537)).get('ok') is True
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+
+
+def positive(value):
+    try:
+        result = float(value)
+        if math.isfinite(result) and result > 0:
+            return result
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('must be finite and positive')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Read-only Data health monitor; credentials only in process environment.')
+    parser.add_argument('--base-url', default='http://127.0.0.1:8000', help='Loopback Data API origin')
+    parser.add_argument('--interval', type=positive, default=30, help='Seconds between polls (default 30)')
+    parser.add_argument('--timeout', type=positive, default=5, help='HTTP timeout seconds (default 5)')
+    parser.add_argument('--failures', type=int, default=3, help='Consecutive failed polls before alert (default 3)')
+    parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped or unknown')
+    args = parser.parse_args()
+    try:
+        origin = urllib.parse.urlsplit(args.base_url)
+        port = origin.port
+        valid = (origin.scheme == 'http' and origin.hostname in ('127.0.0.1', 'localhost', '::1')
+                 and not origin.username and not origin.password and origin.path in ('', '/')
+                 and not origin.query and not origin.fragment and (port is None or port > 0))
+    except ValueError:
+        valid = False
+    if not valid or args.failures < 1:
+        parser.error('base URL must be a loopback HTTP origin and failures must be positive')
+    token = os.environ.get('RTB_MONITOR_TELEGRAM_TOKEN', '')
+    chat = os.environ.get('RTB_MONITOR_TELEGRAM_CHAT_ID', '')
+    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or not re.fullmatch(r'-?[0-9]+', chat):
+        parser.error('set valid RTB_MONITOR_TELEGRAM_TOKEN and RTB_MONITOR_TELEGRAM_CHAT_ID in process environment')
+    base = args.base_url.rstrip('/')
+    state = Incidents(args.failures, lambda message: telegram(token, chat, message, args.timeout))
+    try:
+        while True:
+            hot = read_json(base + '/api/health/hot-path', args.timeout)
+            recorder = read_json(base + '/api/recorder/depth-l2-raw/status', args.timeout) if args.expect_l2_recorder else None
+            state.observe(classify(hot, recorder, args.expect_l2_recorder))
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

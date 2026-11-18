@@ -230,6 +230,44 @@ level_cap=0`); solo refina esos defaults post-deployment.
 
 ---
 
+## Monitor opcional de frescura Data
+
+`scripts/data_freshness_monitor.py` es un proceso independiente, solo lectura: no
+inicia ni detiene procesos ni recorders y no cambia el supervisor. Consume
+`GET /api/health/hot-path` y, solo con `--expect-l2-recorder`,
+`GET /api/recorder/depth-l2-raw/status`. El recorder L2 está desactivado por
+expectativa por defecto; solo activar el flag si debe estar grabando. Distingue
+stopped de unknown/unreachable; `running` no prueba frescura persistida en disco.
+El hot-path reporta edad de aggTrade, conexión WS y salud; no verifica que un
+frontend o consumidor externo reciba datos end-to-end.
+
+Configurar `RTB_MONITOR_TELEGRAM_TOKEN` y `RTB_MONITOR_TELEGRAM_CHAT_ID` en el
+entorno del proceso, no en argumentos CLI ni en `.env` para este monitor. El
+sender usa únicamente HTTPS oficial de Telegram, sin redirects ni proxy, y no
+imprime excepciones o URLs. Ejemplo (con variables ya configuradas):
+
+```bash
+python scripts/data_freshness_monitor.py --interval 30 --timeout 5 --failures 3
+python scripts/data_freshness_monitor.py --expect-l2-recorder
+```
+
+Solo se acepta una URL HTTP loopback (`--base-url`, default
+`http://127.0.0.1:8000`). Tras tres polls no-ok consecutivos por defecto se
+encola una alerta, incluso si cambia el motivo; el incidente termina solo ante
+un poll ok. Las alertas y recuperaciones se conservan en orden en una cola de
+memoria de hasta 128 mensajes, con un único intento por poll, sin bloquear la
+observación de nuevos incidentes. Si la cola se llena, se descarta el mensaje
+nuevo con un aviso genérico: pueden perderse alertas o recuperaciones. Una
+respuesta incierta de Telegram puede producir duplicados al reintentar. El estado
+es solo memoria: un reinicio pierde cola, deduplicación y recuperación pendiente. El intervalo se suma al
+tiempo de las peticiones; un timeout no es garantía de plazo total DNS/OS. El
+monitor en el mismo host no puede alertar si el host, proceso, red o Telegram
+caen; para cobertura de host completo se necesita monitor externo independiente.
+Sin telemetría adicional no certifica persistencia L2 ni disponibilidad de todos
+los consumidores. No instalar ni arrancar automáticamente este proceso.
+
+---
+
 ## Supervisor 24/7 — `scripts/supervisor.py`
 
 Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHFRecorder corriendo sin intervención manual. Solo stdlib + `requests`.
