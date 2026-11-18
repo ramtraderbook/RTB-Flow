@@ -1,0 +1,597 @@
+{
+ "schema_version": 1,
+ "labeling": "hand-authored by the implementer (plan V3 T27); not an independent adjudication",
+ "samples": [
+  {
+   "id": "c01_clean_absorption",
+   "note": "clean: causal mechanism, falsification not implied by entry",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta",
+     "cvd_slope"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     },
+     {
+      "module": "orderflow",
+      "indicator": "cvd_slope",
+      "operator": ">",
+      "value": 0
+     }
+    ]
+   },
+   "expected": []
+  },
+  {
+   "id": "c02_clean_short_vwap",
+   "note": "clean SHORT mean reversion",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Trapped longs above VWAP are forced to sell, which drives price back to VWAP",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "price_vs_vwap_pct < -1",
+    "direction": "SHORT",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "price_vs_vwap_pct"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "SHORT",
+    "required_conditions": [
+     {
+      "module": "general",
+      "indicator": "price_vs_vwap_pct",
+      "operator": ">",
+      "value": 0.5
+     }
+    ]
+   },
+   "expected": []
+  },
+  {
+   "id": "c03_clean_no_keyword",
+   "note": "clean: causal without the deterministic keyword list",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Absorption exhausts aggressive sellers, so price recovers once they stop",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": []
+  },
+  {
+   "id": "c04_clean_rare_with_structure",
+   "note": "clean: rare event with structural context",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "A rare liquidity sweep below weekly support leads to a reversal",
+    "market_condition": "weekly support",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < -500",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": []
+  },
+  {
+   "id": "c05_incompatible_numeric",
+   "note": "same indicator, empty range",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "rsi_14"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "technical",
+      "indicator": "rsi_14",
+      "operator": ">",
+      "value": 70
+     },
+     {
+      "module": "technical",
+      "indicator": "rsi_14",
+      "operator": "<",
+      "value": 30
+     }
+    ]
+   },
+   "expected": [
+    "incompatible_conditions"
+   ]
+  },
+  {
+   "id": "c06_incompatible_boolean",
+   "note": "mutually exclusive boolean indicators",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "price_above_vwap",
+     "price_below_vwap"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "general",
+      "indicator": "price_above_vwap",
+      "operator": "==",
+      "value": true
+     },
+     {
+      "module": "general",
+      "indicator": "price_below_vwap",
+      "operator": "==",
+      "value": true
+     }
+    ]
+   },
+   "expected": [
+    "incompatible_conditions"
+   ]
+  },
+  {
+   "id": "c07_invalidation_formal",
+   "note": "entry implies falsification (formal)",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta > 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 100
+     }
+    ]
+   },
+   "expected": [
+    "invalidation_conflict"
+   ]
+  },
+  {
+   "id": "c08_invalidation_prose",
+   "note": "entry implies falsification (prose)",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "The thesis fails if cumulative delta is already positive when the trade opens",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "cvd"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "cvd",
+      "operator": ">",
+      "value": 0
+     }
+    ]
+   },
+   "expected": [
+    "invalidation_conflict"
+   ]
+  },
+  {
+   "id": "c09_restatement_plain",
+   "note": "mechanism restates the signal",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Delta is high",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": [
+    "mechanism_restatement"
+   ]
+  },
+  {
+   "id": "c10_restatement_tautology",
+   "note": "tautology dressed as causality",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Price goes up because price is rising",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": [
+    "mechanism_restatement"
+   ]
+  },
+  {
+   "id": "c11_rare_keyword",
+   "note": "rare event without context (keyword)",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "An extremely rare volume spike causes continuation",
+    "market_condition": "any time",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": [
+    "rare_without_context"
+   ]
+  },
+  {
+   "id": "c12_rare_prose",
+   "note": "rare event without context (prose)",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "This setup happens once in a blue moon and drives a breakout",
+    "market_condition": "any time",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": [
+    "rare_without_context"
+   ]
+  },
+  {
+   "id": "c13_lookahead_keyword",
+   "note": "lookahead wording (keyword)",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ],
+    "description": "Enter when the next bar closes higher"
+   },
+   "expected": [
+    "lookahead_wording"
+   ]
+  },
+  {
+   "id": "c14_lookahead_prose",
+   "note": "lookahead in a condition (prose)",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Passive absorption at the bid causes a short-covering bounce",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "general",
+      "indicator": "daily_high",
+      "operator": ">",
+      "value": 0,
+      "description": "uses the final high of the current, still-forming daily candle"
+     }
+    ]
+   },
+   "expected": [
+    "lookahead_wording"
+   ]
+  },
+  {
+   "id": "c15_mismatch_indicators",
+   "note": "conditions do not implement the card",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Bid absorption with a CVD divergence causes a reversal",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "absorption_bid",
+     "cvd_divergence"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "technical",
+      "indicator": "rsi_14",
+      "operator": "<",
+      "value": 30
+     }
+    ]
+   },
+   "expected": [
+    "thesis_strategy_mismatch"
+   ]
+  },
+  {
+   "id": "c16_mismatch_direction",
+   "note": "LONG card whose mechanism predicts a fall",
+   "card": {
+    "thesis_id": "t",
+    "title": "t",
+    "mechanism": "Heavy selling pressure drives price lower",
+    "market_condition": "intraday range",
+    "expected_behavior": "price recovers",
+    "falsification_condition": "delta < 0",
+    "direction": "LONG",
+    "horizon": "intraday",
+    "archetype": "mean_reversion_rejection",
+    "indicator_requirements": [
+     "delta"
+    ],
+    "novelty_rationale": "n",
+    "risks": [],
+    "provenance": {}
+   },
+   "strategy": {
+    "name": "s",
+    "direction": "LONG",
+    "required_conditions": [
+     {
+      "module": "orderflow",
+      "indicator": "delta",
+      "operator": ">",
+      "value": 200
+     }
+    ]
+   },
+   "expected": [
+    "thesis_strategy_mismatch"
+   ]
+  }
+ ]
+}

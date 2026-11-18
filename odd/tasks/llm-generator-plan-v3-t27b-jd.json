@@ -1,0 +1,180 @@
+{
+  "target": "T27 follow-up after ESCALATED: triple reservation (owner choice apply_triple_reservation_and_measure)",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_labels.json:146",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The clean c04 label describes a liquidity sweep below weekly support, but its strategy checks only delta > 200. A defensible thesis_strategy_mismatch finding is scored as a false positive. Similar unlabeled mechanism/condition mismatches elsewhere can penalize useful criticism and distort the adoption decision."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_benchmark.py:113",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A synthetic critic reporting only thesis_strategy_mismatch on c15 and c16 produces adopt=true: union F1 rises from 0.5556 to 0.7000 without detecting any additional flaw in the five shared categories. These two positives are guaranteed deterministic misses because HypothesisCritic cannot emit that code. The threshold therefore permits adoption without demonstrating improved detection on shared capabilities."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_benchmark.py:19",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The benchmark evaluates a new implementer-authored 16-sample corpus, not the existing M5 cases required by M6.3 and T27/L64. Its adoption result cannot establish the requested improvement on M5; there is also no independent holdout in this corpus."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_benchmark.py:99",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The benchmark discards every finding's evidence text and retains only code sets. It also omits per-sample token counts, max_tokens and the critic template version from the persisted report. The owner cannot adjudicate disputed semantic findings or reconstruct the paid benchmark configuration from its artifacts, despite M6 requiring tokens and version recording."
+    },
+    {
+      "id": "JD-A-005",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:81",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "mkdir(exist_ok=True) does not establish that an existing output directory permits file creation. Both exclusive opens still occur after the paid benchmark, and PermissionError is uncaught. An unwritable existing directory therefore allows spending followed by failure with no saved predictions or printed final report."
+    },
+    {
+      "id": "JD-A-006",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:31",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The protected-path check misses Windows extended-length aliases. Executed _protected(ROOT/data/critic) returns true, while the equivalent \\\\?\\-prefixed path returns false. Consequently the CLI can create its two report files inside protected data directories through that alias. Exclusive creation prevents overwriting existing files but does not preserve the no-data-writes invariant."
+    },
+    {
+      "id": "JD-A-007",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:79",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "Restricting the provider name to openai does not restrict the actual endpoint: get_provider honors settings.openai_base_url. An OpenAI-compatible gateway can use different tariffs or upstream retry behavior while this benchmark still applies direct-OpenAI catalog prices and claims a real spending upper bound. The bound remains conditional on the configured endpoint honoring the audited OpenAI billing contract."
+    },
+    {
+      "id": "JD-A-008",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:43",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The default 600-token limit includes reasoning tokens because OpenAIProvider sends it as max_output_tokens. If reasoning exhausts that allowance, the provider raises a billed incomplete-response error. The benchmark continues through subsequent samples without a repeated-failure stop, potentially consuming the authorized benchmark spend without obtaining a usable comparison."
+    },
+    {
+      "id": "JD-A-009",
+      "lens": "judgment-day",
+      "location": "backend/tests/generator/test_llm_critic.py:86",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The reservation regression uses an undecorated fake provider, so it does not pin the retry contract underlying the spending guarantee. Independent synthetic inspection confirmed three HTTP attempts for timeout/429/503 and one for HTTP 400 today, but increasing the real retry count or dropping max_output_tokens would leave these benchmark tests green."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_benchmark.py:113",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "ADOPTION_RULE is still met with zero improvement on any code the deterministic critic can emit. Executed on the current labels: a stub LLM that flags only thesis_strategy_mismatch on c15 and c16 moves union F1 from 0.556 to 0.700 and returns adopt=True. HypothesisCritic cannot emit that code, so both samples are deterministic false negatives by construction. With 16 samples the 0.10 threshold is about two labels, and it is decided on a single run of a model that ignores temperature. A paid adopt=True would therefore not show the LLM critic improves the shared findings."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_labels.json:1",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "Labels are unchanged (sha 73a17911) and the clean controls still carry unlabeled flaws that a competent reviewer would flag. c01, c03 and c04 state an absorption or liquidity-sweep mechanism but the strategy is only delta > 200 (plus cvd_slope on c01). c06, c08, c13 and c14 reuse the 'passive absorption at the bid' card with unrelated conditions (VWAP booleans, cvd, daily_high) and are labeled with a single other code. A correct thesis_strategy_mismatch on any of these is scored as an LLM false positive. The paid result will reflect label construction more than critic quality, in either direction."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "odd/tasks/llm-generator-plan-v3.md:45",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "T27, L64 and plan M6.3 require measuring the LLM critic on the M5 benchmark cases. critic_benchmark.py still loads only the 16 hand-authored samples in critic_labels.json and never the M5 dataset, with no holdout split. The paid result would be recorded against 'mejora hallazgos en benchmark M5' without having been measured on M5."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:44",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The default --max-tokens 600 is sent as max_output_tokens, which includes reasoning tokens, and gpt-6.1-terra is catalogued supports_temperature=false (reasoning family). If reasoning exhausts the 600, the provider raises a billed LLMResponseError(incomplete); it is not retried, is recorded as a failure, and the loop continues through all 16 samples with no abort on repeated identical failures. The likely outcome is a billed run with complete=False and adopt=False that says nothing about critic quality. The USD 1 cap is per invocation, not cumulative, so a rerun with a larger limit spends again."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/llm_critic.py:56",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The request still uses ResponseFormat.TEXT although the provider supports json_object mode, and parse() accepts only bare JSON or a fully matched fence. One answer with a prose prefix or suffix is a billed LLMCriticError, and complete requires zero failures. A single off-format reply out of 16 therefore forces adopt=False for the whole paid run, with no re-ask possible inside the cap."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:87",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Paid results can still be lost after the money is spent. output.mkdir(exist_ok=True) runs before spending but does not prove the directory is writable, and nothing is printed until both exclusive writes succeed. A PermissionError or OSError raises a traceback with the report only in memory. If the report file appears during the run, the FileExistsError branch returns 2 without printing predictions or the spend ledger. The run would have to be paid for again."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "scripts/evaluate_llm_critic.py:79",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The ×3 bound assumes the request goes to api.openai.com at the catalog's standard short-context price. factory._create_provider passes settings.openai_base_url (from .env) to the provider, and the CLI neither checks nor records it. The request body does not pin service_tier, so a project-level default tier would bill at a different rate. If the owner's config points at a proxy or gateway with its own retries, fallbacks or pricing, spent_upper_bound_usd stops being an upper bound and the report gives no sign of it. On the default endpoint I found the bound sound: one httpx POST per attempt, no streaming, no SDK or redirect retries, at most 3 attempts, incomplete/refusal not retried, UTF-8 bytes + 1024 ≥ input tokens including the system prompt, and the USD 0.273228 total reproduced."
+    },
+    {
+      "id": "JD-B-008",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_benchmark.py:24",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "MAX_ATTEMPTS_PER_CALL=3 is a hand-copied constant; no test ties it to retry_llm's default or to the @retry_llm(caller=...) decoration on OpenAIProvider.generate. All 18 tests use a FakeProvider with no retry wrapper. If the retry default is raised, or the existing settings.llm_max_retries gets wired into the provider, the ledger silently under-reserves and the suite stays green. The adoption thresholds, render_markdown with an llm section, and usage accounting on provider exceptions are also unasserted."
+    },
+    {
+      "id": "JD-B-009",
+      "lens": "judgment-day",
+      "location": "backend/generator/evals/critic_benchmark.py:43",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "max_tokens is not validated as positive in the CLI (type=int), in LLMCritic, or in run_benchmark. Executed with max_tokens=-100000 at 30/180 pricing: reservations are negative, all 16 calls are admitted, and spent_upper_bound_usd=-860.12. The API should reject such a request unbilled, so real spend risk is low, but the ledger invariant (monotonic, non-negative upper bound) is not enforced. A zero or negative value yields a nonsensical report instead of a refusal."
+    },
+    {
+      "id": "JD-B-010",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/llm_critic.py:53",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "html.escape still rewrites the comparison operators the critic must judge: the model receives \"operator\": \"&gt;\" and \"delta &lt; 0\". The system prompt does not say the content is entity-escaped. This can lower LLM accuracy on incompatible_conditions and invalidation_conflict, biasing the paid comparison against the LLM."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "terminal_judgment": "APPROVED",
+  "note": "No severe rows; judge B confirmed the ×3 ledger is a real upper bound on the default OpenAI endpoint. Warnings addressed as ordinary work before the paid run: adoption decided on shared codes only, labels/M5 limitation documented, evidence/tokens/template/max_tokens persisted, writability probe and stdout fallback, extended-length alias refusal, custom endpoint refusal, max_tokens 1500 and >= 64, repeated-failure stop, JSON mode and tolerant parsing, operators not entity-escaped, retry contract pinned by a test."
+}
