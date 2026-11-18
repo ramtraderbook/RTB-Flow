@@ -1,0 +1,70 @@
+# ADR-0015 — Separación RTB-Flow Data / RTB-Flow Lab
+
+**Estado:** Aceptado (owner, 2026-11-18). Implementación por fases en `feat/rtb-flow-data-lab-split`.
+**Tracking:** `odd/tasks/rtb-flow-data-lab-split.md`.
+**Antecedentes:** `docs/ADR/TRADING_CORE_UI_GATEWAY_ARCHITECTURE.md`, `docs/ADR/ARCHITECTURE_PROPOSAL.md`, `docs/ADR/ADR-0010-two-engine-architecture.md`.
+
+## Problema
+
+`backend/main.py` es un único proceso uvicorn que mezcla captura de Binance (WS/REST), recorders (DepthRecorder 30s, HF, L2 crudo, liquidaciones), indicadores de visualización, la pantalla TRADING, la API que consumen proyectos externos (Hermes, RTB-Flow Public) **y** todo el laboratorio (generador LLM, backtest Nautilus, cache Cribado, campañas, robustez, probabilístico, IA, live/fleet).
+
+Python carga el código una sola vez al arrancar, así que cualquier cambio en el laboratorio obliga a reiniciar el proceso entero. Ese reinicio corta la captura. Los datos que se pierden en ese corte (L2/DOM, liquidaciones `forceOrder`) **no se pueden recuperar**: Binance no los publica para descarga histórica. aggTrades y klines sí se pueden volver a bajar.
+
+## Decisión
+
+**Un repositorio, tres programas.**
+
+| Programa | Responsabilidad | Reinicio |
+|---|---|---|
+| **RTB-Flow Data** | Conexión Binance, recorders, almacenamiento de datos crudos, indicadores de **visualización**, pantalla TRADING, API/WS de mercado para Hermes, RTB-Flow Public y demás | Raro y planificado |
+| **RTB-Flow Lab** | Generador LLM, cache Cribado, backtest Nautilus, compare, robustez/WFO/escenarios, campañas, probabilístico, IA, LIVE/FLEET (por ahora) | Libre |
+| **Bots en vivo** | Procesos Nautilus por estrategia (`scripts/trading_supervisor.py` → `scripts/run_live_nautilus.py`) | Independiente |
+
+Recién se van a usar repositorios separados cuando Data esté maduro. Partir el repo ahora duplicaría el código compartido (formato, configuración, loaders) y abriría la puerta a desincronizar los motores, que es justo la regla de fidelidad que el proyecto protege.
+
+### Regla de indicadores (frontera de fidelidad)
+
+- Data comparte **datos crudos** con todos: ticks, L2, liquidaciones, OI, funding y mark price.
+- Data comparte **indicadores de visualización** (pantalla TRADING, Public, Hermes, IA, probabilístico). Nadie opera con esos números.
+- Los **indicadores que deciden una operación** los calcula siempre el backtest o el bot con los actores Nautilus (`backend_nautilus/indicators/`), con el mismo código en backtest y en vivo (CLAUDE.md, "Fidelity"). Ningún bot decide con indicadores calculados por Data.
+
+### Dueño de los datos
+
+- Data es el **único escritor** de los datos crudos de mercado (`data/btcusdt/**`, `data/depth_history.db`, recorders L2/HF/liquidaciones).
+- Lab escribe solo en sus propias superficies (cache Cribado, `results/`, artefactos de campaña y robustez, tablas del generador).
+- `rtbflow.db` hoy lo comparten la persistencia de mercado y `GeneratorStorage`, y los workers del generador ya lo abren desde otros procesos (`RTB_DB_PATH`). En la fase 1 queda compartido, sin peor riesgo que el actual. Separar físicamente las tablas del generador es una fase posterior, porque es una migración de datos y necesita autorización propia.
+
+### Bots en vivo (decisión abierta, fase posterior)
+
+Hoy cada proceso live (`run_live_nautilus.py`) es un programa completo: conexión de datos a Binance, actores Nautilus, lógica de la estrategia y envío de órdenes. Queda pendiente decidir, **antes de la fase live**, si el feed de mercado del bot sigue siendo directo de Binance o pasa a venir retransmitido desde Data. Recomendación: directo, por menos saltos, menos latencia y porque un reinicio de Data no detendría a los bots. Esta decisión no bloquea las fases 1-5.
+
+## Inventario de contratos (T2)
+
+**Routers sin dependencia de estado vivo** (se mueven limpio a Lab en la fase 1):
+`/api/cache` (`backend/api/cache_routes.py:51`), `/api/nautilus/backtest` (`backend_nautilus/api/backtest_routes.py:55`), live (`backend_nautilus/api/live_routes.py:99`, WS `/ws/nautilus/live`), fleet (`backend_nautilus/api/fleet_routes.py:113`), `/api/robustness`, `/api/robustness/wfo`, `/api/robustness/scenarios`, `/api/campaigns`.
+
+**Routers del laboratorio acoplados al estado vivo de Data** (fase 2):
+- `/api/generator`: el `GeneratorEngine` recibe `indicator_registry`, `GeneratorStorage` usa `state.db` y emite progreso por el WS de Data (`backend/api/generator_routes.py:163-174, 1310-1321, 1518-1529, 3211-3219`).
+- `/api/research`: lee `indicator_registry`, `signal_engine`, `last_price` y `db` en memoria (`backend/main.py:1721-1724`).
+- `/api/analysis` (IA): recibe registry, DOM store, state, db y REST client (`backend/main.py:1706-1714`).
+
+**Data:** router base `/api` (`backend/api/routes.py:27`) y WS `/api/ws` (`frontend/src/hooks/useWebSocket.ts`).
+
+**Frontend:** TRADING (`frontend/src/pages/TradingPage.tsx`) consume `/api/ws` y `/api/dom/*`. El hook global `useGeneratorProgressSync` (`frontend/src/App.tsx:27`) consulta el generador incluso desde TRADING. `frontend/src/config/endpoints.ts` fija el puerto 8000.
+
+**Superficie hasheada del cache Cribado:** ninguna fase toca los archivos listados en CLAUDE.md. Si alguna lo necesitara, se para y se pide autorización.
+
+## Fases
+
+1. **Lab backend separable** (no rompe nada): `backend/lab_app.py` (puerto 8001) monta los routers sin estado vivo. `backend/main.py` solo los omite si `RTB_LAB_EXTERNAL=1`; el default sigue idéntico al de hoy. El proxy de Vite enruta esos prefijos a Lab solo si `RTB_LAB_URL` está seteada.
+2. **Generador, probabilístico e IA a Lab:** contratos HTTP de Data (catálogo de keys vivas, snapshot de indicadores, DOM) en vez de memoria compartida; el progreso del generador pasa a un canal propio de Lab.
+3. **Dos frontends en un paquete:** app Data (solo TRADING) y app Lab (resto de las pestañas), con componentes compartidos.
+4. **Supervisor de Data con frescura y alertas Telegram:** último trade, L2 grabando, WS de clientes y API de consumidores.
+5. **Runbook y corte:** Data corre desde un checkout fijo a una versión estable; Lab, desde el de desarrollo. El corte en producción requiere autorización explícita del owner y una ventana planificada.
+
+## Consecuencias
+
+- Lab se puede reiniciar sin cortar la captura en cuanto las fases 1+2 estén activas en producción.
+- Actualizar Data sigue cortando la captura, pero pasa a ser algo raro y planificado.
+- Aparecen contratos HTTP entre Data y Lab que hay que versionar y testear.
+- Hasta el corte, el modo default (todo en un proceso) sigue funcionando sin cambios.
