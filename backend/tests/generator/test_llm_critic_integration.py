@@ -28,7 +28,7 @@ def test_config_and_api_admission():
     assert DesignerConfig(critic_mode='llm').critic_mode == 'llm'
     with pytest.raises(ValueError, match='critic_mode'):
         DesignerConfig(critic_mode='oracle')
-    body = LLMRunBody(strategy_brief='scalp', designer={'critic_mode': 'llm'}, generator_features={'hypothesis_critic_v1': True})
+    body = LLMRunBody(strategy_brief='scalp', designer={'provider': 'openai', 'critic_mode': 'llm'}, generator_features={'hypothesis_critic_v1': True})
     assert _build_designer_config(body).critic_mode == 'llm'
     with pytest.raises(ValidationError, match='critic_mode'):
         LLMRunBody(strategy_brief='scalp', designer={'critic_mode': 'llm'})

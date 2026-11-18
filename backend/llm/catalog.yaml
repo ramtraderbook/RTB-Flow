@@ -94,7 +94,7 @@ providers:
     base_url: "https://opencode.ai/zen/v1"
     api_key_env: "OPENCODE_ZEN_API_KEY"
     auth_type: "x-api-key"
-    default_model: "qwen3.6-plus"
+    default_model: "deepseek-v4.1-flash"
     notes: "AI gateway routing to multiple providers. 4 endpoints based on model family."
     # Mapeo familia -> endpoint path (relativo al base_url)
     endpoints:
@@ -400,18 +400,46 @@ providers:
       # --- OSS family (endpoint: /chat/completions, formato OpenAI-compatible) ---
       - id: "deepseek-v4-pro"
         family: "oss"
-        context_window: 131072
-        input_price_per_1m: 0.50
-        output_price_per_1m: 2.00
+        context_window: 1000000
+        input_price_per_1m: 1.74
+        output_price_per_1m: 3.48
         capabilities: ["chat", "json_mode"]
-        notes: "DeepSeek V4 Pro via Zen. Enabled 2026-07-17. Pricing estimado."
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+      - id: "deepseek-v4.1-flash"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 0.30
+        output_price_per_1m: 1.20
+        capabilities: ["chat", "json_mode"]
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+      - id: "deepseek-v4.1-flash-free"
+        family: "oss"
+        context_window: 200000
+        input_price_per_1m: 0.00
+        output_price_per_1m: 0.00
+        capabilities: ["chat", "json_mode"]
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
       - id: "glm-5.2"
         family: "oss"
-        context_window: 128000
-        input_price_per_1m: 1.50
-        output_price_per_1m: 4.50
+        context_window: 1000000
+        input_price_per_1m: 1.40
+        output_price_per_1m: 4.40
         capabilities: ["chat", "json_mode"]
-        notes: "GLM 5.2 via Zen. Enabled 2026-07-17. Pricing estimado."
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+      - id: "glm-5.3"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 1.40
+        output_price_per_1m: 4.40
+        capabilities: ["chat", "json_mode"]
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
+      - id: "glm-5.3-flash"
+        family: "oss"
+        context_window: 1000000
+        input_price_per_1m: 0.15
+        output_price_per_1m: 0.50
+        capabilities: ["chat", "json_mode"]
+        notes: "Precio y contexto publicados por OpenCode Zen (/zen/v1/models)."
       - id: "qwen3.6-plus"
         family: "oss"
         context_window: 131072

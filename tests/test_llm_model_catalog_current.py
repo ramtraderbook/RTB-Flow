@@ -64,7 +64,7 @@ def test_models_zen_retired_are_flagged_deprecated(model_id):
 def test_existing_defaults_and_entries_are_untouched():
     # The AI Analysis Engine and other callers share this catalog.
     assert get_provider_info("anthropic").default_model == "claude-sonnet-4-6"
-    assert get_provider_info(ZEN).default_model == "qwen3.6-plus"
+    assert get_provider_info(ZEN).default_model == "deepseek-v4.1-flash"  # owner decision 2026-11-18
     assert get_model_info(ZEN, "claude-sonnet-5") is not None
     assert get_model_info("anthropic", "claude-sonnet-4-6") is not None
     assert "claude-sonnet-4-6" in _MODELS_NO_PREFILL

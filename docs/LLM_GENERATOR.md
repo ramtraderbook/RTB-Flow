@@ -713,7 +713,7 @@ class LLMProvider(ABC):
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
-**Default del LLM Generator (2026-11-16):** API directa `openai` / `gpt-6.1-sol`
+**Default de nuevos runs del LLM Generator:** OpenCode Zen / `deepseek-v4.1-flash` (web, API y CLI `auto-run` sin `--resume`). El selector web oculta Anthropic y Claude vía Zen; el catálogo compartido conserva sus IDs para otros consumidores e historial.
 (web y backend). Un proveedor elegido explícitamente conserva su propio modelo por defecto
 si no se indica uno. Las configuraciones de runs anteriores no se reescriben; recargá la
 web o aplicá los defaults para un nuevo run. Los

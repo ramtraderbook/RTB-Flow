@@ -1540,7 +1540,7 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
         ),
     )
     p.add_argument("--run-id", required=True, help="Run ID existente (creado con start-run).")
-    p.add_argument("--provider", default="anthropic", help="Proveedor LLM (default: anthropic).")
+    p.add_argument("--provider", default="opencode_zen", help="Proveedor LLM (default: opencode_zen).")
     p.add_argument("--model", default=None, help="Modelo LLM. Si se omite, usa el default del proveedor.")
     p.add_argument("--temperature", type=float, default=0.7, help="Temperatura del LLM (default: 0.7).")
     p.add_argument("--max-tokens", type=int, default=4096, help="Máximo de tokens de respuesta (default: 4096).")
@@ -1729,9 +1729,14 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
             except Exception as exc:
                 return _resume_refused(str(exc))
 
+        model = args.model
+        if args.provider == 'opencode_zen' and not model:
+            from backend.llm.catalog import get_provider_info
+
+            model = get_provider_info('opencode_zen').default_model
         designer_config = DesignerConfig(
             provider=args.provider,
-            model=args.model,
+            model=model,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
             response_format=args.response_format,
@@ -1745,7 +1750,7 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
         if not args.quiet:
             print(f"\n{'─' * 60}")
             print(f"  auto-run  |  run_id: {args.run_id}")
-            print(f"  provider : {args.provider}  model: {args.model or '(default)'}")
+            print(f"  provider : {args.provider}  model: {model or '(default)'}")
             print(f"  budget   : ${args.max_budget:.2f}  target: {args.target_passed} PASS  patience: {args.patience}")
             if args.dry_run:
                 print("  ⚠  DRY-RUN — backtest deshabilitado")

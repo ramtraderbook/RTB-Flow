@@ -16,12 +16,12 @@ describe('LLM generator defaults', () => {
     useGeneratorStore.setState(initialState, true)
   })
 
-  it('starts on GPT 6.1 Sol through direct OpenAI', () => {
-    expect(DEFAULT_CONFIG.llm.provider).toBe('openai')
-    expect(DEFAULT_CONFIG.llm.model).toBe('gpt-6.1-sol')
+  it('starts on DeepSeek V4.1 Flash through OpenCode Zen (owner decision 2026-11-18)', () => {
+    expect(DEFAULT_CONFIG.llm.provider).toBe('opencode_zen')
+    expect(DEFAULT_CONFIG.llm.model).toBe('deepseek-v4.1-flash')
     const designer = buildLLMRunBody(DEFAULT_CONFIG).designer
-    expect(designer.provider).toBe('openai')
-    expect(designer.model).toBe('gpt-6.1-sol')
+    expect(designer.provider).toBe('opencode_zen')
+    expect(designer.model).toBe('deepseek-v4.1-flash')
   })
 
   it('sizes fixed-USD entries at 250 so Replay can clear the venue minimum', () => {

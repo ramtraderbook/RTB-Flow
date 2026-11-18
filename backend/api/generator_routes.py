@@ -435,7 +435,7 @@ class LLMRunConfigBody(_StrictLLMBody):
 
 class LLMDesignerConfigBody(_StrictLLMBody):
     """Parámetros del loop autónomo del LLM Designer."""
-    provider: str = "openai"
+    provider: str = "opencode_zen"
     model: str | None = None
     temperature: float = 0.7
     temperature_override: bool = False
@@ -452,6 +452,14 @@ class LLMDesignerConfigBody(_StrictLLMBody):
     max_context_turns: int = 6
     planner_mode: Literal["off", "separate", "embedded"] = "off"
     critic_mode: Literal["deterministic", "llm"] = "deterministic"
+
+    @model_validator(mode="after")
+    def resolve_zen_model(self) -> "LLMDesignerConfigBody":
+        if self.provider == "opencode_zen" and not self.model:
+            from backend.llm.catalog import get_provider_info
+
+            self.model = get_provider_info("opencode_zen").default_model
+        return self
 
 
 class LLMRunBody(_StrictLLMBody):

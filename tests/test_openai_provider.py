@@ -104,7 +104,7 @@ def test_catalog_declares_openai_provider_with_confirmed_models_and_prices():
 
 def test_existing_provider_catalog_entries_are_unchanged():
     assert get_provider_info("anthropic").default_model == "claude-sonnet-4-6"
-    assert get_provider_info("opencode_zen").default_model == "qwen3.6-plus"
+    assert get_provider_info("opencode_zen").default_model == "deepseek-v4.1-flash"  # owner decision 2026-11-18
     zen_sol = get_model_info("opencode_zen", "gpt-6.1-sol")
     assert (zen_sol.input_price_per_1m, zen_sol.output_price_per_1m) == (2.00, 10.00)
 

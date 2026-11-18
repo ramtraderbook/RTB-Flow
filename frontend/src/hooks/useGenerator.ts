@@ -137,8 +137,9 @@ export const DEFAULT_CONFIG = {
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
     // Default del Generator: API directa OpenAI. Otros providers siguen disponibles.
-    provider: 'openai',
-    model: 'gpt-6.1-sol',
+    // Default del owner (2026-11-18): DeepSeek V4.1 Flash vía OpenCode Zen.
+    provider: 'opencode_zen',
+    model: 'deepseek-v4.1-flash',
     // Temperatura: por default usa adaptativa (controlada por backend).
     // Si temperature_override=true, se respeta el valor literal de `temperature`.
     temperature: 0.7,
@@ -164,6 +165,10 @@ export const DEFAULT_CONFIG = {
 }
 
 export type GeneratorConfig = typeof DEFAULT_CONFIG
+
+// Decisión del owner (2026-11-18): el Generador no usa modelos de Anthropic. Siguen en el
+// catálogo porque el AI Analysis Engine lo comparte; sólo se ocultan en este selector.
+const HIDDEN_PROVIDERS = new Set(['anthropic'])
 
 export function buildLLMRunBody(config: GeneratorConfig) {
   const llm = config.llm
@@ -764,7 +769,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       // El endpoint devuelve objetos {provider, name, configured, ...}; extraer solo el string del nombre
       const providers = (data.providers || []).map((p: any) =>
         typeof p === 'string' ? p : p.provider
-      )
+      ).filter((name: string) => !HIDDEN_PROVIDERS.has(name))
       set({ llmProviders: providers })
     } catch (err) {
       console.error('[Generator] Error cargando providers:', err)
@@ -783,9 +788,11 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       if (!res.ok) return
       const data = await res.json()
       // El endpoint devuelve objetos {model, provider, family, ...}; extraer solo el string del modelo
-      const models = (data.models || []).map((m: any) =>
-        typeof m === 'string' ? m : m.model
-      )
+      // Sin ruido en el selector: fuera los Claude vía Zen y los modelos retirados.
+      const models = (data.models || [])
+        .filter((m: any) => typeof m === 'string' || m.deprecated !== true)
+        .map((m: any) => (typeof m === 'string' ? m : m.model))
+        .filter((model: string) => !model.startsWith('claude-'))
       set((s) => ({ llmModels: { ...s.llmModels, [provider]: models } }))
     } catch (err) {
       console.error('[Generator] Error cargando modelos:', err)

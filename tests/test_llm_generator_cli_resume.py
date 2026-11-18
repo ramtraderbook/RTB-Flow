@@ -132,7 +132,8 @@ def test_auto_run_without_resume_keeps_cli_designer_arguments(tmp_path, monkeypa
     monkeypatch.setattr('backend.registry_bootstrap.build_backtest_registry', lambda: (None, None, None))
     args = cli.build_parser().parse_args(['auto-run', '--run-id', 'r', '--db', str(db), '-q', '--max-budget', '0.5'])
     assert asyncio.run(cli.cmd_auto_run(args)) == 2
-    assert captured[0].max_budget_usd == 0.5 and captured[0].provider == 'anthropic'
+    assert captured[0].max_budget_usd == 0.5
+    assert (captured[0].provider, captured[0].model) == ('opencode_zen', 'deepseek-v4.1-flash')
     assert not captured[0].features.exploration_progress_v1
     assert asyncio.run(_status(db)) == 'interrupted'
 
