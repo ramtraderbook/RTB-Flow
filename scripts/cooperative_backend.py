@@ -337,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
         lifespan="on",  # fail-closed: un lifespan fallido se detecta siempre
         log_level="info",
         timeout_graceful_shutdown=args.graceful_shutdown_timeout,
+        # Data's network allowlist must see the TCP peer: never let
+        # X-Forwarded-For (or an inherited FORWARDED_ALLOW_IPS) rewrite it.
+        proxy_headers=False,
     )
     server = CooperativeUvicornServer(
         config, control_dir, stop_token, poll_interval_s=args.poll_interval

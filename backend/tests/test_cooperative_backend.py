@@ -587,3 +587,47 @@ def test_timeout_is_finite_positive_before_start(wrapper, tmp_path, monkeypatch,
     ]) == 2
     assert capsys.readouterr().err == "error: --graceful-shutdown-timeout must be a finite number > 0\n"
     assert not control.exists()
+
+
+@pytest.mark.parametrize("forwarded_allow_ips", [None, "*"])
+def test_data_wrapper_preserves_transport_peer(
+    wrapper, tmp_path, monkeypatch, forwarded_allow_ips
+):
+    """Data's network allowlist must see the TCP peer, never X-Forwarded-For."""
+    import asyncio
+
+    if forwarded_allow_ips is None:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    else:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", forwarded_allow_ips)
+
+    peers = [("127.0.0.1", 1234), ("100.64.0.1", 1234)]
+    seen = []
+
+    async def sink(scope, receive, send):
+        seen.append(scope["client"])
+
+    class ProbeServer:
+        def __init__(self, config, *_args, **_kwargs):
+            self.config = config
+
+        def run(self):
+            self.config.app = sink
+            self.config.load()
+            for peer in peers:
+                scope = {
+                    "type": "http",
+                    "client": peer,
+                    "headers": [(b"x-forwarded-for", b"192.0.2.10")],
+                }
+                asyncio.run(self.config.loaded_app(scope, None, None))
+
+    monkeypatch.setattr(wrapper, "token_from_env", object)
+    monkeypatch.setattr(wrapper, "CooperativeUvicornServer", ProbeServer)
+    monkeypatch.setattr(wrapper, "maybe_write_receipt", lambda *_: False)
+    assert wrapper.main([
+        "--app", "backend.main:app", "--app-dir", str(tmp_path),
+        "--host", "0.0.0.0", "--port", "8000",
+        "--control-dir", str(tmp_path),
+    ]) == wrapper.EXIT_NO_RECEIPT
+    assert seen == peers

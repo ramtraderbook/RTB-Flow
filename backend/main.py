@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api import routes
+from backend.api.network_allowlist import DataNetworkAllowlistMiddleware, load_allowed_networks
 from backend.api.mark_source import MarkSourceExporter, valid_raw_mark
 from backend.api.ws_server import BroadcastQueue, ConnectionManager
 from backend.binance.rest_client import BinanceRESTClient
@@ -1945,6 +1946,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Validate at import/startup, before the application can accept connections.
+# Added last so the allowlist also protects CORS preflight requests.
+app.add_middleware(DataNetworkAllowlistMiddleware, networks=load_allowed_networks())
 
 app.include_router(routes.router)
 app.include_router(analysis_router)
@@ -1968,4 +1972,6 @@ if __name__ == "__main__":
         port=settings.backend_port,
         reload=False,
         log_level="info",
+        # The network allowlist checks the TCP peer; never trust forwarding headers.
+        proxy_headers=False,
     )
