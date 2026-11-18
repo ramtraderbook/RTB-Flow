@@ -53,12 +53,15 @@ def test_external_lab_removes_only_lab_routes_in_same_order():
     )
     baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert not any(map(is_lab, actual))
-    assert actual == [route for route in baseline if not is_lab(route)]
+    assert not any(route[1].startswith('/api/generator') for route in actual)
+    assert actual == [route for route in baseline if not is_lab(route) and not route[1].startswith('/api/generator')]
 
 
-def test_lab_routes_and_health():
-    from backend.lab_app import app
+def test_lab_routes_and_health(monkeypatch):
+    monkeypatch.delenv("RTB_LAB_GENERATOR", raising=False)
+    from backend.lab_app import create_lab_app
 
+    app = create_lab_app()
     actual = signature(app)
     baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert [route for route in actual if is_lab(route)] == [route for route in baseline if is_lab(route)]

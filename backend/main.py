@@ -1466,6 +1466,31 @@ async def _loop_lag_monitor_loop(
 
 # ── Lifespan ───────────────────────────────────────────────────────────
 
+def resolve_data_db_path() -> str:
+    if os.environ.get("RTB_LAB_EXTERNAL") != "1":
+        from backend.storage.database import DB_PATH
+        return DB_PATH
+    from backend.api.generator_routes import resolve_generator_db_path
+    return resolve_generator_db_path()
+
+
+async def _initialize_data_generator() -> bool:
+    """Initialize Generator only when Data owns it."""
+    if os.environ.get("RTB_LAB_EXTERNAL") == "1":
+        return False
+    strategies_dir = os.path.join(os.path.dirname(__file__), "signals", "strategies")
+    state.generator_engine = GeneratorEngine(
+        data_dir="data", strategies_dir=strategies_dir,
+        indicator_registry=state.indicator_registry,
+    )
+    state.generator_storage = GeneratorStorage(state.db)
+    await state.generator_storage.initialize()
+    set_generator_components(state.generator_engine, state.generator_storage, state.ws_manager_server)
+    await run_milestone_recovery_pass(owner="startup-recovery")
+    logger.info("Generator Engine + Storage inicializados")
+    return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
@@ -1486,7 +1511,7 @@ async def lifespan(app: FastAPI):
     logger.info("Iniciando RTB-Flow v1.0 Backend...")
 
     # 1. Base de datos
-    state.db = Database()
+    state.db = Database(resolve_data_db_path())
     await state.db.connect()
 
     # 2. Clientes externos
@@ -1656,18 +1681,7 @@ async def lifespan(app: FastAPI):
     set_research_components(state)
 
     # Paso 7 — Generador de estrategias
-    import os as _os
-    _strategies_dir = _os.path.join(_os.path.dirname(__file__), "signals", "strategies")
-    state.generator_engine = GeneratorEngine(
-        data_dir="data",
-        strategies_dir=_strategies_dir,
-        indicator_registry=state.indicator_registry,
-    )
-    state.generator_storage = GeneratorStorage(state.db)
-    await state.generator_storage.initialize()
-    set_generator_components(state.generator_engine, state.generator_storage, state.ws_manager_server)
-    await run_milestone_recovery_pass(owner="startup-recovery")
-    logger.info("Generator Engine + Storage inicializados")
+    generator_enabled = await _initialize_data_generator()
 
     async def _milestone_recovery_loop() -> None:
         """Advance persisted milestones independently of client polling."""
@@ -1714,7 +1728,8 @@ async def lifespan(app: FastAPI):
         state.ws_manager.start(),
         state._write_queue_worker_task,
         state._write_queue_stats_task,
-        asyncio.create_task(_milestone_recovery_loop(), name="milestone-recovery"),
+        *([asyncio.create_task(_milestone_recovery_loop(), name="milestone-recovery")]
+          if generator_enabled else []),
         # NOTA: segundo poller de OI del proceso — el OITracker del Módulo
         # General (task oi-tracker-general) pollea el mismo endpoint cada 60s
         # para otros consumidores. Duplicación documentada en el docstring de
@@ -1952,7 +1967,8 @@ app.add_middleware(DataNetworkAllowlistMiddleware, networks=load_allowed_network
 
 app.include_router(routes.router)
 app.include_router(analysis_router)
-app.include_router(generator_router)
+if os.environ.get("RTB_LAB_EXTERNAL") != "1":
+    app.include_router(generator_router)
 lab_routers = available_lab_routers() if os.environ.get("RTB_LAB_EXTERNAL") != "1" else []
 # Cache precedes research in the original route table; Nautilus routers follow it.
 if lab_routers:

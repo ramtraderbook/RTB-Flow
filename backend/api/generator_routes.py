@@ -183,6 +183,35 @@ def set_generator_components(engine: Any, storage: Any, ws_manager: Any) -> None
         logger.warning("Screening milestone fresh validation unavailable: %s", exc)
 
 
+def resolve_generator_db_path() -> str:
+    """Resolve the shared Data/Lab database independently of cwd by default."""
+    default = Path(__file__).resolve().parents[2] / "rtbflow.db"
+    return str(Path(os.environ.get("RTB_DB_PATH") or default).resolve())
+
+
+async def wait_for_generator_worker(proc: subprocess.Popen) -> int:
+    """Wait without leaving a blocking executor thread behind on cancellation."""
+    while (returncode := proc.poll()) is None:
+        await asyncio.sleep(0.25)
+    return returncode
+
+
+async def cancel_generator_watcher() -> None:
+    """Stop the API watcher, leaving its subprocess running."""
+    global _current_task, _current_process, _current_run_id
+    task = _current_task
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    _current_task = _current_process = _current_run_id = None
+
+
+def clear_generator_components() -> None:
+    """Release Lab's singleton references after its lifespan ends."""
+    global _engine, _storage, _ws_manager, _milestone_coordinator
+    _engine = _storage = _ws_manager = _milestone_coordinator = None
+
+
 async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[str, Any]]:
     if _milestone_coordinator is None or _storage is None:
         return []
@@ -1276,8 +1305,7 @@ async def _start_run_locked(body: RunBody) -> dict:
         _current_run_id = None
         raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
 
-    from backend.storage.database import DB_PATH as _DB_PATH
-    db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+    db_path = storage._db._path
     try:
         n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
     except HTTPException as exc:
@@ -1313,7 +1341,7 @@ async def _start_run_locked(body: RunBody) -> dict:
     async def _watch_auto_nautilus() -> None:
         global _current_run_id, _current_task, _current_process
         try:
-            ret = await asyncio.to_thread(n_proc.wait)
+            ret = await wait_for_generator_worker(n_proc)
             logger.info("Nautilus auto worker %s exited returncode=%s", run_id, ret)
             if _ws_manager and _storage is not None:
                 try:
@@ -1489,8 +1517,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
         raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
 
     # ── Lanzar worker subprocess ──────────────────────────────────────────────
-    from backend.storage.database import DB_PATH as _DB_PATH
-    db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
+    db_path = storage._db._path
     data_dir = getattr(engine, "data_dir", "data")
 
     # ── Nautilus dispatch (legacy engine retired — always Nautilus) ───────────
@@ -1521,7 +1548,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
     async def _watch_nautilus_subprocess() -> None:
         global _current_run_id, _current_task, _current_process
         try:
-            ret = await asyncio.to_thread(n_proc.wait)
+            ret = await wait_for_generator_worker(n_proc)
             logger.info("Nautilus worker %s exited returncode=%s", run_id, ret)
             if _ws_manager and _storage is not None:
                 try:
@@ -3151,7 +3178,6 @@ async def _start_llm_run_locked(
             "idempotent_replay": False,
         }
     # ── Lanzar worker en subprocess separado ──────────────────────────────────
-    from backend.storage.database import DB_PATH as _DB_PATH
     db_path = storage._db._path
     data_dir = getattr(engine, "data_dir", "data")
 
@@ -3211,8 +3237,7 @@ async def _start_llm_run_locked(
         global _current_run_id, _current_task, _current_process
         loop = asyncio.get_event_loop()
         try:
-            # asyncio.to_thread no bloquea el event loop
-            ret = await asyncio.to_thread(proc.wait)
+            ret = await wait_for_generator_worker(proc)
             if screening_milestone:
                 await run_milestone_recovery_pass(owner=f"worker-watch:{run_id}")
             logger.info("Worker subprocess terminó — run_id=%s returncode=%s", run_id, ret)

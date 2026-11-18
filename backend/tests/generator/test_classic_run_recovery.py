@@ -520,7 +520,7 @@ def mock_launch_dependencies(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, 'run_milestone_recovery_pass', AsyncMock(return_value=[]))
     proc = MagicMock(pid=1234)
     proc.wait.return_value = 0
-    proc.poll.return_value = None
+    proc.poll.side_effect = [None, 0]
     launch = MagicMock(return_value=(proc, 'synthetic.log'))
     popen = MagicMock(return_value=proc)
     monkeypatch.setattr(routes, '_launch_nautilus_worker', launch)
@@ -546,6 +546,7 @@ async def test_healthy_crossmode_start_spawns_once(context, monkeypatch, tmp_pat
         expected.update(total_strategies=1, semantic_violations=0)
     assert body == expected
     launch.assert_called_once()
+    assert launch.call_args.args[2] == storage._db._path
     popen.assert_not_called()
     await routes._current_task
 
@@ -586,6 +587,8 @@ async def test_healthy_llm_and_milestone_public_starts(context, monkeypatch, tmp
         expected['request_id'] = body['request_id']
     assert body == expected
     popen.assert_called_once()
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index('--db-path') + 1] == storage._db._path
     launch.assert_not_called()
     await routes._current_task
     if run_type == 'milestone':
