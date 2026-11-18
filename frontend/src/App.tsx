@@ -5,6 +5,7 @@ import useSignalDetector from './hooks/useSignalDetector'
 import useAlertDetector from './hooks/useAlertDetector'
 import useSparklineSampler from './hooks/useSparklineSampler'
 import useGeneratorProgressSync from './hooks/useGeneratorProgressSync'
+import useLabGeneratorProgress from './hooks/useLabGeneratorProgress'
 import { getAppProfile } from './config/appProfile'
 import Header from './components/Header'
 import Footer from './components/Footer'
@@ -24,6 +25,11 @@ import CampaignReportPage from './pages/CampaignReportPage'
 
 function GeneratorProgressSync() {
   useGeneratorProgressSync()
+  return null
+}
+
+function LabGeneratorProgress() {
+  useLabGeneratorProgress()
   return null
 }
 
@@ -47,6 +53,7 @@ export default function App() {
       }}
     >
       {profile !== 'data' && <GeneratorProgressSync />}
+      {profile === 'lab' && <LabGeneratorProgress />}
       <Header />
 
       <main

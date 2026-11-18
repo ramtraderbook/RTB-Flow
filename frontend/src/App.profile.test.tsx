@@ -3,7 +3,8 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 
-const hooks = vi.hoisted(() => ({ market: vi.fn(), progress: vi.fn() }))
+const hooks = vi.hoisted(() => ({ market: vi.fn(), progress: vi.fn(), labProgress: vi.fn() }))
+vi.mock('./hooks/useLabGeneratorProgress', () => ({ default: hooks.labProgress }))
 vi.mock('./hooks/useWebSocket', () => ({ default: hooks.market }))
 vi.mock('./hooks/useGeneratorProgressSync', () => ({ default: hooks.progress }))
 vi.mock('./hooks/useSignalDetector', () => ({ default: vi.fn() }))
@@ -33,7 +34,7 @@ const labLabels = ['AI', 'GEN', 'CACHE', 'NAUTILUS', 'LIVE', 'COMPARE', 'ROBUSTN
 function show(path: string) { return render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>) }
 
 describe('app profiles', () => {
-  beforeEach(() => { hooks.market.mockClear(); hooks.progress.mockClear() })
+  beforeEach(() => { hooks.market.mockClear(); hooks.progress.mockClear(); hooks.labProgress.mockClear() })
   afterEach(() => { cleanup(); vi.unstubAllEnvs() })
   it('Data renders only trading navigation and keeps market hooks without generator polling', () => {
     vi.stubEnv('VITE_APP_PROFILE', 'data')
@@ -43,6 +44,7 @@ describe('app profiles', () => {
     for (const name of labLabels) expect(screen.queryByRole('link', { name })).toBeNull()
     expect(hooks.market).toHaveBeenCalled()
     expect(hooks.progress).not.toHaveBeenCalled()
+    expect(hooks.labProgress).not.toHaveBeenCalled()
   })
   it.each(labRoutes)('Data does not expose %s', (path) => {
     vi.stubEnv('VITE_APP_PROFILE', 'data')
@@ -58,6 +60,7 @@ describe('app profiles', () => {
     for (const name of labLabels) expect(screen.getByRole('link', { name })).toBeTruthy()
     expect(hooks.market).toHaveBeenCalled()
     expect(hooks.progress).toHaveBeenCalled()
+    expect(hooks.labProgress).toHaveBeenCalled()
   })
   it('unset profile preserves trading root, all navigation and polling', () => {
     vi.stubEnv('VITE_APP_PROFILE', '')
@@ -67,6 +70,7 @@ describe('app profiles', () => {
     for (const name of labLabels) expect(screen.getByRole('link', { name })).toBeTruthy()
     expect(hooks.market).toHaveBeenCalled()
     expect(hooks.progress).toHaveBeenCalled()
+    expect(hooks.labProgress).not.toHaveBeenCalled()
   })
   it.each(labRoutes)('Lab and default retain %s', (path) => {
     for (const profile of ['lab', '']) {

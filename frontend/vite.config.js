@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 
@@ -21,7 +21,11 @@ export function isPrivateDataPath(url = '') {
   return segments[0] === 'api' && segments[1] === 'data' && segments[2] === 'v1'
 }
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '')
+  const isLab = env.VITE_APP_PROFILE === 'lab'
+  const labTarget = env.RTB_LAB_URL || (isLab ? 'http://127.0.0.1:8001' : '')
+  return {
   plugins: [react(), tailwindcss()],
   server: {
     // Match the supervisor's IPv4 probe and fail instead of drifting ports.
@@ -29,12 +33,14 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      ...(process.env.RTB_LAB_URL ? Object.fromEntries([
+      ...(labTarget ? Object.fromEntries([
         '/api/cache', '/api/nautilus/backtest', '/api/nautilus/live',
         '/api/nautilus/fleet', '/api/robustness', '/api/campaigns',
-      ].map(path => [path, { target: process.env.RTB_LAB_URL, changeOrigin: true }])) : {}),
-      ...(process.env.RTB_LAB_URL ? {
-        '/ws/nautilus/live': { target: process.env.RTB_LAB_URL, ws: true, changeOrigin: true },
+        ...(isLab ? ['/api/generator', '/api/research'] : []),
+      ].map(path => [path, { target: labTarget, changeOrigin: true }])) : {}),
+      ...(labTarget ? {
+        '/ws/nautilus/live': { target: labTarget, ws: true, changeOrigin: true },
+        ...(isLab ? { '/ws/lab/generator': { target: labTarget, ws: true, changeOrigin: true } } : {}),
       } : {}),
       '/api/ws': {
         target: 'ws://127.0.0.1:8000',
@@ -61,4 +67,5 @@ export default defineConfig({
     css: false,                     // no procesar CSS en tests
     forbidOnly: true,               // un .only colado hace fallar la suite (no pasa verde en CI)
   },
+  }
 })

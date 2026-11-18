@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import useStore from './useStore'
 import usePassiveLevelsStore from '../stores/passiveLevelsStore'
 import { WS_BASE } from '../config/endpoints'
+import { getAppProfile } from '../config/appProfile'
 
 /* eslint-disable react-hooks/exhaustive-deps */
 
@@ -539,7 +540,7 @@ export default function useWebSocket() {
             break
 
           case 'generator_progress':
-            s.updateGeneratorProgress(data)
+            if (getAppProfile() !== 'lab') s.updateGeneratorProgress(data)
             break
 
           case 'llm_activity':
