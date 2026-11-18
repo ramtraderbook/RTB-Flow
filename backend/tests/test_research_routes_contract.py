@@ -473,6 +473,25 @@ def test_live_scenarios_matches_saved_book_cell(client):
     assert "BELOW_PRIOR_VAL::break_both" not in cell_keys
 
 
+def test_live_scenarios_reuses_the_selected_study_b_book(client, monkeypatch):
+    book = _make_book()
+    calls = []
+
+    async def select(study_id):
+        calls.append(study_id)
+        return book if len(calls) == 1 else _make_book("different")
+
+    monkeypatch.setattr(research_routes_mod, "_freshest_data_book_for_study", select)
+    research_routes_mod.set_research_components(_fresh_live_state(opening_price=101.0))
+    response = client.get("/api/research/live/scenarios")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["context"]["prior_vah"] == 100.0
+    assert calls == ["B"]
+    assert body["scenarios"]
+    assert all(entry["book_id"] == book.book_id for entry in body["scenarios"] if entry["study_id"] == "B")
+
+
 def test_live_scenarios_empty_when_no_book_built(client):
     state = _fresh_live_state(opening_price=101.0)
     research_routes_mod.set_research_components(state)

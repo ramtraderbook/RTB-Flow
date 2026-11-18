@@ -48,6 +48,7 @@ from pydantic import BaseModel
 
 import backend.config as backend_config
 from backend.probability import book_store
+from backend.probability.live_market_inputs import capture_live_market_inputs
 from backend.probability.live_context import (
     LIVE_BOOK_MAX_STALE_DAYS,
     book_recency_staleness,
@@ -508,24 +509,7 @@ async def _build_live_context() -> tuple[Any, ProbabilityBook | None]:
     selections (e.g. a build job completing mid-request), so `context` would
     be built from book X while study B's scenarios matched against a
     DIFFERENT book Y."""
-    state = _require_app_state()
-    symbol = str(getattr(state, "symbol", "BTCUSDT") or "BTCUSDT").upper()
-
-    signal_engine = getattr(state, "signal_engine", None)
-    freshness = getattr(signal_engine, "freshness", None) if signal_engine is not None else None
-    is_stale = True  # honest default: no freshness tracker wired -> can't confirm fresh
-    if freshness is not None:
-        now_ms = time.time() * 1000
-        has_critical, _stale_sources = freshness.has_critical_stale(now_ms)
-        is_stale = bool(has_critical)
-
-    registry = getattr(state, "indicator_registry", None)
-    general = registry.get_module("general") if registry is not None else None
-    orderflow = registry.get_module("orderflow") if registry is not None else None
-
-    general_values = general.get_all_values() if general is not None else None
-    orderflow_values = orderflow.get_all_values() if orderflow is not None else None
-    price = getattr(state, "last_price", None)
+    inputs = capture_live_market_inputs(_require_app_state(), clock=time.time)
 
     # JD (spe-ui-explainers) — the FRESHEST-DATA book, not the most recently
     # BUILT one (see `_freshest_data_book_for_study`/`live_context.
@@ -534,11 +518,11 @@ async def _build_live_context() -> tuple[Any, ProbabilityBook | None]:
     prior_day_book = await _freshest_data_book_for_study(_LIVE_PRIOR_DAY_STUDY_ID)
 
     context = classify_live_context(
-        symbol=symbol,
-        is_stale=is_stale,
-        price=price,
-        general_values=general_values,
-        orderflow_values=orderflow_values,
+        symbol=inputs.symbol,
+        is_stale=inputs.is_stale,
+        price=inputs.price,
+        general_values=inputs.general_values,
+        orderflow_values=inputs.orderflow_values,
         prior_day_book=prior_day_book,
     )
     return context, prior_day_book
