@@ -33,7 +33,7 @@ Referencia: <https://github.com/microsoft/playwright-mcp>
 Requiere los 3 procesos arriba:
 ```bash
 # Terminal 1 — REQUIRES absolute --app-dir <ROOT_DIR> marker for supervisor trust gate
-python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --port 8000 --log-level warning
+python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --port 8000 --no-proxy-headers --log-level warning
 
 # Terminal 2
 .venv-nautilus/Scripts/python.exe scripts/run_live_nautilus.py \

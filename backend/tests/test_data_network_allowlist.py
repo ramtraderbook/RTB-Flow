@@ -165,3 +165,17 @@ def test_data_app_has_allowlist(monkeypatch):
     _assert_forbidden(denied)
     allowed = _exercise(app, _scope("http", ("127.0.0.1", 1234)))
     assert allowed[0]["status"] == 404
+
+
+def test_data_allowlist_runs_before_cors_preflight(monkeypatch):
+    from backend.main import app
+
+    monkeypatch.setattr(app, "middleware_stack", None)
+    headers = [
+        (b"origin", b"http://localhost:5173"),
+        (b"access-control-request-method", b"GET"),
+    ]
+    for peer, expected in [("192.0.2.1", 403), ("127.0.0.1", 200)]:
+        scope = _scope("http", (peer, 1234), headers)
+        scope["method"] = "OPTIONS"
+        assert _exercise(app, scope)[0]["status"] == expected
