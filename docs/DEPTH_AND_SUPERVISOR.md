@@ -400,6 +400,8 @@ lo conserva y un `start` sin `--split` limpia solo el flag guardado. Un
 `RTB_LAB_EXTERNAL=1` heredado sigue aplicando (legacy). El modo guardado no
 describe un backend ya activo ni lo reinicia para aplicar el cambio. Lab se controla independientemente con
 `python scripts/lab_supervisor.py start|stop|status|log` (start admite `--daemon`).
+En split, Data usa el frontend `data` en 5174; para iniciar la UI Lab en 5173,
+abrí otra consola Windows: `cd frontend && set VITE_APP_PROFILE=lab && npm run dev`.
 Perfiles del frontend: `frontend/README.md`. Producción sigue all-in-one hasta
 que el owner autorice el cutover.
 

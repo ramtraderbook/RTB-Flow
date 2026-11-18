@@ -2454,6 +2454,11 @@ def _start_uvicorn(
     child_env = os.environ.copy()
     if state is not None and state.get("split_mode") is True:
         child_env["RTB_LAB_EXTERNAL"] = "1"
+        saved = state.get("split_environment", {})
+        if isinstance(saved, dict):
+            for name in _SPLIT_ENV_NAMES:
+                if isinstance(saved.get(name), str):
+                    child_env[name] = saved[name]
     child_env["RTB_BACKEND_INSTANCE_TOKEN"] = instance_token
     child_env["RTB_BACKEND_STOP_TOKEN"] = coop_token
     # CS-02b: el hijo es el wrapper cooperativo (mismo cwd/app-dir/host/port;
@@ -2484,7 +2489,7 @@ def _start_uvicorn(
     return proc
 
 
-def _start_frontend() -> subprocess.Popen | None:
+def _start_frontend(split: bool = False) -> subprocess.Popen | None:
     """Lanza `npm run dev` desde frontend/. Logs sobreescriben logs/frontend.log.
 
     Retorna el Popen si arrancó, None si npm no está disponible o falló.
@@ -2506,14 +2511,17 @@ def _start_frontend() -> subprocess.Popen | None:
 
     try:
         _frontend_log_handle = open(FRONTEND_LOG_PATH, "w", encoding="utf-8")  # overwrite
+        frontend_env = {**os.environ, "VITE_APP_PROFILE": "data"} if split else None
+        extra = {"env": frontend_env} if split else {}
         proc = subprocess.Popen(
-            ["npm", "run", "dev"],
+            ["npm", "run", "dev", "--", "--port", "5174", "--strictPort"] if split else ["npm", "run", "dev"],
             cwd=str(FRONTEND_DIR),
             stdin=subprocess.DEVNULL,
             stdout=_frontend_log_handle,
             stderr=_frontend_log_handle,
             shell=True,  # necesario en Windows: npm es un .cmd, no un ejecutable
             creationflags=CREATE_NO_WINDOW,
+            **extra,
         )
         return proc
     except Exception as exc:
@@ -2856,25 +2864,27 @@ def _ensure_frontend(state: dict) -> None:
 
     Solo se llama una vez al inicio. No se reinicia si se cae.
     """
-    existing_pid = _get_pid_from_port(5173)
+    split = state.get("split_mode") is True
+    port = 5174 if split else 5173
+    existing_pid = _get_pid_from_port(port)
     if existing_pid:
         tracked_pid = state.get("frontend_pid")
         if tracked_pid and tracked_pid == existing_pid and _pid_alive(existing_pid):
             state["frontend_pid"] = existing_pid
-            logger.info("Frontend: ya corriendo en puerto 5173 (PID %d) — no se arranca de nuevo", existing_pid)
+            logger.info("Frontend: ya corriendo en puerto %d (PID %d) — no se arranca de nuevo", port, existing_pid)
         else:
             state["frontend_pid"] = None
             logger.warning(
-                "Frontend: puerto 5173 ocupado por PID %d no rastreado por este supervisor — no se va a adoptar ni matar.",
-                existing_pid,
+                "Frontend: puerto %d ocupado por PID %d no rastreado por este supervisor — no se va a adoptar ni matar.",
+                port, existing_pid,
             )
         return
 
     logger.info("Frontend: arrancando npm run dev (logs en %s)...", FRONTEND_LOG_PATH.name)
-    proc = _start_frontend()
+    proc = _start_frontend(split=True) if split else _start_frontend()
     if proc:
         state["frontend_pid"] = proc.pid
-        logger.info("Frontend: lanzado (PID %d) → http://localhost:5173", proc.pid)
+        logger.info("Frontend: lanzado (PID %d) → http://localhost:%d", proc.pid, port)
     else:
         state["frontend_pid"] = None
         logger.warning("Frontend: no se pudo arrancar (no crítico — backend y recorder siguen activos)")
@@ -4415,6 +4425,16 @@ def _stamp_session_boot(state: dict) -> None:
         )
 
 
+_SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS")
+
+
+def _record_split_environment(state: dict, split: bool) -> None:
+    if split:
+        state["split_environment"] = {name: os.environ[name] for name in _SPLIT_ENV_NAMES if name in os.environ}
+    else:
+        state.pop("split_environment", None)
+
+
 def _run_supervisor_loop(split: bool | None = None) -> None:
     """Bucle principal: health check cada 30s, reinicio automático, cooldown."""
     global _stop_flag
@@ -4428,6 +4448,7 @@ def _run_supervisor_loop(split: bool | None = None) -> None:
     state = _load_state()
     if split is not None:
         state["split_mode"] = split
+        _record_split_environment(state, split)
     # H1/W7: detectar el gap ANTES de sellar un heartbeat nuevo — la secuencia
     # detect→stamp→report vive en _boot_detect_and_stamp (helper testeado; el
     # orden es el invariante crítico: sellar primero mataría la detección).
@@ -5106,6 +5127,7 @@ def cmd_start(daemon: bool, split: bool = False) -> None:
         # PID + creation time in _stamp_session_boot.
         state["started_at"] = _now_iso()
         state["split_mode"] = split
+        _record_split_environment(state, split)
         # H2 — guard del race F6: si este snapshot stale del padre pisa el
         # init del hijo, que al menos NO resucite el contador de sesión viejo.
         state["session_restart_count"] = 0

@@ -37,6 +37,58 @@ def test_start_daemon_persists_requested_mode(monkeypatch, tmp_path, split):
     assert calls[0][2:] == (["start", "--split"] if split else ["start"])
 
 
+def test_split_persists_allowlisted_env_and_reinjects_backend(monkeypatch, tmp_path):
+    values = {'RTB_DB_PATH': '/fixture/db', 'RTB_DATA_RESEARCH_INPUTS': '1', 'RTB_DATA_AI_INPUTS': '1'}
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('RTB_SECRET_TOKEN', 'do-not-persist')
+    disk = {'supervisor_pid': None}
+    monkeypatch.setattr(supervisor, '_load_state', disk.copy)
+    monkeypatch.setattr(supervisor, '_save_state', lambda state: disk.update(state))
+    monkeypatch.setattr(supervisor, '_setup_logging', lambda: None)
+    monkeypatch.setattr(supervisor.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr(supervisor, '_get_process_info', lambda pid: None)
+    class BootReached(Exception): pass
+    monkeypatch.setattr(supervisor, '_sweep_stale_depthhf_marker', lambda state: (_ for _ in ()).throw(BootReached()))
+    with pytest.raises(BootReached):
+        supervisor.cmd_start(daemon=False, split=True)
+    assert disk['split_environment'] == values
+    assert 'do-not-persist' not in str(disk)
+    for key in values:
+        monkeypatch.delenv(key)
+    calls = []
+    monkeypatch.setattr(supervisor, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(supervisor, 'BACKEND_LOG_PATH', tmp_path / 'backend.log')
+    monkeypatch.setattr(supervisor, '_rotate_backend_log', lambda **kwargs: False)
+    monkeypatch.setattr(supervisor, '_remove_stale_coop_files', lambda *args: None)
+    monkeypatch.setattr(supervisor, '_backend_python_executable', lambda env: 'python-test')
+    monkeypatch.setattr(supervisor.subprocess, 'Popen', lambda args, **kwargs: calls.append(kwargs) or SimpleNamespace(pid=44))
+    supervisor._start_uvicorn(state=disk)
+    assert {key: calls[0]['env'][key] for key in values} == values
+
+
+@pytest.mark.parametrize('split,port', [(True, 5174), (False, 5173)])
+def test_frontend_launch_respects_profile_and_port(monkeypatch, tmp_path, split, port):
+    calls = []
+    probes = []
+    monkeypatch.setattr(supervisor, 'FRONTEND_DIR', tmp_path)
+    monkeypatch.setattr(supervisor, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(supervisor, 'FRONTEND_LOG_PATH', tmp_path / 'frontend.log')
+    monkeypatch.setattr(supervisor, '_get_pid_from_port', lambda value: probes.append(value))
+    monkeypatch.setattr(supervisor.subprocess, 'Popen', lambda args, **kwargs: calls.append((args, kwargs)) or SimpleNamespace(pid=44))
+    state = {'split_mode': split}
+    supervisor._ensure_frontend(state)
+    assert probes == [port]
+    args, kwargs = calls[0]
+    if split:
+        assert args == ['npm', 'run', 'dev', '--', '--port', '5174', '--strictPort']
+        assert kwargs['env']['VITE_APP_PROFILE'] == 'data'
+    else:
+        assert args == ['npm', 'run', 'dev']
+        assert 'env' not in kwargs
+    assert state['frontend_pid'] == 44
+
+
 @pytest.mark.parametrize("split", [True, False])
 def test_backend_launch_mode(monkeypatch, tmp_path, split):
     calls = []

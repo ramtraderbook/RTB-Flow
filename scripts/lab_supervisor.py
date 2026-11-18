@@ -237,7 +237,13 @@ def restart_delay(count, history):
     history.append(now)
     if len(history) >= COOLDOWN_RESTARTS:
         logging.warning('Lab restart cooldown')
-        time.sleep(COOLDOWN_SECONDS)
+        remaining = COOLDOWN_SECONDS
+        while remaining > 0:
+            if load_state().get('stopped'):
+                return
+            interval = min(1, remaining)
+            time.sleep(interval)
+            remaining -= interval
         history.clear()
     else:
         time.sleep(min(BACKOFF_CAP, BACKOFF_BASE * 2 ** min(count - 1, 30)))
@@ -263,29 +269,34 @@ def supervise():
         if load_state().get('session') == state['session'] and load_state().get('stopped'):
             return
         child = launch_child()
-        state.update(pid=child.pid, pid_created=process_creation_time(child.pid), started_at=datetime.now(timezone.utc).isoformat())
-        save_state(state)
-        if load_state().get('stopped'):
-            stop_child(child)
-            return
-        failures = 0
-        while child.poll() is None:
-            time.sleep(HEALTH_INTERVAL)
+        try:
+            state.update(pid=child.pid, pid_created=process_creation_time(child.pid), started_at=datetime.now(timezone.utc).isoformat())
+            save_state(state)
             if load_state().get('stopped'):
                 stop_child(child)
                 return
-            if child.poll() is not None:
-                break
-            failures = 0 if healthy() else failures + 1
-            if failures >= HEALTH_FAILURES:
-                # Only the child handle created by this supervisor is signalled here.
-                child.terminate()
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    logging.error('Lab did not stop; refusing to spawn another')
+            failures = 0
+            while child.poll() is None:
+                time.sleep(HEALTH_INTERVAL)
+                if load_state().get('stopped'):
+                    stop_child(child)
                     return
-                break
+                if child.poll() is not None:
+                    break
+                failures = 0 if healthy() else failures + 1
+                if failures >= HEALTH_FAILURES:
+                    # Only the child handle created by this supervisor is signalled here.
+                    child.terminate()
+                    try:
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        logging.error('Lab did not stop; refusing to spawn another')
+                        return
+                    break
+        except KeyboardInterrupt:
+            if child.poll() is None:
+                stop_child(child)
+            return
         if load_state().get('stopped'):
             return
         state['restart_count'] += 1

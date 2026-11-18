@@ -174,6 +174,27 @@ class TestLaunchLock:
         assert wd._acquire_launch_lock() is False
 
 
+def test_split_relaunch_reinjects_only_allowlisted_state(monkeypatch, tmp_path):
+    state = {'supervisor_pid': 42, 'split_mode': True, 'split_environment': {
+        'RTB_DB_PATH': '/fixture/db', 'RTB_DATA_RESEARCH_INPUTS': '1',
+        'RTB_DATA_AI_INPUTS': '1', 'RTB_SECRET_TOKEN': 'not-allowed'}}
+    calls = []
+    monkeypatch.setattr(wd, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(wd, '_load_state', lambda: state)
+    monkeypatch.setattr(wd, '_pid_liveness_probe', lambda pid: (False, None))
+    monkeypatch.setattr(wd, '_reset_indeterminate_streak', lambda: None)
+    monkeypatch.setattr(wd, '_acquire_launch_lock', lambda: True)
+    monkeypatch.setattr(wd, '_release_launch_lock', lambda: None)
+    monkeypatch.setattr(wd.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(wd.subprocess, 'Popen', lambda args, **kwargs: calls.append(kwargs) or type('Proc', (), {'pid': 43})())
+    assert wd.run_once() == wd.LAUNCH
+    env = calls[0]['env']
+    assert env['RTB_DB_PATH'] == '/fixture/db'
+    assert env['RTB_DATA_RESEARCH_INPUTS'] == '1'
+    assert env['RTB_DATA_AI_INPUTS'] == '1'
+    assert env.get('RTB_SECRET_TOKEN') != 'not-allowed'
+
+
 class TestSpawnSupervisor:
     def test_spawn_uses_detached_flags_and_root_cwd_and_start_arg(self, monkeypatch, tmp_path):
         monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)

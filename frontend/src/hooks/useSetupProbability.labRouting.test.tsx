@@ -6,8 +6,8 @@ afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); localSto
 it.each([
   ['', 'http://lab:8001', 'http://data:8000'],
   ['data', 'http://lab:8001', 'http://data:8000'],
-  ['lab', '', `${window.location.protocol}//${window.location.hostname}:8001`],
-  ['lab', 'http://lab:8001', 'http://lab:8001'],
+  ['lab', '', ''],
+  ['lab', 'http://lab:8001', ''],
 ])('routes real research fetches for profile %s and Lab URL %s', async (profile, lab, expected) => {
   vi.stubEnv('VITE_APP_PROFILE', profile)
   vi.stubEnv('VITE_API_BASE_URL', 'http://data:8000')

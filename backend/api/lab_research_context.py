@@ -6,6 +6,8 @@ import json
 import math
 import re
 import time
+from datetime import datetime, timezone
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -116,13 +118,43 @@ def _filesystem_books(study_id: str):
     return books
 
 
+_SELECTION_CACHE: dict[str, tuple[tuple, Any]] = {}
+_SELECTION_LOCK = Lock()
+
+
+def _select_cached(study_id: str):
+    # Include the resolved directory so independent working directories never share selections.
+    directory = book_store.book_dir(study_id)
+    with _SELECTION_LOCK:
+        try:
+            entries = []
+            for path in directory.glob("*.json"):
+                stat = path.stat()
+                entries.append((path.name, stat.st_mtime_ns, stat.st_size))
+            fingerprint = (str(directory.resolve()), tuple(sorted(entries)),
+                           datetime.now(timezone.utc).date())
+        except OSError:
+            # A transient scan failure must not create a reusable empty selection.
+            fingerprint = None
+        cached = _SELECTION_CACHE.get(study_id)
+        if fingerprint is not None and cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        books = _filesystem_books(study_id)
+        selector = select_freshest_data_book if study_id == "B" else select_freshest_data_book_by_recency
+        selected = selector(books)
+        if fingerprint is not None:
+            _SELECTION_CACHE[study_id] = (fingerprint, selected)
+        else:
+            _SELECTION_CACHE.pop(study_id, None)
+        return selected
+
+
 def _select_filesystem_book():
-    return select_freshest_data_book(_filesystem_books("B"))
+    return _select_cached("B")
 
 
 async def _select_other_filesystem_book(study_id: str):
-    books = await asyncio.to_thread(_filesystem_books, study_id)
-    return select_freshest_data_book_by_recency(books)
+    return await asyncio.to_thread(_select_cached, study_id)
 
 
 def create_lab_research_context_router(port: str, *, transport: httpx.AsyncBaseTransport | None = None) -> APIRouter:

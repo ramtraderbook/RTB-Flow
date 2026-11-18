@@ -43,8 +43,43 @@ def test_restart_backoff_and_cooldown(lab, monkeypatch):
     for count in range(1, lab.COOLDOWN_RESTARTS + 1):
         lab.restart_delay(count, history)
     assert sleeps[:2] == [lab.BACKOFF_BASE, lab.BACKOFF_BASE * 2]
-    assert sleeps[-1] == lab.COOLDOWN_SECONDS
+    assert sum(sleeps[2:]) == lab.COOLDOWN_SECONDS
+    assert max(sleeps[2:]) <= 1
     assert history == []
+
+
+def test_cooldown_stop_releases_supervisor_lock(lab, monkeypatch):
+    sleeps = []
+    lock = SimpleNamespace(close=lambda: sleeps.append('closed'))
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: lock)
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
+    monkeypatch.setattr(lab, 'launch_child', lambda: SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: 100)
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            state = lab.load_state()
+            lab.STOP.write_text(lab.json.dumps({'session': state['session']}), encoding='utf-8')
+    monkeypatch.setattr(lab.time, 'sleep', sleep)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 0
+    assert sleeps[-1] == 'closed'
+    assert sleeps[2] <= 1
+    assert len(sleeps) == 4
+
+
+def test_foreground_interrupt_stops_owned_child_and_releases_lock(lab, monkeypatch):
+    events = []
+    child = SimpleNamespace(pid=42, poll=lambda: None,
+                            terminate=lambda: events.append('terminate'),
+                            wait=lambda timeout: events.append(('wait', timeout)))
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: SimpleNamespace(close=lambda: events.append('closed')))
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
+    monkeypatch.setattr(lab, 'launch_child', lambda: child)
+    monkeypatch.setattr(lab.time, 'sleep', lambda seconds: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 0
+    assert events == ['terminate', ('wait', 10), 'closed']
 
 
 def test_exit_causes_restart(lab, monkeypatch):

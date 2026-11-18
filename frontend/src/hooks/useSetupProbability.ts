@@ -31,13 +31,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { API_BASE } from '../config/endpoints'
 import { getAppProfile } from '../config/appProfile'
 
-// In the Lab profile the Probability screen belongs to Lab and must never fall
-// back to Data: use VITE_LAB_URL, else Lab's default local port.
-const LAB_ORIGIN: string = import.meta.env.VITE_LAB_URL || (typeof window !== 'undefined'
-  ? `${window.location.protocol}//${window.location.hostname}:8001`
-  : 'http://localhost:8001')
-
-export const RESEARCH_BASE = `${getAppProfile() === 'lab' ? LAB_ORIGIN : API_BASE}/api/research`
+// Lab research stays same-origin; its Vite proxy routes requests to Lab.
+export const RESEARCH_BASE = `${getAppProfile() === 'lab' ? '' : API_BASE}/api/research`
 const LIVE_POLL_MS = 15000
 const BUILD_POLL_INTERVAL_MS = 3000
 const BUILD_STORAGE_KEY = 'rtb.setupProbability.build.jobId'

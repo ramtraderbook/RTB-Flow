@@ -67,6 +67,7 @@ from backend.probability.types import ProbabilityBook
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/research", tags=["research"])
+read_only_router = APIRouter(prefix="/api/research", tags=["research"])
 
 DISCLAIMER = (
     "Setup Probability Engine (SPE) output is a read-only historical-frequency "
@@ -183,6 +184,7 @@ def mount_data_research_inputs(app: FastAPI) -> None:
 # ── Studies ──────────────────────────────────────────────────────────────
 
 @router.get("/studies")
+@read_only_router.get("/studies")
 async def list_studies() -> dict:
     studies = studies_registry.list_studies()
     return {
@@ -436,6 +438,7 @@ def _load_book_or_404(book_id: str) -> ProbabilityBook:
 
 
 @router.get("/books")
+@read_only_router.get("/books")
 async def list_books(study_id: str | None = None) -> dict:
     if study_id is not None:
         _reject_unsafe_id(study_id, param_name="study_id")
@@ -448,6 +451,7 @@ async def list_books(study_id: str | None = None) -> dict:
 
 
 @router.get("/books/latest")
+@read_only_router.get("/books/latest")
 async def get_latest_book(study_id: str) -> dict:
     _reject_unsafe_id(study_id, param_name="study_id")
     book = await _latest_book_for_study(study_id)
@@ -462,6 +466,7 @@ async def get_latest_book(study_id: str) -> dict:
 
 
 @router.get("/books/{book_id}")
+@read_only_router.get("/books/{book_id}")
 async def get_book(book_id: str, page: int = 1, page_size: int = 50) -> dict:
     _reject_unsafe_id(book_id, param_name="book_id")
     if page < 1 or page_size < 1:
@@ -496,6 +501,7 @@ def _reject_path_traversal(value: str, *, param_name: str) -> None:
 
 
 @router.get("/cells/{study_id}/{cell_key}")
+@read_only_router.get("/cells/{study_id}/{cell_key}")
 async def get_cell(study_id: str, cell_key: str) -> dict:
     """Single-cell full disclosure envelope (spec.md "Cell endpoint returns
     the full disclosure envelope") — resolved against the LATEST book for
@@ -584,6 +590,7 @@ async def _build_live_context() -> tuple[Any, ProbabilityBook | None]:
 
 
 @router.get("/live/context")
+@read_only_router.get("/live/context")
 async def get_live_context() -> dict:
     context, _prior_day_book = await _build_live_context()
     payload = context.to_dict()
@@ -592,6 +599,7 @@ async def get_live_context() -> dict:
 
 
 @router.get("/live/scenarios")
+@read_only_router.get("/live/scenarios")
 async def get_live_scenarios() -> dict:
     context, prior_day_book = await _build_live_context()
     return await _assemble_live_scenarios(context, prior_day_book, _freshest_data_book_by_recency_for_study)

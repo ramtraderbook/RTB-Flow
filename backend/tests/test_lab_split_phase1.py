@@ -57,7 +57,7 @@ def test_external_lab_removes_only_lab_routes_in_same_order():
     assert [route for route in actual if route[1] == '/api/analysis' or route[1].startswith('/api/analysis/')] == [
         ['APIRoute', '/api/analysis/snapshot', ['GET']],
     ]
-    assert actual == [route for route in baseline if not is_lab(route) and not route[1].startswith('/api/generator') and (not route[1].startswith('/api/analysis') or route[1] == '/api/analysis/snapshot')]
+    assert actual == [route for route in baseline if not is_lab(route) and not route[1].startswith('/api/generator') and (not route[1].startswith('/api/analysis') or route[1] == '/api/analysis/snapshot') and route[1] not in ('/api/research/books/build', '/api/research/jobs', '/api/research/jobs/{job_id}', '/api/research/jobs/{job_id}/cancel')]
 
 
 def test_lab_routes_and_health(monkeypatch):

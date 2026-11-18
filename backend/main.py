@@ -47,7 +47,10 @@ from backend.api.generator_routes import (
     run_milestone_recovery_pass,
     set_generator_components,
 )
-from backend.api.research_routes import router as research_router, set_research_components, mount_data_research_inputs
+from backend.api.research_routes import (
+    router as research_router, read_only_router as research_read_only_router,
+    set_research_components, mount_data_research_inputs,
+)
 from backend.api.data_ai_inputs import mount_data_ai_inputs
 from backend.api.lab_routers import (
     available_lab_routers,
@@ -1512,7 +1515,10 @@ async def lifespan(app: FastAPI):
     logger.info("Iniciando RTB-Flow v1.0 Backend...")
 
     # 1. Base de datos
-    state.db = Database(resolve_data_db_path())
+    db_path = resolve_data_db_path()
+    if os.environ.get("RTB_LAB_EXTERNAL") == "1":
+        logger.info("Data database path: %s", db_path)
+    state.db = Database(db_path)
     await state.db.connect()
 
     # 2. Clientes externos
@@ -1974,7 +1980,7 @@ lab_routers = available_lab_routers() if os.environ.get("RTB_LAB_EXTERNAL") != "
 # Cache precedes research in the original route table; Nautilus routers follow it.
 if lab_routers:
     app.include_router(lab_routers[0])
-app.include_router(research_router)
+app.include_router(research_read_only_router if os.environ.get("RTB_LAB_EXTERNAL") == "1" else research_router)
 mount_data_research_inputs(app)
 mount_data_ai_inputs(app, state)
 for router in lab_routers[1:]:

@@ -529,7 +529,10 @@ def _clear_foreign_supervisor_ref(probed_pid: int) -> str:
 
 
 # ── Lanzamiento desacoplado ──────────────────────────────────────────────────
-def _spawn_supervisor(split: bool = False) -> subprocess.Popen:
+_SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS")
+
+
+def _spawn_supervisor(split: bool = False, split_environment: object = None) -> subprocess.Popen:
     """Lanza ``supervisor.py start`` DESACOPLADO de este proceso — mismo
     recipe que ``cmd_start --daemon`` (DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP).
     Crítico: un hijo NORMAL de este watchdog moriría con él en cuanto el
@@ -540,12 +543,22 @@ def _spawn_supervisor(split: bool = False) -> subprocess.Popen:
     (el snapshot de ESTE proceso pisando el boot-stamp del hijo si el timing
     se solapa)."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    extra = {}
+    if split:
+        env = os.environ.copy()
+        saved = split_environment if isinstance(split_environment, dict) else {}
+        for name in _SPLIT_ENV_NAMES:
+            env.pop(name, None)
+            if isinstance(saved.get(name), str):
+                env[name] = saved[name]
+        extra['env'] = env
     return subprocess.Popen(
         [sys.executable, str(SUPERVISOR_PY), "start"] + (["--split"] if split else []),
         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         cwd=str(ROOT_DIR),
+        **extra,
     )
 
 
@@ -649,7 +662,7 @@ def run_once(dry_run: bool = False) -> str:
             # `start` humano), NO spawnear — sería un segundo supervisor.
             if _clear_foreign_supervisor_ref(tracked_pid) == CLEAR_PID_CHANGED:
                 return decision
-        proc = _spawn_supervisor(split=True) if is_dict_state and state.get("split_mode") is True else _spawn_supervisor()
+        proc = _spawn_supervisor(split=True, split_environment=state.get("split_environment")) if is_dict_state and state.get("split_mode") is True else _spawn_supervisor()
         logger.info("supervisor lanzado (PID subprocess=%d) — esperando %ds", proc.pid, POST_SPAWN_WAIT_S)
         time.sleep(POST_SPAWN_WAIT_S)
         reloaded = _load_state()
