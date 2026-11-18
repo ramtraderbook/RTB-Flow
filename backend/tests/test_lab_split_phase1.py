@@ -63,7 +63,7 @@ def test_lab_routes_and_health():
     baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert [route for route in actual if is_lab(route)] == [route for route in baseline if is_lab(route)]
     assert ["APIRoute", "/api/lab/health", ["GET"]] in actual
-    excluded = ("/api/ws", "/api/generator", "/api/research", "/api/analysis", "/api/price")
+    excluded = ("/api/ws", "/api/generator", "/api/analysis", "/api/price")
     assert not any(route[1].startswith(excluded) for route in actual)
     with TestClient(app) as client:
         response = client.get("/api/lab/health")

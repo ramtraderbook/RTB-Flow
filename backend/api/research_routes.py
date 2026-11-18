@@ -843,6 +843,7 @@ async def _index_built_book(study_id: str, book_id: str) -> None:
         return
     db = _get_db()
     if db is None:
+        # Lab has no Data database; the canonical file remains discoverable.
         return
     try:
         await db.save_probability_book_index(_index_entry_from_book(book))
