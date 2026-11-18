@@ -70,6 +70,12 @@ Para Vite dev, definir `RTB_LAB_URL=http://127.0.0.1:8001` para enrutar los pref
 
 En el ensayo de fase 1, usar el mismo checkout y rutas de cache/resultados mientras el generador sigue en Data. Dejar terminar los trabajos de cache y robustez antes de cambiar de modo o reiniciar Lab: los registros de trabajos activos viven en memoria. Comprobar HTTP y WebSocket desde el navegador y verificar que un reinicio de Lab no interrumpe la captura de Data. El corte de producción requiere autorización explícita del owner y una ventana planificada.
 
+## Contrato privado de inputs de research (T8, aditivo)
+
+Data monta `GET /api/data/v1/research/live-inputs` solo si el entorno del proceso contiene `RTB_DATA_RESEARCH_INPUTS=1`; por defecto no existe y nunca aparece en OpenAPI. Es lectura interna, sin credenciales, `Cache-Control: no-store`: retorna `symbol`, `is_stale`, `captured_at_ms` (UTC, milisegundos), `price`, `general_values` y `orderflow_values`. Los valores generales se limitan a `volume_5m_zscore`, `price_prev_high_daily`, `price_prev_low_daily`, `price_high_daily` y `price_low_daily`; orderflow solo contiene `delta_history_5m`, en orden, con `delta` por barra. Se preservan null, claves ausentes y cero; formas no soportadas o números no finitos responden 503, sin fabricar datos. El timestamp es de captura, no del evento de mercado. No mueve research ni prueba un consumidor o continuidad de captura.
+
+Solo acceso directo local: se comprueba la IP cliente ASGI como loopback y no se interpretan cabeceras de forwarding en el handler. **No reenviar esta ruta desde ingress o proxy público**; servirla únicamente mediante acceso local directo. Middleware de proxy del servidor puede reescribir la IP cliente ASGI antes del handler, por lo que ese control por sí solo no asegura la frontera detrás de un proxy. No enviar secretos por esta ruta. No usar estos indicadores para decisiones de trading.
+
 ## Consecuencias
 
 - Lab se puede reiniciar sin cortar la captura en cuanto las fases 1+2 estén activas en producción.

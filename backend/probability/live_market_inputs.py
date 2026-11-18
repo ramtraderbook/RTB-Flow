@@ -28,7 +28,9 @@ class LiveMarketInputs:
     orderflow_values: dict[str, Any] | None
 
 
-def _select(values: dict[str, Any] | None, keys: tuple[str, ...]) -> dict[str, Any] | None:
+def _select(values: dict[str, Any] | None, keys: tuple[str, ...], *, strict: bool = False) -> dict[str, Any] | None:
+    if strict and values is not None and type(values) is not dict:
+        raise ValueError("unsupported indicator collection")
     if values is None:
         return None
     if not values:
@@ -36,7 +38,7 @@ def _select(values: dict[str, Any] | None, keys: tuple[str, ...]) -> dict[str, A
     return {key: values[key] for key in keys if key in values}
 
 
-def capture_live_market_inputs(state: Any, *, clock: Callable[[], float]) -> LiveMarketInputs:
+def capture_live_market_inputs(state: Any, *, clock: Callable[[], float], strict: bool = False) -> LiveMarketInputs:
     """Capture only classifier inputs; do not normalize or parse indicator values."""
     symbol = str(getattr(state, "symbol", "BTCUSDT") or "BTCUSDT").upper()
     signal_engine = getattr(state, "signal_engine", None)
@@ -49,8 +51,8 @@ def capture_live_market_inputs(state: Any, *, clock: Callable[[], float]) -> Liv
     registry = getattr(state, "indicator_registry", None)
     general = registry.get_module("general") if registry is not None else None
     orderflow = registry.get_module("orderflow") if registry is not None else None
-    general_values = _select(general.get_all_values() if general is not None else None, _GENERAL_KEYS)
-    orderflow_values = _select(orderflow.get_all_values() if orderflow is not None else None, _ORDERFLOW_KEYS)
+    general_values = _select(general.get_all_values() if general is not None else None, _GENERAL_KEYS, strict=strict)
+    orderflow_values = _select(orderflow.get_all_values() if orderflow is not None else None, _ORDERFLOW_KEYS, strict=strict)
     if orderflow_values is not None and "delta_history_5m" in orderflow_values:
         history = orderflow_values["delta_history_5m"]
         # DeltaCalculator publishes a list of ordinary bar dictionaries. Copy

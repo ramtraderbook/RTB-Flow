@@ -46,7 +46,7 @@ from backend.api.generator_routes import (
     run_milestone_recovery_pass,
     set_generator_components,
 )
-from backend.api.research_routes import router as research_router, set_research_components
+from backend.api.research_routes import router as research_router, set_research_components, mount_data_research_inputs
 from backend.api.lab_routers import (
     available_lab_routers,
     warn_if_live_api_unprotected as _warn_if_live_api_unprotected,
@@ -1954,6 +1954,7 @@ lab_routers = available_lab_routers() if os.environ.get("RTB_LAB_EXTERNAL") != "
 if lab_routers:
     app.include_router(lab_routers[0])
 app.include_router(research_router)
+mount_data_research_inputs(app)
 for router in lab_routers[1:]:
     app.include_router(router)
 

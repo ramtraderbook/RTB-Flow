@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ipaddress
+import math
 import os
 import re
 import subprocess
@@ -43,7 +45,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import backend.config as backend_config
@@ -123,6 +126,58 @@ def _require_app_state() -> Any:
             detail="Research live components not initialized (set_research_components not called yet)",
         )
     return _app_state
+
+
+# Private additive Data contract; never mount on a public ingress.
+_data_inputs_router = APIRouter()
+
+
+def _wire_number(value: Any) -> Any:
+    if value is None:
+        return None
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+        raise ValueError("unsupported market value")
+    return value
+
+
+@_data_inputs_router.get("/api/data/v1/research/live-inputs", include_in_schema=False)
+async def get_data_research_live_inputs(request: Request) -> JSONResponse:
+    headers = {"Cache-Control": "no-store"}
+    try:
+        client = request.client
+        loopback = client is not None and ipaddress.ip_address(client.host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        return JSONResponse({"detail": "Direct loopback access required"}, status_code=403, headers=headers)
+    try:
+        captured_at = time.time()
+        inputs = capture_live_market_inputs(_require_app_state(), clock=lambda: captured_at, strict=True)
+        general = inputs.general_values
+        if general is not None:
+            general = {key: _wire_number(value) for key, value in general.items()}
+        orderflow = inputs.orderflow_values
+        if orderflow is not None and "delta_history_5m" in orderflow:
+            history = orderflow["delta_history_5m"]
+            if history is not None:
+                if type(history) is not list or any(type(bar) is not dict or "delta" not in bar for bar in history):
+                    raise ValueError("unsupported delta history")
+                history = [{"delta": _wire_number(bar["delta"])} for bar in history]
+            orderflow = {"delta_history_5m": history}
+        payload = {
+            "symbol": inputs.symbol, "is_stale": inputs.is_stale,
+            "captured_at_ms": int(captured_at * 1000), "price": _wire_number(inputs.price),
+            "general_values": general, "orderflow_values": orderflow,
+        }
+        return JSONResponse(payload, headers=headers)
+    except (HTTPException, ValueError, TypeError, OverflowError):
+        return JSONResponse({"detail": "Research market inputs unavailable"}, status_code=503, headers=headers)
+
+
+def mount_data_research_inputs(app: FastAPI) -> None:
+    """Mount only when the Data process explicitly opts in at startup."""
+    if os.environ.get("RTB_DATA_RESEARCH_INPUTS") == "1":
+        app.include_router(_data_inputs_router)
 
 
 # ── Studies ──────────────────────────────────────────────────────────────
