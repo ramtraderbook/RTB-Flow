@@ -228,4 +228,14 @@ describe('LLMQualityPanel', () => {
     expect(screen.getByText('El embudo no se compara entre corpus distintos o desconocidos.')).toBeInTheDocument()
     expect(screen.queryByText('YAML parseado: 2 → 7')).toBeNull()
   })
+
+  it('stops polling once the report is definitively unavailable (404)', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 404 })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<LLMQualityPanel runId="run-off" />)
+    await act(async () => {})
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })

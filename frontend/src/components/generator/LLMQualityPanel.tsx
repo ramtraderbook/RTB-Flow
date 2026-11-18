@@ -127,7 +127,12 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
       const failed = () => { if (current()) setResult(prev => (prev && prev.runId === runId ? { ...prev, stale: true } : null)) }
       fetch(url)
         .then(async response => {
-          if (response.status === 404) { if (current()) setResult(null); return undefined }
+          if (response.status === 404) {
+            // Definitivo (flag OFF, run histórico o borrado): dejar de consultar este run.
+            clearInterval(interval)
+            if (current()) setResult(null)
+            return undefined
+          }
           return response.ok ? response.json() : null
         })
         .then(report => {
