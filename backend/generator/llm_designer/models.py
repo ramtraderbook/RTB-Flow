@@ -146,10 +146,14 @@ class DesignerConfig:
 
     features: GeneratorFeatures = field(default_factory=GeneratorFeatures)
     planner_mode: str = "off"
+    critic_mode: str = "deterministic"
+    """'llm' suma el crítico LLM consultivo (M6.3) al determinístico; requiere hypothesis_critic_v1."""
 
     def __post_init__(self) -> None:
         if self.planner_mode not in ("off", "separate", "embedded"):
             raise ValueError("planner_mode must be 'off', 'separate' or 'embedded'")
+        if self.critic_mode not in ("deterministic", "llm"):
+            raise ValueError("critic_mode must be 'deterministic' or 'llm'")
 
 
 # ─── IterationResult ──────────────────────────────────────────────────────────

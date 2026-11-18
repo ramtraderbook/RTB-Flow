@@ -37,4 +37,5 @@ def designer_config_from_payload(designer_payload: dict, run_id: str) -> Designe
         max_context_turns=int(designer_payload.get("max_context_turns", 20)),
         features=features,
         planner_mode=designer_payload.get("planner_mode", "off"),
+        critic_mode=designer_payload.get("critic_mode", "deterministic"),
     )

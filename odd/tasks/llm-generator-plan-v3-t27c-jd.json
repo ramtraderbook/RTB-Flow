@@ -1,0 +1,171 @@
+{
+  "target": "T27 integration of the adopted LLM critic (critic_mode=llm)",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3202",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The integration invokes LLMCritic's JSON response mode for every provider. AnthropicProvider passes an unsupported betas argument to messages.create (confirmed against the installed SDK), while OpenCode Zen's Anthropic path prefills '{' without restoring it in the returned content. Normal JSON continuations fail LLMCritic.parse. These supported provider paths therefore produce critic_unavailable instead of the advertised review; Zen can incur charges for unusable responses."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3202",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "LLMCritic is constructed without the run's max_tokens, so every critic request uses its default 1500-token cap even when the operator configured a smaller request limit. A synthetic execution with max_tokens=64 confirmed a 1500-token critic request. This bypasses the configured output-cost limit required by M6.3."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3193",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Advisory failures append the existing critic_unavailable code even though the deterministic critic completed successfully. quality_report.py ignores source when interpreting that code: a synthetic successful deterministic review followed by an LLM failure yielded critic_ok=0 and critic_unavailable=1. An exhausted advisory budget or provider outage therefore makes the quality funnel report the completed deterministic review as unavailable."
+    },
+    {
+      "id": "JD-A-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/models.py:149",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The new critic_mode is absent from quality_report.py's generation comparison fields. Two otherwise identical persisted configurations with deterministic versus llm mode produce generation.differences=[], confirmed synthetically. Operators comparing the critic's cost and findings cannot see the configuration difference responsible for them."
+    },
+    {
+      "id": "JD-A-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3208",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Critic usage is merged into generation totals without persisting a critic-call record, resolved model, template version, or separate tokens/cost. Successful empty or fully deduplicated reviews leave no critic-specific execution evidence. This misses the explicit M6 provenance requirement and prevents operators from auditing which critic version ran or separating its spend from strategy generation."
+    },
+    {
+      "id": "JD-A-006",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3208",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The extra awaited critic request adds tokens and cost but never updates result.latency_ms. Downstream persistence and quality reports retain the original generation latency, excluding critic execution and retry time. Consequently enabling the critic can substantially increase runtime while the reported latency comparison shows no corresponding increase."
+    },
+    {
+      "id": "JD-A-007",
+      "lens": "judgment-day",
+      "location": "docs/LLM_GENERATOR.md:44",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The existing causal-critic paragraph still says critic_mode=llm is deferred pending a real-provider benchmark, directly contradicting the newly added paragraph announcing its adoption and availability. Operators receive conflicting instructions about whether this mode is implemented."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:89",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`unavailable()` matches any `critic_unavailable` code regardless of `source`. With critic_mode=llm, an iteration whose deterministic critic ran cleanly but whose LLM call failed or was skipped for budget (iterator.py:3193) drops out of `critic_ok` and is counted under 'Crítico no disponible'. The quality funnel then under-reports deterministic critic coverage, and runs with and without the LLM critic are no longer comparable on that stage. No test covers source=llm entries in the report."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:144",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`_GENERATION_DEFAULTS`/`_GENERATION_FIELDS` do not include `critic_mode`. `/quality/compare` therefore reports two runs that differ only in critic_mode (deterministic vs llm) as having equal generation config, while their cost, tokens, critic_unavailable counts and warnings differ because of the extra paid call. The operator cannot attribute the difference; docs/LLM_GENERATOR.md lists the generation differences without it."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3205",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Usage accounting (int()/float() at 3205-3208) and the two lazy imports at 3187-3188 sit outside the try block. A synthetic run with a non-numeric `usage.prompt_tokens` raised ValueError out of `_apply_hypothesis_critic`. That contradicts the docstring and doc claim that any failure leaves `critic_unavailable` and never aborts: an advisory critic can abort an iteration that the deterministic critic had already passed. A NaN `estimated_cost_usd` would also flow unvalidated into `result.cost_usd` and defeat the `>=` budget comparisons."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3267",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The paid LLM critic call runs before the free deterministic Nautilus Cribado gate (iterator.py:1978-2036). A strategy that the gate rejects right after for unsupported indicators (FAIL_BACKTEST) has already been billed for a critic call whose findings are irrelevant. This violates the 'already rejected: no extra spend' principle the new test asserts for deterministic blocks, and burns run budget on doomed iterations."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3200",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The critic sends `ResponseFormat.JSON` to the run's provider. On the OpenCode Zen Anthropic-format path (opencode_zen_provider.py:294-296) JSON mode appends an assistant prefill `{`, and `_parse_anthropic` returns the content without it. `LLMCritic.parse` rejects such bodies: verified synthetically that `\"issues\": []}` and `\"issues\": [{...}]}` both raise LLMCriticError. Claude-via-Zen runs would therefore be billed for a critic call every iteration and always get `critic_unavailable` (or an HTTP 400 on models that refuse prefill). The feature was benchmarked only on openai/gpt-6.1-terra, but the docs present it for 'el mismo proveedor/modelo del run' without that limit."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3205",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The critic adds tokens and cost to the iteration but not latency: `result.latency_ms` stays at the main call's `response.latency_ms` (iterator.py:1568). A synthetic run left latency at 0.0 after the critic call. Quality-report mean/p50/p90 latency therefore understates iteration time for critic_mode=llm runs, while the same rows' cost does include the critic. The call also emits no `_emit_activity` stage, so the UI shows a stale stage for up to the provider timeout times its retries."
+    },
+    {
+      "id": "JD-B-007",
+      "lens": "judgment-day",
+      "location": "docs/LLM_GENERATOR.md:45",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The unchanged 'Crítico causal (M6)' paragraph still ends with 'El modo crítico LLM (critic_mode=llm, M6.3) queda diferido hasta que un benchmark con proveedor real muestre mejora' and says the critic is 'determinístico, sin LLM'. The new paragraph two lines above says the mode was adopted and is available. The operator doc contradicts itself on whether critic_mode=llm exists."
+    },
+    {
+      "id": "JD-B-008",
+      "lens": "judgment-day",
+      "location": "backend/tests/generator/test_llm_critic_integration.py:74",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "All behavioural tests call `_apply_hypothesis_critic` directly with a MagicMock provider. Nothing exercises `_run_iteration` or the run loop, so several claims are unpinned: that critic cost reaches `_total_cost` and the BUDGET_EXCEEDED stop; that `source` survives `_iteration_audit_blob` and `read_critic_issues` to the API; that `designer_dict` persistence plus the loader resume round-trips; and that the OFF path leaves the audit blob byte-identical (the OFF test only asserts `generate` was not awaited). A regression in any of those would pass the 6 tests."
+    },
+    {
+      "id": "JD-B-009",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3201",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "`except Exception` swallows LLMConfigError from the critic call; a synthetic run returned blocked=False with evidence 'llm critic: LLMConfigError'. Elsewhere (iterator.py:1375, 1556) a config or credential error aborts the run. Here it is only logged at WARNING and the abort is deferred to the next main call. Impact is small, but the handling is inconsistent, and non-transient 4xx critic failures such as insufficient balance are never surfaced as provider failures."
+    },
+    {
+      "id": "JD-B-010",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMReasoningPanel.tsx:191",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The iterations API passes `source: \"llm\"` through, but `CriticIssuesPanel` renders only severity, code, evidence and suggestion. Free-text evidence written by the model appears in the same 'Crítico causal' block as deterministic findings, distinguishable only by the suggestion string 'LLM review (advisory); verify manually.' An LLM `critic_unavailable` looks the same as a deterministic critic outage."
+    },
+    {
+      "id": "JD-B-011",
+      "lens": "judgment-day",
+      "location": "backend/generator/llm_designer/iterator.py:3187",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The production iterator imports `SHARED_CODES` from `backend.generator.evals.critic_benchmark`, a paid-benchmark harness module with HARD_CAP and label-path constants. The set of codes admitted at runtime is thus coupled to eval tooling: editing `LLM_ONLY_CODES` for a future benchmark silently changes which LLM findings reach run audits."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "terminal_judgment": "APPROVED",
+  "note": "No severe rows. Warnings addressed as ordinary work with tests: openai-only (API 422 and runtime guard), run max_tokens (cap 1500, >= 64), LLM critic_unavailable ignored by the quality funnel, critic_mode in run comparison, llm_critic audit record (template, model, tokens, cost, latency, status), latency added, corrupt usage sanitized, LLMConfigError aborts, skip when the Cribado gate will reject, docs contradiction removed, UI label 'LLM (consultivo)', runtime codes decoupled from the benchmark module. Not changed: no end-to-end _run_iteration test (JD-B-008, partially covered by audit-blob and report tests)."
+}

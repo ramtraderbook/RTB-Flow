@@ -17,6 +17,11 @@ from backend.llm.base import LLMMessage, LLMRequest, LLMRole, ResponseFormat
 # (the card is not what the conditions implement). Availability stays a catalog fact.
 LLM_CRITIC_CODES = ('incompatible_conditions', 'invalidation_conflict', 'mechanism_restatement',
                     'rare_without_context', 'lookahead_wording', 'thesis_strategy_mismatch')
+# Codes admitted at runtime (benchmark L67): thesis_strategy_mismatch was too noisy
+# (precision 0.14), so only the codes shared with the deterministic critic are integrated.
+RUNTIME_CODES = tuple(code for code in LLM_CRITIC_CODES if code != 'thesis_strategy_mismatch')
+# Providers on which the JSON contract and the benchmark were verified.
+SUPPORTED_PROVIDERS = ('openai',)
 _EVIDENCE_CAP = 300
 TEMPLATE_VERSION = '1'
 

@@ -86,7 +86,9 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
     critic_applicable = any(isinstance(a.get('critic_issues'), list) for a in audits)
     def unavailable(a):
         issues = a.get('critic_issues')
-        return isinstance(issues, list) and any(isinstance(i, dict) and i.get('code') == 'critic_unavailable' for i in issues)
+        # Sólo el crítico determinístico define la etapa; el LLM consultivo no la invalida.
+        return isinstance(issues, list) and any(isinstance(i, dict) and i.get('code') == 'critic_unavailable'
+                                                and i.get('source') != 'llm' for i in issues)
     authority = {name: sum(s.get('result_class') == name for s in screening) for name in ('SCREENING', 'UNKNOWN')}
     authority['VALIDATED'] = sum(r.get('result_class') == 'VALIDATED' for r in replay)
     authority['APPROVED'] = sum(r.get('result_class') == 'VALIDATED' and r.get('approval') == 'APPROVED' and r.get('yaml_binding') == 'VERIFIED' for r in replay)
@@ -142,7 +144,8 @@ _SCALAR_TEXT = ('strategy_brief', 'direction', 'backtest_mode', 'date_from', 'da
 _EMPTY_IS_NONE = ('enabled_archetypes',)
 # Defaults efectivos del designer: un campo ausente se ejecuta con este valor.
 _GENERATION_DEFAULTS = {'provider': None, 'model': None, 'temperature': 0.7, 'temperature_override': False,
-                        'max_tokens': 4096, 'planner_mode': 'off', 'response_format': 'yaml_strategy',
+                        'max_tokens': 4096, 'planner_mode': 'off', 'critic_mode': 'deterministic',
+                        'response_format': 'yaml_strategy',
                         'context_window_budget': 0.85, 'max_context_turns': 6}
 _GENERATION_FIELDS = tuple(_GENERATION_DEFAULTS) + ('features_enabled',)
 

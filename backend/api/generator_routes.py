@@ -451,6 +451,7 @@ class LLMDesignerConfigBody(_StrictLLMBody):
     context_window_budget: float = 0.85
     max_context_turns: int = 6
     planner_mode: Literal["off", "separate", "embedded"] = "off"
+    critic_mode: Literal["deterministic", "llm"] = "deterministic"
 
 
 class LLMRunBody(_StrictLLMBody):
@@ -499,6 +500,12 @@ class LLMRunBody(_StrictLLMBody):
                 features.get('hypothesis_planner_v1', False) and features.get('structured_strategy_draft_v1', False)):
             raise ValueError("planner_mode='embedded' requires generator_features.hypothesis_planner_v1=true "
                              "and structured_strategy_draft_v1=true")
+        # Crítico LLM consultivo (M6.3): sólo sobre el crítico determinístico activo.
+        if self.designer.critic_mode == 'llm' and not features.get('hypothesis_critic_v1', False):
+            raise ValueError("critic_mode='llm' requires generator_features.hypothesis_critic_v1=true")
+        if self.designer.critic_mode == 'llm' and self.designer.provider != 'openai':
+            # Contrato JSON y benchmark verificados sólo con OpenAI.
+            raise ValueError("critic_mode='llm' is supported only with provider='openai'")
         request = self.strategy_request
         if request is not None and request.execution_constraints.backtest_mode == "fast":
             self._legacy_request = request
@@ -534,6 +541,8 @@ class MilestoneRunBody(_StrictLLMBody):
     def _require_productive_screening(self) -> "MilestoneRunBody":
         if self.designer.planner_mode in ('separate', 'embedded'):
             raise ValueError(f"planner_mode='{self.designer.planner_mode}' requires generator_features (classic flow only)")
+        if self.designer.critic_mode == 'llm':
+            raise ValueError("critic_mode='llm' requires generator_features (classic flow only)")
         if self.designer.dry_run:
             raise ValueError("dry_run cannot produce screening evidence")
         return self
@@ -675,6 +684,7 @@ def _build_designer_config(body: LLMRunBody):
         max_context_turns=d.max_context_turns,
         features=GeneratorFeatures.from_mapping(getattr(body, 'generator_features', None) or {}),
         planner_mode=d.planner_mode,
+        critic_mode=d.critic_mode,
     )
 
 
@@ -3005,6 +3015,8 @@ async def _start_llm_run_locked(
         }
         if 'planner_mode' in body.designer.model_fields_set:
             designer_dict['planner_mode'] = designer_config.planner_mode
+        if 'critic_mode' in body.designer.model_fields_set:
+            designer_dict['critic_mode'] = designer_config.critic_mode
         if getattr(body, 'generator_features', None) is not None:
             from dataclasses import asdict
             designer_dict['features'] = asdict(designer_config.features)

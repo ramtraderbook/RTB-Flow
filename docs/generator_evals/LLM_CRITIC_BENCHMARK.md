@@ -41,3 +41,23 @@ construction.
 - Offline mode (`--offline`) runs only the deterministic critic, without provider calls.
 
 Deterministic baseline on the labels (offline): precision 0.83, recall 0.42, F1 0.56.
+
+## Result (2026-11-17, openai / gpt-6.1-terra, max_tokens 1500)
+
+All 16 samples, no failures. Reported spend **USD 0.0216**; ledger upper bound USD 0.4906
+of the USD 1 cap.
+
+| | Precision | Recall | F1 |
+|---|---|---|---|
+| Deterministic (all codes) | 0.83 | 0.42 | 0.56 |
+| LLM alone | 0.46 | 0.92 | 0.61 |
+| Deterministic + LLM | 0.46 | 1.00 | 0.63 |
+| **Shared codes: deterministic** | 0.83 | 0.50 | 0.62 |
+| **Shared codes: deterministic + LLM** | 0.83 | 1.00 | 0.91 |
+| `thesis_strategy_mismatch` (LLM only) | 0.14 | 1.00 | — |
+
+The adoption rule is met on the shared codes (F1 +0.29, no precision loss). The LLM flagged
+`thesis_strategy_mismatch` on 15 of 16 samples, so that code is **not** integrated.
+Integration: designer `critic_mode="llm"` (requires `hypothesis_critic_v1`, default
+`deterministic`), advisory warnings only, shared codes only. One run on implementer-written
+labels and a model that ignores temperature: indicative, not a guarantee.

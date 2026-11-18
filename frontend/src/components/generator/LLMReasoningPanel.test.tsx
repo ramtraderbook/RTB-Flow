@@ -56,4 +56,13 @@ describe('critic issues', () => {
     render(<LLMReasoningPanel iteration={{}} />)
     expect(screen.queryByText('Crítico causal (no es aprobación)')).not.toBeInTheDocument()
   })
+
+  it('marks advisory LLM critic findings', () => {
+    render(<LLMReasoningPanel iteration={{ critic_issues: [
+      { code: 'lookahead_wording', severity: 'warning', evidence: 'e', suggestion: 's', source: 'llm' },
+      { code: 'mechanism_restatement', severity: 'warning', evidence: 'd', suggestion: 's' },
+    ] }} />)
+    expect(screen.getByText(/lookahead_wording · LLM \(consultivo\)/)).toBeInTheDocument()
+    expect(screen.queryByText(/mechanism_restatement · LLM/)).toBeNull()
+  })
 })

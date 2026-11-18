@@ -3102,6 +3102,10 @@ class StrategyIterator:
             audit['structured_draft'] = structured
         if critic is not None:
             audit['critic_issues'] = critic
+            llm_critic = getattr(result, '_llm_critic', None)
+            if llm_critic is not None:
+                # Registro propio del crítico LLM: versión, modelo, tokens, costo y latencia.
+                audit['llm_critic'] = llm_critic
             binding = getattr(result, '_critic_yaml_binding', None)
             if binding is not None:
                 import hashlib
@@ -3178,6 +3182,85 @@ class StrategyIterator:
         }
         return False
 
+    async def _apply_llm_critic(self, result: IterationResult, stored_card: Any, strategy: dict, iteration: int) -> None:
+        """Crítico LLM consultivo (M6.3, adoptado por benchmark L67): sólo agrega warnings.
+
+        Corre sólo si el determinístico no bloqueó y el gate de Cribado no va a rechazar la
+        estrategia, cobra uso y latencia en la iteración y deja su propio registro
+        (`_llm_critic`). Ante cualquier falla agrega `critic_unavailable` con source=llm;
+        nunca bloquea ni aprueba. Un error de configuración del proveedor aborta como en el
+        resto del loop.
+        """
+        import math as _math
+
+        from backend.generator.llm_designer.llm_critic import (
+            RUNTIME_CODES, SUPPORTED_PROVIDERS, TEMPLATE_VERSION, LLMCritic,
+        )
+        from backend.llm.exceptions import LLMConfigError
+
+        record = {'schema_version': 1, 'template_version': TEMPLATE_VERSION, 'provider': str(self._cfg.provider),
+                  'model': str(self._cfg.model or ''), 'status': 'skipped'}
+        result._llm_critic = record
+
+        def unavailable(reason: str) -> None:
+            record['status'] = 'unavailable'
+            record['reason'] = reason
+            result._critic_issues.append({'code': 'critic_unavailable', 'severity': 'warning', 'source': 'llm',
+                                          'evidence': f'llm critic: {reason}',
+                                          'suggestion': 'LLM critic skipped for this iteration.'})
+
+        def number(value, cast):
+            try:
+                value = cast(value or 0)
+            except (TypeError, ValueError, OverflowError):
+                return cast(0)
+            return value if _math.isfinite(value) and value >= 0 else cast(0)
+
+        if self._cfg.provider not in SUPPORTED_PROVIDERS:
+            unavailable(f'provider {self._cfg.provider} not supported')
+            return
+        try:
+            from backend.generator.nautilus_indicator_gate import find_unsupported_nautilus_indicators
+            if find_unsupported_nautilus_indicators(result.yaml_content or ''):
+                return  # el gate de Cribado la rechazará: no gastar en una revisión inútil
+        except Exception:
+            pass
+        if self._total_cost + result.cost_usd >= self._cfg.max_budget_usd:
+            unavailable('budget exhausted')
+            return
+        t0 = time.time()
+        usage, issues = None, None
+        try:
+            critic = LLMCritic(self._provider, model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
+            issues, usage = await critic.inspect(stored_card.get('card') if isinstance(stored_card, dict) else None, strategy)
+        except LLMConfigError:
+            raise
+        except Exception as exc:  # incluye LLMCriticError; su uso facturado se cobra igual
+            usage = getattr(exc, 'usage', None)
+            logger.warning('[StrategyIterator] LLM critic unavailable iter=%d: %s', iteration, type(exc).__name__)
+            unavailable(type(exc).__name__)
+        elapsed = (time.time() - t0) * 1000
+        prompt_tokens = number(getattr(usage, 'prompt_tokens', 0), int)
+        completion_tokens = number(getattr(usage, 'completion_tokens', 0), int)
+        cost = number(getattr(usage, 'estimated_cost_usd', 0), float)
+        result.prompt_tokens += prompt_tokens
+        result.completion_tokens += completion_tokens
+        result.cost_usd += cost
+        result.latency_ms = (result.latency_ms or 0) + elapsed
+        record.update({'prompt_tokens': prompt_tokens, 'completion_tokens': completion_tokens,
+                       'cost_usd': cost, 'latency_ms': elapsed})
+        if issues is None:
+            return
+        present = {issue.get('code') for issue in result._critic_issues}
+        added = 0
+        for issue in issues:
+            if issue.code in RUNTIME_CODES and issue.code not in present:
+                result._critic_issues.append({'code': issue.code, 'severity': 'warning', 'source': 'llm',
+                                              'evidence': issue.evidence, 'suggestion': issue.suggestion})
+                present.add(issue.code)
+                added += 1
+        record.update({'status': 'ok', 'issues_added': added})
+
     async def _apply_hypothesis_critic(self, result: IterationResult, yaml_dict: dict, iteration: int) -> bool:
         """Corre el crítico; True si hubo error bloqueante (iteración ya persistida)."""
         from dataclasses import asdict
@@ -3225,6 +3308,8 @@ class StrategyIterator:
         result._critic_issues = [asdict(issue) for issue in issues]
         errors = [issue for issue in issues if issue.severity == 'error']
         if not errors:
+            if getattr(self._cfg, 'critic_mode', 'deterministic') == 'llm':
+                await self._apply_llm_critic(result, stored, inspected_dict, iteration)
             return False
         codes = list(dict.fromkeys(issue.code for issue in errors))
         result.outcome = IterationOutcome.FAIL_VALIDATE

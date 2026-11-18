@@ -28,7 +28,9 @@ HARD_CAP_USD = 1.0
 # completed every sample. thesis_strategy_mismatch is reported but cannot decide adoption
 # (the deterministic critic cannot emit it, so it would win by construction).
 LLM_ONLY_CODES = ('thesis_strategy_mismatch',)
-SHARED_CODES = tuple(code for code in LLM_CRITIC_CODES if code not in LLM_ONLY_CODES)
+# Fixed here on purpose: the runtime set (llm_critic.RUNTIME_CODES) is a separate decision.
+SHARED_CODES = ('incompatible_conditions', 'invalidation_conflict', 'mechanism_restatement',
+                'rare_without_context', 'lookahead_wording')
 ADOPTION_RULE = {'scope': 'shared_codes', 'min_f1_gain': 0.10, 'max_precision_loss': 0.10, 'requires_complete': True}
 MAX_CONSECUTIVE_FAILURES = 3
 

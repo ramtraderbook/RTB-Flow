@@ -192,6 +192,7 @@ function CriticIssuesPanel({ issues }: { issues: any[] }) {
         <div key={`${String(issue?.code)}-${index}`} style={{ marginBottom: 6 }}>
           <span style={{ color: CRITIC_SEVERITY_COLOR[String(issue?.severity)] ?? '#9ca3af', fontWeight: 600 }}>
             {String(issue?.severity ?? '')} · {String(issue?.code ?? '')}
+            {issue?.source === 'llm' ? ' · LLM (consultivo)' : ''}
           </span>
           <div>{String(issue?.evidence ?? '')}</div>
           <div style={{ opacity: 0.8 }}>{String(issue?.suggestion ?? '')}</div>
