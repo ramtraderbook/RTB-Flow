@@ -19,6 +19,12 @@ app.add_middleware(
 for router in available_lab_routers():
     app.include_router(router)
 
+# The private Data producer and this Lab consumer are separately opt-in.
+if "RTB_LAB_RESEARCH_DATA_PORT" in os.environ:
+    from backend.api.lab_research_context import create_lab_research_context_router
+
+    app.include_router(create_lab_research_context_router(os.environ["RTB_LAB_RESEARCH_DATA_PORT"]))
+
 
 @app.get("/api/lab/health")
 def health():
