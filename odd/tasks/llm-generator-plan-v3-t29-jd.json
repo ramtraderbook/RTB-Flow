@@ -1,0 +1,90 @@
+{
+  "target": "Catalog drift verdict + planner select a11y (after Playwright verification)",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:251",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The denominator excludes unchanged modules because _catalog_drift returns only changed modules. With 500 unchanged general indicators and orderflow growing from 10 to 11, comparison reports 9.09% drift and rejects comparison instead of the catalog-wide 1/511 (0.196%). Small live-key changes therefore still prevent comparisons under the documented 2% tolerance."
+    },
+    {
+      "id": "JD-A-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:256",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The override checks indicator names but does not require shared entries' metadata to remain identical. Changing type and description on all 100 shared indicators while adding one key returns comparable='catalog_drift' at 1/101. These fields feed the LLM prompt, so materially different corpora receive the live-key-only caveat and an enabled comparison funnel."
+    },
+    {
+      "id": "JD-A-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:257",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Aggregate tolerance can conceal an entire missing module when another large module also drifts. Removing a one-indicator depth module while adding one key to 577 shared orderflow indicators returns comparable='catalog_drift' at 2/579. There is no module-presence or dynamic-key check, so loss of a complete indicator capability is presented as tolerable live catalog drift."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:256",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The tolerance only measures indicator NAMES under allowed_catalog, yet the verdict is granted whenever catalog_snapshot is the sole differing field. Synthetic repro: 577 shared names with every entry's description changed plus one extra name returns comparable='catalog_drift', fraction 0.0017; the same happens when allowed_modules/backtest_mode inside the snapshot differ, or when one module's value is a non-list and is skipped. With description-only changes and no name drift it stays False. So a catalog whose prompt-visible text changed between code versions is reported to the operator as 'same corpus except live-catalog drift' and the funnel A→B is shown, as soon as any dynamic key also toggles."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:251",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The fraction's denominator sums only modules that have drift; unchanged modules are excluded. Synthetic repro: general 337 identical plus orderflow 240 vs 250 gives fraction 0.04 and comparable=False, although 10 of 587 total indicators (1.7 %) differ. docs/LLM_GENERATOR.md and the UI say 'como máximo al 2 % de los indicadores', and the code comment says '10 de 587', so the verdict depends on how indicators are split across modules; identical runs with a smaller drifting module remain non-comparable, and catalog_drift_fraction/the UI percentage is not the share of the catalog that the wording states."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:186",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The 2 % threshold allows at most 11 changed names on a ~580-entry module, calibrated on a single observation of 10. backend/indicators/orderflow/imbalance.py:243-244,275-276 publishes the value-dependent zone keys symmetrically for buy and sell, in live and closed variants, across 5 timeframes: up to 20 dynamic keys. Two identical runs where one sees sell zones and the other buy zones (20/597 = 3.4 %), or 12 or more keys toggling, still get comparable=false, so the owner's reported problem recurs under ordinary market conditions. No test covers the boundary or a two-sided drift."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/generator/quality_report.py:256",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "Any indicator counts as 'live drift', not only known dynamic keys. Synthetic repro: removing one core indicator from a 578-entry module, or renaming 5 indicators (5 only in A, 5 only in B), returns 'catalog_drift'. The UI labels it 'deriva del catálogo en vivo' and lists only the first 6 differing names (LLMQualityPanel.tsx:106, alphabetical, only_a first), so a static catalog change sitting behind the dynamic imbalance_* names is not visible to the operator while the funnel is shown as comparable."
+    },
+    {
+      "id": "JD-B-005",
+      "lens": "judgment-day",
+      "location": "backend/tests/generator/test_quality_compare.py:195",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The new tests use one module and only two points (10/587 and 20/597). They do not pin the 2 % boundary, multi-module catalogs, a module present on one side only, the 'missing' plus drift case, or snapshot differences outside indicator names, so the behaviours in JD-B-001 and JD-B-002 can change without any test failing."
+    },
+    {
+      "id": "JD-B-006",
+      "lens": "judgment-day",
+      "location": "frontend/src/components/generator/LLMQualityPanel.tsx:48",
+      "severity": "SUGGESTION",
+      "status_at_freeze": "open",
+      "evidence_class": "inferred",
+      "evidence_claim": "The percentage is rounded to one decimal, so a non-zero drift under 0.05 % (for example 1 of 2,500) renders as 'deriva del catálogo en vivo (0,0 % de indicadores)', reading as no drift while the verdict still carries the caveat."
+    }
+  ],
+  "severe_ids": [],
+  "fix_rounds_used": 0,
+  "terminal_judgment": "APPROVED",
+  "note": "No severe rows. The 2% name-count tolerance was replaced by an exact rule: comparable='catalog_drift' only when catalog_snapshot is the sole difference and the snapshots differ only in known dynamic keys (imbalance_stacked_(buy|sell)_zone(_live)?_<tf>) and runtime-inferred entry types, with identical modules, names, descriptions and other snapshot fields; fraction over the whole catalog; <0.1% shown as '< 0,1'; tests for two-sided drift, non-dynamic names, description change, extra module, allowed_modules change and other differences."
+}

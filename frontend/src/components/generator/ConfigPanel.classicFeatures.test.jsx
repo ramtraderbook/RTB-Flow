@@ -64,3 +64,12 @@ it('clears hidden choices when their dependency is turned off', () => {
   fireEvent.click(screen.getByLabelText('Crítico causal'))
   expect(screen.getByLabelText(/Crítico LLM consultivo/)).not.toBeChecked()
 })
+
+it('gives the planner mode select its own accessible name', () => {
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByLabelText('Exploración clásica experimental'))
+  fireEvent.click(screen.getByLabelText('Planificador de hipótesis'))
+  expect(screen.getByRole('combobox', { name: 'Modo del planificador' })).toBeInTheDocument()
+  expect(screen.getAllByLabelText('Borrador estructurado')).toHaveLength(1)
+})

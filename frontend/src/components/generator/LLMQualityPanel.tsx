@@ -31,7 +31,7 @@ const stages = [
 type Comparison = {
   a?: { run_id?: string; report?: QualityReport }
   b?: { run_id?: string; report?: QualityReport }
-  corpus?: { comparable?: boolean | 'unknown'; differences?: string[]; missing?: string[];
+  corpus?: { comparable?: boolean | 'unknown' | 'catalog_drift'; differences?: string[]; missing?: string[]; catalog_drift_fraction?: number | null; catalog_type_changes?: number;
     catalog_drift?: Record<string, { only_a_count: number; only_b_count: number; shared_count: number; only_a: string[]; only_b: string[] }> | null }
   generation?: { differences?: string[]; fields?: Record<string, { a: unknown; b: unknown }>; prompt_template_version?: string }
 }
@@ -44,6 +44,14 @@ const show = (value: unknown) => {
 
 function verdict(corpus: Comparison['corpus']) {
   if (corpus?.comparable === true) return 'Mismo corpus: comparable'
+  if (corpus?.comparable === 'catalog_drift') {
+    const fraction = corpus.catalog_drift_fraction
+    // Una deriva no nula nunca se muestra como 0,0 %.
+    const pct = !isNumber(fraction) ? '?' : fraction > 0 && fraction < 0.001 ? '< 0,1' : formatNumber(fraction * 100, 1)
+    const types = isNumber(corpus.catalog_type_changes) && corpus.catalog_type_changes > 0
+      ? ` y ${formatCount(corpus.catalog_type_changes)} tipos inferidos del valor actual` : ''
+    return `Mismo corpus salvo deriva del catálogo en vivo (claves dinámicas: ${pct} % de indicadores${types}): comparable con esa salvedad`
+  }
   if (corpus?.comparable === false) return `Corpus distinto: no comparable (difiere: ${(corpus.differences ?? []).join(', ')})`
   return `Corpus desconocido: no se puede afirmar que sea el mismo (falta: ${(corpus?.missing ?? []).join(', ')})`
 }
@@ -104,7 +112,7 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
             </div>
           ))}
           {(comparison.generation?.differences ?? []).map(key => <div key={key}>{key}: {show(fields[key]?.a)} → {show(fields[key]?.b)}</div>)}
-          {comparison.corpus?.comparable === true
+          {comparison.corpus?.comparable === true || comparison.corpus?.comparable === 'catalog_drift'
             ? stages.map(([stage, label]) => <div key={stage}>{label}: {formatStage(funnelA[stage])} → {formatStage(funnelB[stage])}</div>)
             : <div>El embudo no se compara entre corpus distintos o desconocidos.</div>}
           <div>Versión de plantilla de prompt: desconocida (no se persiste).</div>

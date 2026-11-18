@@ -173,3 +173,50 @@ def test_catalog_drift_names_the_dynamic_indicators():
     assert result['corpus']['catalog_drift'] == {'orderflow': {'only_a': ['zone_live_5m'], 'only_b': [], 'only_a_count': 1,
                                                                'only_b_count': 0, 'shared_count': 2}}
     assert compare()['corpus']['catalog_drift'] == {}
+
+
+def _catalog(names, **modules):
+    snap = {'allowed_catalog': {'orderflow': [{'name': n, 'description': 'd'} for n in names],
+                                **{m: [{'name': n, 'description': 'd'} for n in v] for m, v in modules.items()}},
+            'allowed_modules': ['orderflow'], 'backtest_mode': 'precise'}
+    return snap
+
+
+SHARED = [f'ind_{i}' for i in range(577)]
+ZONES = [f'imbalance_stacked_{side}_zone{live}_{tf}' for side in ('sell', 'buy') for live in ('', '_live')
+         for tf in ('5m', '15m', '1h', '4h', '1D')]
+
+
+@pytest.mark.parametrize('extra_a, extra_b', [(ZONES[:10], []), (ZONES[:10], ZONES[10:])])
+def test_known_live_catalog_keys_are_comparable_with_a_caveat(extra_a, extra_b):
+    corpus = compare(run_a={'catalog_snapshot': _catalog(SHARED + extra_a, general=['vwap'])},
+                     run_b={'catalog_snapshot': _catalog(SHARED + extra_b, general=['vwap'])})['corpus']
+    assert corpus['comparable'] == 'catalog_drift' and corpus['differences'] == ['catalog_snapshot']
+    changed = len(set(extra_a) ^ set(extra_b))
+    assert corpus['catalog_drift_fraction'] == pytest.approx(changed / (577 + 1 + len(set(extra_a) | set(extra_b))))
+
+
+def _changed_description():
+    snap = _catalog(SHARED + ZONES[:1])
+    snap['allowed_catalog']['orderflow'][0]['description'] = 'changed'
+    return snap
+
+
+@pytest.mark.parametrize('run_a, run_b', [
+    ({'catalog_snapshot': _catalog(SHARED + ['core_indicator'])}, {'catalog_snapshot': _catalog(SHARED)}),
+    ({'catalog_snapshot': _changed_description()}, {'catalog_snapshot': _catalog(SHARED)}),
+    ({'catalog_snapshot': _catalog(SHARED + ZONES[:1], depth=['wall'])}, {'catalog_snapshot': _catalog(SHARED)}),
+    ({'catalog_snapshot': {**_catalog(SHARED + ZONES[:1]), 'allowed_modules': ['orderflow', 'general']}},
+     {'catalog_snapshot': _catalog(SHARED)}),
+    ({'catalog_snapshot': _catalog(SHARED + ZONES[:1])}, {'catalog_snapshot': _catalog(SHARED), 'date_to': '2026-01-11'}),
+])
+def test_any_other_catalog_change_stays_not_comparable(run_a, run_b):
+    assert compare(run_a=run_a, run_b=run_b)['corpus']['comparable'] is False
+
+
+def test_runtime_inferred_type_drift_is_live_drift_but_description_is_not():
+    a, b = _catalog(SHARED + ZONES[:1]), _catalog(SHARED)
+    a['allowed_catalog']['orderflow'][3]['type'] = 'float'
+    b['allowed_catalog']['orderflow'][3]['type'] = 'str'
+    corpus = compare(run_a={'catalog_snapshot': a}, run_b={'catalog_snapshot': b})['corpus']
+    assert corpus['comparable'] == 'catalog_drift' and corpus['catalog_type_changes'] == 1

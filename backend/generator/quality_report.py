@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from numbers import Real
 
 from backend.generator.rejection_funnel import build_rejection_funnel
@@ -181,6 +182,47 @@ def _corpus_value(run: dict, config: dict, field: str):
     return value
 
 
+# Claves que el registry en vivo publica sólo cuando tienen valor (zonas de imbalance
+# apiladas por timeframe, cerradas y en vivo; backend/indicators/orderflow/imbalance.py).
+# Sólo su aparición/desaparición se acepta como deriva del catálogo en vivo.
+DYNAMIC_CATALOG_KEYS = re.compile(r'^imbalance_stacked_(?:buy|sell)_zone(?:_live)?_[A-Za-z0-9]+$')
+
+
+def _catalog_entries(snapshot) -> dict | None:
+    catalog = snapshot.get('allowed_catalog') if isinstance(snapshot, dict) else None
+    if not isinstance(catalog, dict) or not all(isinstance(v, list) for v in catalog.values()):
+        return None
+    return {str(module): {str(e.get('name')) if isinstance(e, dict) else str(e): e for e in entries}
+            for module, entries in catalog.items()}
+
+
+def _only_live_drift(a, b) -> tuple[bool, float | None, int]:
+    """True si los snapshots difieren SÓLO por el registry en vivo (fracción y tipos cambiados).
+
+    En vivo varían: las claves dinámicas conocidas y el `type` de una entrada, que
+    indicator_catalog.py infiere del valor actual. Nombre, módulo y descripción no.
+    """
+    ea, eb = _catalog_entries(a), _catalog_entries(b)
+    if ea is None or eb is None or set(ea) != set(eb):
+        return False, None, 0
+    rest = lambda snap: {k: v for k, v in snap.items() if k != 'allowed_catalog'}
+    if rest(a) != rest(b):  # allowed_modules, backtest_mode, ...
+        return False, None, 0
+    static = lambda entry: {k: v for k, v in entry.items() if k != 'type'} if isinstance(entry, dict) else entry
+    changed = union = type_changes = 0
+    for module in ea:
+        na, nb = set(ea[module]), set(eb[module])
+        diff = na ^ nb
+        if any(not DYNAMIC_CATALOG_KEYS.match(name) for name in diff):
+            return False, None, 0
+        if any(static(ea[module][name]) != static(eb[module][name]) for name in na & nb):
+            return False, None, 0  # descripción/módulo distintos: no es deriva en vivo
+        type_changes += sum(ea[module][name] != eb[module][name] for name in na & nb)
+        changed += len(diff)
+        union += len(na | nb)
+    return True, (changed / union if union else 0.0), type_changes
+
+
 def _catalog_drift(a, b) -> dict | None:
     """Qué indicadores difieren entre dos snapshots (el catálogo sale del registry en vivo).
 
@@ -240,6 +282,16 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
     comparable = False if differences else ('unknown' if missing else True)
     catalog_drift = _catalog_drift(_corpus_value(run_a, config_a, 'catalog_snapshot'),
                                    _corpus_value(run_b, config_b, 'catalog_snapshot'))
+    live_only, drift_fraction, type_changes = (False, None, 0)
+    if differences == ['catalog_snapshot'] and not missing:
+        live_only, drift_fraction, type_changes = _only_live_drift(_corpus_value(run_a, config_a, 'catalog_snapshot'),
+                                                     _corpus_value(run_b, config_b, 'catalog_snapshot'))
+    # El catálogo sale del registry en vivo: claves dinámicas aparecen y desaparecen entre
+    # runs idénticos. Si es la ÚNICA diferencia y sólo involucra esas claves (mismos módulos,
+    # mismas entradas compartidas, resto del snapshot igual), el corpus es comparable con esa
+    # salvedad explícita. Cualquier otro cambio del catálogo sigue siendo corpus distinto.
+    if live_only:
+        comparable = 'catalog_drift'
 
     def generation(config):
         designer = _object(config.get('designer'))
@@ -255,7 +307,8 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
         'a': {'run_id': run_a.get('run_id'), 'report': report_a},
         'b': {'run_id': run_b.get('run_id'), 'report': report_b},
         'corpus': {'comparable': comparable, 'differences': sorted(differences), 'missing': sorted(missing),
-                   'fields': fields, 'digest_scope': 'this_response', 'catalog_drift': catalog_drift},
+                   'fields': fields, 'digest_scope': 'this_response', 'catalog_drift': catalog_drift,
+                   'catalog_drift_fraction': drift_fraction, 'catalog_type_changes': type_changes},
         'generation': {'differences': sorted(k for k, v in gen_fields.items() if not v['equal']),
                        'fields': gen_fields,
                        # No se persiste versión de plantilla de prompt: desconocida, nunca igual.

@@ -297,4 +297,21 @@ describe('LLMQualityPanel', () => {
     expect(await screen.findByText(/Catálogo orderflow: 577 compartidos, 1 sólo en este run, 0 sólo en el otro/)).toBeInTheDocument()
     expect(screen.getByText(/zone_live_5m/)).toBeInTheDocument()
   })
+
+  it('treats small live-catalog drift as comparable with an explicit caveat', async () => {
+    const comparison = {
+      a: { run_id: 'run-1', report: report(2) }, b: { run_id: 'run-2', report: report(4) },
+      corpus: { comparable: 'catalog_drift', differences: ['catalog_snapshot'], missing: [], catalog_drift_fraction: 10 / 587, catalog_type_changes: 12,
+        catalog_drift: { orderflow: { only_a: ['zone_live_5m'], only_b: [], only_a_count: 10, only_b_count: 0, shared_count: 577 } } },
+      generation: { differences: ['model'], fields: { model: { a: 'x', b: 'y' } } },
+    }
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
+      ? { ok: true, status: 200, json: async () => comparison } : { ok: true, status: 200, json: async () => report(2) })))
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 2')
+    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    expect(await screen.findByText(/Mismo corpus salvo deriva del catálogo en vivo \(claves dinámicas: 1,7 % de indicadores y 12 tipos inferidos del valor actual\)/)).toBeInTheDocument()
+    expect(screen.getByText('YAML parseado: 2 → 4')).toBeInTheDocument()
+  })
 })
