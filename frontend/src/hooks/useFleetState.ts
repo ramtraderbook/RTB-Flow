@@ -25,7 +25,7 @@
  *   actionState  — map of session_id -> { pending, lastResult } for per-row UI feedback
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { API_BASE as BASE_URL } from '../config/endpoints'
+import { LAB_API_BASE as BASE_URL } from '../config/endpoints'
 
 const POLL_MS = 2500
 const THROTTLE_MS = 250

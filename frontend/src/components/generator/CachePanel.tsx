@@ -118,7 +118,8 @@ const styles: Record<string, any> = {
   },
 }
 
-const API_BASE = ''  // misma origin que el frontend
+// Mantener same-origin/proxy por defecto; override explícito para Lab separado.
+const API_BASE = import.meta.env.VITE_LAB_URL || ''
 
 function todayUtcIso() {
   return new Date().toISOString().slice(0, 10)

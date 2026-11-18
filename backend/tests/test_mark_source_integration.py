@@ -113,6 +113,8 @@ def isolated_modules():
                     if alias.name.isupper():
                         value = 256
                     setattr(module, alias.name, value)
+        # Lab route composition is unrelated to the capture seams under test.
+        package("backend.api.lab_routers").available_lab_routers = lambda: []
         cfg = package("backend.config")
         cfg._MARK_SOURCE_TEST_FAKE = True
         cfg.TIMEFRAMES = {"5m": 300}

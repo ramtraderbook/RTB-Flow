@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import ipaddress
 import json
 import logging
 import os
@@ -47,75 +46,18 @@ from backend.api.generator_routes import (
     run_milestone_recovery_pass,
     set_generator_components,
 )
-from backend.api.cache_routes import router as cache_router
 from backend.api.research_routes import router as research_router, set_research_components
-# Nautilus backtester API — registered here so the frontend can reach it at the
-# same origin/port as the rest of the backend. This is the only modification to
-# backend/ for the Nautilus frontend integration (Fase 4a exception, documented
-# in docs/archive/MIGRACION_NAUTILUS.md).
-try:
-    from backend_nautilus.api.backtest_routes import router as nautilus_backtest_router
-    _NAUTILUS_API_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_API_AVAILABLE = False
-    nautilus_backtest_router = None
-
-# Nautilus live monitor API — REST + WebSocket for frontend live panel (Fase 6.1b).
-# Optional: if backend_nautilus is unavailable, FastAPI starts without live routes.
-try:
-    from backend_nautilus.api.live_routes import router as nautilus_live_router
-    _NAUTILUS_LIVE_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_LIVE_AVAILABLE = False
-    nautilus_live_router = None
-
-# Multi-bot fleet control API (Paso 11 MVP backend, docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md).
-# Optional: if backend_nautilus is unavailable, FastAPI starts without fleet routes.
-try:
-    from backend_nautilus.api.fleet_routes import router as nautilus_fleet_router
-    _NAUTILUS_FLEET_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_FLEET_AVAILABLE = False
-    nautilus_fleet_router = None
-
-# Familia A robustness analysis API — contract-only (frontend deferred, see
-# openspec/changes/paso6-robustness-familia-a/proposal.md §3). Registered
-# alongside the other backend_nautilus routers so it shares the same
-# origin/port as the rest of the backend.
-try:
-    from backend_nautilus.api.robustness_routes import router as nautilus_robustness_router
-    _NAUTILUS_ROBUSTNESS_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_ROBUSTNESS_AVAILABLE = False
-    nautilus_robustness_router = None
-
-# WFO (Familia B) + Scenario stress (Paso 6C) robustness HTTP feed — additive
-# siblings of the Familia A router above, sharing the same import-guard shape
-# (openspec/changes/paso6-robustness-wfo-scenario-ui).
-try:
-    from backend_nautilus.api.wfo_routes import router as nautilus_wfo_router
-    _NAUTILUS_WFO_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_WFO_AVAILABLE = False
-    nautilus_wfo_router = None
-
-try:
-    from backend_nautilus.api.scenarios_routes import router as nautilus_scenarios_router
-    _NAUTILUS_SCENARIOS_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_SCENARIOS_AVAILABLE = False
-    nautilus_scenarios_router = None
-
-# Campaign governance layer — read-only HTTP surface (campaign-governance-layer,
-# Fase 5). Same import-guard shape as the routers above; this router never
-# mutates campaign state (see backend_nautilus/api/campaign_routes.py module
-# docstring).
-try:
-    from backend_nautilus.api.campaign_routes import router as nautilus_campaign_router
-    _NAUTILUS_CAMPAIGN_AVAILABLE = True
-except ImportError:
-    _NAUTILUS_CAMPAIGN_AVAILABLE = False
-    nautilus_campaign_router = None
+from backend.api.lab_routers import (
+    available_lab_routers,
+    warn_if_live_api_unprotected as _warn_if_live_api_unprotected,
+    _NAUTILUS_API_AVAILABLE,
+    _NAUTILUS_LIVE_AVAILABLE,
+    _NAUTILUS_FLEET_AVAILABLE,
+    _NAUTILUS_ROBUSTNESS_AVAILABLE,
+    _NAUTILUS_WFO_AVAILABLE,
+    _NAUTILUS_SCENARIOS_AVAILABLE,
+    _NAUTILUS_CAMPAIGN_AVAILABLE,
+)
 
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
@@ -135,18 +77,7 @@ logger = get_logger(__name__)
 
 def warn_if_live_api_unprotected(host: str, token: str) -> None:
     """Advierte si la API live queda expuesta sin token de autenticación."""
-    normalized_host = host.strip().lower()
-    try:
-        is_loopback = ipaddress.ip_address(normalized_host).is_loopback
-    except ValueError:
-        is_loopback = normalized_host == "localhost"
-
-    if not is_loopback and not token:
-        logger.warning(
-            "RTB_LIVE_API_TOKEN está vacío y el backend escucha en host no loopback (%s); "
-            "configure el token antes de exponer la API live.",
-            host,
-        )
+    _warn_if_live_api_unprotected(host, token, logger)
 
 
 class AppState:
@@ -2018,22 +1949,13 @@ app.add_middleware(
 app.include_router(routes.router)
 app.include_router(analysis_router)
 app.include_router(generator_router)
-app.include_router(cache_router)
+lab_routers = available_lab_routers() if os.environ.get("RTB_LAB_EXTERNAL") != "1" else []
+# Cache precedes research in the original route table; Nautilus routers follow it.
+if lab_routers:
+    app.include_router(lab_routers[0])
 app.include_router(research_router)
-if _NAUTILUS_API_AVAILABLE and nautilus_backtest_router is not None:
-    app.include_router(nautilus_backtest_router)
-if _NAUTILUS_LIVE_AVAILABLE and nautilus_live_router is not None:
-    app.include_router(nautilus_live_router)
-if _NAUTILUS_FLEET_AVAILABLE and nautilus_fleet_router is not None:
-    app.include_router(nautilus_fleet_router)
-if _NAUTILUS_ROBUSTNESS_AVAILABLE and nautilus_robustness_router is not None:
-    app.include_router(nautilus_robustness_router)
-if _NAUTILUS_WFO_AVAILABLE and nautilus_wfo_router is not None:
-    app.include_router(nautilus_wfo_router)
-if _NAUTILUS_SCENARIOS_AVAILABLE and nautilus_scenarios_router is not None:
-    app.include_router(nautilus_scenarios_router)
-if _NAUTILUS_CAMPAIGN_AVAILABLE and nautilus_campaign_router is not None:
-    app.include_router(nautilus_campaign_router)
+for router in lab_routers[1:]:
+    app.include_router(router)
 
 
 if __name__ == "__main__":

@@ -32,11 +32,11 @@ Recién se van a usar repositorios separados cuando Data esté maduro. Partir el
 
 - Data es el **único escritor** de los datos crudos de mercado (`data/btcusdt/**`, `data/depth_history.db`, recorders L2/HF/liquidaciones).
 - Lab escribe solo en sus propias superficies (cache Cribado, `results/`, artefactos de campaña y robustez, tablas del generador).
-- `rtbflow.db` hoy lo comparten la persistencia de mercado y `GeneratorStorage`, y los workers del generador ya lo abren desde otros procesos (`RTB_DB_PATH`). En la fase 1 queda compartido, sin peor riesgo que el actual. Separar físicamente las tablas del generador es una fase posterior, porque es una migración de datos y necesita autorización propia.
+- `rtbflow.db` hoy lo comparten la persistencia de mercado y `GeneratorStorage`, y los workers del generador ya lo abren desde otros procesos (`RTB_DB_PATH`). La fase 1 no migra la base ni mueve el escritor del generador; no se autoriza habilitar escritores nuevos sobre la base compartida. Separar físicamente las tablas del generador es una fase posterior, porque es una migración de datos y necesita autorización propia.
 
 ### Bots en vivo (decisión abierta, fase posterior)
 
-Hoy cada proceso live (`run_live_nautilus.py`) es un programa completo: conexión de datos a Binance, actores Nautilus, lógica de la estrategia y envío de órdenes. Queda pendiente decidir, **antes de la fase live**, si el feed de mercado del bot sigue siendo directo de Binance o pasa a venir retransmitido desde Data. Recomendación: directo, por menos saltos, menos latencia y porque un reinicio de Data no detendría a los bots. Esta decisión no bloquea las fases 1-5.
+Objetivo: **Binance → Data → ejecutor del bot** para mercado; **ejecutor → Binance** para órdenes, confirmaciones y reconciliación de cuenta. Lab genera y valida la estrategia; el ejecutor usa la versión aprobada, calcula sus indicadores de decisión con los mismos actores Nautilus que Replay y no depende de Lab en operación. Hoy `run_live_nautilus.py` tiene un cliente de mercado directo: no se modifica en esta separación. Tampoco se garantiza que el futuro ejecutor pueda seguir abriendo posiciones si Data cae: ante datos vencidos o huecos debe bloquear entradas, mantener las protecciones y reconciliar antes de reanudar. Antes de operar en real se debe probar orden, latencia y recuperación del feed en paper/testnet, respetando los gates existentes.
 
 ## Inventario de contratos (T2)
 
@@ -61,6 +61,14 @@ Hoy cada proceso live (`run_live_nautilus.py`) es un programa completo: conexió
 3. **Dos frontends en un paquete:** app Data (solo TRADING) y app Lab (resto de las pestañas), con componentes compartidos.
 4. **Supervisor de Data con frescura y alertas Telegram:** último trade, L2 grabando, WS de clientes y API de consumidores.
 5. **Runbook y corte:** Data corre desde un checkout fijo a una versión estable; Lab, desde el de desarrollo. El corte en producción requiere autorización explícita del owner y una ventana planificada.
+
+## Fase 1 — cómo correr Lab separado
+
+El comportamiento por defecto sigue intacto: Data monta también los routers Lab. Para probar la separación, iniciar Lab con `python -m backend.lab_app` (solo `127.0.0.1`, puerto 8001 por defecto; `RTB_LAB_PORT` lo cambia) y lanzar Data con `RTB_LAB_EXTERNAL=1`. Generator, research e IA permanecen en Data. Lab no inicia la captura ni importa `backend.main`. No publicar los controles de Lab; Data conserva su advertencia de configuración anterior.
+
+Para Vite dev, definir `RTB_LAB_URL=http://127.0.0.1:8001` para enrutar los prefijos Lab y su WebSocket mediante el proxy. Los consumidores con URLs absolutas usan `VITE_LAB_URL=http://127.0.0.1:8001` y `VITE_LAB_WS_URL=ws://127.0.0.1:8001`; sin ellos conservan sus destinos anteriores. Las rutas relativas restantes requieren el proxy equivalente en despliegues no-Vite. Configurar los tres valores coherentemente cuando se use Lab separado.
+
+En el ensayo de fase 1, usar el mismo checkout y rutas de cache/resultados mientras el generador sigue en Data. Dejar terminar los trabajos de cache y robustez antes de cambiar de modo o reiniciar Lab: los registros de trabajos activos viven en memoria. Comprobar HTTP y WebSocket desde el navegador y verificar que un reinicio de Lab no interrumpe la captura de Data. El corte de producción requiere autorización explícita del owner y una ventana planificada.
 
 ## Consecuencias
 

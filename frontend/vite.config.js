@@ -10,6 +10,13 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
+      ...(process.env.RTB_LAB_URL ? Object.fromEntries([
+        '/api/cache', '/api/nautilus/backtest', '/api/nautilus/live',
+        '/api/nautilus/fleet', '/api/robustness', '/api/campaigns',
+      ].map(path => [path, { target: process.env.RTB_LAB_URL, changeOrigin: true }])) : {}),
+      ...(process.env.RTB_LAB_URL ? {
+        '/ws/nautilus/live': { target: process.env.RTB_LAB_URL, ws: true, changeOrigin: true },
+      } : {}),
       '/api/ws': {
         target: 'ws://127.0.0.1:8000',
         ws: true,

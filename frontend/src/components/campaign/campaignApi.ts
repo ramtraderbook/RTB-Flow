@@ -20,7 +20,7 @@
  * always a plain string (no FastAPI 422 array shape — there is no request
  * body to validate on a GET), so no array-normalization is needed here.
  */
-import { API_BASE } from '../../config/endpoints'
+import { LAB_API_BASE as API_BASE } from '../../config/endpoints'
 
 export interface ApiError {
   status: number
