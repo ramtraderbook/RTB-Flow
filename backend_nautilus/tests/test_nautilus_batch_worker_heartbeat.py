@@ -83,7 +83,8 @@ def test_claim_respects_reservation_and_status(monkeypatch, tmp_path, status, re
         assert after == before
 
 
-def test_expired_pending_reservation_cannot_be_claimed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("now", ["2026-01-01T00:02:00+00:00", "2026-01-01T00:02:01+00:00"])
+def test_expired_pending_reservation_cannot_be_claimed(monkeypatch, tmp_path, now):
     path = tmp_path / "expired.db"
     with sqlite3.connect(path) as conn:
         conn.execute("""CREATE TABLE generator_runs (
@@ -95,7 +96,7 @@ def test_expired_pending_reservation_cannot_be_claimed(monkeypatch, tmp_path):
             (run_id, status, config_json, launch_nonce, launch_started_at)
             VALUES ('run', 'pending', '{}', 'nonce', '2026-01-01T00:00:00+00:00')""")
         before = conn.execute("SELECT * FROM generator_runs").fetchone()
-    monkeypatch.setattr(worker, "_heartbeat_now", lambda: "2026-01-01T00:02:01+00:00")
+    monkeypatch.setattr(worker, "_heartbeat_now", lambda: now)
     monkeypatch.setattr(worker, "_BatchHeartbeat", lambda *args: _NoHeartbeat())
     with pytest.raises(SystemExit) as exc:
         worker._run("run", str(path), "", "nonce")
