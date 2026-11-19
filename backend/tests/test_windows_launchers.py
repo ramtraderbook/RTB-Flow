@@ -1,4 +1,8 @@
 from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
 
 import pytest
 
@@ -27,7 +31,7 @@ def test_data_launcher():
     assert 'set "RTB_DATA_RESEARCH_INPUTS=1"' in text
     assert 'set "RTB_DATA_AI_INPUTS=1"' in text
     assert 'if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\\rtbflow.db"' in text
-    assert 'Base de datos: %RTB_DB_PATH%' in text
+    assert 'Base de datos: "%RTB_DB_PATH%"' in text
     assert 'supervisor.py start --split --daemon %*' in text
 
 
@@ -38,9 +42,39 @@ def test_lab_launcher():
                     'RTB_LAB_RESEARCH_DATA_PORT=8000']:
         assert f'set "{setting}"' in text
     assert 'if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\\rtbflow.db"' in text
-    assert 'Base de datos: %RTB_DB_PATH%' in text
+    assert 'Base de datos: "%RTB_DB_PATH%"' in text
     assert '.venv-nautilus\\Scripts\\python.exe' in text
     assert 'lab_supervisor.py start --daemon %*' in text
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires real Windows cmd.exe')
+@pytest.mark.parametrize('name,script', [(NAMES[0], 'supervisor.py'), (NAMES[1], 'lab_supervisor.py')])
+def test_launcher_special_characters_and_exit(tmp_path, name, script):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (scripts / name).write_bytes(launcher(name))
+    (scripts / script).write_text(
+        'import os, sys\nprint("STUB_DB=" + os.environ["RTB_DB_PATH"])\n'
+        'print("STUB_ARGS=" + " ".join(sys.argv[1:]))\nsys.exit(7)\n', encoding='utf-8')
+    env = os.environ.copy()
+    db_path = str(tmp_path / 'Market & Research!' / 'rtbflow.db')
+    env['RTB_DB_PATH'] = db_path
+    if name == NAMES[0]:
+        stub = tmp_path / 'bin'
+        stub.mkdir()
+        shutil.copyfile(sys.executable, stub / 'python.exe')
+        env['PATH'] = str(stub) + os.pathsep + env['PATH']
+    else:
+        stub = tmp_path / '.venv-nautilus' / 'Scripts'
+        stub.mkdir(parents=True)
+        shutil.copyfile(sys.executable, stub / 'python.exe')
+    result = subprocess.run(['cmd.exe', '/d', '/c', str(scripts / name)], cwd=tmp_path,
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 7, result.stderr
+    assert result.stderr == ''
+    assert f'Base de datos: "{db_path}"' in result.stdout
+    assert f'STUB_DB={db_path}' in result.stdout
+    assert 'STUB_ARGS=start' in result.stdout
 
 
 def test_ui_and_monitor_launchers():

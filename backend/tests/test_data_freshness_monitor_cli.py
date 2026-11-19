@@ -117,6 +117,38 @@ def test_env_precedence_and_missing_file(monkeypatch, tmp_path):
     assert [call[:2] for call in calls] == [('123:process', '789')] * 2
 
 
+@pytest.mark.parametrize('localappdata', [True, False])
+def test_default_credentials_outside_repo(monkeypatch, tmp_path, capsys, localappdata):
+    if localappdata:
+        monkeypatch.setenv('LOCALAPPDATA', str(tmp_path))
+        expected = tmp_path / 'RTB-Flow' / 'telegram_monitor.ini'
+    else:
+        monkeypatch.delenv('LOCALAPPDATA', raising=False)
+        monkeypatch.setattr(m.Path, 'home', lambda: tmp_path)
+        expected = tmp_path / '.rtb-flow' / 'telegram_monitor.ini'
+    monkeypatch.delenv('RTB_MONITOR_TELEGRAM_TOKEN', raising=False)
+    monkeypatch.delenv('RTB_MONITOR_TELEGRAM_CHAT_ID', raising=False)
+    paths = []
+    monkeypatch.setattr(m, 'monitor_credentials', lambda path: paths.append(Path(path)) or ('', ''))
+    monkeypatch.setattr(sys, 'argv', ['monitor'])
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2
+    assert paths == [expected]
+    assert paths[0].name != '.env'
+    assert not paths[0].resolve().is_relative_to(Path(__file__).resolve().parents[2])
+    assert 'telegram_monitor.ini' in capsys.readouterr().err
+
+
+def test_data_settings_with_separate_credentials(tmp_path):
+    from backend.config import Settings
+    data_env = tmp_path / 'data.env'
+    data_env.write_text('BINANCE_API_KEY=dummy\nBINANCE_API_SECRET=dummy\n', encoding='utf-8')
+    settings = Settings(_env_file=data_env)
+    assert settings.binance_api_key == 'dummy'
+    assert settings.binance_api_secret == 'dummy'
+
+
 def test_unreadable_env_file_is_safe(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv('RTB_MONITOR_TELEGRAM_TOKEN', raising=False)
     monkeypatch.delenv('RTB_MONITOR_TELEGRAM_CHAT_ID', raising=False)
@@ -126,7 +158,7 @@ def test_unreadable_env_file_is_safe(monkeypatch, tmp_path, capsys):
     assert exc.value.code == 2
     error = capsys.readouterr().err
     assert 'no se pudo leer' in error.lower()
-    assert '.env' in error and 'entorno' in error
+    assert 'telegram_monitor.ini' in error and 'entorno' in error
 
 
 def test_changing_failure_reason_is_one_incident(monkeypatch):

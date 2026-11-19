@@ -11,7 +11,7 @@ Desde la raíz del repositorio, ejecutar en una terminal:
 - `scripts\start_lab_ui.cmd`: UI Lab en http://127.0.0.1:5173; queda en primer plano, Ctrl+C la detiene.
 - `scripts\start_monitor.cmd`: monitor en primer plano; Ctrl+C lo detiene. No supervisa la caída completa del host.
 
-Para Telegram, agregar estas líneas al archivo `.env` de la raíz con un editor, reemplazando los marcadores por los valores reales sin compartirlos:
+Para Telegram, crear la carpeta `%LOCALAPPDATA%\RTB-Flow` y el archivo `%LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini` con un editor, fuera del repositorio. Si `LOCALAPPDATA` no está definido, usar `~/.rtb-flow/telegram_monitor.ini`. Agregar estas líneas, reemplazando los marcadores por los valores reales sin compartirlos (no colocarlas en el `.env` de Data):
 
 ```text
 RTB_MONITOR_TELEGRAM_TOKEN=REEMPLAZAR_TOKEN

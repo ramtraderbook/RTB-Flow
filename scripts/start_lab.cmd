@@ -8,7 +8,7 @@ if not exist "%ROOT%\.venv-nautilus\Scripts\python.exe" (
     exit /b 1
 )
 if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\rtbflow.db"
-echo Base de datos: %RTB_DB_PATH%
+echo Base de datos: "%RTB_DB_PATH%"
 set "RTB_LAB_GENERATOR=1"
 set "RTB_LAB_AI=1"
 set "RTB_LAB_AI_DATA_PORT=8000"

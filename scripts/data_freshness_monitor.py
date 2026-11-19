@@ -165,8 +165,10 @@ def main():
     parser.add_argument('--failures', type=int, default=3, help='Consecutive failed polls before alert (default 3)')
     parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped, unknown, or not progressing')
     parser.add_argument('--send-test', action='store_true', help='Send one Telegram test message and exit')
-    parser.add_argument('--env-file', default=str(Path(__file__).resolve().parents[1] / '.env'),
-                        help='Credential file (default: repository .env); process environment takes precedence')
+    localappdata = os.environ.get('LOCALAPPDATA')
+    credential_dir = Path(localappdata) / 'RTB-Flow' if localappdata else Path.home() / '.rtb-flow'
+    parser.add_argument('--env-file', default=str(credential_dir / 'telegram_monitor.ini'),
+                        help='Credential file (default: LOCALAPPDATA/RTB-Flow/telegram_monitor.ini or ~/.rtb-flow/telegram_monitor.ini); process environment takes precedence')
     args = parser.parse_args()
     try:
         origin = urllib.parse.urlsplit(args.base_url)
@@ -180,7 +182,7 @@ def main():
         parser.error('base URL must be a loopback HTTP origin and failures must be positive')
     token, chat = monitor_credentials(args.env_file)
     if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or not re.fullmatch(r'-?[0-9]+', chat):
-        parser.error('Agregue RTB_MONITOR_TELEGRAM_TOKEN y RTB_MONITOR_TELEGRAM_CHAT_ID al .env del repositorio con un editor, o configúrelos en el entorno del proceso.')
+        parser.error('Agregue RTB_MONITOR_TELEGRAM_TOKEN y RTB_MONITOR_TELEGRAM_CHAT_ID al archivo telegram_monitor.ini con un editor, o configúrelos en el entorno del proceso.')
     base = args.base_url.rstrip('/')
     if args.send_test:
         hot = read_json(base + '/api/health/hot-path', args.timeout)
