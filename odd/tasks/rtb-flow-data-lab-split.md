@@ -43,6 +43,14 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 - Final checks on `0f3d80f3`: backend 3,796 passed/1 skipped; root 1,062 passed/1 skipped; frontend 1,280 passed (LLMQualityPanel intermittent failure is pre-existing on master); Nautilus campaign/batch-worker 49 passed. Cribado hashed surface: no git content change vs a5b51f27.
 - Operational finding: `_compute_hash_for_backend_nautilus` hashes working-tree bytes, so a checkout with different line endings (this worktree has CRLF, master/Desktop LF; same git blobs) yields a different code_hash (0e6566fcee0db35d vs 671fa38ee0a9f268). Any new checkout used for Data/Lab cutover must keep the same EOL as the cache builder, or the cache is invisible. Pre-existing; not changed.
 
+## T15 Judgment Day on the full branch (2026-11-19)
+
+- Target a5b51f27..f939d5c9 (98 files). Judges A/B: 4 severe (watchdog dropped RTB_DATA_ALLOWED_NETWORKS; pre-identity launch window; stop of recovered batch with incomplete identity; stale in-memory slot on identity-write failure) + 13 warnings. Round 1 fixes `d0fc194a`: re-judges verified S1/S4, corroborated S2/S3, flagged a monitor regression. Round 2 fixes `5e62a53b`: S3 verified; S2 regression (LLM worker launched without nonce); monitor split. **Formal verdict: ESCALATED.**
+- Post-JD fixes, independently re-verified with reproduction probes: `f41c0169` (unreserved claims for LLM micro-runs; session-aware L2 stall check, 7/7 sequences), `48f45018` (expired reservations unclaimable; stale unidentified rows force-clearable), `f819e9d1` (claim deadline aligned at exactly 120 s). Worker probes 6/6, legacy stop pass.
+- Final checks on `f819e9d1`: backend 3,824 passed/1 skipped (a first concurrent run had 33 transient subprocess-test failures; all 214 tests in those files passed on rerun, then the full suite passed alone); root 1,062/1 skipped; frontend 1,284; Nautilus 6,981 passed/65 skipped with 27 errors in test_campaign_library_runner.py that also occur on master; typecheck 1 error in LLMQualityPanel.test.tsx that also occurs on master; Cribado hashed surface unchanged.
+- Run IDs now `gen_{time_ns}` / `gen_manual_{time_ns}` (prefixes unchanged; nothing parses the number).
+- Not verified: live Binance/TRADING/Hermes/Public rehearsal, real Telegram delivery, env-file profile selection, cutover.
+
 ## Delivery boundaries
 
 - Architecture and baseline: `dda3e621`.
