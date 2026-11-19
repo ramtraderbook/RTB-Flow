@@ -15,9 +15,9 @@ Branch: `feat/campaign-operational-pipeline` · Worktree: `C:/Users/Administrato
 
 ## Tasks
 
-- **T1** [S1,S2,S7] `pending` — F1 Harden: confirm/fix audit 2026-11-13 findings A (resume approval), B (`bundle.py` start_pending, `revised_campaign.py` None YAML), D (mistyped evidence passes Cribado gate), E (approval admission trusts caller labels); fix stale driver docstring. Route: inline. Commit: —
-- **T2** [S3] `pending` — JD F1. Commit: —
-- **T3** [S1,S2] `pending` — F2 Durable execution: persisted job table with lease, deadline, heartbeat/watchdog, proof-based recovery and resume without duplicate work. Risk: item 4. Commit: —
+- **T1** [S1,S2,S7] `done` — F1 Harden: B fixed (start_pending, advance status), E fixed (admission bound to campaign candidate + YAML sha, zero side effects on refusal), A honest (resume returns BLOCKED/next_action; real step deferred to F2), C/D already fixed with regressions; library-runner fixture repaired (27 pre-existing errors). 1031→1034 passed. Route: worker. Commit: 54d0cf90
+- **T2** [S3] `done` — JD F1: `JUDGMENT: ESCALATED`. 2 rounds; JD-A-002 verified by both; JD-A-001 verified by B, residual regression by A: screening runner exceeding the 24h lease (`approval/bundle.py:154`) can overlap a reclaimed retry. Carried into T3. Final verification 1034 passed. Commit: (JD fixes) see L6
+- **T3** [S1,S2] `pending` — F2 Durable execution: persisted job table with lease, deadline, heartbeat/watchdog, proof-based recovery and resume without duplicate work; MUST include lease renewal/heartbeat for the bundle screening claim (JD-A-001 residual) and a real one-step `resume` for the approval CLI (A). Also carry JD F1 warnings: rejected-candidate state admission (JD-B-001), resume omits checkpoint_id/subject (JD-A-005), KeyError on unknown operation id (JD-B-007), refused start creates db file (JD-A-003), downstream_calls misreport (JD-A-006), driver comment/diagnostic still say APPROVED_FOR_PAPER cap (JD-A-007/B-005). Risk: item 4. Commit: —
 - **T4** [S3] `pending` — JD F2. Commit: —
 - **T5** [S2,S7] `pending` — F3 Preflight + search-cost ledger: data coverage, trust tier/depth routing, cache compatibility, OI window; automatic trial counting bound to every attempt feeding DSR. Commit: —
 - **T6** [S3] `pending` — JD F3. Commit: —
@@ -50,6 +50,10 @@ luego de todo lo aprobado y cumplas todas tus recomendaciones, deberiamos tambie
 ### L5 — F1 exploration
 
 C (staging escape) fixed (`approval/bridge.py:19-28`); D (bool counts) fixed (`gates/backtest_gates.py:84-85`, `_is_integer_count`). Still present: A `scripts/run_codex_strategy_approval.py:39-49` resume == status; B `approval/bundle.py:119` calls missing `ApprovalStore.start_pending` (store has `start`, `store.py:125`); E `approval/service.py:20-28,46` admits caller candidate_id without verifying it exists, labels `evidence_class: productive`; stale docstring `campaign/driver.py:30-35`.
+
+### L6 — JD F1 result
+
+Judges A/B blind on 54d0cf90 (tree 08ff010f). Severe frozen: JD-A-001, JD-A-002. Round 1 fix (bundle retry validates/screens; await_owner keeps ACCEPTED) → A-002 verified both; A-001 regression (overlap runs twice). Round 2 (durable claim via claim_stage_run + release/complete) → B verified with 3 repro sets; A regression: lease 24h expiry while runner still running → second invocation. Verdict ESCALATED; residual owned by F2.
 
 ### L3 — Diagnosis evidence
 

@@ -79,3 +79,78 @@ def test_resume_waiting_and_accepted_parameters_are_honest(tmp_path, capsys):
     blocked = json.loads(capsys.readouterr().out)
     assert blocked['status'] == 'BLOCKED' and blocked['reason'] and blocked['next_action']
     assert store.get(op.operation_id).version == 0
+
+
+def test_overlapping_bundle_starts_run_screening_once(tmp_path):
+    async def exercise():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def screen(run_id, runtime):
+            calls.append(run_id)
+            started.set()
+            await release.wait()
+
+        workflow = BundleWorkflow(Storage(), ApprovalStore(tmp_path / 'db'),
+                                  semantic_validator=lambda value: True, screening_runner=screen)
+        first = asyncio.create_task(workflow.start(bundle()))
+        await started.wait()
+        second = asyncio.create_task(workflow.start(bundle()))
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first, second)
+        assert len(calls) == 1
+        assert results[1]['reason'] == 'bundle_screening_in_progress'
+
+    asyncio.run(exercise())
+
+
+def test_screening_failure_is_retryable(tmp_path):
+    calls = []
+    def screen(run_id, runtime):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise RuntimeError('failed')
+    workflow = BundleWorkflow(Storage(), ApprovalStore(tmp_path / 'db'),
+                              semantic_validator=lambda value: True, screening_runner=screen)
+    with pytest.raises(RuntimeError):
+        asyncio.run(workflow.start(bundle()))
+    asyncio.run(workflow.start(bundle()))
+    asyncio.run(workflow.start(bundle()))
+    assert len(calls) == 2
+
+
+def test_expired_screening_lease_is_reclaimed(tmp_path):
+    store = ApprovalStore(tmp_path / 'db')
+    item = bundle()
+    op = store.start_pending(item.strategy_request.idempotency_key, item.run_id, item.manifest_sha256)
+    store.claim_stage_run(op.operation_id, op.validated_candidate_id, 'bundle_screening',
+                          item.manifest_sha256, item.manifest_sha256, 'bundle_workflow',
+                          item.run_id, now_ms=0, lease_ms=1)
+    calls = []
+    workflow = BundleWorkflow(Storage(), store, semantic_validator=lambda value: True,
+                              screening_runner=lambda run_id, runtime: calls.append(run_id))
+    asyncio.run(workflow.start(item))
+    assert calls == [item.run_id]
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_retry_after_generator_admission_validates_and_runs_once(tmp_path, valid):
+    class ExistingStorage:
+        async def admit_screening_milestone(self, run, intent, runtime):
+            return run.run_id, "intent", False
+
+    store = ApprovalStore(tmp_path / "db")
+    validated, screened = [], []
+    def validate(value):
+        validated.append(value)
+        return valid
+    def screen(run_id, runtime):
+        screened.append(run_id)
+    workflow = BundleWorkflow(ExistingStorage(), store, semantic_validator=validate, screening_runner=screen)
+    first = asyncio.run(workflow.start(bundle()))
+    assert validated
+    assert first["status"] == ("READY" if valid else "FAILED")
+    assert len(screened) == int(valid)
+    asyncio.run(workflow.start(bundle()))
+    assert len(screened) == int(valid)

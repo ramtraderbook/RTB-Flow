@@ -542,7 +542,12 @@ class ApprovalStore:
                 "INSERT OR IGNORE INTO strategy_approval_decisions VALUES (?,?,?,?,?,'PENDING',NULL)",
                 (checkpoint_id, operation_id, kind, subject_sha256, canonical_json(payload)),
             )
-            db.execute("UPDATE strategy_approval_operations SET status='AWAITING_OWNER' WHERE operation_id=?", (operation_id,))
+            db.execute(
+                """UPDATE strategy_approval_operations SET status='AWAITING_OWNER'
+                   WHERE operation_id=? AND EXISTS
+                   (SELECT 1 FROM strategy_approval_decisions WHERE checkpoint_id=? AND status='PENDING')""",
+                (operation_id, checkpoint_id),
+            )
         return self.checkpoint(checkpoint_id)
 
     def checkpoint(self, checkpoint_id: str) -> Checkpoint:
@@ -599,8 +604,8 @@ class ApprovalStore:
                     raise BindingConflict("a different live stage binding already owns this stage")
                 if current.status == "RUNNING":
                     changed = db.execute(
-                        "UPDATE strategy_approval_stage_runs SET status='SUPERSEDED' WHERE stage_run_id=? AND status='RUNNING' AND lease_expires_at_ms<=?",
-                        (current.stage_run_id, now_ms),
+                        "UPDATE strategy_approval_stage_runs SET status=? WHERE stage_run_id=? AND status='RUNNING' AND lease_expires_at_ms<=?",
+                        (f'SUPERSEDED:{current.stage_run_id}', current.stage_run_id, now_ms),
                     ).rowcount
                     if changed != 1:
                         raise StaleDecision("stage run lease changed while claiming")
@@ -620,13 +625,25 @@ class ApprovalStore:
             raise KeyError(stage_run_id)
         return self._stage_run(row)
 
-    def complete_stage_run(self, stage_run_id: str, artifact_sha256: str, *, now_ms: int) -> StageRun:
+    def release_stage_run(self, stage_run_id: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE strategy_approval_stage_runs SET status=? WHERE stage_run_id=? AND status='RUNNING'",
+                       (f'RELEASED:{stage_run_id}', stage_run_id))
+
+    def complete_stage_run(self, stage_run_id: str, artifact_sha256: str, *, now_ms: int,
+                           receipt: tuple[str, str, dict[str, Any]] | None = None) -> StageRun:
         with self._connect() as db:
             changed = db.execute(
                 """UPDATE strategy_approval_stage_runs SET status='COMPLETE',artifact_sha256=?,completed_at_ms=?
                    WHERE stage_run_id=? AND status='RUNNING'""",
                 (artifact_sha256, now_ms, stage_run_id),
             ).rowcount
-        if changed != 1:
-            raise StaleDecision("stage run is no longer runnable")
+            if changed != 1:
+                raise StaleDecision("stage run is no longer runnable")
+            if receipt is not None:
+                kind, subject, payload = receipt
+                db.execute("""INSERT OR IGNORE INTO strategy_approval_receipts
+                    (operation_id,kind,subject_sha256,payload_json,created_at_ms)
+                    SELECT operation_id,?,?,?,? FROM strategy_approval_stage_runs WHERE stage_run_id=?""",
+                    (kind, subject, canonical_json(payload), now_ms, stage_run_id))
         return self.stage_run(stage_run_id)

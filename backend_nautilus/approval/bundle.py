@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import time
 from typing import Any, Awaitable, Callable, Literal
 
 import yaml
@@ -113,7 +114,7 @@ class BundleWorkflow:
             "result_usage": "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED",
         }
         intent = StrategyIntent.seal(request)
-        run_id, intent_id, created = await self.storage.admit_screening_milestone(
+        run_id, intent_id, _created = await self.storage.admit_screening_milestone(
             run, intent, runtime
         )
         operation = self.approval_store.start_pending(
@@ -125,7 +126,7 @@ class BundleWorkflow:
             bundle.manifest_sha256,
             {"run_id": run_id, "intent_id": intent_id, "candidate_count": len(generated)},
         )
-        if not created:
+        if operation.status in {"COMPLETE", "FAILED"} or operation.state != "BUNDLE_ADMITTED":
             return self._response(operation, run_id)
 
         for candidate in bundle.candidates:
@@ -141,10 +142,40 @@ class BundleWorkflow:
                 return self._response(
                     failed, run_id, reason=f"semantic_validation_failed:{candidate.name}"
                 )
-        if self.screening_runner is not None:
-            result = self.screening_runner(run_id, runtime)
-            if inspect.isawaitable(result):
-                await result
+        screened = any(
+            receipt["kind"] == "bundle_screening_completed"
+            and receipt["subject_sha256"] == bundle.manifest_sha256
+            for receipt in self.approval_store.receipts(operation.operation_id)
+        )
+        if self.screening_runner is not None and not screened:
+            stage, claimed = self.approval_store.claim_stage_run(
+                operation.operation_id, operation.validated_candidate_id, "bundle_screening",
+                bundle.manifest_sha256, bundle.manifest_sha256, "bundle_workflow",
+                run_id, now_ms=int(time.time() * 1000), lease_ms=24 * 60 * 60 * 1000,
+            )
+            if not claimed:
+                return self._response(self.approval_store.get(operation.operation_id), run_id,
+                                      reason="bundle_screening_in_progress")
+            try:
+                # Completion may have committed between the initial receipt check and claim.
+                screened = any(
+                    receipt["kind"] == "bundle_screening_completed"
+                    and receipt["subject_sha256"] == bundle.manifest_sha256
+                    for receipt in self.approval_store.receipts(operation.operation_id)
+                )
+                if screened:
+                    self.approval_store.release_stage_run(stage.stage_run_id)
+                else:
+                    result = self.screening_runner(run_id, runtime)
+                    if inspect.isawaitable(result):
+                        await result
+                    self.approval_store.complete_stage_run(
+                        stage.stage_run_id, bundle.manifest_sha256, now_ms=int(time.time() * 1000),
+                        receipt=("bundle_screening_completed", bundle.manifest_sha256, {"run_id": run_id}),
+                    )
+            except BaseException:
+                self.approval_store.release_stage_run(stage.stage_run_id)
+                raise
         return self._response(self.approval_store.get(operation.operation_id), run_id)
 
     @staticmethod
