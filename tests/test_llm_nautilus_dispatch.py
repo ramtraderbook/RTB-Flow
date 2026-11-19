@@ -86,6 +86,7 @@ def _make_minimal_designer_config():
 def _make_mock_storage():
     storage = MagicMock()
     storage.save_manual_run_config = AsyncMock(return_value=None)
+    storage.record_batch_launch_lease = AsyncMock(return_value=None)
     storage.delete_run = AsyncMock(return_value=True)
     # Accesores públicos que usa el iterator (W1: ya no toca _db._conn directo).
     storage.get_run_error_message = AsyncMock(return_value=None)

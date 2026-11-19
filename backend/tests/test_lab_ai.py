@@ -200,6 +200,48 @@ def test_lab_no_key_precedes_unavailable_data(monkeypatch):
         routes.set_ai_module(None)
 
 
+def test_lab_data_failure_allows_immediate_retry():
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.ai_analysis import routes
+    from backend.ai_analysis.routes import DataInputsUnavailable
+    from backend.api.lab_ai import LabAIAnalysisModule
+
+    class Data:
+        calls = 0
+        async def fetch(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise DataInputsUnavailable()
+            return {'snapshot': {'price_last': 60000, 'data_gaps': []},
+                    'dom_analysis': {}, 'persistent_walls': None}
+    class Provider:
+        calls = 0
+        async def analyze(self, *args, **kwargs):
+            self.calls += 1
+            return SimpleNamespace(text='test', model='fake', provider='fake', input_tokens=1,
+                output_tokens=1, total_tokens=2, estimated_cost_usd=0, latency_ms=0, temperature=None)
+    data, provider = Data(), Provider()
+    module = LabAIAnalysisModule(None, data)
+    module.claude_client = provider
+    app = FastAPI()
+    app.include_router(routes.lab_router)
+    routes.set_ai_module(module)
+    try:
+        with TestClient(app) as client:
+            first = client.post('/api/analysis/generate')
+            assert first.status_code == 503
+            assert first.json() == {'detail': 'Data market inputs unavailable'}
+            assert provider.calls == 0
+            assert module.get_last_analysis() is None
+            second = client.post('/api/analysis/generate')
+            assert second.status_code == 200
+            assert provider.calls == 1 and data.calls == 2
+    finally:
+        routes.set_ai_module(None)
+
+
 def test_lab_scorecard_degrades_without_rest(monkeypatch):
     import asyncio
     from datetime import datetime, timezone

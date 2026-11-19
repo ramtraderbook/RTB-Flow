@@ -38,7 +38,7 @@ def test_start_daemon_persists_requested_mode(monkeypatch, tmp_path, split):
 
 
 def test_split_persists_allowlisted_env_and_reinjects_backend(monkeypatch, tmp_path):
-    values = {'RTB_DB_PATH': '/fixture/db', 'RTB_DATA_RESEARCH_INPUTS': '1', 'RTB_DATA_AI_INPUTS': '1'}
+    values = {'RTB_DB_PATH': '/fixture/db', 'RTB_DATA_RESEARCH_INPUTS': '1', 'RTB_DATA_AI_INPUTS': '1', 'RTB_DATA_ALLOWED_NETWORKS': '127.0.0.1/32'}
     for key, value in values.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv('RTB_SECRET_TOKEN', 'do-not-persist')
@@ -87,6 +87,20 @@ def test_frontend_launch_respects_profile_and_port(monkeypatch, tmp_path, split,
         assert args == ['npm', 'run', 'dev']
         assert 'env' not in kwargs
     assert state['frontend_pid'] == 44
+
+
+@pytest.mark.parametrize('split,port', [(True, 5174), (False, 5173)])
+@pytest.mark.parametrize('tracked', [True, False])
+def test_status_frontend_port(monkeypatch, capsys, split, port, tracked):
+    state = {'split_mode': split, 'frontend_pid': 44 if tracked else None}
+    probes = []
+    monkeypatch.setattr(supervisor, '_load_state', lambda: state)
+    monkeypatch.setattr(supervisor, '_pid_alive', lambda pid: True)
+    monkeypatch.setattr(supervisor, '_is_port_8000_trusted', lambda: (False, None))
+    monkeypatch.setattr(supervisor, '_get_pid_from_port', lambda p: probes.append(p) or 44)
+    supervisor.cmd_status()
+    assert f'http://localhost:{port}' in capsys.readouterr().out
+    assert probes == ([] if tracked else [port])
 
 
 @pytest.mark.parametrize("split", [True, False])

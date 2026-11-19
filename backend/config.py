@@ -227,8 +227,9 @@ SPOOFING_QTY_MIN_BTC: float = 2.0        # BTC mínimo para spoofing
 DEPTH_INDICATOR_THROTTLE_S: float = 0.5  # segundos entre actualizaciones de indicadores
 INDICATOR_SCHEDULER_INTERVAL_S: float = 2.0
 
-# Instancia global de settings (se carga al importar)
-settings = Settings()
+# Settings are created on first use. Importing constants alone (as Lab's
+# research router does) must not require exchange credentials; Data imports
+# settings explicitly and therefore retains its fail-fast validation.
 
 # ── Nautilus integration ──────────────────────────────────────────────────────
 # Path to the .venv-nautilus Python interpreter used to spawn the Nautilus
@@ -276,4 +277,13 @@ def _resolve_nautilus_venv_path() -> str:
     return configured
 
 
-NAUTILUS_VENV_PATH: str = _resolve_nautilus_venv_path()
+def __getattr__(name: str):
+    if name == "settings":
+        value = Settings()
+    elif name == "NAUTILUS_VENV_PATH":
+        globals()["settings"] = globals().get("settings") or Settings()
+        value = _resolve_nautilus_venv_path()
+    else:
+        raise AttributeError(name)
+    globals()[name] = value
+    return value

@@ -33,6 +33,7 @@ export default defineConfig(({ mode }) => {
     port: 5173,
     strictPort: true,
     proxy: {
+      ...(isLab ? { '/api/analysis/snapshot': { target: 'http://127.0.0.1:8000', changeOrigin: true } } : {}),
       ...(labTarget ? Object.fromEntries([
         '/api/cache', '/api/nautilus/backtest', '/api/nautilus/live',
         '/api/nautilus/fleet', '/api/robustness', '/api/campaigns',

@@ -195,8 +195,7 @@ async def _record_batch_launch(storage, run_id: str, proc: subprocess.Popen) -> 
     try:
         await storage.record_batch_launch_identity(run_id, proc.pid, process_creation_time(proc.pid))
     except Exception:
-        logger.exception('Batch identity persistence failed for %s PID=%s; local admission remains blocked', run_id, proc.pid)
-        raise
+        logger.exception('Batch identity persistence failed for %s PID=%s; launch lease protects admission', run_id, proc.pid)
 
 
 async def wait_for_generator_worker(proc: subprocess.Popen) -> int:
@@ -278,7 +277,15 @@ _current_task: asyncio.Task | None = None
 _current_process: subprocess.Popen | None = None  # proceso worker Nautilus (AUTO/MANUAL/LLM comparten este slot; o None)
 _llm_start_lock = asyncio.Lock()
 _BATCH_POLL_SECONDS = 1.0
+# A lease without worker identity protects the spawn window for 120 seconds.
+_BATCH_LAUNCH_LEASE_SECONDS = 120
 _recovered_batch_tasks: dict[str, asyncio.Task] = {}
+_stopping_recovered_batches: set[str] = set()
+
+
+def _terminate_recovered_batch(pid: int, created: int) -> bool:
+    from backend.generator.process_identity import terminate_verified_process
+    return terminate_verified_process(pid, created)
 
 
 def _probe_batch_identity(pid: int, created: int) -> str:
@@ -335,6 +342,16 @@ def _fresh_batch_heartbeat(row: dict) -> bool:
         return False
 
 
+def _expired_unidentified_batch_lease(row: dict) -> bool:
+    if row.get('worker_pid') is not None or not row.get('launch_nonce'):
+        return False
+    try:
+        started = datetime.fromisoformat(row.get('launch_started_at') or '')
+        return started.tzinfo is None or (datetime.now(timezone.utc) - started).total_seconds() >= _BATCH_LAUNCH_LEASE_SECONDS
+    except (ValueError, TypeError, OverflowError):
+        return True
+
+
 async def _complete_batch_watch(storage, manager, run_id: str, run_type: str, ret: int | None = None) -> None:
     if manager is None:
         return
@@ -353,13 +370,13 @@ async def _complete_batch_watch(storage, manager, run_id: str, run_type: str, re
 async def _watch_recovered_batch(storage, manager, run_id: str, run_type: str) -> None:
     try:
         while True:
-            detail = await storage.get_run_detail(run_id)
+            detail = await storage.get_batch_recovery_state(run_id)
             if detail is None:
                 return
             if detail.get('status') in ('completed', 'stopped', 'error', 'failed', 'interrupted'):
                 await _complete_batch_watch(storage, manager, run_id, run_type)
                 return
-            if _batch_probe(detail) == 'dead' and not _fresh_batch_heartbeat(detail):
+            if run_id not in _stopping_recovered_batches and (_batch_probe(detail) == 'dead' or _expired_unidentified_batch_lease(detail)) and not _fresh_batch_heartbeat(detail):
                 if await storage.interrupt_batch_if_unchanged(detail):
                     await _complete_batch_watch(storage, manager, run_id, run_type)
                     return
@@ -374,18 +391,18 @@ async def reconcile_batch_workers(*, attach: bool = False) -> list[dict]:
     if await storage.get_running_batch_run() is None:
         return unresolved
     for row in await storage.list_running_batch_runs():
-        if row['run_id'] == _current_run_id:
+        if row['run_id'] == _current_run_id or row['run_id'] in _stopping_recovered_batches:
             unresolved.append(row)
             continue
         probe = _batch_probe(row)
-        if probe == 'dead' and not _fresh_batch_heartbeat(row):
+        if (probe == 'dead' or _expired_unidentified_batch_lease(row)) and not _fresh_batch_heartbeat(row):
             if await storage.interrupt_batch_if_unchanged(row):
                 continue
             row = await storage.get_run_detail(row['run_id'])
             if row is None or row.get('status') not in ('pending', 'in_progress', 'running', 'paused'):
                 continue
         unresolved.append(row)
-        if attach and probe != 'legacy' and row['run_id'] not in _recovered_batch_tasks:
+        if attach and (probe != 'legacy' or row.get('launch_nonce')) and row['run_id'] not in _recovered_batch_tasks:
             run_id = row['run_id']
             run_type = _run_detail_to_ws_progress(run_id, row)['run_type']
             task = asyncio.create_task(_watch_recovered_batch(storage, _ws_manager, run_id, run_type), name=f'recovered-batch-{run_id}')
@@ -523,6 +540,7 @@ class ValidateYamlBody(BaseModel):
 
 class StopBody(BaseModel):
     run_id: str
+    force: bool = False
 
 
 class SaveBody(BaseModel):
@@ -1442,6 +1460,7 @@ async def _start_run_locked(body: RunBody) -> dict:
 
     db_path = storage._db._path
     try:
+        await storage.record_batch_launch_lease(run_id, uuid.uuid4().hex)
         n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
     except HTTPException as exc:
         # Phantom-run guard: a raise here must not leave _current_run_id
@@ -1472,7 +1491,6 @@ async def _start_run_locked(body: RunBody) -> dict:
             logger.exception("No se pudo marcar run %s como 'error' tras fallo de launch", run_id)
         raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_process = n_proc
-    await _record_batch_launch(storage, run_id, n_proc)
 
     async def _watch_auto_nautilus() -> None:
         global _current_run_id, _current_task, _current_process
@@ -1496,6 +1514,7 @@ async def _start_run_locked(body: RunBody) -> dict:
         _watch_auto_nautilus(),
         name=f"watch-nautilus-auto-{run_id}",
     )
+    await _record_batch_launch(storage, run_id, n_proc)
     logger.info(
         "Nautilus auto worker %s launched PID=%s total_strategies=%s — logs: %s",
         run_id, n_proc.pid, total, n_log_path,
@@ -1645,6 +1664,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
     # in-memory state to clear here, but the DB row still needs to be closed
     # as 'error' or it survives forever as a phantom 'pending' run.
     try:
+        await storage.record_batch_launch_lease(run_id, uuid.uuid4().hex)
         n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
     except HTTPException as exc:
         logger.error("Error lanzando Nautilus manual worker para run %s: %s", run_id, exc.detail)
@@ -1662,7 +1682,6 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
         raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_run_id = run_id
     _current_process = n_proc
-    await _record_batch_launch(storage, run_id, n_proc)
 
     async def _watch_nautilus_subprocess() -> None:
         global _current_run_id, _current_task, _current_process
@@ -1686,6 +1705,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
         _watch_nautilus_subprocess(),
         name=f"watch-nautilus-{run_id}",
     )
+    await _record_batch_launch(storage, run_id, n_proc)
     logger.info(
         "Nautilus worker %s launched PID=%s — logs: %s",
         run_id, n_proc.pid, n_log_path,
@@ -1741,12 +1761,30 @@ async def stop_run(body: StopBody) -> dict:
             and run_row.get('run_type') in ('manual', 'auto')
             and run_row.get('status') in ('pending', 'in_progress', 'running', 'paused')):
         probe = _batch_probe(run_row)
-        if probe != 'legacy':
-            if probe != 'dead' or _fresh_batch_heartbeat(run_row):
-                raise HTTPException(status_code=409, detail=f"Worker for run '{run_id}' may still be running; its exit cannot be verified from this process.")
+        if probe == 'alive':
+            if run_id in _stopping_recovered_batches:
+                raise HTTPException(status_code=409, detail='Worker exit cannot be verified while stop is in progress.')
+            _stopping_recovered_batches.add(run_id)
+            try:
+                try:
+                    verified = await asyncio.to_thread(_terminate_recovered_batch, run_row['worker_pid'], run_row['worker_created'])
+                except OSError:
+                    verified = False
+                if not verified:
+                    raise HTTPException(status_code=409, detail='Worker exit cannot be verified within 10 seconds.')
+                if not await storage.stop_verified_batch(run_row):
+                    raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
+                return {'status': 'stopped', 'worker_exit_verified': True}
+            finally:
+                _stopping_recovered_batches.discard(run_id)
+        if probe == 'dead' and not _fresh_batch_heartbeat(run_row):
             if not await storage.interrupt_batch_if_unchanged(run_row):
                 raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
             return {"status": "already_terminal", "run_id": run_id, "db_status": "interrupted", "worker_exit_verified": True}
+        if _fresh_batch_heartbeat(run_row) or run_row.get('launch_nonce') or probe != 'legacy':
+            raise HTTPException(status_code=409, detail='liveness known but identity unverifiable; wait for exit or lease expiry')
+        if not body.force:
+            raise HTTPException(status_code=409, detail='Worker liveness is unknown; use force=true to clear explicitly.')
         await storage.mark_run_stopped(run_id)
         return {"status": "stop_requested", "run_id": run_id, "worker_exit_verified": False}
 

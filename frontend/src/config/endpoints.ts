@@ -22,6 +22,8 @@ export const WS_BASE: string =
     ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.hostname}:8000`
     : 'ws://localhost:8000')
 
-// Lab es opcional; sin overrides conserva exactamente los destinos Data.
-export const LAB_API_BASE: string = import.meta.env.VITE_LAB_URL || API_BASE
-export const LAB_WS_BASE: string = import.meta.env.VITE_LAB_WS_URL || WS_BASE
+// El perfil Lab usa el proxy del origen de la página; otros perfiles conservan Data.
+const isLab = import.meta.env.VITE_APP_PROFILE === 'lab'
+const labOrigin = typeof window !== 'undefined' ? window.location.origin : ''
+export const LAB_API_BASE: string = import.meta.env.VITE_LAB_URL || (isLab && labOrigin ? labOrigin : API_BASE)
+export const LAB_WS_BASE: string = import.meta.env.VITE_LAB_WS_URL || (isLab && labOrigin ? labOrigin.replace(/^http/, 'ws') : WS_BASE)

@@ -48,6 +48,7 @@ def _inject_fake_storage_and_engine() -> tuple[MagicMock, MagicMock]:
     """Create and inject fake in-memory storage + engine so routes don't 503."""
     storage = MagicMock()
     storage.save_manual_run_config = AsyncMock(return_value=None)
+    storage.record_batch_launch_lease = AsyncMock(return_value=None)
     storage.record_batch_launch_identity = AsyncMock(return_value=None)
     storage.save_llm_run = AsyncMock(return_value=None)
     storage.merge_run_config_json = AsyncMock(return_value=None)

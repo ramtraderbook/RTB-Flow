@@ -325,6 +325,20 @@ def stop():
         except (OSError, subprocess.SubprocessError) as exc:
             print(f'Could not stop Lab: {exc}')
             return 1
+    if supervisor_verified:
+        deadline = time.monotonic() + 30
+        while True:
+            current = load_state()
+            supervisor_running = process_creation_time(state.get('supervisor_pid')) == state.get('supervisor_created')
+            child_created = current.get('pid_created')
+            child_running = (child_created is not None and
+                             process_creation_time(current.get('pid')) == child_created)
+            if not supervisor_running and not child_running:
+                break
+            if time.monotonic() >= deadline:
+                print('Timeout waiting for Lab supervisor and child to stop')
+                return 1
+            time.sleep(0.2)
     print(f'Stopped Lab pid {pid}')
     return 0
 

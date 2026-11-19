@@ -38,7 +38,7 @@ def test_legacy_running_worker_blocks_until_explicit_stop(monkeypatch, tmp_path,
         response = client.post('/api/generator/run', json={})
         assert response.status_code == 409
         assert response.json()['detail'] == f'Ya hay un run en curso: {run_id}. Usa POST /stop primero.'
-        stopped = client.post('/api/generator/stop', json={'run_id': run_id})
+        stopped = client.post('/api/generator/stop', json={'run_id': run_id, 'force': True})
         assert stopped.status_code == 200
         assert stopped.json()['worker_exit_verified'] is False
         assert client.get('/api/generator/status').json()['status'] == 'idle'
@@ -67,7 +67,7 @@ def test_batch_worker_migration_preserves_legacy_rows(tmp_path):
     asyncio.run(check())
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT status FROM generator_runs WHERE run_id='legacy'").fetchone() == ('in_progress',)
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == 18
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 19
 
 
 def _recovered_app(monkeypatch, tmp_path, *, heartbeat, probe, run_type='manual'):
@@ -88,6 +88,7 @@ def _recovered_app(monkeypatch, tmp_path, *, heartbeat, probe, run_type='manual'
     from backend.api import generator_routes
     monkeypatch.setattr(generator_routes, '_probe_batch_identity', lambda pid, created: probe, raising=False)
     monkeypatch.setattr(generator_routes, '_BATCH_POLL_SECONDS', 0.01, raising=False)
+    monkeypatch.setattr(generator_routes, '_terminate_recovered_batch', lambda *args: False, raising=False)
     from backend.lab_app import create_lab_app
     return path, create_lab_app()
 
@@ -129,7 +130,7 @@ def test_fresh_heartbeat_unknown_pid_blocks_and_stop_does_not_kill(monkeypatch, 
         assert client.post('/api/generator/run', json={}).status_code == 409
         stopped = client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered'})
         assert stopped.status_code == 409
-        assert 'exit cannot be verified' in stopped.json()['detail']
+        assert stopped.json()['detail'] == 'liveness known but identity unverifiable; wait for exit or lease expiry'
         assert client.get('/api/generator/status').json()['status'] == 'running'
         assert client.post('/api/generator/run', json={}).status_code == 409
 
@@ -151,6 +152,49 @@ def test_recovered_identity_blocks_stop_and_delete(monkeypatch, tmp_path, status
         with sqlite3.connect(path) as conn:
             assert conn.execute('SELECT status FROM generator_runs').fetchone() == (status,)
         assert client.post('/api/generator/run', json={}).status_code == 409
+
+
+def test_verified_recovered_stop_terminates_and_marks_stopped(monkeypatch, tmp_path):
+    from backend.api import generator_routes as routes
+    path, app = _recovered_app(monkeypatch, tmp_path, heartbeat=None, probe='alive')
+    seen = []
+    monkeypatch.setattr(routes, '_terminate_recovered_batch', lambda pid, created: seen.append((pid, created)) or True, raising=False)
+    with TestClient(app) as client:
+        response = client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered'})
+        assert response.status_code == 200
+        assert response.json() == {'status': 'stopped', 'worker_exit_verified': True}
+        assert seen == [(12345, 42)]
+        with sqlite3.connect(path) as conn:
+            assert conn.execute('SELECT status FROM generator_runs').fetchone()[0] == 'stopped'
+
+
+@pytest.mark.parametrize('kind', ['heartbeat', 'lease'])
+def test_unidentified_active_stop_and_deletes_remain_blocked(monkeypatch, tmp_path, kind):
+    path, app = _recovered_app(monkeypatch, tmp_path, heartbeat=None, probe='unknown')
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE generator_runs SET status='pending', worker_pid=NULL, worker_created=NULL, worker_heartbeat_at=?, launch_nonce=?, launch_started_at=?", (now if kind == 'heartbeat' else None, 'n' if kind == 'lease' else None, now if kind == 'lease' else None))
+    with TestClient(app) as client:
+        response = client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered', 'force': True})
+        assert response.status_code == 409
+        assert 'identity unverifiable' in response.json()['detail']
+        assert client.post('/api/generator/run', json={}).status_code == 409
+        assert client.delete('/api/generator/runs/gen_manual_recovered').status_code == 409
+        assert client.delete('/api/generator/llm/runs/gen_manual_recovered').status_code == 409
+        with sqlite3.connect(path) as conn:
+            assert conn.execute('SELECT status FROM generator_runs').fetchone()[0] == 'pending'
+
+
+def test_legacy_stop_requires_force(monkeypatch, tmp_path):
+    path, app = _recovered_app(monkeypatch, tmp_path, heartbeat=None, probe='unknown')
+    with sqlite3.connect(path) as conn:
+        conn.execute('UPDATE generator_runs SET worker_pid=NULL, worker_created=NULL')
+    with TestClient(app) as client:
+        assert client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered'}).status_code == 409
+        assert client.post('/api/generator/run', json={}).status_code == 409
+        response = client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered', 'force': True})
+        assert response.status_code == 200
+        assert response.json()['worker_exit_verified'] is False
 
 
 def test_poller_interrupts_dead_worker_without_http(monkeypatch, tmp_path):
@@ -268,11 +312,38 @@ def test_identity_persistence_failure_keeps_local_worker_blocked(monkeypatch, tm
     with TestClient(create_lab_app(), raise_server_exceptions=False) as client:
         monkeypatch.setattr(routes._engine.combinator, 'generate_auto', lambda *a: [{'name': 'test'}])
         response = client.post(endpoint, json=body)
-        assert response.status_code == 500
+        assert response.status_code == 200
+        assert response.json()['status'] == 'started'
         assert routes._current_process is proc
         assert routes._current_run_id is not None
         assert client.post('/api/generator/run', json={}).status_code == 409
         assert 'identity persistence failed' in caplog.text
+
+
+@pytest.mark.parametrize('age,expected', [(0, 'running'), (121, 'idle')])
+def test_pending_launch_lease_recovery(monkeypatch, tmp_path, age, expected):
+    path = tmp_path / 'shared.db'
+    async def initialize():
+        from backend.generator.storage import GeneratorStorage
+        db = Database(str(path))
+        await db.connect()
+        await GeneratorStorage(db).initialize()
+        await db.close()
+    asyncio.run(initialize())
+    started = (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat()
+    with sqlite3.connect(path) as conn:
+        conn.execute("""INSERT INTO generator_runs
+            (run_id, status, mode, run_type, config_json, created_at, launch_nonce, launch_started_at)
+            VALUES ('leased', 'pending', 'manual', 'manual', '{}', '2026-01-01', 'nonce', ?)""", (started,))
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('RTB_DB_PATH', str(path))
+    from backend.lab_app import create_lab_app
+    with TestClient(create_lab_app()) as client:
+        assert client.get('/api/generator/status').json()['status'] == expected
+        response = client.post('/api/generator/run', json={})
+        assert (response.status_code == 409) == (age == 0)
+        with sqlite3.connect(path) as conn:
+            assert conn.execute("SELECT status FROM generator_runs WHERE run_id='leased'").fetchone()[0] == ('pending' if age == 0 else 'interrupted')
 
 
 def test_pending_batch_does_not_report_running(monkeypatch, tmp_path):

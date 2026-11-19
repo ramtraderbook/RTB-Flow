@@ -428,7 +428,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       else if (data.run_id.startsWith('gen_manual_')) runType = 'manual'
       else if (data.run_id.startsWith('gen_')) runType = 'auto'
     }
-    const TERMINAL = ['completed', 'stopped', 'failed', 'error']
+    const TERMINAL = ['completed', 'stopped', 'failed', 'error', 'interrupted']
     const isTerminal = TERMINAL.includes(data.status)
     set({
       status: data.status,

@@ -4425,7 +4425,7 @@ def _stamp_session_boot(state: dict) -> None:
         )
 
 
-_SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS")
+_SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS", "RTB_DATA_ALLOWED_NETWORKS")
 
 
 def _record_split_environment(state: dict, split: bool) -> None:
@@ -5271,12 +5271,13 @@ def cmd_status() -> None:
 
     # Frontend
     fe_pid = state.get("frontend_pid")
+    fe_port = 5174 if state.get("split_mode") is True else 5173
     if fe_pid and _pid_alive(fe_pid):
-        print(f" Frontend:    🟢 Corriendo (PID {fe_pid}) → http://localhost:5173")
+        print(f" Frontend:    🟢 Corriendo (PID {fe_pid}) → http://localhost:{fe_port}")
     else:
-        port_pid = _get_pid_from_port(5173)
+        port_pid = _get_pid_from_port(fe_port)
         if port_pid:
-            print(f" Frontend:    🟢 Corriendo (PID {port_pid}) → http://localhost:5173")
+            print(f" Frontend:    🟢 Corriendo (PID {port_pid}) → http://localhost:{fe_port}")
         elif fe_pid:
             print(f" Frontend:    🔴 CAÍDO (último PID: {fe_pid})")
         else:

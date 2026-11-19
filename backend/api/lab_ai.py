@@ -86,6 +86,9 @@ class LabAIAnalysisModule(AIAnalysisModule):
         super().__init__(registry=None, dom_store=None, state=None, db=db, rest_client=klines_client)
         self.client = client
 
+    def _rollback_data_inputs_throttle(self):
+        return True
+
     async def _gather_market_inputs(self):
         payload = await self.client.fetch()
         return payload["snapshot"], payload["dom_analysis"], payload["persistent_walls"]

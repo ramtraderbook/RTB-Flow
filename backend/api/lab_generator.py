@@ -1,6 +1,7 @@
 """Optional Generator hosting for the independent Lab process."""
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,6 +14,8 @@ from backend.generator.engine import GeneratorEngine
 from backend.generator.storage import GeneratorStorage
 from backend.registry_bootstrap import build_backtest_registry
 from backend.storage.database import Database
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_lab_db_path():
@@ -73,9 +76,16 @@ async def generator_lifespan(app):
         await generator_routes.run_milestone_recovery_pass(owner="startup-recovery")
 
         async def recover():
+            delay = 1
             while True:
-                await asyncio.sleep(1)
-                await generator_routes.run_milestone_recovery_pass(owner="background-recovery")
+                await asyncio.sleep(delay)
+                try:
+                    await generator_routes.run_milestone_recovery_pass(owner="background-recovery")
+                except Exception:
+                    logger.exception("Lab milestone recovery failed; retrying")
+                    delay = min(delay * 2, 30)
+                else:
+                    delay = 1
 
         recovery_task = asyncio.create_task(recover(), name="milestone-recovery")
         yield

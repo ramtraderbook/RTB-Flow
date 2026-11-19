@@ -43,6 +43,21 @@ def classify(hot, recorder, expect_recorder):
     return 'ok'
 
 
+class RecorderProgress:
+    def __init__(self):
+        self.previous = None
+
+    def observe(self, recorder):
+        counter = recorder.get('current_session_diffs') if isinstance(recorder, dict) else None
+        if isinstance(counter, bool) or not isinstance(counter, int) or counter < 0:
+            return 'recorder_unknown'
+        previous = self.previous
+        self.previous = counter
+        if previous is not None and counter <= previous:
+            return 'recorder_stalled'
+        return 'ok'
+
+
 class Incidents:
     def __init__(self, threshold, sender):
         self.threshold = threshold
@@ -106,7 +121,7 @@ def main():
     parser.add_argument('--interval', type=positive, default=30, help='Seconds between polls (default 30)')
     parser.add_argument('--timeout', type=positive, default=5, help='HTTP timeout seconds (default 5)')
     parser.add_argument('--failures', type=int, default=3, help='Consecutive failed polls before alert (default 3)')
-    parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped or unknown')
+    parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped, unknown, or not progressing')
     args = parser.parse_args()
     try:
         origin = urllib.parse.urlsplit(args.base_url)
@@ -124,11 +139,17 @@ def main():
         parser.error('set valid RTB_MONITOR_TELEGRAM_TOKEN and RTB_MONITOR_TELEGRAM_CHAT_ID in process environment')
     base = args.base_url.rstrip('/')
     state = Incidents(args.failures, lambda message: telegram(token, chat, message, args.timeout))
+    progress = RecorderProgress()
     try:
         while True:
             hot = read_json(base + '/api/health/hot-path', args.timeout)
             recorder = read_json(base + '/api/recorder/depth-l2-raw/status', args.timeout) if args.expect_l2_recorder else None
-            state.observe(classify(hot, recorder, args.expect_l2_recorder))
+            result = classify(hot, recorder, args.expect_l2_recorder)
+            if args.expect_l2_recorder and isinstance(recorder, dict) and recorder.get('running') is True:
+                recorder_result = progress.observe(recorder)
+                if result == 'ok':
+                    result = recorder_result
+            state.observe(result)
             time.sleep(args.interval)
     except KeyboardInterrupt:
         return 0

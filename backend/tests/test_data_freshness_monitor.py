@@ -35,6 +35,24 @@ def test_incident_retry_and_recovery():
     assert sent == ['ALERT: trade_stale', 'ALERT: trade_stale', 'RECOVERY: trade_stale']
 
 
+def test_running_recorder_stall_alert_and_progress_recovery(monkeypatch):
+    good = {'healthy': True, 'aggtrade_age_ms': 1, 'websocket': {'connected': True}}
+    counters = iter([10, 10, 10, 11])
+    messages = []
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:abc')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(monitor.sys, 'argv', ['monitor', '--expect-l2-recorder', '--failures', '2'])
+    monkeypatch.setattr(monitor, 'read_json', lambda url, timeout: good if 'hot-path' in url else {'running': True, 'current_session_diffs': next(counters)})
+    monkeypatch.setattr(monitor, 'telegram', lambda token, chat, msg, timeout: messages.append(msg) or True)
+    ticks = iter([1, 2, 3, 4])
+    def sleep(_):
+        if next(ticks) == 4:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(monitor.time, 'sleep', sleep)
+    assert monitor.main() == 0
+    assert messages == ['ALERT: recorder_stalled', 'RECOVERY: recorder_stalled']
+
+
 def test_http_failure_and_telegram_redaction(monkeypatch, capsys):
     class Broken:
         def open(self, request, timeout):

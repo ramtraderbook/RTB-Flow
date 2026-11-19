@@ -58,11 +58,10 @@ def _open_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-from backend.generator.storage import process_creation_time as _process_creation_time
-
-
-def _heartbeat_now() -> str:
-    return datetime.now(timezone.utc).isoformat()  # wall-clock telemetry only
+from backend.generator.storage import (
+    batch_heartbeat_now as _heartbeat_now,
+    process_creation_time as _process_creation_time,
+)
 
 
 class _BatchHeartbeat:

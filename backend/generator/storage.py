@@ -39,6 +39,11 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def batch_heartbeat_now() -> str:
+    """UTC wall-clock telemetry for batch worker liveness, not backtest time."""
+    return datetime.now(timezone.utc).isoformat()
+
+
 def process_creation_time(pid: int) -> int | None:
     """Return the OS process creation identity, or None if unavailable."""
     try:
@@ -83,7 +88,7 @@ def production_yaml_stem(strategy_name: str) -> str:
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 CROSS_RUN_IDENTITY_CACHE_LIMIT = 50000
 
 
@@ -480,6 +485,8 @@ class GeneratorStorage:
             current_version = 17
         if current_version < 18:
             await self._migrate_to_v18(conn)
+        if current_version < 19:
+            await self._migrate_to_v19(conn)
 
         await conn.commit()
         logger.info(
@@ -710,6 +717,21 @@ class GeneratorStorage:
             if name not in columns:
                 await conn.execute(f'ALTER TABLE generator_runs ADD COLUMN {name} {ddl}')
         await conn.execute('PRAGMA user_version = 18')
+
+    async def _migrate_to_v19(self, conn: Any) -> None:
+        """Add a durable pre-spawn batch launch lease."""
+        columns = await self._get_table_columns(conn, 'generator_runs')
+        for name in ('launch_nonce', 'launch_started_at'):
+            if name not in columns:
+                await conn.execute(f'ALTER TABLE generator_runs ADD COLUMN {name} TEXT')
+        await conn.execute('PRAGMA user_version = 19')
+
+    async def record_batch_launch_lease(self, run_id: str, nonce: str) -> None:
+        conn = self._db._conn
+        cur = await conn.execute("UPDATE generator_runs SET launch_nonce=?, launch_started_at=? WHERE run_id=? AND status='pending'", (nonce, datetime.now(timezone.utc).isoformat(), run_id))
+        await conn.commit()
+        if cur.rowcount != 1:
+            raise ValueError('batch launch reservation unavailable')
 
     async def get_batch_worker_liveness(self, run_id: str) -> dict | None:
         """Return persisted telemetry without inferring worker liveness."""
@@ -3969,13 +3991,30 @@ class GeneratorStorage:
         """
         return await self.request_llm_stop(run_id)
 
+    async def get_batch_recovery_state(self, run_id: str) -> dict | None:
+        """Read only fields needed by the recovered-worker poller."""
+        conn = self._db._conn
+        async with conn.execute('SELECT run_id, status, run_type, worker_pid, worker_created, worker_heartbeat_at, launch_nonce, launch_started_at FROM generator_runs WHERE run_id=?', (run_id,)) as cur:
+            row = await cur.fetchone()
+        return dict(zip(('run_id', 'status', 'run_type', 'worker_pid', 'worker_created', 'worker_heartbeat_at', 'launch_nonce', 'launch_started_at'), row)) if row else None
+
+    async def stop_verified_batch(self, row: dict) -> bool:
+        """Close the same identity only, preserving concurrent terminal results."""
+        conn = self._db._conn
+        now = datetime.now(timezone.utc).isoformat()
+        cur = await conn.execute("""UPDATE generator_runs SET status='stopped', completed_at=?, updated_at=?
+            WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
+              AND worker_pid IS ? AND worker_created IS ?""", (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created')))
+        await conn.commit()
+        return cur.rowcount == 1
+
     async def list_running_batch_runs(self) -> list[dict]:
         """List persisted batches in deterministic admission order."""
         conn = self._db._conn
         assert conn is not None
         async with conn.execute("""SELECT run_id FROM generator_runs
             WHERE run_type IN ('manual', 'auto') AND (status IN ('in_progress', 'running', 'paused')
-              OR (status='pending' AND worker_pid IS NOT NULL))
+              OR (status='pending' AND (worker_pid IS NOT NULL OR launch_nonce IS NOT NULL OR worker_heartbeat_at IS NOT NULL)))
             ORDER BY created_at, run_id""") as cur:
             rows = await cur.fetchall()
         return [detail for row in rows if (detail := await self.get_run_detail(row[0])) is not None]
@@ -3987,8 +4026,9 @@ class GeneratorStorage:
         now = datetime.now(timezone.utc).isoformat()
         cur = await conn.execute("""UPDATE generator_runs SET status='interrupted', completed_at=?, updated_at=?
             WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
-              AND worker_pid IS ? AND worker_created IS ? AND worker_heartbeat_at IS ?""",
-            (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created'), row.get('worker_heartbeat_at')))
+              AND worker_pid IS ? AND worker_created IS ? AND worker_heartbeat_at IS ?
+              AND launch_nonce IS ? AND launch_started_at IS ?""",
+            (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created'), row.get('worker_heartbeat_at'), row.get('launch_nonce'), row.get('launch_started_at')))
         await conn.commit()
         return cur.rowcount == 1
 
@@ -4000,7 +4040,7 @@ class GeneratorStorage:
             """SELECT run_id FROM generator_runs
                WHERE run_type IN ('manual', 'auto')
                  AND (status IN ('in_progress', 'running', 'paused')
-                   OR (status='pending' AND worker_pid IS NOT NULL))
+                   OR (status='pending' AND (worker_pid IS NOT NULL OR launch_nonce IS NOT NULL OR worker_heartbeat_at IS NOT NULL)))
                ORDER BY created_at, run_id LIMIT 1"""
         ) as cur:
             row = await cur.fetchone()

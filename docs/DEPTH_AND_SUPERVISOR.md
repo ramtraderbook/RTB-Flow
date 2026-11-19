@@ -237,7 +237,7 @@ inicia ni detiene procesos ni recorders y no cambia el supervisor. Consume
 `GET /api/health/hot-path` y, solo con `--expect-l2-recorder`,
 `GET /api/recorder/depth-l2-raw/status`. El recorder L2 está desactivado por
 expectativa por defecto; solo activar el flag si debe estar grabando. Distingue
-stopped de unknown/unreachable; `running` no prueba frescura persistida en disco.
+stopped de unknown/unreachable. Con `running`, compara `current_session_diffs` entre polls: tras `--failures` lecturas consecutivas sin avance alerta `recorder_stalled`; al avanzar recupera. El primer poll establece la referencia; un contador inválido es unknown y una baja reinicia la referencia sin acreditar avance. Esto no prueba frescura persistida en disco.
 El hot-path reporta edad de aggTrade, conexión WS y salud; no verifica que un
 frontend o consumidor externo reciba datos end-to-end.
 
@@ -401,7 +401,7 @@ lo conserva y un `start` sin `--split` limpia solo el flag guardado. Un
 describe un backend ya activo ni lo reinicia para aplicar el cambio. Lab se controla independientemente con
 `python scripts/lab_supervisor.py start|stop|status|log` (start admite `--daemon`).
 En split, Data usa el frontend `data` en 5174; para iniciar la UI Lab en 5173,
-abrí otra consola Windows: `cd frontend && set VITE_APP_PROFILE=lab && npm run dev`.
+abrí otra consola Windows: `cd frontend && set "VITE_APP_PROFILE=lab" && npm run dev`.
 Perfiles del frontend: `frontend/README.md`. Producción sigue all-in-one hasta
 que el owner autorice el cutover.
 

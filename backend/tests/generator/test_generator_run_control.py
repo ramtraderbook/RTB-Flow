@@ -70,6 +70,7 @@ def _make_client():
     mock_storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
     mock_storage.get_running_batch_run = AsyncMock(return_value=None)
     mock_storage.save_manual_run_config = AsyncMock(return_value=None)
+    mock_storage.record_batch_launch_lease = AsyncMock(return_value=None)
     mock_storage.record_batch_launch_identity = AsyncMock(return_value=None)
     mock_storage.save_llm_run = AsyncMock(return_value=None)
     mock_storage.merge_run_config_json = AsyncMock(return_value=None)

@@ -104,6 +104,35 @@ def test_stop_identity(lab, monkeypatch, capsys, command, expected):
     assert capsys.readouterr().out
 
 
+def test_stop_waits_for_supervisor_and_child(lab, monkeypatch, capsys):
+    lab.save_state({'pid': 42, 'pid_created': 123, 'supervisor_pid': 43, 'supervisor_created': 456, 'session': 's'})
+    running = {42: 123, 43: 456}
+    sleeps = []
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: running.get(pid))
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app' if pid == 42 else 'python lab_supervisor.py start')
+    def sleep(_):
+        sleeps.append(1)
+        assert lab.load_state()['stopped'] is True
+        running.clear()
+    monkeypatch.setattr(lab.time, 'sleep', sleep)
+    assert lab.stop() == 0
+    assert sleeps == [1]
+    assert 'Stopped Lab' in capsys.readouterr().out
+
+
+def test_stop_timeout_does_not_claim_success(lab, monkeypatch, capsys):
+    lab.save_state({'pid': 42, 'pid_created': 123, 'supervisor_pid': 43, 'supervisor_created': 456, 'session': 's'})
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: {42: 123, 43: 456}.get(pid))
+    monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app' if pid == 42 else 'python lab_supervisor.py start')
+    clock = iter([0, 0, 31])
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(lab.time, 'sleep', lambda _: None)
+    assert lab.stop() == 1
+    output = capsys.readouterr().out
+    assert 'timeout' in output.lower()
+    assert 'Stopped Lab' not in output
+
+
 def test_status(lab, monkeypatch, capsys):
     lab.save_state({'pid': 42, 'pid_created': 123, 'restart_count': 3})
     monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
@@ -148,6 +177,9 @@ def test_stop_during_backoff_when_child_is_dead(lab, monkeypatch):
     monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
     monkeypatch.setattr(lab, 'process_command', lambda pid: 'python lab_supervisor.py start' if pid == lab.os.getpid() else None)
     monkeypatch.setattr(lab, 'pid_alive', lambda pid: pid == lab.os.getpid())
+    alive = [True]
+    monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123 if pid == lab.os.getpid() and alive[0] else None)
+    monkeypatch.setattr(lab.time, 'sleep', lambda _: alive.__setitem__(0, False))
     monkeypatch.setattr(lab, 'terminate_pid', lambda pid, created=None: pytest.fail('dead child signalled'))
     def stop_once(*args):
         assert lab.stop() == 0

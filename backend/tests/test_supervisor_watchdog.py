@@ -177,7 +177,7 @@ class TestLaunchLock:
 def test_split_relaunch_reinjects_only_allowlisted_state(monkeypatch, tmp_path):
     state = {'supervisor_pid': 42, 'split_mode': True, 'split_environment': {
         'RTB_DB_PATH': '/fixture/db', 'RTB_DATA_RESEARCH_INPUTS': '1',
-        'RTB_DATA_AI_INPUTS': '1', 'RTB_SECRET_TOKEN': 'not-allowed'}}
+        'RTB_DATA_AI_INPUTS': '1', 'RTB_DATA_ALLOWED_NETWORKS': '127.0.0.1/32', 'RTB_SECRET_TOKEN': 'not-allowed'}}
     calls = []
     monkeypatch.setattr(wd, 'LOGS_DIR', tmp_path)
     monkeypatch.setattr(wd, '_load_state', lambda: state)
@@ -192,6 +192,7 @@ def test_split_relaunch_reinjects_only_allowlisted_state(monkeypatch, tmp_path):
     assert env['RTB_DB_PATH'] == '/fixture/db'
     assert env['RTB_DATA_RESEARCH_INPUTS'] == '1'
     assert env['RTB_DATA_AI_INPUTS'] == '1'
+    assert env['RTB_DATA_ALLOWED_NETWORKS'] == '127.0.0.1/32'
     assert env.get('RTB_SECRET_TOKEN') != 'not-allowed'
 
 

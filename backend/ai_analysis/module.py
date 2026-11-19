@@ -463,6 +463,8 @@ class AIAnalysisModule:
         my_token = self._generation_token
         self._active_token = my_token
 
+        previous_generated_at = self._last_generated_at
+        model_called = False
         try:
             self._analysis_in_progress = True
             self._last_generated_at = datetime.now(timezone.utc)
@@ -506,6 +508,7 @@ class AIAnalysisModule:
 
             # 4. Llamar al LLM (OpenCode Zen)
             logger.info("Llamando a OpenCode Zen API (model=%s)...", model or "default")
+            model_called = True
             analysis_result = await client.analyze(
                 system_prompt, user_prompt, model_id=model, temperature=temperature
             )
@@ -645,11 +648,19 @@ class AIAnalysisModule:
 
             return parsed
 
+        except DataInputsUnavailable:
+            if (not model_called and self._active_token == my_token
+                    and self._rollback_data_inputs_throttle()):
+                self._last_generated_at = previous_generated_at
+            raise
         finally:
             # Only clear in_progress if our token is still active (not cancelled)
             if self._active_token == my_token:
                 self._analysis_in_progress = False
                 self._active_token = None
+
+    def _rollback_data_inputs_throttle(self) -> bool:
+        return False
 
     def get_last_analysis(self) -> dict | None:
         """Retorna el último análisis generado sin llamar a Claude."""

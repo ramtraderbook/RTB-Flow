@@ -514,7 +514,7 @@ Para indicadores con sufijo `_{tf}` (ej: trapped, delta_accum), usar `indicator:
 python scripts/supervisor.py start --split      # Data (opt-in)
 python scripts/lab_supervisor.py start          # Lab independiente (stop|status|log)
 # Split lanza frontend Data en 5174. En otra consola Windows, UI Lab en 5173:
-# cd frontend && set VITE_APP_PROFILE=lab && npm run dev
+# cd frontend && set "VITE_APP_PROFILE=lab" && npm run dev
 # Perfiles del frontend: frontend/README.md
 python scripts/supervisor.py start              # foreground
 python scripts/supervisor.py start --daemon     # background (Windows)

@@ -529,7 +529,7 @@ def _clear_foreign_supervisor_ref(probed_pid: int) -> str:
 
 
 # ── Lanzamiento desacoplado ──────────────────────────────────────────────────
-_SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS")
+_SPLIT_ENV_NAMES = ("RTB_DB_PATH", "RTB_DATA_RESEARCH_INPUTS", "RTB_DATA_AI_INPUTS", "RTB_DATA_ALLOWED_NETWORKS")
 
 
 def _spawn_supervisor(split: bool = False, split_environment: object = None) -> subprocess.Popen:

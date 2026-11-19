@@ -43,6 +43,32 @@ def test_lab_generator_lifespan_and_progress(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_recovery_survives_transient_listing_failure(monkeypatch, tmp_path, caplog):
+    from backend.api import generator_routes as routes
+    from backend.lab_app import create_lab_app
+    from backend.storage.database import Database
+
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('RTB_DB_PATH', str(tmp_path / 'shared.db'))
+    db = Database(str(tmp_path / 'shared.db'))
+    await db.connect()
+    await db.close()
+    calls = []
+    recovered = asyncio.Event()
+    async def recovery(owner):
+        calls.append(owner)
+        if calls == ['startup-recovery', 'background-recovery']:
+            raise RuntimeError('temporary database failure')
+        if owner == 'background-recovery':
+            recovered.set()
+    monkeypatch.setattr(routes, 'run_milestone_recovery_pass', recovery)
+    async with create_lab_app().router.lifespan_context(create_lab_app()):
+        await asyncio.wait_for(recovered.wait(), timeout=5)
+    assert calls == ['startup-recovery', 'background-recovery', 'background-recovery']
+    assert 'temporary database failure' in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_data_split_skips_generator_initialization(monkeypatch):
     import backend.main as data
     monkeypatch.setenv("RTB_LAB_EXTERNAL", "1")
