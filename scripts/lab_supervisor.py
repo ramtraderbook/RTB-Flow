@@ -14,9 +14,9 @@ import shlex
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
-
-import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGS = Path(os.environ.get('RTB_LAB_SUPERVISOR_LOGS_DIR') or ROOT / 'logs')
@@ -131,17 +131,25 @@ def lab_port():
     return port
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a redirected health probe is not Lab."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def healthy():
+    # Stdlib only: this supervisor runs under .venv-nautilus, which has no `requests`.
     try:
         port = lab_port()
     except ValueError:
         return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    request = urllib.request.Request(f'http://127.0.0.1:{port}/api/lab/health', method='GET')
     try:
-        with requests.Session() as session:
-            session.trust_env = False  # never route the health probe through an inherited proxy
-            return session.get(f'http://127.0.0.1:{port}/api/lab/health', timeout=5,
-                               allow_redirects=False).status_code == 200
-    except requests.RequestException:
+        response = opener.open(request, timeout=5)
+        return getattr(response, 'status', None) == 200
+    except (urllib.error.URLError, OSError, ValueError):
         return False
 
 

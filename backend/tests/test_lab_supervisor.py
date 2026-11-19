@@ -1,3 +1,4 @@
+import pathlib
 import importlib
 import sys
 from types import SimpleNamespace
@@ -258,27 +259,48 @@ def test_start_rejects_invalid_port(lab, monkeypatch, capsys, port):
 
 
 def test_health_no_redirect(lab, monkeypatch):
-    calls = []
+    """Stdlib probe: fixed loopback URL, no proxies, no redirect following."""
     monkeypatch.setenv('RTB_LAB_PORT', '8001')
-    sessions = []
+    seen = {}
 
-    class FakeSession:
-        trust_env = True
+    class FakeOpener:
+        def open(self, request, timeout):
+            seen['url'], seen['timeout'] = request.full_url, timeout
+            return SimpleNamespace(status=200, __enter__=None)
 
-        def __enter__(self):
-            sessions.append(self)
-            return self
+    def build_opener(*handlers):
+        seen['handlers'] = handlers
+        return FakeOpener()
 
-        def __exit__(self, *exc):
-            return False
-
-        def get(self, *a, **kw):
-            calls.append((a, kw, self.trust_env))
-            return SimpleNamespace(status_code=200)
-
-    monkeypatch.setattr(lab.requests, 'Session', FakeSession)
+    monkeypatch.setattr(lab.urllib.request, 'build_opener', build_opener)
     assert lab.healthy()
-    assert calls == [(('http://127.0.0.1:8001/api/lab/health',), {'timeout': 5, 'allow_redirects': False}, False)]
+    assert seen['url'] == 'http://127.0.0.1:8001/api/lab/health' and seen['timeout'] == 5
+    proxies = [h for h in seen['handlers'] if isinstance(h, lab.urllib.request.ProxyHandler)]
+    assert proxies and proxies[0].proxies == {}
+    assert any(isinstance(h, lab._NoRedirect) for h in seen['handlers'])
+
+
+def test_health_rejects_redirect_response(lab, monkeypatch):
+    monkeypatch.setenv('RTB_LAB_PORT', '8001')
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return SimpleNamespace(status=302)
+
+    monkeypatch.setattr(lab.urllib.request, 'build_opener', lambda *h: FakeOpener())
+    assert not lab.healthy()
+
+
+def test_supervisor_imports_without_requests(monkeypatch):
+    """The Lab supervisor runs under .venv-nautilus, which has no `requests`."""
+    import importlib.util
+    import sys
+    monkeypatch.setitem(sys.modules, 'requests', None)
+    path = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'lab_supervisor.py'
+    spec = importlib.util.spec_from_file_location('lab_supervisor_no_requests', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert hasattr(module, 'healthy')
 
 
 def test_status_does_not_probe_stale_identity(lab, monkeypatch, capsys):
@@ -292,15 +314,9 @@ def test_status_does_not_probe_stale_identity(lab, monkeypatch, capsys):
 
 def test_health_cannot_target_data_port(lab, monkeypatch):
     monkeypatch.setenv("RTB_LAB_PORT", "8000")
-    urls = []
-
-    def fake_send(adapter, request, **kwargs):
-        urls.append(request.url)
-        raise lab.requests.ConnectionError("test transport")
-
-    monkeypatch.setattr(lab.requests.adapters.HTTPAdapter, "send", fake_send)
+    monkeypatch.setattr(lab.urllib.request, "build_opener",
+                        lambda *h: pytest.fail("Data port probed"))
     assert not lab.healthy()
-    assert all(not url.startswith("http://127.0.0.1:8000/") for url in urls)
 
 
 def test_stop_rejects_data_with_lab_text_in_app_dir(lab, monkeypatch):
