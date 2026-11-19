@@ -1,4 +1,5 @@
 import pathlib
+import io
 import importlib
 import sys
 from types import SimpleNamespace
@@ -138,7 +139,7 @@ def test_status(lab, monkeypatch, capsys):
     lab.save_state({'pid': 42, 'pid_created': 123, 'restart_count': 3})
     monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
     monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
-    monkeypatch.setattr(lab, 'healthy', lambda: True)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None: True)
     lab.status()
     out = capsys.readouterr().out
     assert all(part in out for part in ('PID 42', 'Responde', 'Reinicios:    3'))
@@ -211,6 +212,7 @@ def test_daemon_launch_arguments(lab, monkeypatch):
     assert lab.main() == 0
     args, kwargs = calls[0]
     assert args[0] == [sys.executable, str(lab.Path(lab.__file__).resolve()), 'start']
+    assert kwargs.pop('env')['RTB_LAB_SUPERVISOR_CHILD'] == '1'
     assert kwargs == {'cwd': lab.ROOT, 'stdin': lab.subprocess.DEVNULL, 'stdout': lab.subprocess.DEVNULL, 'stderr': lab.subprocess.DEVNULL, 'start_new_session': True}
 
 
@@ -258,6 +260,17 @@ def test_start_rejects_invalid_port(lab, monkeypatch, capsys, port):
     assert 'RTB_LAB_PORT' in capsys.readouterr().err
 
 
+def test_health_handles_bad_status_line(lab, monkeypatch):
+    import http.client
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            raise http.client.BadStatusLine('invalid')
+
+    monkeypatch.setattr(lab.urllib.request, 'build_opener', lambda *h: FakeOpener())
+    assert lab.healthy() is False
+
+
 def test_health_no_redirect(lab, monkeypatch):
     """Stdlib probe: fixed loopback URL, no proxies, no redirect following."""
     monkeypatch.setenv('RTB_LAB_PORT', '8001')
@@ -266,7 +279,11 @@ def test_health_no_redirect(lab, monkeypatch):
     class FakeOpener:
         def open(self, request, timeout):
             seen['url'], seen['timeout'] = request.full_url, timeout
-            return SimpleNamespace(status=200, __enter__=None)
+            class Response:
+                status = 200
+                def __enter__(self): return self
+                def __exit__(self, *args): seen['closed'] = True
+            return Response()
 
     def build_opener(*handlers):
         seen['handlers'] = handlers
@@ -274,6 +291,7 @@ def test_health_no_redirect(lab, monkeypatch):
 
     monkeypatch.setattr(lab.urllib.request, 'build_opener', build_opener)
     assert lab.healthy()
+    assert seen['closed'] is True
     assert seen['url'] == 'http://127.0.0.1:8001/api/lab/health' and seen['timeout'] == 5
     proxies = [h for h in seen['handlers'] if isinstance(h, lab.urllib.request.ProxyHandler)]
     assert proxies and proxies[0].proxies == {}
@@ -285,7 +303,11 @@ def test_health_rejects_redirect_response(lab, monkeypatch):
 
     class FakeOpener:
         def open(self, request, timeout):
-            return SimpleNamespace(status=302)
+            class Response:
+                status = 302
+                def __enter__(self): return self
+                def __exit__(self, *args): pass
+            return Response()
 
     monkeypatch.setattr(lab.urllib.request, 'build_opener', lambda *h: FakeOpener())
     assert not lab.healthy()
@@ -330,12 +352,12 @@ def test_panel_details(lab, monkeypatch, capsys, tmp_path):
     lab.save_state({'pid': 42, 'started_at': '2026-11-19T11:42:00+00:00', 'restart_count': 2,
                     'environment': {'RTB_DB_PATH': str(db), 'RTB_LAB_GENERATOR': '1', 'RTB_LAB_AI': '1'}})
     monkeypatch.setattr(lab, 'verified_identity', lambda *args: True)
-    monkeypatch.setattr(lab, 'healthy', lambda: True)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None: True)
     lab.status()
     out = capsys.readouterr().out
     for text in ('Corriendo (PID 42)', '2026-11-19 11:42 UTC', 'hace', 'Responde en http://127.0.0.1:8001', str(db), 'activo', 'activa', '5173'):
         assert text in out
-    monkeypatch.setattr(lab, 'healthy', lambda: False)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None: False)
     lab.status()
     assert 'Proceso vivo pero no responde todavía' in capsys.readouterr().out
 
@@ -392,11 +414,13 @@ def test_daemon_wait(lab, monkeypatch, capsys, tty, no_wait, success):
     monkeypatch.setattr(lab.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(lab.time, 'sleep', lambda n: clock.__setitem__(0, clock[0] + n))
     monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
-    monkeypatch.setattr(lab, 'healthy', lambda: success and clock[0] >= 2)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None: success and clock[0] >= 2)
     monkeypatch.setattr(lab, 'status', lambda: print('PANEL'))
-    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: None)
+    monkeypatch.setattr(lab, 'load_state', lambda: {'session': 'new', 'pid': 42} if clock[0] >= 1 else {})
+    monkeypatch.setattr(lab, 'verified_identity', lambda state, field: bool(state.get('pid')))
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(poll=lambda: None))
     monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start', '--daemon'] + (['--no-wait'] if no_wait else []))
-    assert lab.main() == 0
+    assert lab.main() == (1 if tty and not no_wait and not success else 0)
     out = capsys.readouterr().out
     if tty and not no_wait:
         if success:
@@ -405,6 +429,59 @@ def test_daemon_wait(lab, monkeypatch, capsys, tty, no_wait, success):
             assert clock[0] >= 90 and 'status' in out and 'log --lines 100' in out
     else:
         assert clock[0] == 0 and 'PANEL' not in out
+
+
+def test_cp1252_output(lab, monkeypatch):
+    stream = io.TextIOWrapper(io.BytesIO(), encoding='cp1252')
+    monkeypatch.setattr(sys, 'stdout', stream)
+    lab.status()
+    lab.warn_launch_environment()
+    stream.flush()
+    assert b'RTB-Flow Lab' in stream.buffer.getvalue()
+    assert b'RTB_DB_PATH' in stream.buffer.getvalue()
+
+
+def test_child_marker_suppresses_warnings_and_is_not_inherited(lab, monkeypatch, capsys):
+    monkeypatch.setenv('RTB_LAB_SUPERVISOR_CHILD', '1')
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(lab, 'supervise', lambda: None)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 0
+    assert capsys.readouterr().out == ''
+    assert 'RTB_LAB_SUPERVISOR_CHILD' not in lab.child_environment()[1]
+
+
+def test_status_recorded_port(lab, monkeypatch, capsys):
+    lab.save_state({'pid': 42, 'environment': {'RTB_LAB_PORT': '8123'}})
+    monkeypatch.setenv('RTB_LAB_PORT', '8999')
+    monkeypatch.setattr(lab, 'verified_identity', lambda *a: True)
+    seen = []
+    monkeypatch.setattr(lab, 'healthy', lambda port=None: seen.append(port) or True)
+    lab.status()
+    assert seen == [8123]
+    assert ':8123' in capsys.readouterr().out
+
+
+def test_status_invalid_recorded_port(lab, monkeypatch, capsys):
+    lab.save_state({'pid': 42, 'environment': {'RTB_LAB_PORT': '8000'}})
+    monkeypatch.setattr(lab, 'verified_identity', lambda *a: True)
+    monkeypatch.setattr(lab, 'healthy', lambda *a: pytest.fail('invalid port probed'))
+    lab.status()
+    assert 'RTB_LAB_PORT' in capsys.readouterr().out
+
+
+def test_daemon_old_session_and_early_exit(lab, monkeypatch, capsys):
+    lab.save_state({'session': 'old'})
+    clock = [0]
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(lab.time, 'sleep', lambda n: clock.__setitem__(0, clock[0] + n))
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: True)
+    monkeypatch.setattr(lab, 'verified_identity', lambda state, field: bool(state.get('pid')) and field == 'pid')
+    monkeypatch.setattr(lab, 'healthy', lambda *a: pytest.fail('old session probed'))
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(poll=lambda: 1 if clock[0] >= 2 else None))
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start', '--daemon'])
+    assert lab.main() == 1
+    assert 'log --lines 100' in capsys.readouterr().out
 
 
 def test_health_cannot_target_data_port(lab, monkeypatch):
