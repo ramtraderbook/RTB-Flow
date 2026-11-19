@@ -313,6 +313,12 @@ class Database:
             for table, added in CAMPAIGN_RECONCILE_TARGETS:
                 required[table].update(added)
             for table, columns in required.items():
+                async with self._conn.execute(
+                    "SELECT type FROM sqlite_master WHERE name = ?", (table,)
+                ) as cursor:
+                    obj = await cursor.fetchone()
+                if obj is None or obj[0] != 'table':
+                    raise RuntimeError(f"Lab database schema incomplete: {table} must be a table; initialize with Data")
                 async with self._conn.execute(f"PRAGMA table_info({table})") as cursor:
                     actual = {row[1] for row in await cursor.fetchall()}
                 missing = sorted(columns - actual)

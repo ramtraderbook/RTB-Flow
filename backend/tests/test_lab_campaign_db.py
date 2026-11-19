@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,6 +21,27 @@ def test_lab_campaigns_use_explicit_shared_database(tmp_path, monkeypatch):
         response = client.get('/api/campaigns')
     assert response.status_code == 200
     assert [row['campaign_id'] for row in response.json()] == ['shared']
+
+
+@pytest.mark.parametrize('value', [None, '', 'relative.db'])
+def test_campaign_only_lab_rejects_missing_or_relative_db(tmp_path, monkeypatch, value):
+    db = tmp_path / 'default.db'
+    with CampaignStore(str(db)) as store:
+        store.ensure_schema()
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
+    monkeypatch.delenv('RTB_LAB_GENERATOR', raising=False)
+    monkeypatch.delenv('RTB_LAB_AI', raising=False)
+    if value is None:
+        monkeypatch.delenv('RTB_DB_PATH', raising=False)
+    else:
+        monkeypatch.setenv('RTB_DB_PATH', value)
+    from backend.lab_app import create_lab_app
+    with TestClient(create_lab_app()) as client:
+        response = client.get('/api/campaigns')
+        assert response.status_code == 503
+        assert response.json() == {'detail': 'RTB_DB_PATH must be an explicit absolute path for Lab campaigns'}
+        assert response.headers['cache-control'] == 'no-store'
+        assert client.get('/api/lab/health').status_code == 200
 
 
 def test_default_router_ignores_lab_database_environment(tmp_path, monkeypatch):

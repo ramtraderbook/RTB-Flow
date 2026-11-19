@@ -3928,6 +3928,29 @@ class GeneratorStorage:
         """
         return await self.request_llm_stop(run_id)
 
+    async def list_running_batch_runs(self) -> list[dict]:
+        """List persisted batches in deterministic admission order."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute("""SELECT run_id FROM generator_runs
+            WHERE run_type IN ('manual', 'auto') AND (status IN ('in_progress', 'running', 'paused')
+              OR (status='pending' AND worker_pid IS NOT NULL AND worker_created IS NOT NULL))
+            ORDER BY created_at, run_id""") as cur:
+            rows = await cur.fetchall()
+        return [detail for row in rows if (detail := await self.get_run_detail(row[0])) is not None]
+
+    async def interrupt_batch_if_unchanged(self, row: dict) -> bool:
+        """Do not overwrite a concurrent heartbeat or terminal update."""
+        conn = self._db._conn
+        assert conn is not None
+        now = datetime.now(timezone.utc).isoformat()
+        cur = await conn.execute("""UPDATE generator_runs SET status='interrupted', completed_at=?, updated_at=?
+            WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
+              AND worker_pid IS ? AND worker_created IS ? AND worker_heartbeat_at IS ?""",
+            (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created'), row.get('worker_heartbeat_at')))
+        await conn.commit()
+        return cur.rowcount == 1
+
     async def get_running_batch_run(self) -> dict | None:
         """Find a persisted AUTO/MANUAL batch whose worker may still be running."""
         conn = self._db._conn
@@ -3935,7 +3958,8 @@ class GeneratorStorage:
         async with conn.execute(
             """SELECT run_id FROM generator_runs
                WHERE run_type IN ('manual', 'auto')
-                 AND status IN ('in_progress', 'running', 'paused')
+                 AND (status IN ('in_progress', 'running', 'paused')
+                   OR (status='pending' AND worker_pid IS NOT NULL AND worker_created IS NOT NULL))
                ORDER BY created_at, run_id LIMIT 1"""
         ) as cur:
             row = await cur.fetchone()

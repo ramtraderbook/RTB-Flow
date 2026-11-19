@@ -59,6 +59,24 @@ def test_lab_refuses_incomplete_data_schema_without_alter(monkeypatch, tmp_path,
         assert 'temperature' not in {row[1] for row in conn.execute('PRAGMA table_info(ai_analysis_history)')}
 
 
+@pytest.mark.parametrize('flag', ['RTB_LAB_GENERATOR', 'RTB_LAB_AI'])
+def test_lab_refuses_view_in_place_of_data_table_without_writes(monkeypatch, tmp_path, flag):
+    path = tmp_path / 'shared.db'
+    asyncio.run(_initialize(path))
+    with sqlite3.connect(path) as conn:
+        conn.execute('ALTER TABLE ai_analysis_history RENAME TO original_history')
+        conn.execute('CREATE VIEW ai_analysis_history AS SELECT * FROM original_history')
+    before = path.read_bytes()
+    monkeypatch.setenv(flag, '1')
+    monkeypatch.setenv('RTB_LAB_AI_DATA_PORT', '8000')
+    monkeypatch.setenv('RTB_DB_PATH', str(path))
+    from backend.lab_app import create_lab_app
+    with pytest.raises(RuntimeError, match='ai_analysis_history.*table'):
+        with TestClient(create_lab_app()):
+            pass
+    assert path.read_bytes() == before
+
+
 def test_lab_serves_generator_and_ai_on_data_database(monkeypatch, tmp_path):
     path = tmp_path / 'shared.db'
     asyncio.run(_initialize(path))

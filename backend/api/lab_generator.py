@@ -69,6 +69,7 @@ async def generator_lifespan(app):
         broadcast_task = asyncio.create_task(queue.worker(manager), name="lab-generator-broadcast")
         app.state.generator_broadcaster = manager
         generator_routes.set_generator_components(engine, storage, manager)
+        await generator_routes.reconcile_batch_workers(attach=True)
         await generator_routes.run_milestone_recovery_pass(owner="startup-recovery")
 
         async def recover():

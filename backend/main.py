@@ -45,6 +45,8 @@ from backend.generator.storage import GeneratorStorage
 from backend.api.generator_routes import (
     router as generator_router,
     run_milestone_recovery_pass,
+    reconcile_batch_workers,
+    cancel_generator_watcher,
     set_generator_components,
 )
 from backend.api.research_routes import (
@@ -1490,6 +1492,7 @@ async def _initialize_data_generator() -> bool:
     state.generator_storage = GeneratorStorage(state.db)
     await state.generator_storage.initialize()
     set_generator_components(state.generator_engine, state.generator_storage, state.ws_manager_server)
+    await reconcile_batch_workers(attach=True)
     await run_milestone_recovery_pass(owner="startup-recovery")
     logger.info("Generator Engine + Storage inicializados")
     return True
@@ -1770,6 +1773,8 @@ async def lifespan(app: FastAPI):
         if task and not task.done():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    if generator_enabled:
+        await cancel_generator_watcher()
 
     if state.indicator_scheduler:
         await state.indicator_scheduler.stop()

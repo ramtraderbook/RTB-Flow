@@ -53,6 +53,8 @@ def _inject_fake_storage_and_engine() -> tuple[MagicMock, MagicMock]:
     # Starts consult durable classic-run recovery (fail-closed contract); this
     # double declares an explicitly empty owner list.
     storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
+    # Batch-run admission reconciliation: no persisted AUTO/MANUAL run in flight.
+    storage.get_running_batch_run = AsyncMock(return_value=None)
 
     engine = MagicMock()
     engine.combinator = MagicMock()

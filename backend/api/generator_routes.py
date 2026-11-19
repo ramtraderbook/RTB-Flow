@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -204,6 +205,12 @@ async def cancel_generator_watcher() -> None:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     _current_task = _current_process = _current_run_id = None
+    tasks = list(_recovered_batch_tasks.values())
+    for recovered in tasks:
+        recovered.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _recovered_batch_tasks.clear()
 
 
 def clear_generator_components() -> None:
@@ -261,15 +268,129 @@ _current_run_id: str | None = None   # run_id del task en curso (o None)
 _current_task: asyncio.Task | None = None
 _current_process: subprocess.Popen | None = None  # proceso worker Nautilus (AUTO/MANUAL/LLM comparten este slot; o None)
 _llm_start_lock = asyncio.Lock()
+_BATCH_POLL_SECONDS = 1.0
+_recovered_batch_tasks: dict[str, asyncio.Task] = {}
+
+
+def _probe_batch_identity(pid: int, created: int) -> str:
+    """Return alive/dead only on positive OS evidence; ambiguity stays unknown."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return 'dead' if ctypes.get_last_error() == 87 else 'unknown'
+            try:
+                started, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+                code = wintypes.DWORD()
+                if not kernel.GetProcessTimes(handle, ctypes.byref(started), ctypes.byref(exited), ctypes.byref(kernel_time), ctypes.byref(user_time)) or not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return 'unknown'
+                actual = (started.dwHighDateTime << 32) | started.dwLowDateTime
+                return 'alive' if actual == created and code.value == 259 else 'dead'
+            finally:
+                kernel.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return 'dead'
+        except (PermissionError, OSError):
+            return 'unknown'
+        data = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
+        actual = int(data[data.rfind(')') + 2:].split()[19])
+        return 'alive' if actual == created else 'dead'
+    except (OSError, ValueError, IndexError, AttributeError, TypeError):
+        return 'unknown'
+
+
+def _batch_probe(row: dict) -> str:
+    pid, created = row.get('worker_pid'), row.get('worker_created')
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(created, int):
+        return 'legacy'
+    return _probe_batch_identity(pid, created)
+
+
+def _fresh_batch_heartbeat(row: dict) -> bool:
+    try:
+        heartbeat = datetime.fromisoformat(row.get('worker_heartbeat_at') or '')
+        if heartbeat.tzinfo is None:
+            return False
+        return (datetime.now(timezone.utc) - heartbeat).total_seconds() < 60
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+async def _complete_batch_watch(storage, manager, run_id: str, run_type: str, ret: int | None = None) -> None:
+    if manager is None:
+        return
+    if ret is not None and ret != 0:
+        try:
+            await storage.mark_run_stopped(run_id)
+        except Exception:
+            logger.exception('Could not mark batch %s stopped', run_id)
+    detail = await storage.get_run_detail(run_id)
+    if detail:
+        progress = _run_detail_to_ws_progress(run_id, detail)
+        progress['run_type'] = run_type
+        manager.send_generator_progress(progress)
+
+
+async def _watch_recovered_batch(storage, manager, run_id: str, run_type: str) -> None:
+    try:
+        while True:
+            detail = await storage.get_run_detail(run_id)
+            if detail is None:
+                return
+            if detail.get('status') in ('completed', 'stopped', 'error', 'failed', 'interrupted'):
+                await _complete_batch_watch(storage, manager, run_id, run_type)
+                return
+            if _batch_probe(detail) == 'dead' and not _fresh_batch_heartbeat(detail):
+                if await storage.interrupt_batch_if_unchanged(detail):
+                    await _complete_batch_watch(storage, manager, run_id, run_type)
+                    return
+            await asyncio.sleep(_BATCH_POLL_SECONDS)
+    finally:
+        _recovered_batch_tasks.pop(run_id, None)
+
+
+async def reconcile_batch_workers(*, attach: bool = False) -> list[dict]:
+    storage = _get_storage()
+    unresolved = []
+    if await storage.get_running_batch_run() is None:
+        return unresolved
+    for row in await storage.list_running_batch_runs():
+        if row['run_id'] == _current_run_id:
+            unresolved.append(row)
+            continue
+        probe = _batch_probe(row)
+        if probe == 'dead' and not _fresh_batch_heartbeat(row):
+            if await storage.interrupt_batch_if_unchanged(row):
+                continue
+            row = await storage.get_run_detail(row['run_id'])
+            if row is None or row.get('status') not in ('pending', 'in_progress', 'running', 'paused'):
+                continue
+        unresolved.append(row)
+        if attach and probe != 'legacy' and row['run_id'] not in _recovered_batch_tasks:
+            run_id = row['run_id']
+            run_type = _run_detail_to_ws_progress(run_id, row)['run_type']
+            task = asyncio.create_task(_watch_recovered_batch(storage, _ws_manager, run_id, run_type), name=f'recovered-batch-{run_id}')
+            _recovered_batch_tasks[run_id] = task
+    return unresolved
 
 
 async def _guard_unresolved_classic(storage, *, allowed_run_id: str | None = None) -> None:
     """Guard the shared generator slot after reconciling classic workers."""
     from backend.generator.run_recovery import reconcile_classic
     if _current_run_id is None:
-        batch = await storage.get_running_batch_run()
-        if batch is not None:
-            run_id = batch['run_id']
+        batches = await reconcile_batch_workers()
+        if batches:
+            run_id = batches[0]['run_id']
             raise HTTPException(status_code=409, detail=f"Ya hay un run en curso: {run_id}. Usa POST /stop primero.")
     for run_id, liveness in await reconcile_classic(storage):
         if run_id != allowed_run_id:
@@ -1350,25 +1471,7 @@ async def _start_run_locked(body: RunBody) -> dict:
             logger.info("Nautilus auto worker %s exited returncode=%s", run_id, ret)
             if _ws_manager and _storage is not None:
                 try:
-                    if ret != 0:
-                        try:
-                            await _storage.mark_run_stopped(run_id)
-                        except Exception:
-                            pass
-                    run_detail = await _storage.get_run_detail(run_id)
-                    if run_detail:
-                        _ws_manager.send_generator_progress({
-                            "run_id": run_id,
-                            "status": run_detail.get("status", "stopped"),
-                            "run_type": "auto",
-                            "total_strategies": run_detail.get("total_generated", 0),
-                            "tested": run_detail.get("total_tested", 0),
-                            "passed": run_detail.get("total_passed", 0),
-                            "failed": run_detail.get("total_failed", 0),
-                            "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
-                            "estimated_remaining_seconds": 0,
-                            "current_strategy": "",
-                        })
+                    await _complete_batch_watch(_storage, _ws_manager, run_id, 'auto', ret)
                 except Exception:
                     pass
         except Exception as exc:
@@ -1557,25 +1660,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
             logger.info("Nautilus worker %s exited returncode=%s", run_id, ret)
             if _ws_manager and _storage is not None:
                 try:
-                    if ret != 0:
-                        try:
-                            await _storage.mark_run_stopped(run_id)
-                        except Exception:
-                            pass
-                    run_detail = await _storage.get_run_detail(run_id)
-                    if run_detail:
-                        _ws_manager.send_generator_progress({
-                            "run_id": run_id,
-                            "status": run_detail.get("status", "stopped"),
-                            "run_type": "manual",
-                            "total_strategies": run_detail.get("total_generated", 0),
-                            "tested": run_detail.get("total_tested", 0),
-                            "passed": run_detail.get("total_passed", 0),
-                            "failed": run_detail.get("total_failed", 0),
-                            "elapsed_seconds": run_detail.get("elapsed_seconds", 0),
-                            "estimated_remaining_seconds": 0,
-                            "current_strategy": "",
-                        })
+                    await _complete_batch_watch(_storage, _ws_manager, run_id, 'manual', ret)
                 except Exception:
                     pass
         except Exception as exc:
@@ -1644,6 +1729,13 @@ async def stop_run(body: StopBody) -> dict:
     if (run_row is not None and _current_run_id is None and _current_process is None
             and run_row.get('run_type') in ('manual', 'auto')
             and run_row.get('status') in ('pending', 'in_progress', 'running', 'paused')):
+        probe = _batch_probe(run_row)
+        if probe != 'legacy':
+            if probe != 'dead' or _fresh_batch_heartbeat(run_row):
+                raise HTTPException(status_code=409, detail=f"Worker for run '{run_id}' may still be running; its exit cannot be verified from this process.")
+            if not await storage.interrupt_batch_if_unchanged(run_row):
+                raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
+            return {"status": "already_terminal", "run_id": run_id, "db_status": "interrupted", "worker_exit_verified": True}
         await storage.mark_run_stopped(run_id)
         return {"status": "stop_requested", "run_id": run_id, "worker_exit_verified": False}
 
@@ -1777,9 +1869,10 @@ async def get_status() -> dict:
     """
     if _current_run_id is None:
         storage = _get_storage()
-        run_detail = await storage.get_running_batch_run()
-        if run_detail is None:
+        batches = await reconcile_batch_workers()
+        if not batches:
             return {"status": "idle"}
+        run_detail = batches[0]
         return {"status": "running", "progress": _run_detail_to_ws_progress(run_detail['run_id'], run_detail)}
 
     run_id = _current_run_id
@@ -2696,6 +2789,8 @@ async def delete_run(run_id: str) -> dict:
             detail=f"No se puede eliminar el run '{run_id}' mientras está en curso.",
         )
     storage = _get_storage()
+    if any(row['run_id'] == run_id for row in await reconcile_batch_workers()):
+        raise HTTPException(status_code=409, detail=f"No se puede eliminar el run '{run_id}': worker activo o desconocido.")
     from backend.generator.run_recovery import reconcile_classic
     if any(item[0] == run_id for item in await reconcile_classic(storage)):
         raise HTTPException(status_code=409, detail=f"No se puede eliminar el run '{run_id}': worker activo o desconocido.")
@@ -3843,6 +3938,9 @@ async def delete_llm_run(run_id: str) -> dict:
             detail=f"No se puede eliminar el run '{run_id}' mientras está en curso.",
         )
     storage = _get_storage()
+    # Both DELETE routes remove from the same table: guard batch workers here too.
+    if any(row['run_id'] == run_id for row in await reconcile_batch_workers()):
+        raise HTTPException(status_code=409, detail=f"No se puede eliminar el run '{run_id}': worker activo o desconocido.")
     from backend.generator.run_recovery import reconcile_classic
     if any(item[0] == run_id for item in await reconcile_classic(storage)):
         raise HTTPException(status_code=409, detail=f"No se puede eliminar el run '{run_id}': worker activo o desconocido.")

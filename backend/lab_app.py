@@ -2,9 +2,11 @@
 
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 
 from fastapi import APIRouter, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from backend.api.lab_routers import available_lab_routers
 
@@ -43,11 +45,20 @@ def create_lab_app():
         app.include_router(router)
 
     db_path = os.environ.get("RTB_DB_PATH")
-    if db_path and nautilus_campaign_router in routers:
+    if nautilus_campaign_router in routers:
         from backend_nautilus.api.campaign_routes import lab_db_path
 
         @app.middleware("http")
         async def campaign_database_context(request, call_next):
+            path = request.url.path
+            if (path == '/api/campaigns' or path.startswith('/api/campaigns/')) and (
+                not db_path or not Path(db_path).is_absolute()
+            ):
+                return JSONResponse(
+                    status_code=503,
+                    content={'detail': 'RTB_DB_PATH must be an explicit absolute path for Lab campaigns'},
+                    headers={'Cache-Control': 'no-store'},
+                )
             token = lab_db_path.set(db_path)
             try:
                 return await call_next(request)
