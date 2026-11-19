@@ -15,6 +15,12 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 - S9 — Live bots come later; they are created and approved in Lab. Owner: "el tema de bots envivo, va luego de pulir todo el motor de backesting, generator llm, campains, analisis sensibilidad y robuztes..... ya que de estos modulo saldran los bots que operaran en vivo (con todo el dashboard necesario para su monitoreo y analisis de resultados para comparalos con los resultados de su backstesint...)".
 - S10 — Fidelity boundary (agent recommendation, presented to owner, not objected): Data shares raw data with everyone and display indicators for viewing; indicators that decide a trade are always computed inside the backtest/bot with the Nautilus actors (CLAUDE.md fidelity rule).
 
+- S11 — Startup feedback (owner, verbatim): "intente arrancar de nuevo porque no tuve ningun mensaje que ya arranco (descartando status que lo hice despues), antes teniamos una especie de log que me hacia ver que arrancamos, el log mostraba el tiempo que tiene en linea y otras vaiavles... revisa lo que teniamos antes y si no es mucho problema deberiamos tener algo semejante en DATA."
+- S12 — Lab status (owner, verbatim): "para LAB, el mensaje de status no es muy claro y entendible" (current output: `pid: 245976 alive: True health: True restarts: 0`).
+- S13 — Launch without env mistakes: the owner typed `set "RTB_DB_PATH=<RUTA_DEL_REPO>
+tbflow.db"` literally in Warp (PowerShell) and the split variables never reached Data or Lab (Data `split_environment: {}`; Lab `/api/generator/*` 404 and `/api/campaigns` 503 "RTB_DB_PATH must be an explicit absolute path for Lab campaigns"). Starting must not depend on hand-typed variables, and a split start missing them must say so.
+- S14 — Owner (verbatim): "Vamos con: 2. Push a GitHub [...] 3. Alertas por Telegram: el monitor está listo, pero no lo activé [...] no olvides dia del juico a loq ue corresponda".
+
 ## Tasks
 
 - [x] T1 [S1-S10] Architecture decision record and phase plan: docs/ADR/ADR-0015-rtb-flow-data-lab-split.md. Route: inline. Commit: `dda3e621`.
@@ -36,6 +42,10 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 - T14 [S7] Judgment Day (blind dual review) over the whole branch after T10-T13. Pending.
 - T7 [S1,S4,S7,S8] Rehearsal and cutover. Runbook `docs/RTB_FLOW_DATA_LAB_REHEARSAL.md` and synthetic Lab-only restart test `0e1b5c2f`: one WebSocket kept receiving and the real L2 recorder persisted gap-free sequences; passed with base Python and the Windows Nautilus venv; skips by default. No production proxy exists; Data binds `0.0.0.0:8000` and the Windows Private/Public firewall profiles are off, so until an authorized Data restart the whole Data API stays network-reachable; after it, T9 (`3535ff91`) rejects peers outside loopback/Tailscale (bind and firewall unchanged). Vite dev proxy now refuses `/api/data/v1/*` including normalized variants: `0d5f5073`; 12 focused and 1,262 frontend tests passed (one earlier run had a single unidentified failure that did not reproduce in two reruns). Real browser/Binance continuity, Hermes, and cutover pending; cutover requires separate owner authorization.
 
+- T16 [S11,S13] Data daemon start reports the outcome: after `supervisor.py start --daemon` (interactive terminal) wait for the backend and print the status panel; split start without `RTB_DATA_RESEARCH_INPUTS`/`RTB_DATA_AI_INPUTS` prints what Lab will lack. Pending.
+- T17 [S12,S13] Lab supervisor readable Spanish status (running since, uptime, health URL, restarts, DB, Generator/AI flags) and daemon start waits for health and prints it; warns when `RTB_DB_PATH` is missing/relative/nonexistent. Pending.
+- T18 [S13,S14] Windows launchers `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd` that set the variables from the repo path; monitor `--send-test`; runbook updated. Pending.
+- T19 [S14] Judgment Day over T16-T18, then push master. Pending.
 ## Status after T10-T14 (2026-11-18)
 
 - T10 launch commands `86138d4c`; T13 Probability in Lab `bba2e245`; T11 Generator backend in Lab `0009c5b0`; T11b Generator UI `cb2a9c07`; T12 AI in Lab (Data keeps snapshot) `5b976403`.
@@ -54,7 +64,8 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 ## T7 cutover rehearsal (2026-11-19, owner authorized "Mezclar a master y hacer el ensayo" / "Ahora")
 
 - Desktop `master` fast-forwarded locally to the branch (no push); code_hash stayed `671fa38ee0a9f268`.
-- Production all-in-one stopped cleanly (HF 52,838 snapshots / L2 523,769 diffs flushed). `rtbflow.db` backed up (integrity ok) to `Desktop\RTB-Flow-backupstbflow-pre-split-20261119T111947Z.db`.
+- Production all-in-one stopped cleanly (HF 52,838 snapshots / L2 523,769 diffs flushed). `rtbflow.db` backed up (integrity ok) to `Desktop\RTB-Flow-backups
+tbflow-pre-split-20261119T111947Z.db`.
 - Data started `supervisor.py start --split --daemon`. First start lost the split env vars (bash→cmd quoting by the agent); restarted once with the env (~1 min extra capture gap). State persists RTB_DB_PATH, RTB_DATA_RESEARCH_INPUTS, RTB_DATA_AI_INPUTS.
 - Defect found live: scripts/lab_supervisor.py imported `requests`, absent in `.venv-nautilus`; fixed with stdlib probe (`273308ab`, 38 tests). Runtime state files ignored (`e8002ba1`).
 - Verified: Data healthy, L2/HF recording, TRADING UI 5174, Hermes 16 routes and Public 7 routes 200, Lab routes absent from Data, private routes 200 only with flags. Lab (8001) generator/AI/research/campaigns/cache/backtest/robustness/fleet 200 directly and via Lab UI 5173; snapshot routed to Data.
@@ -90,3 +101,4 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 - L9 Owner: "para todo lo ya hehco lanzaste dia del juicio? resuelve los puntos 1 2 3. recuerds quw debemos migrar todo lo que corresponda al end menos las tablas de trading." Points 1-3 = T10 launch commands, T11/T12 Generator and AI to Lab, T13 Probability screen to Lab. No Judgment Day had been run (only per-slice independent verifiers); T14 added.
 - L10 Workspace: branch moved to its own worktree `C:/Users/Administrator/orca/workspaces/RTB-Flow-v1.0/data-lab-split` and rebased onto master `a5b51f27`; the shared orca `master` worktree was switched back to `feat/llm-generator-plan-v3` with the other session's 13 uncommitted files preserved, and that session was notified.
 - L11 T11 parity decision (parent, technical): a RED test showed Data's Generator catalog follows live publications, while workers already use an offline registry. Governing contract in split mode: Lab API catalog == worker catalog (exact); the difference from Data's live-published catalog is an accepted, documented split-mode behavior for API-side views/validation only. Default all-in-one unchanged.
+- L12 Owner, after starting Data/Lab in Warp (verbatim): "ya arranca data y lab. verifica!! [...] intente arrancar de nuevo porque no tuve ningun mensaje que ya arranco [...] para LAB, el mensaje de status no es muy claro y entendible [...] Vamos con: 2. Push a GitHub [...] 3. Alertas por Telegram [...] sugieres alguna otra actividad pendiente de este tema o ya demos por finalizado este tema? [...] no olvides dia del juico a loq ue corresponda". Agent verified: both running but without split variables (see S13).
