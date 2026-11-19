@@ -411,6 +411,20 @@ class StrategyIterator:
             )
         return [] if retry else validate_strategy_dict(yaml_dict)
 
+    async def _reject_disabled_strategy(self, yaml_dict: dict, result: IterationResult, iteration: int) -> bool:
+        """Rechaza borradores deshabilitados antes de enviarlos a Cribado."""
+        if yaml_dict.get("enabled") is not False:
+            return False
+        result.outcome = IterationOutcome.FAIL_VALIDATE
+        result.error_msg = ("La estrategia vino con enabled: false. Devolvé una estrategia habilitada "
+                            "y válida; no un borrador deshabilitado.")
+        result.filter_failures = [result.error_msg]
+        await self._persist_iteration(result, iteration)
+        await self._persist_rejected(result=result, iteration_number=iteration,
+                                     rejection_layer="config", rejection_details=result.error_msg,
+                                     rejection_payload={"enabled": False})
+        return True
+
     # ── Control externo ───────────────────────────────────────────────────────
 
     def stop(self) -> None:
@@ -1727,6 +1741,8 @@ class StrategyIterator:
         yaml_dict = parse_result.yaml_dict
         result.yaml_content = parse_result.yaml_content
         result.strategy_name = str(yaml_dict.get("name", f"strategy_iter_{iteration}"))
+        if await self._reject_disabled_strategy(yaml_dict, result, iteration):
+            return result
         if embedded_snapshot is not None:
             if await self._bind_embedded_card(result, parse_result, embedded_snapshot, iteration, t0):
                 return result
@@ -1885,6 +1901,9 @@ class StrategyIterator:
             max_retries=_sem_retries,
         )
         if semantic_early_return:
+            return result
+        # El retry semántico puede reemplazar la estrategia inicial.
+        if await self._reject_disabled_strategy(yaml_dict, result, iteration):
             return result
         structured_audit = getattr(result, '_structured_draft_audit', None)
         if structured_audit is not None:

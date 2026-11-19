@@ -173,6 +173,7 @@ Por cada iteración:
 4.  PromptBuilder.build_request(iter, history, archetype, catalog)  → LLMRequest
 5.  LLMProvider.generate(request)               → LLMResponse
 6.  ResponseParser.parse(content)               → YAML + reasoning
+7.  `enabled: false` → FAIL_VALIDATE, capa `config`, feedback al siguiente intento; sin Cribado (también tras reparación semántica).
 7a. validate_strategy_dict_strict(yaml_dict, registry)    → errores sintácticos
     validate_strategy_dict_with_catalog(yaml_dict, catalog) → fallback sin registry
     validate_strategy_dict(yaml_dict)                      → solo estructura (último fallback)
