@@ -46,8 +46,8 @@ def test_heartbeat_does_not_change_worker_results(monkeypatch, tmp_path):
     for name in ('with', 'without'):
         path = tmp_path / (name + '.db')
         with sqlite3.connect(path) as conn:
-            conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT, launch_nonce TEXT)')
-            conn.execute("INSERT INTO generator_runs (run_id, status, config_json, launch_nonce) VALUES ('run', 'pending', ?, 'nonce')", (config,))
+            conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT, launch_nonce TEXT, launch_started_at TEXT)')
+            conn.execute("INSERT INTO generator_runs (run_id, status, config_json, launch_nonce, launch_started_at) VALUES ('run', 'pending', ?, 'nonce', '2026-01-01T00:00:00+00:00')", (config,))
         if name == 'without':
             monkeypatch.setattr(worker, '_BatchHeartbeat', lambda *args: _NoHeartbeat())
         worker._run('run', str(path), '', 'nonce')
@@ -65,11 +65,11 @@ def test_heartbeat_does_not_change_worker_results(monkeypatch, tmp_path):
 def test_claim_respects_reservation_and_status(monkeypatch, tmp_path, status, reservation, nonce, accepted):
     path = tmp_path / 'claim.db'
     with sqlite3.connect(path) as conn:
-        conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, completed_at TEXT, error_message TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT, launch_nonce TEXT)')
-        conn.execute('INSERT INTO generator_runs (run_id,status,config_json,launch_nonce) VALUES (?, ?, ?, ?)', ('run', status, '{}', reservation))
+        conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, completed_at TEXT, error_message TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT, launch_nonce TEXT, launch_started_at TEXT)')
+        conn.execute('INSERT INTO generator_runs (run_id,status,config_json,launch_nonce,launch_started_at) VALUES (?, ?, ?, ?, ?)', ('run', status, '{}', reservation, '2026-01-01T00:00:00+00:00'))
         before = conn.execute('SELECT * FROM generator_runs').fetchone()
     monkeypatch.setattr(worker, '_BatchHeartbeat', lambda *args: _NoHeartbeat())
-    monkeypatch.setattr(worker, '_heartbeat_now', lambda: 'fixed')
+    monkeypatch.setattr(worker, '_heartbeat_now', lambda: '2026-01-01T00:00:00+00:00')
     monkeypatch.setattr(worker, '_process_creation_time', lambda pid: 42)
     with pytest.raises(SystemExit) as exc:
         worker._run('run', str(path), '', nonce)
@@ -81,6 +81,27 @@ def test_claim_respects_reservation_and_status(monkeypatch, tmp_path, status, re
         assert after[5] == 'missing date_from or date_to in config_json'
     else:
         assert after == before
+
+
+def test_expired_pending_reservation_cannot_be_claimed(monkeypatch, tmp_path):
+    path = tmp_path / "expired.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE generator_runs (
+            run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT,
+            completed_at TEXT, error_message TEXT, worker_pid INTEGER,
+            worker_created INTEGER, worker_heartbeat_at TEXT,
+            launch_nonce TEXT, launch_started_at TEXT)""")
+        conn.execute("""INSERT INTO generator_runs
+            (run_id, status, config_json, launch_nonce, launch_started_at)
+            VALUES ('run', 'pending', '{}', 'nonce', '2026-01-01T00:00:00+00:00')""")
+        before = conn.execute("SELECT * FROM generator_runs").fetchone()
+    monkeypatch.setattr(worker, "_heartbeat_now", lambda: "2026-01-01T00:02:01+00:00")
+    monkeypatch.setattr(worker, "_BatchHeartbeat", lambda *args: _NoHeartbeat())
+    with pytest.raises(SystemExit) as exc:
+        worker._run("run", str(path), "", "nonce")
+    assert exc.value.code == 1
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT * FROM generator_runs").fetchone() == before
 
 
 def test_cli_nonce_is_optional(monkeypatch):

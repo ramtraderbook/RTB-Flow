@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+BATCH_LAUNCH_LEASE_SECONDS = 120
+
+
 def batch_heartbeat_now() -> str:
     """UTC wall-clock telemetry for batch worker liveness, not backtest time."""
     return datetime.now(timezone.utc).isoformat()
@@ -757,14 +760,14 @@ class GeneratorStorage:
             if (current['worker_pid'], current['worker_created']) != (pid, created):
                 logger.warning('Batch identity disagreement for %s: launcher=%s/%s worker=%s/%s', run_id, pid, created, current['worker_pid'], current['worker_created'])
 
-    async def force_stop_legacy_batch(self, run_id: str) -> bool:
-        """Clear only an active batch with no worker or launch telemetry."""
+    async def force_stop_legacy_batch(self, run_id: str, heartbeat: str | None = None) -> bool:
+        """Clear only the observed unidentified batch, without a launch lease."""
         conn = self._db._conn
         now = batch_heartbeat_now()
         cur = await conn.execute("""UPDATE generator_runs SET status='stopped', completed_at=?, updated_at=?
             WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
-              AND worker_pid IS NULL AND worker_created IS NULL AND worker_heartbeat_at IS NULL
-              AND launch_nonce IS NULL AND launch_started_at IS NULL""", (now, now, run_id))
+              AND worker_pid IS NULL AND worker_created IS NULL AND worker_heartbeat_at IS ?
+              AND launch_nonce IS NULL AND launch_started_at IS NULL""", (now, now, run_id, heartbeat))
         await conn.commit()
         return cur.rowcount == 1
 

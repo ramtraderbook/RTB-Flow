@@ -39,6 +39,7 @@ from backend.generator.nautilus_indicator_gate import (
     find_unsupported_nautilus_indicators,
     build_unsupported_error_message,
 )
+from backend.generator.storage import BATCH_LAUNCH_LEASE_SECONDS as _BATCH_LAUNCH_LEASE_SECONDS
 from backend.generator.engine_policy import (
     LEGACY_ENGINE_RETIRED_MSG,
     is_legacy_engine_requested,
@@ -277,8 +278,6 @@ _current_task: asyncio.Task | None = None
 _current_process: subprocess.Popen | None = None  # proceso worker Nautilus (AUTO/MANUAL/LLM comparten este slot; o None)
 _llm_start_lock = asyncio.Lock()
 _BATCH_POLL_SECONDS = 1.0
-# A lease without worker identity protects the spawn window for 120 seconds.
-_BATCH_LAUNCH_LEASE_SECONDS = 120
 _recovered_batch_tasks: dict[str, asyncio.Task] = {}
 _stopping_recovered_batches: set[str] = set()
 
@@ -338,6 +337,14 @@ def _fresh_batch_heartbeat(row: dict) -> bool:
         if heartbeat.tzinfo is None:
             return False
         return (datetime.now(timezone.utc) - heartbeat).total_seconds() < 60
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _stale_batch_heartbeat(row: dict) -> bool:
+    try:
+        heartbeat = datetime.fromisoformat(row.get('worker_heartbeat_at') or '')
+        return heartbeat.tzinfo is not None and (datetime.now(timezone.utc) - heartbeat).total_seconds() >= 60
     except (ValueError, TypeError, OverflowError):
         return False
 
@@ -1784,11 +1791,13 @@ async def stop_run(body: StopBody) -> dict:
             if not await storage.interrupt_batch_if_unchanged(run_row):
                 raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
             return {"status": "already_terminal", "run_id": run_id, "db_status": "interrupted", "worker_exit_verified": True}
-        if any(run_row.get(key) is not None for key in ('worker_pid', 'worker_created', 'worker_heartbeat_at', 'launch_nonce', 'launch_started_at')) or probe != 'legacy':
+        if (any(run_row.get(key) is not None for key in ('worker_pid', 'worker_created', 'launch_nonce', 'launch_started_at'))
+                or (run_row.get('worker_heartbeat_at') is not None and not _stale_batch_heartbeat(run_row))
+                or probe != 'legacy'):
             raise HTTPException(status_code=409, detail='liveness known but identity unverifiable; wait for exit or lease expiry')
         if not body.force:
             raise HTTPException(status_code=409, detail='Worker liveness is unknown; use force=true to clear explicitly.')
-        if not await storage.force_stop_legacy_batch(run_id):
+        if not await storage.force_stop_legacy_batch(run_id, run_row.get('worker_heartbeat_at')):
             raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
         return {"status": "stop_requested", "run_id": run_id, "worker_exit_verified": False}
 

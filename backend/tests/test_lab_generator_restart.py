@@ -413,6 +413,26 @@ def test_force_refuses_incomplete_worker_identity(monkeypatch, tmp_path):
             assert conn.execute('SELECT status, worker_pid, worker_created, worker_heartbeat_at, launch_nonce FROM generator_runs').fetchone() == before
 
 
+@pytest.mark.parametrize('age,pid,expected', [(61, None, 200), (0, None, 409), (61, 12345, 409)])
+def test_force_stale_unidentified_heartbeat(monkeypatch, tmp_path, age, pid, expected):
+    heartbeat = (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat()
+    path, app = _recovered_app(monkeypatch, tmp_path, heartbeat=heartbeat, probe='unknown')
+    with sqlite3.connect(path) as conn:
+        conn.execute('UPDATE generator_runs SET worker_pid=?, worker_created=NULL', (pid,))
+        before = conn.execute('SELECT * FROM generator_runs').fetchone()
+    with TestClient(app) as client:
+        response = client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered', 'force': True})
+        assert response.status_code == expected
+        if expected == 200:
+            assert response.json()['worker_exit_verified'] is False
+        with sqlite3.connect(path) as conn:
+            after = conn.execute('SELECT * FROM generator_runs').fetchone()
+            if expected == 409:
+                assert after == before
+            else:
+                assert conn.execute('SELECT status FROM generator_runs').fetchone() == ('stopped',)
+
+
 def test_pending_batch_does_not_report_running(monkeypatch, tmp_path):
     path = tmp_path / 'shared.db'
 

@@ -29,7 +29,7 @@ import threading
 import time
 
 import yaml
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 # Ensure project root (repo root) is in sys.path so that backend.* packages
@@ -59,6 +59,7 @@ def _open_db(db_path: str) -> sqlite3.Connection:
 
 
 from backend.generator.storage import (
+    BATCH_LAUNCH_LEASE_SECONDS,
     batch_heartbeat_now as _heartbeat_now,
     process_creation_time as _process_creation_time,
 )
@@ -615,10 +616,12 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
 
     try:
         now = _heartbeat_now()
+        cutoff = (datetime.fromisoformat(now) - timedelta(seconds=BATCH_LAUNCH_LEASE_SECONDS)).isoformat() if launch_nonce is not None else None
         cur = conn.execute("""UPDATE generator_runs SET status='in_progress', updated_at=?,
             worker_pid=?, worker_created=?, worker_heartbeat_at=?
-            WHERE run_id=? AND launch_nonce IS ? AND status='pending'""",
-            (now, os.getpid(), _process_creation_time(os.getpid()), now, run_id, launch_nonce))
+            WHERE run_id=? AND launch_nonce IS ? AND status='pending'
+              AND (launch_nonce IS NULL OR launch_started_at >= ?)""",
+            (now, os.getpid(), _process_creation_time(os.getpid()), now, run_id, launch_nonce, cutoff))
         conn.commit()
         if cur.rowcount != 1:
             logger.error('Batch launch reservation unavailable for %s', run_id)
