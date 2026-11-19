@@ -82,16 +82,14 @@ Notas de implementacion:
   un 503 limpio (`_translate_missing_schema`) en vez de un 500 crudo. Los
   tests de este router (`test_campaign_routes.py`) siguen pre-creando el
   schema en su fixture ANTES de golpear el router, mismo patron previo.
-- Ninguna ruta lee `os.environ`/reloj para decidir su respuesta -- toda la
-  data viene de `CampaignStore`, misma disciplina "no clock, no random" que
-  el resto de `campaign/` (aunque este archivo vive FUERA de ese paquete,
-  en `backend_nautilus/api/`, la misma composicion via `PROJECT_ROOT` que
-  `campaign/driver.py` ya usa para resolver `rtbflow.db`).
+- Lab puede suministrar su ruta compartida por contexto de request; el
+  default sigue usando `PROJECT_ROOT` sin depender del cwd.
 """
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import sqlite3
 from typing import Any, Iterator, Literal
@@ -115,6 +113,7 @@ router = APIRouter(prefix="/api/campaigns")
 # `PROJECT_ROOT` (mismo precedente que `campaign/driver.py`'s `_BACKTEST_CLI`/
 # `_WFO_CLI`) para no depender del cwd del proceso que sirve este router.
 _DB_PATH = str(PROJECT_ROOT / "rtbflow.db")
+lab_db_path = contextvars.ContextVar("campaign_lab_db_path", default=None)
 
 
 def _open_store() -> CampaignStore:
@@ -124,7 +123,7 @@ def _open_store() -> CampaignStore:
     legacy en caliente -- el schema se asume ya creado por el path de
     escritura. Ver `_translate_missing_schema` para el fallo limpio cuando
     no lo esta."""
-    return CampaignStore(_DB_PATH, read_only=True)
+    return CampaignStore(lab_db_path.get() or _DB_PATH, read_only=True)
 
 
 _MISSING_SCHEMA_MARKERS = ("no such table", "no such column")

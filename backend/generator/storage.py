@@ -3905,6 +3905,19 @@ class GeneratorStorage:
         """
         return await self.request_llm_stop(run_id)
 
+    async def get_running_batch_run(self) -> dict | None:
+        """Find a persisted AUTO/MANUAL batch whose worker may still be running."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT run_id FROM generator_runs
+               WHERE run_type IN ('manual', 'auto')
+                 AND status IN ('in_progress', 'running', 'paused')
+               ORDER BY created_at, run_id LIMIT 1"""
+        ) as cur:
+            row = await cur.fetchone()
+        return await self.get_run_detail(row[0]) if row else None
+
     async def mark_run_stopped(self, run_id: str) -> None:
         """Marca el run como stopped (usado cuando el subprocess es terminado externamente via SIGTERM).
 

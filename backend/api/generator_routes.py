@@ -266,6 +266,11 @@ _llm_start_lock = asyncio.Lock()
 async def _guard_unresolved_classic(storage, *, allowed_run_id: str | None = None) -> None:
     """Guard the shared generator slot after reconciling classic workers."""
     from backend.generator.run_recovery import reconcile_classic
+    if _current_run_id is None:
+        batch = await storage.get_running_batch_run()
+        if batch is not None:
+            run_id = batch['run_id']
+            raise HTTPException(status_code=409, detail=f"Ya hay un run en curso: {run_id}. Usa POST /stop primero.")
     for run_id, liveness in await reconcile_classic(storage):
         if run_id != allowed_run_id:
             raise HTTPException(status_code=409, detail=f"Run LLM {run_id} no reconciliado (worker {liveness}); no se puede iniciar otro run.")
@@ -1635,6 +1640,13 @@ async def stop_run(body: StopBody) -> dict:
         if db_status in TERMINAL_RUN_STATUSES:
             return {"status": "already_terminal", "run_id": run_id, "db_status": db_status}
 
+    # Explicitly clear a recovered batch row without signalling an unknown worker.
+    if (run_row is not None and _current_run_id is None and _current_process is None
+            and run_row.get('run_type') in ('manual', 'auto')
+            and run_row.get('status') in ('pending', 'in_progress', 'running', 'paused')):
+        await storage.mark_run_stopped(run_id)
+        return {"status": "stop_requested", "run_id": run_id, "worker_exit_verified": False}
+
     # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)
     try:
         await storage.request_stop(run_id)
@@ -1764,7 +1776,11 @@ async def get_status() -> dict:
     (liveness OS) + fila DB (progreso real, sobrevive reinicio de backend).
     """
     if _current_run_id is None:
-        return {"status": "idle"}
+        storage = _get_storage()
+        run_detail = await storage.get_running_batch_run()
+        if run_detail is None:
+            return {"status": "idle"}
+        return {"status": "running", "progress": _run_detail_to_ws_progress(run_detail['run_id'], run_detail)}
 
     run_id = _current_run_id
     storage = _get_storage()

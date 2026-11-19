@@ -37,8 +37,22 @@ def create_lab_app():
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    for router in available_lab_routers():
+    from backend.api.lab_routers import nautilus_campaign_router
+    routers = available_lab_routers()
+    for router in routers:
         app.include_router(router)
+
+    db_path = os.environ.get("RTB_DB_PATH")
+    if db_path and nautilus_campaign_router in routers:
+        from backend_nautilus.api.campaign_routes import lab_db_path
+
+        @app.middleware("http")
+        async def campaign_database_context(request, call_next):
+            token = lab_db_path.set(db_path)
+            try:
+                return await call_next(request)
+            finally:
+                lab_db_path.reset(token)
 
     from backend.api.research_routes import router as research_router
     lab_research_router = APIRouter()

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from pathlib import Path
 
 import aiosqlite
 
@@ -287,6 +288,41 @@ class Database:
         await self._conn.execute("PRAGMA busy_timeout=10000;")
         await self._create_tables()
         logger.info("SQLite conectado: %s", self._path)
+
+    async def connect_existing(self) -> None:
+        """Open Data's existing schema without creating or migrating tables."""
+        path = Path(self._path).resolve()
+        if not path.is_file():
+            raise RuntimeError(f"Lab database does not exist: {path}; initialize with Data")
+        uri = path.as_uri() + "?mode=rw"
+        try:
+            self._conn = await aiosqlite.connect(uri, uri=True)
+            await self._conn.execute("PRAGMA busy_timeout=10000;")
+            # Inspect Data-owned schema before allowing Generator migrations.
+            required = {
+                "ai_analysis_history": set("id generated_at model provider direction confidence_overall input_tokens output_tokens estimated_cost_usd latency_ms temperature analysis_json".split()),
+                "signal_history": set("id timestamp strategy_name signal_type".split()) | set(SIGNAL_HISTORY_ADDED_COLUMNS),
+                "probability_books": set("id book_id study_id study_version symbol built_at data_range code_hash feature_hash min_n book_path created_at".split()) | set(PROBABILITY_BOOKS_ADDED_COLUMNS),
+            }
+            # The campaign DDL is the shared source of truth used by Data and
+            # CampaignStore; it consists of one column definition per line.
+            for ddl in CAMPAIGN_TABLES_DDL:
+                lines = ddl.strip().splitlines()
+                table = lines[0].split()[5]
+                required[table] = {line.strip().split()[0] for line in lines[1:-1]}
+            for table, added in CAMPAIGN_RECONCILE_TARGETS:
+                required[table].update(added)
+            for table, columns in required.items():
+                async with self._conn.execute(f"PRAGMA table_info({table})") as cursor:
+                    actual = {row[1] for row in await cursor.fetchall()}
+                missing = sorted(columns - actual)
+                if missing:
+                    raise RuntimeError(f"Lab database schema incomplete: {table} missing columns: {', '.join(missing)}; initialize with Data")
+            await self._conn.execute("PRAGMA journal_mode=WAL;")
+            logger.info("SQLite Lab conectado: %s", self._path)
+        except BaseException:
+            await self.close()
+            raise
 
     async def _create_tables(self) -> None:
         """Crea tablas e índices si no existen."""

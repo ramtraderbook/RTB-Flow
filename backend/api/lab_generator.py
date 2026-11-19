@@ -16,7 +16,13 @@ from backend.storage.database import Database
 
 
 def resolve_lab_db_path():
-    return generator_routes.resolve_generator_db_path()
+    raw = os.environ.get("RTB_DB_PATH", "")
+    if not raw or not Path(raw).is_absolute():
+        raise ValueError("RTB_DB_PATH must be an explicit absolute path for Lab")
+    path = Path(raw).resolve()
+    if not path.parent.is_dir():
+        raise ValueError("RTB_DB_PATH parent directory must exist for Lab")
+    return str(path)
 
 
 def build_lab_generator_registry():
@@ -52,7 +58,7 @@ async def generator_lifespan(app):
     recovery_task = None
     broadcast_task = None
     try:
-        await db.connect()
+        await db.connect_existing()
         registry = build_lab_generator_registry()
         engine = GeneratorEngine(data_dir="data", strategies_dir=str(root / "backend" / "signals" / "strategies"), indicator_registry=registry)
         storage = GeneratorStorage(db)

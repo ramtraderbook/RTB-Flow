@@ -192,6 +192,7 @@ class TestDefaultUseNautilus:
         R._engine = MagicMock()
         R._storage = MagicMock()
         R._storage.get_recoverable_classic_runs = AsyncMock(return_value=[])
+        R._storage.get_running_batch_run = AsyncMock(return_value=None)
         R._ws_manager = None
 
         app = FastAPI()

@@ -55,6 +55,10 @@ def test_lifespan_catalog_matches_actual_worker_bootstrap(monkeypatch, tmp_path)
     }))
 
     async def compare():
+        from backend.storage.database import Database
+        db = Database(str(db_path))
+        await db.connect()
+        await db.close()
         app = create_lab_app()
         async with app.router.lifespan_context(app):
             lab_catalog = catalog(generator_routes._get_engine()._indicator_registry)

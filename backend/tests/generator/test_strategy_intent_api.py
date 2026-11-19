@@ -24,6 +24,7 @@ def route_client(storage_mock):
 
     if isinstance(storage_mock, MagicMock):
         storage_mock.get_recoverable_classic_runs = AsyncMock(return_value=[])
+        storage_mock.get_running_batch_run = AsyncMock(return_value=None)
         storage_mock.record_worker_launch = AsyncMock()
 
     routes._current_run_id = None

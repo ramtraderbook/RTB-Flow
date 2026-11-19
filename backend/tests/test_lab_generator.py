@@ -13,6 +13,12 @@ def test_lab_generator_lifespan_and_progress(monkeypatch, tmp_path):
     monkeypatch.setenv("RTB_LAB_GENERATOR", "1")
     db_path = tmp_path / "main.db"
     monkeypatch.setenv("RTB_DB_PATH", str(db_path))
+    from backend.storage.database import Database
+    async def initialize():
+        db = Database(str(db_path))
+        await db.connect()
+        await db.close()
+    asyncio.run(initialize())
     import backend.api.generator_routes as routes
     calls = []
     async def recovery(owner):
@@ -57,20 +63,14 @@ def test_all_in_one_keeps_cwd_db_default(monkeypatch, tmp_path):
     assert Path(resolve_data_db_path()).resolve() == tmp_path / "rtbflow.db"
 
 
-@pytest.mark.parametrize("configured", [None, "", "shared.db"])
-def test_data_and_lab_resolve_same_absolute_db(monkeypatch, tmp_path, configured):
-    import backend
+def test_data_and_lab_resolve_same_absolute_db(monkeypatch, tmp_path):
     import backend.main as data
     from backend.api.lab_generator import resolve_lab_db_path
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RTB_LAB_EXTERNAL", "1")
-    if configured is None:
-        monkeypatch.delenv("RTB_DB_PATH", raising=False)
-    else:
-        monkeypatch.setenv("RTB_DB_PATH", configured)
-    expected = (tmp_path / "shared.db" if configured else
-                Path(backend.__file__).resolve().parents[1] / "rtbflow.db")
+    expected = tmp_path / "shared.db"
+    monkeypatch.setenv("RTB_DB_PATH", str(expected))
     assert data.resolve_data_db_path() == resolve_lab_db_path() == str(expected.resolve())
 
 
@@ -81,6 +81,10 @@ async def test_shutdown_cancels_worker_watcher_without_terminating_worker(monkey
 
     monkeypatch.setenv("RTB_LAB_GENERATOR", "1")
     monkeypatch.setenv("RTB_DB_PATH", str(tmp_path / "shared.db"))
+    from backend.storage.database import Database
+    db = Database(str(tmp_path / "shared.db"))
+    await db.connect()
+    await db.close()
     proc = MagicMock()
     proc.poll.return_value = None
     app = create_lab_app()

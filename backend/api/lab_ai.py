@@ -24,9 +24,9 @@ def lab_ai_data_port():
     return port
 
 
-async def _get_data_json(url, params=None):
+async def _get_data_json(url, params=None, *, timeout=5.0):
     async def request():
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout) as client:
             async with client.stream('GET', url, params=params, headers={'Accept-Encoding': 'identity'}) as response:
                 response.raise_for_status()
                 if response.headers.get('content-encoding', 'identity').strip().lower() != 'identity':
@@ -37,7 +37,7 @@ async def _get_data_json(url, params=None):
                     if len(body) > 2 * 1024 * 1024:
                         raise ValueError('response too large')
         return json.loads(body)
-    return await asyncio.wait_for(request(), timeout=5.0)
+    return await asyncio.wait_for(request(), timeout=timeout)
 
 
 class DataSnapshotClient:
@@ -46,7 +46,8 @@ class DataSnapshotClient:
 
     async def fetch(self):
         try:
-            payload = await _get_data_json(f'http://127.0.0.1:{self.port}/api/analysis/snapshot?include_persistence=true')
+            # Data's persistent-wall analysis has a 20 second budget.
+            payload = await _get_data_json(f'http://127.0.0.1:{self.port}/api/analysis/snapshot?include_persistence=true', timeout=25.0)
             snapshot = payload.get('snapshot') if isinstance(payload, dict) else None
             price = snapshot.get('price_last') if isinstance(snapshot, dict) else None
             if (not snapshot or type(price) not in (int, float) or not math.isfinite(price) or price <= 0
@@ -67,8 +68,14 @@ class DataKlinesClient:
         try:
             payload = await _get_data_json(f'http://127.0.0.1:{self.port}/api/data/v1/ai/klines',
                                            params={'interval': interval, 'limit': limit, 'start_ms': start_ms, 'end_ms': end_ms})
-            if not isinstance(payload, list) or any(not isinstance(row, list) for row in payload):
+            if not isinstance(payload, list) or not payload:
                 raise ValueError('invalid klines')
+            for row in payload:
+                if not isinstance(row, list) or len(row) < 4:
+                    raise ValueError('invalid kline row')
+                for value in row[2:4]:
+                    if type(value) not in (str, int, float) or not math.isfinite(float(value)):
+                        raise ValueError('invalid kline high/low')
             return payload
         except Exception as exc:
             raise DataInputsUnavailable() from exc
@@ -92,7 +99,7 @@ async def ai_lifespan(app):
         db = Database(resolve_lab_db_path())
     try:
         if owned:
-            await db.connect()
+            await db.connect_existing()
         port = lab_ai_data_port()
         module = LabAIAnalysisModule(db, DataSnapshotClient(port), DataKlinesClient(port))
         await module.initialize()

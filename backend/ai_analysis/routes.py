@@ -42,6 +42,13 @@ def set_ai_module(module: Any) -> None:
     _ai_module = module
 
 
+def _ai_available() -> bool:
+    if not _ai_module:
+        return False
+    check = getattr(_ai_module, "has_llm_credentials", None)
+    return check() if callable(check) else True
+
+
 # ── Schemas ────────────────────────────────────────────────────────────────
 
 class GenerateRequest(BaseModel):
@@ -130,6 +137,14 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
         return result
     except DataInputsUnavailable:
         raise
+    except ValueError as exc:
+        from backend.config import settings
+        if not settings.ai_analysis_zen_api_key and str(exc).startswith(
+            "AI_ANALYSIS_ZEN_API_KEY no encontrada en las variables de entorno."
+        ):
+            raise HTTPException(status_code=503, detail="Módulo AI no inicializado") from exc
+        logger.error("Error inesperado en generate_analysis: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Error interno: {exc}") from exc
     except AnalysisInProgressError as exc:
         logger.warning("AnalysisInProgressError: %s", exc)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -156,7 +171,7 @@ async def generate_analysis(body: GenerateRequest | None = None) -> dict:
 @router.get("/last")
 async def get_last_analysis() -> dict:
     """Retorna el último análisis generado (sin llamar al LLM)."""
-    if not _ai_module:
+    if not _ai_available():
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
 
     last = _ai_module.get_last_analysis()
@@ -171,7 +186,7 @@ async def get_last_analysis() -> dict:
 @router.get("/status")
 async def get_status() -> dict:
     """Retorna el estado del módulo AI (si hay análisis en progreso, etc.)."""
-    if not _ai_module:
+    if not _ai_available():
         return {"in_progress": False, "has_previous": False, "generated_at": None}
 
     last = _ai_module.get_last_analysis()
@@ -190,7 +205,7 @@ async def get_history() -> list:
     confidence_metadata, llm_usage y generated_at. El snapshot de indicadores
     se omite para reducir el tamaño de la respuesta.
     """
-    if not _ai_module:
+    if not _ai_available():
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
 
     return _ai_module.get_analysis_history()
@@ -202,7 +217,7 @@ async def get_history_item(index: int) -> dict:
 
     Incluye el análisis completo con snapshot y dom_analysis.
     """
-    if not _ai_module:
+    if not _ai_available():
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
 
     history = _ai_module.get_analysis_history()
@@ -230,7 +245,7 @@ async def reset_analysis() -> dict:
 
     Usar cuando la UI muestra 'Análisis en progreso' pero no hay respuesta.
     """
-    if not _ai_module:
+    if not _ai_available():
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
 
     was_in_progress = _ai_module.is_analysis_in_progress()

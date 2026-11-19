@@ -131,9 +131,9 @@ def test_lab_snapshot_transport_failures_return_503_no_store(monkeypatch):
         (200, b'{"snapshot":{"price_last":60000},"dom_analysis":{}}', False),
         (200, b'x' * (2 * 1024 * 1024 + 1), False),
         (302, b'{}', False),
-        (200, b'{}', True),
     ]
     original_client = httpx.AsyncClient
+    monkeypatch.setattr('backend.ai_analysis.module.LLMAnalysisClient', lambda: None)
     for status, body, slow in cases:
         requests = []
         async def handle(request):
@@ -141,12 +141,10 @@ def test_lab_snapshot_transport_failures_return_503_no_store(monkeypatch):
             return httpx.Response(status, headers={'location': 'http://example.invalid/'},
                                   stream=ResponseStream(body, slow))
         def client_factory(**kwargs):
-            assert kwargs == {'trust_env': False, 'follow_redirects': False}
+            assert kwargs == {'trust_env': False, 'follow_redirects': False, 'timeout': 25.0}
             return original_client(transport=httpx.MockTransport(handle), **kwargs)
         monkeypatch.setattr('backend.api.lab_ai.httpx.AsyncClient', client_factory)
-        with monkeypatch.context() as context:
-            context.setattr('backend.ai_analysis.module.LLMAnalysisClient', lambda: None)
-            module = LabAIAnalysisModule(None, DataSnapshotClient(8000))
+        module = LabAIAnalysisModule(None, DataSnapshotClient(8000))
         routes.set_ai_module(module)
         app = FastAPI()
         app.include_router(routes.lab_router)
@@ -165,6 +163,41 @@ def test_lab_snapshot_transport_failures_return_503_no_store(monkeypatch):
                 assert 4.8 <= elapsed < 6
         finally:
             routes.set_ai_module(None)
+
+
+def test_lab_no_key_precedes_unavailable_data(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.ai_analysis import routes
+    from backend.ai_analysis.routes import DataInputsUnavailable
+    from backend.api.lab_ai import LabAIAnalysisModule
+    from backend.config import settings
+
+    class Unavailable:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch(self):
+            self.calls += 1
+            raise DataInputsUnavailable()
+
+    app = FastAPI()
+    app.include_router(routes.lab_router)
+    try:
+        with TestClient(app) as client:
+            for key, detail, expected_calls in (
+                ('', 'Módulo AI no inicializado', 0),
+                ('dummy', 'Data market inputs unavailable', 1),
+            ):
+                monkeypatch.setattr(settings, 'ai_analysis_zen_api_key', key)
+                data = Unavailable()
+                routes.set_ai_module(LabAIAnalysisModule(None, data))
+                response = client.post('/api/analysis/generate')
+                assert response.status_code == 503
+                assert response.json() == {'detail': detail}
+                assert data.calls == expected_calls
+    finally:
+        routes.set_ai_module(None)
 
 
 def test_lab_scorecard_degrades_without_rest(monkeypatch):
@@ -320,6 +353,11 @@ def test_klines_client_validates_transport_and_schema(monkeypatch):
         (200, b'[[1,"2","3","4"]]', {}, False, True),
         (200, b'{}', {}, False, False),
         (200, b'[1]', {}, False, False),
+        (200, b'[]', {}, False, False),
+        (200, b'[[1,2,3]]', {}, False, False),
+        (200, b'[[1,2,"bad",4]]', {}, False, False),
+        (200, b'[[1,2,3,"NaN"]]', {}, False, False),
+        (200, b'[[1,2,true,4]]', {}, False, False),
         (200, b'not json', {}, False, False),
         (200, b'x' * (2 * 1024 * 1024 + 1), {}, False, False),
         (200, b'[]', {'content-encoding': 'gzip'}, False, False),
@@ -333,7 +371,7 @@ def test_klines_client_validates_transport_and_schema(monkeypatch):
                 calls.append(request)
                 return httpx.Response(status, headers=headers, stream=Stream(body, slow))
             def factory(**kw):
-                assert kw == {'trust_env': False, 'follow_redirects': False}
+                assert kw == {'trust_env': False, 'follow_redirects': False, 'timeout': 5.0}
                 return original(transport=httpx.MockTransport(handle), **kw)
             monkeypatch.setattr('backend.api.lab_ai.httpx.AsyncClient', factory)
             client = DataKlinesClient(8000)
@@ -346,6 +384,42 @@ def test_klines_client_validates_transport_and_schema(monkeypatch):
             assert calls[0].headers['accept-encoding'] == 'identity'
             assert str(calls[0].url) == 'http://127.0.0.1:8000/api/data/v1/ai/klines?interval=15m&limit=1000&start_ms=1&end_ms=2'
     asyncio.run(run())
+
+
+def test_data_clients_have_separate_deadlines(monkeypatch):
+    import asyncio
+    import httpx
+    from backend.api.lab_ai import DataSnapshotClient, DataKlinesClient
+
+    original_client = httpx.AsyncClient
+    original_wait_for = asyncio.wait_for
+    deadlines = []
+
+    async def wait_for(awaitable, timeout):
+        deadlines.append(timeout)
+        return await original_wait_for(awaitable, timeout=timeout)
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, payload):
+            self.payload = payload
+        async def __aiter__(self):
+            yield json.dumps(self.payload).encode()
+
+    async def handle(request):
+        payload = ({'snapshot': {'price_last': 1}, 'dom_analysis': {}, 'persistent_walls': None}
+                   if request.url.path.endswith('snapshot') else [[1, '2', '3', '4']])
+        return httpx.Response(200, stream=Stream(payload))
+
+    monkeypatch.setattr('backend.api.lab_ai.asyncio.wait_for', wait_for)
+    monkeypatch.setattr('backend.api.lab_ai.httpx.AsyncClient',
+                        lambda **kw: original_client(transport=httpx.MockTransport(handle), **kw))
+
+    async def run():
+        await DataSnapshotClient(8000).fetch()
+        await DataKlinesClient(8000).get_klines('15m', 1000, 1, 2)
+
+    asyncio.run(run())
+    assert deadlines == [25.0, 5.0]
 
 
 def test_http_scorecard_and_persisted_parity(monkeypatch):

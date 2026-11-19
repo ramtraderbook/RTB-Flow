@@ -178,7 +178,7 @@ class AIAnalysisModule:
         self.collector = MarketDataCollector(registry, state)
         self.dom_processor = DOMProcessor()
         self.prompt_builder = AnalysisPromptBuilder()
-        self.claude_client = LLMAnalysisClient()
+        self._claude_client = None
         self.response_parser = AnalysisResponseParser()
 
         self._last_analysis: dict | None = None
@@ -191,6 +191,22 @@ class AIAnalysisModule:
         self._active_token: int | None = None
         # Throttle: timestamp of last successfully started analysis
         self._last_generated_at: datetime | None = None
+
+    @property
+    def claude_client(self):
+        if self._claude_client is None:
+            self._claude_client = LLMAnalysisClient()
+        return self._claude_client
+
+    @claude_client.setter
+    def claude_client(self, client):
+        self._claude_client = client
+
+    def has_llm_credentials(self) -> bool:
+        if self._claude_client is not None:
+            return True
+        from backend.config import settings
+        return bool(settings.ai_analysis_zen_api_key)
 
     @staticmethod
     def _persistence_status(persistent_walls: dict | None) -> str:
@@ -439,6 +455,9 @@ class AIAnalysisModule:
         if self._analysis_in_progress:
             raise AnalysisInProgressError("Análisis ya en progreso. Espere que termine.")
 
+        # A missing key must not start a generation or activate its throttle.
+        client = self.claude_client
+
         # Issue a new generation token for stale-result rejection
         self._generation_token += 1
         my_token = self._generation_token
@@ -487,7 +506,7 @@ class AIAnalysisModule:
 
             # 4. Llamar al LLM (OpenCode Zen)
             logger.info("Llamando a OpenCode Zen API (model=%s)...", model or "default")
-            analysis_result = await self.claude_client.analyze(
+            analysis_result = await client.analyze(
                 system_prompt, user_prompt, model_id=model, temperature=temperature
             )
             raw_response = analysis_result.text
