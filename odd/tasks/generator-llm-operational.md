@@ -23,19 +23,19 @@ Branch `feat/generator-llm-operational` from origin/master 4304e6f4.
 
 ## Tasks
 
-- T1 S2-S4 real smoke Zen + OpenAI via Lab API — inline — pending
-- T2 S5 embedded planner cost — inline — pending
+- T1 S2-S4 real smoke Zen + OpenAI via Lab API — inline — done (L7, L9)
+- T2 S5 embedded planner cost — inline — done (L9)
 - T3 S8 selector fallback — inline — done a9aba519 (RED 1 failed → generator vitest 24 files/172 passed)
 - T4a S7 fees/slippage + Save button — gentle-ai-worker mwnrx0yy-3-3dwe — already delivered, no change (L6)
 - T4b S7 Replay resume after reload/restart — already delivered by odd/tasks/generator-recovery-provenance.md S2 (L6); browser QA of reload restore folded into T5
-- T5 S6 Playwright Lab UI — inline — pending
-- T6 S9 Judgment Day — jd judges — pending
-- T7 S10 docs + close — inline — pending
+- T5 S6 Playwright Lab UI — inline — done live (L10, L13)
+- T6 S9 Judgment Day — jd judges — done: formal ESCALATED (fix outside jd-fix-agent), all severe verified fixed by both judges (L11, L12)
+- T7 S10 docs + close — inline — done (L15)
 - T8 S11 reject `enabled: false` drafts at LLM validation before Cribado — gentle-ai-worker mwns3hsx-4-5k0l — done 959f36b1 (RED FAIL_BACKTEST→FAIL_VALIDATE; root tests 1068 passed/1 skipped; backend generator 1122 passed)
 - T9 S12 web adopts the active/just-launched LLM run after launch and after reload — gentle-ai-worker mwnsemk0-5-zsh1 + parent — done ccc2f123 (RED 2 failed → frontend 1287/1287 twice)
 - T10 S13 JD severe fixes — gentle-ai-worker mwnt02cu-9-ioge + parent (fail_parse/fail_provider/skipped) — done 806dffcc (RED 6+3 API cases 200→422, terminal shortlist empty→[1,2], stop /api/generator/stop→LLM stop; backend generator/save 1143 passed, root 1068/1 skipped, frontend 1290/1290). Slice boundary: 432 authored lines over 4 commits.
 - T11 S14 informational JD rows B-001/B-003/B-004/B-006 — gentle-ai-worker mwntk9nf-c-e8zt — done e0d28e75 (root 1074/1 skipped; backend generator/quality 1149; frontend utils/hooks/generator 54 files/442). Structured drafts with non-boolean falsy enabled are rejected earlier by the strict schema (still before Cribado).
-- T12 S15 default max_tokens 4096 → 8192 across entry points — gentle-ai-worker — pending
+- T12 S15 default max_tokens 4096 → 8192 across entry points — gentle-ai-worker mwnu3gx6-d-bnue — done 55df4b74 (RED 4 root + 1 frontend observing 4096; root 1078/1 skipped, backend generator/llm/quality 1151, frontend 271)
 
 ## Log
 
@@ -53,3 +53,4 @@ Branch `feat/generator-llm-operational` from origin/master 4304e6f4.
 - L12 Scoped re-judgment of JD-A-001/004/005 over ccc2f123..806dffcc: judge A mwntib7s-a-gddn verified all three; judge B mwntib7u-b-qnv0 verified all three; no regressions. Formal verdict ESCALATED only because the fix did not go through jd-fix-agent (format guard rejected two canonical dispatches); substance: all severe rows verified fixed by both judges. Informational rows: A-002/A-003/A-006/A-007/A-008/A-009/B-002/B-005 stay documented; B-001/B-003/B-004/B-006 → S14/T11.
 - L13 Deploy: Lab stopped (pid 193072) → Desktop master fast-forwarded 4304e6f4→e0d28e75 (local, no push) → code_hash 671fa38ee0a9f268 unchanged → scripts\start_lab.cmd (daemon) → Lab health ok instance d0cc1a1f…; Data uninterrupted (uptime 4792 s). Live: POST /strategies/32/save (run A iter1 R06 rejection) → 422 "La estrategia fue rechazada antes de Cribado…", no YAML written. Playwright live: launch from UI → panel adopts llm_1d5e1bb17379 GENERANDO in sync with /llm/runs/active for 44 s and COMPLETADO with it; launch llm_b95f5117452a + full reload mid-run → panel stays on it GENERANDO; 0 console errors. Clicking INICIAR while the admission preflight runs shows "Esperá a que termine la operación en curso" and the launch still completes (llm_734ad5d3727a, llm_c4ab5e9272d0). S6 and S12 met live.
 - L14 Real spend today: llm_a53de42b282a 0.0354, llm_7923757c7882 0.2359, llm_70fdce7ac117 0.0320, llm_734ad5d3727a 0.0219, llm_c4ab5e9272d0 0.0253, llm_1d5e1bb17379 0.0197, llm_b95f5117452a 0.0139 ≈ USD 0.38. Finding: 2 of 9 deepseek-v4.1-flash responses truncated (fail_parse, completion_tokens=4096 >= max_tokens=4096, finish_reason=length) in llm_734ad5d3727a/llm_c4ab5e9272d0 iteration 2; successful Flash responses use 3.1-3.3k output tokens → S15/T12.
+- L15 Redeploy 55df4b74: Lab stopped (pid 596244) → Desktop master ff → code_hash 671fa38ee0a9f268 → start_lab.cmd → health ok instance 419b837a…. Real run llm_a1cb1c5647dd (Zen Flash, milestone, API default max_tokens 8192, 3 iterations, ~1.8 min): iter1 4,230 output tokens (would have been truncated at 4096) reached validation, rejected RA01; iters 2-3 Cribado, approximate prefilter; USD 0.0318. Total today ≈ USD 0.41. Docs: LLM_GENERATOR.md save gate for pre-Cribado rejections; generator-audit-fixes.md stale deferrals corrected. Not pushed: origin push is the owner's (agent push blocked by the harness guard in the previous session). Open (informational, documented, not fixed): JD-A-002/003/006/007/008/009, JD-B-002/005; API-vs-web default fitness_targets divergence (L7); no candidate has yet passed the prefilter to exercise a Generator finalist's full Replay in this session (Replay/save plumbing proven earlier in generator-replay-save-exercise.md).

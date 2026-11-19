@@ -1019,6 +1019,11 @@ de nuevo sobre números fieles.
 - **Guardar:** `POST /strategies/{id}/save` bloquea con `422 REPLAY_APPROVAL_REJECTED`
   (lista `failed_filters`) si el veredicto es `REJECTED`. Las filas sin
   `replay_approval` (anteriores a este cambio) se comportan igual que antes.
+- **Rechazadas antes de Cribado:** una fila de una iteración LLM cuyo resultado fue
+  `fail_parse`, `fail_validate`, `fail_provider` o `skipped` nunca llegó a Cribado ni a
+  Replay; `POST /strategies/{id}/save` responde `422` ("La estrategia fue rechazada antes
+  de Cribado y no puede guardarse en producción.") aunque la fila figure como `LEGACY`.
+  Las filas AUTO/MANUAL y las LEGACY legítimas no cambian.
 - **Qué no cambia:** `result_class=VALIDATED` sigue significando fidelidad del Replay,
   no aprobación por filtros; el gate de robustez 6C sigue aparte.
 - **En la UI:** el detalle de una iteración LLM candidata muestra el bloque
