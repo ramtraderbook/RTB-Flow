@@ -1,5 +1,6 @@
 """Recovery of persisted Generator workers after a Lab restart."""
 import asyncio
+import os
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -179,6 +180,99 @@ def test_shutdown_cancels_recovered_poller(monkeypatch, tmp_path):
         assert not task.done()
     assert task.cancelled()
     assert not generator_routes._recovered_batch_tasks
+
+
+@pytest.mark.parametrize('endpoint,body', [
+    ('/api/generator/run', {'mode': 'auto'}),
+    ('/api/generator/run', {'mode': 'manual', 'manual_yaml': 'name: test'}),
+    ('/api/generator/run-manual', {'yaml_content': 'name: test'}),
+])
+def test_spawned_batch_is_recovered_before_worker_identity(monkeypatch, tmp_path, endpoint, body):
+    from backend.api import generator_routes as routes
+    from backend_nautilus.generator.nautilus_batch_worker import _process_creation_time
+    from backend.lab_app import create_lab_app
+
+    async def initialize():
+        from backend.generator.storage import GeneratorStorage
+        db = Database(str(tmp_path / 'shared.db'))
+        await db.connect()
+        await GeneratorStorage(db).initialize()
+        await db.close()
+    asyncio.run(initialize())
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('RTB_DB_PATH', str(tmp_path / 'shared.db'))
+    monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'fake-python')
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *a, **kw: None)
+    monkeypatch.setattr(routes, '_validate_manual_yaml_or_raise', lambda *a: {})
+    monkeypatch.setattr(routes, '_partition_screenable_strategies', lambda strategies, catalog: (strategies, 0, [], 0))
+    class PausedWorker:
+        pid = os.getpid()
+        def poll(self):
+            return None
+    monkeypatch.setattr(routes, '_launch_nautilus_worker', lambda *a: (PausedWorker(), 'fake.log'))
+    with TestClient(create_lab_app()) as client:
+        monkeypatch.setattr(routes._engine.combinator, 'generate_auto', lambda *a: [{'name': 'test'}])
+        monkeypatch.setattr(routes._engine.combinator, 'generate_manual', lambda *a: [{'name': 'test'}])
+        response = client.post(endpoint, json=body)
+        assert response.status_code == 200, response.text
+        run_id = response.json()['run_id']
+        with sqlite3.connect(tmp_path / 'shared.db') as conn:
+            assert conn.execute('SELECT status, worker_pid, worker_created FROM generator_runs WHERE run_id=?', (run_id,)).fetchone() == ('pending', os.getpid(), _process_creation_time(os.getpid()))
+    with TestClient(create_lab_app()) as client:
+        assert client.get('/api/generator/status').json()['progress']['run_id'] == run_id
+        assert client.get('/api/generator/status').json()['status'] == 'running'
+        response = client.post('/api/generator/run', json={})
+        assert response.status_code == 409
+        assert response.json()['detail'] == f'Ya hay un run en curso: {run_id}. Usa POST /stop primero.'
+
+
+def test_worker_identity_disagreement_is_logged_and_worker_wins(monkeypatch, tmp_path, caplog):
+    from backend_nautilus.generator import nautilus_batch_worker as worker
+    path = tmp_path / 'batch.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE generator_runs (run_id TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT)')
+        conn.execute("INSERT INTO generator_runs VALUES ('run', 123, 456, NULL)")
+    monkeypatch.setattr(worker, '_process_creation_time', lambda pid: 789)
+    worker._BatchHeartbeat(str(path), 'run').start_identity()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT worker_pid, worker_created FROM generator_runs').fetchone() == (os.getpid(), 789)
+    assert 'Batch identity disagreement' in caplog.text
+
+
+@pytest.mark.parametrize('endpoint,body', [('/api/generator/run', {'mode': 'auto'}), ('/api/generator/run-manual', {'yaml_content': 'name: test'})])
+def test_identity_persistence_failure_keeps_local_worker_blocked(monkeypatch, tmp_path, caplog, endpoint, body):
+    from backend.api import generator_routes as routes
+    from backend.generator.storage import GeneratorStorage
+    from backend.lab_app import create_lab_app
+    async def initialize():
+        db = Database(str(tmp_path / 'shared.db'))
+        await db.connect()
+        await GeneratorStorage(db).initialize()
+        await db.close()
+    asyncio.run(initialize())
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('RTB_DB_PATH', str(tmp_path / 'shared.db'))
+    monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'fake')
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *a, **kw: None)
+    monkeypatch.setattr(routes, '_validate_manual_yaml_or_raise', lambda *a: {})
+    monkeypatch.setattr(routes, '_partition_screenable_strategies', lambda strategies, catalog: (strategies, 0, [], 0))
+    class PausedWorker:
+        pid = os.getpid()
+        def poll(self):
+            return None
+    proc = PausedWorker()
+    monkeypatch.setattr(routes, '_launch_nautilus_worker', lambda *a: (proc, 'fake.log'))
+    async def fail(*args):
+        raise RuntimeError('identity persistence failed')
+    monkeypatch.setattr(GeneratorStorage, 'record_batch_launch_identity', fail)
+    with TestClient(create_lab_app(), raise_server_exceptions=False) as client:
+        monkeypatch.setattr(routes._engine.combinator, 'generate_auto', lambda *a: [{'name': 'test'}])
+        response = client.post(endpoint, json=body)
+        assert response.status_code == 500
+        assert routes._current_process is proc
+        assert routes._current_run_id is not None
+        assert client.post('/api/generator/run', json={}).status_code == 409
+        assert 'identity persistence failed' in caplog.text
 
 
 def test_pending_batch_does_not_report_running(monkeypatch, tmp_path):

@@ -25,6 +25,7 @@ import time
 import threading
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from backend.utils.logger import get_logger
@@ -36,6 +37,33 @@ if TYPE_CHECKING:
     from backend.storage.database import Database
 
 logger = get_logger(__name__)
+
+
+def process_creation_time(pid: int) -> int | None:
+    """Return the OS process creation identity, or None if unavailable."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+                if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                    return None
+                return (created.dwHighDateTime << 32) | created.dwLowDateTime
+            finally:
+                kernel.CloseHandle(handle)
+        data = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
+        return int(data[data.rfind(')') + 2:].split()[19])
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
 
 
 def production_yaml_stem(strategy_name: str) -> str:
@@ -693,6 +721,19 @@ class GeneratorStorage:
         ) as cur:
             row = await cur.fetchone()
         return dict(zip(('worker_pid', 'worker_created', 'worker_heartbeat_at'), row)) if row else None
+
+    async def record_batch_launch_identity(self, run_id: str, pid: int, created: int | None) -> None:
+        """Publish launcher telemetry without overwriting the worker's identity."""
+        conn = self._db._conn
+        assert conn is not None
+        cur = await conn.execute('UPDATE generator_runs SET worker_pid=?, worker_created=? WHERE run_id=? AND worker_pid IS NULL', (pid, created, run_id))
+        await conn.commit()
+        if cur.rowcount == 0:
+            current = await self.get_batch_worker_liveness(run_id)
+            if current is None:
+                raise ValueError('batch run missing after spawn')
+            if (current['worker_pid'], current['worker_created']) != (pid, created):
+                logger.warning('Batch identity disagreement for %s: launcher=%s/%s worker=%s/%s', run_id, pid, created, current['worker_pid'], current['worker_created'])
 
     async def record_worker_launch(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
@@ -3934,7 +3975,7 @@ class GeneratorStorage:
         assert conn is not None
         async with conn.execute("""SELECT run_id FROM generator_runs
             WHERE run_type IN ('manual', 'auto') AND (status IN ('in_progress', 'running', 'paused')
-              OR (status='pending' AND worker_pid IS NOT NULL AND worker_created IS NOT NULL))
+              OR (status='pending' AND worker_pid IS NOT NULL))
             ORDER BY created_at, run_id""") as cur:
             rows = await cur.fetchall()
         return [detail for row in rows if (detail := await self.get_run_detail(row[0])) is not None]
@@ -3959,7 +4000,7 @@ class GeneratorStorage:
             """SELECT run_id FROM generator_runs
                WHERE run_type IN ('manual', 'auto')
                  AND (status IN ('in_progress', 'running', 'paused')
-                   OR (status='pending' AND worker_pid IS NOT NULL AND worker_created IS NOT NULL))
+                   OR (status='pending' AND worker_pid IS NOT NULL))
                ORDER BY created_at, run_id LIMIT 1"""
         ) as cur:
             row = await cur.fetchone()

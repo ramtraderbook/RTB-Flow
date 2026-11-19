@@ -58,31 +58,7 @@ def _open_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def _process_creation_time(pid: int) -> int | None:
-    """Return the OS process creation identity, or None if unavailable."""
-    try:
-        if os.name == 'nt':
-            import ctypes
-            from ctypes import wintypes
-            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel.OpenProcess.restype = wintypes.HANDLE
-            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-            handle = kernel.OpenProcess(0x1000, False, pid)
-            if not handle:
-                return None
-            try:
-                created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
-                if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_time), ctypes.byref(user_time)):
-                    return None
-                return (created.dwHighDateTime << 32) | created.dwLowDateTime
-            finally:
-                kernel.CloseHandle(handle)
-        data = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
-        return int(data[data.rfind(')') + 2:].split()[19])
-    except (OSError, ValueError, IndexError, AttributeError):
-        return None
+from backend.generator.storage import process_creation_time as _process_creation_time
 
 
 def _heartbeat_now() -> str:
@@ -97,9 +73,15 @@ class _BatchHeartbeat:
         self.thread = None
 
     def start_identity(self) -> None:
+        pid = os.getpid()
+        created = _process_creation_time(pid)
         with sqlite3.connect(self.db_path, timeout=10) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            previous = conn.execute('SELECT worker_pid, worker_created FROM generator_runs WHERE run_id=?', (self.run_id,)).fetchone()
+            if previous and previous[0] is not None and previous != (pid, created):
+                logger.warning('Batch identity disagreement for %s: launcher=%s/%s worker=%s/%s', self.run_id, *previous, pid, created)
             conn.execute('UPDATE generator_runs SET worker_pid=?, worker_created=?, worker_heartbeat_at=? WHERE run_id=?',
-                         (os.getpid(), _process_creation_time(os.getpid()), _heartbeat_now(), self.run_id))
+                         (pid, created, _heartbeat_now(), self.run_id))
 
     def beat(self) -> None:
         with sqlite3.connect(self.db_path, timeout=10) as conn:

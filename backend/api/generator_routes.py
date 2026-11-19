@@ -190,6 +190,15 @@ def resolve_generator_db_path() -> str:
     return str(Path(os.environ.get("RTB_DB_PATH") or default).resolve())
 
 
+async def _record_batch_launch(storage, run_id: str, proc: subprocess.Popen) -> None:
+    from backend.generator.storage import process_creation_time
+    try:
+        await storage.record_batch_launch_identity(run_id, proc.pid, process_creation_time(proc.pid))
+    except Exception:
+        logger.exception('Batch identity persistence failed for %s PID=%s; local admission remains blocked', run_id, proc.pid)
+        raise
+
+
 async def wait_for_generator_worker(proc: subprocess.Popen) -> int:
     """Wait without leaving a blocking executor thread behind on cancellation."""
     while (returncode := proc.poll()) is None:
@@ -1463,6 +1472,7 @@ async def _start_run_locked(body: RunBody) -> dict:
             logger.exception("No se pudo marcar run %s como 'error' tras fallo de launch", run_id)
         raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_process = n_proc
+    await _record_batch_launch(storage, run_id, n_proc)
 
     async def _watch_auto_nautilus() -> None:
         global _current_run_id, _current_task, _current_process
@@ -1652,6 +1662,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
         raise HTTPException(status_code=500, detail=f"Error interno al lanzar worker: {exc}")
     _current_run_id = run_id
     _current_process = n_proc
+    await _record_batch_launch(storage, run_id, n_proc)
 
     async def _watch_nautilus_subprocess() -> None:
         global _current_run_id, _current_task, _current_process

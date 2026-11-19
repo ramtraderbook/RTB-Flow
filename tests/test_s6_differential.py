@@ -48,6 +48,9 @@ async def test_shared_consumers(classic, launches, tmp_path, monkeypatch):
         contract["starts"].append([endpoint, response.status_code, data])
         if gen._current_task is not None:
             await gen._current_task
+        # The synthetic process does not perform the real worker's terminal write.
+        await storage._db._conn.execute("UPDATE generator_runs SET status='completed' WHERE run_id=?", (response.json()['run_id'],))
+        await storage._db._conn.commit()
     deleted = await client.delete("runs/llm_probe")
     missing = await client.delete("llm/runs/llm_probe")
     assert deleted.status_code == 200
