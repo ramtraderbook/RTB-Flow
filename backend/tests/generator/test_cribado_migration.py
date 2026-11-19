@@ -332,6 +332,36 @@ required_conditions:
         assert result == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome,layer', [
+    ('fail_validate', 'config'), ('fail_validate', 'archetype'), ('fail_validate', 'fire_rate'),
+    ('fail_validate', 'schema'), ('fail_validate', 'semantic'), ('fail_validate', 'critic'),
+    ('fail_parse', 'parse'), ('fail_provider', 'provider'), ('skipped', None),
+])
+async def test_rejected_llm_iteration_cannot_be_saved(tmp_path, outcome, layer):
+    storage, conn = await _make_test_storage_with_strategies()
+    await conn.execute("INSERT INTO generator_runs (run_id, status, mode, config_json, created_at) VALUES ('llm_test', 'completed', 'llm', '{}', '2026-01-01')")
+    strategy_id = await storage.save_llm_iteration('llm_test', 1, '', 'name: rejected\n', {'outcome': outcome}, {'strategy_name': 'rejected'})
+    await conn.execute("UPDATE llm_iterations SET rejection_layer=? WHERE run_id='llm_test'", (layer,))
+    await conn.commit()
+    dest = tmp_path / 'strategies'
+    dest.mkdir()
+    (dest / 'rejected.yaml').write_text('original', encoding='utf-8')
+    class Engine:
+        strategies_dir = str(dest)
+    app = FastAPI()
+    app.include_router(router)
+    set_generator_components(Engine(), storage, None)
+    try:
+        response = TestClient(app).post(f'/api/generator/strategies/{strategy_id}/save')
+        assert response.status_code == 422
+        assert 'rechazad' in str(response.json()['detail']).lower()
+        assert (dest / 'rejected.yaml').read_text(encoding='utf-8') == 'original'
+    finally:
+        await conn.close()
+        set_generator_components(None, None, None)
+
+
 # ── Change 3: SCREENING production-save gate ─────────────────────────────────
 # Uses inline async DB setup (matching the existing test_storage_trades.py pattern).
 

@@ -446,7 +446,22 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     })
     if (isTerminal) {
       try { localStorage.removeItem(LS_KEY) } catch (_) { /* ignore */ }
-      if (runType === 'llm') {
+      if (runType === 'milestone') {
+        const runId = data.run_id
+        void (async () => {
+          try {
+            const res = await fetch(`${API}${LLM_MILESTONE_ENDPOINT}/${runId}`)
+            if (!res.ok) throw new Error(`HTTP ${res.status}`)
+            const milestone = await res.json()
+            if (get().runId !== runId || get().runType !== 'milestone') return
+            const rows = projectMilestoneResults(milestone.shortlist || [])
+            set({ results: rows, allResults: rows, llmTopResults: rows, selectedRunId: runId })
+          } catch (err: any) {
+            if (get().runId === runId && get().runType === 'milestone') set({ error: `No se pudo cargar el milestone: ${err.message}` })
+          }
+        })()
+        get().loadHistory()
+      } else if (runType === 'llm') {
         get().loadLLMIterations(data.run_id)
         get().loadLLMTop(data.run_id)
         get().loadLLMHistory()
@@ -508,7 +523,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   stopRun: async () => {
     const { runId, runType } = get()
     if (!runId) return
-    if (runType === 'llm') {
+    if (runType === 'llm' || runType === 'milestone') {
       await get().stopLLMRun(runId)
       return
     }

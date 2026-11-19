@@ -2341,6 +2341,18 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         )
 
     if row is not None:
+        # Historical rejected drafts were stamped LEGACY before their iteration
+        # outcome was recorded. Check that outcome before any LEGACY exemption.
+        iteration = row.get("iteration_number")
+        if iteration is not None:
+            try:
+                iterations = await storage.get_run_iterations(row["run_id"])
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"No se pudo verificar la iteración LLM: {exc}")
+            # Outcomes that never reached Cribado: parse, validation, provider error or dry run.
+            pre_screening = {"fail_parse", "fail_validate", "fail_provider", "skipped"}
+            if any(item.get("iteration") == iteration and item.get("outcome") in pre_screening for item in iterations):
+                raise HTTPException(status_code=422, detail="La estrategia fue rechazada antes de Cribado y no puede guardarse en producción.")
         # REPLAY APPROVAL BLOCK: a fresh Replay whose metrics failed the
         # operator's own filters must not be saved as an approved strategy.
         # Rows without the key (everything stored before replay approval

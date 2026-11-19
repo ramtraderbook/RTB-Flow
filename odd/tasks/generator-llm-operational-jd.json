@@ -1,0 +1,158 @@
+{
+ "target": {
+  "tree": "e19ffc4fc4109ec187b4a3bed559493cd443eff4",
+  "commit": "ccc2f1236f96847bcd7aa8b7d5733bf9a99f61d7",
+  "scope": [
+   "a5b51f27",
+   "4304e6f4..ccc2f123"
+  ]
+ },
+ "judges": {
+  "A": "mwnsnk7w-6-bjkv",
+  "B": "mwnsnk7z-7-6g42"
+ },
+ "rows_sha256": "1d6601dd417bbd37347f474f1fde6d0616241a1b8b161fa559bb3832fcd2287d",
+ "rows": [
+  {
+   "id": "JD-A-001",
+   "lens": "judgment-day",
+   "location": "backend/generator/llm_designer/iterator.py:422",
+   "severity": "CRITICAL",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Rejecting a disabled draft also creates a production-saveable strategy. `_persist_iteration` calls `save_llm_iteration` without backtest metrics, so storage inserts the YAML into `generator_strategies` with `result_class='LEGACY'`. `_persist_rejected` replaces only the iteration row. The save endpoint exempts explicit LEGACY rows from the fresh-Replay gate, so a rejected draft can overwrite a same-named production YAML without ever reaching Cribado or Replay."
+  },
+  {
+   "id": "JD-A-002",
+   "lens": "judgment-day",
+   "location": "backend/generator/llm_designer/iterator.py:1903",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "The repair-path check runs only after semantic validation succeeds; a repaired enabled:false that still violates RA01 can buy another model call or return an archetype rejection first; the next iteration does not get the enabled feedback; the test mocks the retry loop."
+  },
+  {
+   "id": "JD-A-003",
+   "lens": "judgment-day",
+   "location": "backend/generator/llm_designer/iterator.py:1744",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "A disabled structured draft returns before `_bind_embedded_card`, so its paid iteration has no bound card/fingerprint and the quality dashboard undercounts planned attempts and diversity."
+  },
+  {
+   "id": "JD-A-004",
+   "lens": "judgment-day",
+   "location": "frontend/src/hooks/useGenerator.ts:429",
+   "severity": "CRITICAL",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Preserving `runType='milestone'` does not preserve milestone result semantics. On a terminal event, `syncProgress` sends that type to the generic `loadRun` branch. It displays strategies from `/runs/{id}/strategies`, ordered by Cribado `fitness_score`, instead of the authoritative ranked milestone shortlist. Those rows have no shortlist rank, so the table keeps their financial order; a just-finished run can show different candidates or ordering from the same run opened in history."
+  },
+  {
+   "id": "JD-A-005",
+   "lens": "judgment-day",
+   "location": "frontend/src/hooks/useGenerator.ts:429",
+   "severity": "CRITICAL",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "With milestone identity retained, DETENER calls the generic `/stop` endpoint because `stopRun` recognizes only `runType === 'llm'` as an LLM worker. The generic endpoint terminates the subprocess immediately; the dedicated LLM stop endpoint requests a cooperative stop. Stopping during a paid iteration can kill the worker before it records the response cost and final status, despite the UI saying it will wait for the current strategy."
+  },
+  {
+   "id": "JD-A-006",
+   "lens": "judgment-day",
+   "location": "frontend/src/hooks/useGenerator.ts:426",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Guard trusts last client status; after a socket disconnect before A's terminal event, progress for a later run B is discarded until rehydration."
+  },
+  {
+   "id": "JD-A-007",
+   "lens": "judgment-day",
+   "location": "frontend/src/hooks/useGenerator.ts:642",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "`loadStatus` adopts backendRunId even when active:false without checking a launch completed meanwhile; a delayed mount-time response can overwrite the newly launched run."
+  },
+  {
+   "id": "JD-A-008",
+   "lens": "judgment-day",
+   "location": "backend/llm/catalog.yaml:97",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Changing the Zen catalog default changes historical resumes persisted with model=null: they continue on Flash."
+  },
+  {
+   "id": "JD-A-009",
+   "lens": "judgment-day",
+   "location": "backend/llm/catalog.yaml:415",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Flash Free cost 0.0 is persisted as None, counted as cost_unknown_attempts in the quality report."
+  },
+  {
+   "id": "JD-B-001",
+   "lens": "judgment-day",
+   "location": "backend/generator/llm_designer/iterator.py:419",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "inferential",
+   "evidence_claim": "Feedback does not name the top-level field; the prompt demands nested trailing enabled:false, so the model may flip trailing."
+  },
+  {
+   "id": "JD-B-002",
+   "lens": "judgment-day",
+   "location": "tests/test_llm_enabled_validation.py:52",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Repair-path call site untested (semantic retry mocked); no embedded/milestone coverage."
+  },
+  {
+   "id": "JD-B-003",
+   "lens": "judgment-day",
+   "location": "backend/generator/llm_designer/iterator.py:416",
+   "severity": "SUGGESTION",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Identity check `is not False` lets null/0/'' reach Cribado which rejects on truthiness."
+  },
+  {
+   "id": "JD-B-004",
+   "lens": "judgment-day",
+   "location": "frontend/src/utils/rejectionReason.ts:8",
+   "severity": "SUGGESTION",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "New layer 'config' not in LAYER_LABELS / docstrings / quality_report _AFTER_SEMANTIC_LAYERS."
+  },
+  {
+   "id": "JD-B-005",
+   "lens": "judgment-day",
+   "location": "frontend/src/hooks/useGenerator.ts:426",
+   "severity": "WARNING",
+   "status_at_freeze": "open",
+   "evidence_class": "inferential",
+   "evidence_claim": "If the classic terminal WS event is lost the panel stays generating and now ignores later runs' progress until reload."
+  },
+  {
+   "id": "JD-B-006",
+   "lens": "judgment-day",
+   "location": "backend/llm/catalog.yaml:449",
+   "severity": "SUGGESTION",
+   "status_at_freeze": "open",
+   "evidence_class": "deterministic",
+   "evidence_claim": "Stale default claims remain in catalog notes, docs/LLM_GENERATOR.md:788 and useGenerator.ts:139 comment."
+  }
+ ],
+ "severe": [
+  "JD-A-001",
+  "JD-A-004",
+  "JD-A-005"
+ ],
+ "severe_rows_sha256": "11ba4d680e8e40d26b8b91901f6a398467b6506ac88162394d01d88266261bb8"
+}
