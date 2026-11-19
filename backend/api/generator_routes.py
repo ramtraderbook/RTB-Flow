@@ -343,7 +343,7 @@ def _fresh_batch_heartbeat(row: dict) -> bool:
 
 
 def _expired_unidentified_batch_lease(row: dict) -> bool:
-    if row.get('worker_pid') is not None or not row.get('launch_nonce'):
+    if row.get('status') != 'pending' or row.get('worker_pid') is not None or row.get('worker_heartbeat_at') is not None or not row.get('launch_nonce'):
         return False
     try:
         started = datetime.fromisoformat(row.get('launch_started_at') or '')
@@ -1058,7 +1058,7 @@ def _resolve_llm_logs_root() -> str:
 
 
 def _launch_nautilus_worker(
-    venv_python: str, run_id: str, db_path: str
+    venv_python: str, run_id: str, db_path: str, launch_nonce: str
 ) -> tuple[subprocess.Popen, str]:
     """Spawn nautilus_batch_worker subprocess, return (proc, log_path).
 
@@ -1067,6 +1067,7 @@ def _launch_nautilus_worker(
     cmd = [
         venv_python, "-m", "backend_nautilus.generator.nautilus_batch_worker",
         run_id, "--db-path", db_path, "--cache-dir", str(_nautilus_cache_dir()),
+        "--launch-nonce", launch_nonce,
     ]
     logs_dir = _resolve_llm_logs_root()
     os.makedirs(logs_dir, exist_ok=True)
@@ -1325,7 +1326,7 @@ async def _start_run_locked(body: RunBody) -> dict:
 
     # Generar run_id anticipado (el engine lo genera internamente también, se sobreescribe)
     import time
-    anticipated_run_id = f"gen_{int(time.time())}"
+    anticipated_run_id = f"gen_{time.time_ns()}"
     _current_run_id = anticipated_run_id
 
     # Calcular total de estrategias para info inmediata
@@ -1460,8 +1461,9 @@ async def _start_run_locked(body: RunBody) -> dict:
 
     db_path = storage._db._path
     try:
-        await storage.record_batch_launch_lease(run_id, uuid.uuid4().hex)
-        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+        launch_nonce = uuid.uuid4().hex
+        await storage.record_batch_launch_lease(run_id, launch_nonce)
+        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path, launch_nonce)
     except HTTPException as exc:
         # Phantom-run guard: a raise here must not leave _current_run_id
         # permanently set (every future POST /run would 409 forever with no
@@ -1575,7 +1577,7 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
 
     # Generar run_id anticipado
     import time
-    run_id = f"gen_manual_{int(time.time())}"
+    run_id = f"gen_manual_{time.time_ns()}"
 
     # Construir GeneratorConfig (solo para extraer campos del combinator/backtest)
     config = _manual_body_to_generator_config(body)
@@ -1664,8 +1666,9 @@ async def _run_manual_locked(body: RunManualBody) -> dict:
     # in-memory state to clear here, but the DB row still needs to be closed
     # as 'error' or it survives forever as a phantom 'pending' run.
     try:
-        await storage.record_batch_launch_lease(run_id, uuid.uuid4().hex)
-        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path)
+        launch_nonce = uuid.uuid4().hex
+        await storage.record_batch_launch_lease(run_id, launch_nonce)
+        n_proc, n_log_path = _launch_nautilus_worker(venv_python, run_id, db_path, launch_nonce)
     except HTTPException as exc:
         logger.error("Error lanzando Nautilus manual worker para run %s: %s", run_id, exc.detail)
         try:
@@ -1781,11 +1784,12 @@ async def stop_run(body: StopBody) -> dict:
             if not await storage.interrupt_batch_if_unchanged(run_row):
                 raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
             return {"status": "already_terminal", "run_id": run_id, "db_status": "interrupted", "worker_exit_verified": True}
-        if _fresh_batch_heartbeat(run_row) or run_row.get('launch_nonce') or probe != 'legacy':
+        if any(run_row.get(key) is not None for key in ('worker_pid', 'worker_created', 'worker_heartbeat_at', 'launch_nonce', 'launch_started_at')) or probe != 'legacy':
             raise HTTPException(status_code=409, detail='liveness known but identity unverifiable; wait for exit or lease expiry')
         if not body.force:
             raise HTTPException(status_code=409, detail='Worker liveness is unknown; use force=true to clear explicitly.')
-        await storage.mark_run_stopped(run_id)
+        if not await storage.force_stop_legacy_batch(run_id):
+            raise HTTPException(status_code=409, detail='Worker state changed; retry after reconciliation.')
         return {"status": "stop_requested", "run_id": run_id, "worker_exit_verified": False}
 
     # Señalizar vía DB (para el worker subprocess — funciona aunque backend se reinició)

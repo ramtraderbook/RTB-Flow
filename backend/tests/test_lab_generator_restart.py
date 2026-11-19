@@ -346,6 +346,73 @@ def test_pending_launch_lease_recovery(monkeypatch, tmp_path, age, expected):
             assert conn.execute("SELECT status FROM generator_runs WHERE run_id='leased'").fetchone()[0] == ('pending' if age == 0 else 'interrupted')
 
 
+def test_expired_launch_fences_delayed_worker(monkeypatch, tmp_path):
+    from backend.api import generator_routes as routes
+    from backend.generator.storage import GeneratorStorage
+    from backend.lab_app import create_lab_app
+    from backend_nautilus.generator import nautilus_batch_worker as worker
+    path = tmp_path / 'shared.db'
+
+    async def initialize():
+        db = Database(str(path))
+        await db.connect()
+        await GeneratorStorage(db).initialize()
+        await db.close()
+    asyncio.run(initialize())
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('RTB_DB_PATH', str(path))
+    monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'fake')
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *a, **kw: None)
+    monkeypatch.setattr(routes, '_partition_screenable_strategies', lambda strategies, catalog: (strategies, 0, [], 0))
+    class PausedWorker:
+        pid = os.getpid()
+        def poll(self):
+            return None
+    monkeypatch.setattr(routes, '_launch_nautilus_worker', lambda *a: (PausedWorker(), 'fake.log'))
+    async def fail(*args):
+        raise RuntimeError('identity failure')
+    monkeypatch.setattr(GeneratorStorage, 'record_batch_launch_identity', fail)
+    with TestClient(create_lab_app()) as client:
+        monkeypatch.setattr(routes._engine.combinator, 'generate_auto', lambda *a: [{'name': 'test'}])
+        response = client.post('/api/generator/run', json={})
+        assert response.status_code == 200
+        run_id = response.json()['run_id']
+    with sqlite3.connect(path) as conn:
+        before = conn.execute('SELECT status, launch_nonce, worker_pid FROM generator_runs WHERE run_id=?', (run_id,)).fetchone()
+    with TestClient(create_lab_app()) as client:
+        assert client.post('/api/generator/run', json={}).status_code == 409
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT status, launch_nonce, worker_pid FROM generator_runs WHERE run_id=?', (run_id,)).fetchone() == before
+        conn.execute('UPDATE generator_runs SET launch_started_at=? WHERE run_id=?', ((datetime.now(timezone.utc) - timedelta(seconds=121)).isoformat(), run_id))
+    with TestClient(create_lab_app()) as client:
+        monkeypatch.setattr(routes._engine.combinator, 'generate_auto', lambda *a: [{'name': 'test'}])
+        assert client.post('/api/generator/run', json={}).status_code == 200
+        with pytest.raises(SystemExit):
+            worker._run(run_id, str(path), '', launch_nonce=before[1])
+        with sqlite3.connect(path) as conn:
+            assert conn.execute('SELECT status FROM generator_runs WHERE run_id=?', (run_id,)).fetchone() == ('interrupted',)
+            assert conn.execute("SELECT COUNT(*) FROM generator_runs WHERE status IN ('pending','in_progress','running')").fetchone() == (1,)
+
+
+def test_force_refuses_incomplete_worker_identity(monkeypatch, tmp_path):
+    from backend.api import generator_routes as routes
+    path, app = _recovered_app(monkeypatch, tmp_path, heartbeat='2020-01-01T00:00:00+00:00', probe='unknown')
+    with sqlite3.connect(path) as conn:
+        conn.execute('UPDATE generator_runs SET worker_pid=?, worker_created=NULL', (os.getpid(),))
+        before = conn.execute('SELECT status, worker_pid, worker_created, worker_heartbeat_at, launch_nonce FROM generator_runs').fetchone()
+    signals = []
+    monkeypatch.setattr(routes, '_terminate_recovered_batch', lambda *args: signals.append(args))
+    with TestClient(app) as client:
+        assert client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered'}).status_code == 409
+        assert client.post('/api/generator/stop', json={'run_id': 'gen_manual_recovered', 'force': True}).status_code == 409
+        assert client.post('/api/generator/run', json={}).status_code == 409
+        assert client.delete('/api/generator/runs/gen_manual_recovered').status_code == 409
+        assert client.delete('/api/generator/llm/runs/gen_manual_recovered').status_code == 409
+        assert not signals
+        with sqlite3.connect(path) as conn:
+            assert conn.execute('SELECT status, worker_pid, worker_created, worker_heartbeat_at, launch_nonce FROM generator_runs').fetchone() == before
+
+
 def test_pending_batch_does_not_report_running(monkeypatch, tmp_path):
     path = tmp_path / 'shared.db'
 

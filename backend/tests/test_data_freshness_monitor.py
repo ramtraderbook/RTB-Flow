@@ -53,6 +53,42 @@ def test_running_recorder_stall_alert_and_progress_recovery(monkeypatch):
     assert messages == ['ALERT: recorder_stalled', 'RECOVERY: recorder_stalled']
 
 
+def test_recorder_restart_and_counter_reset_do_not_alert(monkeypatch):
+    good = {'healthy': True, 'aggtrade_age_ms': 1, 'websocket': {'connected': True}}
+    sessions = iter([
+        {'running': True, 'current_session_diffs': 100},
+        {'running': False}, {'running': False},
+        {'running': True, 'current_session_diffs': 1},
+        {'running': True, 'current_session_diffs': 2},
+        None, None,
+        {'running': True, 'current_session_diffs': 1},
+        {'running': True, 'current_session_diffs': 2},
+        {'running': True, 'current_session_diffs': 1},
+        {'running': True, 'current_session_diffs': 2},
+    ])
+    messages = []
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:abc')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(monitor.sys, 'argv', ['monitor', '--expect-l2-recorder', '--failures', '3'])
+    monkeypatch.setattr(monitor, 'read_json', lambda url, timeout: good if 'hot-path' in url else next(sessions))
+    monkeypatch.setattr(monitor, 'telegram', lambda token, chat, msg, timeout: messages.append(msg) or True)
+    ticks = iter(range(11))
+    def sleep(_):
+        if next(ticks) == 10:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(monitor.time, 'sleep', sleep)
+    assert monitor.main() == 0
+    assert messages == []
+
+
+def test_counter_decrease_is_new_baseline():
+    progress = monitor.RecorderProgress()
+    assert progress.observe({'current_session_diffs': 100}) == 'ok'
+    assert progress.observe({'current_session_diffs': 1}) == 'ok'
+    assert progress.observe({'current_session_diffs': 1}) == 'recorder_stalled'
+    assert progress.observe({'current_session_diffs': 2}) == 'ok'
+
+
 def test_http_failure_and_telegram_redaction(monkeypatch, capsys):
     class Broken:
         def open(self, request, timeout):

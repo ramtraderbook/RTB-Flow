@@ -757,6 +757,17 @@ class GeneratorStorage:
             if (current['worker_pid'], current['worker_created']) != (pid, created):
                 logger.warning('Batch identity disagreement for %s: launcher=%s/%s worker=%s/%s', run_id, pid, created, current['worker_pid'], current['worker_created'])
 
+    async def force_stop_legacy_batch(self, run_id: str) -> bool:
+        """Clear only an active batch with no worker or launch telemetry."""
+        conn = self._db._conn
+        now = batch_heartbeat_now()
+        cur = await conn.execute("""UPDATE generator_runs SET status='stopped', completed_at=?, updated_at=?
+            WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
+              AND worker_pid IS NULL AND worker_created IS NULL AND worker_heartbeat_at IS NULL
+              AND launch_nonce IS NULL AND launch_started_at IS NULL""", (now, now, run_id))
+        await conn.commit()
+        return cur.rowcount == 1
+
     async def record_worker_launch(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET worker_nonce=?, worker_handshake=0 WHERE run_id=? AND status='in_progress'", (nonce, run_id))
@@ -4027,8 +4038,8 @@ class GeneratorStorage:
         cur = await conn.execute("""UPDATE generator_runs SET status='interrupted', completed_at=?, updated_at=?
             WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
               AND worker_pid IS ? AND worker_created IS ? AND worker_heartbeat_at IS ?
-              AND launch_nonce IS ? AND launch_started_at IS ?""",
-            (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created'), row.get('worker_heartbeat_at'), row.get('launch_nonce'), row.get('launch_started_at')))
+              AND launch_nonce IS ? AND launch_started_at IS ? AND status IS ?""",
+            (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created'), row.get('worker_heartbeat_at'), row.get('launch_nonce'), row.get('launch_started_at'), row.get('status')))
         await conn.commit()
         return cur.rowcount == 1
 
@@ -4060,7 +4071,7 @@ class GeneratorStorage:
             UPDATE generator_runs
                SET status = 'stopped', completed_at = ?, updated_at = ?
              WHERE run_id = ?
-               AND status NOT IN ('completed', 'stopped', 'error', 'failed')
+               AND status NOT IN ('completed', 'stopped', 'error', 'failed', 'interrupted')
             """,
             (now_iso, now_iso, run_id),
         )

@@ -44,11 +44,11 @@ def test_heartbeat_does_not_change_worker_results(monkeypatch, tmp_path):
     for name in ('with', 'without'):
         path = tmp_path / (name + '.db')
         with sqlite3.connect(path) as conn:
-            conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT)')
-            conn.execute("INSERT INTO generator_runs (run_id, status, config_json) VALUES ('run', 'pending', ?)", (config,))
+            conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT, launch_nonce TEXT)')
+            conn.execute("INSERT INTO generator_runs (run_id, status, config_json, launch_nonce) VALUES ('run', 'pending', ?, 'nonce')", (config,))
         if name == 'without':
             monkeypatch.setattr(worker, '_BatchHeartbeat', lambda *args: _NoHeartbeat())
-        worker._run('run', str(path), '')
+        worker._run('run', str(path), '', 'nonce')
     assert captured[0] == captured[1]
 
 

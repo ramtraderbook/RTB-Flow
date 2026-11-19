@@ -50,10 +50,11 @@ class RecorderProgress:
     def observe(self, recorder):
         counter = recorder.get('current_session_diffs') if isinstance(recorder, dict) else None
         if isinstance(counter, bool) or not isinstance(counter, int) or counter < 0:
+            self.previous = None
             return 'recorder_unknown'
         previous = self.previous
         self.previous = counter
-        if previous is not None and counter <= previous:
+        if previous is not None and counter == previous:
             return 'recorder_stalled'
         return 'ok'
 
@@ -149,6 +150,8 @@ def main():
                 recorder_result = progress.observe(recorder)
                 if result == 'ok':
                     result = recorder_result
+            elif args.expect_l2_recorder:
+                progress.previous = None
             state.observe(result)
             time.sleep(args.interval)
     except KeyboardInterrupt:

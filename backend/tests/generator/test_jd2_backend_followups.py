@@ -28,7 +28,7 @@ def test_worker_receives_resolved_cache_path(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))
     popen = MagicMock()
     monkeypatch.setattr(routes.subprocess, 'Popen', popen)
-    routes._launch_nautilus_worker('python', 'run', 'db')
+    routes._launch_nautilus_worker('python', 'run', 'db', 'nonce')
     cmd = popen.call_args.args[0]
     assert cmd[cmd.index('--cache-dir') + 1] == 'custom_cache'
 

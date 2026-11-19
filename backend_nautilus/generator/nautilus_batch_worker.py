@@ -8,7 +8,7 @@ the DB unchanged — JD-A-005 — so a ranking consumer can exclude them), and e
 
 Invocation (from generator_routes.py):
     {NAUTILUS_VENV_PATH} -m backend_nautilus.generator.nautilus_batch_worker \\
-        <run_id> --db-path PATH [--cache-dir PATH]
+        <run_id> --db-path PATH --launch-nonce NONCE [--cache-dir PATH]
 
 FIDELITY GUARANTEE
     Missing or stale cache → error marked in DB with 'NAUTILUS_CACHE_MISSING:' prefix,
@@ -595,7 +595,7 @@ def _make_skipped_fitness_result(name: str, yaml_str: str, reason: str, period_d
 # ─── Main entry ───────────────────────────────────────────────────────────────
 
 
-def _run(run_id: str, db_path: str, cache_dir: str) -> None:
+def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = None) -> None:
     """Execute the batch worker (synchronous).
 
     Callable by tests directly (no subprocess) via:
@@ -611,8 +611,22 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
     conn = _open_db(db_path)
     t0 = time.monotonic()  # wall-clock-ok: outer subprocess elapsed-time telemetry, not a decision/indicator value
     heartbeat = _BatchHeartbeat(db_path, run_id)
+    claimed = False
 
     try:
+        if not launch_nonce:
+            logger.error('Missing batch launch reservation for %s', run_id)
+            sys.exit(1)
+        now = _heartbeat_now()
+        cur = conn.execute("""UPDATE generator_runs SET status='in_progress', updated_at=?,
+            worker_pid=?, worker_created=?, worker_heartbeat_at=?
+            WHERE run_id=? AND launch_nonce=? AND status='pending'""",
+            (now, os.getpid(), _process_creation_time(os.getpid()), now, run_id, launch_nonce))
+        conn.commit()
+        if cur.rowcount != 1:
+            logger.error('Batch launch reservation unavailable for %s', run_id)
+            sys.exit(1)
+        claimed = True
         heartbeat.start()
         # ── 1. Read run config ────────────────────────────────────────────────
         row = _fetch_run_row(conn, run_id)
@@ -748,9 +762,6 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
         strategy_names = [s["name"] for s in valid_strategies]
         yaml_map = {s["name"]: s["yaml"] for s in valid_strategies}
-
-        # ── 2. Mark in_progress ───────────────────────────────────────────────
-        _mark_run_in_progress(conn, run_id)
 
         # ── 3. Import Nautilus evaluator (lazy — requires .venv-nautilus) ─────
         from backend_nautilus.backtest.nautilus_cache_parallel import (
@@ -891,10 +902,11 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         raise
     except Exception as exc:
         logger.exception("Unexpected error in NautilusBatchWorker: %s", exc)
-        try:
-            _mark_run_failed(conn, run_id, f"WORKER_ERROR: {exc}")
-        except Exception:
-            pass
+        if claimed:
+            try:
+                _mark_run_failed(conn, run_id, f"WORKER_ERROR: {exc}")
+            except Exception:
+                pass
         sys.exit(1)
     finally:
         heartbeat.stop()
@@ -920,8 +932,9 @@ def _cli() -> None:
         default="",
         help="Path to Nautilus indicator cache dir (default: auto-resolved)",
     )
+    parser.add_argument('--launch-nonce', required=True, help='Launch reservation nonce')
     args = parser.parse_args()
-    _run(args.run_id, args.db_path, args.cache_dir)
+    _run(args.run_id, args.db_path, args.cache_dir, args.launch_nonce)
 
 
 if __name__ == "__main__":
