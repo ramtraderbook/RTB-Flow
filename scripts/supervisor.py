@@ -35,6 +35,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -4375,6 +4376,7 @@ def _stamp_session_boot(state: dict) -> None:
     session-scoped. Cargar el estado (_load_state) nunca los resetea.
     Muta ``state`` in-place y lo persiste.
     """
+    state["launch_nonce"] = os.environ.pop("RTB_SUPERVISOR_LAUNCH_NONCE", None)
     state["supervisor_pid"] = os.getpid()
     state["supervisor_identity_pid"] = os.getpid()
     state["supervisor_identity_created"] = _process_creation_token(_get_process_info(os.getpid()))
@@ -5087,9 +5089,9 @@ def _say(message: str) -> None:
         stream.write(message.encode(encoding, errors="replace").decode(encoding) + "\n")
 
 
-def _report_daemon_startup(split: bool, *, spawned_pid: int, spawned_at: str,
+def _report_daemon_startup(split: bool, *, proc, nonce: str, pre_backend_pid: int | None,
                            wait_s: float, poll_s: float,
-                           sleep=time.sleep, now=time.monotonic) -> bool:
+                           sleep=time.sleep, now=time.monotonic) -> bool | None:
     """Report startup of a freshly spawned daemon without changing supervisor state.
 
     Success needs the spawned supervisor alive and enrolled, a backend it launched
@@ -5102,28 +5104,30 @@ def _report_daemon_startup(split: bool, *, spawned_pid: int, spawned_at: str,
         started = now()
         deadline = started + wait_s
         while True:
-            if _pid_liveness(spawned_pid) is False:
+            if proc.poll() is not None:
                 _say("❌ El supervisor terminó al arrancar. Revisá: "
                      "python scripts\\supervisor.py log --lines 100")
                 return False
             state = _load_state()
-            enrolled = _coerce_positive_int(state.get("supervisor_identity_pid")) == spawned_pid
-            backend_started = state.get("backend_started_at")
-            has_backend = _coerce_positive_int(state.get("backend_pid")) is not None
-            if enrolled and has_backend:
+            enrolled = state.get("launch_nonce") == nonce
+            backend_pid = _coerce_positive_int(state.get("backend_pid"))
+            if enrolled and backend_pid is not None:
                 trusted, occupant = _is_port_8000_trusted()
-                hot = _trusted_get("/health/hot-path", timeout=5) if trusted and occupant else None
+                hot = (_trusted_get("/health/hot-path", timeout=5, expected_pid=backend_pid)
+                       if trusted and occupant == backend_pid else None)
                 if isinstance(hot, dict) and hot.get("healthy") is True:
-                    fresh = isinstance(backend_started, str) and backend_started >= spawned_at
-                    if fresh:
-                        _say(f"✅ Data arrancó en {_fmt_n(int(now() - started))} s")
-                    else:
+                    if pre_backend_pid is not None and backend_pid == pre_backend_pid:
                         _say("⚠️ Data responde, pero es un backend que ya estaba corriendo "
                              "antes de este arranque (adoptado).")
                         if split:
                             _say("   Puede no estar en modo split: detenelo con "
                                  "python scripts\\supervisor.py stop y arrancá de nuevo.")
-                    cmd_status()
+                    else:
+                        _say(f"✅ Data arrancó en {_fmt_n(int(now() - started))} s")
+                    try:
+                        cmd_status()
+                    except UnicodeEncodeError:
+                        _say("Ejecutá status en una terminal UTF-8 para ver el panel.")
                     return True
             remaining = deadline - now()
             if remaining <= 0:
@@ -5133,7 +5137,7 @@ def _report_daemon_startup(split: bool, *, spawned_pid: int, spawned_at: str,
     except Exception:
         pass
     _say("Data sigue arrancando o no se pudo confirmar su estado. " + guidance)
-    return False
+    return None
 
 
 def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
@@ -5164,6 +5168,10 @@ def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
                 print("Revisá 'python scripts/supervisor.py status' o usá 'stop' / 'stop --force'.")
                 sys.exit(1)
 
+        pre_backend_pid = _coerce_positive_int(state.get("backend_pid"))
+        nonce = uuid.uuid4().hex
+        child_env = os.environ.copy()
+        child_env["RTB_SUPERVISOR_LAUNCH_NONCE"] = nonce
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "start"] + (["--split"] if split else []),
@@ -5171,6 +5179,7 @@ def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             cwd=str(ROOT_DIR),
+            env=child_env,
         )
         # C7: re-load AFTER spawn so we don't write the PRE-spawn snapshot's stale
         # heartbeat fields back over whatever the child's loop-init stamp already
@@ -5206,10 +5215,10 @@ def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
         print(f"Estado: python scripts/supervisor.py status")
         if wait and sys.stdout.isatty():
             ok = _report_daemon_startup(
-                split, spawned_pid=proc.pid, spawned_at=state["started_at"],
+                split, proc=proc, nonce=nonce, pre_backend_pid=pre_backend_pid,
                 wait_s=BACKEND_COLD_START_WAIT_S, poll_s=3,
             )
-            if not ok:
+            if ok is False:
                 sys.exit(1)
         return
 
@@ -5954,7 +5963,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "start":
-        cmd_start(daemon=getattr(args, "daemon", False), split=getattr(args, "split", False), wait=not args.no_wait)
+        cmd_start(daemon=getattr(args, "daemon", False), split=getattr(args, "split", False),
+                  **({"wait": False} if args.no_wait else {}))
     elif args.command == "status":
         cmd_status()
     elif args.command == "log":
