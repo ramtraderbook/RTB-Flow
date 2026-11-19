@@ -41,6 +41,32 @@ def test_legacy_running_worker_blocks_until_explicit_stop(monkeypatch, tmp_path,
         assert client.get('/api/generator/status').json()['status'] == 'idle'
 
 
+def test_batch_worker_migration_preserves_legacy_rows(tmp_path):
+    path = tmp_path / 'legacy.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE generator_runs (id INTEGER PRIMARY KEY, run_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, run_type TEXT, created_at TEXT)")
+        conn.execute("INSERT INTO generator_runs (run_id, status, run_type) VALUES ('legacy', 'in_progress', 'manual')")
+        conn.execute('PRAGMA user_version = 17')
+
+    async def check():
+        from backend.generator.storage import GeneratorStorage
+        db = Database(str(path))
+        await db.connect()
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        assert await storage.get_batch_worker_liveness('legacy') == {
+            'worker_pid': None, 'worker_created': None, 'worker_heartbeat_at': None,
+        }
+        assert await storage.get_batch_worker_liveness('missing') is None
+        await storage.initialize()
+        await db.close()
+
+    asyncio.run(check())
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT status FROM generator_runs WHERE run_id='legacy'").fetchone() == ('in_progress',)
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == 18
+
+
 def test_pending_batch_does_not_report_running(monkeypatch, tmp_path):
     path = tmp_path / 'shared.db'
 

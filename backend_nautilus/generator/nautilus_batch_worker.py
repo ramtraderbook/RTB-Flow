@@ -25,6 +25,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 
 import yaml
@@ -55,6 +56,75 @@ def _open_db(db_path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000;")
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _process_creation_time(pid: int) -> int | None:
+    """Return the OS process creation identity, or None if unavailable."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+                if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                    return None
+                return (created.dwHighDateTime << 32) | created.dwLowDateTime
+            finally:
+                kernel.CloseHandle(handle)
+        data = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
+        return int(data[data.rfind(')') + 2:].split()[19])
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _heartbeat_now() -> str:
+    return datetime.now(timezone.utc).isoformat()  # wall-clock telemetry only
+
+
+class _BatchHeartbeat:
+    """Independent connection and thread; never participates in evaluation."""
+    def __init__(self, db_path: str, run_id: str) -> None:
+        self.db_path, self.run_id = db_path, run_id
+        self.event = threading.Event()
+        self.thread = None
+
+    def start_identity(self) -> None:
+        with sqlite3.connect(self.db_path, timeout=10) as conn:
+            conn.execute('UPDATE generator_runs SET worker_pid=?, worker_created=?, worker_heartbeat_at=? WHERE run_id=?',
+                         (os.getpid(), _process_creation_time(os.getpid()), _heartbeat_now(), self.run_id))
+
+    def beat(self) -> None:
+        with sqlite3.connect(self.db_path, timeout=10) as conn:
+            conn.execute('UPDATE generator_runs SET worker_heartbeat_at=? WHERE run_id=?',
+                         (_heartbeat_now(), self.run_id))
+
+    def _loop(self) -> None:
+        while not self.event.wait(10):
+            try:
+                self.beat()
+            except sqlite3.Error:
+                logger.exception('Batch heartbeat failed for %s', self.run_id)
+
+    def start(self) -> None:
+        try:
+            self.start_identity()
+        except sqlite3.Error:
+            logger.exception('Batch identity write failed for %s', self.run_id)
+        self.thread = threading.Thread(target=self._loop, name='batch-heartbeat', daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.event.set()
+        if self.thread is not None:
+            self.thread.join()
 
 
 def _fetch_run_row(conn: sqlite3.Connection, run_id: str) -> dict | None:
@@ -559,8 +629,10 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
     conn = _open_db(db_path)
     t0 = time.monotonic()  # wall-clock-ok: outer subprocess elapsed-time telemetry, not a decision/indicator value
+    heartbeat = _BatchHeartbeat(db_path, run_id)
 
     try:
+        heartbeat.start()
         # ── 1. Read run config ────────────────────────────────────────────────
         row = _fetch_run_row(conn, run_id)
         if row is None:
@@ -844,6 +916,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             pass
         sys.exit(1)
     finally:
+        heartbeat.stop()
         conn.close()
 
 

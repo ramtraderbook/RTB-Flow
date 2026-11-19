@@ -55,7 +55,7 @@ def production_yaml_stem(strategy_name: str) -> str:
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 CROSS_RUN_IDENTITY_CACHE_LIMIT = 50000
 
 
@@ -449,6 +449,9 @@ class GeneratorStorage:
             current_version = 16
         if current_version < 17:
             await self._migrate_to_v17(conn)
+            current_version = 17
+        if current_version < 18:
+            await self._migrate_to_v18(conn)
 
         await conn.commit()
         logger.info(
@@ -670,6 +673,26 @@ class GeneratorStorage:
         if 'worker_handshake' not in columns:
             await conn.execute('ALTER TABLE generator_runs ADD COLUMN worker_handshake INTEGER DEFAULT 0')
         await conn.execute('PRAGMA user_version = 17')
+
+    async def _migrate_to_v18(self, conn: Any) -> None:
+        """Add nullable batch-worker identity and heartbeat telemetry."""
+        columns = await self._get_table_columns(conn, 'generator_runs')
+        for name, ddl in (('worker_pid', 'INTEGER'), ('worker_created', 'INTEGER'),
+                          ('worker_heartbeat_at', 'TEXT')):
+            if name not in columns:
+                await conn.execute(f'ALTER TABLE generator_runs ADD COLUMN {name} {ddl}')
+        await conn.execute('PRAGMA user_version = 18')
+
+    async def get_batch_worker_liveness(self, run_id: str) -> dict | None:
+        """Return persisted telemetry without inferring worker liveness."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            'SELECT worker_pid, worker_created, worker_heartbeat_at FROM generator_runs WHERE run_id = ?',
+            (run_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(zip(('worker_pid', 'worker_created', 'worker_heartbeat_at'), row)) if row else None
 
     async def record_worker_launch(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
