@@ -78,6 +78,16 @@ describe('LLM generator defaults', () => {
     expect(screen.getByText(/Depth.*Cribado/)).toBeInTheDocument()
   })
 
+  it('offers no Anthropic option in the provider fallback when the provider list is empty', () => {
+    useGeneratorStore.setState({ llmProviders: [], llmLoadingProviders: false, loadLLMProviders: vi.fn() })
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+    const values = Array.from(document.querySelectorAll('option')).map((o) => o.value)
+    expect(values).not.toContain('anthropic')
+    expect(values).toContain('opencode_zen')
+    expect(values).toContain('openai')
+  })
+
   it('never requests a dry run from the web', () => {
     expect(buildLLMRunBody(DEFAULT_CONFIG).designer.dry_run).toBe(false)
   })

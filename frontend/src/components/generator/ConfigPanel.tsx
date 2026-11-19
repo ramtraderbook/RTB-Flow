@@ -494,7 +494,7 @@ function LLMConfigSection() {
             {llmLoadingProviders && <option value="">Cargando...</option>}
             {llmProviders.length === 0 && !llmLoadingProviders && (
               <>
-                <option value="anthropic">anthropic</option>
+                <option value="opencode_zen">opencode_zen</option>
                 <option value="openai">openai</option>
               </>
             )}
