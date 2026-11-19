@@ -142,7 +142,7 @@ def main():
     run = commands.add_parser('run', description=(
         'Start or resume a linked candidate from persisted state; no implicit parameter approval. '
         'Stops at checkpoints, failures or APPROVED_FOR_PAPER; never executes paper/testnet/real. '
-        'Exit 3 means a stage run is BUSY.'))
+        'Exit 3 means a stage run is BUSY. Exit 4 means preflight blocked.'))
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'staging-root',
                    'results-root', 'examples', 'smoke-from', 'smoke-to', 'actor'):
         run.add_argument('--' + option, required=True)
@@ -155,6 +155,10 @@ def main():
         run.add_argument('--' + option, help='Existing stage evidence path; supplying it does not generate a fresh run.')
     run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Actual research trial count; no invented default.')
     run.add_argument('--dsr-min', type=_probability, help='Explicit DSR probability floor [0,1]; no financial default.')
+    preflight = commands.add_parser('preflight', description='Read-only readiness report. Exit 0 if ready, 4 if blocked; OOS coverage is deferred.')
+    for option in ('db', 'campaign-id', 'candidate-id'):
+        preflight.add_argument('--' + option, required=True)
+    preflight.add_argument('--stage', choices=('cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'))
     jobs = commands.add_parser('jobs', description='List durable stage runs.')
     jobs.add_argument('--db', required=True)
     jobs.add_argument('--candidate-id')
@@ -179,6 +183,9 @@ def main():
                 result = {'run_id': args.run_id, 'status': 'ABANDONED'}
         elif args.command == 'run':
             result = run_candidate(args)
+        elif args.command == 'preflight':
+            from backend_nautilus.campaign.preflight import run_preflight
+            result = run_preflight(args.db, args.campaign_id, args.candidate_id, stage=args.stage)
         elif args.command == 'approve-parameters':
             try:
                 result = approve_checkpoint(args.db, args.config_id, args.campaign_id,
@@ -198,7 +205,11 @@ def main():
         print(str(exc), file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-    return 3 if isinstance(result, dict) and result.get('status') == 'BUSY' else 0
+    if isinstance(result, dict) and result.get('status') == 'BUSY':
+        return 3
+    if (args.command == 'preflight' and not result['ok']) or (isinstance(result, dict) and result.get('status') == 'PREFLIGHT_BLOCKED'):
+        return 4
+    return 0
 
 
 if __name__ == '__main__':

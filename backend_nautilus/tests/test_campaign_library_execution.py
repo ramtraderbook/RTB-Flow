@@ -49,7 +49,30 @@ position_size:
     return dict(db_path=db, config_id=config, campaign_id='c', candidate_id='d',
         staging_root=tmp_path/'stage', results_root=tmp_path/'results', examples_path=examples,
         smoke_from='2024-01-01', smoke_to='2024-01-01', run_timeout_s=1,
-        cleanup_timeout_s=1, max_steps=1, now_ms=lambda: 0, actor='test')
+        cleanup_timeout_s=1, max_steps=1, now_ms=lambda: 0, actor='test',
+        preflight_providers={
+            'aggtrades_coverage_is': lambda *a: {'complete': True, 'missing_days': []},
+            'cribado_cache_coverage': lambda *a: {'uncovered_dates': [], 'build_command': 'build'},
+            'depth_routing': lambda *a: False, 'oi_window': lambda *a: False,
+            'funding_table': lambda: True,
+        })
+
+
+def test_preflight_blocks_before_stage_claim_or_spawn(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    inputs['preflight_providers']['aggtrades_coverage_is'] = lambda *a: {'complete': False, 'missing_days': ['2024-01-01']}
+    monkeypatch.setattr(execution, 'CampaignDriver', lambda *a, **kw: pytest.fail('spawn path reached'))
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED' and not result['report']['ok']
+    assert not inputs['staging_root'].exists() and not inputs['results_root'].exists()
+    with sqlite3.connect(inputs['db_path']) as db:
+        assert db.execute('SELECT count(*) FROM campaign_stage_runs').fetchone()[0] == 0
+        assert db.execute("SELECT state FROM campaign_candidates WHERE candidate_id='d'").fetchone()[0] == 'MINTED'
 
 
 def test_writable_store_is_existing_only_and_rechecked(inputs, monkeypatch):

@@ -1,0 +1,135 @@
+import hashlib
+import json
+import sqlite3
+import sys
+
+import pytest
+
+from backend_nautilus.tests.test_campaign_library_execution import inputs
+
+
+def providers(**overrides):
+    result = {
+        'aggtrades_coverage_is': lambda start, end: {'complete': True, 'missing_days': []},
+        'cribado_cache_coverage': lambda start, end: {'uncovered_dates': [], 'build_command': 'build cache'},
+        'depth_routing': lambda data: False,
+        'oi_window': lambda data: False,
+        'funding_table': lambda: True,
+    }
+    result.update(overrides)
+    return result
+
+
+@pytest.mark.parametrize('check,value,expected', [
+    ('aggtrades_coverage_is', {'complete': False, 'missing_days': ['2024-01-01']}, 'fail'),
+    ('cribado_cache_coverage', {'uncovered_dates': ['2024-01-01'], 'build_command': 'build cache'}, 'fail'),
+    ('depth_routing', True, 'fail'),
+    ('oi_window', True, 'fail'),
+    ('funding_table', False, 'fail'),
+])
+def test_check_pass_fail_unknown(inputs, check, value, expected):
+    from backend_nautilus.campaign.preflight import run_preflight
+    def run(p):
+        return run_preflight(inputs['db_path'], 'c', 'd', stage='cribado', providers=p)
+    passing = run(providers())
+    assert passing['ok']
+    assert next(i for i in passing['items'] if i['id'] == check)['status'] == 'pass'
+    failing = run(providers(**{check: lambda *args: value}))
+    item = next(i for i in failing['items'] if i['id'] == check)
+    assert item['status'] == expected
+    assert failing['ok'] == (item['severity'] == 'advisory')
+    def broken(*args):
+        raise RuntimeError('unavailable')
+    unknown = run(providers(**{check: broken}))
+    item = next(i for i in unknown['items'] if i['id'] == check)
+    assert item['status'] == 'unknown'
+    assert unknown['ok'] == (item['severity'] == 'advisory')
+
+
+def test_cache_never_creates_absent_root(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import preflight
+    monkeypatch.setattr(preflight, '_ROOT', tmp_path)
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / 'data/nautilus_indicator_cache/btcusdt_precise'
+    result = preflight._cache('2024-01-01', '2024-01-02')
+    assert result['uncovered_dates'] == ['2024-01-01', '2024-01-02']
+    assert not root.exists()
+
+
+def test_cache_coverage_matches_reference_on_seeded_data(tmp_path, monkeypatch):
+    from backend_nautilus.backtest.cache import (CacheKey, CacheStorage, check_nautilus_cache_coverage,
+        default_actor_plan_metadata, actor_plan_with_imbalance_warmup, resolve_nautilus_cache_context)
+    from backend_nautilus.campaign import preflight
+    root = tmp_path / 'data/nautilus_indicator_cache/btcusdt_precise'
+    plan = actor_plan_with_imbalance_warmup(default_actor_plan_metadata(), enabled=False, lookback_days=0)
+    context = resolve_nautilus_cache_context(symbol='btcusdt', execution_mode='compat_fixed_slippage', actor_plan=plan)
+    storage = CacheStorage(root)
+    storage.save_empty(CacheKey.from_context(context, date='2024-01-01'))
+    (root / CacheKey.from_context(context, date='2024-01-02').file_name()).write_bytes(b'corrupt')
+    reference = check_nautilus_cache_coverage('2024-01-01', '2024-01-03', cache_dir=root)
+    monkeypatch.setattr(preflight, '_ROOT', tmp_path)
+    monkeypatch.chdir(tmp_path)
+    result = preflight._cache('2024-01-01', '2024-01-03')
+    assert result == {'uncovered_dates': reference.uncovered_dates, 'build_command': reference.build_command}
+    assert result['uncovered_dates'] == ['2024-01-02', '2024-01-03']
+
+
+def test_preflight_keeps_database_bytes(inputs):
+    from backend_nautilus.campaign.preflight import run_preflight
+    path = inputs['db_path']
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    run_preflight(path, 'c', 'd', stage='cribado', providers=providers())
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_depth_strategy_uses_real_planner(inputs):
+    from backend_nautilus.campaign.preflight import _depth
+    data = b'''name: depth_test
+direction: LONG
+required_conditions:
+  - module: depth
+    indicator: dom_bid_ask_ratio
+    operator: ">"
+    value: 1
+    description: depth
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.5
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 100
+'''
+    assert _depth(data)
+
+
+def test_replay_does_not_block_on_cache_or_depth(inputs):
+    from backend_nautilus.campaign.preflight import run_preflight
+    report = run_preflight(inputs['db_path'], 'c', 'd', stage='replay',
+                           providers=providers(depth_routing=lambda data: True))
+    items = {item['id']: item for item in report['items']}
+    assert report['ok'] and items['depth_routing']['status'] == 'fail'
+    assert items['depth_routing']['severity'] == 'advisory'
+    assert items['cribado_cache_coverage']['status'] == 'deferred'
+
+
+def test_preflight_read_only_defers_oos(inputs, monkeypatch, capsys):
+    from scripts import run_campaign
+    from backend_nautilus.campaign.store import CampaignStore
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('OOS must not be revealed')
+    monkeypatch.setattr(CampaignStore, 'reveal_oos_window', forbidden)
+    with sqlite3.connect(inputs['db_path']) as db:
+        before = db.execute('SELECT count(*) FROM campaign_oos_looks').fetchone()[0]
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'preflight', '--db', str(inputs['db_path']),
+                                    '--campaign-id', 'c', '--candidate-id', 'd', '--stage', 'cribado'])
+    code = run_campaign.main()
+    output = capsys.readouterr()
+    assert code in (0, 4) and not output.err
+    report = json.loads(output.out)
+    assert code == (0 if report['ok'] else 4)
+    assert '2024-03-01' not in output.out and '2024-04-01' not in output.out
+    assert next(item for item in report['items'] if item['id'] == 'aggtrades_coverage_oos')['status'] == 'deferred'
+    with sqlite3.connect(inputs['db_path']) as db:
+        assert db.execute('SELECT count(*) FROM campaign_oos_looks').fetchone()[0] == before

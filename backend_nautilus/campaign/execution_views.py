@@ -4,6 +4,7 @@ from backend_nautilus.campaign.contracts import GATE_TARGETS, Verdict
 from backend_nautilus.campaign.errors import ReportIntegrityError
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.library_views import list_library
+from backend_nautilus.campaign.search_cost import projection
 
 
 def refuse_hidden_candidates(store):
@@ -68,6 +69,7 @@ def list_executions(store):
         result.append({'campaign_id': campaign_id, 'candidate_id': candidate_id,
                        'state': state, 'latest_gate': _gate(gates[-1]) if gates else None,
                        'latest_stage_run': _latest_stage_run(store, candidate_id),
+                       'search_cost': projection(store._conn, campaign_id),
                        'configurations': configurations.get((campaign_id, candidate_id), []),
                        'integrity_checked': False})
     return result

@@ -10,6 +10,18 @@ from backend_nautilus.tests.test_campaign_driver import _FakeJobManager, _make_d
 from backend_nautilus.tests.test_campaign_driver_stage_runs import Probe
 
 
+@pytest.mark.parametrize('ok,exit_code', [(True, 0), (False, 4)])
+def test_preflight_cli_json_and_exit(monkeypatch, capsys, ok, exit_code):
+    from backend_nautilus.campaign import preflight
+    from scripts import run_campaign
+    report = {'ok': ok, 'items': []}
+    monkeypatch.setattr(preflight, 'run_preflight', lambda *a, **kw: report)
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'preflight', '--db', 'db', '--campaign-id', 'c', '--candidate-id', 'd'])
+    assert run_campaign.main() == exit_code
+    out = capsys.readouterr()
+    assert json.loads(out.out) == report and out.err == ''
+
+
 def test_jobs_and_release_run(tmp_path, monkeypatch, capsys):
     from scripts import run_campaign
     db, store = _make_store(tmp_path)

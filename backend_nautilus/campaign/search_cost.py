@@ -1,0 +1,99 @@
+"""Conservative search-cost accounting derived from persisted gate evidence."""
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+
+from backend_nautilus.campaign.store import _open_db
+
+_DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
+    attempt_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
+    config_sha256 TEXT NOT NULL, stage_family TEXT NOT NULL, window_kind TEXT NOT NULL,
+    window_digest TEXT NOT NULL, gate_result_id INTEGER NOT NULL, outcome TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL, config_complete INTEGER NOT NULL,
+    UNIQUE(campaign_id, config_sha256, stage_family, window_digest))'''
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def _attempts(conn, campaign_id):
+    rows = conn.execute('''SELECT g.*, c.yaml_sha256, p.is_from, p.is_to
+        FROM campaign_gate_results g JOIN campaign_candidates c ON c.candidate_id=g.candidate_id AND c.campaign_id=g.campaign_id
+        JOIN campaigns p ON p.campaign_id=g.campaign_id
+        WHERE g.campaign_id=? AND g.gate_id IN ('cribado','replay')
+        AND g.verdict IN ('PASS','FAIL','INCONCLUSIVE') ORDER BY g.id''', (campaign_id,))
+    for row in rows:
+        try:
+            details = json.loads(row['details_json'])
+            data = details.get('search_cost', {})
+            if not isinstance(data, dict):
+                data = {}
+        except (ValueError, TypeError, AttributeError):
+            data = {}
+        start, end = data.get('window_from'), data.get('window_to')
+        if isinstance(start, str) and isinstance(end, str):
+            if not (row['is_from'] <= start <= end <= row['is_to']):
+                continue
+        else:
+            start = end = None
+        config = data.get('execution_config')
+        yaml_sha = data.get('yaml_sha256') or row['yaml_sha256']
+        complete = (data.get('config_complete') is True and isinstance(config, dict)
+                    and bool(config) and isinstance(yaml_sha, str) and bool(yaml_sha)
+                    and start is not None)
+        identity = {'yaml_sha256': yaml_sha, 'window_from': start, 'window_to': end}
+        if complete:
+            identity['execution_config'] = config
+        try:
+            config_hash = _digest(identity)
+        except (TypeError, ValueError):
+            complete = False
+            config_hash = _digest({'yaml_sha256': yaml_sha, 'window_from': start, 'window_to': end})
+        yield (uuid.uuid4().hex, campaign_id, row['candidate_id'], config_hash,
+               row['gate_id'], 'IS', _digest([start, end]), row['id'], row['verdict'],
+               row['produced_at_ms'], int(complete))
+
+
+def projection(conn, campaign_id):
+    """Calculate the same projection from atomic evidence without writing in read snapshots."""
+    attempts = list(_attempts(conn, campaign_id))
+    by_stage = {stage: len({a[3] for a in attempts if a[4] == stage}) for stage in ('cribado', 'replay')}
+    return {'trials': len({a[3] for a in attempts}), 'by_stage_family': by_stage}
+
+
+class SearchCostStore:
+    def __init__(self, db_path):
+        self.db_path = str(db_path)
+        conn = _open_db(self.db_path)
+        try:
+            conn.execute(_DDL)
+        finally:
+            conn.close()
+
+    def record_attempt(self, campaign_id):
+        """Idempotently materialize all eligible committed gate results."""
+        conn = _open_db(self.db_path)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            for attempt in _attempts(conn, campaign_id):
+                conn.execute('INSERT OR IGNORE INTO campaign_search_attempts VALUES (?,?,?,?,?,?,?,?,?,?,?)', attempt)
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+
+    def count_trials(self, campaign_id):
+        return self.summary(campaign_id)['trials']
+
+    def summary(self, campaign_id):
+        self.record_attempt(campaign_id)
+        conn = _open_db(self.db_path, read_only=True)
+        try:
+            return projection(conn, campaign_id)
+        finally:
+            conn.close()

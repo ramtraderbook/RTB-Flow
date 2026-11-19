@@ -31,11 +31,13 @@ from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.process_identity import SystemProcessProbe, ProbeError
+from backend_nautilus.campaign.preflight import run_preflight
 
 
 async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
                           results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
-                          cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None):
+                          cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None,
+                          preflight_providers=None):
     """Advance at most max_steps, never past the paper-approval boundary.
 
     Time is supplied by the caller; budgets apply per process, not globally.
@@ -155,6 +157,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
         semantic = load_semantic_inputs(store, campaign_id=campaign_id, path=str(examples_path),
                                         expected_yaml_sha256=actual_config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
         steps = 0
+        preflight_checked = False
         try:
             while steps < max_steps:
                 row = store.get_candidate_full(candidate_id)
@@ -211,6 +214,19 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     if outcome['status'] != 'ADVANCED':
                         return {**outcome, 'steps': steps}
                 else:
+                    spawning = {
+                        CampaignState.MINTED: ('cribado', stage_inputs.cribado_results_dir),
+                        CampaignState.CRIBADO_PASSED: ('replay', stage_inputs.replay_results_dir),
+                        CampaignState.REPLAY_PASSED: ('wfo', stage_inputs.wfo_json_path),
+                        CampaignState.WFO_PASSED: ('sensitivity', stage_inputs.robustness_json_path),
+                    }
+                    planned = spawning.get(state)
+                    if planned and planned[1] is None and not preflight_checked:
+                        report = run_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
+                                               providers=preflight_providers)
+                        preflight_checked = True
+                        if not report['ok']:
+                            return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                     staged = stage_validated_yaml(staging_root, name, data, config['version_id'])
                     read_verified_staged_yaml(staged, config['version_id'])
                     driver = CampaignDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,

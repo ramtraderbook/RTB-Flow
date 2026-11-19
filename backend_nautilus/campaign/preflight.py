@@ -1,0 +1,152 @@
+"""Read-only readiness checks; the reserved OOS window is never accessed."""
+from pathlib import Path
+
+from backend_nautilus.campaign.store import CampaignStore
+
+_ROOT = Path(__file__).resolve().parents[2]
+_STAGES = {'cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'}
+_IS_SPAWNING = {'cribado', 'replay', 'wfo', 'sensitivity'}
+_NEXT = {'MINTED': 'cribado', 'CRIBADO_PASSED': 'replay', 'REPLAY_PASSED': 'wfo',
+         'WFO_PASSED': 'sensitivity', 'SENSITIVITY_PASSED': 'scenarios',
+         'SCENARIOS_PASSED': 'latency', 'LATENCY_PASSED': 'oos',
+         'OOS_PASSED': 'approved_for_paper'}
+
+
+def _coverage(start, end):
+    from backend.backtest.data_loader import DataLoader
+    return DataLoader(str(_ROOT / 'data')).check_data_availability(start, end, 'precise')
+
+
+def _cache(start, end):
+    """Mirror cache coverage using its read methods without constructing storage."""
+    from backend.backtest.data_loader import DataLoader
+    from backend_nautilus.backtest.cache import (
+        CacheKey, CacheStorage, actor_plan_with_imbalance_warmup,
+        default_actor_plan_metadata, is_dead_day, resolve_nautilus_cache_context,
+    )
+
+    class ReadOnlyCache:
+        # Reuse the canonical reader's validation and stale/corrupt handling;
+        # never expose its constructor or write methods on this view.
+        _path_for = CacheStorage._path_for
+        _candidate_paths_for_date = CacheStorage._candidate_paths_for_date
+        _read_raw = CacheStorage._read_raw
+        _raw_key = CacheStorage._raw_key
+        _stale_fields = CacheStorage._stale_fields
+        _stale_message = CacheStorage._stale_message
+        _warn_stale = CacheStorage._warn_stale
+        _validate_snapshot_payload_structure = CacheStorage._validate_snapshot_payload_structure
+        _build_day_cache = CacheStorage._build_day_cache
+        load = CacheStorage.load
+
+    storage = ReadOnlyCache()
+    storage.cache_dir = _ROOT / 'data/nautilus_indicator_cache/btcusdt_precise'
+    plan = actor_plan_with_imbalance_warmup(default_actor_plan_metadata(), enabled=False, lookback_days=0)
+    context = resolve_nautilus_cache_context(symbol='btcusdt', execution_mode='compat_fixed_slippage', actor_plan=plan)
+    uncovered = []
+    for day in DataLoader()._date_range(start, end):
+        cached = storage.load(CacheKey.from_context(context, date=day))
+        if cached is None or is_dead_day(cached.snapshots):
+            uncovered.append(day)
+    first, final = (uncovered[0], uncovered[-1]) if uncovered else (start, end)
+    return {'uncovered_dates': uncovered,
+            'build_command': f'python scripts/build_cache_nautilus.py --from {first} --to {final}'}
+
+
+def _plan(data):
+    import yaml
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    from backend_nautilus.signals.strategy_validator import validate_and_normalize_strategy
+    from backend_nautilus.backtest.actor_planner import plan_for_strategies
+    document = yaml.safe_load(data)
+    strategy = parse_strategy_dict(document)
+    if strategy is None:
+        raise ValueError('empty strategy')
+    strategy = validate_and_normalize_strategy(strategy, document, source='preflight')
+    return plan_for_strategies([strategy], include_context=False)
+
+
+def _depth(data):
+    plan = _plan(data)
+    return bool(plan.actor_trust_tiers or any(ref.module == 'depth' for ref in plan.indicator_refs))
+
+
+def _oi(data):
+    return any(ref.key.lower().startswith('oi_') for ref in _plan(data).indicator_refs)
+
+
+def _funding():
+    return (_ROOT / 'data/btcusdt/funding_rate/funding_rates.json').is_file()
+
+
+def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, providers=None):
+    """Return deterministic JSON-ready readiness evidence, without any writes."""
+    if not isinstance(db_path_or_store, CampaignStore):
+        with CampaignStore(str(db_path_or_store), read_only=True) as store:
+            return run_preflight(store, campaign_id, candidate_id, stage=stage, providers=providers)
+    store = db_path_or_store
+    candidate = store.get_candidate(candidate_id)
+    if candidate is None or candidate['campaign_id'] != campaign_id:
+        raise ValueError('campaign candidate not found')
+    start, end = store.get_in_sample_window(campaign_id)
+    links = store._link_rows_for_candidate(candidate_id) if hasattr(store, '_link_rows_for_candidate') else [
+        row for row in store._all_link_rows() if row['candidate_id'] == candidate_id]
+    if len(links) != 1 or links[0]['campaign_id'] != campaign_id:
+        raise ValueError('campaign strategy link unavailable')
+    config = store._get_strategy_config(links[0]['config_id'])
+    if config is None:
+        raise ValueError('campaign strategy configuration unavailable')
+    version = store.get_strategy_version(config['version_id'])
+    if version is None or (candidate['yaml_sha256'] is not None and candidate['yaml_sha256'] != config['version_id']):
+        raise ValueError('campaign strategy version unavailable')
+    data = version['yaml_bytes']
+    stage = stage or _NEXT.get(candidate['state'], 'cribado')
+    if stage not in _STAGES:
+        raise ValueError('unknown preflight stage')
+    supplied = providers or {}
+    defaults = {'aggtrades_coverage_is': _coverage, 'cribado_cache_coverage': _cache,
+                'depth_routing': _depth, 'oi_window': _oi, 'funding_table': _funding}
+    items = []
+
+    def item(key, severity, scope, action):
+        try:
+            status, detail = action(supplied.get(key, defaults[key]))
+        except Exception:
+            status, detail = 'unknown', 'provider unavailable'
+        items.append(dict(id=key, severity=severity, status=status, detail=detail, stage_scope=scope))
+
+    def coverage(fn):
+        result = fn(start, end)
+        if not isinstance(result['complete'], bool):
+            raise ValueError('invalid coverage')
+        return ('pass' if result['complete'] else 'fail', f"missing days: {len(result['missing_days'])}")
+    item('aggtrades_coverage_is', 'blocking' if stage in _IS_SPAWNING else 'advisory', 'spawning IS stages', coverage)
+    items.append(dict(id='aggtrades_coverage_oos', severity='advisory', status='deferred',
+                      detail='checked by the OOS gate under the one-look accessor', stage_scope='oos'))
+    def cache(fn):
+        if stage != 'cribado':
+            return 'deferred', 'only required for Cribado'
+        result = fn(start, end)
+        count = len(result['uncovered_dates'])
+        return ('fail' if count else 'pass', f"uncovered days: {count}; build command: {result['build_command']}")
+    item('cribado_cache_coverage', 'blocking' if stage == 'cribado' else 'advisory', 'cribado', cache)
+    def depth(fn):
+        found = fn(data)
+        if not isinstance(found, bool):
+            raise ValueError('invalid routing')
+        return ('fail' if found else 'pass', 'fresh Replay Nautilus required; non-promotable SCREENING-only tier' if found else 'no SCREENING-only routing')
+    item('depth_routing', 'blocking' if stage == 'cribado' else 'advisory', 'cribado', depth)
+    def oi(fn):
+        found = fn(data)
+        if not isinstance(found, bool):
+            raise ValueError('invalid OI result')
+        warn = found and start < '2026-02-13'
+        return ('fail' if warn else 'pass', 'OI under-seeded before 2026-02-13' if warn else 'no OI window warning')
+    item('oi_window', 'advisory', 'IS', oi)
+    def funding(fn):
+        found = fn()
+        if not isinstance(found, bool):
+            raise ValueError('invalid funding result')
+        return ('pass' if found else 'fail', 'funding table present' if found else 'funding table absent')
+    item('funding_table', 'advisory', 'IS', funding)
+    return {'ok': not any(i['severity'] == 'blocking' and i['status'] in ('fail', 'unknown') for i in items), 'items': items}

@@ -650,7 +650,7 @@ class TestAdvanceViaProvidedArtifacts:
         assert result.verdict == Verdict.PASS
         assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
 
-    def test_sensitivity_missing_n_trials_refuses_fail_loud_before_spawn(self, tmp_path):
+    def test_sensitivity_missing_n_trials_uses_ledger_floor(self, tmp_path):
         """Phase 8: sin `robustness_json_path` NI `sensitivity_n_trials`, el
         driver rehusa ANTES de intentar resolver un directorio de replay o
         de spawnear nada -- `SensitivityNTrialsNotConfigured`, nunca un
@@ -658,19 +658,18 @@ class TestAdvanceViaProvidedArtifacts:
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
-        jobs = _FakeJobManager([])
+        output = tmp_path / 'robustness.json'
+        def produce():
+            _write_robustness(output)
+            return output, 'done', None
+        jobs = _FakeJobManager([produce])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
-        with pytest.raises(SensitivityNTrialsNotConfigured):
-            _run(
-                driver.advance(
-                    now_ms=_NOW_MS,
-                    stage_inputs=StageInputs(replay_results_dir=str(tmp_path / "replay_run")),
-                )
-            )
-        # rehusado ANTES de cualquier persistencia o spawn.
-        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
-        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 0
-        assert jobs.spawn_calls == []
+        result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(
+            replay_results_dir=str(tmp_path / 'replay_run'),
+            sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))))
+        assert result.verdict == Verdict.PASS
+        assert jobs.spawn_calls[0]['cmd_args'][-1] == '2'
+        assert result.details['n_trials_source'] == 'ledger'
 
     def test_sensitivity_missing_replay_results_dir_refuses_fail_loud_before_spawn(self, tmp_path):
         """Phase 8: `sensitivity_n_trials` provisto, pero NI `StageInputs.

@@ -80,14 +80,9 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   dir>/metrics.json)`); si ninguna de las dos fuentes existe, rehusa
   fail-loud con `SensitivityReplayResultsDirUnavailableError` en vez de
   adivinar o caer silenciosamente al directorio de otro stage. `--n-trials`
-  es CONDICIONALMENTE obligatorio en ese CLI cuando corre DSR (la seleccion
-  default lo incluye) -- `stats/dsr.py` documenta que un default silencioso
-  de 1 infla deshonestamente el DSR, asi que este driver NUNCA inventa un
-  valor: `StageInputs.sensitivity_n_trials` es `None` por default (mismo
-  patron sentinel que `sensitivity_thresholds`), y su ausencia al momento
-  de spawnear rehusa fail-closed con `SensitivityNTrialsNotConfigured`
-  ANTES de construir ningun cmd-arg -- espejo del fail-closed ya existente
-  de `SensitivityThresholds`/`ThresholdsNotConfigured`. Un caller que
+  es obligatorio cuando corre DSR. Si el caller omite el valor, se usa
+  `max(2, ledger trials)`; un override menor que el ledger o que 2 se
+  rehusa antes de spawnear. Un caller que
   provea `StageInputs.robustness_json_path` explicito sigue evitando el
   spawn por completo (comportamiento sin cambio).
   `SCENARIOS_PASSED`/`LATENCY_PASSED`/`APPROVED_FOR_PAPER` NUNCA spawnean --
@@ -183,7 +178,6 @@ from backend_nautilus.campaign.errors import (
     MintedYamlParametersNotJsonSerializableError,
     MintedYamlParamsMismatchError,
     MintedYamlUnparseableError,
-    SensitivityNTrialsNotConfigured,
     SensitivityReplayResultsDirUnavailableError,
     UnknownStageError,
 )
@@ -210,6 +204,7 @@ from backend_nautilus.campaign.machine import apply_gate_result, mint
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.campaign.search_cost import SearchCostStore
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
@@ -222,6 +217,10 @@ _STAGE_INPUT_FIELDS = {
     "wfo": ("wfo_json_path", "accept_wfo_warning"),
     "sensitivity": ("robustness_json_path", "replay_results_dir", "sensitivity_n_trials", "sensitivity_thresholds"),
 }
+
+
+class SensitivityTrialCountTooLow(ValueError):
+    """Caller trial count is below the conservative campaign ledger."""
 
 
 class StageRunBusy(RuntimeError):
@@ -361,16 +360,9 @@ class StageInputs:
       `sensitivity_n_trials` abajo, y `_resolve_replay_results_dir`);
       provisto explicitamente, el driver evita el spawn por completo (mismo
       comportamiento que `wfo_json_path`/los `*_results_dir` de arriba).
-    - `sensitivity_n_trials`: Phase 8 -- SOLO relevante cuando `robustness_
-      json_path is None` (el driver esta a punto de spawnear). Espejo del
-      patron sentinel de `sensitivity_thresholds`: `None` por default,
-      NUNCA un entero inventado (`run_robustness.py --n-trials` es
-      CONDICIONALMENTE obligatorio cuando DSR corre, y `stats/dsr.py`
-      documenta que un default silencioso de 1 infla deshonestamente el
-      DSR) -- ausente al momento de spawnear ⇒
-      `SensitivityNTrialsNotConfigured` (fail-closed, ANTES de construir
-      ningun cmd-arg). Ignorado por completo cuando `robustness_json_path`
-      ya fue provisto (nada que spawnear).
+    - `sensitivity_n_trials`: al spawnear, `None` deriva el conteo del
+      ledger con piso 2; un override debe alcanzar el ledger y el piso 2.
+      Ignorado cuando `robustness_json_path` ya fue provisto.
     - `sensitivity_thresholds`: `SensitivityThresholds` -- ausente/incompleta
       ⇒ `ThresholdsNotConfigured` (el propio gate se rehusa, comportamiento
       YA shippeado en Fase 3, sin cambio aca).
@@ -459,6 +451,7 @@ class CampaignDriver:
         # A frozen caller timestamp is conservative: expiry alone never permits
         # recovery; StageRunStore requires proof of owner and child identities.
         self._call_now_ms = 0
+        self._search_cost = SearchCostStore(store._db_path)
         self._clock = clock or (lambda: self._call_now_ms)
         self._stage_runs = stage_runs or StageRunStore(store._db_path, self._clock, SystemProcessProbe())
         self._owner_id = owner_id or f"driver:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -713,7 +706,25 @@ class CampaignDriver:
                 )
             else:
                 gate_result = await self._evaluate_stage(gate_id, ctx, stage_inputs, poll_interval_s)
+            if gate_id in ('cribado', 'replay') and gate_result.verdict != Verdict.ENGINE_ERROR:
+                data = {}
+                try:
+                    with open(gate_result.artifact_path, encoding='utf-8') as handle:
+                        payload = json.load(handle)
+                    # `execution_mode` describe COMO se evaluo (Cribado vs Replay), no QUE
+                    # configuracion se probo: incluirlo partiria un mismo trial DSR en dos.
+                    fields = ('capital', 'leverage', 'slippage_pct', 'fees_pct')
+                    config = {key: payload[key] for key in fields if key in payload}
+                    data = {'yaml_sha256': candidate_row['yaml_sha256'],
+                            'execution_config': config,
+                            'window_from': payload.get('date_from'), 'window_to': payload.get('date_to'),
+                            'config_complete': all(key in config and config[key] is not None for key in fields)}
+                except (OSError, TypeError, ValueError, AttributeError):
+                    pass
+                gate_result = replace(gate_result, details={**gate_result.to_plain_dict(), 'search_cost': data})
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+            if gate_id in ('cribado', 'replay'):
+                self._search_cost.record_attempt(self._campaign_id)
             self._bind_oos_verdict_if_consuming(gate_id, gate_result, gate_result_id)
             if self._active_run:
                 if gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
@@ -1022,19 +1033,15 @@ class CampaignDriver:
             # errores de invocacion del driver son excepciones, nunca un
             # `GateResult` `ENGINE_ERROR` (ese contrato queda reservado para
             # un fallo GENUINO del subprocess/artefacto ya en curso).
-            if stage_inputs.sensitivity_n_trials is None:
-                raise SensitivityNTrialsNotConfigured(
-                    f"campaign_id={ctx.campaign_id!r} candidate_id="
-                    f"{ctx.candidate_id!r}: SENSITIVITY_PASSED esta por "
-                    f"spawnear scripts/run_robustness.py pero StageInputs."
-                    f"sensitivity_n_trials es None -- rehusado ANTES de "
-                    f"construir ningun cmd-arg (nunca se inventa un "
-                    f"--n-trials, ver stats/dsr.py)"
-                )
+            ledger_count = self._search_cost.count_trials(ctx.campaign_id)
+            override = stage_inputs.sensitivity_n_trials
+            if override is not None and (isinstance(override, bool) or not isinstance(override, int) or override < max(2, ledger_count)):
+                raise SensitivityTrialCountTooLow(f'override={override!r} ledger={ledger_count} (minimum={max(2, ledger_count)})')
+            n_trials = override if override is not None else max(2, ledger_count)
             replay_results_dir = self._resolve_replay_results_dir(stage_inputs)
             robustness_json_path, spawn_error = await self._spawn_robustness(
                 results_dir=replay_results_dir,
-                n_trials=stage_inputs.sensitivity_n_trials,
+                n_trials=n_trials,
                 poll_interval_s=poll_interval_s,
             )
             if robustness_json_path is None:
@@ -1046,7 +1053,11 @@ class CampaignDriver:
                         f"{spawn_error}"
                     ),
                 )
-        return gate.evaluate(ctx, robustness_json_path=robustness_json_path)
+        result = gate.evaluate(ctx, robustness_json_path=robustness_json_path)
+        if stage_inputs.robustness_json_path is None:
+            result = replace(result, details={**result.to_plain_dict(), 'n_trials': n_trials,
+                                             'n_trials_source': 'ledger' if override is None else 'override'})
+        return result
 
     def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
         """Resuelve el directorio de resultados que `_spawn_robustness`
@@ -1347,10 +1358,8 @@ class CampaignDriver:
         mismo caso simple que `_spawn_wfo` (`wfo.json`), no el caso
         directorio de `_spawn_backtest`.
 
-        `--n-trials` viaja SIEMPRE explicito -- `_evaluate_sensitivity` ya
-        rehuso con `SensitivityNTrialsNotConfigured` ANTES de llamar este
-        metodo si `StageInputs.sensitivity_n_trials` era `None` (nunca se
-        invoca este spawn con un valor inventado, ver docstring de modulo)."""
+        `--n-trials` viaja siempre explicito, derivado del ledger o de un
+        override validado por `_evaluate_sensitivity`."""
         cmd_args = ["--input", results_dir, "--n-trials", str(n_trials)]
         _assert_no_cache_flag_for_stage("sensitivity", cmd_args)
         try:

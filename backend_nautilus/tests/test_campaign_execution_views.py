@@ -68,6 +68,9 @@ def test_populated_latest_stage_run_matches_paged_projection(tmp_path):
         writable.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=0,
             symbol='BTCUSDT', brief_json='{}', is_from='2026-01-01', is_to='2026-01-31',
             oos_from='2026-02-01', oos_to='2026-02-28')
+    with CampaignStore(db) as writable:
+        writable.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='cribado',
+            verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=1)
     runs = StageRunStore(db, lambda: 100, Probe())
     runs.claim('c', 'd', 'cribado', 'plan', 'input', 'owner', 1000, deadline_ms=500)
     with CampaignStore(db, read_only=True) as readonly, readonly.read_snapshot():
@@ -75,6 +78,7 @@ def test_populated_latest_stage_run_matches_paged_projection(tmp_path):
         page = page_index(readonly, results=False, page=1, page_size=25, q=None, state=None, sort='newest')
     assert rows[0]['latest_stage_run'] == {'stage': 'cribado', 'status': 'SPAWNING',
         'attempt': 1, 'heartbeat_at_ms': 100, 'deadline_at_ms': 500}
+    assert rows[0]['search_cost'] == {'trials': 1, 'by_stage_family': {'cribado': 1, 'replay': 0}}
     assert page['items'] == rows
 
 
