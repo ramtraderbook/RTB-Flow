@@ -48,6 +48,44 @@ def run_cli(monkeypatch, samples, results, extra=()):
     return attempts
 
 
+@pytest.mark.parametrize('hot, status', [(GOOD, 'sana'), (None, 'no responde')])
+def test_send_test_once(monkeypatch, capsys, hot, status):
+    calls = []
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test', '--expect-l2-recorder'])
+    monkeypatch.setattr(m, 'read_json', lambda url, timeout: hot if url.endswith('/hot-path') else pytest.fail('unexpected poll'))
+    monkeypatch.setattr(m, 'telegram', lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(m.time, 'sleep', lambda _: pytest.fail('unexpected sleep'))
+    assert m.main() == 0
+    assert calls == [('123:fake', '123', f'✅ RTB-Flow monitor: prueba de alerta. Data: {status}', 5)]
+    assert capsys.readouterr().err == ''
+
+
+def test_send_test_failure_redacted(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test'])
+    monkeypatch.setattr(m, 'read_json', lambda *_: None)
+    monkeypatch.setattr(m, 'telegram', lambda *args: calls.append(args) or False)
+    assert m.main() == 1
+    assert len(calls) == 1
+    assert '123:fake' not in capsys.readouterr().err
+
+
+def test_send_test_rejects_invalid_credentials_before_send(monkeypatch, capsys):
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', 'invalid-secret')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test'])
+    monkeypatch.setattr(m, 'telegram', lambda *_: pytest.fail('unexpected send'))
+    monkeypatch.setattr(m, 'read_json', lambda *_: pytest.fail('unexpected request'))
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2
+    assert 'invalid-secret' not in capsys.readouterr().err
+
+
 def test_changing_failure_reason_is_one_incident(monkeypatch):
     assert run_cli(monkeypatch, [STALE, DOWN, STALE, GOOD], []) == [
         'ALERT: ws_disconnected', 'RECOVERY: ws_disconnected']

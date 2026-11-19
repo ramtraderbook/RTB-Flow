@@ -136,6 +136,7 @@ def main():
     parser.add_argument('--timeout', type=positive, default=5, help='HTTP timeout seconds (default 5)')
     parser.add_argument('--failures', type=int, default=3, help='Consecutive failed polls before alert (default 3)')
     parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped, unknown, or not progressing')
+    parser.add_argument('--send-test', action='store_true', help='Send one Telegram test message and exit')
     args = parser.parse_args()
     try:
         origin = urllib.parse.urlsplit(args.base_url)
@@ -152,6 +153,14 @@ def main():
     if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or not re.fullmatch(r'-?[0-9]+', chat):
         parser.error('set valid RTB_MONITOR_TELEGRAM_TOKEN and RTB_MONITOR_TELEGRAM_CHAT_ID in process environment')
     base = args.base_url.rstrip('/')
+    if args.send_test:
+        hot = read_json(base + '/api/health/hot-path', args.timeout)
+        status = 'no responde' if not isinstance(hot, dict) else ('sana' if hot.get('healthy') is True else 'degradada')
+        message = f'✅ RTB-Flow monitor: prueba de alerta. Data: {status}'
+        if telegram(token, chat, message, args.timeout):
+            return 0
+        print('No se pudo enviar la prueba a Telegram.', file=sys.stderr)
+        return 1
     state = Incidents(args.failures, lambda message: telegram(token, chat, message, args.timeout))
     progress = RecorderProgress()
     try:

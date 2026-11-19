@@ -2,6 +2,32 @@
 
 **Estado: no habilitado en producción.** Este ensayo verifica que Lab sea reiniciable sin cortar Data. No usa credenciales, cuentas, grabaciones ni procesos de producción. Ver [ADR-0015](ADR/ADR-0015-rtb-flow-data-lab-split.md) y [perfiles del frontend](../frontend/README.md).
 
+## Arranque diario (Windows)
+
+Desde la carpeta `scripts` del repositorio, abrir con doble clic o ejecutar desde cualquier terminal:
+
+- `start_data_split.cmd`: Data y su UI TRADING en http://127.0.0.1:5174.
+- `start_lab.cmd`: API Lab en http://127.0.0.1:8001.
+- `start_lab_ui.cmd`: UI Lab en http://127.0.0.1:5173; queda en primer plano, Ctrl+C la detiene.
+- `start_monitor.cmd`: monitor en primer plano; Ctrl+C lo detiene. No supervisa la caída completa del host.
+
+Para Telegram, configurar una vez en una terminal y abrir una terminal nueva (reemplazar los puntos por los valores reales, sin compartirlos):
+
+```cmd
+setx RTB_MONITOR_TELEGRAM_TOKEN "..."
+setx RTB_MONITOR_TELEGRAM_CHAT_ID "..."
+scripts\start_monitor.cmd --send-test
+```
+
+La prueba envía un mensaje real; ejecutarla solo cuando se quiera verificar la entrega. En PowerShell, `set "X=Y"` no establece variables de entorno: usar `$env:X="Y"` o los launchers.
+
+Para detener, desde la raíz del repositorio:
+
+```cmd
+python scripts\supervisor.py stop
+.venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py stop
+```
+
 ## Antes del ensayo
 
 - Fijar la revisión de Data y registrar la revisión de Lab. Usar directorios y puertos de prueba separados, sin apuntar a bases, cachés ni directorios de escritura de producción. No reutilizar los comandos de parada global del supervisor.
