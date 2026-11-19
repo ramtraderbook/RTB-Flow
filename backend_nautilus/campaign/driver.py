@@ -27,11 +27,9 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   nivel (un futuro front-end/CLI de autoria), no de este driver. Este modulo
   SI expone `mint_candidate()` (el ultimo paso del tramo pre-MINTED) porque
   ese es exactamente el punto donde el gap D-8 solo puede cerrarse aca.
-- El limite superior de la escalera implementada por ESTE driver es
-  `APPROVED_FOR_PAPER`: `advance()`/`resume()` no orquestan `PAPER_PASSED`
-  ni `TESTNET_PASSED`, un candidato que llega a `APPROVED_FOR_PAPER` queda
-  ahi hasta que un caller de mas alto nivel invoque esos gates por su
-  cuenta. Ambos gates tienen evaluacion implementada:
+- `advance()`/`resume()` despachan los gates paper, testnet y
+  approved_for_real como evaluacion de evidencia existente solamente;
+  nunca lanzan sesiones ni arman mainnet. Los gates tienen evaluacion implementada:
   `PaperParityGate` devuelve `PASS`/`FAIL`/`INCONCLUSIVE` segun paridad;
   `TestnetEvidenceGate` devuelve `PASS`/`INCONCLUSIVE` con politica
   explicita (`min_sessions`, `max_age_days`) y referencias de sesiones
@@ -39,8 +37,7 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   `GateContractNotDefined`; no es un rechazo permanente. El despacho
   del stage testnet pasa `StageInputs.candidate_evidence_path`,
   `sessions_root`, `testnet_min_sessions` y `testnet_max_age_days` al gate;
-  eso no extiende la escalera automatica de `advance()`/`resume()` ni
-  habilita mainnet.
+  eso no lanza sesiones ni habilita mainnet.
 - Spawning REAL de subprocess esta implementado para los CLIs VERIFICADOS
   linea-por-linea: `scripts/run_backtest_nautilus.py` (SMOKE queda fuera del
   alcance de `advance()`, pero CRIBADO/REPLAY/OOS comparten el mismo CLI),

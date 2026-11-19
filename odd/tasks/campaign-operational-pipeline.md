@@ -1,0 +1,56 @@
+# Campaign operational pipeline
+Make `/campaigns` operational across every pipeline phase, porting what RTB-MT5 added since the first adaptation, with Judgment Day after each phase.
+Branch: `feat/campaign-operational-pipeline` · Worktree: `C:/Users/Administrator/orca/workspaces/RTB-Flow-v1.0/campaign-operational` · Base: `c6cc76de` · Local work-unit commits only; push/merge are owner decisions · Never build; never touch Nautilus engine, the Cribado cache hashed surface, data/cache, or `/generator`.
+
+## Specs
+
+- **S1 — Operational end-to-end:** «necesito tener a /camaping operativo y funcioanl con todos sus modulos/fases del pipeline....». Check: every state from IDEA to TESTNET_PASSED is reachable through supported interfaces (CLI and protected web), each transition backed by real evidence; APPROVED_FOR_REAL stays evidence-only and never arms mainnet.
+- **S2 — Port RTB-MT5 progress:** «mira que nos falta por adaptar o mejorar de RTB-MT5 en RTB-Flow lab!!». Check: durable jobs (lease/deadline/watchdog/recovery), preflight/readiness, automatic search-cost accounting feeding DSR, frozen finalist shortlist with decisive fresh Replay Nautilus, guided creation, dossier/comparison; adapted to Binance/Nautilus, no Model1/Model4 or MT5-terminal copies.
+- **S3 — Judgment Day per phase:** «recuerda que luego de cada implemetnacion/fase o en la parte final debes verificar con dia del juicio.....». Check: each phase F1–F6 closes with a Judgment Day verdict recorded in Log before the next phase starts.
+- **S4 — Scope decision (owner, 2026-11-19):** «F1–F6 completo, en orden, JD por fase». Check: phases run in order F1→F6.
+- **S5 — Web mutation decision:** «Sí, con token RTB_LIVE_API_TOKEN + loopback». Check: mutating campaign endpoints require the live token (header `X-RTB-Live-Token` or Bearer) and refuse non-loopback callers when the token is unset; reads stay separate and GET-only.
+- **S6 — Post-paper decision:** «Solo ingerir evidencia de ambos». Check: after APPROVED_FOR_PAPER the campaign never launches paper or testnet sessions; it ingests and evaluates their evidence only.
+- **S8 — Robustness methods from RTB-MT5:** «luego de todo lo aprobado y cumplas todas tus recomendaciones, deberiamos tambien trabajar en ver las mejores que tiene RTB-Mt en cuestiones de analisis de sensibilidad, robustez, montecarlo, walkforward y ver que aplica en neustro proyecto rtb-flo lab para implementar». Check: after F6, compare RTB-MT5 sensitivity/robustness/Monte Carlo/walk-forward methods against Flow Paso 6 and implement the applicable ones.
+- **S7 — Fidelity invariants (CLAUDE.md):** Cribado PnL/WR never ranks or approves; finalists always fresh Replay Nautilus; depth strategies skip Cribado fail-closed; determinism preserved.
+
+## Tasks
+
+- **T1** [S1,S2,S7] `pending` — F1 Harden: confirm/fix audit 2026-11-13 findings A (resume approval), B (`bundle.py` start_pending, `revised_campaign.py` None YAML), D (mistyped evidence passes Cribado gate), E (approval admission trusts caller labels); fix stale driver docstring. Route: inline. Commit: —
+- **T2** [S3] `pending` — JD F1. Commit: —
+- **T3** [S1,S2] `pending` — F2 Durable execution: persisted job table with lease, deadline, heartbeat/watchdog, proof-based recovery and resume without duplicate work. Risk: item 4. Commit: —
+- **T4** [S3] `pending` — JD F2. Commit: —
+- **T5** [S2,S7] `pending` — F3 Preflight + search-cost ledger: data coverage, trust tier/depth routing, cache compatibility, OI window; automatic trial counting bound to every attempt feeding DSR. Commit: —
+- **T6** [S3] `pending` — JD F3. Commit: —
+- **T7** [S2,S7] `pending` — F4 Funnel: frozen non-financially ordered shortlist from Cribado, decisive fresh Replay revalidation, attempts counted. Commit: —
+- **T8** [S3] `pending` — JD F4. Commit: —
+- **T9** [S1,S2,S5] `pending` — F5 Console: guided create, launch/resume via protected endpoints, job status, next action, comparison. Risk: item 2. Commit: —
+- **T10** [S3] `pending` — JD F5. Commit: —
+- **T11** [S1,S6] `pending` — F6 Post-paper: ingest paper/testnet evidence and drive PAPER_PASSED/TESTNET_PASSED; never launch sessions. Commit: —
+- **T12** [S3] `pending` — JD F6. Commit: —
+- **T13** [S8,S7] `pending` — F7 Port applicable RTB-MT5 sensitivity/robustness/Monte Carlo/WFO improvements. Commit: —
+- **T14** [S3] `pending` — JD F7 + final whole-feature JD. Commit: —
+
+## Log
+
+### L1 — Original request (verbatim)
+
+Verifica el estado de construccion de /campaing . Ya esta operativo 100% que falta? 
+Ademas verifica el estado de https://github.com/ramtraderbook/RTB-MT5 de donde salio la idea para construir /campaing y adaptar para que funciones en RTB-flow. desde la primera adaptacion, RTB-MT5 avanzo bastante!! mira que nos falta por adaptar o mejorar de RTB-MT5 en RTB-Flow lab!! cuales son tus recomendaciones y sugerencias para continuar y cumplir con los objetivos de /campaing y RTB-FLOW lab... necesito tener a /camaping operativo y funcioanl con todos sus modulos/fases del pipeline.... recuerda que luego de cada implemetnacion/fase o en la parte final debes verificar con dia del juicio.....
+
+### L2 — Owner decisions (verbatim answers, 2026-11-19)
+
+1. Alcance — F1–F6 completo, en orden, JD por fase (Recomendado)
+2. Web mutante — Sí, con token RTB_LIVE_API_TOKEN + loopback (Recomendado)
+3. Paper/testnet — Solo ingerir evidencia de ambos
+
+### L4 — Added requirement (verbatim, 2026-11-19)
+
+luego de todo lo aprobado y cumplas todas tus recomendaciones, deberiamos tambien trabajar en ver las mejores que tiene RTB-Mt en cuestiones de analisis de sensibilidad, robustez, montecarlo, walkforward y ver que aplica en neustro proyecto rtb-flo lab para implementar
+
+### L5 — F1 exploration
+
+C (staging escape) fixed (`approval/bridge.py:19-28`); D (bool counts) fixed (`gates/backtest_gates.py:84-85`, `_is_integer_count`). Still present: A `scripts/run_codex_strategy_approval.py:39-49` resume == status; B `approval/bundle.py:119` calls missing `ApprovalStore.start_pending` (store has `start`, `store.py:125`); E `approval/service.py:20-28,46` admits caller candidate_id without verifying it exists, labels `evidence_class: productive`; stale docstring `campaign/driver.py:30-35`.
+
+### L3 — Diagnosis evidence
+
+Backend real (18 states, driver dispatches Cribado→Replay→WFO→Sensitivity→Scenarios→Latency→OOS→APPROVED_FOR_PAPER via `scripts/run_campaign.py run`); paper/testnet gates evaluate evidence only; `/campaigns` GET-only; prior feature `odd/tasks/campaign-yaml-orchestration.md` closed (merged 42c8199). Audit `docs/audits/CAMPAIGNS_MT5_COMPARISON_2026-11-13.md` findings A/B/D/E not confirmed fixed. RTB-MT5 ROADMAP migrations 047–061 (durable jobs, funnel-v1, real-tick admission); commit history unavailable (404).

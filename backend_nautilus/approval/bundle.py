@@ -136,7 +136,7 @@ class BundleWorkflow:
                 valid = False
             if not valid:
                 failed = self.approval_store.advance(
-                    operation.operation_id, operation.version, "FAILED", "FAILED"
+                    operation.operation_id, operation.version, "FAILED", status="FAILED"
                 )
                 return self._response(
                     failed, run_id, reason=f"semantic_validation_failed:{candidate.name}"

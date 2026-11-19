@@ -35,10 +35,10 @@ def setup(tmp_path):
         store.ensure_schema()
         version = library.import_strategy_version(store, 'strategy', data, hashlib.sha256(data).hexdigest())
         config = library.register_strategy_config(store, version, brief)
-    create(str(db), config, 'c/unsafe', 'd/unsafe', 0)
+    create(str(db), config, 'c-safe', 'd-safe', 0)
     with CampaignStore(str(db)) as store:
         gates = [Gate('static_validation'), Gate('smoke'), Gate('semantic_verification')]
-        args = dict(config_id=config, campaign_id='c/unsafe', candidate_id='d/unsafe',
+        args = dict(config_id=config, campaign_id='c-safe', candidate_id='d-safe',
                     staging_root=tmp_path / 'staged', now_ms=10, actor='owner',
                     smoke_results_dir='supplied', acceptance_examples=('supplied',),
                     static_gate=gates[0], smoke_gate=gates[1], semantic_gate=gates[2])
@@ -46,10 +46,10 @@ def setup(tmp_path):
 
 
 def snapshot(store, db):
-    return (dict(store.get_campaign_full('c/unsafe')), store.get_oos_status('c/unsafe'),
-            dict(store.get_candidate_full('d/unsafe')),
-            [dict(x) for x in store.list_transitions('d/unsafe')],
-            [dict(x) for x in store.list_gate_results('d/unsafe')],
+    return (dict(store.get_campaign_full('c-safe')), store.get_oos_status('c-safe'),
+            dict(store.get_candidate_full('d-safe')),
+            [dict(x) for x in store.list_transitions('d-safe')],
+            [dict(x) for x in store.list_gate_results('d-safe')],
             tuple(p.read_bytes() if p.exists() else None for p in
                   (db, db.with_name(db.name + '-wal'))))
 
@@ -58,6 +58,25 @@ def advance(store, args, n=1):
     for _ in range(n):
         result = library_runner.advance_library_step(store, **args)
     return result
+
+
+@pytest.mark.parametrize('campaign_id,candidate_id', [
+    ('c/unsafe', 'd-safe'), ('c-safe', 'd/unsafe'),
+    ('..', 'd-safe'), ('c-safe', '..'),
+])
+def test_unsafe_identity_refused_without_effects(setup, campaign_id, candidate_id):
+    store, args, _, _, db = setup
+    before = snapshot(store, db)
+    with sqlite3.connect(str(db)) as connection:
+        counts = tuple(connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                       for table in ('campaigns', 'campaign_candidates'))
+    with pytest.raises(ValueError, match='invalid campaign or candidate identity'):
+        create(str(db), args['config_id'], campaign_id, candidate_id, 0)
+    with sqlite3.connect(str(db)) as connection:
+        assert counts == tuple(connection.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                               for table in ('campaigns', 'campaign_candidates'))
+    assert snapshot(store, db) == before
+    assert not args['staging_root'].exists()
 
 
 def test_one_step_exact_bytes_and_checkpoint(setup):
@@ -73,10 +92,10 @@ def test_one_step_exact_bytes_and_checkpoint(setup):
     before = snapshot(store, db)
     assert advance(store, args)['state'] == 'SEMANTIC_VERIFIED'
     assert snapshot(store, db) == before
-    approve_parameters(store, campaign_id='c/unsafe', candidate_id='d/unsafe',
+    approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe',
                        params_json='{}', ts_ms=0)
     assert advance(store, args)['state'] == 'MINTED'
-    assert store.get_candidate_full('d/unsafe')['yaml_sha256'] == hashlib.sha256(data).hexdigest()
+    assert store.get_candidate_full('d-safe')['yaml_sha256'] == hashlib.sha256(data).hexdigest()
     before = snapshot(store, db)
     assert advance(store, args)['state'] == 'MINTED'
     assert snapshot(store, db) == before
@@ -95,10 +114,10 @@ def test_wrong_binding_preserves_everything(setup, field, value):
     assert not args['staging_root'].exists()
     assert not any(g.calls for g in gates)
     args[field] = {'config_id': library.list_strategy_configs(store)[0]['config_id'],
-                   'campaign_id': 'c/unsafe', 'candidate_id': 'd/unsafe'}[field]
+                   'campaign_id': 'c-safe', 'candidate_id': 'd-safe'}[field]
     advance(store, args, 2)
-    assert [row['id'] for row in store.list_transitions('d/unsafe')] == [1, 2]
-    assert [row['id'] for row in store.list_gate_results('d/unsafe')] == [1]
+    assert [row['id'] for row in store.list_transitions('d-safe')] == [1, 2]
+    assert [row['id'] for row in store.list_gate_results('d-safe')] == [1]
 
 
 def test_missing_checkpoint_no_driver(setup, monkeypatch):
@@ -116,7 +135,7 @@ def test_missing_checkpoint_no_driver(setup, monkeypatch):
 def test_corrupt_approval_rejected_before_staging(setup, monkeypatch):
     store, args, _, _, db = setup
     advance(store, args, 4)
-    approve_parameters(store, campaign_id='c/unsafe', candidate_id='d/unsafe',
+    approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe',
                        params_json='{}', ts_ms=0)
     with sqlite3.connect(str(db)) as connection:
         connection.execute("UPDATE campaign_candidates SET approved_params_sha256='wrong'")
@@ -251,7 +270,7 @@ def test_embedded_parameter_mismatch_before_staging(setup, monkeypatch):
 def test_verified_bytes_reach_real_mint_after_replacement(setup, monkeypatch):
     store, args, _, data, _ = setup
     advance(store, args, 4)
-    approve_parameters(store, campaign_id='c/unsafe', candidate_id='d/unsafe', params_json='{}', ts_ms=0)
+    approve_parameters(store, campaign_id='c-safe', candidate_id='d-safe', params_json='{}', ts_ms=0)
     original = library_runner.read_verified_staged_yaml
     calls = []
     def replace_after_read(path, digest):
@@ -262,7 +281,7 @@ def test_verified_bytes_reach_real_mint_after_replacement(setup, monkeypatch):
     monkeypatch.setattr(library_runner, 'read_verified_staged_yaml', replace_after_read)
     assert advance(store, args)['state'] == 'MINTED'
     assert calls == [data]
-    assert store.get_candidate_full('d/unsafe')['yaml_sha256'] == hashlib.sha256(data).hexdigest()
+    assert store.get_candidate_full('d-safe')['yaml_sha256'] == hashlib.sha256(data).hexdigest()
 
 
 def test_corrupt_version_refused_before_staging(setup):

@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 from .bridge import project_parameters, stage_validated_yaml, validate_staging_input, verify_staged_yaml
 from .contracts import StaleDecision, sha256_json
 from .store import ApprovalStore
 from .terminal_verdict import TerminalVerdictStore
+
+
+class CandidateAdmissionError(ValueError):
+    """The candidate is not bound to the supplied campaign YAML."""
 
 
 class ApprovalService:
@@ -19,6 +24,16 @@ class ApprovalService:
 
     def start(self, idempotency_key: str, candidate_id: str, name: str, yaml_bytes: bytes, yaml_sha256: str) -> dict[str, Any]:
         validate_staging_input(self.results_root, name, yaml_bytes, yaml_sha256)
+        from backend_nautilus.campaign.store import CampaignStore
+        try:
+            with CampaignStore(self.store.path, read_only=True, create=False) as campaign:
+                candidate = campaign.get_candidate(candidate_id)
+        except sqlite3.OperationalError as exc:
+            if 'no such table: campaign_candidates' not in str(exc):
+                raise
+            candidate = None
+        if candidate is None or candidate['yaml_sha256'] != yaml_sha256:
+            raise CandidateAdmissionError('campaign candidate missing or YAML hash mismatch')
         operation = self.store.start(idempotency_key, candidate_id, yaml_sha256)
         staged = stage_validated_yaml(self.results_root, name, yaml_bytes, yaml_sha256)
         verify_staged_yaml(staged, yaml_sha256)
@@ -40,6 +55,18 @@ class ApprovalService:
         if receipt is not None:
             return receipt
         return self._response(self.store.get(operation_id))
+
+    def resume(self, operation_id: str) -> dict[str, Any]:
+        value = self.status(operation_id)
+        if 'verdict' in value or value.get('status') in {'COMPLETE', 'FAILED'}:
+            return value
+        if value.get('status') == 'AWAITING_OWNER':
+            return value | {'next_action': 'approve'}
+        return value | {
+            'status': 'BLOCKED',
+            'reason': 'campaign stage plan, producer, input binding and artifact path are not supplied by this CLI',
+            'next_action': 'supply runtime stage inputs through the campaign execution interface',
+        }
 
     @staticmethod
     def _response(operation, checkpoint=None) -> dict[str, Any]:

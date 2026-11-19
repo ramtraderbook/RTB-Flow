@@ -16,6 +16,7 @@ from backend_nautilus.approval.evidence_classifier import EvidenceClass
 from backend_nautilus.approval.store import ApprovalStore
 from backend_nautilus.approval.terminal_verdict import TerminalVerdict, TerminalVerdictStore
 from scripts.run_codex_strategy_approval import main
+from backend_nautilus.tests.test_strategy_approval_bundle import seed_candidate
 
 
 def _commit_terminal(db_path, *, verdict="PRODUCT_REJECTED", rejecting_gate_id="wfo"):
@@ -91,6 +92,7 @@ def test_subprocess_rejects_name_and_preserves_existing_public_state(tmp_path):
 def test_subprocess_start_approve_status_resume_and_idempotency(tmp_path):
     source = tmp_path / "source.yaml"
     source.write_bytes(b"name: alpha\nparameters: {length: 14}\n")
+    seed_candidate(tmp_path / "approval.db", "candidate", sha256_bytes(source.read_bytes()))
     args = _start_args(source, "alpha", sha256_bytes(source.read_bytes()))
     first = _cli(tmp_path, *args)
     assert (first.returncode, first.stderr) == (0, "")
@@ -123,6 +125,7 @@ def test_rejected_subprocess_preserves_bytes_and_public_state(tmp_path, name, di
     source = tmp_path / "source.yaml"
     source.write_bytes(b"name: alpha\n")
     good = sha256_bytes(source.read_bytes())
+    seed_candidate(tmp_path / "approval.db", "candidate", good)
     seeded = _cli(tmp_path, *_start_args(source, "alpha", good))
     assert seeded.returncode == 0 and seeded.stderr == ""
     value = json.loads(seeded.stdout)
@@ -185,6 +188,7 @@ def test_start_valid_name_preserves_output(tmp_path, capsys):
     yaml_path = tmp_path / "source.yaml"
     yaml_path.write_bytes(b"name: alpha\nparameters: {length: 14}\n")
     root = tmp_path / "staging"
+    seed_candidate(tmp_path / "approval.db", "candidate", sha256_bytes(yaml_path.read_bytes()))
     assert main(["--db", str(tmp_path / "approval.db"), "--results-root", str(root), "start",
                  "--idempotency-key", "key", "--candidate-id", "candidate",
                  "--strategy-name", "alpha", "--yaml-path", str(yaml_path),

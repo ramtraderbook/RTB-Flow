@@ -123,6 +123,12 @@ class ApprovalStore:
         return Operation(**values)
 
     def start(self, key: str, candidate_id: str, yaml_sha256: str) -> Operation:
+        return self._start(key, candidate_id, yaml_sha256, "GENERATOR_VALIDATED")
+
+    def start_pending(self, key: str, candidate_id: str, subject_sha256: str) -> Operation:
+        return self._start(key, candidate_id, subject_sha256, "BUNDLE_ADMITTED")
+
+    def _start(self, key: str, candidate_id: str, yaml_sha256: str, initial_state: str) -> Operation:
         now = int(time.time() * 1000)
         operation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"rtbflow:{key}"))
         with self._connect() as db:
@@ -136,7 +142,7 @@ class ApprovalStore:
                 """INSERT INTO strategy_approval_operations
                    (operation_id,idempotency_key,validated_candidate_id,yaml_sha256,status,state,version,created_at_ms,updated_at_ms)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (operation_id, key, candidate_id, yaml_sha256, "READY", "GENERATOR_VALIDATED", 0, now, now),
+                (operation_id, key, candidate_id, yaml_sha256, "READY", initial_state, 0, now, now),
             )
         return self.get(operation_id)
 
@@ -147,14 +153,14 @@ class ApprovalStore:
             raise KeyError(operation_id)
         return self._operation(row)
 
-    def advance(self, operation_id: str, expected_version: int, state: str) -> Operation:
+    def advance(self, operation_id: str, expected_version: int, state: str, *, status: str | None = None) -> Operation:
         from .terminal_verdict import TerminalVerdictStore
         TerminalVerdictStore(self.path).assert_mutable(operation_id)
         now = int(time.time() * 1000)
         with self._connect() as db:
             changed = db.execute(
-                "UPDATE strategy_approval_operations SET state=?,version=version+1,updated_at_ms=? WHERE operation_id=? AND version=?",
-                (state, now, operation_id, expected_version),
+                "UPDATE strategy_approval_operations SET state=?,status=COALESCE(?,status),version=version+1,updated_at_ms=? WHERE operation_id=? AND version=?",
+                (state, status, now, operation_id, expected_version),
             ).rowcount
         if changed != 1:
             raise StaleDecision("operation version changed")

@@ -26,7 +26,7 @@ The original examples are not rewritten into synthetic date-only examples. Exist
 
 A plan is constructible data, not an approval or execution token. The caller must prepare it for the actual campaign and revalidate campaign/link ownership before execution; this adapter has no campaign identity, timeout, cancellation or cross-process lease. Existing subprocess and receipt refusals remain fail-closed. Tests use injected executors, not productive Replay.
 
-The existing strategy approval CLI stages validated YAML under its configured results root. Full Campaign orchestration integration is still pending; staging does not itself launch or approve a Campaign.
+The strategy approval CLI admits only a candidate present in the same Campaign database with the exact supplied YAML SHA-256. Missing or mismatched bindings exit 2 before creating an operation, receipt or staged file. It stages validated YAML under its configured results root; staging does not launch or approve a Campaign. `resume` returns a committed terminal receipt unchanged, requests `approve` while awaiting the owner, and otherwise reports `BLOCKED` when campaign stage runtime inputs are unavailable; it does not pretend to advance.
 
 For `start`, supply `--strategy-name` as a single portable filename without the `.yaml` extension. Path separators, Windows reserved names and invalid filename characters are rejected, as are symlink destinations. An unsafe target returns exit code 2 with `unsafe strategy artifact` on stderr before approval state is created. A YAML hash mismatch also exits 2 before state creation, with `YAML hash does not match staged candidate` on stderr. The results root must be controlled by the operator and not modified concurrently by untrusted processes.
 

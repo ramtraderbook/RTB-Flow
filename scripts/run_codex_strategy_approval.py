@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 from backend_nautilus.approval.bridge import validate_staging_input
 from backend_nautilus.approval.contracts import UnsafeArtifact
-from backend_nautilus.approval.service import ApprovalService
+from backend_nautilus.approval.service import ApprovalService, CandidateAdmissionError
 from backend_nautilus.approval.store import ApprovalStore
 
 
@@ -29,7 +29,7 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("--yaml-sha256", required=True)
     status = commands.add_parser("status")
     status.add_argument("--operation-id", required=True)
-    resume = commands.add_parser("resume")
+    resume = commands.add_parser("resume", help="return receipt, request approval, or report missing runtime inputs")
     resume.add_argument("--operation-id", required=True)
     approve = commands.add_parser("approve")
     approve.add_argument("--operation-id", required=True)
@@ -49,7 +49,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     service = ApprovalService(ApprovalStore(args.db), args.results_root)
     if args.command == "start":
-        value = service.start(args.idempotency_key, args.candidate_id, args.strategy_name, yaml_bytes, args.yaml_sha256)
+        try:
+            value = service.start(args.idempotency_key, args.candidate_id, args.strategy_name, yaml_bytes, args.yaml_sha256)
+        except CandidateAdmissionError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    elif args.command == "resume":
+        value = service.resume(args.operation_id)
     elif args.command == "approve":
         value = service.approve(args.operation_id, args.checkpoint_id, args.subject_sha256)
     else:

@@ -14,6 +14,10 @@ The existing focused modules are `test_campaign_run_cli.py`, `test_campaign_libr
 
 For presentation and read-only endpoint contracts, see [Campaigns views](CAMPAIGN_READ_VIEWS.md), [execution/results API](CAMPAIGN_EXECUTIONS_API.md), and [library/export API](CAMPAIGN_LIBRARY_API.md).
 
+## Strategy approval admission and resume
+
+The separate `run_codex_strategy_approval.py start` requires an existing Campaign candidate in the same database with the exact YAML hash; missing or mismatched bindings exit 2 without an operation, receipt or staged file. Its `resume` returns committed terminal receipts unchanged, asks for `approve` when awaiting the owner, and reports `BLOCKED` when stage plan, producer, input binding and artifact path are unavailable. It does not launch work or claim progress.
+
 ## Start or resume from the CLI
 
 Use the Nautilus Python environment and an existing linked candidate. Repeating the same command resumes its persisted state; it does not create another candidate or approve parameters.
