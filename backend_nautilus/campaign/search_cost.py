@@ -7,6 +7,9 @@ import uuid
 
 from backend_nautilus.campaign.store import _open_db
 
+# Version of the persisted `search_cost` identity payload written by the driver.
+IDENTITY_VERSION = 2
+
 _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
     attempt_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
     config_sha256 TEXT NOT NULL, stage_family TEXT NOT NULL, window_kind TEXT NOT NULL,
@@ -40,7 +43,10 @@ def _attempts(conn, campaign_id):
                 start = end = None
         else:
             start = end = None
-        config = data.get('execution_config')
+        # Solo la identidad v2 (reporte completo menos metadata de corrida) puede
+        # fusionar trials; payloads sin version pueden omitir settings que los
+        # distinguen, asi que cuentan solos (keyed por gate_result_id).
+        config = data.get('execution_config') if data.get('identity_version') == IDENTITY_VERSION else None
         yaml_sha = data.get('yaml_sha256') or row['yaml_sha256']
         complete = (data.get('config_complete') is True and isinstance(config, dict)
                     and bool(config) and isinstance(yaml_sha, str) and bool(yaml_sha)

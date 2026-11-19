@@ -68,7 +68,7 @@ def test_contained_windows_and_distinct_candidates(tmp_path):
     _seed_campaign(db, 'camp1')
     for candidate in ('cand1', 'cand2'):
         _seed_candidate_at(db, 'camp1', candidate, 'MINTED')
-        details = {'search_cost': {'yaml_sha256': 'same', 'execution_config': {'capital': 5},
+        details = {'search_cost': {'identity_version': 2, 'yaml_sha256': 'same', 'execution_config': {'capital': 5},
                    'window_from': '2026-02-01', 'window_to': '2026-02-28', 'config_complete': True}}
         machine.apply_gate_result(store, GateResult(gate_id='cribado', campaign_id='camp1',
             candidate_id=candidate, verdict=Verdict.INCONCLUSIVE, artifact_path=None,
@@ -185,6 +185,24 @@ def test_two_candidates_and_contained_windows_are_distinct(tmp_path):
         details = {'search_cost': {'yaml_sha256': yaml_hash, 'window_from': start, 'window_to': '2026-02-28'}}
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id=candidate, gate_id='cribado',
             verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json=json.dumps(details), produced_at_ms=1)
+    assert SearchCostStore(db).count_trials('camp1') == 3
+
+
+def test_unversioned_search_cost_rows_never_merge(tmp_path):
+    """Rows without identity_version 2 (e.g. written by an earlier four-field
+    identity) may omit settings that distinguish trials: each counts alone."""
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    legacy = {'capital': 1000, 'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05}
+    for i, candidate in enumerate(('c1', 'c2', 'c3')):
+        _seed_candidate_at(db, 'camp1', candidate, 'CRIBADO_PASSED', yaml_sha256='same')
+        details = {'search_cost': {'yaml_sha256': 'same', 'execution_config': legacy,
+                                   'window_from': '2026-02-01', 'window_to': '2026-02-28',
+                                   'config_complete': True}}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id=candidate, gate_id='replay',
+            verdict='PASS', artifact_path=None, artifact_sha256=None, details_json=json.dumps(details),
+            produced_at_ms=i + 1)
     assert SearchCostStore(db).count_trials('camp1') == 3
 
 

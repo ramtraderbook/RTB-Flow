@@ -204,7 +204,7 @@ from backend_nautilus.campaign.machine import apply_gate_result, mint
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
-from backend_nautilus.campaign.search_cost import SearchCostStore
+from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
@@ -761,7 +761,8 @@ class CampaignDriver:
                     config = {key: value for key, value in payload.items()
                               if key not in excluded}
                     fields = ('capital', 'leverage', 'slippage_pct', 'fees_pct')
-                    data = {'yaml_sha256': candidate_row['yaml_sha256'],
+                    data = {'identity_version': SEARCH_IDENTITY_VERSION,
+                            'yaml_sha256': candidate_row['yaml_sha256'],
                             'execution_config': config,
                             'window_from': payload.get('date_from'), 'window_to': payload.get('date_to'),
                             'config_complete': all(key in config and config[key] is not None for key in fields)}
