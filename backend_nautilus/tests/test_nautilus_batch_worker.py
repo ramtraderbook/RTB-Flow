@@ -35,7 +35,12 @@ CREATE TABLE IF NOT EXISTS generator_runs (
     created_at TEXT NOT NULL DEFAULT '',
     completed_at TEXT,
     error_message TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    worker_pid INTEGER,
+    worker_created INTEGER,
+    worker_heartbeat_at TEXT,
+    launch_nonce TEXT,
+    launch_started_at TEXT
 )
 """
 

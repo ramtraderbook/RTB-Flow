@@ -1,6 +1,8 @@
 """Batch worker liveness telemetry is independent of screening results."""
 import json
 import sqlite3
+import sys
+import pytest
 from backend_nautilus.generator import nautilus_batch_worker as worker
 
 
@@ -50,6 +52,43 @@ def test_heartbeat_does_not_change_worker_results(monkeypatch, tmp_path):
             monkeypatch.setattr(worker, '_BatchHeartbeat', lambda *args: _NoHeartbeat())
         worker._run('run', str(path), '', 'nonce')
     assert captured[0] == captured[1]
+
+
+@pytest.mark.parametrize('status,reservation,nonce,accepted', [
+    ('pending', None, None, True),
+    ('pending', 'secret', None, False),
+    ('pending', 'secret', 'wrong', False),
+    ('pending', 'secret', 'secret', True),
+    ('interrupted', None, None, False),
+    ('interrupted', 'secret', 'secret', False),
+])
+def test_claim_respects_reservation_and_status(monkeypatch, tmp_path, status, reservation, nonce, accepted):
+    path = tmp_path / 'claim.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE generator_runs (run_id TEXT, status TEXT, config_json TEXT, updated_at TEXT, completed_at TEXT, error_message TEXT, worker_pid INTEGER, worker_created INTEGER, worker_heartbeat_at TEXT, launch_nonce TEXT)')
+        conn.execute('INSERT INTO generator_runs (run_id,status,config_json,launch_nonce) VALUES (?, ?, ?, ?)', ('run', status, '{}', reservation))
+        before = conn.execute('SELECT * FROM generator_runs').fetchone()
+    monkeypatch.setattr(worker, '_BatchHeartbeat', lambda *args: _NoHeartbeat())
+    monkeypatch.setattr(worker, '_heartbeat_now', lambda: 'fixed')
+    monkeypatch.setattr(worker, '_process_creation_time', lambda pid: 42)
+    with pytest.raises(SystemExit) as exc:
+        worker._run('run', str(path), '', nonce)
+    assert exc.value.code == 1
+    with sqlite3.connect(path) as conn:
+        after = conn.execute('SELECT * FROM generator_runs').fetchone()
+    if accepted:
+        assert after[1] == 'error'
+        assert after[5] == 'missing date_from or date_to in config_json'
+    else:
+        assert after == before
+
+
+def test_cli_nonce_is_optional(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker, '_run', lambda *args: calls.append(args))
+    monkeypatch.setattr(sys, 'argv', ['worker', 'run', '--db-path', 'db'])
+    worker._cli()
+    assert calls == [('run', 'db', '', None)]
 
 
 class _NoHeartbeat:

@@ -1,6 +1,7 @@
 """Optional read-only Data monitor; no application imports or process control."""
 import argparse
 from collections import deque
+from datetime import datetime
 import http.client
 import json
 import math
@@ -49,12 +50,22 @@ class RecorderProgress:
 
     def observe(self, recorder):
         counter = recorder.get('current_session_diffs') if isinstance(recorder, dict) else None
+        session = recorder.get('recording_since') if isinstance(recorder, dict) else None
+        try:
+            if not isinstance(session, str) or not session:
+                raise ValueError
+            datetime.fromisoformat(session)
+        except ValueError:
+            self.previous = None
+            return 'recorder_unknown'
         if isinstance(counter, bool) or not isinstance(counter, int) or counter < 0:
             self.previous = None
             return 'recorder_unknown'
         previous = self.previous
-        self.previous = counter
-        if previous is not None and counter == previous:
+        self.previous = (session, counter)
+        if previous is None or previous[0] != session or counter < previous[1]:
+            return 'recorder_baseline'
+        if counter == previous[1]:
             return 'recorder_stalled'
         return 'ok'
 
@@ -74,6 +85,8 @@ class Incidents:
         self.queue.append(message)
 
     def observe(self, result):
+        if result == 'recorder_baseline':
+            result = 'recorder_stalled' if self.incident == 'recorder_stalled' else 'ok'
         if result == 'ok':
             if self.incident is not None:
                 self.enqueue('RECOVERY: ' + self.incident)

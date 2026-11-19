@@ -237,7 +237,7 @@ inicia ni detiene procesos ni recorders y no cambia el supervisor. Consume
 `GET /api/health/hot-path` y, solo con `--expect-l2-recorder`,
 `GET /api/recorder/depth-l2-raw/status`. El recorder L2 está desactivado por
 expectativa por defecto; solo activar el flag si debe estar grabando. Distingue
-stopped de unknown/unreachable. Con `running`, compara `current_session_diffs` entre polls: tras `--failures` lecturas consecutivas sin avance alerta `recorder_stalled`; al avanzar recupera. El primer poll establece la referencia; un contador inválido es unknown y una baja reinicia la referencia sin acreditar avance. Esto no prueba frescura persistida en disco.
+stopped de unknown/unreachable. Con `running`, compara `current_session_diffs` solo dentro de la misma sesión `recording_since`: tras `--failures` lecturas consecutivas sin avance alerta `recorder_stalled`; solo el avance dentro de una sesión recupera ese incidente. Una sesión nueva establece otra referencia sin recuperar un stall activo; una fecha de sesión ausente o inválida o un contador inválido es unknown, y una baja reinicia la referencia sin acreditar avance. Esto no prueba frescura persistida en disco.
 El hot-path reporta edad de aggTrade, conexión WS y salud; no verifica que un
 frontend o consumidor externo reciba datos end-to-end.
 

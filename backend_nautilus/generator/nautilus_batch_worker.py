@@ -8,7 +8,7 @@ the DB unchanged — JD-A-005 — so a ranking consumer can exclude them), and e
 
 Invocation (from generator_routes.py):
     {NAUTILUS_VENV_PATH} -m backend_nautilus.generator.nautilus_batch_worker \\
-        <run_id> --db-path PATH --launch-nonce NONCE [--cache-dir PATH]
+        <run_id> --db-path PATH [--launch-nonce NONCE] [--cache-dir PATH]
 
 FIDELITY GUARANTEE
     Missing or stale cache → error marked in DB with 'NAUTILUS_CACHE_MISSING:' prefix,
@@ -614,13 +614,10 @@ def _run(run_id: str, db_path: str, cache_dir: str, launch_nonce: str | None = N
     claimed = False
 
     try:
-        if not launch_nonce:
-            logger.error('Missing batch launch reservation for %s', run_id)
-            sys.exit(1)
         now = _heartbeat_now()
         cur = conn.execute("""UPDATE generator_runs SET status='in_progress', updated_at=?,
             worker_pid=?, worker_created=?, worker_heartbeat_at=?
-            WHERE run_id=? AND launch_nonce=? AND status='pending'""",
+            WHERE run_id=? AND launch_nonce IS ? AND status='pending'""",
             (now, os.getpid(), _process_creation_time(os.getpid()), now, run_id, launch_nonce))
         conn.commit()
         if cur.rowcount != 1:
@@ -932,7 +929,7 @@ def _cli() -> None:
         default="",
         help="Path to Nautilus indicator cache dir (default: auto-resolved)",
     )
-    parser.add_argument('--launch-nonce', required=True, help='Launch reservation nonce')
+    parser.add_argument('--launch-nonce', help='Launch reservation nonce (required for reserved runs)')
     args = parser.parse_args()
     _run(args.run_id, args.db_path, args.cache_dir, args.launch_nonce)
 

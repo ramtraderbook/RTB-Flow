@@ -154,11 +154,12 @@ def _reset_routes(monkeypatch, tmp_path):
 # ── S1: LLM iteration dispatches Nautilus worker ──────────────────────────────
 
 @pytest.mark.asyncio
-async def test_use_nautilus_true_spawns_worker_per_iteration(tmp_path):
+async def test_use_nautilus_true_spawns_worker_per_iteration(tmp_path, monkeypatch):
     """_eval_via_nautilus_subprocess spawnea nautilus_batch_worker con .venv-nautilus."""
     fake_python = str(tmp_path / "python.exe")
     (tmp_path / "python.exe").write_text("fake")
 
+    monkeypatch.chdir(tmp_path)
     iterator = _make_iterator(use_nautilus=True)
     assert iterator._use_nautilus is True, "_use_nautilus debe ser True"
 
