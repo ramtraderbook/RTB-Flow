@@ -5077,8 +5077,37 @@ def _run_supervisor_loop(split: bool | None = None) -> None:
 
 
 # ── CLI Commands ─────────────────────────────────────────────────────────────
-def cmd_start(daemon: bool, split: bool = False) -> None:
+def _report_daemon_startup(split: bool, *, wait_s: float, poll_s: float,
+                           sleep=time.sleep, now=time.monotonic) -> None:
+    """Report startup without changing supervisor state."""
+    try:
+        print("Esperando a que el backend arranque…")
+        started = now()
+        deadline = started + wait_s
+        while True:
+            trusted, occupant = _is_port_8000_trusted()
+            if trusted and occupant and _trusted_get("/recorder/depth-hf/status", timeout=5) is not None:
+                print(f"✅ Data arrancó en {_fmt_n(int(now() - started))} s")
+                cmd_status()
+                return
+            remaining = deadline - now()
+            if remaining <= 0:
+                break
+            print("Esperando al backend…")
+            sleep(min(poll_s, remaining))
+    except Exception:
+        pass
+    print("Data sigue arrancando o no se pudo confirmar su estado. Revisá "
+          "python scripts/supervisor.py status y python scripts/supervisor.py log --lines 100.")
+
+
+def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
     _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
+    if split:
+        if os.environ.get("RTB_DATA_RESEARCH_INPUTS") != "1":
+            print("⚠️ RTB_DATA_RESEARCH_INPUTS no está en 1: Probabilístico en vivo (contexto/escenarios) de Lab responderá 503")
+        if os.environ.get("RTB_DATA_AI_INPUTS") != "1":
+            print("⚠️ RTB_DATA_AI_INPUTS no está en 1: la IA de Lab no podrá generar análisis")
     if daemon:
         state = _load_state()
         sup_pid = _coerce_positive_int(state.get("supervisor_pid"))
@@ -5140,6 +5169,8 @@ def cmd_start(daemon: bool, split: bool = False) -> None:
         print(f"Supervisor iniciado en background (PID {proc.pid})")
         print(f"Log:    {LOG_PATH}")
         print(f"Estado: python scripts/supervisor.py status")
+        if wait and sys.stdout.isatty():
+            _report_daemon_startup(split, wait_s=BACKEND_COLD_START_WAIT_S, poll_s=3)
         return
 
     # Modo foreground
@@ -5841,6 +5872,7 @@ def main() -> None:
     )
 
     start_p.add_argument("--split", action="store_true", help="Separar rutas Lab del backend Data")
+    start_p.add_argument("--no-wait", action="store_true", help="No esperar la confirmación de arranque en modo daemon")
 
     sub.add_parser("status", help="Estado del supervisor, backend, frontend y recorder")
 
@@ -5882,7 +5914,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "start":
-        cmd_start(daemon=getattr(args, "daemon", False), split=getattr(args, "split", False))
+        cmd_start(daemon=getattr(args, "daemon", False), split=getattr(args, "split", False), wait=not args.no_wait)
     elif args.command == "status":
         cmd_status()
     elif args.command == "log":
