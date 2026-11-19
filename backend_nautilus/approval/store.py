@@ -550,6 +550,16 @@ class ApprovalStore:
             )
         return self.checkpoint(checkpoint_id)
 
+    def pending_checkpoints(self, operation_id: str) -> list[Checkpoint]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM strategy_approval_decisions WHERE operation_id=? AND status='PENDING' ORDER BY checkpoint_id",
+                (operation_id,),
+            ).fetchall()
+        return [Checkpoint(row['checkpoint_id'], row['operation_id'], row['kind'],
+                           row['subject_sha256'], json.loads(row['payload_json']), row['status'])
+                for row in rows]
+
     def checkpoint(self, checkpoint_id: str) -> Checkpoint:
         with self._connect() as db:
             row = db.execute("SELECT * FROM strategy_approval_decisions WHERE checkpoint_id=?", (checkpoint_id,)).fetchone()

@@ -101,6 +101,9 @@ def test_overlapping_bundle_starts_run_screening_once(tmp_path):
         results = await asyncio.gather(first, second)
         assert len(calls) == 1
         assert results[1]['reason'] == 'bundle_screening_in_progress'
+        assert results[0]['downstream_calls'] == 1
+        assert results[1]['downstream_calls'] == 0
+        assert (await workflow.start(bundle()))['downstream_calls'] == 0
 
     asyncio.run(exercise())
 

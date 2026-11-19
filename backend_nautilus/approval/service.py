@@ -9,6 +9,14 @@ from .bridge import project_parameters, stage_validated_yaml, validate_staging_i
 from .contracts import StaleDecision, sha256_json
 from .store import ApprovalStore
 from .terminal_verdict import TerminalVerdictStore
+from backend_nautilus.campaign.states import CampaignState
+
+_ADMISSIBLE_STATES = frozenset({
+    CampaignState.MINTED, CampaignState.CRIBADO_PASSED, CampaignState.REPLAY_PASSED,
+    CampaignState.WFO_PASSED, CampaignState.SENSITIVITY_PASSED, CampaignState.SCENARIOS_PASSED,
+    CampaignState.LATENCY_PASSED, CampaignState.OOS_PASSED, CampaignState.APPROVED_FOR_PAPER,
+    CampaignState.PAPER_PASSED, CampaignState.TESTNET_PASSED,
+})
 
 
 class CandidateAdmissionError(ValueError):
@@ -34,6 +42,8 @@ class ApprovalService:
             candidate = None
         if candidate is None or candidate['yaml_sha256'] != yaml_sha256:
             raise CandidateAdmissionError('campaign candidate missing or YAML hash mismatch')
+        if candidate['state'] not in _ADMISSIBLE_STATES:
+            raise CandidateAdmissionError('campaign candidate state is not admissible')
         operation = self.store.start(idempotency_key, candidate_id, yaml_sha256)
         staged = stage_validated_yaml(self.results_root, name, yaml_bytes, yaml_sha256)
         verify_staged_yaml(staged, yaml_sha256)
@@ -54,13 +64,25 @@ class ApprovalService:
         receipt = TerminalVerdictStore(self.store.path).get(operation_id)
         if receipt is not None:
             return receipt
-        return self._response(self.store.get(operation_id))
+        operation = self.store.get(operation_id)
+        if operation.status == 'AWAITING_OWNER':
+            pending = self.store.pending_checkpoints(operation_id)
+            if len(pending) > 1:
+                return self._response(operation) | {
+                    'status': 'AMBIGUOUS_PENDING', 'next_action': 'resolve_ambiguity',
+                    'pending_checkpoints': [{'checkpoint_id': cp.checkpoint_id, 'kind': cp.kind} for cp in pending],
+                }
+            if len(pending) == 1:
+                return self._response(operation, pending[0])
+        return self._response(operation)
 
     def resume(self, operation_id: str) -> dict[str, Any]:
         value = self.status(operation_id)
         if 'verdict' in value or value.get('status') in {'COMPLETE', 'FAILED'}:
             return value
-        if value.get('status') == 'AWAITING_OWNER':
+        if value.get('status') == 'AMBIGUOUS_PENDING':
+            return value
+        if value.get('status') == 'AWAITING_OWNER' and 'checkpoint' in value:
             return value | {'next_action': 'approve'}
         return value | {
             'status': 'BLOCKED',

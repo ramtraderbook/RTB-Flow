@@ -49,6 +49,15 @@ def _start_args(source, name, digest, key="key"):
             "--strategy-name", name, "--yaml-path", str(source), "--yaml-sha256", digest]
 
 
+def test_missing_database_start_does_not_create_file(tmp_path):
+    source = tmp_path / 'source.yaml'
+    source.write_bytes(b'name: alpha\n')
+    result = _cli(tmp_path, *_start_args(source, 'alpha', sha256_bytes(source.read_bytes())))
+    assert (result.returncode, result.stdout, result.stderr) == (2, '', 'campaign candidate missing or YAML hash mismatch\n')
+    assert not (tmp_path / 'approval.db').exists()
+    assert not (tmp_path / 'staging').exists()
+
+
 def test_invalid_hash_rejected_before_service_and_cli_persist(tmp_path):
     source = tmp_path / "source.yaml"
     source.write_bytes(b"name: alpha\n")
@@ -198,6 +207,15 @@ def test_start_valid_name_preserves_output(tmp_path, capsys):
     assert captured.err == "" and response["status"] == "AWAITING_OWNER"
     assert response["checkpoint"]["payload"]["parameters"] == {"length": 14}
     assert (root / "alpha.yaml").read_bytes() == yaml_path.read_bytes()
+
+
+@pytest.mark.parametrize("command", ["status", "resume"])
+def test_unknown_operation_is_cleanly_refused(tmp_path, command):
+    ApprovalStore(tmp_path / "approval.db")
+    before = (tmp_path / "approval.db").read_bytes()
+    result = _cli(tmp_path, command, "--operation-id", "missing")
+    assert (result.returncode, result.stdout, result.stderr) == (2, "", "unknown operation: missing\n")
+    assert (tmp_path / "approval.db").read_bytes() == before
 
 
 def test_terminal_resume_returns_committed_receipt_without_second_advance(tmp_path, capsys):

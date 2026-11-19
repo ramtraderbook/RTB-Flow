@@ -47,6 +47,9 @@ def main(argv: list[str] | None = None) -> int:
         except UnsafeArtifact as exc:
             print(str(exc), file=sys.stderr)
             return 2
+        if not Path(args.db).is_file():
+            print('campaign candidate missing or YAML hash mismatch', file=sys.stderr)
+            return 2
     service = ApprovalService(ApprovalStore(args.db), args.results_root)
     if args.command == "start":
         try:
@@ -54,12 +57,17 @@ def main(argv: list[str] | None = None) -> int:
         except CandidateAdmissionError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-    elif args.command == "resume":
-        value = service.resume(args.operation_id)
-    elif args.command == "approve":
-        value = service.approve(args.operation_id, args.checkpoint_id, args.subject_sha256)
+    elif args.command in {"resume", "status"}:
+        try:
+            value = (service.resume(args.operation_id) if args.command == "resume"
+                     else service.status(args.operation_id))
+        except KeyError as exc:
+            if exc.args != (args.operation_id,):
+                raise
+            print(f"unknown operation: {args.operation_id}", file=sys.stderr)
+            return 2
     else:
-        value = service.status(args.operation_id)
+        value = service.approve(args.operation_id, args.checkpoint_id, args.subject_sha256)
     print(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
     return 0
 

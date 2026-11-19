@@ -214,10 +214,9 @@ _ROBUSTNESS_CLI = PROJECT_ROOT / "scripts" / "run_robustness.py"
 # `--use-nautilus-cache` (CLAUDE.md "Cribado NUNCA para PnL/WR").
 _CRIBADO_GATE_ID = "cribado"
 
-# Cadena post-MINTED que este driver implementa (design.md D-8's escalera,
-# limitada a `APPROVED_FOR_PAPER` -- ver "Alcance explicito" arriba). Mapea
-# el estado ACTUAL persistido -> gate_id del PROXIMO stage a correr. Mismo
-# orden que `states._CHAIN` desde `MINTED` hasta `OOS_PASSED`.
+# Cadena post-MINTED hasta APPROVED_FOR_REAL: paper, testnet y
+# approved_for_real evaluan evidencia existente, sin lanzar sesiones ni armar
+# mainnet. Mapea el estado ACTUAL al gate_id del PROXIMO stage.
 _NEXT_GATE_ID: dict[CampaignState, str] = {
     CampaignState.MINTED: "cribado",
     CampaignState.CRIBADO_PASSED: "replay",
@@ -302,8 +301,8 @@ def _next_gate_id(state: CampaignState) -> str:
         )
     raise UnknownStageError(
         f"estado {state.value!r} no tiene un stage siguiente declarado en "
-        f"este driver (limite superior actual de la escalera implementada: "
-        f"APPROVED_FOR_PAPER -- ver docstring de modulo)"
+        f"este driver (paper, testnet y approved_for_real solo evaluan "
+        f"evidencia; no lanzan sesiones ni arman mainnet)"
     )
 
 

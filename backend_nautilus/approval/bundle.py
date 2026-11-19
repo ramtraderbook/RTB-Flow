@@ -147,6 +147,7 @@ class BundleWorkflow:
             and receipt["subject_sha256"] == bundle.manifest_sha256
             for receipt in self.approval_store.receipts(operation.operation_id)
         )
+        downstream_calls = 0
         if self.screening_runner is not None and not screened:
             stage, claimed = self.approval_store.claim_stage_run(
                 operation.operation_id, operation.validated_candidate_id, "bundle_screening",
@@ -166,6 +167,7 @@ class BundleWorkflow:
                 if screened:
                     self.approval_store.release_stage_run(stage.stage_run_id)
                 else:
+                    downstream_calls = 1
                     result = self.screening_runner(run_id, runtime)
                     if inspect.isawaitable(result):
                         await result
@@ -176,7 +178,8 @@ class BundleWorkflow:
             except BaseException:
                 self.approval_store.release_stage_run(stage.stage_run_id)
                 raise
-        return self._response(self.approval_store.get(operation.operation_id), run_id)
+        return self._response(self.approval_store.get(operation.operation_id), run_id,
+                              downstream_calls=downstream_calls)
 
     @staticmethod
     def _response(operation, run_id: str, **extra: Any) -> dict[str, Any]:
