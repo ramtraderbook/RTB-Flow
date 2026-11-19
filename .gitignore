@@ -24,6 +24,9 @@ logs/*.prof
 logs/profile_*.txt
 logs/ai_last_raw.txt
 logs/supervisor_state.json
+logs/lab_supervisor_state.json
+logs/lab_supervisor_stop.json
+logs/lab_supervisor.lock
 # Local shutdown requests and receipts contain secret stop tokens.
 logs/cooperative_control/
 logs/full_suite_status.txt
