@@ -7,6 +7,29 @@ from fastapi.testclient import TestClient
 
 from backend_nautilus.api import campaign_routes
 from backend_nautilus.campaign.store import CampaignStore
+from backend.storage.database import Database
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_lab_connect_existing_accepts_data_schema_and_legacy_stage_schema(tmp_path, legacy):
+    db = tmp_path / 'data.db'
+    data = Database(str(db))
+    await data.connect()
+    await data.close()
+    if legacy:
+        with sqlite3.connect(db) as conn:
+            conn.execute('DROP TABLE campaign_stage_runs')
+    lab = Database(str(db))
+    await lab.connect_existing()
+    await lab.close()
+    if legacy:
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT name FROM sqlite_master WHERE name='campaign_stage_runs'").fetchone() is None
+        from backend_nautilus.campaign.stage_runs import StageRunStore
+        StageRunStore(db, lambda: 0, None)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT sql FROM sqlite_master WHERE name='campaign_stage_runs_active'").fetchone()[0].startswith('CREATE UNIQUE INDEX')
 
 
 def test_lab_campaigns_use_explicit_shared_database(tmp_path, monkeypatch):

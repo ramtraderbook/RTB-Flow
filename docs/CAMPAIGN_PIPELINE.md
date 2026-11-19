@@ -46,3 +46,18 @@ El PID identifica el wrapper propio, no necesariamente el CLI interno. Plataform
 Captura stdout/stderr en archivos temporales propios, espera el árbol y cierra su contención antes de devolver `subprocess.CompletedProcess`. Conserva argumentos/código de salida, incluso no-cero; decodifica con el encoding por defecto y saltos universales, como `subprocess.run(text=True)`. Los archivos se cierran también ante errores. Propaga el timeout o la incertidumbre de limpieza sin traducirlos a éxito, sin retries y sin adjuntar salida parcial al timeout. Sólo Windows; no hay fallback sin contención. El plazo limita al proceso, no a la posterior lectura/decodificación; no se impone aquí un límite de bytes capturados.
 
 No concede aprobación, propiedad persistida ni un lease. La prueba de integración utiliza un CLI sintético y recibos temporales ligados al YAML/ventana: no es un Replay productivo ni evidencia financiera.
+
+
+### Recovering interrupted bundle screening
+
+An expired screening claim is not proof that a subprocess or thread stopped. Automatic
+recovery requires the original and replacement workflows to declare
+`screening_in_process=True`, an expired lease, and proof the original process identity
+is gone. The default is false; never declare this for a runner that can leave work outside
+its process. Unknown or inaccessible identities fail closed.
+
+After independently verifying that **all** screening work, including children, has stopped,
+an operator can run `python scripts/run_codex_strategy_approval.py --db <db> --results-root
+<results-root> release-screening --operation-id <id> --confirm-no-screening`. The command
+refuses a live or unprobeable recorded owner; legacy claims without an owner require the
+same explicit confirmation. The release and proof receipt are committed atomically.

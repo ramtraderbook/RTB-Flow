@@ -218,6 +218,33 @@ def test_unknown_operation_is_cleanly_refused(tmp_path, command):
     assert (tmp_path / "approval.db").read_bytes() == before
 
 
+def test_accepted_resume_runs_one_library_step(tmp_path, capsys, monkeypatch):
+    from backend_nautilus.tests.test_campaign_library_execution import inputs as fixture
+    from scripts import run_campaign
+    data = fixture.__wrapped__(tmp_path)
+    with sqlite3.connect(data['db_path']) as db:
+        version = db.execute('SELECT version_id FROM campaign_strategy_configs WHERE config_id=?', (data['config_id'],)).fetchone()[0]
+        yaml_bytes = db.execute('SELECT yaml_bytes FROM campaign_strategy_versions WHERE version_id=?', (version,)).fetchone()[0]
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=? WHERE candidate_id='d'", (version,))
+    service = ApprovalService(ApprovalStore(data['db_path']), data['staging_root'])
+    started = service.start('key', 'd', 'test', yaml_bytes, version)
+    cp = started['checkpoint']
+    service.approve(started['operation_id'], cp['checkpoint_id'], cp['subject_sha256'])
+    calls = []
+    def run(args):
+        calls.append(args)
+        return {'status': 'BUSY', 'stage': 'cribado'}
+    monkeypatch.setattr(run_campaign, 'run_candidate', run)
+    code = main(['--db', str(data['db_path']), '--results-root', str(data['results_root']), 'resume',
+                 '--operation-id', started['operation_id'], '--staging-root', str(data['staging_root']),
+                 '--examples', str(data['examples_path']), '--smoke-from', data['smoke_from'],
+                 '--smoke-to', data['smoke_to'], '--actor', 'test', '--ts-ms', '0',
+                 '--run-timeout-s', '1', '--cleanup-timeout-s', '1'])
+    assert code == 3 and json.loads(capsys.readouterr().out)['status'] == 'BUSY'
+    assert len(calls) == 1 and calls[0].max_steps == 1 and calls[0].candidate_id == 'd'
+    assert calls[0].config_id == data['config_id'] and calls[0].campaign_id == 'c'
+
+
 def test_terminal_resume_returns_committed_receipt_without_second_advance(tmp_path, capsys):
     db_path = tmp_path / "approval.db"
     operation, receipt = _commit_terminal(db_path)

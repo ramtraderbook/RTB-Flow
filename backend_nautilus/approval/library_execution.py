@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import date
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +29,8 @@ from backend_nautilus.campaign.library_runner import advance_library_step
 from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.campaign.process_identity import SystemProcessProbe, ProbeError
 
 
 async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
@@ -40,7 +43,15 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise ValueError('max_steps must be a positive integer')
     factory = BoundedJobProcessFactory(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
-    runner = BoundedSubprocessRunner(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
+    bounded_runner = BoundedSubprocessRunner(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
+    cleanup_proven = [True]
+
+    def runner(*args, **kwargs):
+        cleanup_proven[0] = False
+        result = bounded_runner(*args, **kwargs)
+        cleanup_proven[0] = True
+        return result
+
     for value in (smoke_from, smoke_to):
         if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
             raise ValueError('smoke dates must be ISO UTC days')
@@ -82,6 +93,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
     # writer and verifier remain the existing authorities.
     name = 'campaign_' + hashlib.sha256(json.dumps([config_id, campaign_id, candidate_id], ensure_ascii=True).encode('utf-8')).hexdigest()
     validate_staging_input(staging_root, name, data, config['version_id'])
+    owner_id = 'library:' + uuid.uuid4().hex
+    stage_clock = clock or (lambda: time.time_ns() // 1_000_000)
     jobs = JobManager(job_id_prefix='campaign', results_root=results_root,
                       logs_dir=results_root / 'logs', scratch_dirname='_campaign_jobs', process_factory=factory)
 
@@ -148,16 +161,42 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         raise ValueError('clock must return nonnegative integer milliseconds')
                 if state in {CampaignState.IDEA, CampaignState.GENERATED, CampaignState.STATIC_VALIDATED,
                              CampaignState.SMOKE_PASSED, CampaignState.SEMANTIC_VERIFIED}:
+                    claim = None
+                    runs = None
+                    def claim_for(dispatched_state):
+                        nonlocal claim, runs
+                        stage = 'smoke' if dispatched_state == CampaignState.STATIC_VALIDATED else 'semantic_verification'
+                        runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
+                        plan = hashlib.sha256(json.dumps([stage, config['version_id'], smoke_from, smoke_to,
+                            semantic.examples_file], sort_keys=True, default=str).encode()).hexdigest()
+                        attempt = runs.claim(campaign_id, candidate_id, stage, plan, config['version_id'],
+                            owner_id, 60_000, stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
+                            expected_state=dispatched_state.value)
+                        if not attempt.acquired:
+                            return {'status': 'BUSY', 'reason': attempt.reason,
+                                    'run_id': (attempt.run or {}).get('run_id'), 'stage': stage}
+                        claim = attempt
+                        return None
+                    cleanup_proven[0] = True
                     try:
                         outcome = advance_library_step(store, config_id=config_id, campaign_id=campaign_id,
                             candidate_id=candidate_id, staging_root=staging_root, now_ms=timestamp, actor=actor,
                             smoke_results_dir='', acceptance_examples=semantic.examples_file,
-                            static_gate=StaticValidationGate(validate_static), smoke_gate=FreshSmoke(), semantic_gate=Semantic())
+                            static_gate=StaticValidationGate(validate_static), smoke_gate=FreshSmoke(), semantic_gate=Semantic(),
+                            claim_for=claim_for)
                     except subprocess.TimeoutExpired:
                         # Its text repeats the command line; report only that the budget expired.
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': 'step timed out'}
                     except (OSError, RuntimeError, ApprovalError) as exc:
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': str(exc)}
+                    # A returned bounded runner has confirmed containment cleanup.
+                    # An exception during the runner leaves child absence unknown,
+                    # so retain SPAWNING for conservative operator recovery.
+                    if claim and cleanup_proven[0]:
+                        if outcome['status'] == 'ADVANCED':
+                            runs.complete(claim.run['run_id'], owner_id)
+                        else:
+                            runs.fail(claim.run['run_id'], owner_id)
                     steps += 1
                     if outcome['status'] != 'ADVANCED':
                         return {**outcome, 'steps': steps}
@@ -167,7 +206,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     driver = CampaignDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
                         strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
                         logs_dir=str(results_root / 'logs'), job_manager=jobs,
-                        clock=clock or (lambda: time.time_ns() // 1_000_000))
+                        owner_id=owner_id, clock=stage_clock,
+                        stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000))
                     try:
                         outcome = await driver.resume(now_ms=timestamp, actor=actor,
                             stage_inputs=stage_inputs)
@@ -182,8 +222,25 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     return {'status': 'NO_PROGRESS', 'state': after, 'steps': steps}
             return {'status': 'STEP_LIMIT', 'state': store.get_candidate(candidate_id)['state'], 'steps': steps}
         finally:
+            cancelled = False
             for job in jobs.jobs.values():
                 if job.status == 'running':
                     result = jobs.cancel(job.job_id)
                     if result['status'] != 'cancelled':
                         raise RuntimeError('owned job cleanup unconfirmed')
+                    cancelled = True
+            if cancelled:
+                probe = SystemProcessProbe()
+                runs = StageRunStore(db_path, stage_clock, probe)
+                for run in runs.list_runs(candidate_id):
+                    if run['owner_id'] != owner_id or run['status'] != 'RUNNING':
+                        continue
+                    try:
+                        identity = probe.identity(run['child_pid'])
+                        gone = not identity.alive or (identity.created_at is not None
+                                and identity.created_at != run['child_created_at'])
+                        if gone:
+                            runs.fail(run['run_id'], owner_id)
+                    except ProbeError:
+                        # Unknown child identity must remain active for recovery.
+                        pass

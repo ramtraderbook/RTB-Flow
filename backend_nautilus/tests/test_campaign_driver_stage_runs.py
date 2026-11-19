@@ -69,7 +69,14 @@ def test_spawn_error_is_failed_and_retry_acquires(tmp_path):
     _seed_campaign(db, 'camp1')
     _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
     runs = StageRunStore(db, lambda: 100, Probe())
-    jobs = _FakeJobManager([lambda: (None, 'error', 'failed'), lambda: (None, 'error', 'failed again')])
+    from fastapi import HTTPException
+    class FailedSpawn:
+        def __init__(self):
+            self.spawn_calls = []
+        async def spawn(self, **kwargs):
+            self.spawn_calls.append(kwargs)
+            raise HTTPException(status_code=500, detail='spawn failed')
+    jobs = FailedSpawn()
     driver = _make_driver(store, tmp_path, job_manager=jobs)
     driver._stage_runs = runs
     for attempt in (1, 2):
@@ -174,3 +181,147 @@ def test_dead_owner_and_child_reclaimed_before_one_spawn(tmp_path):
     assert asyncio.run(driver.advance(now_ms=_NOW_MS)).verdict.value == 'PASS'
     assert [row['status'] for row in runs.list_runs()] == ['ABANDONED', 'COMPLETE']
     assert len(jobs.spawn_calls) == 1
+
+
+@pytest.mark.parametrize('mode', ['cancel', 'error'])
+def test_unidentified_spawn_remains_active(tmp_path, mode):
+    from types import SimpleNamespace
+    from backend_nautilus.campaign.driver import CampaignDriver
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    class UnknownProbe(Probe):
+        def identity(self, pid):
+            return ProcessIdentity(True, None)
+    runs = StageRunStore(db, lambda: 100, UnknownProbe())
+    class Jobs:
+        async def spawn(self, **kwargs):
+            if mode == 'error':
+                return SimpleNamespace(proc=SimpleNamespace(pid=11), status='error', error='cleanup unconfirmed')
+            class Job:
+                proc = SimpleNamespace(pid=11)
+                @property
+                def status(self):
+                    raise asyncio.CancelledError()
+            return Job()
+    driver = CampaignDriver(store, campaign_id='camp1', candidate_id='cand1',
+                            strategy_name='momentum_long', strategies_dir=str(tmp_path),
+                            stage_runs=runs, job_manager=Jobs())
+    if mode == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(driver.advance(now_ms=_NOW_MS))
+    else:
+        assert asyncio.run(driver.advance(now_ms=_NOW_MS)).verdict.value == 'ENGINE_ERROR'
+    assert runs.list_runs()[0]['status'] == 'SPAWNING'
+
+
+def test_stage_plan_ignores_downstream_inputs(tmp_path):
+    from backend_nautilus.campaign.driver import StageInputs
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([lambda: (None, 'error', 'error'), lambda: (None, 'error', 'error')]))
+    driver._stage_runs = runs
+    for n in (1, 2):
+        asyncio.run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=n)))
+    assert runs.list_runs()[0]['plan_sha256'] == runs.list_runs()[1]['plan_sha256']
+
+
+def test_poll_deadline_cancels_job(tmp_path):
+    from types import SimpleNamespace
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    clock = [100]
+    runs = StageRunStore(db, lambda: clock[0], Probe())
+    class Jobs:
+        cancelled = False
+        async def spawn(self, **kwargs):
+            class Job:
+                job_id = 'job'
+                proc = SimpleNamespace(pid=11)
+                error = 'deadline'
+                @property
+                def status(self):
+                    clock[0] += 10
+                    return 'cancelled' if jobs.cancelled or clock[0] > 200 else 'running'
+            return Job()
+        def cancel(self, job_id):
+            self.cancelled = True
+    jobs = Jobs()
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    driver._stage_runs = runs
+    driver._stage_deadline_ms = 130
+    from backend_nautilus.campaign.driver import StageRunBusy
+    with pytest.raises(StageRunBusy, match='deadline_exceeded'):
+        asyncio.run(driver.advance(now_ms=_NOW_MS, poll_interval_s=0))
+    assert jobs.cancelled
+    assert runs.list_runs()[0]['status'] == 'RUNNING'
+
+
+def test_dead_child_valid_output_reused(tmp_path):
+    from backend_nautilus.tests.test_campaign_driver import _write_metrics, _IS_FROM, _IS_TO
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    class RecoverProbe(Probe):
+        dead = False
+        def identity(self, pid):
+            return ProcessIdentity(not self.dead, 1.0 if not self.dead else None)
+    probe = RecoverProbe()
+    runs = StageRunStore(db, lambda: 100, probe)
+    output = tmp_path / 'output'
+    _write_metrics(output, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'SCREENING', 'total_trades': 1})
+    jobs = _FakeJobManager([])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    driver._stage_runs = runs
+    async def crash(gate_id, ctx, inputs, interval):
+        runs.mark_spawned(driver._active_run['run_id'], driver._owner_id, 11, 1.0)
+        runs.set_output(driver._active_run['run_id'], driver._owner_id, str(output))
+        raise asyncio.CancelledError()
+    original = driver._evaluate_stage
+    driver._evaluate_stage = crash
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(driver.advance(now_ms=_NOW_MS))
+    probe.dead = True
+    driver._evaluate_stage = original
+    assert asyncio.run(driver.resume(now_ms=_NOW_MS)).verdict.value == 'PASS'
+    assert not jobs.spawn_calls
+    assert 'reused_output' in runs.list_runs()[0]['recovery_proof_json']
+
+
+def test_unconfirmed_cleanup_cannot_be_retried_after_owner_dies(tmp_path):
+    from types import SimpleNamespace
+    from backend_nautilus.campaign.driver import StageRunBusy
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    class DeadProbe(Probe):
+        dead = False
+        child_dead = False
+        def identity(self, pid):
+            return ProcessIdentity(False, None) if self.dead or (pid == 11 and self.child_dead) else ProcessIdentity(True, 1.0)
+    probe = DeadProbe()
+    runs = StageRunStore(db, lambda: 100, probe)
+    class Jobs:
+        _containment_failed = True
+        async def spawn(self, **kwargs):
+            class Job:
+                proc = SimpleNamespace(pid=11)
+                error = 'cleanup unconfirmed'
+                output_path = None
+                @property
+                def status(self):
+                    probe.child_dead = True
+                    return 'error'
+            return Job()
+    driver = _make_driver(store, tmp_path, job_manager=Jobs())
+    driver._stage_runs = runs
+    assert asyncio.run(driver.advance(now_ms=_NOW_MS)).verdict.value == 'ENGINE_ERROR'
+    assert runs.list_runs()[0]['status'] in ('RUNNING', 'SPAWNING')
+    probe.dead = True
+    other = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    other._stage_runs = runs
+    with pytest.raises(StageRunBusy):
+        asyncio.run(other.advance(now_ms=_NOW_MS))

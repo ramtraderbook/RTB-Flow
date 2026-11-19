@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
+import logging
 import re
 import time
 from typing import Any, Awaitable, Callable, Literal
@@ -19,6 +19,8 @@ from backend_nautilus.campaign.process_identity import ProbeError, SystemProcess
 
 from .contracts import sha256_json
 from .store import ApprovalStore
+
+logger = logging.getLogger(__name__)
 
 
 class _Frozen(BaseModel):
@@ -72,6 +74,7 @@ class BundleWorkflow:
         clock: Callable[[], int] | None = None,
         probe: Any = None,
         lease_ms: int = 24 * 60 * 60 * 1000,
+        screening_in_process: bool = False,
     ) -> None:
         self.storage = storage
         self.approval_store = approval_store
@@ -82,6 +85,7 @@ class BundleWorkflow:
         if lease_ms <= 0:
             raise ValueError('lease must be positive')
         self.lease_ms = lease_ms
+        self.screening_in_process = screening_in_process
 
     async def _heartbeat(self, stage_run_id: str) -> None:
         while True:
@@ -178,6 +182,7 @@ class BundleWorkflow:
                 bundle.manifest_sha256, bundle.manifest_sha256, "bundle_workflow",
                 run_id, now_ms=self.clock(), lease_ms=self.lease_ms,
                 owner=(pid, identity.created_at), probe=self.probe,
+                screening_in_process=self.screening_in_process,
             )
             if not claimed:
                 return self._response(self.approval_store.get(operation.operation_id), run_id,
@@ -200,12 +205,20 @@ class BundleWorkflow:
                             await result
                     finally:
                         heartbeat.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
+                        try:
                             await heartbeat
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            logger.exception("Bundle screening heartbeat failed for %s", stage.stage_run_id)
                     self.approval_store.complete_stage_run(
                         stage.stage_run_id, bundle.manifest_sha256, now_ms=self.clock(),
                         receipt=("bundle_screening_completed", bundle.manifest_sha256, {"run_id": run_id}),
                     )
+            except asyncio.CancelledError:
+                # Cancellation of an awaitable does not prove underlying work (e.g.
+                # a to_thread worker or subprocess) has stopped. Keep the claim.
+                raise
             except BaseException:
                 self.approval_store.release_stage_run(stage.stage_run_id)
                 raise

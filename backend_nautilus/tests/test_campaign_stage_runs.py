@@ -179,3 +179,60 @@ def test_complete_binding_and_mutation_guards(setup):
     with pytest.raises(StageRunError):
         store.heartbeat(run_id, 'owner', 5)
     assert store.list_runs() == before
+
+
+def test_expired_deadline_refuses_initial_claim(setup):
+    store, _, _, _ = setup
+    result = claim(store, deadline=100)
+    assert not result.acquired and result.reason == 'deadline_exceeded'
+    assert store.list_runs() == []
+
+
+def test_claim_rejects_stale_candidate_state(setup):
+    store, _, _, db = setup
+    from backend_nautilus.tests.test_campaign_driver import _seed_campaign, _seed_candidate_at
+    _seed_campaign(db, 'campaign')
+    _seed_candidate_at(db, 'campaign', 'candidate', 'CRIBADO_PASSED')
+    result = store.claim('campaign', 'candidate', 'cribado', 'plan', 'input',
+                         'owner', 5, expected_state='MINTED')
+    assert not result.acquired and result.reason == 'state_changed'
+    assert store.list_runs() == []
+
+
+def test_deadline_sampled_after_write_lock(setup):
+    import sqlite3
+    import threading
+    store, clock, _, db = setup
+    lock = sqlite3.connect(db)
+    lock.execute("BEGIN IMMEDIATE")
+    started = threading.Event()
+    def attempt():
+        started.set()
+        return claim(store, deadline=120)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(attempt)
+        started.wait()
+        clock[0] = 121
+        lock.commit()
+        result = future.result()
+    lock.close()
+    assert result.reason == 'deadline_exceeded'
+    assert store.list_runs() == []
+
+
+def test_relative_output_is_bound_at_record_time(setup, tmp_path, monkeypatch):
+    store, _, probe, _ = setup
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / 'report'
+    output.mkdir()
+    (output / 'metrics.json').write_text('{}', encoding='utf-8')
+    first = store.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 5)
+    store.mark_spawned(first.run['run_id'], 'owner', 20, 2.0)
+    store.set_output(first.run['run_id'], 'owner', 'report')
+    probe.states[10] = ProcessIdentity(False, None)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    result = store.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'new', 5)
+    assert result.reason == 'recovered_output'
+    assert result.run['output_ref'] == str(output)

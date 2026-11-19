@@ -157,7 +157,7 @@ import hashlib
 import json
 import os
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -212,6 +212,15 @@ from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
+
+# Only inputs consumed by each gate participate in its durable plan binding.
+_STAGE_INPUT_FIELDS = {
+    "cribado": ("cribado_results_dir",),
+    "replay": ("replay_results_dir",),
+    "oos": ("oos_results_dir",),
+    "wfo": ("wfo_json_path", "accept_wfo_warning"),
+    "sensitivity": ("robustness_json_path", "replay_results_dir", "sensitivity_n_trials", "sensitivity_thresholds"),
+}
 
 
 class StageRunBusy(RuntimeError):
@@ -454,6 +463,7 @@ class CampaignDriver:
         self._stage_lease_ms = stage_lease_ms
         self._stage_deadline_ms = stage_deadline_ms
         self._active_run = None
+        self._job_started = False
         self._campaign_id = campaign_id
         self._candidate_id = candidate_id
         self._strategy_name = strategy_name
@@ -678,14 +688,20 @@ class CampaignDriver:
 
         if gate_id in SPAWNING_GATES:
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
-                    "stage_inputs": asdict(stage_inputs)}
+                    "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS[gate_id]}}
             digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"), default=repr).encode()).hexdigest()
             claim = self._stage_runs.claim(self._campaign_id, self._candidate_id, gate_id, digest,
                                            candidate_row["yaml_sha256"], self._owner_id,
-                                           self._stage_lease_ms, self._stage_deadline_ms)
+                                           self._stage_lease_ms, self._stage_deadline_ms,
+                                           expected_state=current_state.value)
             if not claim.acquired:
                 raise StageRunBusy(claim.reason, claim.run)
             self._active_run = claim.run
+            if claim.reason == 'recovered_output':
+                field = {'cribado': 'cribado_results_dir', 'replay': 'replay_results_dir',
+                         'oos': 'oos_results_dir', 'wfo': 'wfo_json_path',
+                         'sensitivity': 'robustness_json_path'}[gate_id]
+                stage_inputs = replace(stage_inputs, **{field: claim.run['output_ref']})
         try:
             if gate_id == "oos":
                 gate_result = await self._run_oos_gate(
@@ -699,23 +715,32 @@ class CampaignDriver:
                 if gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                     self._stage_runs.complete(self._active_run["run_id"], self._owner_id, evidence_ref=str(gate_result_id))
                 else:
-                    self._stage_runs.fail(self._active_run["run_id"], self._owner_id)
+                    self._fail_run_if_safe()
             return gate_result
         except BaseException:
             if self._active_run:
-                try:
-                    row = next(r for r in self._stage_runs.list_runs(self._candidate_id)
-                               if r['run_id'] == self._active_run['run_id'])
-                    if row['child_pid'] is None or self._stage_runs._observed(
-                        row['child_pid'], row['child_created_at']
-                    ) == 'gone':
-                        self._stage_runs.fail(row['run_id'], self._owner_id)
-                except Exception:
-                    # Uncertain identity or persistence leaves ownership intact.
-                    pass
+                self._fail_run_if_safe()
             raise
         finally:
             self._active_run = None
+            self._job_started = False
+
+    def _fail_run_if_safe(self):
+        try:
+            if getattr(self._jobs, '_containment_failed', False):
+                self._stage_runs.mark_cleanup_unconfirmed(self._active_run['run_id'], self._owner_id)
+                return
+            row = next(r for r in self._stage_runs.list_runs(self._candidate_id)
+                       if r['run_id'] == self._active_run['run_id'])
+            if row['child_pid'] is None:
+                safe = not self._job_started
+            else:
+                safe = self._stage_runs._observed(row['child_pid'], row['child_created_at']) == 'gone'
+            if safe:
+                self._stage_runs.fail(row['run_id'], self._owner_id)
+        except Exception:
+            # Uncertain identity or persistence leaves ownership intact.
+            pass
 
     def _bind_oos_verdict_if_consuming(
         self, gate_id: str, gate_result: GateResult, gate_result_id: int
@@ -1103,6 +1128,10 @@ class CampaignDriver:
         (`_subprocess_job.TERMINAL_STATUSES`). `asyncio.sleep`, nunca
         `time.sleep` -- ver docstring de modulo, "No lee reloj..."."""
         run = self._active_run
+        self._job_started = hasattr(job, "proc")
+        output = getattr(job, 'output_path', None)
+        if run and output is not None:
+            self._stage_runs.set_output(run['run_id'], self._owner_id, output)
         last_heartbeat = self._stage_runs.clock() if run else None
         pid = getattr(getattr(job, "proc", None), "pid", None)
         if run and isinstance(pid, int) and not isinstance(pid, bool):
@@ -1113,6 +1142,9 @@ class CampaignDriver:
             except ProbeError:
                 pass
         while job.status not in TERMINAL_STATUSES:
+            if run and run['deadline_at_ms'] is not None and self._stage_runs.clock() >= run['deadline_at_ms']:
+                self._jobs.cancel(job.job_id)
+                raise StageRunBusy('deadline_exceeded', run)
             if run and self._stage_runs.clock() - last_heartbeat >= self._stage_lease_ms / 3:
                 self._stage_runs.heartbeat(run["run_id"], self._owner_id, self._stage_lease_ms)
                 last_heartbeat = self._stage_runs.clock()

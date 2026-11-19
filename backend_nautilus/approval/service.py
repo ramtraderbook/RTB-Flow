@@ -76,7 +76,7 @@ class ApprovalService:
                 return self._response(operation, pending[0])
         return self._response(operation)
 
-    def resume(self, operation_id: str) -> dict[str, Any]:
+    def resume(self, operation_id: str, execute_step=None) -> dict[str, Any]:
         value = self.status(operation_id)
         if 'verdict' in value or value.get('status') in {'COMPLETE', 'FAILED'}:
             return value
@@ -84,6 +84,15 @@ class ApprovalService:
             return value
         if value.get('status') == 'AWAITING_OWNER' and 'checkpoint' in value:
             return value | {'next_action': 'approve'}
+        if value.get('status') == 'READY' and execute_step is not None:
+            operation = self.store.get(operation_id)
+            with self.store._connect() as db:
+                decisions = db.execute("SELECT subject_sha256 FROM strategy_approval_decisions WHERE operation_id=? AND kind='PARAMETERS' AND status='ACCEPTED'", (operation_id,)).fetchall()
+                link = db.execute("SELECT l.campaign_id,l.config_id,c.version_id,v.yaml_bytes FROM campaign_strategy_links l JOIN campaign_strategy_configs c ON c.config_id=l.config_id JOIN campaign_strategy_versions v ON v.version_id=c.version_id WHERE l.candidate_id=?", (operation.validated_candidate_id,)).fetchone()
+            if (len(decisions) != 1 or link is None or link['version_id'] != operation.yaml_sha256
+                    or decisions[0]['subject_sha256'] != sha256_json(project_parameters(link['yaml_bytes']))):
+                raise CandidateAdmissionError('accepted parameters or campaign binding unavailable')
+            return execute_step(link['config_id'], link['campaign_id'], operation.validated_candidate_id)
         return value | {
             'status': 'BLOCKED',
             'reason': 'campaign stage plan, producer, input binding and artifact path are not supplied by this CLI',

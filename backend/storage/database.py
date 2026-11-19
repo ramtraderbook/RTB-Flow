@@ -304,14 +304,19 @@ class Database:
                 "signal_history": set("id timestamp strategy_name signal_type".split()) | set(SIGNAL_HISTORY_ADDED_COLUMNS),
                 "probability_books": set("id book_id study_id study_version symbol built_at data_range code_hash feature_hash min_n book_path created_at".split()) | set(PROBABILITY_BOOKS_ADDED_COLUMNS),
             }
-            # The campaign DDL is the shared source of truth used by Data and
-            # CampaignStore; it consists of one column definition per line.
+            # Stage runs are created lazily by StageRunStore, including on a
+            # Data database predating that table. Index DDL is not a table.
             for ddl in CAMPAIGN_TABLES_DDL:
                 lines = ddl.strip().splitlines()
+                if not lines[0].startswith('CREATE TABLE IF NOT EXISTS '):
+                    continue
                 table = lines[0].split()[5]
+                if table == 'campaign_stage_runs':
+                    continue
                 required[table] = {line.strip().split()[0] for line in lines[1:-1]}
             for table, added in CAMPAIGN_RECONCILE_TARGETS:
-                required[table].update(added)
+                if table != 'campaign_stage_runs':
+                    required[table].update(added)
             for table, columns in required.items():
                 async with self._conn.execute(
                     "SELECT type FROM sqlite_master WHERE name = ?", (table,)

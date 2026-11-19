@@ -71,6 +71,58 @@ def test_step_bound_and_no_early_replay(inputs):
     assert not inputs['results_root'].exists()
 
 
+@pytest.mark.parametrize('state,stage', [('STATIC_VALIDATED', 'smoke'),
+                                         ('SMOKE_PASSED', 'semantic_verification')])
+def test_producer_claim_blocks_public_execution(inputs, monkeypatch, state, stage):
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import SystemProcessProbe
+    inputs['max_steps'] = 2
+    assert asyncio.run(execute_library(**inputs))['state'] == 'STATIC_VALIDATED'
+    if state == 'SMOKE_PASSED':
+        import sqlite3
+        with sqlite3.connect(inputs['db_path']) as db:
+            db.execute("UPDATE campaign_candidates SET state='SMOKE_PASSED' WHERE candidate_id='d'")
+    runs = StageRunStore(inputs['db_path'], lambda: 1, SystemProcessProbe())
+    claim = runs.claim('c', 'd', stage, 'plan', 'input', 'other-owner', 60000)
+    assert claim.acquired
+    def forbidden(*args, **kwargs):
+        raise AssertionError('must not launch')
+    monkeypatch.setattr(execution.BoundedSubprocessRunner, '__call__', forbidden)
+    inputs['max_steps'] = 1
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BUSY'
+    assert result['run_id'] == claim.run['run_id']
+
+
+@pytest.mark.parametrize('dispatched,stage', [('STATIC_VALIDATED', 'smoke'),
+                                             ('SMOKE_PASSED', 'semantic_verification')])
+def test_stale_outer_read_cannot_bypass_producer_claim(inputs, monkeypatch, dispatched, stage):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import SystemProcessProbe
+
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='GENERATED' WHERE candidate_id='d'")
+    original = execution.advance_library_step
+    owner = []
+    def interleave(*args, **kwargs):
+        with sqlite3.connect(inputs['db_path']) as db:
+            db.execute('UPDATE campaign_candidates SET state=? WHERE candidate_id=?', (dispatched, 'd'))
+        runs = StageRunStore(inputs['db_path'], lambda: 1, SystemProcessProbe())
+        claim = runs.claim('c', 'd', stage, 'plan', 'input', 'other-owner', 60000)
+        assert claim.acquired
+        owner.append(claim.run['run_id'])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(execution, 'advance_library_step', interleave)
+    monkeypatch.setattr(execution.BoundedSubprocessRunner, '__call__',
+                        lambda *a, **kw: pytest.fail('stale caller launched producer'))
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BUSY'
+    assert result['stage'] == stage and result['run_id'] == owner[0]
+
+
 def test_real_static_adapter(inputs):
     inputs['max_steps'] = 2
     result = asyncio.run(execute_library(**inputs))
@@ -247,3 +299,44 @@ def test_paper_boundary_never_runs_driver(inputs, monkeypatch):
     monkeypatch.setattr(execution, 'CampaignDriver', lambda **kw: pytest.fail('driver called'))
     assert asyncio.run(execute_library(**inputs))['state'] == 'APPROVED_FOR_PAPER'
     assert not inputs['results_root'].exists()
+
+
+@pytest.mark.parametrize('death_confirmed', [True, False])
+def test_cancelled_child_reconciles_only_owned_run(inputs, monkeypatch, death_confirmed):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import ProcessIdentity
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(str(inputs['db_path'])) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    alive = [True]
+    class Probe:
+        def current_identity(self):
+            return 10, ProcessIdentity(True, 1)
+        def identity(self, pid):
+            return ProcessIdentity(alive[0], 2 if alive[0] else None)
+    monkeypatch.setattr(execution, 'SystemProcessProbe', Probe, raising=False)
+    class Jobs:
+        def __init__(self, **kwargs):
+            self.jobs = {'owned': SimpleNamespace(status='running', job_id='owned')}
+        def cancel(self, job_id):
+            alive[0] = not death_confirmed
+            return {'status': 'cancelled'}
+    class Driver:
+        def __init__(self, store, **kwargs):
+            self.owner = kwargs.get('owner_id', 'unshared-driver-owner')
+            self.runs = StageRunStore(inputs['db_path'], lambda: 0, Probe())
+        async def resume(self, **kwargs):
+            run = self.runs.claim('c', 'd', 'cribado', 'plan', version, self.owner, 60000).run
+            self.runs.mark_spawned(run['run_id'], self.owner, 20, 2)
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(execution, 'JobManager', Jobs)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(execute_library(**inputs))
+    runs = StageRunStore(inputs['db_path'], lambda: 0, Probe()).list_runs('d')
+    assert runs[0]['status'] == ('FAILED' if death_confirmed else 'RUNNING')

@@ -5,6 +5,9 @@ import json
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
+
+from backend_nautilus.campaign.schema import CREATE_CAMPAIGN_STAGE_RUNS, CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX
 
 from backend_nautilus.campaign.process_identity import ProbeError
 from backend_nautilus.campaign.store import CampaignStore, _open_db
@@ -26,6 +29,12 @@ class StageRunStore:
         self.db_path, self.clock, self.probe = str(db_path), clock, probe
         with CampaignStore(self.db_path) as store:
             store.ensure_schema()
+        with self._transaction() as conn:
+            conn.execute(CREATE_CAMPAIGN_STAGE_RUNS)
+            conn.execute(CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX)
+            columns = {r['name'] for r in conn.execute('PRAGMA table_info(campaign_stage_runs)')}
+            if 'output_ref' not in columns:
+                conn.execute('ALTER TABLE campaign_stage_runs ADD COLUMN output_ref TEXT')
 
     @contextmanager
     def _transaction(self):
@@ -52,17 +61,32 @@ class StageRunStore:
         return 'alive' if identity.created_at == created_at else 'gone'
 
     def claim(self, campaign_id, candidate_id, stage, plan_sha256, input_sha256,
-              owner_id, lease_ms, deadline_ms=None):
+              owner_id, lease_ms, deadline_ms=None, expected_state=None):
         if lease_ms <= 0 or not all((campaign_id, candidate_id, stage, plan_sha256, input_sha256, owner_id)):
             raise ValueError('invalid claim')
-        now = self.clock()
         with self._transaction() as conn:
+            now = self.clock()
+            if expected_state is not None:
+                candidate = conn.execute(
+                    'SELECT state FROM campaign_candidates WHERE campaign_id=? AND candidate_id=?',
+                    (campaign_id, candidate_id),
+                ).fetchone()
+                if candidate is None or candidate['state'] != expected_state:
+                    return ClaimResult(None, False, 'state_changed')
+            if deadline_ms is not None and now >= deadline_ms:
+                return ClaimResult(None, False, 'deadline_exceeded')
             complete = conn.execute("SELECT * FROM campaign_stage_runs WHERE campaign_id=? AND candidate_id=? AND stage=? AND plan_sha256=? AND input_sha256=? AND status='COMPLETE' ORDER BY attempt DESC LIMIT 1", (campaign_id, candidate_id, stage, plan_sha256, input_sha256)).fetchone()
             if complete:
                 return ClaimResult(dict(complete), False, 'already_complete')
             row = conn.execute("SELECT * FROM campaign_stage_runs WHERE candidate_id=? AND stage=? AND status IN ('SPAWNING','RUNNING')", (candidate_id, stage)).fetchone()
             proof = None
             if row:
+                if row['recovery_proof_json']:
+                    try:
+                        if json.loads(row['recovery_proof_json']).get('cleanup_unconfirmed'):
+                            return ClaimResult(dict(row), False, 'cleanup_unconfirmed')
+                    except (ValueError, AttributeError):
+                        return ClaimResult(dict(row), False, 'identity_unknown')
                 try:
                     owner = self._observed(row['owner_pid'], row['owner_created_at'])
                     if owner == 'alive':
@@ -82,6 +106,19 @@ class StageRunStore:
                     raise ProbeError('current process identity unavailable')
             except ProbeError:
                 return ClaimResult(dict(row) if row else None, False, 'identity_unknown')
+            if row and row['plan_sha256'] == plan_sha256 and row['input_sha256'] == input_sha256 and row['output_ref']:
+                path = Path(row['output_ref'])
+                artifact = path / 'metrics.json' if row['stage'] in ('cribado', 'replay', 'oos') else path
+                try:
+                    with artifact.open(encoding='utf-8') as handle:
+                        valid = isinstance(json.load(handle), dict)
+                except (OSError, ValueError):
+                    valid = False
+                if valid:
+                    proof['reused_output'] = row['output_ref']
+                    conn.execute("UPDATE campaign_stage_runs SET owner_id=?, owner_pid=?, owner_created_at=?, heartbeat_at_ms=?, lease_expires_at_ms=?, deadline_at_ms=?, recovery_proof_json=? WHERE run_id=?", (owner_id, pid, identity.created_at, now, now + lease_ms, deadline_ms, json.dumps(proof, sort_keys=True), row['run_id']))
+                    result = conn.execute('SELECT * FROM campaign_stage_runs WHERE run_id=?', (row['run_id'],)).fetchone()
+                    return ClaimResult(dict(result), True, 'recovered_output')
             if row:
                 conn.execute("UPDATE campaign_stage_runs SET status='ABANDONED', completed_at_ms=?, recovery_proof_json=? WHERE run_id=?", (now, json.dumps(proof, sort_keys=True), row['run_id']))
             attempt = conn.execute('SELECT COALESCE(MAX(attempt),0)+1 FROM campaign_stage_runs WHERE candidate_id=? AND stage=?', (candidate_id, stage)).fetchone()[0]
@@ -110,6 +147,17 @@ class StageRunStore:
             if row['status'] != 'SPAWNING':
                 raise StageRunError('run already spawned')
             conn.execute("UPDATE campaign_stage_runs SET status='RUNNING', child_pid=?, child_created_at=? WHERE run_id=?", (child_pid, child_created_at, run_id))
+
+    def set_output(self, run_id, owner_id, output_ref):
+        with self._transaction() as conn:
+            self._owned(conn, run_id, owner_id)
+            conn.execute('UPDATE campaign_stage_runs SET output_ref=? WHERE run_id=?', (str(Path(output_ref).resolve()), run_id))
+
+    def mark_cleanup_unconfirmed(self, run_id, owner_id):
+        with self._transaction() as conn:
+            self._owned(conn, run_id, owner_id)
+            conn.execute('UPDATE campaign_stage_runs SET recovery_proof_json=? WHERE run_id=?',
+                         (json.dumps({'cleanup_unconfirmed': True}), run_id))
 
     def heartbeat(self, run_id, owner_id, lease_ms):
         if lease_ms <= 0:

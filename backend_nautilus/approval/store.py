@@ -98,7 +98,7 @@ class ApprovalStore:
             for ddl in DDL:
                 db.execute(ddl)
             stage_columns = {row[1] for row in db.execute("PRAGMA table_info(strategy_approval_stage_runs)")}
-            for name, kind in (("owner_pid", "INTEGER"), ("owner_created_at", "REAL")):
+            for name, kind in (("owner_pid", "INTEGER"), ("owner_created_at", "REAL"), ("screening_in_process", "INTEGER NOT NULL DEFAULT 0")):
                 if name not in stage_columns:
                     db.execute(f"ALTER TABLE strategy_approval_stage_runs ADD COLUMN {name} {kind}")
             columns = {row[1] for row in db.execute("PRAGMA table_info(strategy_approval_operations)")}
@@ -599,6 +599,7 @@ class ApprovalStore:
         self, operation_id: str, candidate_id: str, stage: str, plan_sha256: str,
         input_sha256: str, producer_id: str, artifact_path: str, *, now_ms: int,
         lease_ms: int, owner: tuple[int, float] | None = None, probe: Any = None,
+        screening_in_process: bool = False,
     ) -> tuple[StageRun, bool]:
         """Claim one durable producer slot; a live same binding observes its owner."""
         if self.get(operation_id).validated_candidate_id != candidate_id:
@@ -618,14 +619,10 @@ class ApprovalStore:
                     raise BindingConflict("a different live stage binding already owns this stage")
                 if current.status == "RUNNING":
                     if stage == "bundle_screening":
-                        from backend_nautilus.campaign.process_identity import ProbeError
-                        try:
-                            if probe is None or row['owner_pid'] is None or row['owner_created_at'] is None:
-                                return current, False
-                            identity = probe.identity(row['owner_pid'])
-                            if identity.alive and (identity.created_at is None or identity.created_at == row['owner_created_at']):
-                                return current, False
-                        except ProbeError:
+                        # The original producer must have declared containment; a
+                        # replacement cannot retroactively assert it.
+                        if not (row["screening_in_process"] and screening_in_process
+                                and self._owner_gone(row, probe)):
                             return current, False
                     changed = db.execute(
                         "UPDATE strategy_approval_stage_runs SET status=? WHERE stage_run_id=? AND status='RUNNING' AND lease_expires_at_ms<=?",
@@ -636,11 +633,51 @@ class ApprovalStore:
             run_id = str(uuid.uuid4())
             db.execute(
                 """INSERT INTO strategy_approval_stage_runs
-                   (stage_run_id,operation_id,candidate_id,stage,plan_sha256,input_sha256,producer_id,artifact_path,artifact_sha256,status,lease_expires_at_ms,created_at_ms,completed_at_ms,owner_pid,owner_created_at)
-                   VALUES (?,?,?,?,?,?,?,?,NULL,'RUNNING',?,?,NULL,?,?)""",
-                (run_id, *binding, now_ms + lease_ms, now_ms, *(owner or (None, None))),
+                   (stage_run_id,operation_id,candidate_id,stage,plan_sha256,input_sha256,producer_id,artifact_path,artifact_sha256,status,lease_expires_at_ms,created_at_ms,completed_at_ms,owner_pid,owner_created_at,screening_in_process)
+                   VALUES (?,?,?,?,?,?,?,?,NULL,'RUNNING',?,?,NULL,?,?,?)""",
+                (run_id, *binding, now_ms + lease_ms, now_ms, *(owner or (None, None)), int(screening_in_process)),
             )
         return self.stage_run(run_id), True
+
+    @staticmethod
+    def _owner_gone(row: sqlite3.Row, probe: Any) -> bool:
+        if row["owner_pid"] is None or row["owner_created_at"] is None or probe is None:
+            return False
+        try:
+            identity = probe.identity(row["owner_pid"])
+            return not identity.alive or (identity.created_at is not None and
+                                           identity.created_at != row["owner_created_at"])
+        except Exception:
+            return False
+
+    def operator_release_stage_run(self, stage_run_id: str, confirm_no_screening: bool = False, *, probe: Any = None) -> dict[str, Any]:
+        from backend_nautilus.campaign.process_identity import SystemProcessProbe
+        if confirm_no_screening is not True:
+            raise ValueError("explicit confirmation that screening stopped is required")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM strategy_approval_stage_runs WHERE stage_run_id=?", (stage_run_id,)).fetchone()
+            if row is None:
+                raise KeyError(stage_run_id)
+            if row["stage"] != "bundle_screening" or row["status"] != "RUNNING":
+                raise ValueError("no running bundle screening claim")
+            legacy = row["owner_pid"] is None and row["owner_created_at"] is None
+            if not legacy and not self._owner_gone(row, probe or SystemProcessProbe()):
+                raise ValueError("owner is alive or identity cannot be proven gone")
+            payload = {"stage_run_id": stage_run_id, "confirm_no_screening": True,
+                       "owner_pid": row["owner_pid"], "owner_created_at": row["owner_created_at"],
+                       "owner_proof": "legacy_unknown" if legacy else "owner_gone"}
+            db.execute("UPDATE strategy_approval_stage_runs SET status=? WHERE stage_run_id=?", (f'RELEASED:{stage_run_id}', stage_run_id))
+            db.execute("INSERT INTO strategy_approval_receipts(operation_id,kind,subject_sha256,payload_json,created_at_ms) VALUES(?,?,?,?,?)",
+                       (row["operation_id"], "bundle_screening_operator_release", sha256_json(payload), canonical_json(payload), int(time.time()*1000)))
+        return payload
+
+    def running_screening_stage(self, operation_id: str) -> str:
+        with self._connect() as db:
+            rows = db.execute("SELECT stage_run_id FROM strategy_approval_stage_runs WHERE operation_id=? AND stage='bundle_screening' AND status='RUNNING'", (operation_id,)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("expected exactly one running bundle screening claim")
+        return rows[0][0]
 
     def stage_run(self, stage_run_id: str) -> StageRun:
         with self._connect() as db:

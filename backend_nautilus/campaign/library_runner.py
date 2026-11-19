@@ -26,6 +26,7 @@ def advance_library_step(
     staging_root: str | Path, now_ms: int, actor: str, smoke_results_dir: str,
     acceptance_examples: Any, static_gate: Any, smoke_gate: Any, semantic_gate: Any,
     driver_factory: Callable[..., Any] | None = None,
+    claim_for: Callable[[CampaignState], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Resolve an existing association and advance at most one pre-mint step."""
     link = get_config_candidate_link(store, config_id, candidate_id)
@@ -73,6 +74,10 @@ def advance_library_step(
     verified = read_verified_staged_yaml(staged, config['version_id'])
     document = yaml.safe_load(verified)
     if state != CampaignState.SEMANTIC_VERIFIED:
+        if claim_for is not None and state in {CampaignState.STATIC_VALIDATED, CampaignState.SMOKE_PASSED}:
+            busy = claim_for(state)
+            if busy is not None:
+                return busy
         return advance_pre_mint_step(
             store, state=state, campaign_id=campaign_id, candidate_id=candidate_id,
             yaml_dict=document, staged_yaml=staged, now_ms=now_ms,
