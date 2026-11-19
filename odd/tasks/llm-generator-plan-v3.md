@@ -26,7 +26,7 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 - T5 M6 critic (S10) — worker+parent — done: bcede09, 96d536d, d6cc6fe, e4fd2d5 (JD fix), d75dcd0 (JD APPROVED, L16)
 - T6 M4 research record/export (S11) — worker — done: 3b35361, 45babc7, 1c6cb9d, 1f35a8e, 7bf14e0e (JD APPROVED, L17-L18; vitest 184 green)
 - T7 M7 quality panel (S12) — worker+parent — done: 41ed6e3f, d86cedde, 74db65a7, 97de6d54 (JD fix), 255c5618 (JD APPROVED, L19-L20)
-- T8 M5b DSPy spike (S13) — done: isolated TMP venv, parity 13/13 with M5a, GEPA light 416 calls on 9-case valset; decision NOT adopted (ADR-0014, docs/generator_evals/M5B_DSPY_SPIKE.md). Per-call USD cost pending T19.
+- T8 M5b DSPy spike (S13) — done: isolated TMP venv, parity 13/13 with M5a, GEPA light 416 calls on 9-case valset; decision NOT adopted (ADR-0014, docs/generator_evals/M5B_DSPY_SPIKE.md). Per-call USD cost measured 2026-11-19 (odd/tasks/generator-llm-operational.md L9, L16).
 - T9 M8 UI/CLI parity (S14) — worker+parent — done: e3087ecc, 6be6458d, a435961a, 60e77718 (JD fix), 80fedcde (JD APPROVED, L21-L23)
 - T10 final audit (S3, S15) — done: 86462879 (final correction slice, 147 insertions/8 deletions); final JD round 1 verified by both judges; job-8 passed (L26).
 
@@ -39,14 +39,14 @@ Branch `feat/llm-generator-plan-v3` from `b30275d`. Generator-only scope; all ne
 
 - T20 stop during Cribado (S17, JD T16 A-003) — parent inline — done (d331af05, c83079da; independently verified L53): with exploration_progress_v1 ON, confirmed child exit closes the iteration as skipped/stopped with known LLM cost, exact evaluated YAML and no saveable strategy; no failure/patience charge; OFF unchanged. Risk: item 3 (shared iterator/storage contracts), item 4 (subprocess cancellation). Independent runtime verification unavailable (L46); final parent checks passed (L48). Implementation commit: d331af05 (not completion; missing independent execution).
 - T23 M7 follow-up closure (S12; L20 queued JD-A-001..007/JD-B-003..013) — parent inline — done: f7368757 (L55, L58); JD APPROVED (no severe).
-- T24 M2 embedded planner mode (S8, plan M2.6 `planner_mode: off | embedded | separate`) — parent inline — done: a48dc1a1 (L56-L58); JD APPROVED (no severe). Real cost measurement pending T19.
+- T24 M2 embedded planner mode (S8, plan M2.6 `planner_mode: off | embedded | separate`) — parent inline — done: a48dc1a1 (L56-L58); JD APPROVED (no severe). Real cost measured 2026-11-19: embedded adds no call (~USD 0.01/iteration Zen Flash, ~0.06-0.11 OpenAI gpt-6.1-sol); separate ~USD 0.025/iteration Zen Flash (odd/tasks/generator-llm-operational.md L9, L16).
 - T25 `unified_cli_v1` flag decision (S5, S14; L22 JD-B-015) — parent — done (docs, L55): flag stays declared, false and without effect; M8 commands are additive; any future change to an existing command goes behind it.
 - T26 M7 run comparison (S12, plan §5.7.2) — parent inline — done (L59-L61); JD APPROVED (no severe).
 - T27 M6 optional LLM critic (S10, plan M6.3 "únicamente si mejora hallazgos en benchmark M5") — parent inline — done (L65-L69): adopted by benchmark, integrated as critic_mode=llm (default deterministic, openai only); JD APPROVED.
 - T28 selective activation of flags (plan §9.2) — done by owner decision (L64): activation stays manual per run in the classic lane; no default changes.
 - T21 bounded Judgment Day close (S15, T20) — parent — done: no severe IDs, zero JD fix rounds; final parent checks passed. Does not replace independent risk verification.
 
-- T30 — DeepSeek Flash default and targeted OpenCode Zen catalog refresh; hide Anthropic models in the Generator selector. Local suite passed; deployment and real Flash validation pending.
+- T30 — DeepSeek Flash default and targeted OpenCode Zen catalog refresh; hide Anthropic models in the Generator selector. Local suite passed; deployed and validated with real Flash runs on 2026-11-19 (odd/tasks/generator-llm-operational.md L7, L13-L15).
 
 ## Log
 - L73 User: “si actualiza el catalogo del sistema para las ultimas vesiones de los modelos llm!!! en especial deeepsekk y glm a sus ultimas vesiones (flash y pro) pero al vamos autilizas por defecto es flahs!! deepseek flash”. Follow-up: “y si puedes quita, los modelos de antrophic, no los vamos a utilizar,, generan ruido!! si es mucho problema los dejas”. Scope: new Generator launches and selector only; preserve history and Analysis selection. Blind review found warnings, no severe findings; narrowed Zen refresh to DeepSeek/GLM and kept provider-specific routing intact. Independent runtime verification unavailable in linked worktree (static inspection only). CLI differential job-41 matched exit code, stdout and stderr for the three unchanged help commands and retired `submit`. Job-39 failed on four old-default fixtures and one quality panel test; job-40 rechecked after updating the affected fixtures: 2117 Python tests passed (1 skipped), 251 frontend tests passed (36 files), scoped diff check passed. No deployment, paid Flash call or service restart.
