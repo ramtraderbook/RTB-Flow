@@ -133,3 +133,45 @@ def test_preflight_read_only_defers_oos(inputs, monkeypatch, capsys):
     assert next(item for item in report['items'] if item['id'] == 'aggtrades_coverage_oos')['status'] == 'deferred'
     with sqlite3.connect(inputs['db_path']) as db:
         assert db.execute('SELECT count(*) FROM campaign_oos_looks').fetchone()[0] == before
+
+
+def test_drifted_is_window_never_calls_providers_or_reveals_oos(inputs):
+    from backend_nautilus.campaign.preflight import run_preflight
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaigns SET is_from=oos_from, is_to=oos_to WHERE campaign_id='c'")
+    def forbidden(*args):
+        pytest.fail('provider called with reserved window')
+    report = run_preflight(inputs['db_path'], 'c', 'd', stage='cribado',
+                           providers={key: forbidden for key in providers()})
+    assert not report['ok']
+    item = next(i for i in report['items'] if i['id'] == 'window_integrity')
+    assert item['status'] == 'fail' and item['severity'] == 'blocking'
+    assert '2024-03-01' not in str(report) and '2024-04-01' not in str(report)
+    with sqlite3.connect(inputs['db_path']) as db:
+        assert db.execute('SELECT count(*) FROM campaign_oos_looks').fetchone()[0] == 0
+
+
+def test_changepoint_only_strategy_preflight_allows_cribado(inputs):
+    from backend_nautilus.campaign import preflight
+    data = b"""name: changepoint_test
+direction: LONG
+required_conditions:
+  - module: orderflow
+    indicator: changepoint_prob_5m
+    operator: ">"
+    value: 0.5
+    description: changepoint
+exit_config:
+  stop_loss:
+    type: pct_from_entry
+    value: 0.5
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 100
+"""
+    plan = preflight._plan(data)
+    assert plan.actor_trust_tiers and not plan.depth_actor_trust_tiers
+    report = preflight.run_preflight(inputs['db_path'], 'c', 'd', stage='cribado',
+        providers=providers(depth_routing=lambda _: preflight._depth(data)))
+    assert report['ok']
+    assert next(i for i in report['items'] if i['id'] == 'depth_routing')['status'] == 'pass'

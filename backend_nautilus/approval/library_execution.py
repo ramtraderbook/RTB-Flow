@@ -157,7 +157,6 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
         semantic = load_semantic_inputs(store, campaign_id=campaign_id, path=str(examples_path),
                                         expected_yaml_sha256=actual_config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
         steps = 0
-        preflight_checked = False
         try:
             while steps < max_steps:
                 row = store.get_candidate_full(candidate_id)
@@ -221,23 +220,34 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         CampaignState.WFO_PASSED: ('sensitivity', stage_inputs.robustness_json_path),
                     }
                     planned = spawning.get(state)
-                    if planned and planned[1] is None and not preflight_checked:
+                    if planned and planned[1] is None:
                         report = run_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
                                                providers=preflight_providers)
-                        preflight_checked = True
                         if not report['ok']:
                             return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                     staged = stage_validated_yaml(staging_root, name, data, config['version_id'])
                     read_verified_staged_yaml(staged, config['version_id'])
+                    class StateChanged(Exception):
+                        pass
+
+                    class CheckedStageRuns(StageRunStore):
+                        def claim(self, *args, **kwargs):
+                            if kwargs.get('expected_state') != state.value:
+                                raise StateChanged()
+                            return super().claim(*args, **kwargs)
+
                     driver = CampaignDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
                         strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
                         logs_dir=str(results_root / 'logs'), job_manager=jobs,
                         owner_id=owner_id, clock=stage_clock,
+                        stage_runs=CheckedStageRuns(db_path, stage_clock, SystemProcessProbe()),
                         stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
                         defer_job_cleanup=True)
                     try:
                         outcome = await driver.resume(now_ms=timestamp, actor=actor,
                             stage_inputs=stage_inputs)
+                    except StateChanged:
+                        return {'status': 'BUSY', 'reason': 'state_changed'}
                     except StageRunBusy as exc:
                         return {'status': 'BUSY', 'reason': exc.reason,
                                 'run_id': exc.run.get('run_id'), 'stage': exc.run.get('stage')}

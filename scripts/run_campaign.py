@@ -153,7 +153,7 @@ def main():
     for option in ('cribado-results-dir', 'replay-results-dir', 'oos-results-dir', 'wfo-json-path',
                    'robustness-json-path', 'scenarios-results-root', 'latency-results-root'):
         run.add_argument('--' + option, help='Existing stage evidence path; supplying it does not generate a fresh run.')
-    run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Actual research trial count; no invented default.')
+    run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Research trial count override (minimum 2 and current ledger count); omitted uses the ledger with a floor of 2.')
     run.add_argument('--dsr-min', type=_probability, help='Explicit DSR probability floor [0,1]; no financial default.')
     preflight = commands.add_parser('preflight', description='Read-only readiness report. Exit 0 if ready, 4 if blocked; OOS coverage is deferred.')
     for option in ('db', 'campaign-id', 'candidate-id'):

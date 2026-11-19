@@ -683,9 +683,16 @@ class CampaignDriver:
         )
         ctx = GateContext(**ctx_base)
 
+        self._sensitivity_recovered = False
         if gate_id in SPAWNING_GATES:
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
                     "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS[gate_id]}}
+            if gate_id == 'sensitivity':
+                ledger_count = self._search_cost.count_trials(self._campaign_id)
+                override = stage_inputs.sensitivity_n_trials
+                if override is not None and (isinstance(override, bool) or not isinstance(override, int) or override < max(2, ledger_count)):
+                    raise SensitivityTrialCountTooLow(f'override={override!r} ledger={ledger_count} (minimum={max(2, ledger_count)})')
+                plan['resolved_n_trials'] = override if override is not None else max(2, ledger_count)
             digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"), default=repr).encode()).hexdigest()
             claim = self._stage_runs.claim(self._campaign_id, self._candidate_id, gate_id, digest,
                                            candidate_row["yaml_sha256"], self._owner_id,
@@ -695,6 +702,7 @@ class CampaignDriver:
                 raise StageRunBusy(claim.reason, claim.run)
             self._active_run = claim.run
             if claim.reason == 'recovered_output':
+                self._sensitivity_recovered = gate_id == 'sensitivity'
                 field = {'cribado': 'cribado_results_dir', 'replay': 'replay_results_dir',
                          'oos': 'oos_results_dir', 'wfo': 'wfo_json_path',
                          'sensitivity': 'robustness_json_path'}[gate_id]
@@ -709,18 +717,58 @@ class CampaignDriver:
             if gate_id in ('cribado', 'replay') and gate_result.verdict != Verdict.ENGINE_ERROR:
                 data = {}
                 try:
-                    with open(gate_result.artifact_path, encoding='utf-8') as handle:
-                        payload = json.load(handle)
-                    # `execution_mode` describe COMO se evaluo (Cribado vs Replay), no QUE
-                    # configuracion se probo: incluirlo partiria un mismo trial DSR en dos.
+                    with open(gate_result.artifact_path, 'rb') as handle:
+                        artifact = handle.read()
+                    if hashlib.sha256(artifact).hexdigest() != gate_result.artifact_sha256:
+                        raise ValueError('artifact changed after verdict')
+                    payload = json.loads(artifact)
+                    # Exclude run metadata and results, not execution settings. Unknown
+                    # fields are retained conservatively rather than silently merged.
+                    excluded = {'execution_mode', 'strategy', 'strategy_yaml_sha256',
+                                'date_from', 'date_to', 'result_class', 'total_trades',
+                                'entry_signal_count', 'entry_signal_observations',
+                                'cache_source', 'cache_stats', 'gate_status', 'gate_metadata',
+                                'initial_capital', 'final_capital', 'total_pnl', 'total_pnl_pct',
+                                'winners', 'losers', 'win_rate', 'gross_profit', 'gross_loss',
+                                'profit_factor', 'avg_win', 'avg_loss', 'avg_trade', 'expectancy',
+                                'avg_rr', 'max_consecutive_wins', 'max_consecutive_losses',
+                                'max_drawdown_pct', 'max_drawdown_abs', 'max_drawdown_abs_peak',
+                                'liquidated', 'equity_floor_masked', 'avg_duration_seconds',
+                                'avg_winner_duration_seconds', 'avg_loser_duration_seconds',
+                                'median_duration_seconds', 'median_winner_duration_seconds',
+                                'median_loser_duration_seconds', 'sharpe_ratio', 'sortino_ratio',
+                                'sqn', 'sharpe_ratio_compound', 'sortino_ratio_compound',
+                                'sqn_compound', 'calmar_ratio', 'total_fees', 'max_stagnation_days',
+                                'by_convergence_score', 'by_exit_reason', 'by_market_mode',
+                                'macro_trade_entry_decision_counts', 'liquidation_halts',
+                                'macro_evaluation_decision_counts', 'last_macro_evaluation_decision',
+                                'funding_table_retrieved_at', 'funding_windows_charged',
+                                'funding_windows_missing', 'funding_windows_skipped_inflight',
+                                'funding_windows_skipped_no_qty', 'funding_ambiguous_charged',
+                                'funding_total', 'funding_recon_delta', 'funding_reconciled',
+                                'funding_table_error', 'funding_coverage', 'liq_guard_skips_funding_depleted',
+                                'native_fill_model', 'native_fee_model', 'native_avg_entry_fill_delta',
+                                'native_avg_exit_fill_delta', 'execution_quality', 'native_total_trades_exported',
+                                'native_closed_trades_for_metrics', 'native_open_trades', 'max_drawdown_pct_mtm',
+                                'max_drawdown_abs_mtm', 'same_bar_sl_tp', 'same_bar_reentries',
+                                'breach_but_escaped', 'liquidation_flatten_failed', 'liq_table_error',
+                                'native_fills_count', 'commission_events_total', 'zero_latency_baseline',
+                                'execution_haircut', 'total_pnl_haircut',
+                                'total_pnl_pct_haircut', 'profit_factor_haircut', 'win_rate_haircut',
+                                'sharpe_ratio_haircut', 'sortino_ratio_haircut', 'parity_report',
+                                'reconciliation', 'actor_plan', 'indicator_coverage', 'validation_status',
+                                'is_promotable', 'days_requested', 'days_covered', 'days_missing'}
+                    config = {key: value for key, value in payload.items()
+                              if key not in excluded}
                     fields = ('capital', 'leverage', 'slippage_pct', 'fees_pct')
-                    config = {key: payload[key] for key in fields if key in payload}
                     data = {'yaml_sha256': candidate_row['yaml_sha256'],
                             'execution_config': config,
                             'window_from': payload.get('date_from'), 'window_to': payload.get('date_to'),
                             'config_complete': all(key in config and config[key] is not None for key in fields)}
-                except (OSError, TypeError, ValueError, AttributeError):
-                    pass
+                except (OSError, TypeError, ValueError, AttributeError) as exc:
+                    gate_result = engine_error_result(gate_id=gate_id, ctx=ctx,
+                        artifact_path=gate_result.artifact_path, artifact_sha256=None,
+                        reason=f'cannot bind search cost to artifact: {exc}')
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(), 'search_cost': data})
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
             if gate_id in ('cribado', 'replay'):
@@ -853,6 +901,27 @@ class CampaignDriver:
             f"gate_id={gate_id!r} sin handler declarado en driver.py"
         )
 
+    def _snapshot_artifact(self, source: str) -> tuple[str, bytes]:
+        """Bind evaluation and persisted evidence to one read of the source."""
+        artifact = Path(source).read_bytes()
+        digest = hashlib.sha256(artifact).hexdigest()
+        directory = Path(self._results_root) / '.campaign_snapshots'
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / (digest + '.json')
+        temporary = directory / (uuid.uuid4().hex + '.tmp')
+        try:
+            with open(temporary, 'xb') as handle:
+                handle.write(artifact)
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                pass
+            if target.read_bytes() != artifact:
+                raise ValueError('content-addressed snapshot mismatch')
+        finally:
+            temporary.unlink(missing_ok=True)
+        return str(target), artifact
+
     async def _evaluate_backtest_family(
         self,
         gate,
@@ -879,7 +948,14 @@ class CampaignDriver:
                         f"fallo: {spawn_error}"
                     ),
                 )
-        return gate.evaluate(ctx, results_dir=results_dir, **(extra_evaluate_kwargs or {}))
+        try:
+            snapshot, artifact = self._snapshot_artifact(str(Path(results_dir) / 'metrics.json'))
+        except (OSError, ValueError) as exc:
+            return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason=f'metrics snapshot failed: {exc}')
+        result = gate.evaluate(ctx, results_dir=results_dir, metrics_path=snapshot,
+                               artifact_bytes=artifact, **(extra_evaluate_kwargs or {}))
+        return replace(result, details={**result.to_plain_dict(), 'source_results_dir': str(results_dir)})
 
     def _resolve_min_trades(self) -> Optional[int]:
         """Task 9.1 (`campaign-governance-layer`): resuelve el `min_trades`
@@ -1053,11 +1129,35 @@ class CampaignDriver:
                         f"{spawn_error}"
                     ),
                 )
-        result = gate.evaluate(ctx, robustness_json_path=robustness_json_path)
-        if stage_inputs.robustness_json_path is None:
-            result = replace(result, details={**result.to_plain_dict(), 'n_trials': n_trials,
-                                             'n_trials_source': 'ledger' if override is None else 'override'})
-        return result
+        try:
+            robustness_json_path, artifact = self._snapshot_artifact(robustness_json_path)
+        except (OSError, ValueError) as exc:
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason=f'robustness snapshot failed: {exc}')
+        # Validate the echoed DSR search cost for every source, including recovered
+        # outputs, against the ledger as it stands at evaluation time.
+        ledger_count = self._search_cost.count_trials(ctx.campaign_id)
+        source = ('recovered' if self._sensitivity_recovered else
+                  'supplied' if stage_inputs.robustness_json_path is not None else
+                  'ledger' if override is None else 'override')
+        echoed = None
+        try:
+            echoed = json.loads(artifact)['overfit_stats']['n_trials']
+            if isinstance(echoed, bool) or not isinstance(echoed, int) or echoed < max(2, ledger_count):
+                raise ValueError(f'n_trials={echoed!r}, ledger={ledger_count}')
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            error = engine_error_result(gate_id=gate.gate_id, ctx=ctx,
+                artifact_path=str(robustness_json_path), artifact_sha256=None,
+                reason=f'robustness n_trials missing or below current ledger: {exc}')
+            return replace(error, details={**error.to_plain_dict(), 'n_trials': echoed,
+                                           'n_trials_source': source, 'ledger_n_trials': ledger_count})
+        result = gate.evaluate(ctx, robustness_json_path=robustness_json_path, artifact_bytes=artifact)
+        if result.artifact_sha256 != hashlib.sha256(artifact).hexdigest():
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx,
+                artifact_path=str(robustness_json_path), artifact_sha256=None,
+                reason='robustness artifact changed during evaluation')
+        return replace(result, details={**result.to_plain_dict(), 'n_trials': echoed,
+                                        'n_trials_source': source, 'ledger_n_trials': ledger_count})
 
     def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
         """Resuelve el directorio de resultados que `_spawn_robustness`
@@ -1094,7 +1194,8 @@ class CampaignDriver:
                 and row["verdict"] == Verdict.PASS.value
                 and row["artifact_path"]
             ):
-                return str(Path(row["artifact_path"]).parent)
+                details = json.loads(row['details_json'])
+                return details.get('source_results_dir') or str(Path(row["artifact_path"]).parent)
         raise SensitivityReplayResultsDirUnavailableError(
             f"campaign_id={self._campaign_id!r} candidate_id="
             f"{self._candidate_id!r}: SENSITIVITY_PASSED esta por spawnear "

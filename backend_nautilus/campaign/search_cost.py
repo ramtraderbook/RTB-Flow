@@ -20,10 +20,11 @@ def _digest(value):
 
 
 def _attempts(conn, campaign_id):
-    rows = conn.execute('''SELECT g.*, c.yaml_sha256, p.is_from, p.is_to
+    rows = conn.execute('''SELECT g.*, c.yaml_sha256, p.is_from, p.is_to, target.is_from AS target_from, target.is_to AS target_to
         FROM campaign_gate_results g JOIN campaign_candidates c ON c.candidate_id=g.candidate_id AND c.campaign_id=g.campaign_id
         JOIN campaigns p ON p.campaign_id=g.campaign_id
-        WHERE g.campaign_id=? AND g.gate_id IN ('cribado','replay')
+        JOIN campaigns target ON target.campaign_id=? AND target.symbol=p.symbol
+        WHERE p.is_from <= target.is_to AND p.is_to >= target.is_from AND g.gate_id IN ('cribado','replay')
         AND g.verdict IN ('PASS','FAIL','INCONCLUSIVE') ORDER BY g.id''', (campaign_id,))
     for row in rows:
         try:
@@ -36,7 +37,7 @@ def _attempts(conn, campaign_id):
         start, end = data.get('window_from'), data.get('window_to')
         if isinstance(start, str) and isinstance(end, str):
             if not (row['is_from'] <= start <= end <= row['is_to']):
-                continue
+                start = end = None
         else:
             start = end = None
         config = data.get('execution_config')
@@ -45,14 +46,16 @@ def _attempts(conn, campaign_id):
                     and bool(config) and isinstance(yaml_sha, str) and bool(yaml_sha)
                     and start is not None)
         identity = {'yaml_sha256': yaml_sha, 'window_from': start, 'window_to': end}
-        if complete:
+        if isinstance(config, dict) and config:
             identity['execution_config'] = config
+        else:
+            identity['gate_result_id'] = row['id']
         try:
             config_hash = _digest(identity)
         except (TypeError, ValueError):
             complete = False
-            config_hash = _digest({'yaml_sha256': yaml_sha, 'window_from': start, 'window_to': end})
-        yield (uuid.uuid4().hex, campaign_id, row['candidate_id'], config_hash,
+            config_hash = _digest({'gate_result_id': row['id']})
+        yield (uuid.uuid4().hex, row['campaign_id'], row['candidate_id'], config_hash,
                row['gate_id'], 'IS', _digest([start, end]), row['id'], row['verdict'],
                row['produced_at_ms'], int(complete))
 

@@ -68,7 +68,7 @@ def _plan(data):
 
 def _depth(data):
     plan = _plan(data)
-    return bool(plan.actor_trust_tiers or any(ref.module == 'depth' for ref in plan.indicator_refs))
+    return bool(plan.depth_actor_trust_tiers or any(ref.module == 'depth' for ref in plan.indicator_refs))
 
 
 def _oi(data):
@@ -89,6 +89,11 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
     if candidate is None or candidate['campaign_id'] != campaign_id:
         raise ValueError('campaign candidate not found')
     start, end = store.get_in_sample_window(campaign_id)
+    try:
+        store.assert_window_is_in_sample(campaign_id=campaign_id, window_from=start, window_to=end)
+    except Exception:
+        return {'ok': False, 'items': [dict(id='window_integrity', severity='blocking',
+                status='fail', detail='in-sample window integrity cannot be established', stage_scope='all')]}
     links = store._link_rows_for_candidate(candidate_id) if hasattr(store, '_link_rows_for_candidate') else [
         row for row in store._all_link_rows() if row['candidate_id'] == candidate_id]
     if len(links) != 1 or links[0]['campaign_id'] != campaign_id:

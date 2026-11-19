@@ -46,7 +46,6 @@ from backend_nautilus.campaign.errors import (
     MintedYamlParamsMismatchError,
     MintedYamlUnparseableError,
     OosAlreadySpentError,
-    SensitivityNTrialsNotConfigured,
     SensitivityReplayResultsDirUnavailableError,
     UnknownStageError,
 )
@@ -186,7 +185,7 @@ def _write_robustness(path, **overrides) -> None:
         "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
         "bootstrap": {"pnl_ci_low": 10.0},
         "montecarlo": {"p_value": 0.01},
-        "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+        "overfit_stats": {"dsr": 0.7, "pbo": 0.2, "n_trials": 25},
         "strategy_yaml_sha256": _MINTED_HASH,
     }
     payload.update(overrides)
@@ -651,10 +650,7 @@ class TestAdvanceViaProvidedArtifacts:
         assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
 
     def test_sensitivity_missing_n_trials_uses_ledger_floor(self, tmp_path):
-        """Phase 8: sin `robustness_json_path` NI `sensitivity_n_trials`, el
-        driver rehusa ANTES de intentar resolver un directorio de replay o
-        de spawnear nada -- `SensitivityNTrialsNotConfigured`, nunca un
-        `--n-trials` inventado (`stats/dsr.py`)."""
+        """Sin override, el driver usa el ledger con piso de dos trials."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")

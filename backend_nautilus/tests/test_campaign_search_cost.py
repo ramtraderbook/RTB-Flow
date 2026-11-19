@@ -6,6 +6,48 @@ from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
 
 
+def test_fill_model_changes_count_as_distinct_trials(tmp_path):
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    from backend_nautilus.tests.test_campaign_driver import (_make_driver, _FakeJobManager, _run,
+        _write_metrics, _NOW_MS, _IS_FROM, _IS_TO)
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    for index, probability in enumerate((0.2, 0.5, 0.8)):
+        candidate = f'cand{index}'
+        _seed_candidate_at(db, 'camp1', candidate, 'CRIBADO_PASSED')
+        results = tmp_path / candidate
+        _write_metrics(results, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+            'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000,
+            'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05,
+            'fill_model': {'prob_fill_on_limit': probability}})
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id=candidate)
+        assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results)))).verdict == Verdict.PASS
+    assert SearchCostStore(db).count_trials('camp1') == 3
+
+
+def test_overlapping_campaigns_include_all_their_trials(tmp_path):
+    import sqlite3
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    for index in range(3):
+        campaign, candidate = f'camp{index}', f'cand{index}'
+        _seed_campaign(db, campaign)
+        _seed_candidate_at(db, campaign, candidate, 'MINTED')
+        details = {'search_cost': {'yaml_sha256': f'hash{index}',
+            'execution_config': {'capital': 5}, 'config_complete': True,
+            'window_from': '2026-02-01' if index < 2 else '2026-03-01',
+            'window_to': '2026-02-28' if index < 2 else '2026-03-31'}}
+        store.record_gate_evidence_only(campaign_id=campaign, candidate_id=candidate,
+            gate_id='cribado', verdict='PASS', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps(details), produced_at_ms=1)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE campaigns SET is_from='2026-01-01', is_to='2026-04-30'")
+        conn.execute("UPDATE campaigns SET is_from='2026-03-01' WHERE campaign_id='camp2'")
+    ledger = SearchCostStore(db)
+    assert [ledger.count_trials(f'camp{i}') for i in range(3)] == [3, 3, 3]
+
+
 def test_backfill_counts_crash_and_missing_configuration(tmp_path):
     from backend_nautilus.campaign.search_cost import SearchCostStore
     db, store = _make_store(tmp_path)
@@ -36,7 +78,7 @@ def test_contained_windows_and_distinct_candidates(tmp_path):
     assert ledger.summary('camp1')['by_stage_family']['cribado'] == 1
 
 
-def test_cribado_replay_incomplete_same_yaml_window_are_one_trial(tmp_path):
+def test_cribado_replay_without_config_count_separately(tmp_path):
     from backend_nautilus.campaign.search_cost import SearchCostStore
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
@@ -46,7 +88,7 @@ def test_cribado_replay_incomplete_same_yaml_window_are_one_trial(tmp_path):
     for gate in ('cribado', 'replay'):
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id=gate,
             verdict='PASS', artifact_path=None, artifact_sha256=None, details_json=details, produced_at_ms=1)
-    assert SearchCostStore(db).count_trials('camp1') == 1
+    assert SearchCostStore(db).count_trials('camp1') == 2
 
 
 def test_only_eligible_evidence_counts_and_idempotency(tmp_path):
@@ -61,7 +103,7 @@ def test_only_eligible_evidence_counts_and_idempotency(tmp_path):
     ledger = SearchCostStore(db)
     ledger.record_attempt('camp1')
     ledger.record_attempt('camp1')
-    assert ledger.count_trials('camp1') == 1
+    assert ledger.count_trials('camp1') == 2
     assert ledger.summary('camp1')['by_stage_family'] == {'cribado': 1, 'replay': 1}
 
 
@@ -187,3 +229,125 @@ def test_crash_after_apply_backfills(tmp_path, monkeypatch):
         _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(cribado_results_dir=str(output))))
     assert store.get_candidate('cand1')['state'] == 'CRIBADO_PASSED'
     assert SearchCostStore(db).count_trials('camp1') == 1
+
+
+def test_jd_a001_partial_and_unknown_configs_are_distinct(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    for config in ({'leverage': 1}, {'leverage': 2}, {'leverage': 3}, {}, {}):
+        details = {'search_cost': {'yaml_sha256': 'same', 'window_from': '2026-02-01', 'window_to': '2026-02-28', 'execution_config': config, 'config_complete': False}}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='replay', verdict='PASS', artifact_path=None, artifact_sha256=None, details_json=json.dumps(details), produced_at_ms=1)
+    assert SearchCostStore(db).count_trials('camp1') == 5
+
+
+def test_jd_a002_latency_configuration_distinct(tmp_path):
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_metrics, _NOW_MS, _IS_FROM, _IS_TO
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    for i in range(3):
+        candidate = f'cand{i}'
+        _seed_candidate_at(db, 'camp1', candidate, 'CRIBADO_PASSED')
+        output = tmp_path / candidate
+        _write_metrics(output, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000, 'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05, 'latency_model_ms': {'base': i * 10}})
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id=candidate)
+        assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(output)))).verdict.value == 'PASS'
+    assert SearchCostStore(db).count_trials('camp1') == 3
+
+
+def test_jd_a008_changed_artifact_still_counts(tmp_path, monkeypatch):
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_metrics, _NOW_MS, _IS_FROM, _IS_TO
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    output = tmp_path / 'output'
+    _write_metrics(output, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED', 'total_trades': 1})
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    original = driver._evaluate_stage
+    async def swap(*args):
+        result = await original(*args)
+        _write_metrics(output, {'date_from': '2030-01-01', 'date_to': '2030-01-02', 'result_class': 'VALIDATED', 'total_trades': 1})
+        return result
+    monkeypatch.setattr(driver, '_evaluate_stage', swap)
+    assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(output)))).verdict.value == 'PASS'
+    assert SearchCostStore(db).count_trials('camp1') == 1
+
+
+def test_jd_b001_global_overlapping_campaigns(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    for i in range(3):
+        campaign, candidate = f'camp{i}', f'cand{i}'
+        _seed_campaign(db, campaign)
+        _seed_candidate_at(db, campaign, candidate, 'MINTED', yaml_sha256=str(i))
+        details = {'search_cost': {'yaml_sha256': str(i), 'execution_config': {'capital': 5}, 'window_from': '2026-02-01', 'window_to': '2026-02-28', 'config_complete': True}}
+        store.record_gate_evidence_only(campaign_id=campaign, candidate_id=candidate, gate_id='replay', verdict='PASS', artifact_path=None, artifact_sha256=None, details_json=json.dumps(details), produced_at_ms=1)
+    assert SearchCostStore(db).count_trials('camp2') == 3
+
+
+@pytest.mark.parametrize("count", [None, 2])
+def test_jd_a004_supplied_report_rejects_undercount(tmp_path, count):
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_robustness, _NOW_MS
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
+    for i in range(3):
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado', verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json=json.dumps({'search_cost': {'window_from': f'2026-02-0{i+1}', 'window_to': '2026-02-28'}}), produced_at_ms=i)
+    output = tmp_path / 'robustness.json'
+    stats = {'dsr': 0.7, 'pbo': 0.2}
+    if count is not None:
+        stats['n_trials'] = count
+    _write_robustness(output, overfit_stats=stats)
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
+    result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(robustness_json_path=str(output), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))))
+    assert result.verdict == Verdict.ENGINE_ERROR
+
+
+@pytest.mark.parametrize('plan_count', [2, 3])
+def test_jd_a003_recovery_rechecks_current_ledger(tmp_path, plan_count):
+    import hashlib
+    from dataclasses import asdict
+    from backend_nautilus.campaign.driver import StageInputs, _STAGE_INPUT_FIELDS
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import ProcessIdentity
+    from backend_nautilus.tests.test_campaign_stage_runs import Probe
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_robustness, _NOW_MS, _MINTED_HASH
+    from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
+    inputs = StageInputs(replay_results_dir=str(tmp_path), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))
+    probe = Probe()
+    runs = StageRunStore(db, lambda: 100, probe)
+    plan = {'gate_id': 'sensitivity', 'minted_yaml_sha256': _MINTED_HASH, 'stage_inputs': {key: asdict(inputs)[key] for key in _STAGE_INPUT_FIELDS['sensitivity']}, 'resolved_n_trials': plan_count}
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':'), default=repr).encode()).hexdigest()
+    first = runs.claim('camp1', 'cand1', 'sensitivity', digest, _MINTED_HASH, 'old', 100, expected_state='WFO_PASSED')
+    runs.mark_spawned(first.run['run_id'], 'old', 20, 2.0)
+    output = tmp_path / 'old.json'
+    _write_robustness(output, overfit_stats={'dsr': 0.7, 'pbo': 0.2, 'n_trials': 2})
+    runs.set_output(first.run['run_id'], 'old', str(output))
+    probe.states[10] = ProcessIdentity(False, None)
+    for i in range(3):
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado', verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json=json.dumps({'search_cost': {'window_from': f'2026-02-0{i+1}', 'window_to': '2026-02-28'}}), produced_at_ms=i)
+    def produce():
+        new = tmp_path / 'new.json'
+        _write_robustness(new, overfit_stats={'dsr': 0.7, 'pbo': 0.2, 'n_trials': 3})
+        return new, 'done', None
+    jobs = _FakeJobManager([produce])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    driver._stage_runs = runs
+    result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs))
+    if plan_count == 2:
+        assert result.verdict == Verdict.PASS
+        assert len(jobs.spawn_calls) == 1
+        assert jobs.spawn_calls[0]['cmd_args'][-1] == '3'
+    else:
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert not jobs.spawn_calls

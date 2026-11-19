@@ -426,3 +426,24 @@ def test_cancelled_child_reconciles_only_owned_run(inputs, monkeypatch, death_co
         asyncio.run(execute_library(**inputs))
     runs = StageRunStore(inputs['db_path'], lambda: 0, Probe()).list_runs('d')
     assert runs[0]['status'] == ('FAILED' if death_confirmed else 'RUNNING')
+
+
+def test_postmint_changed_state_cannot_skip_preflight(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.driver import StageInputs
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    inputs['stage_inputs'] = StageInputs(cribado_results_dir='existing')
+    inputs['preflight_providers']['aggtrades_coverage_is'] = lambda *a: {'complete': False, 'missing_days': ['x']}
+    original = execution.CampaignDriver.resume
+    async def interleave(self, **kwargs):
+        with sqlite3.connect(inputs['db_path']) as db:
+            db.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='d'")
+        return await original(self, **kwargs)
+    monkeypatch.setattr(execution.CampaignDriver, 'resume', interleave)
+    monkeypatch.setattr(execution.JobManager, 'spawn', lambda *a, **kw: pytest.fail('unpreflighted spawn'))
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BUSY' and result['reason'] == 'state_changed'

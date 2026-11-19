@@ -63,6 +63,8 @@ mismo precedente que la extension de Fase 1 a `store.py` documentada en
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -103,12 +105,21 @@ class BoundedReplayWitnessGate:
         )
 
 
-def _read_metrics(results_dir: str) -> tuple[Path, dict[str, Any] | None, str | None]:
+def _read_metrics(results_dir: str, metrics_path: str | None = None, artifact_bytes: bytes | None = None) -> tuple[Path, dict[str, Any] | None, str | None]:
     """Lee `metrics.json` desde `results_dir` -- `results_dir` es SIEMPRE
     explicito del caller (ver docstring de modulo, "Discovery")."""
-    path = Path(results_dir) / "metrics.json"
-    payload = read_json_artifact(path)
-    digest = sha256_file(path) if payload is not None else None
+    path = Path(metrics_path) if metrics_path is not None else Path(results_dir) / "metrics.json"
+    if artifact_bytes is not None:
+        try:
+            payload = json.loads(artifact_bytes)
+            if not isinstance(payload, dict):
+                payload = None
+        except (ValueError, UnicodeError):
+            payload = None
+        digest = hashlib.sha256(artifact_bytes).hexdigest() if payload is not None else None
+    else:
+        payload = read_json_artifact(path)
+        digest = sha256_file(path) if payload is not None else None
     return path, payload, digest
 
 
@@ -342,8 +353,8 @@ class CribadoGate:
     def __init__(self, store: CampaignStore) -> None:
         self._store = store
 
-    def evaluate(self, ctx: GateContext, *, results_dir: str) -> GateResult:
-        path, payload, digest = _read_metrics(results_dir)
+    def evaluate(self, ctx: GateContext, *, results_dir: str, metrics_path: str | None = None, artifact_bytes: bytes | None = None) -> GateResult:
+        path, payload, digest = _read_metrics(results_dir, metrics_path, artifact_bytes)
         if payload is None:
             return engine_error_result(
                 gate_id=self.gate_id,
@@ -472,7 +483,7 @@ class ReplayGate:
         self._store = store
 
     def evaluate(
-        self, ctx: GateContext, *, results_dir: str, min_trades: int | None = None,
+        self, ctx: GateContext, *, results_dir: str, min_trades: int | None = None, metrics_path: str | None = None, artifact_bytes: bytes | None = None,
     ) -> GateResult:
         if min_trades is not None and (
             isinstance(min_trades, bool)
@@ -484,7 +495,7 @@ class ReplayGate:
                 f"invalido -- debe ser un int positivo o None ('sin minimo "
                 f"declarado'), nunca bool/negativo/no-entero"
             )
-        path, payload, digest = _read_metrics(results_dir)
+        path, payload, digest = _read_metrics(results_dir, metrics_path, artifact_bytes)
         if payload is None:
             return engine_error_result(
                 gate_id=self.gate_id,

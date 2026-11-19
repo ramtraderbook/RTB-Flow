@@ -85,6 +85,9 @@ paquete."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -400,7 +403,7 @@ class SensitivityGate:
         self._store = store
         self._thresholds = thresholds
 
-    def evaluate(self, ctx: GateContext, *, robustness_json_path: str) -> GateResult:
+    def evaluate(self, ctx: GateContext, *, robustness_json_path: str, artifact_bytes: bytes | None = None) -> GateResult:
         if self._thresholds is None or _thresholds_incomplete(self._thresholds):
             raise ThresholdsNotConfigured(
                 f"campaign_id={ctx.campaign_id!r}: SensitivityThresholds "
@@ -410,8 +413,17 @@ class SensitivityGate:
         t = self._thresholds
 
         path = Path(robustness_json_path)
-        payload = read_json_artifact(path)
-        digest = sha256_file(path) if payload is not None else None
+        if artifact_bytes is None:
+            payload = read_json_artifact(path)
+            digest = sha256_file(path) if payload is not None else None
+        else:
+            try:
+                payload = json.loads(artifact_bytes)
+                if not isinstance(payload, dict):
+                    payload = None
+            except (ValueError, UnicodeError):
+                payload = None
+            digest = hashlib.sha256(artifact_bytes).hexdigest() if payload is not None else None
         if payload is None:
             return engine_error_result(
                 gate_id=self.gate_id,
