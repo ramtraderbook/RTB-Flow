@@ -43,6 +43,8 @@ La UI Lab se inicia aparte con `scripts\start_lab_ui.cmd`, en primer plano; Ctrl
 
 `scripts\start_monitor.cmd` corre en primer plano; Ctrl+C lo detiene, y el mismo comando lo reinicia. La consola muestra sus mensajes; no tiene subcomandos de status o log. La prueba opcional `scripts\start_monitor.cmd --send-test` envía un mensaje real.
 
+Arranque manual por decisión del owner (2026-11-19): no se usan tareas programadas, carpeta Inicio ni otra automatización de Windows, porque el VPS es temporal y todo lo necesario para operar debe vivir en el repositorio. Tras un reinicio del host o al cerrar su consola, volver a ejecutar `scripts\start_monitor.cmd`.
+
 Credenciales en `%LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini`, nunca en el `.env` del repositorio; ver formato en [ensayo](RTB_FLOW_DATA_LAB_REHEARSAL.md). El monitor requiere arranque manual; no se ha verificado arranque automático tras reboot ni sustituye vigilancia externa de la caída del host. La evidencia registrada no confirma entrega Telegram en vivo.
 
 ## Bots

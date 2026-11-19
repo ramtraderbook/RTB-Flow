@@ -71,7 +71,7 @@ El ensayo pasó en un archivo aislado de fuentes con Python base (`job-13`) y co
 ## Límites pendientes y operación posterior
 
 - El ensayo de producción registró continuidad durante un reinicio Lab y respuestas de consumidores, no una garantía permanente ni paridad de libros con cualquier índice SQLite.
-- La UI Lab se arrancó por separado; el comportamiento tras reboot y la entrega Telegram en vivo quedaron pendientes en el tracker. El monitor se inicia manualmente; no asumir autoarranque.
+- La UI Lab y el monitor se arrancan manualmente con sus launchers. La entrega Telegram en vivo se confirmó el 2026-11-19 (`--send-test`, recibido por el owner). Sin autoarranque tras reboot por decisión del owner: nada de automatización de Windows; todo vive en el repositorio (ver `docs/OPERATIONS_RUNBOOK.md`).
 - Si falla Lab, revertir solo Lab y el enrutamiento de la UI; una actualización de Data necesita ventana y plan aparte para los recorders. El corte no autoriza órdenes ni cambios en bots.
 
 ## Vuelta atrás de Lab

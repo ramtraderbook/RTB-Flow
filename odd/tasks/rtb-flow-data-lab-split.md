@@ -70,7 +70,7 @@ tbflow-pre-split-20261119T111947Z.db`.
 - Defect found live: scripts/lab_supervisor.py imported `requests`, absent in `.venv-nautilus`; fixed with stdlib probe (`273308ab`, 38 tests). Runtime state files ignored (`e8002ba1`).
 - Verified: Data healthy, L2/HF recording, TRADING UI 5174, Hermes 16 routes and Public 7 routes 200, Lab routes absent from Data, private routes 200 only with flags. Lab (8001) generator/AI/research/campaigns/cache/backtest/robustness/fleet 200 directly and via Lab UI 5173; snapshot routed to Data.
 - Key test: Lab stopped and restarted (back in 19.4 s) while Data was sampled every second: 23 samples, 0 unhealthy, max aggTrade age 771 ms, L2 diffs 4,529→4,943 monotonic in one session, TRADING WebSocket received 268 messages with no error.
-- Open: Lab UI on 5173 was started detached (not supervised); live Telegram, cold-start behavior after reboot (watchdog/task scheduler), and ports remain deferred by the owner. Nothing pushed.
+- Open: Lab UI on 5173 was started detached (not supervised); live Telegram, cold-start behavior after reboot (watchdog/task scheduler), and ports remain deferred by the owner. Nothing pushed. [Update 2026-11-19: live Telegram delivery confirmed (--send-test received by the owner). Reboot autostart closed by owner decision: no Windows scheduled tasks/Startup automation on this temporary VPS; everything must live in the repo; manual launchers documented in docs/OPERATIONS_RUNBOOK.md. Network ports remain the owner's deferred decision.]
 
 ## Delivery boundaries
 
