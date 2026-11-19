@@ -49,6 +49,15 @@ def _configurations(store):
     return index
 
 
+def _latest_stage_run(store, candidate_id):
+    """Return only public stage metadata, including for legacy databases."""
+    has_runs = store._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_stage_runs'").fetchone()
+    run = store._conn.execute(
+        'SELECT stage,status,attempt,heartbeat_at_ms,deadline_at_ms FROM campaign_stage_runs WHERE candidate_id=? ORDER BY rowid DESC LIMIT 1',
+        (candidate_id,)).fetchone() if has_runs else None
+    return dict(run) if run else None
+
+
 def list_executions(store):
     """List every candidate, including unlinked and early-rejected ones."""
     refuse_hidden_candidates(store)
@@ -58,6 +67,7 @@ def list_executions(store):
         gates = store.list_gate_results(candidate_id)
         result.append({'campaign_id': campaign_id, 'candidate_id': candidate_id,
                        'state': state, 'latest_gate': _gate(gates[-1]) if gates else None,
+                       'latest_stage_run': _latest_stage_run(store, candidate_id),
                        'configurations': configurations.get((campaign_id, candidate_id), []),
                        'integrity_checked': False})
     return result

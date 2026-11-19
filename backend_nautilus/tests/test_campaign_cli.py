@@ -1,0 +1,101 @@
+import asyncio
+import json
+import sys
+
+import pytest
+
+from backend_nautilus.campaign.driver import StageRunBusy
+from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.tests.test_campaign_driver import _FakeJobManager, _make_driver, _make_store, _seed_campaign, _seed_candidate_at, _NOW_MS
+from backend_nautilus.tests.test_campaign_driver_stage_runs import Probe
+
+
+def test_jobs_and_release_run(tmp_path, monkeypatch, capsys):
+    from scripts import run_campaign
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    held = runs.claim('camp1', 'cand1', 'cribado', 'plan', 'input', 'owner', 1000)
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'jobs', '--db', db, '--candidate-id', 'cand1'])
+    assert run_campaign.main() == 0
+    captured = capsys.readouterr()
+    rows = json.loads(captured.out)
+    assert captured.err == '' and len(rows) == 1 and rows[0]['run_id'] == held.run['run_id']
+    assert rows[0]['heartbeat_age_ms'] >= 0
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'release-run', '--db', db, '--run-id', 'unknown', '--confirm-no-child'])
+    assert run_campaign.main() == 2
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err
+    assert runs.list_runs()[0]['status'] == 'SPAWNING'
+
+
+@pytest.mark.parametrize('observation,expected_error', [('dead', None), ('alive', 'owner still alive'), ('error', 'owner identity unknown')])
+def test_release_run_proof_and_refusals(tmp_path, monkeypatch, capsys, observation, expected_error):
+    from backend_nautilus.campaign.process_identity import ProcessIdentity, ProbeError
+    from backend_nautilus.campaign import process_identity
+    from scripts import run_campaign
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    held = runs.claim('camp1', 'cand1', 'cribado', 'plan', 'input', 'owner', 1000)
+    before = runs.list_runs()[0]
+    class ReleaseProbe(Probe):
+        def identity(self, pid):
+            if observation == 'error':
+                raise ProbeError('probe failed')
+            return ProcessIdentity(observation == 'alive', 1.0 if observation == 'alive' else None)
+    monkeypatch.setattr(process_identity, 'SystemProcessProbe', ReleaseProbe)
+    monkeypatch.setattr(run_campaign.time, 'time', lambda: 0.2)
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'release-run', '--db', db, '--run-id', held.run['run_id'], '--confirm-no-child'])
+    code = run_campaign.main()
+    output = capsys.readouterr()
+    after = runs.list_runs()[0]
+    if expected_error:
+        assert (code, output.out, output.err) == (2, '', expected_error + '\n')
+        assert after == before
+    else:
+        assert (code, output.out, output.err) == (0, json.dumps({'run_id': held.run['run_id'], 'status': 'ABANDONED'}, sort_keys=True, separators=(',', ':')) + '\n', '')
+        assert after == {**before, 'status': 'ABANDONED', 'completed_at_ms': 200,
+                         'recovery_proof_json': json.dumps({'operator_asserted_no_child': True, 'at_ms': 200}, sort_keys=True)}
+
+
+@pytest.mark.parametrize('args,parts', [
+    (['--help'], ('jobs', 'release-run')),
+    (['run', '--help'], ('Exit 3 means a stage run is BUSY.',)),
+    (['jobs', '--help'], ('--candidate-id', '--db')),
+    (['release-run', '--help'], ('--run-id', '--confirm-no-child')),
+])
+def test_durable_commands_help(monkeypatch, capsys, args, parts):
+    from scripts import run_campaign
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', *args])
+    with pytest.raises(SystemExit) as exc:
+        run_campaign.main()
+    output = capsys.readouterr()
+    assert exc.value.code == 0 and output.err == ''
+    assert all(part in output.out for part in parts)
+
+
+def test_run_busy_exit_with_held_claim(tmp_path, monkeypatch, capsys):
+    from backend_nautilus.approval import library_execution
+    from scripts import run_campaign
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    held = runs.claim('camp1', 'cand1', 'cribado', 'plan', 'input', 'foreign', 1000)
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    driver._stage_runs = runs
+    async def execute_library(**kwargs):
+        try:
+            await driver.advance(now_ms=_NOW_MS)
+        except StageRunBusy as exc:
+            return {'status': 'BUSY', 'reason': exc.reason, 'run_id': exc.run['run_id'], 'stage': exc.run['stage']}
+        raise AssertionError('claim must prevent execution')
+    monkeypatch.setattr(library_execution, 'execute_library', execute_library)
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'run', '--db', db, '--config-id', 'config', '--campaign-id', 'camp1', '--candidate-id', 'cand1', '--staging-root', str(tmp_path), '--results-root', str(tmp_path), '--examples', str(tmp_path / 'examples'), '--smoke-from', '2026-01-01', '--smoke-to', '2026-01-02', '--actor', 'test', '--ts-ms', '1', '--run-timeout-s', '1', '--cleanup-timeout-s', '1', '--max-steps', '1'])
+    assert run_campaign.main() == 3
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {'status': 'BUSY', 'reason': 'in_progress', 'run_id': held.run['run_id'], 'stage': 'cribado'}
+    assert captured.err == ''

@@ -3,6 +3,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -140,7 +141,8 @@ def main():
     approval.add_argument('--ts-ms', type=int, required=True)
     run = commands.add_parser('run', description=(
         'Start or resume a linked candidate from persisted state; no implicit parameter approval. '
-        'Stops at checkpoints, failures or APPROVED_FOR_PAPER; never executes paper/testnet/real.'))
+        'Stops at checkpoints, failures or APPROVED_FOR_PAPER; never executes paper/testnet/real. '
+        'Exit 3 means a stage run is BUSY.'))
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'staging-root',
                    'results-root', 'examples', 'smoke-from', 'smoke-to', 'actor'):
         run.add_argument('--' + option, required=True)
@@ -153,9 +155,29 @@ def main():
         run.add_argument('--' + option, help='Existing stage evidence path; supplying it does not generate a fresh run.')
     run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Actual research trial count; no invented default.')
     run.add_argument('--dsr-min', type=_probability, help='Explicit DSR probability floor [0,1]; no financial default.')
+    jobs = commands.add_parser('jobs', description='List durable stage runs.')
+    jobs.add_argument('--db', required=True)
+    jobs.add_argument('--candidate-id')
+    release = commands.add_parser('release-run', description='Release an abandoned run after confirming no child remains.')
+    release.add_argument('--db', required=True)
+    release.add_argument('--run-id', required=True)
+    release.add_argument('--confirm-no-child', action='store_true', required=True)
     args = parser.parse_args()
     try:
-        if args.command == 'run':
+        if args.command in ('jobs', 'release-run'):
+            if not Path(args.db).is_file():
+                raise ValueError('campaign database not found')
+            from backend_nautilus.campaign.stage_runs import StageRunStore
+            from backend_nautilus.campaign.process_identity import SystemProcessProbe
+            runs = StageRunStore(args.db, lambda: int(time.time() * 1000), SystemProcessProbe())
+            if args.command == 'jobs':
+                now = int(time.time() * 1000)
+                fields = ('run_id', 'candidate_id', 'stage', 'status', 'attempt', 'owner_pid', 'child_pid', 'deadline_at_ms')
+                result = [{**{key: row[key] for key in fields}, 'heartbeat_age_ms': max(0, now - row['heartbeat_at_ms'])} for row in runs.list_runs(args.candidate_id)]
+            else:
+                runs.operator_release(args.run_id, args.confirm_no_child)
+                result = {'run_id': args.run_id, 'status': 'ABANDONED'}
+        elif args.command == 'run':
             result = run_candidate(args)
         elif args.command == 'approve-parameters':
             try:
@@ -176,7 +198,7 @@ def main():
         print(str(exc), file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-    return 0
+    return 3 if isinstance(result, dict) and result.get('status') == 'BUSY' else 0
 
 
 if __name__ == '__main__':

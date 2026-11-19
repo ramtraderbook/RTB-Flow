@@ -97,6 +97,10 @@ class ApprovalStore:
         with self._connect() as db:
             for ddl in DDL:
                 db.execute(ddl)
+            stage_columns = {row[1] for row in db.execute("PRAGMA table_info(strategy_approval_stage_runs)")}
+            for name, kind in (("owner_pid", "INTEGER"), ("owner_created_at", "REAL")):
+                if name not in stage_columns:
+                    db.execute(f"ALTER TABLE strategy_approval_stage_runs ADD COLUMN {name} {kind}")
             columns = {row[1] for row in db.execute("PRAGMA table_info(strategy_approval_operations)")}
             for name, ddl in (
                 ("terminal_receipt_sha256", "TEXT"),
@@ -594,7 +598,7 @@ class ApprovalStore:
     def claim_stage_run(
         self, operation_id: str, candidate_id: str, stage: str, plan_sha256: str,
         input_sha256: str, producer_id: str, artifact_path: str, *, now_ms: int,
-        lease_ms: int,
+        lease_ms: int, owner: tuple[int, float] | None = None, probe: Any = None,
     ) -> tuple[StageRun, bool]:
         """Claim one durable producer slot; a live same binding observes its owner."""
         if self.get(operation_id).validated_candidate_id != candidate_id:
@@ -613,6 +617,16 @@ class ApprovalStore:
                         return current, False
                     raise BindingConflict("a different live stage binding already owns this stage")
                 if current.status == "RUNNING":
+                    if stage == "bundle_screening":
+                        from backend_nautilus.campaign.process_identity import ProbeError
+                        try:
+                            if probe is None or row['owner_pid'] is None or row['owner_created_at'] is None:
+                                return current, False
+                            identity = probe.identity(row['owner_pid'])
+                            if identity.alive and (identity.created_at is None or identity.created_at == row['owner_created_at']):
+                                return current, False
+                        except ProbeError:
+                            return current, False
                     changed = db.execute(
                         "UPDATE strategy_approval_stage_runs SET status=? WHERE stage_run_id=? AND status='RUNNING' AND lease_expires_at_ms<=?",
                         (f'SUPERSEDED:{current.stage_run_id}', current.stage_run_id, now_ms),
@@ -622,9 +636,9 @@ class ApprovalStore:
             run_id = str(uuid.uuid4())
             db.execute(
                 """INSERT INTO strategy_approval_stage_runs
-                   (stage_run_id,operation_id,candidate_id,stage,plan_sha256,input_sha256,producer_id,artifact_path,artifact_sha256,status,lease_expires_at_ms,created_at_ms,completed_at_ms)
-                   VALUES (?,?,?,?,?,?,?,?,NULL,'RUNNING',?,?,NULL)""",
-                (run_id, *binding, now_ms + lease_ms, now_ms),
+                   (stage_run_id,operation_id,candidate_id,stage,plan_sha256,input_sha256,producer_id,artifact_path,artifact_sha256,status,lease_expires_at_ms,created_at_ms,completed_at_ms,owner_pid,owner_created_at)
+                   VALUES (?,?,?,?,?,?,?,?,NULL,'RUNNING',?,?,NULL,?,?)""",
+                (run_id, *binding, now_ms + lease_ms, now_ms, *(owner or (None, None))),
             )
         return self.stage_run(run_id), True
 
@@ -634,6 +648,14 @@ class ApprovalStore:
         if row is None:
             raise KeyError(stage_run_id)
         return self._stage_run(row)
+
+    def renew_stage_run(self, stage_run_id: str, now_ms: int, lease_ms: int) -> None:
+        if lease_ms <= 0:
+            raise ValueError('lease must be positive')
+        with self._connect() as db:
+            changed = db.execute("UPDATE strategy_approval_stage_runs SET lease_expires_at_ms=? WHERE stage_run_id=? AND status='RUNNING'", (now_ms + lease_ms, stage_run_id)).rowcount
+            if changed != 1:
+                raise StaleDecision('stage run is no longer runnable')
 
     def release_stage_run(self, stage_run_id: str) -> None:
         with self._connect() as db:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import inspect
 import re
 import time
@@ -12,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.generator.models import LLMRunConfig
 from backend.generator.strategy_intent import StrategyIntent, StrategyRequest
+
+from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 from .contracts import sha256_json
 from .store import ApprovalStore
@@ -65,11 +69,24 @@ class BundleWorkflow:
         *,
         semantic_validator: Callable[[dict[str, Any]], Any] | None = None,
         screening_runner: Callable[[str, dict[str, Any]], Awaitable[None] | None] | None = None,
+        clock: Callable[[], int] | None = None,
+        probe: Any = None,
+        lease_ms: int = 24 * 60 * 60 * 1000,
     ) -> None:
         self.storage = storage
         self.approval_store = approval_store
         self.semantic_validator = semantic_validator or self._validate_semantics
         self.screening_runner = screening_runner
+        self.clock = clock or (lambda: int(time.time() * 1000))
+        self.probe = probe or SystemProcessProbe()
+        if lease_ms <= 0:
+            raise ValueError('lease must be positive')
+        self.lease_ms = lease_ms
+
+    async def _heartbeat(self, stage_run_id: str) -> None:
+        while True:
+            await asyncio.sleep(self.lease_ms / 3000)
+            self.approval_store.renew_stage_run(stage_run_id, self.clock(), self.lease_ms)
 
     @staticmethod
     def _validate_semantics(value: dict[str, Any]) -> bool:
@@ -149,10 +166,18 @@ class BundleWorkflow:
         )
         downstream_calls = 0
         if self.screening_runner is not None and not screened:
+            try:
+                pid, identity = self.probe.current_identity()
+                if not identity.alive or identity.created_at is None:
+                    raise ProbeError('current identity unavailable')
+            except ProbeError:
+                return self._response(self.approval_store.get(operation.operation_id), run_id,
+                                      reason='bundle_screening_in_progress')
             stage, claimed = self.approval_store.claim_stage_run(
                 operation.operation_id, operation.validated_candidate_id, "bundle_screening",
                 bundle.manifest_sha256, bundle.manifest_sha256, "bundle_workflow",
-                run_id, now_ms=int(time.time() * 1000), lease_ms=24 * 60 * 60 * 1000,
+                run_id, now_ms=self.clock(), lease_ms=self.lease_ms,
+                owner=(pid, identity.created_at), probe=self.probe,
             )
             if not claimed:
                 return self._response(self.approval_store.get(operation.operation_id), run_id,
@@ -168,11 +193,17 @@ class BundleWorkflow:
                     self.approval_store.release_stage_run(stage.stage_run_id)
                 else:
                     downstream_calls = 1
-                    result = self.screening_runner(run_id, runtime)
-                    if inspect.isawaitable(result):
-                        await result
+                    heartbeat = asyncio.create_task(self._heartbeat(stage.stage_run_id))
+                    try:
+                        result = self.screening_runner(run_id, runtime)
+                        if inspect.isawaitable(result):
+                            await result
+                    finally:
+                        heartbeat.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await heartbeat
                     self.approval_store.complete_stage_run(
-                        stage.stage_run_id, bundle.manifest_sha256, now_ms=int(time.time() * 1000),
+                        stage.stage_run_id, bundle.manifest_sha256, now_ms=self.clock(),
                         receipt=("bundle_screening_completed", bundle.manifest_sha256, {"run_id": run_id}),
                     )
             except BaseException:

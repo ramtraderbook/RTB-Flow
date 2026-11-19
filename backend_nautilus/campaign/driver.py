@@ -153,10 +153,13 @@ resto del paquete (`contracts`, `errors`, `states`, `store`, `machine`,
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from dataclasses import dataclass
+import os
+import uuid
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import yaml
 from fastapi import HTTPException
@@ -205,6 +208,17 @@ from backend_nautilus.campaign.gates.live_gates import (
 from backend_nautilus.campaign.machine import apply_gate_result, mint
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
+
+SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
+
+
+class StageRunBusy(RuntimeError):
+    def __init__(self, reason, run):
+        super().__init__(reason)
+        self.reason = reason
+        self.run = run or {}
 
 _BACKTEST_CLI = PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 _WFO_CLI = PROJECT_ROOT / "scripts" / "run_wfo_nautilus.py"
@@ -424,8 +438,22 @@ class CampaignDriver:
         results_root: str = "results",
         logs_dir: str = "logs",
         job_manager: Optional[JobManager] = None,
+        stage_runs: StageRunStore | None = None,
+        owner_id: str | None = None,
+        stage_lease_ms: int = 60_000,
+        stage_deadline_ms: int | None = None,
+        clock: Callable[[], int] | None = None,
     ) -> None:
         self._store = store
+        # A frozen caller timestamp is conservative: expiry alone never permits
+        # recovery; StageRunStore requires proof of owner and child identities.
+        self._call_now_ms = 0
+        self._clock = clock or (lambda: self._call_now_ms)
+        self._stage_runs = stage_runs or StageRunStore(store._db_path, self._clock, SystemProcessProbe())
+        self._owner_id = owner_id or f"driver:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self._stage_lease_ms = stage_lease_ms
+        self._stage_deadline_ms = stage_deadline_ms
+        self._active_run = None
         self._campaign_id = campaign_id
         self._candidate_id = candidate_id
         self._strategy_name = strategy_name
@@ -618,6 +646,7 @@ class CampaignDriver:
         Devuelve el `GateResult` aplicado (PASS/FAIL/INCONCLUSIVE/
         ENGINE_ERROR) -- el caller decide si seguir llamando
         `advance()`/`resume()`."""
+        self._call_now_ms = now_ms
         stage_inputs = stage_inputs or StageInputs()
         # G1 antes que G2 (mismo orden que `machine._guard_identity`, spec
         # "Unknown campaign wins over an unknown candidate"): razonar sobre
@@ -647,16 +676,46 @@ class CampaignDriver:
         )
         ctx = GateContext(**ctx_base)
 
-        if gate_id == "oos":
-            gate_result = await self._run_oos_gate(
-                ctx, candidate_row["yaml_sha256"], now_ms, stage_inputs, poll_interval_s
-            )
-        else:
-            gate_result = await self._evaluate_stage(gate_id, ctx, stage_inputs, poll_interval_s)
-
-        gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
-        self._bind_oos_verdict_if_consuming(gate_id, gate_result, gate_result_id)
-        return gate_result
+        if gate_id in SPAWNING_GATES:
+            plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
+                    "stage_inputs": asdict(stage_inputs)}
+            digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"), default=repr).encode()).hexdigest()
+            claim = self._stage_runs.claim(self._campaign_id, self._candidate_id, gate_id, digest,
+                                           candidate_row["yaml_sha256"], self._owner_id,
+                                           self._stage_lease_ms, self._stage_deadline_ms)
+            if not claim.acquired:
+                raise StageRunBusy(claim.reason, claim.run)
+            self._active_run = claim.run
+        try:
+            if gate_id == "oos":
+                gate_result = await self._run_oos_gate(
+                    ctx, candidate_row["yaml_sha256"], now_ms, stage_inputs, poll_interval_s
+                )
+            else:
+                gate_result = await self._evaluate_stage(gate_id, ctx, stage_inputs, poll_interval_s)
+            gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+            self._bind_oos_verdict_if_consuming(gate_id, gate_result, gate_result_id)
+            if self._active_run:
+                if gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
+                    self._stage_runs.complete(self._active_run["run_id"], self._owner_id, evidence_ref=str(gate_result_id))
+                else:
+                    self._stage_runs.fail(self._active_run["run_id"], self._owner_id)
+            return gate_result
+        except BaseException:
+            if self._active_run:
+                try:
+                    row = next(r for r in self._stage_runs.list_runs(self._candidate_id)
+                               if r['run_id'] == self._active_run['run_id'])
+                    if row['child_pid'] is None or self._stage_runs._observed(
+                        row['child_pid'], row['child_created_at']
+                    ) == 'gone':
+                        self._stage_runs.fail(row['run_id'], self._owner_id)
+                except Exception:
+                    # Uncertain identity or persistence leaves ownership intact.
+                    pass
+            raise
+        finally:
+            self._active_run = None
 
     def _bind_oos_verdict_if_consuming(
         self, gate_id: str, gate_result: GateResult, gate_result_id: int
@@ -1043,7 +1102,20 @@ class CampaignDriver:
         """Espera (polling) a que `job` alcance un estado terminal
         (`_subprocess_job.TERMINAL_STATUSES`). `asyncio.sleep`, nunca
         `time.sleep` -- ver docstring de modulo, "No lee reloj..."."""
+        run = self._active_run
+        last_heartbeat = self._stage_runs.clock() if run else None
+        pid = getattr(getattr(job, "proc", None), "pid", None)
+        if run and isinstance(pid, int) and not isinstance(pid, bool):
+            try:
+                identity = self._stage_runs.probe.identity(pid)
+                if identity.alive and identity.created_at is not None:
+                    self._stage_runs.mark_spawned(run["run_id"], self._owner_id, pid, identity.created_at)
+            except ProbeError:
+                pass
         while job.status not in TERMINAL_STATUSES:
+            if run and self._stage_runs.clock() - last_heartbeat >= self._stage_lease_ms / 3:
+                self._stage_runs.heartbeat(run["run_id"], self._owner_id, self._stage_lease_ms)
+                last_heartbeat = self._stage_runs.clock()
             await asyncio.sleep(poll_interval_s)
 
     async def _spawn_backtest(

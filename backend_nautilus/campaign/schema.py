@@ -112,6 +112,24 @@ CREATE TABLE IF NOT EXISTS campaign_strategy_links (
 );
 """
 
+CREATE_CAMPAIGN_STAGE_RUNS = """
+CREATE TABLE IF NOT EXISTS campaign_stage_runs (
+    run_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
+    stage TEXT NOT NULL, plan_sha256 TEXT NOT NULL, input_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('SPAWNING','RUNNING','COMPLETE','FAILED','RELEASED','ABANDONED')),
+    owner_id TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_created_at REAL NOT NULL,
+    child_pid INTEGER, child_created_at REAL, heartbeat_at_ms INTEGER NOT NULL,
+    lease_expires_at_ms INTEGER NOT NULL, deadline_at_ms INTEGER, attempt INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL, completed_at_ms INTEGER, evidence_ref TEXT,
+    recovery_proof_json TEXT
+);
+"""
+
+CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS campaign_stage_runs_active
+ON campaign_stage_runs(candidate_id, stage) WHERE status IN ('SPAWNING', 'RUNNING');
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
@@ -124,6 +142,8 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_STRATEGY_VERSIONS,
     CREATE_CAMPAIGN_STRATEGY_CONFIGS,
     CREATE_CAMPAIGN_STRATEGY_LINKS,
+    CREATE_CAMPAIGN_STAGE_RUNS,
+    CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).
@@ -164,4 +184,5 @@ CAMPAIGN_RECONCILE_TARGETS: tuple[tuple[str, dict[str, str]], ...] = (
     ("campaign_transitions", CAMPAIGN_TRANSITIONS_ADDED_COLUMNS),
     ("campaign_gate_results", CAMPAIGN_GATE_RESULTS_ADDED_COLUMNS),
     ("campaign_oos_looks", CAMPAIGN_OOS_LOOKS_ADDED_COLUMNS),
+    ("campaign_stage_runs", {}),
 )

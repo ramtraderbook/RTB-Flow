@@ -42,6 +42,7 @@ def test_execution_index_includes_legacy_rejection_and_latest_attempt_safely(sto
     rows = list_executions(store)
     assert {row['candidate_id'] for row in rows} == {'early-c', 'paper-c', 'pending-c'}
     pending = next(row for row in rows if row['candidate_id'] == 'pending-c')
+    assert pending['latest_stage_run'] is None
     assert pending['state'] == 'IDEA'
     assert pending['latest_gate'] == {'gate_result_id': 3, 'gate_id': 'wfo', 'verdict': 'INCONCLUSIVE'}
     assert all(row['integrity_checked'] is False for row in rows)
@@ -53,6 +54,28 @@ def test_execution_index_includes_legacy_rejection_and_latest_attempt_safely(sto
              for c in store.list_candidates_for_campaign(campaign['campaign_id'])]
     assert before == after
     assert store.get_oos_status('pending') == (False, False)
+
+
+def test_populated_latest_stage_run_matches_paged_projection(tmp_path):
+    from backend_nautilus.campaign.execution_views import list_executions
+    from backend_nautilus.campaign.paged_views import page_index
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.tests.test_campaign_driver_stage_runs import Probe
+
+    db = str(tmp_path / 'runs.db')
+    with CampaignStore(db) as writable:
+        writable.ensure_schema()
+        writable.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=0,
+            symbol='BTCUSDT', brief_json='{}', is_from='2026-01-01', is_to='2026-01-31',
+            oos_from='2026-02-01', oos_to='2026-02-28')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    runs.claim('c', 'd', 'cribado', 'plan', 'input', 'owner', 1000, deadline_ms=500)
+    with CampaignStore(db, read_only=True) as readonly, readonly.read_snapshot():
+        rows = list_executions(readonly)
+        page = page_index(readonly, results=False, page=1, page_size=25, q=None, state=None, sort='newest')
+    assert rows[0]['latest_stage_run'] == {'stage': 'cribado', 'status': 'SPAWNING',
+        'attempt': 1, 'heartbeat_at_ms': 100, 'deadline_at_ms': 500}
+    assert page['items'] == rows
 
 
 def test_results_distinguish_candidate_states_from_all_historical_attempts(store):

@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import date
 from dataclasses import replace
 from pathlib import Path
@@ -19,7 +20,7 @@ from backend_nautilus.approval.semantic_reproducer import NautilusReproductionRu
 from backend_nautilus.approval.contracts import ApprovalError
 from backend_nautilus.campaign.authoring import StaticValidationGate, SemanticVerificationGate
 from backend_nautilus.campaign.contracts import Verdict
-from backend_nautilus.campaign.driver import CampaignDriver, StageInputs
+from backend_nautilus.campaign.driver import CampaignDriver, StageInputs, StageRunBusy
 from backend_nautilus.campaign.gates.backtest_gates import SmokeGate
 from backend_nautilus.campaign.gates.base import engine_error_result
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, validate_strategy_version
@@ -31,7 +32,7 @@ from backend_nautilus.campaign.store import CampaignStore
 
 async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
                           results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
-                          cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None):
+                          cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None):
     """Advance at most max_steps, never past the paper-approval boundary.
 
     Time is supplied by the caller; budgets apply per process, not globally.
@@ -165,9 +166,14 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     read_verified_staged_yaml(staged, config['version_id'])
                     driver = CampaignDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
                         strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
-                        logs_dir=str(results_root / 'logs'), job_manager=jobs)
-                    outcome = await driver.resume(now_ms=timestamp, actor=actor,
-                        stage_inputs=stage_inputs)
+                        logs_dir=str(results_root / 'logs'), job_manager=jobs,
+                        clock=clock or (lambda: time.time_ns() // 1_000_000))
+                    try:
+                        outcome = await driver.resume(now_ms=timestamp, actor=actor,
+                            stage_inputs=stage_inputs)
+                    except StageRunBusy as exc:
+                        return {'status': 'BUSY', 'reason': exc.reason,
+                                'run_id': exc.run.get('run_id'), 'stage': exc.run.get('stage')}
                     steps += 1
                     if outcome.verdict in {Verdict.ENGINE_ERROR, Verdict.INCONCLUSIVE}:
                         return {'status': 'BLOCKED', 'state': store.get_candidate(candidate_id)['state'], 'steps': steps}

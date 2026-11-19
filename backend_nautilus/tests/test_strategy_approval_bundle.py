@@ -10,6 +10,7 @@ from backend_nautilus.approval.bundle import AuthoredCandidate, BundleWorkflow, 
 from backend_nautilus.approval.contracts import sha256_bytes
 from backend_nautilus.approval.store import ApprovalStore
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.process_identity import ProcessIdentity, ProbeError
 from backend_nautilus.tests.test_codex_strategy_bundle import _brief, _request
 from scripts.run_codex_strategy_approval import main
 
@@ -108,6 +109,35 @@ def test_overlapping_bundle_starts_run_screening_once(tmp_path):
     asyncio.run(exercise())
 
 
+def test_expired_live_screening_cannot_overlap(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr('backend_nautilus.approval.bundle.time.time', lambda: clock[0])
+
+    async def exercise():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def screen(run_id, runtime):
+            calls.append(run_id)
+            started.set()
+            await release.wait()
+
+        workflow = BundleWorkflow(Storage(), ApprovalStore(tmp_path / 'db'),
+                                  semantic_validator=lambda value: True, screening_runner=screen)
+        first = asyncio.create_task(workflow.start(bundle()))
+        await started.wait()
+        clock[0] += 86401
+        second = asyncio.create_task(workflow.start(bundle()))
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        assert len(calls) == 1
+        assert results[1]['reason'] == 'bundle_screening_in_progress'
+        assert results[0]['downstream_calls'] == 1
+
+    asyncio.run(exercise())
+
+
 def test_screening_failure_is_retryable(tmp_path):
     calls = []
     def screen(run_id, runtime):
@@ -127,14 +157,64 @@ def test_expired_screening_lease_is_reclaimed(tmp_path):
     store = ApprovalStore(tmp_path / 'db')
     item = bundle()
     op = store.start_pending(item.strategy_request.idempotency_key, item.run_id, item.manifest_sha256)
+    class DeadProbe:
+        def current_identity(self):
+            return 10, ProcessIdentity(True, 1.0)
+        def identity(self, pid):
+            return ProcessIdentity(False, None)
     store.claim_stage_run(op.operation_id, op.validated_candidate_id, 'bundle_screening',
                           item.manifest_sha256, item.manifest_sha256, 'bundle_workflow',
-                          item.run_id, now_ms=0, lease_ms=1)
+                          item.run_id, now_ms=0, lease_ms=1, owner=(20, 2.0))
     calls = []
     workflow = BundleWorkflow(Storage(), store, semantic_validator=lambda value: True,
-                              screening_runner=lambda run_id, runtime: calls.append(run_id))
+                              screening_runner=lambda run_id, runtime: calls.append(run_id), probe=DeadProbe())
     asyncio.run(workflow.start(item))
     assert calls == [item.run_id]
+
+
+def test_expired_unknown_owner_fails_closed(tmp_path):
+    class UnknownProbe:
+        def current_identity(self):
+            return 10, ProcessIdentity(True, 1.0)
+        def identity(self, pid):
+            raise ProbeError('unknown')
+    store = ApprovalStore(tmp_path / 'db')
+    item = bundle()
+    op = store.start_pending(item.strategy_request.idempotency_key, item.run_id, item.manifest_sha256)
+    stage, _ = store.claim_stage_run(op.operation_id, op.validated_candidate_id, 'bundle_screening',
+        item.manifest_sha256, item.manifest_sha256, 'bundle_workflow', item.run_id,
+        now_ms=0, lease_ms=1, owner=(20, 2.0))
+    calls = []
+    workflow = BundleWorkflow(Storage(), store, semantic_validator=lambda value: True,
+        screening_runner=lambda *args: calls.append(args), clock=lambda: 100, probe=UnknownProbe())
+    result = asyncio.run(workflow.start(item))
+    assert result['reason'] == 'bundle_screening_in_progress' and calls == []
+    assert store.stage_run(stage.stage_run_id) == stage
+
+
+def test_heartbeat_renews_and_stops(tmp_path):
+    async def exercise():
+        store = ApprovalStore(tmp_path / 'db')
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def screen(*args):
+            entered.set()
+            await release.wait()
+        workflow = BundleWorkflow(Storage(), store, semantic_validator=lambda value: True,
+                                  screening_runner=screen, lease_ms=30)
+        task = asyncio.create_task(workflow.start(bundle()))
+        await entered.wait()
+        with sqlite3.connect(store.path) as db:
+            before = db.execute('SELECT lease_expires_at_ms FROM strategy_approval_stage_runs').fetchone()[0]
+        await asyncio.sleep(.05)
+        with sqlite3.connect(store.path) as db:
+            after = db.execute('SELECT lease_expires_at_ms FROM strategy_approval_stage_runs').fetchone()[0]
+        assert after > before
+        release.set()
+        await task
+        await asyncio.sleep(.02)
+        with sqlite3.connect(store.path) as db:
+            assert db.execute('SELECT lease_expires_at_ms FROM strategy_approval_stage_runs').fetchone()[0] == after
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("valid", [False, True])
