@@ -421,6 +421,12 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   // ── Sync con WebSocket (llamado desde useWebSocket.js vía useStore) ───────
 
   syncProgress: (data) => {
+    const current = get()
+    // A delayed websocket snapshot from another run cannot replace a live selection.
+    if (current.runId && data.run_id !== current.runId &&
+        ['started', 'generating', 'backtesting', 'paused', 'running'].includes(current.status)) return
+    // Milestone identity comes from the launch/active endpoint, not the generic LLM DTO.
+    if (current.runType === 'milestone' && data.run_id === current.runId) data = { ...data, run_type: 'milestone' }
     // The durable server DTO outranks a historical run-id naming convention.
     let runType = data.run_type || get().runType
     if (!data.run_type && data.run_id && data.run_id !== get().runId) {
@@ -628,10 +634,12 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     if (backendRunId && backendIsMilestone) {
       const milestoneState = backendMilestoneState || String(backendStatus).slice('milestone:'.length)
       const completed = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE'].includes(milestoneState)
+      if (backendActive) { try { localStorage.setItem(LS_KEY, backendRunId) } catch (_) { /* ignore */ } }
       set({
         // Un milestone no terminal sin proceso vivo se muestra detenido (no bloquea la UI).
         status: completed ? 'completed' : milestoneState === 'FAILED' ? 'error' : backendActive ? 'generating' : 'stopped',
         runId: backendRunId,
+        selectedRunId: backendRunId,
         runType: 'milestone',
         progress: null,
         results: [],
@@ -649,6 +657,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       set({
         status: backendStatus === 'paused' ? 'paused' : 'generating',
         runId: backendRunId,
+        selectedRunId: backendRunId,
         runType: String(backendStatus).startsWith('milestone:') ? 'milestone' : 'llm',
         progress: null,
         activeRunStartTs: Date.now(), // aprox — no tenemos el ts real tras reload
@@ -859,7 +868,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      set({ runId: data.run_id, status: 'generating', runType: isClassic ? 'llm' : 'milestone' })
+      set({ runId: data.run_id, selectedRunId: data.run_id, status: 'generating', runType: isClassic ? 'llm' : 'milestone', progress: null, results: [], allResults: [] })
       try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) { /* ignore */ }
       get().showToast(`LLM run iniciado: ${data.run_id}`, 'info')
     } catch (err: any) {
