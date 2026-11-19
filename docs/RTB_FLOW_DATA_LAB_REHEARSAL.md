@@ -4,6 +4,8 @@
 
 ## Arranque diario (Windows)
 
+Al arrancar, la UI Lab imprime `[RTB-Flow] Perfil UI: lab (...)`. Si dice `all-in-one`, la variable no llegó: esa pantalla mostrará TRADING y las pestañas Lab apuntando a Data, con errores 404/CORS. Usar `scripts\start_lab_ui.cmd`.
+
 Desde la raíz del repositorio, ejecutar en una terminal:
 
 - `scripts\start_data_split.cmd`: Data y su UI TRADING en http://127.0.0.1:5174.
@@ -72,3 +74,7 @@ El ensayo pasó en un archivo aislado de fuentes con Python base (`job-13`) y co
 - Dejar Data en una revisión estable y Lab con ciclo de despliegue propio. No mover el Generador LLM, la IA ni sus bases mientras no pasen sus pruebas de migración.
 - Acordar una ventana y un plan de vuelta: si falla Lab, revertir solo Lab y el enrutamiento de la UI; no reiniciar Data como parte de esa reversión. Una actualización real de Data necesita un plan aparte para el grabador.
 - Mantener los flags experimentales apagados hasta completar las verificaciones y obtener autorización explícita para el corte. Ni el ensayo ni este documento autorizan órdenes ni cambios en bots.
+
+## Vuelta atrás de Lab
+
+Detener primero el supervisor de Lab (`.venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py stop`), cambiar el código y volver a arrancar con `scripts\start_lab.cmd`, de modo que supervisor y backend salgan de la misma revisión. Un supervisor nuevo verifica la identidad de instancia en `/api/lab/health`; si se deja corriendo mientras se instala un backend anterior que no la devuelve, lo considera caído y lo reinicia en bucle. Data sigue corriendo durante este procedimiento.

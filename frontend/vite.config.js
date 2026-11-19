@@ -25,6 +25,12 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
   const isLab = env.VITE_APP_PROFILE === 'lab'
   const labTarget = env.RTB_LAB_URL || (isLab ? 'http://127.0.0.1:8001' : '')
+  if (mode === 'development' && !process.env.VITEST) {
+    // Make the active profile visible: a shell that silently drops the variable
+    // (e.g. `set "X=Y"` in PowerShell) would otherwise start the all-in-one UI.
+    const profile = isLab ? `lab (API Lab ${labTarget})` : (env.VITE_APP_PROFILE || 'all-in-one (sin VITE_APP_PROFILE)')
+    console.info(`[RTB-Flow] Perfil UI: ${profile}`)
+  }
   return {
   plugins: [react(), tailwindcss()],
   server: {
