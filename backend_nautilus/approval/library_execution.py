@@ -48,7 +48,12 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
 
     def runner(*args, **kwargs):
         cleanup_proven[0] = False
-        result = bounded_runner(*args, **kwargs)
+        try:
+            result = bounded_runner(*args, **kwargs)
+        except subprocess.TimeoutExpired:
+            # The bounded runner raises this only after confirming tree cleanup.
+            cleanup_proven[0] = True
+            raise
         cleanup_proven[0] = True
         return result
 
@@ -97,6 +102,9 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
     stage_clock = clock or (lambda: time.time_ns() // 1_000_000)
     jobs = JobManager(job_id_prefix='campaign', results_root=results_root,
                       logs_dir=results_root / 'logs', scratch_dirname='_campaign_jobs', process_factory=factory)
+    # This manager uses the bounded Windows process contract: successful
+    # termination confirms the whole tree, not merely the wrapper process.
+    jobs.confirms_tree_cleanup = True
 
     class FreshSmoke:
         def evaluate(self, ctx, *, results_dir):
@@ -186,6 +194,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             claim_for=claim_for)
                     except subprocess.TimeoutExpired:
                         # Its text repeats the command line; report only that the budget expired.
+                        if claim and cleanup_proven[0]:
+                            runs.fail(claim.run['run_id'], owner_id)
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': 'step timed out'}
                     except (OSError, RuntimeError, ApprovalError) as exc:
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': str(exc)}
@@ -207,7 +217,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
                         logs_dir=str(results_root / 'logs'), job_manager=jobs,
                         owner_id=owner_id, clock=stage_clock,
-                        stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000))
+                        stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
+                        defer_job_cleanup=True)
                     try:
                         outcome = await driver.resume(now_ms=timestamp, actor=actor,
                             stage_inputs=stage_inputs)
@@ -222,18 +233,38 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     return {'status': 'NO_PROGRESS', 'state': after, 'steps': steps}
             return {'status': 'STEP_LIMIT', 'state': store.get_candidate(candidate_id)['state'], 'steps': steps}
         finally:
+            if getattr(jobs, '_containment_failed', False):
+                runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
+                for run in runs.list_runs(candidate_id):
+                    if run['owner_id'] == owner_id and run['status'] in ('SPAWNING', 'RUNNING'):
+                        runs.mark_cleanup_unconfirmed(run['run_id'], owner_id)
+                raise RuntimeError('owned job cleanup unconfirmed')
             cancelled = False
+            tree_confirmed = False
             for job in jobs.jobs.values():
                 if job.status == 'running':
-                    result = jobs.cancel(job.job_id)
+                    try:
+                        result = jobs.cancel(job.job_id)
+                    except Exception:
+                        result = {'status': 'error'}
                     if result['status'] != 'cancelled':
+                        runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
+                        for run in runs.list_runs(candidate_id):
+                            if run['owner_id'] == owner_id and run['status'] in ('SPAWNING', 'RUNNING'):
+                                runs.mark_cleanup_unconfirmed(run['run_id'], owner_id)
                         raise RuntimeError('owned job cleanup unconfirmed')
                     cancelled = True
+                    tree_confirmed = tree_confirmed or getattr(job, 'proc', None) is not None
             if cancelled:
                 probe = SystemProcessProbe()
                 runs = StageRunStore(db_path, stage_clock, probe)
                 for run in runs.list_runs(candidate_id):
-                    if run['owner_id'] != owner_id or run['status'] != 'RUNNING':
+                    if run['owner_id'] != owner_id or run['status'] not in ('SPAWNING', 'RUNNING'):
+                        continue
+                    if tree_confirmed:
+                        runs.fail(run['run_id'], owner_id)
+                        continue
+                    if run['status'] != 'RUNNING':
                         continue
                     try:
                         identity = probe.identity(run['child_pid'])

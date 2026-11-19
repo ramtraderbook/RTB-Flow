@@ -291,6 +291,72 @@ def test_dead_child_valid_output_reused(tmp_path):
     assert 'reused_output' in runs.list_runs()[0]['recovery_proof_json']
 
 
+def test_relative_job_output_recovered_from_child_cwd(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from backend_nautilus.api import _subprocess_job
+    from backend_nautilus.campaign import driver as driver_module
+    from backend_nautilus.tests.test_campaign_driver import _IS_FROM, _IS_TO, _MINTED_HASH, _STRATEGY
+
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    caller = tmp_path / 'caller'
+    child = tmp_path / 'child'
+    caller.mkdir()
+    child.mkdir()
+    monkeypatch.chdir(caller)
+    script = child / 'writer.py'
+    metrics = {'date_from': _IS_FROM, 'date_to': _IS_TO,
+               'strategy': _STRATEGY, 'strategy_yaml_sha256': _MINTED_HASH,
+               'result_class': 'SCREENING', 'total_trades': 1}
+    script.write_text(
+        'import json, pathlib, sys\n'
+        'p = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])\n'
+        'p.mkdir(parents=True, exist_ok=True)\n'
+        f'(p / "metrics.json").write_text({json.dumps(json.dumps(metrics))}, encoding="utf-8")\n',
+        encoding='utf-8')
+    monkeypatch.setattr(_subprocess_job, 'PROJECT_ROOT', child)
+    monkeypatch.setattr(driver_module, '_BACKTEST_CLI', script)
+    class RecoverProbe(Probe):
+        dead = False
+        def identity(self, pid):
+            return ProcessIdentity(not self.dead, 1.0 if not self.dead else None)
+    probe = RecoverProbe()
+    runs = StageRunStore(db, lambda: 100, probe)
+    jobs = _subprocess_job.JobManager(job_id_prefix='campaign', results_root=Path('results'),
+        logs_dir=caller / 'logs', scratch_dirname='_campaign_jobs')
+    spawn = jobs.spawn
+    calls = []
+    async def tracked_spawn(**kwargs):
+        calls.append(kwargs)
+        return await spawn(**kwargs)
+    monkeypatch.setattr(jobs, 'spawn', tracked_spawn)
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    driver._stage_runs = runs
+    original = driver._evaluate_stage
+    async def crash_after_child(*args):
+        await original(*args)
+        raise asyncio.CancelledError()
+    async def scenario():
+        driver._evaluate_stage = crash_after_child
+        with pytest.raises(asyncio.CancelledError):
+            await driver.advance(now_ms=_NOW_MS, poll_interval_s=0.01)
+        assert len(calls) == 1
+        job = next(iter(jobs.jobs.values()))
+        assert (child / job.output_path / 'metrics.json').is_file()
+        assert runs.list_runs()[0]['status'] == 'RUNNING'
+        probe.dead = True
+        driver._evaluate_stage = original
+        result = await driver.resume(now_ms=_NOW_MS, poll_interval_s=0.01)
+        assert result.verdict.value == 'PASS'
+        assert len(calls) == 1
+        row = runs.list_runs()[0]
+        assert row['output_ref'] == str(child / job.output_path)
+        assert json.loads(row['recovery_proof_json'])['reused_output'] == row['output_ref']
+    asyncio.run(scenario())
+
+
 def test_unconfirmed_cleanup_cannot_be_retried_after_owner_dies(tmp_path):
     from types import SimpleNamespace
     from backend_nautilus.campaign.driver import StageRunBusy

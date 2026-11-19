@@ -164,6 +164,7 @@ from typing import Callable, Optional
 import yaml
 from fastapi import HTTPException
 
+from backend_nautilus.api import _subprocess_job
 from backend_nautilus.api._subprocess_job import (
     PROJECT_ROOT,
     TERMINAL_STATUSES,
@@ -452,6 +453,7 @@ class CampaignDriver:
         stage_lease_ms: int = 60_000,
         stage_deadline_ms: int | None = None,
         clock: Callable[[], int] | None = None,
+        defer_job_cleanup: bool = False,
     ) -> None:
         self._store = store
         # A frozen caller timestamp is conservative: expiry alone never permits
@@ -464,6 +466,8 @@ class CampaignDriver:
         self._stage_deadline_ms = stage_deadline_ms
         self._active_run = None
         self._job_started = False
+        self._active_job = None
+        self._defer_job_cleanup = defer_job_cleanup
         self._campaign_id = campaign_id
         self._candidate_id = candidate_id
         self._strategy_name = strategy_name
@@ -719,11 +723,29 @@ class CampaignDriver:
             return gate_result
         except BaseException:
             if self._active_run:
-                self._fail_run_if_safe()
+                if self._active_job is not None and self._job_started:
+                    if not self._defer_job_cleanup and self._active_job.status != 'done':
+                        self._cancel_active_job()
+                else:
+                    self._fail_run_if_safe()
             raise
         finally:
             self._active_run = None
+            self._active_job = None
             self._job_started = False
+
+    def _cancel_active_job(self):
+        try:
+            result = self._jobs.cancel(self._active_job.job_id)
+            confirmed = (result.get('status') == 'cancelled'
+                         and getattr(self._jobs, 'confirms_tree_cleanup', False) is True
+                         and not getattr(self._jobs, '_containment_failed', False))
+        except Exception:
+            confirmed = False
+        if confirmed:
+            self._stage_runs.fail(self._active_run['run_id'], self._owner_id)
+        else:
+            self._stage_runs.mark_cleanup_unconfirmed(self._active_run['run_id'], self._owner_id)
 
     def _fail_run_if_safe(self):
         try:
@@ -1128,10 +1150,11 @@ class CampaignDriver:
         (`_subprocess_job.TERMINAL_STATUSES`). `asyncio.sleep`, nunca
         `time.sleep` -- ver docstring de modulo, "No lee reloj..."."""
         run = self._active_run
-        self._job_started = hasattr(job, "proc")
+        self._active_job = job
+        self._job_started = getattr(job, 'proc', None) is not None
         output = getattr(job, 'output_path', None)
         if run and output is not None:
-            self._stage_runs.set_output(run['run_id'], self._owner_id, output)
+            self._stage_runs.set_output(run['run_id'], self._owner_id, self._job_output(job))
         last_heartbeat = self._stage_runs.clock() if run else None
         pid = getattr(getattr(job, "proc", None), "pid", None)
         if run and isinstance(pid, int) and not isinstance(pid, bool):
@@ -1143,12 +1166,17 @@ class CampaignDriver:
                 pass
         while job.status not in TERMINAL_STATUSES:
             if run and run['deadline_at_ms'] is not None and self._stage_runs.clock() >= run['deadline_at_ms']:
-                self._jobs.cancel(job.job_id)
                 raise StageRunBusy('deadline_exceeded', run)
             if run and self._stage_runs.clock() - last_heartbeat >= self._stage_lease_ms / 3:
                 self._stage_runs.heartbeat(run["run_id"], self._owner_id, self._stage_lease_ms)
                 last_heartbeat = self._stage_runs.clock()
             await asyncio.sleep(poll_interval_s)
+
+    def _job_output(self, job):
+        output = Path(job.output_path)
+        if not output.is_absolute() and isinstance(self._jobs, JobManager):
+            output = _subprocess_job.PROJECT_ROOT / output
+        return str(output)
 
     async def _spawn_backtest(
         self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float
@@ -1259,7 +1287,7 @@ class CampaignDriver:
         await self._await_job(job, poll_interval_s=poll_interval_s)
         if job.status != "done":
             return None, (job.error or f"job status={job.status!r}")
-        return str(job.output_path), None
+        return self._job_output(job), None
 
     async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float):
         """Spawnea `run_wfo_nautilus.py` sobre `[date_from, date_to]`
@@ -1295,7 +1323,7 @@ class CampaignDriver:
         await self._await_job(job, poll_interval_s=poll_interval_s)
         if job.status != "done":
             return None, (job.error or f"job status={job.status!r}")
-        return str(job.output_path), None
+        return self._job_output(job), None
 
     async def _spawn_robustness(self, *, results_dir: str, n_trials: int, poll_interval_s: float):
         """Phase 8 (`campaign-governance-layer`): spawnea `scripts/
@@ -1350,4 +1378,4 @@ class CampaignDriver:
         await self._await_job(job, poll_interval_s=poll_interval_s)
         if job.status != "done":
             return None, (job.error or f"job status={job.status!r}")
-        return str(job.output_path), None
+        return self._job_output(job), None

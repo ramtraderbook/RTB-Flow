@@ -291,6 +291,69 @@ def test_interruption_cleans_owned_jobs_or_fails(inputs, monkeypatch, cancel_res
     assert cancelled == ['owned']
 
 
+def test_cancel_cleanup_unconfirmed_blocks_reclaim(inputs, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import ProcessIdentity
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    class Probe:
+        dead = False
+        def current_identity(self):
+            return 10, ProcessIdentity(True, 1)
+        def identity(self, pid):
+            return ProcessIdentity(not self.dead, None if self.dead else (1 if pid == 10 else 2))
+    probe = Probe()
+    monkeypatch.setattr(execution, 'SystemProcessProbe', lambda: probe)
+    class Jobs:
+        def __init__(self, **kwargs):
+            self.jobs = {'job': SimpleNamespace(status='running', job_id='job')}
+        def cancel(self, job_id):
+            return {'status': 'error'}
+    class Driver:
+        def __init__(self, store, **kwargs):
+            self.owner = kwargs['owner_id']
+        async def resume(self, **kwargs):
+            runs = StageRunStore(inputs['db_path'], lambda: 0, probe)
+            run = runs.claim('c', 'd', 'cribado', 'plan', version, self.owner, 60000).run
+            runs.mark_spawned(run['run_id'], self.owner, 20, 2)
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(execution, 'JobManager', Jobs)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    with pytest.raises(RuntimeError, match='owned job cleanup unconfirmed'):
+        asyncio.run(execute_library(**inputs))
+    probe.dead = True
+    runs = StageRunStore(inputs['db_path'], lambda: 0, probe)
+    result = runs.claim('c', 'd', 'cribado', 'plan', version, 'other', 60000)
+    assert not result.acquired and result.reason == 'cleanup_unconfirmed'
+    assert runs.list_runs('d')[0]['status'] == 'RUNNING'
+
+
+def test_confirmed_smoke_timeout_is_retryable(inputs, monkeypatch):
+    import sys
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import SystemProcessProbe
+
+    inputs.update(max_steps=2, run_timeout_s=0.4, cleanup_timeout_s=4)
+    assert asyncio.run(execute_library(**inputs))['state'] == 'STATIC_VALIDATED'
+    original = execution.BoundedSubprocessRunner.__call__
+    def sleep(self, args, **kwargs):
+        return original(self, [sys.executable, '-B', '-c', 'import time; time.sleep(5)'], **kwargs)
+    monkeypatch.setattr(execution.BoundedSubprocessRunner, '__call__', sleep)
+    inputs['max_steps'] = 1
+    for attempt in (1, 2):
+        assert asyncio.run(execute_library(**inputs))['status'] == 'BLOCKED'
+        rows = StageRunStore(inputs['db_path'], lambda: 0, SystemProcessProbe()).list_runs('d')
+        assert rows[-1]['attempt'] == attempt
+        assert rows[-1]['status'] == 'FAILED'
+
+
 def test_paper_boundary_never_runs_driver(inputs, monkeypatch):
     import sqlite3
     from backend_nautilus.approval import library_execution as execution
