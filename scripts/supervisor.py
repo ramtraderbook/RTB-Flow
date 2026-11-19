@@ -5077,28 +5077,63 @@ def _run_supervisor_loop(split: bool | None = None) -> None:
 
 
 # ── CLI Commands ─────────────────────────────────────────────────────────────
-def _report_daemon_startup(split: bool, *, wait_s: float, poll_s: float,
-                           sleep=time.sleep, now=time.monotonic) -> None:
-    """Report startup without changing supervisor state."""
+def _say(message: str) -> None:
+    """Print without failing on legacy-encoded or redirected consoles."""
     try:
-        print("Esperando a que el backend arranque…")
+        print(message)
+    except UnicodeEncodeError:
+        stream = sys.stdout
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        stream.write(message.encode(encoding, errors="replace").decode(encoding) + "\n")
+
+
+def _report_daemon_startup(split: bool, *, spawned_pid: int, spawned_at: str,
+                           wait_s: float, poll_s: float,
+                           sleep=time.sleep, now=time.monotonic) -> bool:
+    """Report startup of a freshly spawned daemon without changing supervisor state.
+
+    Success needs the spawned supervisor alive and enrolled, a backend it launched
+    (or an explicitly reported adopted one) and a healthy hot path.
+    """
+    guidance = ("Revisá python scripts/supervisor.py status y "
+                "python scripts/supervisor.py log --lines 100.")
+    try:
+        _say("Esperando a que el backend arranque…")
         started = now()
         deadline = started + wait_s
         while True:
-            trusted, occupant = _is_port_8000_trusted()
-            if trusted and occupant and _trusted_get("/recorder/depth-hf/status", timeout=5) is not None:
-                print(f"✅ Data arrancó en {_fmt_n(int(now() - started))} s")
-                cmd_status()
-                return
+            if _pid_liveness(spawned_pid) is False:
+                _say("❌ El supervisor terminó al arrancar. Revisá: "
+                     "python scripts\\supervisor.py log --lines 100")
+                return False
+            state = _load_state()
+            enrolled = _coerce_positive_int(state.get("supervisor_identity_pid")) == spawned_pid
+            backend_started = state.get("backend_started_at")
+            has_backend = _coerce_positive_int(state.get("backend_pid")) is not None
+            if enrolled and has_backend:
+                trusted, occupant = _is_port_8000_trusted()
+                hot = _trusted_get("/health/hot-path", timeout=5) if trusted and occupant else None
+                if isinstance(hot, dict) and hot.get("healthy") is True:
+                    fresh = isinstance(backend_started, str) and backend_started >= spawned_at
+                    if fresh:
+                        _say(f"✅ Data arrancó en {_fmt_n(int(now() - started))} s")
+                    else:
+                        _say("⚠️ Data responde, pero es un backend que ya estaba corriendo "
+                             "antes de este arranque (adoptado).")
+                        if split:
+                            _say("   Puede no estar en modo split: detenelo con "
+                                 "python scripts\\supervisor.py stop y arrancá de nuevo.")
+                    cmd_status()
+                    return True
             remaining = deadline - now()
             if remaining <= 0:
                 break
-            print("Esperando al backend…")
+            _say("Esperando al backend…")
             sleep(min(poll_s, remaining))
     except Exception:
         pass
-    print("Data sigue arrancando o no se pudo confirmar su estado. Revisá "
-          "python scripts/supervisor.py status y python scripts/supervisor.py log --lines 100.")
+    _say("Data sigue arrancando o no se pudo confirmar su estado. " + guidance)
+    return False
 
 
 def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
@@ -5170,7 +5205,12 @@ def cmd_start(daemon: bool, split: bool = False, wait: bool = True) -> None:
         print(f"Log:    {LOG_PATH}")
         print(f"Estado: python scripts/supervisor.py status")
         if wait and sys.stdout.isatty():
-            _report_daemon_startup(split, wait_s=BACKEND_COLD_START_WAIT_S, poll_s=3)
+            ok = _report_daemon_startup(
+                split, spawned_pid=proc.pid, spawned_at=state["started_at"],
+                wait_s=BACKEND_COLD_START_WAIT_S, poll_s=3,
+            )
+            if not ok:
+                sys.exit(1)
         return
 
     # Modo foreground
