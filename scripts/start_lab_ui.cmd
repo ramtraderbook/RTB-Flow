@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 pushd "%ROOT%\frontend" || exit /b 1
 set "VITE_APP_PROFILE=lab"

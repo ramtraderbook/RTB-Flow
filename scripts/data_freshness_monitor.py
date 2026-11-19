@@ -6,6 +6,7 @@ import http.client
 import json
 import math
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -129,14 +130,43 @@ def positive(value):
     raise argparse.ArgumentTypeError('must be finite and positive')
 
 
+def monitor_credentials(path):
+    keys = ('RTB_MONITOR_TELEGRAM_TOKEN', 'RTB_MONITOR_TELEGRAM_CHAT_ID')
+    values = {}
+    # Avoid opening the file when both process values are already provided.
+    if not all(key in os.environ for key in keys):
+        try:
+            with open(path, encoding='utf-8') as source:
+                for line in source:
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    if line.startswith('export '):
+                        line = line[7:].lstrip()
+                    key, separator, value = line.partition('=')
+                    key, value = key.strip(), value.strip()
+                    if separator and key in keys:
+                        if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
+                            value = value[1:-1]
+                        values[key] = value
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError):
+            values.clear()
+            print('Nota: no se pudo leer el archivo de credenciales; se ignorará.', file=sys.stderr)
+    return tuple(os.environ.get(key, values.get(key, '')) for key in keys)
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Read-only Data health monitor; credentials only in process environment.')
+    parser = argparse.ArgumentParser(description='Read-only Data health monitor; credentials from environment or env file.')
     parser.add_argument('--base-url', default='http://127.0.0.1:8000', help='Loopback Data API origin')
     parser.add_argument('--interval', type=positive, default=30, help='Seconds between polls (default 30)')
     parser.add_argument('--timeout', type=positive, default=5, help='HTTP timeout seconds (default 5)')
     parser.add_argument('--failures', type=int, default=3, help='Consecutive failed polls before alert (default 3)')
     parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped, unknown, or not progressing')
     parser.add_argument('--send-test', action='store_true', help='Send one Telegram test message and exit')
+    parser.add_argument('--env-file', default=str(Path(__file__).resolve().parents[1] / '.env'),
+                        help='Credential file (default: repository .env); process environment takes precedence')
     args = parser.parse_args()
     try:
         origin = urllib.parse.urlsplit(args.base_url)
@@ -148,14 +178,15 @@ def main():
         valid = False
     if not valid or args.failures < 1:
         parser.error('base URL must be a loopback HTTP origin and failures must be positive')
-    token = os.environ.get('RTB_MONITOR_TELEGRAM_TOKEN', '')
-    chat = os.environ.get('RTB_MONITOR_TELEGRAM_CHAT_ID', '')
+    token, chat = monitor_credentials(args.env_file)
     if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or not re.fullmatch(r'-?[0-9]+', chat):
-        parser.error('set valid RTB_MONITOR_TELEGRAM_TOKEN and RTB_MONITOR_TELEGRAM_CHAT_ID in process environment')
+        parser.error('Agregue RTB_MONITOR_TELEGRAM_TOKEN y RTB_MONITOR_TELEGRAM_CHAT_ID al .env del repositorio con un editor, o configúrelos en el entorno del proceso.')
     base = args.base_url.rstrip('/')
     if args.send_test:
         hot = read_json(base + '/api/health/hot-path', args.timeout)
-        status = 'no responde' if not isinstance(hot, dict) else ('sana' if hot.get('healthy') is True else 'degradada')
+        recorder = read_json(base + '/api/recorder/depth-l2-raw/status', args.timeout) if args.expect_l2_recorder else None
+        result = classify(hot, recorder, args.expect_l2_recorder)
+        status = 'sana' if result == 'ok' else result
         message = f'✅ RTB-Flow monitor: prueba de alerta. Data: {status}'
         if telegram(token, chat, message, args.timeout):
             return 0

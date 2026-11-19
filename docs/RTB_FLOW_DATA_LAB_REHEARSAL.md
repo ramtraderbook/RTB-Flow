@@ -4,18 +4,23 @@
 
 ## Arranque diario (Windows)
 
-Desde la carpeta `scripts` del repositorio, abrir con doble clic o ejecutar desde cualquier terminal:
+Desde la raíz del repositorio, ejecutar en una terminal:
 
-- `start_data_split.cmd`: Data y su UI TRADING en http://127.0.0.1:5174.
-- `start_lab.cmd`: API Lab en http://127.0.0.1:8001.
-- `start_lab_ui.cmd`: UI Lab en http://127.0.0.1:5173; queda en primer plano, Ctrl+C la detiene.
-- `start_monitor.cmd`: monitor en primer plano; Ctrl+C lo detiene. No supervisa la caída completa del host.
+- `scripts\start_data_split.cmd`: Data y su UI TRADING en http://127.0.0.1:5174.
+- `scripts\start_lab.cmd`: API Lab en http://127.0.0.1:8001.
+- `scripts\start_lab_ui.cmd`: UI Lab en http://127.0.0.1:5173; queda en primer plano, Ctrl+C la detiene.
+- `scripts\start_monitor.cmd`: monitor en primer plano; Ctrl+C lo detiene. No supervisa la caída completa del host.
 
-Para Telegram, configurar una vez en una terminal y abrir una terminal nueva (reemplazar los puntos por los valores reales, sin compartirlos):
+Para Telegram, agregar estas líneas al archivo `.env` de la raíz con un editor, reemplazando los marcadores por los valores reales sin compartirlos:
+
+```text
+RTB_MONITOR_TELEGRAM_TOKEN=REEMPLAZAR_TOKEN
+RTB_MONITOR_TELEGRAM_CHAT_ID=REEMPLAZAR_CHAT_ID
+```
+
+Las variables del entorno del proceso tienen prioridad. Para verificar la entrega desde la raíz:
 
 ```cmd
-setx RTB_MONITOR_TELEGRAM_TOKEN "..."
-setx RTB_MONITOR_TELEGRAM_CHAT_ID "..."
 scripts\start_monitor.cmd --send-test
 ```
 

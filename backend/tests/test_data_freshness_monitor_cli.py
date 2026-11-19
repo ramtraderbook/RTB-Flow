@@ -48,13 +48,13 @@ def run_cli(monkeypatch, samples, results, extra=()):
     return attempts
 
 
-@pytest.mark.parametrize('hot, status', [(GOOD, 'sana'), (None, 'no responde')])
-def test_send_test_once(monkeypatch, capsys, hot, status):
+@pytest.mark.parametrize('hot, recorder, status', [(GOOD, {'running': True}, 'sana'), (None, {'running': True}, 'health_unreachable'), (GOOD, {'running': False}, 'recorder_stopped')])
+def test_send_test_once(monkeypatch, capsys, hot, recorder, status):
     calls = []
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
     monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test', '--expect-l2-recorder'])
-    monkeypatch.setattr(m, 'read_json', lambda url, timeout: hot if url.endswith('/hot-path') else pytest.fail('unexpected poll'))
+    monkeypatch.setattr(m, 'read_json', lambda url, timeout: hot if url.endswith('/hot-path') else recorder)
     monkeypatch.setattr(m, 'telegram', lambda *args: calls.append(args) or True)
     monkeypatch.setattr(m.time, 'sleep', lambda _: pytest.fail('unexpected sleep'))
     assert m.main() == 0
@@ -84,6 +84,49 @@ def test_send_test_rejects_invalid_credentials_before_send(monkeypatch, capsys):
         m.main()
     assert exc.value.code == 2
     assert 'invalid-secret' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('delivery', [True, False])
+def test_env_file_credentials_and_redaction(monkeypatch, tmp_path, capsys, delivery):
+    env_file = tmp_path / 'monitor.env'
+    env_file.write_text('# comment\nexport RTB_MONITOR_TELEGRAM_TOKEN="123:fileSecret"\nRTB_MONITOR_TELEGRAM_CHAT_ID=\'456\'\nOTHER_KEY=do-not-import\n', encoding='utf-8')
+    monkeypatch.delenv('RTB_MONITOR_TELEGRAM_TOKEN', raising=False)
+    monkeypatch.delenv('RTB_MONITOR_TELEGRAM_CHAT_ID', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--env-file', str(env_file), '--send-test'])
+    monkeypatch.setattr(m, 'read_json', lambda *_: GOOD)
+    calls = []
+    monkeypatch.setattr(m, 'telegram', lambda *args: calls.append(args) or delivery)
+    assert m.main() == (0 if delivery else 1)
+    assert calls[0][:2] == ('123:fileSecret', '456')
+    assert 'OTHER_KEY' not in m.os.environ
+    assert 'RTB_MONITOR_TELEGRAM_TOKEN' not in m.os.environ
+    assert '123:fileSecret' not in str(capsys.readouterr())
+
+
+def test_env_precedence_and_missing_file(monkeypatch, tmp_path):
+    env_file = tmp_path / 'monitor.env'
+    env_file.write_text('RTB_MONITOR_TELEGRAM_TOKEN=123:file\nRTB_MONITOR_TELEGRAM_CHAT_ID=456\n')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:process')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '789')
+    monkeypatch.setattr(m, 'read_json', lambda *_: GOOD)
+    calls = []
+    monkeypatch.setattr(m, 'telegram', lambda *args: calls.append(args) or True)
+    for path in (env_file, tmp_path / 'missing'):
+        monkeypatch.setattr(sys, 'argv', ['monitor', '--env-file', str(path), '--send-test'])
+        assert m.main() == 0
+    assert [call[:2] for call in calls] == [('123:process', '789')] * 2
+
+
+def test_unreadable_env_file_is_safe(monkeypatch, tmp_path, capsys):
+    monkeypatch.delenv('RTB_MONITOR_TELEGRAM_TOKEN', raising=False)
+    monkeypatch.delenv('RTB_MONITOR_TELEGRAM_CHAT_ID', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--env-file', str(tmp_path), '--send-test'])
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert 'no se pudo leer' in error.lower()
+    assert '.env' in error and 'entorno' in error
 
 
 def test_changing_failure_reason_is_one_incident(monkeypatch):

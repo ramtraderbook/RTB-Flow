@@ -1,7 +1,9 @@
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 pushd "%ROOT%" || exit /b 1
+if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\rtbflow.db"
+echo Base de datos: %RTB_DB_PATH%
 set "RTB_DATA_RESEARCH_INPUTS=1"
 set "RTB_DATA_AI_INPUTS=1"
 python scripts\supervisor.py start --split --daemon %*
