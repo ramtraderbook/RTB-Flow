@@ -14,7 +14,7 @@ from backend_nautilus.campaign.authoring import approve_parameters, compute_para
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.errors import CampaignError
 from backend_nautilus.campaign.states import CampaignState
-from backend_nautilus.campaign.intake import create, prepare, persist
+from backend_nautilus.campaign.intake import add_variant, create, prepare, persist
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config
 from backend_nautilus.campaign.reporting import build_candidate_status_report
 from backend_nautilus.campaign.store import CampaignStore
@@ -129,6 +129,10 @@ def main():
     for option in ('config-id', 'campaign-id', 'candidate-id', 'db'):
         create_parser.add_argument('--' + option, required=True)
     create_parser.add_argument('--ts-ms', type=int, required=True)
+    variant = commands.add_parser('add-variant', description='Add an IDEA variant before OOS reservation and funnel freeze.')
+    for option in ('db', 'campaign-id', 'candidate-id', 'config-id'):
+        variant.add_argument('--' + option, required=True)
+    variant.add_argument('--ts-ms', type=int, default=None, help='Caller timestamp in milliseconds; defaults to current time.')
     status_parser = commands.add_parser('status', description=(
         'Read persisted campaign progress only; no execution or approval.'))
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id'):
@@ -192,6 +196,9 @@ def main():
                     args.candidate_id, args.params, args.expected_yaml_sha256, args.ts_ms)
             except (OSError, ValueError, TypeError, RuntimeError, CampaignError, sqlite3.Error, yaml.YAMLError):
                 raise ValueError('parameter approval unavailable') from None
+        elif args.command == 'add-variant':
+            result = add_variant(args.db, args.config_id, args.campaign_id, args.candidate_id,
+                                 args.ts_ms if args.ts_ms is not None else int(time.time() * 1000))
         elif args.command == 'create':
             result = create(args.db, args.config_id, args.campaign_id, args.candidate_id, args.ts_ms)
         elif args.command == 'status':

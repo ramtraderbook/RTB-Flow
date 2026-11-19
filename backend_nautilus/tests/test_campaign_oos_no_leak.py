@@ -62,6 +62,7 @@ _NOT_A_PLAIN_READ_METHOD = frozenset({
     "apply_gate_evidence_and_transition",
     "mint_candidate",
     "create_campaign",
+    "add_candidate",
     "approve_parameters",
     "assert_window_is_in_sample",
     "bind_oos_verdict",

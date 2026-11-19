@@ -1,5 +1,15 @@
 # Campaign pipeline: current intake safety
 
+## Funnel
+
+The `campaign.funnel.FunnelStore` library freezes up to K Cribado PASS candidates by descending activity trade count, then candidate ID. PnL, win rate and Sharpe never order or approve candidates. An optional prefilter may discard candidates but cannot reorder them. Candidates lacking a decided Cribado result prevent freezing; ENGINE_ERROR is retryable. Frozen members are evaluated sequentially by decisive fresh Replay Nautilus: FAIL advances, PASS selects the winner, and inconclusive or engine errors leave the current member retryable. Only the winner is OOS-eligible when a funnel exists; without a funnel the existing single-candidate behavior remains. This is an RTB-MT5 funnel-v1 analogue, adapted for Nautilus.
+
+This library provides selection and eligibility primitives; orchestration must enforce fresh Replay evidence and OOS eligibility. It is not itself an executor or an approval.
+
+### Variants
+
+`python scripts/run_campaign.py add-variant --db EXPLICIT.db --campaign-id ID --candidate-id ID --config-id ID [--ts-ms INTEGER]` adds a library-linked IDEA to an existing campaign. Variants share its brief, windows and single OOS look; additions are refused after OOS reservation or funnel freeze, and exact duplicate YAML is refused. Each variant follows the normal pre-mint checkpoint and Cribado path; adding one does not mint or approve it.
+
 ## Search cost and DSR
 
 Committed Cribado and Replay PASS, FAIL and INCONCLUSIVE gate evidence is the source of truth for search cost; ENGINE_ERROR, smoke and OOS are excluded. The count spans all campaigns in the database with the same symbol and overlapping campaign IS windows. All eligible attempts in each such campaign count, even when an individual attempt's evaluated window does not overlap the target campaign's IS window. This accounts for reuse of the same market data across campaigns. Execution projections use the same calculation.

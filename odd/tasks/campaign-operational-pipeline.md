@@ -64,6 +64,8 @@ Workers repeatedly stopped on large units; splitting into small disjoint units w
 
 JD-B-001 showed production creates one candidate per campaign, so a per-campaign ledger always counts ~1 and DSR used n_trials=2. Parent chose the conservative scope: count distinct trial identities across ALL campaigns with the same symbol whose campaign IS windows overlap (re-testing on the same data = data snooping). Stricter approvals; owner may revise.
 
+Owner answer (verbatim, 2026-11-19): «Global: mismo símbolo + ventanas IS superpuestas (Recomendado, ya implementado)».
+
 ### L3 — Diagnosis evidence
 
 Backend real (18 states, driver dispatches Cribado→Replay→WFO→Sensitivity→Scenarios→Latency→OOS→APPROVED_FOR_PAPER via `scripts/run_campaign.py run`); paper/testnet gates evaluate evidence only; `/campaigns` GET-only; prior feature `odd/tasks/campaign-yaml-orchestration.md` closed (merged 42c8199). Audit `docs/audits/CAMPAIGNS_MT5_COMPARISON_2026-11-13.md` findings A/B/D/E not confirmed fixed. RTB-MT5 ROADMAP migrations 047–061 (durable jobs, funnel-v1, real-tick admission); commit history unavailable (404).

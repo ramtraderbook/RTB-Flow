@@ -1,8 +1,9 @@
 """Validate a library request before opening the shared Campaign store."""
 
 from pathlib import Path
+import json
 
-from backend_nautilus.campaign.authoring import StrategyBrief, create_campaign
+from backend_nautilus.campaign.authoring import StrategyBrief, create_campaign, compute_params_sha256
 from backend_nautilus.campaign.library import (
     _snapshot, get_strategy_config, import_strategy_version, register_strategy_config, validate_strategy_version,
 )
@@ -32,6 +33,28 @@ def persist(db: str, strategy_id: str, yaml_bytes: bytes, digest: str, brief: St
         except Exception as exc:
             raise RuntimeError(f'configuration registration failed; version exists; retry with identical inputs: {exc}') from exc
         return {'strategy_id': strategy_id, 'version_id': version, 'config_id': config}
+
+
+def add_variant(db: str, config_id: str, campaign_id: str, candidate_id: str, now_ms: int) -> dict:
+    if any(not isinstance(value, str) or not value.strip() or '/' in value or '\\' in value
+           or value in ('.', '..') for value in (campaign_id, candidate_id)):
+        raise ValueError('invalid campaign or candidate identity')
+    if not Path(db).is_file():
+        raise ValueError('campaign database not found')
+    with CampaignStore(db, create=False) as store:
+        config = get_strategy_config(store, config_id)
+        if config is None:
+            raise ValueError('strategy configuration not found')
+        version = store.get_strategy_version(config['version_id'])
+        brief = StrategyBrief(**config['brief'])
+        binding = (config_id, config['version_id'], version['strategy_id'], version['yaml_bytes'], brief.to_json())
+        params = json.dumps(dict(brief.parameters), sort_keys=True) if brief.parameters else None
+        store.add_candidate(campaign_id=campaign_id, candidate_id=candidate_id, now_ms=now_ms,
+                            params_json=params, owner_approval_ts_ms=now_ms if params else None,
+                            approved_params_sha256=compute_params_sha256(params) if params else None,
+                            binding=binding)
+        return {'campaign_id': campaign_id, 'candidate_id': candidate_id,
+                'config_id': config_id, 'state': 'IDEA', 'link_status': 'REQUESTED_UNVERIFIED'}
 
 
 def create(db: str, config_id: str, campaign_id: str, candidate_id: str, ts_ms: int) -> dict:

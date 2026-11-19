@@ -1,6 +1,8 @@
 import asyncio
 import json
 import sys
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -8,6 +10,15 @@ from backend_nautilus.campaign.driver import StageRunBusy
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.tests.test_campaign_driver import _FakeJobManager, _make_driver, _make_store, _seed_campaign, _seed_candidate_at, _NOW_MS
 from backend_nautilus.tests.test_campaign_driver_stage_runs import Probe
+
+
+def test_add_variant_help_snapshot(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run([sys.executable, '-B', str(root / 'scripts/run_campaign.py'), 'add-variant', '--help'],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    expected = (Path(__file__).parent / 'fixtures/campaign_cli_help/add-variant.txt').read_text(encoding='utf-8')
+    assert (result.returncode, result.stdout, result.stderr) == (0, expected, '')
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize('ok,exit_code', [(True, 0), (False, 4)])

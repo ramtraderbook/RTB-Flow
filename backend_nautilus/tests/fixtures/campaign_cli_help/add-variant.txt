@@ -1,0 +1,14 @@
+usage: run_campaign.py add-variant [-h] --db DB --campaign-id CAMPAIGN_ID
+                                   --candidate-id CANDIDATE_ID
+                                   --config-id CONFIG_ID [--ts-ms TS_MS]
+
+Add an IDEA variant before OOS reservation and funnel freeze.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --campaign-id CAMPAIGN_ID
+  --candidate-id CANDIDATE_ID
+  --config-id CONFIG_ID
+  --ts-ms TS_MS         Caller timestamp in milliseconds; defaults to current
+                        time.

@@ -821,6 +821,36 @@ class CampaignStore:
                 ) from exc
             raise
 
+    def add_candidate(self, *, campaign_id: str, candidate_id: str, now_ms: int,
+                      params_json: str | None = None, owner_approval_ts_ms: int | None = None,
+                      approved_params_sha256: str | None = None, binding=None) -> None:
+        """Add an IDEA and optional exact library binding under one write lock."""
+        def operation():
+            campaign = self._conn.execute('SELECT brief_json FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+            if campaign is None:
+                raise ValueError('campaign not found')
+            if self._conn.execute('SELECT 1 FROM campaign_candidates WHERE candidate_id=?', (candidate_id,)).fetchone():
+                raise ValueError('candidate already exists')
+            if self._conn.execute('SELECT 1 FROM campaign_oos_looks WHERE campaign_id=?', (campaign_id,)).fetchone():
+                raise ValueError('campaign OOS already reserved')
+            table = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
+            if table:
+                funnel = self._conn.execute('SELECT status FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
+                if funnel is not None and funnel['status'] != 'OPEN':
+                    raise ValueError('campaign funnel is frozen')
+            if binding is not None:
+                config_id, version_id, strategy_id, yaml_bytes, brief_json = binding
+                row = self._conn.execute('SELECT c.version_id, c.brief_json, v.strategy_id, v.yaml_bytes FROM campaign_strategy_configs c JOIN campaign_strategy_versions v ON c.version_id=v.version_id WHERE c.config_id=?', (config_id,)).fetchone()
+                if row is None or tuple(row) != (version_id, brief_json, strategy_id, yaml_bytes) or campaign['brief_json'] != brief_json or hashlib.sha256(yaml_bytes).hexdigest() != version_id:
+                    raise ValueError('strategy configuration changed or campaign request differs')
+                duplicate = self._conn.execute('SELECT 1 FROM campaign_candidates c LEFT JOIN campaign_strategy_links l ON l.candidate_id=c.candidate_id LEFT JOIN campaign_strategy_configs cfg ON cfg.config_id=l.config_id WHERE c.campaign_id=? AND (cfg.version_id=? OR c.yaml_sha256=?)', (campaign_id, version_id, version_id)).fetchone()
+                if duplicate:
+                    raise ValueError('duplicate campaign YAML')
+            self._conn.execute("INSERT INTO campaign_candidates (candidate_id, campaign_id, state, params_json, owner_approval_ts_ms, approved_params_sha256, created_at_ms, updated_at_ms) VALUES (?, ?, 'IDEA', ?, ?, ?, ?, ?)", (candidate_id, campaign_id, params_json, owner_approval_ts_ms, approved_params_sha256, now_ms, now_ms))
+            if binding is not None:
+                self._attach_link(config_id, campaign_id, candidate_id)
+        self._link_transaction(operation, write=True)
+
     def approve_parameters(
         self,
         *,
