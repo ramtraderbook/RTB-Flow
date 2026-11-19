@@ -51,6 +51,16 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 - Run IDs now `gen_{time_ns}` / `gen_manual_{time_ns}` (prefixes unchanged; nothing parses the number).
 - Not verified: live Binance/TRADING/Hermes/Public rehearsal, real Telegram delivery, env-file profile selection, cutover.
 
+## T7 cutover rehearsal (2026-11-19, owner authorized "Mezclar a master y hacer el ensayo" / "Ahora")
+
+- Desktop `master` fast-forwarded locally to the branch (no push); code_hash stayed `671fa38ee0a9f268`.
+- Production all-in-one stopped cleanly (HF 52,838 snapshots / L2 523,769 diffs flushed). `rtbflow.db` backed up (integrity ok) to `Desktop\RTB-Flow-backupstbflow-pre-split-20261119T111947Z.db`.
+- Data started `supervisor.py start --split --daemon`. First start lost the split env vars (bash→cmd quoting by the agent); restarted once with the env (~1 min extra capture gap). State persists RTB_DB_PATH, RTB_DATA_RESEARCH_INPUTS, RTB_DATA_AI_INPUTS.
+- Defect found live: scripts/lab_supervisor.py imported `requests`, absent in `.venv-nautilus`; fixed with stdlib probe (`273308ab`, 38 tests). Runtime state files ignored (`e8002ba1`).
+- Verified: Data healthy, L2/HF recording, TRADING UI 5174, Hermes 16 routes and Public 7 routes 200, Lab routes absent from Data, private routes 200 only with flags. Lab (8001) generator/AI/research/campaigns/cache/backtest/robustness/fleet 200 directly and via Lab UI 5173; snapshot routed to Data.
+- Key test: Lab stopped and restarted (back in 19.4 s) while Data was sampled every second: 23 samples, 0 unhealthy, max aggTrade age 771 ms, L2 diffs 4,529→4,943 monotonic in one session, TRADING WebSocket received 268 messages with no error.
+- Open: Lab UI on 5173 was started detached (not supervised); live Telegram, cold-start behavior after reboot (watchdog/task scheduler), and ports remain deferred by the owner. Nothing pushed.
+
 ## Delivery boundaries
 
 - Architecture and baseline: `dda3e621`.
