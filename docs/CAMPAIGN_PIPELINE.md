@@ -4,7 +4,9 @@
 
 The `campaign.funnel.FunnelStore` library freezes up to K Cribado PASS candidates by descending activity trade count, then candidate ID. PnL, win rate and Sharpe never order or approve candidates. An optional prefilter may discard candidates but cannot reorder them. Candidates lacking a decided Cribado result prevent freezing; ENGINE_ERROR is retryable. Frozen members are evaluated sequentially by decisive fresh Replay Nautilus: FAIL advances, PASS selects the winner, and inconclusive or engine errors leave the current member retryable. Only the winner is OOS-eligible when a funnel exists; without a funnel the existing single-candidate behavior remains. This is an RTB-MT5 funnel-v1 analogue, adapted for Nautilus.
 
-This library provides selection and eligibility primitives; orchestration must enforce fresh Replay evidence and OOS eligibility. It is not itself an executor or an approval.
+The driver attempts freeze automatically after every Cribado result. Before Replay or OOS enforcement it reconciles committed gate evidence under a single transaction, repairing interrupted freeze or decisive-attempt recording. Replay refuses with BUSY (`funnel_not_frozen`, `not_shortlisted`, `funnel_out_of_order`, or `funnel_closed`); OOS refuses with `funnel_not_winner` before reveal. Only the winner can reveal OOS. These BUSY refusals use CLI exit 3. Reconciliation does not itself execute Replay or grant approval.
+
+Manage an existing database with `python scripts/run_campaign.py funnel open --db DB --campaign-id ID [--k N]`, `funnel freeze --db DB --campaign-id ID`, and `funnel status --db DB --campaign-id ID`. Commands return JSON; refusals exit 2 on stderr. Freeze refuses while Cribado results remain pending.
 
 ### Variants
 

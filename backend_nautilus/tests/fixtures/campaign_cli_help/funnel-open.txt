@@ -1,0 +1,10 @@
+usage: run_campaign.py funnel open [-h] --db DB --campaign-id CAMPAIGN_ID
+                                   [--k K]
+
+Open the campaign funnel.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --campaign-id CAMPAIGN_ID
+  --k K                 Maximum shortlist size (default 2).

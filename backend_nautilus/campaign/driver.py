@@ -203,6 +203,7 @@ from backend_nautilus.campaign.gates.live_gates import (
 from backend_nautilus.campaign.machine import apply_gate_result, mint
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
@@ -673,6 +674,28 @@ class CampaignDriver:
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
 
+        # Do not create funnel tables for campaigns that never opted in.
+        conn = self._store._conn
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
+        has_funnel = table and conn.execute('SELECT 1 FROM campaign_funnels WHERE campaign_id=?', (self._campaign_id,)).fetchone()
+        funnel = FunnelStore(self._store._db_path) if has_funnel else None
+        if funnel is not None and gate_id in ('replay', 'oos'):
+            funnel.reconcile(self._campaign_id, now_ms)
+        if funnel is not None and gate_id == 'replay':
+            state = funnel.status(self._campaign_id)
+            status = state['funnel']['status']
+            if status == 'OPEN':
+                raise StageRunBusy('funnel_not_frozen', None)
+            if status in ('WINNER', 'NONE_PASS'):
+                raise StageRunBusy('funnel_closed', None)
+            if self._candidate_id not in {member['candidate_id'] for member in state['members']}:
+                raise StageRunBusy('not_shortlisted', None)
+            current = funnel.next_decisive(self._campaign_id)
+            if current is None or current['candidate_id'] != self._candidate_id:
+                raise StageRunBusy('funnel_out_of_order', None)
+        if funnel is not None and gate_id == 'oos' and not funnel.is_oos_eligible(self._campaign_id, self._candidate_id):
+            raise StageRunBusy('funnel_not_winner', None)
+
         ctx_base = dict(
             campaign_id=self._campaign_id,
             candidate_id=self._candidate_id,
@@ -722,6 +745,9 @@ class CampaignDriver:
                     if hashlib.sha256(artifact).hexdigest() != gate_result.artifact_sha256:
                         raise ValueError('artifact changed after verdict')
                     payload = json.loads(artifact)
+                    if funnel is not None and gate_id == 'cribado':
+                        gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
+                            'total_trades': payload.get('total_trades')})
                     # Exclude run metadata and results, not execution settings. Unknown
                     # fields are retained conservatively rather than silently merged.
                     excluded = {'execution_mode', 'strategy', 'strategy_yaml_sha256',
@@ -772,6 +798,13 @@ class CampaignDriver:
                         reason=f'cannot bind search cost to artifact: {exc}')
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(), 'search_cost': data})
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+            if funnel is not None and gate_id == 'cribado':
+                try:
+                    funnel.freeze(self._campaign_id, now_ms)
+                except FunnelNotReady:
+                    pass
+            elif funnel is not None and gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
+                funnel.record_attempt(self._campaign_id, gate_result_id, now_ms)
             if gate_id in ('cribado', 'replay'):
                 self._search_cost.record_attempt(self._campaign_id)
             self._bind_oos_verdict_if_consuming(gate_id, gate_result, gate_result_id)

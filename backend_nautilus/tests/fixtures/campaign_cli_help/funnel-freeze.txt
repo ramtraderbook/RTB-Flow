@@ -1,0 +1,8 @@
+usage: run_campaign.py funnel freeze [-h] --db DB --campaign-id CAMPAIGN_ID
+
+Freeze the campaign funnel.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --campaign-id CAMPAIGN_ID

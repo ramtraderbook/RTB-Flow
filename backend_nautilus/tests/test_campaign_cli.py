@@ -10,6 +10,71 @@ from backend_nautilus.campaign.driver import StageRunBusy
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.tests.test_campaign_driver import _FakeJobManager, _make_driver, _make_store, _seed_campaign, _seed_candidate_at, _NOW_MS
 from backend_nautilus.tests.test_campaign_driver_stage_runs import Probe
+from backend_nautilus.tests.test_campaign_library_execution import inputs
+
+
+def test_funnel_cli_commands(tmp_path, monkeypatch, capsys):
+    from scripts import run_campaign
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    def invoke(*args):
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'funnel', *args, '--db', db, '--campaign-id', 'camp1'])
+        code = run_campaign.main()
+        output = capsys.readouterr()
+        return code, output.out, output.err
+    code, out, err = invoke('open', '--k', '2')
+    assert code == 0 and err == '' and json.loads(out)['funnel']['status'] == 'OPEN'
+    code, out, err = invoke('freeze')
+    assert code == 2 and out == '' and 'Cribado pending' in err
+    code, out, err = invoke('status')
+    assert code == 0 and err == '' and json.loads(out)['funnel']['status'] == 'OPEN'
+    code, out, err = invoke('open', '--k', '3')
+    assert code == 2 and out == '' and 'shortlist_k differs' in err
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado',
+        verdict='PASS', artifact_path=None, artifact_sha256='hash', details_json='{"total_trades":2}', produced_at_ms=1)
+    code, out, err = invoke('freeze')
+    assert code == 0 and err == '' and json.loads(out)['funnel']['status'] == 'FROZEN'
+
+
+@pytest.mark.parametrize('subcommand', ['', 'open', 'freeze', 'status'])
+def test_funnel_help_snapshot(tmp_path, subcommand):
+    root = Path(__file__).resolve().parents[2]
+    args = [sys.executable, '-B', str(root / 'scripts/run_campaign.py'), 'funnel']
+    if subcommand:
+        args.append(subcommand)
+    result = subprocess.run([*args, '--help'], cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    name = 'funnel' + ('-' + subcommand if subcommand else '') + '.txt'
+    expected = (Path(__file__).parent / 'fixtures/campaign_cli_help' / name).read_text(encoding='utf-8')
+    assert (result.returncode, result.stdout, result.stderr) == (0, expected, '')
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_funnel_busy_passes_library_and_cli(inputs, monkeypatch, capsys):
+    import sqlite3
+    from backend_nautilus.approval import library_execution
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.campaign.library import get_strategy_config
+    from backend_nautilus.campaign.store import CampaignStore
+    from scripts import run_campaign
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED', yaml_sha256=? WHERE candidate_id='d'", (version,))
+    class Driver:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def resume(self, **kwargs):
+            raise StageRunBusy('funnel_out_of_order', None)
+    monkeypatch.setattr(library_execution, 'CampaignDriver', Driver)
+    inputs['stage_inputs'] = StageInputs(replay_results_dir=str(inputs['results_root']))
+    result = asyncio.run(library_execution.execute_library(**inputs))
+    assert result == {'status': 'BUSY', 'reason': 'funnel_out_of_order', 'run_id': None, 'stage': None}
+    monkeypatch.setattr(run_campaign, 'run_candidate', lambda args: result)
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'run', '--db', 'db', '--config-id', 'config', '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', 'stage', '--results-root', 'results', '--examples', 'examples', '--smoke-from', '2024-01-01', '--smoke-to', '2024-01-01', '--actor', 'test', '--ts-ms', '1', '--run-timeout-s', '1', '--cleanup-timeout-s', '1', '--max-steps', '1'])
+    assert run_campaign.main() == 3
+    out = capsys.readouterr()
+    assert json.loads(out.out) == result and out.err == ''
 
 
 def test_add_variant_help_snapshot(tmp_path):

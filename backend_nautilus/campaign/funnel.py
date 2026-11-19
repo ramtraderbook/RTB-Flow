@@ -78,40 +78,65 @@ class FunnelStore:
         finally:
             conn.close()
 
+    def _freeze(self, conn, campaign_id, now_ms):
+        funnel = conn.execute('SELECT * FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
+        if funnel is None:
+            raise KeyError(campaign_id)
+        if funnel['status'] != 'OPEN':
+            return
+        candidates = conn.execute('SELECT candidate_id FROM campaign_candidates WHERE campaign_id=? ORDER BY candidate_id', (campaign_id,)).fetchall()
+        pending, eligible = [], []
+        for candidate in candidates:
+            cid = candidate['candidate_id']
+            gate = conn.execute("SELECT * FROM campaign_gate_results WHERE campaign_id=? AND candidate_id=? AND gate_id='cribado' ORDER BY id DESC LIMIT 1", (campaign_id, cid)).fetchone()
+            if gate is None or gate['verdict'] not in ('PASS', 'FAIL', 'INCONCLUSIVE'):
+                pending.append(cid)
+                continue
+            if gate['verdict'] != 'PASS':
+                continue
+            details = json.loads(gate['details_json'] or '{}')
+            if self.prefilter is not None and not self.prefilter(cid, details):
+                continue
+            trades = details.get('total_trades', 0)
+            if type(trades) is not int or trades < 0:
+                trades = 0
+            eligible.append((trades, cid, gate['id'], gate['artifact_sha256']))
+        if pending:
+            raise FunnelNotReady(pending)
+        eligible.sort(key=lambda item: (-item[0], item[1]))
+        for pos, (trades, cid, gid, sha) in enumerate(eligible[:funnel['shortlist_k']], 1):
+            conn.execute('INSERT INTO campaign_funnel_members VALUES (?,?,?,?,?,?)', (campaign_id, pos, cid, trades, gid, sha))
+        conn.execute('UPDATE campaign_funnels SET status=?, frozen_at_ms=?, version=version+1 WHERE campaign_id=?',
+                     ('FROZEN' if eligible else 'NONE_PASS', now_ms, campaign_id))
+
     def freeze(self, campaign_id, now_ms):
         conn = _open_db(self.db_path)
         try:
             conn.execute('BEGIN IMMEDIATE')
-            funnel = conn.execute('SELECT * FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
-            if funnel is None:
-                raise KeyError(campaign_id)
-            if funnel['status'] != 'OPEN':
-                conn.execute('COMMIT')
-                return
-            candidates = conn.execute('SELECT candidate_id FROM campaign_candidates WHERE campaign_id=? ORDER BY candidate_id', (campaign_id,)).fetchall()
-            pending, eligible = [], []
-            for candidate in candidates:
-                cid = candidate['candidate_id']
-                gate = conn.execute("SELECT * FROM campaign_gate_results WHERE campaign_id=? AND candidate_id=? AND gate_id='cribado' ORDER BY id DESC LIMIT 1", (campaign_id, cid)).fetchone()
-                if gate is None or gate['verdict'] not in ('PASS', 'FAIL', 'INCONCLUSIVE'):
-                    pending.append(cid)
-                    continue
-                if gate['verdict'] != 'PASS':
-                    continue
-                details = json.loads(gate['details_json'] or '{}')
-                if self.prefilter is not None and not self.prefilter(cid, details):
-                    continue
-                trades = details.get('total_trades', 0)
-                if type(trades) is not int or trades < 0:
-                    trades = 0
-                eligible.append((trades, cid, gate['id'], gate['artifact_sha256']))
-            if pending:
-                raise FunnelNotReady(pending)
-            eligible.sort(key=lambda item: (-item[0], item[1]))
-            for pos, (trades, cid, gid, sha) in enumerate(eligible[:funnel['shortlist_k']], 1):
-                conn.execute('INSERT INTO campaign_funnel_members VALUES (?,?,?,?,?,?)', (campaign_id, pos, cid, trades, gid, sha))
-            conn.execute('UPDATE campaign_funnels SET status=?, frozen_at_ms=?, version=version+1 WHERE campaign_id=?',
-                         ('FROZEN' if eligible else 'NONE_PASS', now_ms, campaign_id))
+            self._freeze(conn, campaign_id, now_ms)
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+
+    def reconcile(self, campaign_id, now_ms):
+        conn = _open_db(self.db_path)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                self._freeze(conn, campaign_id, now_ms)
+            except FunnelNotReady:
+                pass
+            while True:
+                member = _current(conn, campaign_id)
+                if member is None:
+                    break
+                gate = conn.execute("SELECT id FROM campaign_gate_results WHERE campaign_id=? AND candidate_id=? AND gate_id='replay' AND verdict IN ('PASS','FAIL') ORDER BY id LIMIT 1", (campaign_id, member['candidate_id'])).fetchone()
+                if gate is None:
+                    break
+                self._record_attempt(conn, campaign_id, gate['id'], now_ms)
             conn.execute('COMMIT')
         except BaseException:
             conn.execute('ROLLBACK')
@@ -127,23 +152,35 @@ class FunnelStore:
         finally:
             conn.close()
 
-    def record_attempt(self, campaign_id, candidate_id, replay_gate_result_id, verdict, artifact_sha256, now_ms):
+    def _record_attempt(self, conn, campaign_id, replay_gate_result_id, now_ms):
+        gate = conn.execute("SELECT * FROM campaign_gate_results WHERE id=? AND campaign_id=? AND gate_id='replay'", (replay_gate_result_id, campaign_id)).fetchone()
+        if gate is None:
+            raise ValueError('replay gate result not found for campaign')
+        candidate_id, verdict, artifact_sha256 = gate['candidate_id'], gate['verdict'], gate['artifact_sha256']
+        # Idempotente: si `reconcile` (u otro proceso) ya registro ESTE mismo gate
+        # result, el fast-path post-apply es un no-op en vez de fallar.
+        if conn.execute('SELECT 1 FROM campaign_funnel_attempts WHERE campaign_id=? AND replay_gate_result_id=?',
+                        (campaign_id, replay_gate_result_id)).fetchone():
+            return
+        member = _current(conn, campaign_id)
+        if not member or member['candidate_id'] != candidate_id:
+            raise OutOfOrderAttempt(candidate_id)
+        if verdict in ('INCONCLUSIVE', 'ENGINE_ERROR'):
+            raise NonDecisive(verdict)
+        if verdict not in ('PASS', 'FAIL'):
+            raise ValueError('invalid verdict')
+        conn.execute('INSERT INTO campaign_funnel_attempts VALUES (?,?,?,?,?,?,?)',
+                     (campaign_id, member['position'], candidate_id, replay_gate_result_id, verdict, artifact_sha256, now_ms))
+        if verdict == 'PASS':
+            conn.execute("UPDATE campaign_funnels SET status='WINNER', winner_candidate_id=?, version=version+1 WHERE campaign_id=?", (candidate_id, campaign_id))
+        elif _current(conn, campaign_id) is None:
+            conn.execute("UPDATE campaign_funnels SET status='NONE_PASS', version=version+1 WHERE campaign_id=?", (campaign_id,))
+
+    def record_attempt(self, campaign_id, replay_gate_result_id, now_ms):
         conn = _open_db(self.db_path)
         try:
             conn.execute('BEGIN IMMEDIATE')
-            member = _current(conn, campaign_id)
-            if not member or member['candidate_id'] != candidate_id:
-                raise OutOfOrderAttempt(candidate_id)
-            if verdict in ('INCONCLUSIVE', 'ENGINE_ERROR'):
-                raise NonDecisive(verdict)
-            if verdict not in ('PASS', 'FAIL'):
-                raise ValueError('invalid verdict')
-            conn.execute('INSERT INTO campaign_funnel_attempts VALUES (?,?,?,?,?,?,?)',
-                         (campaign_id, member['position'], candidate_id, replay_gate_result_id, verdict, artifact_sha256, now_ms))
-            if verdict == 'PASS':
-                conn.execute("UPDATE campaign_funnels SET status='WINNER', winner_candidate_id=?, version=version+1 WHERE campaign_id=?", (candidate_id, campaign_id))
-            elif _current(conn, campaign_id) is None:
-                conn.execute("UPDATE campaign_funnels SET status='NONE_PASS', version=version+1 WHERE campaign_id=?", (campaign_id,))
+            self._record_attempt(conn, campaign_id, replay_gate_result_id, now_ms)
             conn.execute('COMMIT')
         except BaseException:
             conn.execute('ROLLBACK')

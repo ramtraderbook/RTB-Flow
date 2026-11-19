@@ -24,6 +24,18 @@ def setup_funnel(tmp_path, entries, k=2, prefilter=None):
     return db, store, funnel
 
 
+def test_attempt_binds_persisted_replay_evidence(tmp_path):
+    db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0)])
+    funnel.freeze('camp', 1)
+    gate_id = store.record_gate_evidence_only(
+        campaign_id='camp', candidate_id='a', gate_id='replay', verdict='PASS',
+        artifact_path=None, artifact_sha256='persisted-hash', details_json='{}', produced_at_ms=2)
+    funnel.record_attempt('camp', gate_id, 3)
+    attempt = funnel.status('camp')['attempts'][0]
+    assert (attempt['candidate_id'], attempt['verdict'], attempt['artifact_sha256']) == ('a', 'PASS', 'persisted-hash')
+    assert funnel.is_oos_eligible('camp', 'a')
+
+
 def test_order_freeze_prefilter_and_idempotence(tmp_path):
     entries = [('b', 'PASS', 8, 0), ('a', 'PASS', 8, 0), ('c', 'PASS', 2, 100000), ('d', 'PASS', 9, 0)]
     db, store, funnel = setup_funnel(tmp_path, entries, prefilter=lambda candidate, details: candidate != 'd')
@@ -51,6 +63,12 @@ def test_pending_and_zero_eligible(tmp_path):
     assert funnel.next_decisive('camp') is None
 
 
+def _replay(store, candidate, verdict):
+    return store.record_gate_evidence_only(campaign_id='camp', candidate_id=candidate,
+        gate_id='replay', verdict=verdict, artifact_path=None, artifact_sha256='hash',
+        details_json='{}', produced_at_ms=2)
+
+
 def test_attempts_and_oos(tmp_path):
     from backend_nautilus.campaign.funnel import NonDecisive, OutOfOrderAttempt
     db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0), ('b', 'PASS', 1, 0)])
@@ -58,20 +76,33 @@ def test_attempts_and_oos(tmp_path):
     assert not funnel.is_oos_eligible('camp', 'a')
     funnel.freeze('camp', 1)
     with pytest.raises(OutOfOrderAttempt):
-        funnel.record_attempt('camp', 'b', 1, 'PASS', 'hash', 2)
+        funnel.record_attempt('camp', _replay(store, 'b', 'PASS'), 2)
     for verdict in ('INCONCLUSIVE', 'ENGINE_ERROR'):
         with pytest.raises(NonDecisive):
-            funnel.record_attempt('camp', 'a', 1, verdict, 'hash', 2)
+            funnel.record_attempt('camp', _replay(store, 'a', verdict), 2)
     assert funnel.status('camp')['attempts'] == []
     assert funnel.next_decisive('camp')['candidate_id'] == 'a'
-    funnel.record_attempt('camp', 'a', 1, 'FAIL', 'hash', 2)
+    funnel.record_attempt('camp', _replay(store, 'a', 'FAIL'), 2)
     assert funnel.next_decisive('camp')['candidate_id'] == 'b'
-    funnel.record_attempt('camp', 'b', 2, 'PASS', 'hash', 3)
+    funnel.record_attempt('camp', _replay(store, 'b', 'PASS'), 3)
     assert funnel.status('camp')['funnel']['status'] == 'WINNER'
     assert not funnel.is_oos_eligible('camp', 'a')
     assert funnel.is_oos_eligible('camp', 'b')
     with pytest.raises(OutOfOrderAttempt):
-        funnel.record_attempt('camp', 'b', 2, 'PASS', 'hash', 4)
+        funnel.record_attempt('camp', _replay(store, 'b', 'PASS'), 4)
+
+
+def test_recording_the_same_replay_result_twice_is_a_noop(tmp_path):
+    """The post-apply fast path may race `reconcile`: re-recording the gate
+    result already recorded must not raise nor add a second attempt."""
+    db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0), ('b', 'PASS', 1, 0)])
+    funnel.freeze('camp', 1)
+    winner = _replay(store, 'a', 'PASS')
+    funnel.record_attempt('camp', winner, 2)
+    funnel.record_attempt('camp', winner, 3)
+    state = funnel.status('camp')
+    assert state['funnel']['status'] == 'WINNER'
+    assert len(state['attempts']) == 1
 
 
 def test_all_fail_and_concurrent_freeze(tmp_path):
@@ -81,7 +112,7 @@ def test_all_fail_and_concurrent_freeze(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as executor:
         list(executor.map(lambda f: f.freeze('camp', 1), (funnel, second)))
     assert funnel.status('camp')['members'] == second.status('camp')['members']
-    funnel.record_attempt('camp', 'a', 1, 'FAIL', 'hash', 2)
-    funnel.record_attempt('camp', 'b', 2, 'FAIL', 'hash', 3)
+    funnel.record_attempt('camp', _replay(store, 'a', 'FAIL'), 2)
+    funnel.record_attempt('camp', _replay(store, 'b', 'FAIL'), 3)
     assert funnel.status('camp')['funnel']['status'] == 'NONE_PASS'
     assert funnel.next_decisive('camp') is None
