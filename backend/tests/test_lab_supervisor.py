@@ -15,6 +15,35 @@ def lab(monkeypatch, tmp_path):
     return importlib.reload(lab_supervisor)
 
 
+def test_instance_bound_health(lab, monkeypatch):
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, size):
+            assert size <= 65536
+            return self.body
+    response = Response()
+    monkeypatch.setattr(lab.urllib.request, 'build_opener', lambda *args: SimpleNamespace(open=lambda *a, **k: response))
+    for body, expected in [(b'{"service":"rtb-flow-lab","instance":"mine"}', True),
+                           (b'{"service":"rtb-flow-lab","instance":"foreign"}', False),
+                           (b'not json', False)]:
+        response.body = body
+        assert lab.healthy(8001, 'mine') is expected
+    assert lab.healthy(8001) is True
+
+
+def test_status_instance_and_legacy(lab, monkeypatch, capsys):
+    monkeypatch.setattr(lab, 'verified_identity', lambda *args: True)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None, instance=None: instance is None)
+    lab.save_state({'pid': 42, 'instance': 'mine'})
+    lab.status()
+    assert 'no responde' in capsys.readouterr().out
+    lab.save_state({'pid': 42})
+    lab.status()
+    assert '(sin verificación de instancia)' in capsys.readouterr().out
+
+
 def test_launch(lab, monkeypatch):
     calls = []
     monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: calls.append((a, kw)) or SimpleNamespace(pid=42))
@@ -25,6 +54,65 @@ def test_launch(lab, monkeypatch):
     assert kw['cwd'] == lab.ROOT
     assert kw['env']['RTB_LAB_PORT'] == '8001'
     assert kw['env']['RTB_LAB_RESEARCH_DATA_PORT'] == '12345'
+
+
+def test_child_nonce_isolation(lab, monkeypatch):
+    monkeypatch.setenv('RTB_LAB_LAUNCH_NONCE', 'launch')
+    monkeypatch.setenv('RTB_LAB_INSTANCE_TOKEN', 'foreign')
+    calls = []
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: calls.append(kw) or SimpleNamespace(pid=42))
+    lab.launch_child('own')
+    assert calls[0]['env']['RTB_LAB_INSTANCE_TOKEN'] == 'own'
+    assert 'RTB_LAB_LAUNCH_NONCE' not in calls[0]['env']
+
+
+def test_wait_rejects_foreign_listener_then_accepts_matching_instance(lab, monkeypatch, capsys):
+    clock = [0]
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(lab.time, 'sleep', lambda n: clock.__setitem__(0, clock[0] + n))
+    monkeypatch.setattr(lab, 'load_state', lambda: {'launch': 'launch', 'instance': 'mine', 'pid': 42})
+    monkeypatch.setattr(lab, 'verified_identity', lambda *args: True)
+    monkeypatch.setattr(lab, 'status', lambda: None)
+    class Response:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self, size):
+            return lab.json.dumps({'service': 'rtb-flow-lab', 'instance': 'foreign' if clock[0] < 2 else 'mine'}).encode()
+    monkeypatch.setattr(lab.urllib.request, 'build_opener', lambda *args: SimpleNamespace(open=lambda *a, **k: Response()))
+    assert lab.wait_for_health(SimpleNamespace(poll=lambda: None), 'launch') == 0
+    assert clock[0] == 2
+    assert 'Lab arrancó en 2 s' in capsys.readouterr().out
+
+
+def test_launch_mismatch_does_not_succeed(lab, monkeypatch, capsys):
+    clock = [0]
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(lab.time, 'sleep', lambda n: clock.__setitem__(0, clock[0] + n))
+    monkeypatch.setattr(lab, 'load_state', lambda: {'session': 'other', 'launch': 'old', 'instance': 'old-instance', 'pid': 42})
+    monkeypatch.setattr(lab, 'verified_identity', lambda *args: True)
+    monkeypatch.setattr(lab, 'healthy', lambda *args: pytest.fail('foreign launch probed'))
+    assert lab.wait_for_health(SimpleNamespace(poll=lambda: None), 'new') == 1
+    assert 'no respondió' in capsys.readouterr().out
+
+
+def test_relaunch_generates_fresh_instance_and_pops_nonce(lab, monkeypatch):
+    monkeypatch.setenv('RTB_LAB_LAUNCH_NONCE', 'launch')
+    instances = []
+    def launch(instance):
+        assert 'RTB_LAB_LAUNCH_NONCE' not in lab.os.environ
+        instances.append(instance)
+        assert lab.load_state()['launch'] == 'launch'
+        if len(instances) == 2:
+            raise KeyboardInterrupt
+        return SimpleNamespace(pid=42, poll=lambda: 1)
+    monkeypatch.setattr(lab, 'launch_child', launch)
+    monkeypatch.setattr(lab, 'restart_delay', lambda *args: None)
+    with pytest.raises(KeyboardInterrupt):
+        lab.supervise()
+    assert len(instances) == 2 and instances[0] != instances[1]
+    assert lab.load_state()['instance'] == instances[0]
+    assert 'RTB_LAB_LAUNCH_NONCE' not in lab.load_state()['environment']
 
 
 def test_venv_launcher(lab, monkeypatch):
@@ -55,7 +143,7 @@ def test_cooldown_stop_releases_supervisor_lock(lab, monkeypatch):
     lock = SimpleNamespace(close=lambda: sleeps.append('closed'))
     monkeypatch.setattr(lab, 'acquire_lock', lambda: lock)
     monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
-    monkeypatch.setattr(lab, 'launch_child', lambda: SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: SimpleNamespace(pid=42, poll=lambda: 1))
     monkeypatch.setattr(lab.time, 'monotonic', lambda: 100)
     def sleep(seconds):
         sleeps.append(seconds)
@@ -77,7 +165,7 @@ def test_foreground_interrupt_stops_owned_child_and_releases_lock(lab, monkeypat
                             wait=lambda timeout: events.append(('wait', timeout)))
     monkeypatch.setattr(lab, 'acquire_lock', lambda: SimpleNamespace(close=lambda: events.append('closed')))
     monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
-    monkeypatch.setattr(lab, 'launch_child', lambda: child)
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: child)
     monkeypatch.setattr(lab.time, 'sleep', lambda seconds: (_ for _ in ()).throw(KeyboardInterrupt()))
     monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
     assert lab.main() == 0
@@ -86,7 +174,7 @@ def test_foreground_interrupt_stops_owned_child_and_releases_lock(lab, monkeypat
 
 def test_exit_causes_restart(lab, monkeypatch):
     launched = []
-    monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
     monkeypatch.setattr(lab, 'save_state', lambda state: None)
     monkeypatch.setattr(lab, 'restart_delay', lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
@@ -139,7 +227,7 @@ def test_status(lab, monkeypatch, capsys):
     lab.save_state({'pid': 42, 'pid_created': 123, 'restart_count': 3})
     monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
     monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
-    monkeypatch.setattr(lab, 'healthy', lambda port=None: True)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None, instance=None: True)
     lab.status()
     out = capsys.readouterr().out
     assert all(part in out for part in ('PID 42', 'Responde', 'Reinicios:    3'))
@@ -147,7 +235,7 @@ def test_status(lab, monkeypatch, capsys):
 
 def test_stop_during_restart_delay_wins(lab, monkeypatch):
     launched = []
-    monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
     monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
     monkeypatch.setattr(lab, 'process_creation_time', lambda pid: 123)
     monkeypatch.setattr(lab, 'terminate_pid', lambda pid, created=None: None)
@@ -176,7 +264,7 @@ def test_duplicate_start_refused(lab, monkeypatch, capsys, field, command):
 
 def test_stop_during_backoff_when_child_is_dead(lab, monkeypatch):
     launched = []
-    monkeypatch.setattr(lab, 'launch_child', lambda: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: launched.append(1) or SimpleNamespace(pid=42, poll=lambda: 1))
     monkeypatch.setattr(lab, 'process_command', lambda pid: 'python lab_supervisor.py start' if pid == lab.os.getpid() else None)
     monkeypatch.setattr(lab, 'pid_alive', lambda pid: pid == lab.os.getpid())
     alive = [True]
@@ -194,9 +282,9 @@ def test_stop_during_backoff_when_child_is_dead(lab, monkeypatch):
 def test_health_failure_restarts_child(lab, monkeypatch):
     events = []
     child = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: events.append('terminate'), wait=lambda timeout: events.append(('wait', timeout)))
-    monkeypatch.setattr(lab, 'launch_child', lambda: child)
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: child)
     monkeypatch.setattr(lab.time, 'sleep', lambda seconds: None)
-    monkeypatch.setattr(lab, 'healthy', lambda: False)
+    monkeypatch.setattr(lab, 'healthy', lambda *args: False)
     monkeypatch.setattr(lab, 'restart_delay', lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         lab.supervise()
@@ -231,7 +319,7 @@ def test_stop_during_launch_waits_and_kills_on_timeout(lab, monkeypatch):
         if len(events) == 2:
             raise lab.subprocess.TimeoutExpired('child', timeout)
     child = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: events.append('terminate'), kill=lambda: events.append('kill'), wait=wait)
-    def launch():
+    def launch(*args):
         state = lab.load_state()
         lab.STOP.write_text(lab.json.dumps({'session': state['session']}), encoding='utf-8')
         return child
@@ -337,7 +425,7 @@ def test_status_does_not_probe_stale_identity(lab, monkeypatch, capsys):
 def test_recorded_environment_allowlist(lab, monkeypatch):
     monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
     monkeypatch.setenv('SECRET_TOKEN', 'secret')
-    monkeypatch.setattr(lab, 'launch_child', lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         lab.supervise()
     env = lab.load_state()['environment']
@@ -352,12 +440,12 @@ def test_panel_details(lab, monkeypatch, capsys, tmp_path):
     lab.save_state({'pid': 42, 'started_at': '2026-11-19T11:42:00+00:00', 'restart_count': 2,
                     'environment': {'RTB_DB_PATH': str(db), 'RTB_LAB_GENERATOR': '1', 'RTB_LAB_AI': '1'}})
     monkeypatch.setattr(lab, 'verified_identity', lambda *args: True)
-    monkeypatch.setattr(lab, 'healthy', lambda port=None: True)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None, instance=None: True)
     lab.status()
     out = capsys.readouterr().out
     for text in ('Corriendo (PID 42)', '2026-11-19 11:42 UTC', 'hace', 'Responde en http://127.0.0.1:8001', str(db), 'activo', 'activa', '5173'):
         assert text in out
-    monkeypatch.setattr(lab, 'healthy', lambda port=None: False)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None, instance=None: False)
     lab.status()
     assert 'Proceso vivo pero no responde todavía' in capsys.readouterr().out
 
@@ -414,9 +502,10 @@ def test_daemon_wait(lab, monkeypatch, capsys, tty, no_wait, success):
     monkeypatch.setattr(lab.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(lab.time, 'sleep', lambda n: clock.__setitem__(0, clock[0] + n))
     monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
-    monkeypatch.setattr(lab, 'healthy', lambda port=None: success and clock[0] >= 2)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None, instance=None: success and clock[0] >= 2)
     monkeypatch.setattr(lab, 'status', lambda: print('PANEL'))
-    monkeypatch.setattr(lab, 'load_state', lambda: {'session': 'new', 'pid': 42} if clock[0] >= 1 else {})
+    monkeypatch.setattr(lab, 'load_state', lambda: {'session': 'new', 'pid': 42, 'launch': 'nonce', 'instance': 'instance'} if clock[0] >= 1 else {})
+    monkeypatch.setattr(lab.uuid, 'uuid4', lambda: SimpleNamespace(hex='nonce'))
     monkeypatch.setattr(lab, 'verified_identity', lambda state, field: bool(state.get('pid')))
     monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(poll=lambda: None))
     monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start', '--daemon'] + (['--no-wait'] if no_wait else []))
@@ -456,7 +545,7 @@ def test_status_recorded_port(lab, monkeypatch, capsys):
     monkeypatch.setenv('RTB_LAB_PORT', '8999')
     monkeypatch.setattr(lab, 'verified_identity', lambda *a: True)
     seen = []
-    monkeypatch.setattr(lab, 'healthy', lambda port=None: seen.append(port) or True)
+    monkeypatch.setattr(lab, 'healthy', lambda port=None, instance=None: seen.append(port) or True)
     lab.status()
     assert seen == [8123]
     assert ':8123' in capsys.readouterr().out

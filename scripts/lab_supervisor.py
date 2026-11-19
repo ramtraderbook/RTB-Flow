@@ -119,6 +119,8 @@ def process_creation_time(pid):
 def child_environment():
     env = os.environ.copy()
     env.pop('RTB_LAB_SUPERVISOR_CHILD', None)
+    env.pop('RTB_LAB_LAUNCH_NONCE', None)
+    env.pop('RTB_LAB_INSTANCE_TOKEN', None)
     env.setdefault('RTB_LAB_PORT', '8001')
     executable = sys.executable
     if WINDOWS and sys.prefix != sys.base_prefix:
@@ -127,9 +129,11 @@ def child_environment():
     return executable, env
 
 
-def launch_child():
+def launch_child(instance=None):
     LOGS.mkdir(parents=True, exist_ok=True)
     executable, env = child_environment()
+    if instance is not None:
+        env['RTB_LAB_INSTANCE_TOKEN'] = instance
     with (LOGS / 'lab.log').open('a', encoding='utf-8') as log:
         return subprocess.Popen([executable, '-m', 'backend.lab_app'], cwd=ROOT,
                                 env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -154,7 +158,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def healthy(port=None):
+def healthy(port=None, instance=None):
     # Stdlib only: this supervisor runs under .venv-nautilus, which has no `requests`.
     try:
         port = lab_port(str(port) if port is not None else None)
@@ -164,8 +168,13 @@ def healthy(port=None):
     request = urllib.request.Request(f'http://127.0.0.1:{port}/api/lab/health', method='GET')
     try:
         with opener.open(request, timeout=5) as response:
-            return getattr(response, 'status', None) == 200
-    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+            if getattr(response, 'status', None) != 200:
+                return False
+            if instance is None:
+                return True
+            body = json.loads(response.read(65536))
+            return isinstance(body, dict) and body.get('service') == 'rtb-flow-lab' and body.get('instance') == instance
+    except (urllib.error.URLError, OSError, ValueError, UnicodeError, http.client.HTTPException):
         return False
 
 
@@ -285,7 +294,8 @@ def stop_child(child):
 def supervise():
     LOGS.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOGS / 'lab_supervisor.log', level=logging.INFO)
-    state = {'pid': None, 'started_at': None, 'restart_count': 0, 'supervisor_pid': os.getpid(), 'stopped': False, 'session': uuid.uuid4().hex}
+    launch = os.environ.pop('RTB_LAB_LAUNCH_NONCE', None)
+    state = {'pid': None, 'started_at': None, 'restart_count': 0, 'supervisor_pid': os.getpid(), 'stopped': False, 'session': uuid.uuid4().hex, 'launch': launch}
     state['environment'] = {name: os.environ[name] for name in ('RTB_DB_PATH', 'RTB_LAB_GENERATOR', 'RTB_LAB_AI', 'RTB_LAB_AI_DATA_PORT', 'RTB_LAB_RESEARCH_DATA_PORT', 'RTB_LAB_PORT') if name in os.environ}
     state['supervisor_created'] = process_creation_time(state['supervisor_pid'])
     save_state(state)
@@ -293,7 +303,8 @@ def supervise():
     while True:
         if load_state().get('session') == state['session'] and load_state().get('stopped'):
             return
-        child = launch_child()
+        state['instance'] = uuid.uuid4().hex
+        child = launch_child(state['instance'])
         try:
             state.update(pid=child.pid, pid_created=process_creation_time(child.pid), started_at=datetime.now(timezone.utc).isoformat())
             save_state(state)
@@ -308,7 +319,7 @@ def supervise():
                     return
                 if child.poll() is not None:
                     break
-                failures = 0 if healthy() else failures + 1
+                failures = 0 if healthy(None, state.get('instance')) else failures + 1
                 if failures >= HEALTH_FAILURES:
                     # Only the child handle created by this supervisor is signalled here.
                     child.terminate()
@@ -385,7 +396,7 @@ def status():
         port = lab_port(env.get('RTB_LAB_PORT', '8001'))
     except ValueError:
         port = None
-    health = healthy(port) if alive and port is not None else False
+    health = healthy(port, state.get('instance')) if alive and port is not None else False
     print('═' * 44)
     print(' RTB-Flow Lab — Estado')
     print('─' * 44)
@@ -406,7 +417,8 @@ def status():
     if port is None:
         print(' Salud:        RTB_LAB_PORT registrado inválido; no se consultó')
     elif health:
-        print(f' Salud:        🟢 Responde en http://127.0.0.1:{port}')
+        suffix = ' (sin verificación de instancia)' if state.get('instance') is None else ''
+        print(f' Salud:        🟢 Responde en http://127.0.0.1:{port}{suffix}')
     elif alive:
         print(' Salud:        🟡 Proceso vivo pero no responde todavía')
     else:
@@ -430,7 +442,7 @@ def warn_launch_environment():
             print(f'⚠️ apagado: falta {name}=1')
 
 
-def wait_for_health(process, previous_session):
+def wait_for_health(process, launch):
     started = time.monotonic()
     deadline = started + 90
     while time.monotonic() < deadline:
@@ -438,13 +450,13 @@ def wait_for_health(process, previous_session):
             print('⚠️ El supervisor Lab terminó antes de arrancar. Consultá log --lines 100.')
             return 1
         state = load_state()
-        session = state.get('session')
+        instance = state.get('instance')
         try:
             port = lab_port((state.get('environment') or {}).get('RTB_LAB_PORT', '8001'))
         except (ValueError, AttributeError):
             port = None
-        if (session and session != previous_session and port is not None
-                and verified_identity(state, 'pid') and healthy(port)):
+        if (state.get('launch') == launch and instance and port is not None
+                and verified_identity(state, 'pid') and healthy(port, instance)):
             print(f'✅ Lab arrancó en {int(time.monotonic() - started)} s')
             status()
             return 0
@@ -484,6 +496,9 @@ def main():
         if args.daemon:
             env = os.environ.copy()
             env['RTB_LAB_SUPERVISOR_CHILD'] = '1'
+            launch = uuid.uuid4().hex
+            env['RTB_LAB_LAUNCH_NONCE'] = launch
+            env.pop('RTB_LAB_INSTANCE_TOKEN', None)
             kwargs = {'cwd': ROOT, 'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'env': env}
             if WINDOWS:
                 kwargs['creationflags'] = 0x00000008 | 0x00000200
@@ -491,7 +506,7 @@ def main():
                 kwargs['start_new_session'] = True
             process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'start'], **kwargs)
             if sys.stdout.isatty() and not args.no_wait and os.environ.get('RTB_LAB_SUPERVISOR_CHILD') != '1':
-                return wait_for_health(process, state.get('session'))
+                return wait_for_health(process, launch)
         else:
             lock = acquire_lock()
             if lock is None:

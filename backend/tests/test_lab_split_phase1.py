@@ -74,7 +74,7 @@ def test_lab_routes_and_health(monkeypatch):
     with TestClient(app) as client:
         response = client.get("/api/lab/health")
     assert response.status_code == 200
-    assert response.json() == {"service": "rtb-flow-lab", "status": "ok"}
+    assert response.json() == {"service": "rtb-flow-lab", "status": "ok", "instance": os.environ.get("RTB_LAB_INSTANCE_TOKEN")}
 
 
 def test_lab_allows_cache_preflight_from_vite_ipv4():

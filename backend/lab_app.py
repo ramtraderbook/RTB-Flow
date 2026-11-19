@@ -83,7 +83,7 @@ def create_lab_app():
 
     @app.get("/api/lab/health")
     def health():
-        return {"service": "rtb-flow-lab", "status": "ok"}
+        return {"service": "rtb-flow-lab", "status": "ok", "instance": os.environ.get("RTB_LAB_INSTANCE_TOKEN")}
 
     return app
 
