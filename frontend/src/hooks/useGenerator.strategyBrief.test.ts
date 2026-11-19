@@ -10,6 +10,12 @@ import {
 
 
 describe('LLM run request contract', () => {
+  it('uses the designer token default and preserves an explicit value', () => {
+    const config = structuredClone(DEFAULT_CONFIG)
+    expect(buildLLMRunBody(config).designer.max_tokens).toBe(8192)
+    config.llm.max_tokens = 2048
+    expect(buildLLMRunBody(config).designer.max_tokens).toBe(2048)
+  })
   it('always requests the precise catalog, including legacy fast configuration', () => {
     expect(DEFAULT_CONFIG.llm.backtest_mode).toBe('precise')
     const config = structuredClone(DEFAULT_CONFIG)

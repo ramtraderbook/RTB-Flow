@@ -144,7 +144,8 @@ _SCALAR_TEXT = ('strategy_brief', 'direction', 'backtest_mode', 'date_from', 'da
                 'memory_mode', 'sizing_mode')
 # enabled_archetypes None y [] significan ambos "todos los arquetipos" (models.py).
 _EMPTY_IS_NONE = ('enabled_archetypes',)
-# Defaults efectivos del designer: un campo ausente se ejecuta con este valor.
+# Defaults históricos para comparar runs sin campo persistido. Conservar 4096 para
+# max_tokens: los runs antiguos ausentes se ejecutaron con ese límite; los nuevos lo guardan.
 _GENERATION_DEFAULTS = {'provider': None, 'model': None, 'temperature': 0.7, 'temperature_override': False,
                         'max_tokens': 4096, 'planner_mode': 'off', 'critic_mode': 'deterministic',
                         'response_format': 'yaml_strategy',

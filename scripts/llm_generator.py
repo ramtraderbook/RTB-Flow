@@ -1543,7 +1543,7 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
     p.add_argument("--provider", default="opencode_zen", help="Proveedor LLM (default: opencode_zen).")
     p.add_argument("--model", default=None, help="Modelo LLM. Si se omite, usa el default del proveedor.")
     p.add_argument("--temperature", type=float, default=0.7, help="Temperatura del LLM (default: 0.7).")
-    p.add_argument("--max-tokens", type=int, default=4096, help="Máximo de tokens de respuesta (default: 4096).")
+    p.add_argument("--max-tokens", type=int, default=8192, help="Máximo de tokens de respuesta (default: 8192).")
     p.add_argument(
         "--response-format",
         default="yaml_strategy",

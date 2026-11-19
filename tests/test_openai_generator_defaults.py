@@ -5,6 +5,26 @@ from backend.generator.llm_designer.models import DesignerConfig
 from backend.llm.catalog import get_provider_info
 
 
+@pytest.mark.parametrize("config_type", [LLMDesignerConfigBody, DesignerConfig])
+def test_designer_token_default_and_override(config_type):
+    assert config_type().max_tokens == 8192
+    assert config_type(max_tokens=2048).max_tokens == 2048
+
+
+def test_loader_token_default_and_override():
+    from backend.generator.designer_config_loader import designer_config_from_payload
+    assert designer_config_from_payload({}, 'test').max_tokens == 8192
+    assert designer_config_from_payload({'max_tokens': 2048}, 'test').max_tokens == 2048
+
+
+def test_cli_token_default_and_override():
+    from scripts.llm_generator import build_parser
+    parser = build_parser()
+    assert parser.parse_args(['auto-run', '--run-id', 'test']).max_tokens == 8192
+    assert parser.parse_args(['auto-run', '--run-id', 'test', '--max-tokens', '2048']).max_tokens == 2048
+    assert 'default: 8192' in parser._subparsers._group_actions[0].choices['auto-run'].format_help()
+
+
 def test_internal_config_keeps_legacy_default():
     config_type = DesignerConfig
     config = config_type()

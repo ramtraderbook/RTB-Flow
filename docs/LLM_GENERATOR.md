@@ -468,7 +468,7 @@ class DesignerConfig:
     provider: str = "anthropic"         # "anthropic" | "opencode_zen"
     model: str | None = None            # None → usa default_model del proveedor
     temperature: float = 0.7
-    max_tokens: int = 4096
+    max_tokens: int = 8192
     response_format: str = "yaml_strategy"
 
     # Criterios de parada
@@ -623,7 +623,7 @@ La iteración actual **nunca se interrumpe a mitad** — el loop termina o pausa
     "provider": "anthropic",
     "model": null,
     "temperature": 0.7,
-    "max_tokens": 4096,
+    "max_tokens": 8192,
     "target_passed": 3,
     "max_budget_usd": 2.0,
     "max_failures": 5,
@@ -1364,7 +1364,7 @@ Si se detecta truncamiento:
 
 **Acción recomendada si ocurre frecuentemente:**
 - Reducir `max_tokens` no es la solución — empeora el truncamiento
-- Aumentar `max_tokens` en `DesignerConfig` (default 4096)
+- Aumentar `max_tokens` en `DesignerConfig` (default 8192)
 - Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-4-6` vs haiku)
 - El `PromptBuilder` ya instruye al LLM a emitir YAML compacto; el feedback de truncamiento
   refuerza esa instrucción en el próximo turno
@@ -1516,7 +1516,7 @@ cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
 
 `POST /api/generator/llm/preflight` accepts the same body as an LLM launch and returns `ready`, `cache`, `provider`, and `cost`. It makes no model/health-check call and creates no run. Cache readiness reuses the content-loading coverage contract, not filename estimates; absent/stale days appear in `cache.missing_dates`. Provider readiness means a configured key and a non-deprecated catalog entry, not successful authentication or gateway availability.
 
-The web exposes **Comprobar requisitos** and always rechecks before **Iniciar LLM**. Nonready, HTTP errors and unreadable preflight responses stop the launch without clearing previous iteration rows. The displayed cost is an output-only plan (`iterations × max_tokens × catalog output price / 1,000,000`); input history, retries and pricing tiers are excluded. `total_estimate_available=false`: neither this number nor the configured budget is a guaranteed total spending cap.
+The web exposes **Comprobar requisitos** and always rechecks before **Iniciar LLM**. Nonready, HTTP errors and unreadable preflight responses stop the launch without clearing previous iteration rows. The designer default is 8192 output tokens; an explicit value overrides it. The displayed cost is an output-only plan (`iterations × (max_tokens + critic tokens) × catalog output price / 1,000,000`); the optional LLM critic adds up to 1500 tokens per iteration, while a separate planner, input history, retries and pricing tiers are excluded. The iterator checks accumulated reported spend, not a max-token reservation; `total_estimate_available=false`: neither this number nor the configured budget is a guaranteed total spending cap.
 
 AUTO and LLM requests accept optional `screening_gates`: `min_trades_floor` (default 5), `min_trades_per_day` (0.15), `max_trades_per_day` (30), and `min_active_bucket_pct` (0.30, fraction). The web displays the last field as a percentage. Controls are under **ACTIVIDAD EN CRIBADO** (AUTO advanced filters and LLM configuration). MIN TRADES > 0 still overrides the automatic minimum. Omitted gate controls preserve previous defaults and old stored-run compatibility. Web LLM requests now default to `response_format="yaml_strategy"`, matching the generator prompt; backend/CLI format defaults and supported alternatives are unchanged.
 

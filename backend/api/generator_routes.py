@@ -628,7 +628,7 @@ class LLMDesignerConfigBody(_StrictLLMBody):
     model: str | None = None
     temperature: float = 0.7
     temperature_override: bool = False
-    max_tokens: int = 4096
+    max_tokens: int = 8192
     response_format: str = "yaml_strategy"
     target_passed: int = 1
     # Presupuesto del run elegido por el operador: finito y > 0, sin techo global.

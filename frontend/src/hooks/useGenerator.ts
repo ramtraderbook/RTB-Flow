@@ -143,7 +143,7 @@ export const DEFAULT_CONFIG = {
     // Si temperature_override=true, se respeta el valor literal de `temperature`.
     temperature: 0.7,
     temperature_override: false,
-    max_tokens: 4096,  // tuning interno, no expuesto en UI
+    max_tokens: 8192,  // tuning interno, no expuesto en UI
     response_format: 'yaml_strategy',
     target_passed: 3,
     max_budget_usd: 5.0,

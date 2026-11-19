@@ -77,7 +77,7 @@ class DesignerConfig:
     Si False (default), usa `_compute_adaptive_temperature` que escala con el run.
     """
 
-    max_tokens: int = 4096
+    max_tokens: int = 8192
     """Tokens máximos de salida por request. Tuning interno; no expuesto al usuario."""
 
     response_format: str = "yaml_strategy"
