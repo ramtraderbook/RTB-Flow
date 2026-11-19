@@ -33,6 +33,12 @@ La arquitectura está diseñada para que los módulos de indicadores y el motor 
 
 ## Arquitectura
 
+Un repositorio, tres programas: **Data** (API 8000, UI 5174) captura y
+visualiza mercado; **Lab** (API 8001, UI 5173) reúne investigación, Generator,
+AI y backtesting; los **bots** corren independientemente con
+`scripts/trading_supervisor.py`. Estos puertos corresponden al modo split.
+Operación y rollback: [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).
+
 ```text
 BINANCE (WebSocket + REST)
     │
@@ -60,9 +66,12 @@ INDICATOR REGISTRY (~750+ indicadores)
     ▼
 MOTOR DE SEÑALES
     │
-    ├──→ BACKTESTER (fast | precise | full)
+    ├──→ BACKTESTER NAUTILUS (Cribado | Replay compat | Replay Nautilus)
     └──→ EJECUCIÓN PAPER / TESTNET / MAINNET (carriles construidos y gateados)
 ```
+
+El motor legacy y sus modos `fast`/`precise`/`full` están retirados; ver
+[`docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`](docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md).
 
 ---
 
@@ -194,22 +203,32 @@ ANTHROPIC_API_KEY=your_anthropic_api_key_here
 
 ## Ejecutar el proyecto
 
-### Opción recomendada: supervisor 24/7
+### Modo split: Data y Lab
 
-```bash
-python scripts/supervisor.py start
+Desde la raíz en Windows, iniciar Data y Lab con sus launchers; la UI Lab queda
+al frente en otra consola:
+
+```bat
+scripts\start_data_split.cmd
+scripts\start_lab.cmd
+scripts\start_lab_ui.cmd
 ```
 
-Otros comandos útiles:
+Los bots se gestionan independientemente con `scripts/trading_supervisor.py`.
+Para estado, parada y retorno a all-in-one, consultar el
+[`runbook operativo`](docs/OPERATIONS_RUNBOOK.md).
+
+Otros comandos útiles del supervisor Data (un `start` sin `--split` limpia el
+flag split guardado; no reinicia un backend ya activo):
 
 ```bash
-python scripts/supervisor.py start --daemon
+python scripts/supervisor.py start --split --daemon
 python scripts/supervisor.py status
 python scripts/supervisor.py log --lines 100
 python scripts/supervisor.py stop
 ```
 
-### Backend manual
+### Backend manual (all-in-one)
 
 ```bash
 python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --host 0.0.0.0 --port 8000 --no-proxy-headers --reload
@@ -217,7 +236,7 @@ python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --host 0.0.0.0 
 
 `<ROOT_DIR_ABSOLUTE>` MUST be the absolute local path to this repo. The supervisor trust gate does not accept `--app-dir .`.
 
-### Frontend manual
+### Frontend manual (all-in-one)
 
 ```bash
 cd frontend
@@ -268,6 +287,7 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15
 
 ## Documentación recomendada
 
+- `docs/OPERATIONS_RUNBOOK.md`
 - `docs/SIGNAL_ENGINE.md`
 - `docs/DEPTH_AND_SUPERVISOR.md`
 - `docs/AI_MODULE.md`

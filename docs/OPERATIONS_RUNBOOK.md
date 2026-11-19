@@ -1,0 +1,83 @@
+# Operación diaria: Data, Lab y bots
+
+Una sola copia del repositorio, tres programas. Estos comandos se ejecutan desde la raíz del checkout operativo en Windows. Warp usa PowerShell: `set "X=Y"` no establece variables de entorno allí; usar los launchers `.cmd`.
+
+## Quién hace qué
+
+| Servicio | Responsabilidad | Dirección habitual |
+|---|---|---|
+| Data | Binance, captura, recorders, almacenamiento, indicadores de visualización y API de mercado | `127.0.0.1:8000` |
+| Data UI | Tablas TRADING; la inicia el supervisor Data | `127.0.0.1:5174` |
+| Lab | Generator, IA, probabilístico, Cribado, backtest Nautilus, compare, robustez, campañas y LIVE/FLEET | `127.0.0.1:8001` |
+| Lab UI | Pantallas del laboratorio, proceso separado | `127.0.0.1:5173` |
+| Monitor | Consulta Data y alerta por Telegram; no controla procesos | Sin puerto propio |
+| Bots | Supervisor y procesos Nautilus independientes; calculan sus indicadores de decisión | Sin puerto fijo aquí |
+
+Hermes y RTB-Flow Public leen Data en `127.0.0.1:8000`; Hermes también consulta `/api/analysis/snapshot`. El cliente actual de mercado de los bots sigue conectando directamente, no se cambió en el split.
+
+## Data y Data UI
+
+```cmd
+scripts\start_data_split.cmd
+python scripts\supervisor.py status
+python scripts\supervisor.py log --lines 100
+python scripts\supervisor.py stop
+```
+
+Para reiniciar, detener y volver a lanzar `scripts\start_data_split.cmd`. Planificarlo: corta captura y **cada arranque vuelve a sembrar indicadores**. El supervisor arranca la UI Data una vez; no la reinicia automáticamente si cae. Estado y log de la UI: `status` y `logs/frontend.log`.
+
+## Lab y Lab UI
+
+```cmd
+scripts\start_lab.cmd
+.venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py status
+.venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py log --lines 100
+.venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py stop
+```
+
+Para reiniciar Lab, detenerlo y ejecutar `scripts\start_lab.cmd`. Lab puede reiniciarse sin detener Data; **detener primero el supervisor Lab antes de cambiar código**, también para rollback. El log del backend es `logs/lab.log`.
+
+La UI Lab se inicia aparte con `scripts\start_lab_ui.cmd`, en primer plano; Ctrl+C la detiene y se vuelve a ejecutar el launcher para reiniciarla. Revisar su consola para estado y mensajes: no tiene subcomandos propios de status ni log. Vite recarga cambios de frontend; confirmar el banner `Perfil UI: lab`.
+
+## Monitor Telegram
+
+`scripts\start_monitor.cmd` corre en primer plano; Ctrl+C lo detiene, y el mismo comando lo reinicia. La consola muestra sus mensajes; no tiene subcomandos de status o log. La prueba opcional `scripts\start_monitor.cmd --send-test` envía un mensaje real.
+
+Credenciales en `%LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini`, nunca en el `.env` del repositorio; ver formato en [ensayo](RTB_FLOW_DATA_LAB_REHEARSAL.md). El monitor requiere arranque manual; no se ha verificado arranque automático tras reboot ni sustituye vigilancia externa de la caída del host. La evidencia registrada no confirma entrega Telegram en vivo.
+
+## Bots
+
+El supervisor recibe nodos, no tiene subcomandos `start`, `status`, `stop`, `log` ni `restart`. Ejemplo de sintaxis (usar solo una estrategia y configuración autorizadas):
+
+```cmd
+python scripts\trading_supervisor.py --node strategy=momentum_long,session_id=ml_001
+```
+
+Corre en primer plano; Ctrl+C solicita parada de los nodos y espera su salida. Para volver a iniciarlo, ejecutar otra vez el comando autorizado. Estado en `logs/fleet/supervisor_state.json` y `logs/sessions/<session_id>/snapshot.json`; log en consola y `logs/trading_supervisor.log`. `--hold` mantiene el supervisor vivo cuando todos los nodos terminan para control Fleet. No habilita órdenes reales ni reemplaza los gates de promoción.
+
+## Salud y despliegue de código
+
+- Data: `curl http://127.0.0.1:8000/api/health`.
+- Lab: `curl http://127.0.0.1:8001/api/lab/health`.
+- Un HTTP exitoso no prueba continuidad de captura ni salud de consumidores.
+
+Para una actualización que no cambia Data:
+
+1. Detener el supervisor Lab con el comando anterior, antes de cambiar código.
+2. En el checkout operativo de master, hacer fast-forward: `git pull --ff-only origin master`.
+3. Comprobar que el code_hash de Cribado permanece igual al registrado antes del cambio: `.venv-nautilus\Scripts\python.exe -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"`. Si difiere, parar y revisar; también influyen los finales de línea del checkout.
+4. Ejecutar `scripts\start_lab.cmd` y `curl http://127.0.0.1:8001/api/lab/health`. Vite recarga el frontend; Data queda intacto.
+
+Si cambia código de Data, planificar su despliegue y corte por separado. La base compartida predeterminada de ambos launchers es `<raíz del repo>\rtbflow.db` (`RTB_DB_PATH` puede sobreescribirla y debe apuntar a la misma base). Ejemplo histórico del backup previo al corte: `Desktop\RTB-Flow-backups\rtbflow-pre-split-20261119T111947Z.db`; no implica que siga disponible ni que sea un backup actual.
+
+## Volver a all-in-one
+
+En ventana planificada, detener primero Lab y luego Data con sus comandos `stop`; detener también la UI Lab con Ctrl+C para liberar 5173. Luego ejecutar `python scripts\supervisor.py start`. No mantener el supervisor Lab activo durante el cambio de código. Un entorno que ya exporta `RTB_LAB_EXTERNAL=1` sigue aplicándolo: quitar ese override antes de arrancar all-in-one.
+
+## Fuentes
+
+- [Tracker del split: estado, ensayo y log](../odd/tasks/rtb-flow-data-lab-split.md).
+- [ADR-0015](ADR/ADR-0015-rtb-flow-data-lab-split.md) y [ensayo](RTB_FLOW_DATA_LAB_REHEARSAL.md).
+- `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`.
+- `scripts/supervisor.py`, `scripts/lab_supervisor.py`, `scripts/data_freshness_monitor.py`, `scripts/trading_supervisor.py`.
+- `docs/DEPTH_AND_SUPERVISOR.md`, `docs/STRATEGY_PROMOTION_WORKFLOW.md` y `CLAUDE.md` (cache y fidelity).

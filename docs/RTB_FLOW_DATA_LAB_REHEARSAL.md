@@ -1,6 +1,6 @@
 # Ensayo de separación RTB-Flow Data / Lab
 
-**Estado: no habilitado en producción.** Este ensayo verifica que Lab sea reiniciable sin cortar Data. No usa credenciales, cuentas, grabaciones ni procesos de producción. Ver [ADR-0015](ADR/ADR-0015-rtb-flow-data-lab-split.md) y [perfiles del frontend](../frontend/README.md).
+**Estado: corte realizado el 2026-11-19; producción en modo split.** El ensayo sintético descrito abajo es aislado; el ensayo posterior de producción y sus límites están registrados en el [tracker](../odd/tasks/rtb-flow-data-lab-split.md). Ver [runbook operativo](OPERATIONS_RUNBOOK.md), [ADR-0015](ADR/ADR-0015-rtb-flow-data-lab-split.md) y [perfiles del frontend](../frontend/README.md).
 
 ## Arranque diario (Windows)
 
@@ -59,21 +59,20 @@ La prueba es opt-in y rechaza ejecutarse desde un checkout o worktree Git, o con
 RTB_SYNTHETIC_REHEARSAL=1 python -B -m pytest -p no:cacheprovider backend/tests/test_data_lab_restart_rehearsal.py
 ```
 
-El ensayo pasó en un archivo aislado de fuentes con Python base (`job-13`) y con el entorno virtual Nautilus de Windows (`job-14`). Sin el opt-in, la prueba se omite (`job-12`). La prueba sintética no establece continuidad con el navegador TRADING, Binance, el backend Data real, el acceso privado, los consumidores externos ni la paridad de libros. T7 sigue abierto.
+El ensayo pasó en un archivo aislado de fuentes con Python base (`job-13`) y con el entorno virtual Nautilus de Windows (`job-14`). Sin el opt-in, la prueba se omite (`job-12`). La prueba sintética por sí sola no establece continuidad con el navegador TRADING, Binance, el backend Data real, el acceso privado, los consumidores externos ni la paridad de libros. El ensayo posterior de T7 registró evidencia de producción separada en el tracker.
 
 ## Consumidores y exposición reales (relevado 2026-11-18)
 
 - **RTB Flow Public** (`Desktop/RTB-Flow-Public`) consulta a Data directamente en `http://127.0.0.1:8000`, sin proxy: `/api/price`, `/api/metrics`, `/api/indicators/general` (+ VWAP, VP, VPOC/VAH/VAL, naked VPOCs, OI), `/api/indicators/orderflow`, `/api/indicators/depth/ob-depth`, `/api/internal/mark-source`, `/api/research/books/latest`, `/api/research/books/{...}` y `/api/research/live/scenarios`. Publica hacia la web por FTPS; no recibe conexiones entrantes. Por eso **Data debe seguir sirviendo esas rutas research** aunque el Probabilístico de la UI pase a Lab.
-- **Hermes**: no se encontró en esta máquina código que consulte a Data (la configuración local es de su dashboard remoto). Su contrato sigue sin verificar.
+- **Hermes**: su cron local consulta Data en `127.0.0.1:8000`, incluido `/api/analysis/snapshot`. El ensayo de 2026-11-19 registró 16 rutas Hermes y 7 de Public con respuesta 200; esto no certifica continuidad futura.
 - No hay proxy de producción en el repositorio. El único reenvío es el proxy de Vite (`127.0.0.1:5173`), que **bloquea** `/api/data/v1/*` incluso con variantes codificadas, mayúsculas, barras repetidas o segmentos `.`/`..` (`frontend/src/config/viteProxy.test.js`).
-- Data escucha en `0.0.0.0:8000` y el firewall de Windows tiene los perfiles Privado y Público **apagados**. Sin proxy delante, el chequeo de loopback de la ruta privada ve la IP real del cliente. **Hasta el próximo reinicio autorizado de Data**, toda su API (incluido el control live) sigue alcanzable desde la red. Decisión del owner: permitir solo loopback y Tailscale. Desde `3535ff91`, Data rechaza cualquier otro peer (HTTP 403 o WebSocket cerrado) y arranca Uvicorn sin cabeceras de proxy. El bind y el firewall no cambian, y la restricción rige recién después de ese reinicio.
+- En el relevamiento del 2026-11-18 Data escuchaba en `0.0.0.0:8000` con los perfiles Privado y Público del firewall apagados. La allowlist de `3535ff91` rechaza peers ajenos a loopback y Tailscale (HTTP 403 o WebSocket cerrado), sin cambiar bind ni firewall; el corte posterior reinició Data. No asumir que el estado del firewall histórico sigue vigente.
 
-## Antes de activar en producción
+## Límites pendientes y operación posterior
 
-- Verificar contratos reales de Hermes y RTB Flow Public en sus repositorios y después en el punto de entrada que usan. El ensayo sintético no prueba la continuidad de esos consumidores.
-- Dejar Data en una revisión estable y Lab con ciclo de despliegue propio. No mover el Generador LLM, la IA ni sus bases mientras no pasen sus pruebas de migración.
-- Acordar una ventana y un plan de vuelta: si falla Lab, revertir solo Lab y el enrutamiento de la UI; no reiniciar Data como parte de esa reversión. Una actualización real de Data necesita un plan aparte para el grabador.
-- Mantener los flags experimentales apagados hasta completar las verificaciones y obtener autorización explícita para el corte. Ni el ensayo ni este documento autorizan órdenes ni cambios en bots.
+- El ensayo de producción registró continuidad durante un reinicio Lab y respuestas de consumidores, no una garantía permanente ni paridad de libros con cualquier índice SQLite.
+- La UI Lab se arrancó por separado; el comportamiento tras reboot y la entrega Telegram en vivo quedaron pendientes en el tracker. El monitor se inicia manualmente; no asumir autoarranque.
+- Si falla Lab, revertir solo Lab y el enrutamiento de la UI; una actualización de Data necesita ventana y plan aparte para los recorders. El corte no autoriza órdenes ni cambios en bots.
 
 ## Vuelta atrás de Lab
 

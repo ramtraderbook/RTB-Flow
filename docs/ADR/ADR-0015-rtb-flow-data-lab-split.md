@@ -1,6 +1,6 @@
 # ADR-0015 — Separación RTB-Flow Data / RTB-Flow Lab
 
-**Estado:** Aceptado (owner, 2026-11-18). Implementación por fases en `feat/rtb-flow-data-lab-split`.
+**Estado:** Aceptado (owner, 2026-11-18); fases desplegadas y corte de producción realizado el 2026-11-19. Para operación actual ver [runbook](../OPERATIONS_RUNBOOK.md); evidencia y límites en el tracker.
 **Tracking:** `odd/tasks/rtb-flow-data-lab-split.md`.
 **Antecedentes:** `docs/ADR/TRADING_CORE_UI_GATEWAY_ARCHITECTURE.md`, `docs/ADR/ARCHITECTURE_PROPOSAL.md`, `docs/ADR/ADR-0010-two-engine-architecture.md`.
 
@@ -54,7 +54,7 @@ Objetivo: **Binance → Data → ejecutor del bot** para mercado; **ejecutor →
 
 **Superficie hasheada del cache Cribado:** ninguna fase toca los archivos listados en CLAUDE.md. Si alguna lo necesitara, se para y se pide autorización.
 
-## Fases
+## Fases (plan histórico)
 
 1. **Lab backend separable** (no rompe nada): `backend/lab_app.py` (puerto 8001) monta los routers sin estado vivo. `backend/main.py` solo los omite si `RTB_LAB_EXTERNAL=1`; el default sigue idéntico al de hoy. El proxy de Vite enruta esos prefijos a Lab solo si `RTB_LAB_URL` está seteada.
 2. **Generador, probabilístico e IA a Lab:** contratos HTTP de Data (catálogo de keys vivas, snapshot de indicadores, DOM) en vez de memoria compartida; el progreso del generador pasa a un canal propio de Lab.
@@ -62,7 +62,9 @@ Objetivo: **Binance → Data → ejecutor del bot** para mercado; **ejecutor →
 4. **Supervisor de Data con frescura y alertas Telegram:** último trade, L2 grabando, WS de clientes y API de consumidores.
 5. **Runbook y corte:** Data corre desde un checkout fijo a una versión estable; Lab, desde el de desarrollo. El corte en producción requiere autorización explícita del owner y una ventana planificada.
 
-## Fase 1 — cómo correr Lab separado
+## Fase 1 — cómo correr Lab separado (histórico)
+
+La descripción siguiente corresponde a la fase 1, no al despliegue actual; usar el [runbook](../OPERATIONS_RUNBOOK.md).
 
 El comportamiento por defecto sigue intacto: Data monta también los routers Lab. Para probar la separación, iniciar Lab con `python -m backend.lab_app` (solo `127.0.0.1`, puerto 8001 por defecto; `RTB_LAB_PORT` lo cambia) y lanzar Data con `RTB_LAB_EXTERNAL=1`. Generator, research e IA permanecen en Data. Lab no inicia la captura ni importa `backend.main`. No publicar los controles de Lab; Data conserva su advertencia de configuración anterior.
 

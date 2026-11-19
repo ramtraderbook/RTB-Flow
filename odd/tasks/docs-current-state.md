@@ -1,0 +1,27 @@
+# Documentation current-state update (Data / Lab / bots split + Generator)
+
+Bring CLAUDE.md and operator documentation in line with the program as it runs on 2026-11-19: one repo, three programs (Data, Lab, bots), Generator LLM operational in Lab.
+Branch feat/generator-llm-operational (= origin/master 2600008f). Docs only: no code, no Cribado hashed surface.
+
+## Specs
+
+- S1 User request (verbatim): "verifica toda la documentacion en especial claude.md para que actualices al estado actual del programa y de paso tambien creo que tenemos pendiente la actualizacion de documentos sobre la division que hicimos (lab, dat, bots)"
+- S2 CLAUDE.md describes the current program: three programs (Data 8000 + Data UI 5174; Lab 8001 + Lab UI 5173 with VITE_APP_PROFILE=lab; bots via scripts/trading_supervisor.py), what runs where (Lab: Generator LLM, AI analysis generate/history, Probability, Cribado cache, Nautilus backtest, compare, robustness, campaigns, LIVE/FLEET; Data: capture, recorders, display indicators, TRADING, /api/analysis/snapshot, read-only research inputs, Hermes and RTB-Flow Public consumers, Telegram monitor), launchers (scripts/start_data_split.cmd, start_lab.cmd, start_lab_ui.cmd, start_monitor.cmd; supervisor.py start [--split]; lab_supervisor.py start|stop|status|log), rollback to all-in-one, env contracts (RTB_DB_PATH, RTB_LAB_GENERATOR, RTB_LAB_AI, RTB_LAB_*_DATA_PORT, RTB_DATA_RESEARCH_INPUTS/AI_INPUTS, OPENAI_API_KEY, OPENCODE_ZEN_*; Telegram creds in %LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini, never in repo .env), Generator state (Lab, default opencode_zen deepseek-v4.1-flash, OpenAI direct, classic vs milestone lanes, plan V3 features on classic lane opt-in per run, max_tokens 8192, pre-Cribado save gate), current paths C:/Users/Administrator/Desktop/RTB-Flow-v1.0, frontend test files 138 (vitest 1290 tests), docs index including ADR-0015, the operator runbook, plan maestro V3, generator docs. Historical audit blocks are labeled historical, never presented as current. Never invent a number not evidenced.
+- S3 One operator-facing runbook `docs/OPERATIONS_RUNBOOK.md` covering start / status / stop / restart / rollback for Data, Lab, Lab UI, Telegram monitor and live bots, ports, what each program owns, consumers (Hermes, Public read Data at 127.0.0.1:8000), safe restart rules (Lab restarts freely: stop Lab supervisor BEFORE changing code; Data rarely), backup location, and the deploy procedure used today (stop Lab → ff master → start_lab.cmd → health). Spanish (project docs convention).
+- S4 Split docs reflect the final cutover: docs/RTB_FLOW_DATA_LAB_REHEARSAL.md status (cutover done 2026-11-19, production in split mode) keeping still-true caveats; ADR-0015 status note (phases deployed, cutover date, link to runbook; phase sections read as history); odd/tasks/rtb-flow-data-lab-split.md checklist reconciled with its own status section (no stale "Pending" for delivered tasks; genuinely open items stay open).
+- S5 Related docs: docs/DEPTH_AND_SUPERVISOR.md (launcher instead of `set ... && npm run dev`, link to runbook), docs/AI_MODULE.md (runs in Lab; default model claude-sonnet-5 as served by Lab /api/analysis/models — fix the contradictory claude-sonnet-4-6 text), docs/LLM_GENERATOR.md (API in split is Lab :8001; 8000 only all-in-one; name Lab in diagram), docs/STRATEGY_PROMOTION_WORKFLOW.md (bots independent of Data/Lab; link runbook), README.md (three programs; Nautilus engine; legacy fast/precise/full retired).
+- S6 No code changes; no edits to Cribado hashed surface; no claims of health beyond evidence.
+
+## Tasks
+
+- T1 S2 CLAUDE.md — gentle-ai-worker mwnvz009-g-14se — done
+- T2 S3 S4 runbook + split docs + split tracker — gentle-ai-worker mwnvz00c-h-ecuq — done
+- T3 S5 related docs — gentle-ai-worker mwnvz00e-i-twdq — done
+- T4 S6 parent review, consistency check, commit, merge, push — inline — done
+
+## Log
+
+- L1 User (verbatim): see S1.
+- L2 Explorer mwnvw476-f-h8by gap list (CLAUDE.md:22,124-210,241-243,255-256,273-279,453,510-547,787-819; REHEARSAL.md:3,62,67,73-78 stale; ADR-0015 status "Implementación por fases"; split tracker T10-T14 "Pending" vs delivered; DEPTH_AND_SUPERVISOR.md:397-404; AI_MODULE.md:97-99 vs 139-151; LLM_GENERATOR.md:815-819 port 8000, diagram 86-107; STRATEGY_PROMOTION_WORKFLOW.md:447-448; README.md:27-52).
+- L3 Parent facts: Lab /api/analysis/models default claude-sonnet-5 (8 models); backend/config.py:50 ai_analysis_default_model claude-sonnet-5; frontend test files 138 (fd), vitest 1290 tests (2026-11-19); production Desktop master = origin/master 2600008f; Data uninterrupted during Lab redeploys; Generator facts in odd/tasks/generator-llm-operational.md L7-L17; push works with `git -C "<repo>" push origin master`.
+- L4 Parent review: only .md files changed (9 modified + docs/OPERATIONS_RUNBOOK.md + this doc), no code or Cribado hashed surface; relative Markdown links in changed docs resolve (0 broken); runbook linked from CLAUDE.md, README.md, DEPTH_AND_SUPERVISOR.md, LLM_GENERATOR.md, ADR-0015, REHEARSAL.md, STRATEGY_PROMOTION_WORKFLOW.md; no C:/Users/ramir paths left in CLAUDE.md/README/runbook; logs/lab.log exists in production (lab_supervisor.py:137). Parent fix: CLAUDE.md said the split was only rehearsed → production runs in split mode since the 2026-11-19 cutover. Still open per split tracker: Telegram live delivery after reboot not auto-started; T19 and T14 formal ESCALATED stay as recorded.

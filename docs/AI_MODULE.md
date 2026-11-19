@@ -63,6 +63,11 @@ Si el 1H contradice al 1D, **manda el 1D** y el modelo debe decirlo explícitame
 
 ## Pipeline
 
+En split, generación, modelos e historial corren en Lab (`127.0.0.1:8001`,
+`RTB_LAB_AI=1`); Lab consume insumos de Data mediante rutas privadas
+`/api/data/v1/`. Data conserva `/api/analysis/snapshot`. Ante fallo de los
+insumos, Lab responde 503 sin fallback. Ver `docs/ADR/ADR-0015-rtb-flow-data-lab-split.md` § "AI en Lab".
+
 ```
 IndicatorRegistry + DOM store
          │
@@ -95,7 +100,7 @@ AnalysisPromptBuilder v2    →  system_prompt (jerarquía 1D→4H→1H)
          │
          ▼
 LLMAnalysisClient           →  vía OpenCode Zen (no Anthropic SDK directo)
-   (alias: ClaudeAnalysisClient)  modelo seleccionable (default claude-sonnet-4-6) + temperatura
+   (alias: ClaudeAnalysisClient)  modelo seleccionable (default claude-sonnet-5) + temperatura
                                max_tokens=12000
                                (finish_reason="max_tokens" loguea WARNING si se trunca)
          │
@@ -120,6 +125,8 @@ AIAnalysisModule             →  _last_analysis (caché del más reciente)
 ---
 
 ## Endpoints
+
+En split, los endpoints de generación e historial pertenecen a Lab; el snapshot de debug permanece en Data.
 
 | Método | Ruta | Descripción |
 |--------|------|-------------|

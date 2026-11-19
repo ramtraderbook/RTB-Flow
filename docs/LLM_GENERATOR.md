@@ -90,7 +90,7 @@ Fase C usa el checker existente y distingue validado, rechazado, obsoleto/no vin
 └─────────────────────────────────────────────────────────────────────┘
                           │ REST + WebSocket
 ┌─────────────────────────────────────────────────────────────────────┐
-│  BACKEND — /api/generator/llm/runs/...                              │
+│  BACKEND LAB — /api/generator/llm/runs/...                          │
 │    generator_routes.py → subprocess.Popen(backend.generator.worker) │
 │                                │                                    │
 │    backend.generator.worker (subprocess)                            │
@@ -794,7 +794,7 @@ providers:
 
 ## CLI — `scripts/llm_generator.py`
 
-La CLI conserva los comandos históricos y ofrece acceso al mismo API de la web. `submit` está retirado y siempre sale con código 2.
+La CLI conserva los comandos históricos y ofrece acceso al mismo API de la web. `submit` está retirado y siempre sale con código 2. En split la API Generator está en Lab (`http://127.0.0.1:8001`); el puerto 8000 corresponde a all-in-one. Ver [`OPERATIONS_RUNBOOK.md`](OPERATIONS_RUNBOOK.md).
 
 ### Subcomandos
 
@@ -812,11 +812,11 @@ python scripts/llm_generator.py start-run \
 RUN_ID=$(python scripts/llm_generator.py start-run ... --quiet)
 
 # Validar configuración localmente; --api añade readiness HTTP
-python scripts/llm_generator.py preflight --config generator_run.json --api http://localhost:8000
+python scripts/llm_generator.py preflight --config generator_run.json --api http://127.0.0.1:8001
 # Lanzar mediante el mismo endpoint que la web
-python scripts/llm_generator.py launch --config generator_run.json --api http://localhost:8000
+python scripts/llm_generator.py launch --config generator_run.json --api http://127.0.0.1:8001
 # Exportar bytes YAML y manifiesto verificado, fuera de data/
-python scripts/llm_generator.py export --strategy-id 1 --api http://localhost:8000 --output exports
+python scripts/llm_generator.py export --strategy-id 1 --api http://127.0.0.1:8001 --output exports
 
 # 3. Consultar estado del run
 python scripts/llm_generator.py status --run-id $RUN_ID

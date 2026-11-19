@@ -322,8 +322,8 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   Contadores separados por modo de falla: `backend_no_response_count`,
   `hot_path_degraded_count`, `recorder_status_timeout_count`,
   `recorder_not_running_count`. Ver invariante I-3 en el contrato de seguridad.
-- **Arranque del frontend (una sola vez al inicio):**
-  - Si el puerto 5173 ya está ocupado → detecta el PID y no hace nada
+- **Arranque del frontend (una sola vez al inicio; 5173 en all-in-one, 5174 en split):**
+  - Si el puerto del perfil ya está ocupado → detecta el PID y no hace nada
   - Si no → lanza `npm run dev` desde `frontend/` con `shell=True` (Windows PATH)
   - **No se reinicia si se cae** — el frontend no es crítico para la grabación
 - **Protección anti-loop:** 3 reinicios en 10 min → cooldown de 30 min con alerta en log
@@ -333,7 +333,7 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   por vía cooperativa (fail-closed: si el backend vivo no termina limpio, NO se
   detiene frontend ni supervisor) → barrido COOPERATIVO de huérfanos (los sin
   parada confirmada abortan el teardown) → verificar puerto 8000 libre → kill
-  frontend (puerto 5173) → terminar o descartar el loop supervisor rastreado
+  frontend del perfil (5173 all-in-one, 5174 split) → terminar o descartar el loop supervisor rastreado
   (contrato tri-estado, ver I-12). `stop` sale con
   código 1 ante cualquier rechazo o parada no confirmada, no solo por la
   pertenencia del loop. Un Ctrl+C/SIGTERM rechazado conserva el loop activo y
@@ -394,16 +394,15 @@ debe pasar.
 
 ### Comandos
 
-Hoy `python scripts/supervisor.py start` inicia all-in-one. El split es opt-in:
-`python scripts/supervisor.py start --split` persiste el modo Data; el watchdog
-lo conserva y un `start` sin `--split` limpia solo el flag guardado. Un
-`RTB_LAB_EXTERNAL=1` heredado sigue aplicando (legacy). El modo guardado no
-describe un backend ya activo ni lo reinicia para aplicar el cambio. Lab se controla independientemente con
+En split, `scripts\start_data_split.cmd` inicia Data y su frontend en 5174;
+`scripts\start_lab.cmd` inicia Lab independientemente y `scripts\start_lab_ui.cmd`
+inicia su UI en 5173 en otra consola Windows. `python scripts/supervisor.py start --split`
+persiste el modo Data; el watchdog lo conserva y un `start` sin `--split` limpia
+solo el flag guardado para all-in-one. Un `RTB_LAB_EXTERNAL=1` heredado sigue
+aplicando (legacy). El modo guardado no describe un backend ya activo ni lo reinicia
+para aplicar el cambio. Lab se controla independientemente con
 `python scripts/lab_supervisor.py start|stop|status|log` (start admite `--daemon`).
-En split, Data usa el frontend `data` en 5174; para iniciar la UI Lab en 5173,
-abrí otra consola Windows: `cd frontend && set "VITE_APP_PROFILE=lab" && npm run dev`.
-Perfiles del frontend: `frontend/README.md`. Producción sigue all-in-one hasta
-que el owner autorice el cutover.
+Perfiles: `frontend/README.md`. Operación y rollback: [`OPERATIONS_RUNBOOK.md`](OPERATIONS_RUNBOOK.md).
 
 ```bash
 python scripts/supervisor.py start              # Foreground (Ctrl+C para apagado limpio)

@@ -440,14 +440,16 @@ configured.
 
 ### Two-supervisor model
 
-Two independent supervisors run concurrently during unattended paper trading:
+In split mode, Data and Lab run separately; live bots are independent of both.
+For startup and operations see [`OPERATIONS_RUNBOOK.md`](OPERATIONS_RUNBOOK.md).
+The following supervisors can run concurrently during unattended paper trading:
 
 | Supervisor | Script | What it manages | Runs under |
 |---|---|---|---|
 | **Supervisor A** (infra) | `scripts/supervisor.py` | backend, frontend, depth-recorder — 24/7 infrastructure | system Python |
 | **Trading supervisor** | `scripts/trading_supervisor.py` | Strategy nodes (one OS process per strategy) | system Python; spawns children under `.venv-nautilus` |
 
-They are completely independent. A crash in a strategy node never affects Supervisor A, and vice versa.
+The trading supervisor is independent of both Data and Lab. A crash in a strategy node never affects Supervisor A, and vice versa.
 
 ### Running N strategies in paper (unattended)
 

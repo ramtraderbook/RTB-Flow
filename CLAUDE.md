@@ -19,7 +19,7 @@
 Bots ejecutan operaciones cortas (scalping/intradía). Para decidir consumen datos objetivos de TODOS los timeframes: aggTrades tick-by-tick, DOM live, niveles de TFs mayores (VWAP diario/semanal, Volume Profile, VPOC, VAH/VAL, OI). Lo que define la operativa es el horizonte de ejecución corto, no una restricción de datos. Las decisiones las toma el Motor de Señales por convergencia directa de los Módulos 3.0/3.1/3.2. Sin AI.
 
 **Análisis con IA (mediano/largo plazo) — COMPLEMENTARIO, SOLO LECTURA:**
-AI Analysis Engine (default `claude-sonnet-5`, selector de 8 modelos vía OpenCode Zen) analiza en **horizonte swing** con indicadores acumulados, DOM 30s/SQLite y contexto macro. La estructura de fondo se lee en 1W/1M, pero el escenario que emite declara una validez de **3 a 10 días** — no es un análisis de meses ni de intradía. Los niveles del plan salen SOLO de fuentes estructurales (muros DOM **persistentes** con ventana de 168h, VP 1D/1W/1M, naked VPOCs, VWAP semanal/mensual, máximos/mínimos semanales) — nunca del snapshot instantáneo del DOM ni del 1H. Output exclusivo para lectura personal de Ramiro. Independiente de la operativa automatizada. Ver `docs/AI_MODULE.md` § "Horizonte swing".
+AI Analysis Engine (en Lab; default `claude-sonnet-5`, selector de 8 modelos vía OpenCode Zen) analiza en **horizonte swing** con indicadores acumulados, DOM 30s/SQLite y contexto macro. La estructura de fondo se lee en 1W/1M, pero el escenario que emite declara una validez de **3 a 10 días** — no es un análisis de meses ni de intradía. Los niveles del plan salen SOLO de fuentes estructurales (muros DOM **persistentes** con ventana de 168h, VP 1D/1W/1M, naked VPOCs, VWAP semanal/mensual, máximos/mínimos semanales) — nunca del snapshot instantáneo del DOM ni del 1H. Output exclusivo para lectura personal de Ramiro. Independiente de la operativa automatizada. Ver `docs/AI_MODULE.md` § "Horizonte swing".
 
 ---
 
@@ -85,13 +85,25 @@ El backtester existe para encontrar estrategias con edge que luego operarán **c
 
 ## Arquitectura
 
+### Programas: Data / Lab / Bots
+
+Un repositorio, tres programas ([ADR-0015](docs/ADR/ADR-0015-rtb-flow-data-lab-split.md); operación: [runbook](docs/OPERATIONS_RUNBOOK.md)). Producción corre en modo split desde el corte del 2026-11-19; esto describe la topología, no garantiza salud actual ni habilita órdenes.
+
+- **Data** (API 8000, UI TRADING 5174): captura Binance, recorders, almacenamiento crudo e indicadores de visualización. Sirve `/api/analysis/snapshot` y research de solo lectura a Hermes y RTB-Flow Public; el monitor Telegram vigila frescura. Es el único escritor de datos crudos de mercado.
+- **Lab** (API 8001, UI 5173 con `VITE_APP_PROFILE=lab`): Generator, generación/historial de IA, Probability, cache Cribado, backtest Nautilus, compare, robustez, campañas y LIVE/FLEET. Consume inputs privados de Data; reiniciar Lab no requiere reiniciar Data.
+- **Bots**: procesos independientes supervisados por `scripts/trading_supervisor.py`; el cliente de mercado live actual conecta directamente a Binance. Los indicadores de decisión se calculan en los actores Nautilus del bot/backtest, nunca con indicadores de visualización de Data.
+
+Arranque Windows: `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`. Para rollback all-in-one ver el runbook; antes de cambiar código detener el supervisor Lab. El monitor no prueba caída completa del host.
+
 El mismo set de indicadores y el mismo Motor de Señales corren en **live** (datos por WS) y en **backtest** (datos por replay de aggTrades parquet) — son AGNÓSTICOS al origen de datos. Lo que cambia es de dónde vienen los datos y a dónde van las órdenes.
 
 ```
 BINANCE (WebSocket + REST)
     │
     ▼
-CAPA DE DATOS  ── live: WS/REST  ·  backtest: replay aggTrades parquet
+DATA (captura, recorders, TRADING y API para consumidores)  ── live: WS/REST
+    │    LAB: Generator, IA, Cribado, replay y research · BOTS: procesos independientes
+    │    backtest: replay aggTrades parquet
     │
     ├──→ MÓDULO 3.0 — General (VWAP, VPOC, VAH/VAL, OI, Net L/S, Volume, Trade Activity)
     ├──→ MÓDULO 3.1 — Order Flow (Delta, CVD, Absorción, Imbalance, Trapped, Sweep)
@@ -122,7 +134,7 @@ MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al 
     │      └─ Replay Nautilus      → requerido para estrategias depth; fills SimulatedExchange (FIEL a paper/real) ← default
     │             └──→ Live paper / testnet / real (en progreso)
     │
-    └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + Generator routes (screening SIEMPRE Cribado vía Nautilus; el opt-out legacy `use_nautilus=false` está RETIRADO ⇒ HTTP 400)
+    └──→ MOTOR LEGACY — backend/, componentes Data y rutas AI/Generator en Lab (screening SIEMPRE Cribado vía Nautilus; el opt-out legacy `use_nautilus=false` está RETIRADO ⇒ HTTP 400)
            Backtester legacy RETIRADO: POST /api/backtest/run|cancel ⇒ HTTP 410 ·
            scripts/run_backtest.py y llm_generator submit ⇒ exit 2 (sin engine en el repo)
 ```
@@ -149,8 +161,8 @@ RTB-Flow-v1.0/
 ├── .env, requirements.txt, CLAUDE.md, README.md, pytest.ini
 ├── manual/                        # Manual técnico exhaustivo (ver "Documentación del Proyecto")
 ├── docs/                          # Docs operativas por módulo + ADR/ (ver "Documentación del Proyecto")
-├── backend/                       # MOTOR LEGACY (en retiro — supervisor, FastAPI, AI Engine, LLM Generator)
-│   ├── main.py, config.py
+├── backend/                       # componentes compartidos Data/Lab y motor Legacy en retiro
+│   ├── main.py, lab_app.py, config.py
 │   ├── binance/                   # ws_manager, rest_client, stream_parser
 │   ├── engine/                    # aggregator, delta, vwap, dom, ...
 │   ├── indicators/
@@ -178,7 +190,7 @@ RTB-Flow-v1.0/
 │   ├── generator/, api/, utils/, tests/
 ├── frontend/src/                  # components, hooks, stores, pages, styles, utils, config, test
 ├── tests/                         # Tests del LLM Generator (FUERA del pytest.ini default — ver Tests)
-├── scripts/                       # download_history, run_backtest, depth_recorder_cli, llm_generator, supervisor
+├── scripts/                       # launchers Data/Lab/monitor, supervisor, lab_supervisor, trading_supervisor
 ├── logs/                          # signals/, supervisor.log, backend.log, frontend.log
 ├── data/                          # [GITIGNORED] btcusdt/{aggTrades,klines_1m,oi_history,depth_snapshots}, depth_history.db
 └── results/                       # [GITIGNORED] Resultados de backtests
@@ -237,10 +249,10 @@ RTB-Flow-v1.0/
 | Módulo 3.0/3.1/3.2 | Indicadores General/OrderFlow/Depth | ✅ |
 | Paso 4 | Motor de Señales (convergencia directa) | ✅ |
 | Paso 5 | Motor de Backtesting Legacy (fast/precise/full) — **RETIRADO** (HTTP 410 / CLI exit 2; engine borrado). Todo backtest va por Nautilus. Ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md` | ✅ |
-| Módulo AI | AI Analysis Engine | ✅ |
+| Módulo AI | AI Analysis Engine en Lab; snapshot de lectura en Data | ✅ |
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
-| Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
-| LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
+| Supervisores | Data 24/7 y Lab independientes; `trading_supervisor.py` supervisa bots por proceso | ✅ |
+| LLM Generator | Lab: Zen `deepseek-v4.1-flash` default u OpenAI directo; carril milestone y classic experimental. Plan V3 opt-in por run solo en classic; `max_tokens` default 8192. Rechazos antes de Cribado no se pueden guardar | ✅ |
 | **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` default; Cribado cache + Generator default (`use_nautilus=True`, `ed2ed5b`); gates CI. Ver `docs/NAUTILUS_STATUS.md`.** | **✅ (B3 PR4 paralelo terminado; carril P1.3 shippeado como EXPERIMENTAL de sensibilidad (shipped EXPERIMENTAL sensitivity lane), independent from the SCREENING-only, non-promotable `RawL2Snapshot` + `LayeringActor` tier; calibrated book/queue/fill fidelity pendiente. Opt-out legacy retirado: `use_nautilus=false` ⇒ HTTP 400)** |
 | **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper `nautilus_trade_fill` nativo (Phase 4 ✅); testnet automation B4 ✅; carril mainnet construido y gateado OFF (Paso 8). Ver `docs/NAUTILUS_STATUS.md` §4.3.** | **✅ paper + testnet · ✅ mainnet lane built (gated) · ⛔ B5 validación empírica capital real** |
 | Paso 6 | Sensibilidad y Robustez — Familia A (bootstrap/MC/DSR/PBO/what-if) + Familia B (WFO purged folds + Optuna) + Fase C (stress scenarios) MERGEADAS a master; frontend `/robustness` (RobustnessPanel + `WfoFoldsTable` + `SensitivityHeatmap` + `ScenarioStressTable`) mergeado; **gate 6C `promotion_gate` cableado en DOS carriles con políticas DISTINTAS (Finding F, judgment day round de fix — no confundir una con la otra): el carril launcher (`_check_robustness_receipt`, `scripts/run_live_nautilus.py`, paper/testnet-exec) es hard-gate fail-closed; el carril del LLM Generator (`backend/api/generator_routes.py:~1725-1734`, `check_robustness_receipt` sobre `POST /strategies/{id}/save`) es strict-on-evidence/defer-on-absence — SOLO bloquea un receipt FRESCO y conocido-malo (`422`), pero deja pasar con `"robustness": "unvalidated"` ante ausencia/staleness/hash-mismatch (mismo degrade en el `ImportError` de `generator_routes.py:1677-1682`); la respuesta añade `robustness_reason="no_receipt"` si no existe evidencia, `"stale_or_unbound"` si existe pero está stale/no liga al YAML, o `"gate_unavailable"` ante `ImportError`. El `ImportError` se loguea ERROR; ausencia/staleness/no-binding, WARNING. NO es un espejo fail-closed completo del launcher**. Ver `docs/PASO6_ROBUSTNESS_PLAN.md` y `docs/STRATEGY_PROMOTION_WORKFLOW.md:295-322` (fuente de verdad de la política del Generator). | **✅ (pendiente menor: visual QA manual de `/robustness`)** |
@@ -252,7 +264,7 @@ RTB-Flow-v1.0/
 
 **Historical cache evidence (recorded 2026-08-16; not current-state evidence):** the completed build record covers **181/181 days** from **2026-01-01 through 2026-06-30**, with 327,890,966 source ticks and `code_hash=bbd2bf3d1d5e3d20`. This is retained as historical evidence in Engram observation `#4387`; it does not prove that those artifacts are still present or valid in the current checkout.
 
-**Current local state (audited 2026-09-02):** a non-mutating filesystem audit found **4 stale-window artifacts** under `data/nautilus_indicator_cache/btcusdt_precise/` (2026-01-01..2026-01-04, `code_hash=d3697f55891fac28`) and **0 days covered** for the useful 2026-07-25..2026-09-01 window; neither `cache_build_report.json` nor `cache_status.json` was present. This is a point-in-time observation while a cache build may be running, not proof that no build is active or that later artifacts do not exist. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
+**Historical local audit (2026-09-02; not current state):** a non-mutating filesystem audit found **4 stale-window artifacts** under `data/nautilus_indicator_cache/btcusdt_precise/` (2026-01-01..2026-01-04, `code_hash=d3697f55891fac28`) and **0 days covered** for the useful 2026-07-25..2026-09-01 window; neither `cache_build_report.json` nor `cache_status.json` was present. This is a point-in-time observation while a cache build may be running, not proof that no build is active or that later artifacts do not exist. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
 
 ```bash
 python -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
@@ -277,6 +289,7 @@ BACKEND_PORT=8000
 ANTHROPIC_API_KEY=...
 # Opcional: provider `openai` directo del LLM Generator (Responses API).
 OPENAI_API_KEY=...
+OPENCODE_ZEN_API_KEY=...
 
 # ── MAINNET execution (Paso 8, --real/--mainnet-exec — BUILT, HARD-GATED OFF ──
 # WARNING: these are STRICTLY SEPARATE from TESTNET_*/BINANCE_FUTURES_TESTNET_*
@@ -320,6 +333,8 @@ MAINNET_EVIDENCE_MAX_AGE_DAYS=30
 # startup emits an advisory WARNING if it is absent (it does not block startup).
 RTB_LIVE_API_TOKEN=
 ```
+
+> **Split — variables de proceso:** los launchers configuran `RTB_DB_PATH` absoluto compartido, `RTB_DATA_RESEARCH_INPUTS=1`, `RTB_DATA_AI_INPUTS=1`, `RTB_LAB_GENERATOR=1`, `RTB_LAB_AI=1`, `RTB_LAB_AI_DATA_PORT=8000` y `RTB_LAB_RESEARCH_DATA_PORT=8000`. Data usa `--split` / `RTB_LAB_EXTERNAL`; Lab abre la base existente, no migra el schema de Data. Credenciales Telegram en `%LOCALAPPDATA%\RTB-Flow\telegram_monitor.ini`, fuera del repo y nunca en `.env`; sin valores reales en documentación. Ver [ADR-0015](docs/ADR/ADR-0015-rtb-flow-data-lab-split.md).
 
 > **DepthL2RawRecorder tuning — OJO: env de PROCESO, NO `.env`.** El recorder de L2
 > crudo (diffs `@depth@100ms` + checkpoints del book) alimenta el backfill del
@@ -450,7 +465,7 @@ schtasks /Delete /TN "RTB-Flow-Nautilus-Full-Suite" /F
 
 Se usa `pythonw.exe` para que la tarea no abra consola. Los fidelity gates verdes no son evidencia de la suite completa: el scope PR referencia 22 de 487 archivos y deja 465 fuera; nightly referencia 23 de 487 porque agrega `test_native_parity_multiday.py` y deja 464 fuera. La guardia anti-build evita acceso concurrente al cache-build; no convierte en aislados los tests que leen datos/cache del repo.
 
-**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. El conteo real auditado el 2026-09-02 es de **101 archivos de test** bajo `frontend/src/`, cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
+**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. El conteo auditado el 2026-11-19 es de **138 archivos de test y 1290 tests Vitest** bajo `frontend/src/`, cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
 ---
 
@@ -507,20 +522,20 @@ Para indicadores con sufijo `_{tf}` (ej: trapped, delta_accum), usar `indicator:
 ## Comandos Útiles
 
 ```bash
-# Supervisor 24/7 — hoy all-in-one; producción sigue así hasta autorización del owner
-# Split opt-in: watchdog conserva el modo guardado; start sin --split solo limpia ese flag.
-# RTB_LAB_EXTERNAL=1 heredado sigue aplicando; el modo guardado no describe el backend activo.
-# Un backend ya activo NO se reinicia para aplicar el modo.
-python scripts/supervisor.py start --split      # Data (opt-in)
-python scripts/lab_supervisor.py start          # Lab independiente (stop|status|log)
-# Split lanza frontend Data en 5174. En otra consola Windows, UI Lab en 5173:
-# cd frontend && set "VITE_APP_PROFILE=lab" && npm run dev
-# Perfiles del frontend: frontend/README.md
-python scripts/supervisor.py start              # foreground
-python scripts/supervisor.py start --daemon     # background (Windows)
+# Windows: split Data/Lab (UI Lab y monitor en primer plano)
+scripts/start_data_split.cmd
+scripts/start_lab.cmd
+scripts/start_lab_ui.cmd
+scripts/start_monitor.cmd
 python scripts/supervisor.py status
 python scripts/supervisor.py log --lines 100
-python scripts/supervisor.py stop               # flush recorder + kill todo
+.venv-nautilus/Scripts/python.exe scripts/lab_supervisor.py status
+.venv-nautilus/Scripts/python.exe scripts/lab_supervisor.py log --lines 100
+# Lab stop antes de cambiar código; Data se reinicia solo con plan de captura.
+.venv-nautilus/Scripts/python.exe scripts/lab_supervisor.py stop
+# Rollback all-in-one: consultar docs/OPERATIONS_RUNBOOK.md antes de detener Data.
+# supervisor.py start [--split] guarda el modo; un backend activo no cambia de modo.
+# Bots: python scripts/trading_supervisor.py --node strategy=<nombre> (o --config <archivo>)
 
 # Backend manual
 python -m uvicorn backend.main:app --app-dir <ROOT_DIR_ABSOLUTE> --host 0.0.0.0 --port 8000 --no-proxy-headers --reload
@@ -538,12 +553,12 @@ python scripts/download_history.py --from 2025-01-01 --to 2025-03-01 --mode prec
 # ───── BACKTEST NAUTILUS (CANÓNICO — todo desarrollo nuevo) ─────
 # REQUIERE .venv-nautilus (nautilus_trader instalado). Único modo de --mode: precise.
 # Replay Nautilus (FIEL a paper/real, fills SimulatedExchange) — default, sin flags de cache:
-C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py \
     --strategy momentum_long --from 2026-03-01 --to 2026-03-31 \
     --capital 1000 --leverage 5 --verbose
 # Cribado (cache, rápido, SOLO señales — NUNCA confiar PnL/WR):
-C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     scripts/run_backtest_nautilus.py --strategy momentum_long \
     --from 2026-03-01 --to 2026-03-31 --use-nautilus-cache
 # Construir el cache de Cribado:
@@ -775,6 +790,8 @@ Documentación profunda y completa del sistema. Cuando necesites entender CÓMO 
 ### `docs/` — Docs operativas por módulo
 
 Documentación más corta y específica, orientada a tareas puntuales.
+
+**Operación y Generator:** [runbook](docs/OPERATIONS_RUNBOOK.md) · [ensayo Data/Lab](docs/RTB_FLOW_DATA_LAB_REHEARSAL.md) · [ADR-0015](docs/ADR/ADR-0015-rtb-flow-data-lab-split.md) · [Plan maestro V3](docs/RTB_FLOW_LLM_GENERATOR_PLAN_MAESTRO_CONSOLIDADO_V3.md) · [acciones](docs/GENERATOR_CANDIDATE_ACTIONS.md) · [comparación](docs/GENERATOR_COMPARISON.md) · [recuperación Replay](docs/GENERATOR_REPLAY_RECOVERY.md) · [evaluaciones](docs/generator_evals/).
 
 **Motor Nautilus (canónico) — leer ANTES de tocar backtest/live:**
 
