@@ -141,7 +141,7 @@ def test_status(lab, monkeypatch, capsys):
     monkeypatch.setattr(lab, 'healthy', lambda: True)
     lab.status()
     out = capsys.readouterr().out
-    assert all(part in out for part in ('42', 'True', '3'))
+    assert all(part in out for part in ('PID 42', 'Responde', 'Reinicios:    3'))
 
 
 def test_stop_during_restart_delay_wins(lab, monkeypatch):
@@ -309,7 +309,102 @@ def test_status_does_not_probe_stale_identity(lab, monkeypatch, capsys):
     monkeypatch.setattr(lab, 'process_command', lambda pid: 'python -m backend.lab_app')
     monkeypatch.setattr(lab, 'healthy', lambda: pytest.fail('stale identity probed'))
     lab.status()
-    assert 'alive: False' in capsys.readouterr().out
+    assert '🔴 Detenido' in capsys.readouterr().out
+
+
+def test_recorded_environment_allowlist(lab, monkeypatch):
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('SECRET_TOKEN', 'secret')
+    monkeypatch.setattr(lab, 'launch_child', lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        lab.supervise()
+    env = lab.load_state()['environment']
+    assert env['RTB_LAB_GENERATOR'] == '1'
+    assert env['RTB_LAB_RESEARCH_DATA_PORT'] == '12345'
+    assert 'SECRET_TOKEN' not in env
+    assert set(env) <= {'RTB_DB_PATH', 'RTB_LAB_GENERATOR', 'RTB_LAB_AI', 'RTB_LAB_AI_DATA_PORT', 'RTB_LAB_RESEARCH_DATA_PORT', 'RTB_LAB_PORT'}
+
+
+def test_panel_details(lab, monkeypatch, capsys, tmp_path):
+    db = tmp_path / 'db'; db.touch()
+    lab.save_state({'pid': 42, 'started_at': '2026-11-19T11:42:00+00:00', 'restart_count': 2,
+                    'environment': {'RTB_DB_PATH': str(db), 'RTB_LAB_GENERATOR': '1', 'RTB_LAB_AI': '1'}})
+    monkeypatch.setattr(lab, 'verified_identity', lambda *args: True)
+    monkeypatch.setattr(lab, 'healthy', lambda: True)
+    lab.status()
+    out = capsys.readouterr().out
+    for text in ('Corriendo (PID 42)', '2026-11-19 11:42 UTC', 'hace', 'Responde en http://127.0.0.1:8001', str(db), 'activo', 'activa', '5173'):
+        assert text in out
+    monkeypatch.setattr(lab, 'healthy', lambda: False)
+    lab.status()
+    assert 'Proceso vivo pero no responde todavía' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('db', ['', 'relative.db', '<invalid>', '/nonexistent/db'])
+def test_status_invalid_db_and_flags(lab, monkeypatch, capsys, db):
+    lab.save_state({'stopped': True, 'environment': {'RTB_DB_PATH': db}})
+    monkeypatch.setattr(lab, 'verified_identity', lambda *args: False)
+    lab.status()
+    out = capsys.readouterr().out
+    for text in ('Detenido', 'detenido a pedido', 'sin RTB_DB_PATH válido', 'RTB_LAB_GENERATOR=1', 'RTB_LAB_AI=1'):
+        assert text in out
+
+
+@pytest.mark.parametrize('daemon', [False, True])
+def test_start_warns(lab, monkeypatch, capsys, daemon):
+    monkeypatch.delenv('RTB_DB_PATH', raising=False)
+    monkeypatch.delenv('RTB_LAB_GENERATOR', raising=False)
+    monkeypatch.delenv('RTB_LAB_AI', raising=False)
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(lab, 'supervise', lambda: None)
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: None)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'] + (['--daemon'] if daemon else []))
+    assert lab.main() == 0
+    out = capsys.readouterr().out
+    assert all(s in out for s in ('⚠️', 'RTB_DB_PATH', 'RTB_LAB_GENERATOR=1', 'RTB_LAB_AI=1'))
+
+
+@pytest.mark.parametrize('db', ['', 'relative.db', '<invalid>', '/nonexistent/db'])
+def test_start_invalid_db_warning(lab, monkeypatch, capsys, db):
+    monkeypatch.setenv('RTB_DB_PATH', db)
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(lab, 'supervise', lambda: None)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 0
+    assert 'sin RTB_DB_PATH válido' in capsys.readouterr().out
+
+
+def test_start_valid_environment_no_warnings(lab, monkeypatch, capsys, tmp_path):
+    db = tmp_path / 'db'; db.touch()
+    monkeypatch.setenv('RTB_DB_PATH', str(db))
+    monkeypatch.setenv('RTB_LAB_GENERATOR', '1')
+    monkeypatch.setenv('RTB_LAB_AI', '1')
+    monkeypatch.setattr(lab, 'acquire_lock', lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(lab, 'supervise', lambda: None)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start'])
+    assert lab.main() == 0
+    assert capsys.readouterr().out == ''
+
+
+@pytest.mark.parametrize('tty,no_wait,success', [(True, False, True), (True, False, False), (False, False, False), (True, True, False)])
+def test_daemon_wait(lab, monkeypatch, capsys, tty, no_wait, success):
+    clock = [0]
+    monkeypatch.setattr(lab.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(lab.time, 'sleep', lambda n: clock.__setitem__(0, clock[0] + n))
+    monkeypatch.setattr(sys.stdout, 'isatty', lambda: tty)
+    monkeypatch.setattr(lab, 'healthy', lambda: success and clock[0] >= 2)
+    monkeypatch.setattr(lab, 'status', lambda: print('PANEL'))
+    monkeypatch.setattr(lab.subprocess, 'Popen', lambda *a, **kw: None)
+    monkeypatch.setattr(sys, 'argv', ['lab_supervisor.py', 'start', '--daemon'] + (['--no-wait'] if no_wait else []))
+    assert lab.main() == 0
+    out = capsys.readouterr().out
+    if tty and not no_wait:
+        if success:
+            assert '✅ Lab arrancó en 2 s' in out and 'PANEL' in out
+        else:
+            assert clock[0] >= 90 and 'status' in out and 'log --lines 100' in out
+    else:
+        assert clock[0] == 0 and 'PANEL' not in out
 
 
 def test_health_cannot_target_data_port(lab, monkeypatch):

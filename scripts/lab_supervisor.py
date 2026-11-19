@@ -270,6 +270,7 @@ def supervise():
     LOGS.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=LOGS / 'lab_supervisor.log', level=logging.INFO)
     state = {'pid': None, 'started_at': None, 'restart_count': 0, 'supervisor_pid': os.getpid(), 'stopped': False, 'session': uuid.uuid4().hex}
+    state['environment'] = {name: os.environ[name] for name in ('RTB_DB_PATH', 'RTB_LAB_GENERATOR', 'RTB_LAB_AI', 'RTB_LAB_AI_DATA_PORT', 'RTB_LAB_RESEARCH_DATA_PORT', 'RTB_LAB_PORT') if name in os.environ}
     state['supervisor_created'] = process_creation_time(state['supervisor_pid'])
     save_state(state)
     history = []
@@ -351,11 +352,74 @@ def stop():
     return 0
 
 
+def valid_db_path(value):
+    try:
+        return bool(value and '<' not in value and '>' not in value
+                    and Path(value).is_absolute() and Path(value).is_file())
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def status():
     state = load_state()
+    env = state.get('environment') or {}
     pid = state.get('pid')
     alive = verified_identity(state, 'pid')
-    print(f"pid: {pid} alive: {alive} health: {healthy() if alive else False} restarts: {state.get('restart_count', 0)}")
+    health = healthy() if alive else False
+    print('═' * 44)
+    print(' RTB-Flow Lab — Estado')
+    print('─' * 44)
+    if alive:
+        detail = f'🟢 Corriendo (PID {pid})'
+        try:
+            started = datetime.fromisoformat(state['started_at'].replace('Z', '+00:00'))
+            if started.tzinfo is None:
+                raise ValueError('missing timezone')
+            started = started.astimezone(timezone.utc)
+            minutes = max(0, int((datetime.now(timezone.utc) - started).total_seconds()) // 60)
+            detail += f" desde {started:%Y-%m-%d %H:%M} UTC (hace {minutes // 60} h {minutes % 60} min)"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+    else:
+        detail = '🔴 Detenido' + (' (detenido a pedido)' if state.get('stopped') else '')
+    print(f' Lab:          {detail}')
+    if health:
+        print(f' Salud:        🟢 Responde en http://127.0.0.1:{lab_port()}')
+    elif alive:
+        print(' Salud:        🟡 Proceso vivo pero no responde todavía')
+    else:
+        print(' Salud:        🔴 No disponible')
+    print(f" Reinicios:    {state.get('restart_count', 0)}")
+    db = env.get('RTB_DB_PATH')
+    print(f' Base de datos: {db}' if valid_db_path(db) else
+          ' Base de datos: ⚠️ sin RTB_DB_PATH válido: Generador, IA y campañas no funcionan')
+    generator = '🟢 activo' if env.get('RTB_LAB_GENERATOR') == '1' else '🔴 apagado (falta RTB_LAB_GENERATOR=1)'
+    ai = '🟢 activa' if env.get('RTB_LAB_AI') == '1' else '🔴 apagado (falta RTB_LAB_AI=1)'
+    print(f' Generador:    {generator}        IA: {ai}')
+    print(' Pantalla Lab: http://127.0.0.1:5173 (se arranca aparte)')
+    print('═' * 44)
+
+
+def warn_launch_environment():
+    if not valid_db_path(os.environ.get('RTB_DB_PATH')):
+        print('⚠️ sin RTB_DB_PATH válido: Generador, IA y campañas no funcionan')
+    for name in ('RTB_LAB_GENERATOR', 'RTB_LAB_AI'):
+        if os.environ.get(name) != '1':
+            print(f'⚠️ apagado: falta {name}=1')
+
+
+def wait_for_health():
+    started = time.monotonic()
+    deadline = started + 90
+    while time.monotonic() < deadline:
+        if healthy():
+            print(f'✅ Lab arrancó en {int(time.monotonic() - started)} s')
+            status()
+            return
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+    print('⚠️ Lab no respondió en 90 s. Consultá status y log --lines 100.')
 
 
 def main():
@@ -363,6 +427,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     start = sub.add_parser('start')
     start.add_argument('--daemon', action='store_true')
+    start.add_argument('--no-wait', action='store_true', help='no esperar la salud del daemon')
     sub.add_parser('stop')
     sub.add_parser('status')
     log = sub.add_parser('log')
@@ -381,6 +446,7 @@ def main():
             if verified_identity(state, field):
                 print(f'Refused: Lab {field} {pid} is already running')
                 return 1
+        warn_launch_environment()
         if args.daemon:
             kwargs = {'cwd': ROOT, 'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
             if WINDOWS:
@@ -388,6 +454,8 @@ def main():
             else:
                 kwargs['start_new_session'] = True
             subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'start'], **kwargs)
+            if sys.stdout.isatty() and not args.no_wait:
+                wait_for_health()
         else:
             lock = acquire_lock()
             if lock is None:
