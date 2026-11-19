@@ -36,6 +36,13 @@ Split the single backend process into RTB-Flow Data (Binance capture, storage, p
 - T14 [S7] Judgment Day (blind dual review) over the whole branch after T10-T13. Pending.
 - T7 [S1,S4,S7,S8] Rehearsal and cutover. Runbook `docs/RTB_FLOW_DATA_LAB_REHEARSAL.md` and synthetic Lab-only restart test `0e1b5c2f`: one WebSocket kept receiving and the real L2 recorder persisted gap-free sequences; passed with base Python and the Windows Nautilus venv; skips by default. No production proxy exists; Data binds `0.0.0.0:8000` and the Windows Private/Public firewall profiles are off, so until an authorized Data restart the whole Data API stays network-reachable; after it, T9 (`3535ff91`) rejects peers outside loopback/Tailscale (bind and firewall unchanged). Vite dev proxy now refuses `/api/data/v1/*` including normalized variants: `0d5f5073`; 12 focused and 1,262 frontend tests passed (one earlier run had a single unidentified failure that did not reproduce in two reruns). Real browser/Binance continuity, Hermes, and cutover pending; cutover requires separate owner authorization.
 
+## Status after T10-T14 (2026-11-18)
+
+- T10 launch commands `86138d4c`; T13 Probability in Lab `bba2e245`; T11 Generator backend in Lab `0009c5b0`; T11b Generator UI `cb2a9c07`; T12 AI in Lab (Data keeps snapshot) `5b976403`.
+- T14 Judgment Day on a5b51f27..5b976403: judges A/B found 4 severe (JD-A-001 per-checkout DB, JD-A-004=JD-B-001 Lab ran Data schema initializer, JD-A-002 duplicate batch workers after restart, JD-A-005 Hermes snapshot needed AI key) + 15 warnings. The jd-fix-agent dispatch was rejected by the runtime format guard (5 attempts), so the formal verdict is **ESCALATED**; findings were fixed through the normal ODD route: `12e0400c`, `5f65096a`, `191d2ed3`, `39e740a6`, `0f3d80f3`. Independent re-verification: all 4 severe verified. Residual (documented): identity write failure at spawn + API restart before the worker's own write leaves that run unguarded.
+- Final checks on `0f3d80f3`: backend 3,796 passed/1 skipped; root 1,062 passed/1 skipped; frontend 1,280 passed (LLMQualityPanel intermittent failure is pre-existing on master); Nautilus campaign/batch-worker 49 passed. Cribado hashed surface: no git content change vs a5b51f27.
+- Operational finding: `_compute_hash_for_backend_nautilus` hashes working-tree bytes, so a checkout with different line endings (this worktree has CRLF, master/Desktop LF; same git blobs) yields a different code_hash (0e6566fcee0db35d vs 671fa38ee0a9f268). Any new checkout used for Data/Lab cutover must keep the same EOL as the cache builder, or the cache is invisible. Pre-existing; not changed.
+
 ## Delivery boundaries
 
 - Architecture and baseline: `dda3e621`.
