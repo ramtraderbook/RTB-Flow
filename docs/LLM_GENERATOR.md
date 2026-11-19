@@ -715,13 +715,13 @@ class LLMProvider(ABC):
 | `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
 **Default de nuevos runs del LLM Generator:** OpenCode Zen / `deepseek-v4.1-flash` (web, API y CLI `auto-run` sin `--resume`). El selector web oculta Anthropic y Claude vía Zen; el catálogo compartido conserva sus IDs para otros consumidores e historial.
-(web y backend). Un proveedor elegido explícitamente conserva su propio modelo por defecto
+Un proveedor elegido explícitamente conserva su propio modelo por defecto
 si no se indica uno. Las configuraciones de runs anteriores no se reescriben; recargá la
 web o aplicá los defaults para un nuevo run. Los
 modelos de OpenAI se pueden usar por dos caminos: por OpenCode Zen (`OPENCODE_ZEN_API_KEY`)
 o directo con `provider: "openai"` (`OPENAI_API_KEY`, `backend/llm/openai_provider.py`).
-Los defaults de cada provider en `catalog.yaml` no cambiaron (los comparte el AI Analysis
-Engine).
+Los defaults de cada provider en `catalog.yaml` también los comparte el AI Analysis
+Engine.
 
 **Tamaño fijo por defecto: 250 USD (2026-11-16).** Antes era 100. El Replay Nautilus
 redondea la cantidad hacia abajo al paso del instrumento (0,001 BTC) y exige el mínimo de
@@ -785,7 +785,7 @@ providers:
   opencode_zen:
     display_name: "OpenCode Zen"
     api_key_env: "OPENCODE_ZEN_API_KEY"
-    default_model: "qwen3.6-plus"
+    default_model: "deepseek-v4.1-flash"
     models:
       - id: "..."
 ```

@@ -979,8 +979,8 @@ class GeneratorStorage:
             iteration_number: Número de iteración (1-based).
             strategy_name:    Nombre extraído del YAML, o label provisional.
             raw_yaml:         YAML crudo tal como lo devolvió el LLM (puede ser None si parse falló).
-            rejection_layer:  Capa que rechazó: 'parse', 'syntactic', 'archetype',
-                              'fire_rate', 'provider', 'cribado_gate'.
+            rejection_layer:  Capa que rechazó, por ejemplo 'config', 'parse', 'syntactic',
+                              'archetype', 'fire_rate', 'provider' o 'cribado_gate'.
             rejection_details: JSON string con shape {layer, summary, payload} o texto plano legacy.
             outcome:          Valor del IterationOutcome (ej: 'FAIL_PARSE', 'FAIL_VALIDATE').
             cost_usd:         Costo estimado de la llamada LLM.

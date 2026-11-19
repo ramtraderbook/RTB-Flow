@@ -2,6 +2,14 @@ import json
 import pytest
 
 from backend.generator.quality_report import build_quality_report, render_quality_markdown
+
+
+def test_config_rejection_is_parsed_but_not_semantically_validated():
+    rows = [{'outcome': 'fail_validate', 'rejection_layer': layer}
+            for layer in ('config', 'archetype', 'fire_rate')]
+    funnel = build_quality_report({}, rows, [])['funnel']
+    assert funnel['parsed'] == 3
+    assert funnel['semantic_ok'] == 1
 from backend.generator.rejection_funnel import build_rejection_funnel
 
 

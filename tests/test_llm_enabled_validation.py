@@ -10,7 +10,9 @@ from test_llm_nautilus_dispatch import _make_iterator
 from backend.generator.llm_designer.models import IterationOutcome
 from backend.llm.base import LLMResponse, LLMUsage
 
-MESSAGE = "La estrategia vino con enabled: false. Devolvé una estrategia habilitada y válida; no un borrador deshabilitado."
+MESSAGE = ("El campo enabled de nivel superior deshabilita la estrategia. Devolvé una estrategia habilitada "
+           "y válida; no un borrador deshabilitado. El campo anidado exit_config.trailing.enabled queda sin cambios, según las instrucciones.")
+ABSENT = object()
 
 
 def _draft(enabled):
@@ -21,14 +23,14 @@ def _draft(enabled):
         'optional_min_required': 0, 'optional_conditions': [],
         'exit_config': {},
     }
-    if enabled is not None:
+    if enabled is not ABSENT:
         draft['enabled'] = enabled
     return draft
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('structured', [False, True])
-@pytest.mark.parametrize('enabled', [False, True, None])
+@pytest.mark.parametrize('enabled', [False, None, 0, '', True, ABSENT], ids=['false', 'null', 'zero', 'empty', 'true', 'absent'])
 async def test_llm_enabled_validation_and_feedback(structured, enabled):
     iterator = _make_iterator(use_nautilus=True)
     iterator._cfg.features = replace(iterator._cfg.features, structured_strategy_draft_v1=structured)
@@ -56,7 +58,12 @@ async def test_llm_enabled_validation_and_feedback(structured, enabled):
          patch.object(iterator, '_detect_fire_rate_antipatterns', return_value=[]), \
          patch('backend.generator.llm_designer.iterator.find_unsupported_nautilus_indicators', return_value=[]):
         result = await iterator._run_iteration(1, None, 'data', 'results')
-        if enabled is False:
+        if structured and enabled is not ABSENT and enabled is not False and not enabled:
+            # The typed schema rejects non-booleans before the config guard.
+            assert result.outcome == IterationOutcome.FAIL_VALIDATE
+            assert iterator._persist_rejected.await_args.kwargs['rejection_layer'] == 'schema'
+            iterator._eval_via_nautilus_subprocess.assert_not_awaited()
+        elif enabled is not ABSENT and not enabled:
             assert result.outcome == IterationOutcome.FAIL_VALIDATE
             assert iterator._persist_rejected.await_args.kwargs['rejection_layer'] == 'config'
             assert result.error_msg == MESSAGE

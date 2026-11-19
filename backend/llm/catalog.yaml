@@ -112,7 +112,7 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
-        notes: "GPT 6.1 Sol via Zen. Default del LLM Generator. Precio <=272K tokens de entrada (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
+        notes: "GPT 6.1 Sol via Zen. El default del LLM Generator es deepseek-v4.1-flash en opencode_zen. Precio <=272K tokens de entrada (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-astra"
         family: "gpt"
         context_window: 1050000
@@ -446,7 +446,7 @@ providers:
         input_price_per_1m: 0.50
         output_price_per_1m: 3.00
         capabilities: ["chat", "json_mode"]
-        notes: "Default model for RTB-Flow Zen. Cheap and capable."
+        notes: "Cheap and capable. The opencode_zen default is deepseek-v4.1-flash."
       - id: "qwen3.5-plus"
         family: "oss"
         context_window: 131072

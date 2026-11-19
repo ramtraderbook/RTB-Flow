@@ -413,16 +413,16 @@ class StrategyIterator:
 
     async def _reject_disabled_strategy(self, yaml_dict: dict, result: IterationResult, iteration: int) -> bool:
         """Rechaza borradores deshabilitados antes de enviarlos a Cribado."""
-        if yaml_dict.get("enabled") is not False:
+        if yaml_dict.get("enabled", True):
             return False
         result.outcome = IterationOutcome.FAIL_VALIDATE
-        result.error_msg = ("La estrategia vino con enabled: false. Devolvé una estrategia habilitada "
-                            "y válida; no un borrador deshabilitado.")
+        result.error_msg = ("El campo enabled de nivel superior deshabilita la estrategia. Devolvé una estrategia habilitada "
+                            "y válida; no un borrador deshabilitado. El campo anidado exit_config.trailing.enabled queda sin cambios, según las instrucciones.")
         result.filter_failures = [result.error_msg]
         await self._persist_iteration(result, iteration)
         await self._persist_rejected(result=result, iteration_number=iteration,
                                      rejection_layer="config", rejection_details=result.error_msg,
-                                     rejection_payload={"enabled": False})
+                                     rejection_payload={"enabled": yaml_dict["enabled"]})
         return True
 
     # ── Control externo ───────────────────────────────────────────────────────
@@ -2848,7 +2848,8 @@ class StrategyIterator:
         Args:
             result:             IterationResult con los datos de la iteración.
             iteration_number:   Número de iteración (1-based).
-            rejection_layer:    'parse' | 'syntactic' | 'archetype' | 'fire_rate' | 'provider' | 'cribado_gate'.
+            rejection_layer:    Capa de rechazo, por ejemplo 'config', 'parse', 'syntactic',
+                                'archetype', 'fire_rate', 'provider' o 'cribado_gate'.
             rejection_details:  Resumen humano del rechazo.
             rejection_payload:  Payload estructurado opcional (RA01 dict, lista de errores, etc.).
         """

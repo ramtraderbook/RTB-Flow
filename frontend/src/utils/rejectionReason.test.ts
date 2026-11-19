@@ -12,6 +12,11 @@ describe('rejectionReason', () => {
       .toBe('Gate Cribado: depth no disponible')
   })
 
+  it('labels config rejections', () => {
+    expect(rejectionReason({ outcome: 'fail_validate', rejection_layer: 'config', rejection_details: { summary: 'deshabilitada' } }))
+      .toBe('Configuración: deshabilitada')
+  })
+
   it('labels typed schema failures', () => {
     expect(rejectionReason({ outcome: 'fail_validate', rejection_layer: 'schema', rejection_details: { summary: 'draft inválido' } }))
       .toBe('Schema tipado: draft inválido')

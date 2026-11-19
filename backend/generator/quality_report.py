@@ -47,7 +47,8 @@ def _parsed(row):
 _AFTER_SEMANTIC = ('pass', 'fail_fitness', 'fail_backtest', 'duplicate', 'skipped')
 # Capas de fail_validate que sólo rechazan después del validador (fire-rate, gate de
 # indicadores de Cribado, crítico). hypothesis_direction_mismatch se emite antes y
-# después del validador, así que no implica éxito semántico.
+# después del validador, así que no implica éxito semántico. config y archetype
+# rechazan antes de éxito semántico y no pertenecen a este conjunto.
 _AFTER_SEMANTIC_LAYERS = ('fire_rate', 'cribado_gate', 'critic')
 _TERMINAL = _AFTER_SEMANTIC + ('fail_parse', 'fail_validate', 'fail_provider')
 

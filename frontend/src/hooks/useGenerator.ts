@@ -136,7 +136,6 @@ export const DEFAULT_CONFIG = {
     // so any lower value can be stricter than it looks.
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
     indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
-    // Default del Generator: API directa OpenAI. Otros providers siguen disponibles.
     // Default del owner (2026-11-18): DeepSeek V4.1 Flash vía OpenCode Zen.
     provider: 'opencode_zen',
     model: 'deepseek-v4.1-flash',
