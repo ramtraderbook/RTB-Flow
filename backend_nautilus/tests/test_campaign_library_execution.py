@@ -251,7 +251,7 @@ def test_failed_smoke_is_technical_and_uses_fresh_directories(inputs, monkeypatc
 
 
 @pytest.mark.parametrize('verdict,next_state,expected', [
-    ('PASS', 'APPROVED_FOR_PAPER', 'STOPPED'),
+    ('PASS', 'APPROVED_FOR_PAPER', 'AWAITING_EVIDENCE'),
     ('FAIL', 'CANDIDATE_REJECTED', 'STOPPED'),
     ('ENGINE_ERROR', 'MINTED', 'BLOCKED'),
 ])
@@ -383,8 +383,60 @@ def test_paper_boundary_never_runs_driver(inputs, monkeypatch):
     with sqlite3.connect(str(inputs['db_path'])) as db:
         db.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER'")
     monkeypatch.setattr(execution, 'CampaignDriver', lambda **kw: pytest.fail('driver called'))
-    assert asyncio.run(execute_library(**inputs))['state'] == 'APPROVED_FOR_PAPER'
+    result = asyncio.run(execute_library(**inputs))
+    assert result['state'] == 'APPROVED_FOR_PAPER'
+    assert result['status'] == 'AWAITING_EVIDENCE' and result['kind'] == 'paper'
     assert not inputs['results_root'].exists()
+
+
+@pytest.mark.parametrize('state,flag', [('APPROVED_FOR_PAPER', False), ('PAPER_PASSED', False),
+                                        ('TESTNET_PASSED', False), ('TESTNET_PASSED', True)])
+def test_postpaper_evidence_only(inputs, tmp_path, monkeypatch, state, flag):
+    import sqlite3
+    from pathlib import Path
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.contracts import Verdict
+    from backend_nautilus.campaign.driver import StageInputs
+    from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
+    data = evidence.__wrapped__(inputs, tmp_path)
+    db, session, _, snapshot, root = data
+    if state == 'APPROVED_FOR_PAPER':
+        record = ingest(data)
+        original = Path(record['snapshot_copy_path']).read_bytes()
+        (session / 'snapshot.json').write_text('{}')
+    elif state == 'PAPER_PASSED':
+        snapshot['mode'] = 'testnet'
+        (session / 'snapshot.json').write_text(json.dumps(snapshot))
+        ingest(data, 'testnet', False)
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE campaign_candidates SET state=?', (state,))
+    inputs['results_root'] = root
+    inputs['stage_inputs'] = StageInputs(testnet_min_sessions=20, testnet_max_age_days=30)
+    inputs['allow_real_approval_evidence'] = flag
+    seen = []
+    class Driver:
+        def __init__(self, *args, **kwargs): pass
+        async def resume(self, **kwargs):
+            seen.append(kwargs['stage_inputs'])
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    monkeypatch.setattr(execution, 'run_preflight', lambda *a, **kw: pytest.fail('preflight'))
+    monkeypatch.setattr(execution.StageRunStore, 'claim', lambda *a, **kw: pytest.fail('producer claim'))
+    monkeypatch.setattr(execution.JobManager, 'spawn', lambda *a, **kw: pytest.fail('spawn'))
+    result = asyncio.run(execute_library(**inputs))
+    if state == 'TESTNET_PASSED' and not flag:
+        assert result['status'] == 'AWAITING_OWNER' and not seen
+    else:
+        assert len(seen) == 1 and result['steps'] == 1
+        if state == 'APPROVED_FOR_PAPER':
+            assert Path(seen[0].paper_session_snapshot_path).read_bytes() == original
+            assert Path(seen[0].paper_session_snapshot_path).is_relative_to(root)
+            assert Path(seen[0].paper_replay_results_dir).is_relative_to(root)
+        elif state == 'PAPER_PASSED':
+            assert seen[0].sessions_root == str(root)
+            assert len(json.loads(Path(seen[0].candidate_evidence_path).read_text())['sessions']) == 1
+            assert (seen[0].testnet_min_sessions, seen[0].testnet_max_age_days) == (20, 30)
 
 
 @pytest.mark.parametrize('death_confirmed', [True, False])

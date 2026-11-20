@@ -22,6 +22,7 @@ from backend_nautilus.approval.contracts import ApprovalError
 from backend_nautilus.campaign.authoring import StaticValidationGate, SemanticVerificationGate
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.driver import CampaignDriver, StageInputs, StageRunBusy
+from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
 from backend_nautilus.campaign.gates.backtest_gates import SmokeGate
 from backend_nautilus.campaign.gates.base import engine_error_result
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, validate_strategy_version
@@ -37,8 +38,8 @@ from backend_nautilus.campaign.preflight import run_preflight
 async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
                           results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
                           cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None,
-                          preflight_providers=None):
-    """Advance at most max_steps, never past the paper-approval boundary.
+                          preflight_providers=None, allow_real_approval_evidence=False):
+    """Advance at most max_steps, evaluating post-paper evidence only.
 
     Time is supplied by the caller; budgets apply per process, not globally.
     """
@@ -161,10 +162,31 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
             while steps < max_steps:
                 row = store.get_candidate_full(candidate_id)
                 state = CampaignState(row['state'])
-                if state in {CampaignState.APPROVED_FOR_PAPER, CampaignState.PAPER_PASSED,
-                             CampaignState.TESTNET_PASSED, CampaignState.APPROVED_FOR_REAL,
-                             CampaignState.CANDIDATE_REJECTED}:
+                if state in {CampaignState.APPROVED_FOR_REAL, CampaignState.CANDIDATE_REJECTED}:
                     return {'status': 'STOPPED', 'state': state.value, 'steps': steps}
+                if state == CampaignState.TESTNET_PASSED and not allow_real_approval_evidence:
+                    return {'status': 'AWAITING_OWNER', 'state': state.value, 'steps': steps,
+                            'next_action': 'review evidence; rerun with --allow-real-approval-evidence to record APPROVED_FOR_REAL evidence (never arms mainnet)'}
+                stage_for_gate = stage_inputs
+                if state in {CampaignState.APPROVED_FOR_PAPER, CampaignState.PAPER_PASSED}:
+                    evidence = EvidenceIngestStore(db_path)
+                    kind = 'paper' if state == CampaignState.APPROVED_FOR_PAPER else 'testnet'
+                    if kind == 'testnet':
+                        missing = [flag for flag, value in (('--testnet-min-sessions', stage_inputs.testnet_min_sessions),
+                                   ('--testnet-max-age-days', stage_inputs.testnet_max_age_days)) if value is None]
+                        if missing:
+                            raise ValueError('required to evaluate testnet gate: ' + ', '.join(missing))
+                    records = evidence.records(campaign_id, candidate_id, kind)
+                    if not records:
+                        return {'status': 'AWAITING_EVIDENCE', 'kind': kind, 'state': state.value,
+                                'steps': steps, 'next_action': f'run_campaign.py ingest-evidence --kind {kind} ...'}
+                    if kind == 'paper':
+                        record = max(records, key=lambda row: (row['ingested_at_ms'], row['evidence_id']))
+                        stage_for_gate = replace(stage_inputs, paper_session_snapshot_path=record['snapshot_copy_path'],
+                                                 paper_replay_results_dir=record['replay_copy_dir'])
+                    else:
+                        path, root = evidence.testnet_evidence_file(campaign_id, candidate_id, results_root)
+                        stage_for_gate = replace(stage_inputs, candidate_evidence_path=path, sessions_root=root)
                 if steps:
                     timestamp = now_ms()
                     if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
@@ -245,7 +267,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         defer_job_cleanup=True)
                     try:
                         outcome = await driver.resume(now_ms=timestamp, actor=actor,
-                            stage_inputs=stage_inputs)
+                            stage_inputs=stage_for_gate)
                     except StateChanged:
                         return {'status': 'BUSY', 'reason': 'state_changed'}
                     except StageRunBusy as exc:

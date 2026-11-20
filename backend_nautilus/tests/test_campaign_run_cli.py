@@ -87,7 +87,8 @@ def test_run_forwards_explicit_inputs_and_preserves_outcome(inputs, tmp_path, mo
     assert seen == dict(db_path=str(inputs['db_path']), config_id=inputs['config_id'], campaign_id='c',
         candidate_id='d', staging_root=str(inputs['staging_root']), results_root=str(tmp_path/'job-output'),
         examples_path=str(inputs['examples_path']), smoke_from='2024-01-01', smoke_to='2024-01-01',
-        run_timeout_s=2.0, cleanup_timeout_s=1.0, max_steps=1, actor='cli-test')
+        run_timeout_s=2.0, cleanup_timeout_s=1.0, max_steps=1, actor='cli-test',
+        allow_real_approval_evidence=False)
 
 
 @pytest.mark.parametrize('option,value,error', [

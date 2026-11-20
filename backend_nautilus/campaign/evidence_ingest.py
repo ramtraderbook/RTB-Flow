@@ -1,0 +1,251 @@
+"""Ingest offline session claims; never launches or authenticates a session.
+
+The earliest/latest trade entry timestamps are stored as timing bounds, not
+proof of the actual session start/end. YAML hashes bind bytes, not parameters
+which are absent from those bytes.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import ntpath
+import os
+import re
+import sqlite3
+import stat
+import tempfile
+from pathlib import Path
+
+from backend_nautilus.campaign.gates.live_gates import (
+    _date_str_to_epoch_ms, _entry_time_to_epoch_ms, _LIVE_TRADE_HISTORY_CAP,
+    RESULT_CLASS_VALIDATED,
+)
+from backend_nautilus.campaign.library import get_config_candidate_link
+from backend_nautilus.campaign.store import CampaignStore, _open_db
+
+
+class EvidenceRejected(ValueError):
+    """The supplied evidence cannot be bound to this candidate."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+_DDL = '''CREATE TABLE IF NOT EXISTS campaign_ingested_evidence (
+    evidence_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('paper','testnet')), session_id TEXT NOT NULL,
+    snapshot_sha256 TEXT NOT NULL, snapshot_copy_path TEXT NOT NULL, replay_copy_dir TEXT,
+    session_started_ms INTEGER NOT NULL, session_ended_ms INTEGER NOT NULL, mode TEXT NOT NULL,
+    ingested_at_ms INTEGER NOT NULL, UNIQUE(campaign_id,candidate_id,kind,session_id))'''
+
+
+def _safe_path(value, *, tree=False):
+    text = os.fspath(value)
+    drive, tail = ntpath.splitdrive(text)
+    parts = re.split(r'[\\/]+', tail)
+    if (not text or '\x00' in text or text.startswith(('\\\\', '//'))
+            or (drive and (not re.fullmatch(r'[A-Za-z]:', drive) or not tail.startswith(('\\', '/'))))
+            or any(p in ('.', '..') or re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', p.rstrip(' .'), re.I) for p in parts)):
+        raise EvidenceRejected('invalid path')
+    path = Path(os.path.abspath(text))
+    def check(p):
+        try:
+            info = os.stat(p, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise EvidenceRejected('path contains link or reparse point')
+        return info
+    try:
+        for p in reversed((path, *path.parents)):
+            check(p)
+        pending, count = [path] if tree else [], 0
+        while pending:
+            current = pending.pop()
+            info = check(current)
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                continue
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > 100000:
+                        raise EvidenceRejected('directory too large')
+                    child = Path(entry.path)
+                    info = check(child)
+                    if info is not None and stat.S_ISDIR(info.st_mode):
+                        pending.append(child)
+    except OSError as exc:
+        raise EvidenceRejected('path cannot be safely inspected') from exc
+    return path
+
+
+def _json_file(path, expected):
+    try:
+        raw = path.read_bytes()
+        value = json.loads(raw)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise EvidenceRejected('invalid evidence JSON') from exc
+    if not isinstance(value, expected):
+        raise EvidenceRejected('invalid evidence JSON')
+    return raw, value
+
+
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _publish(root, digest, name, raw):
+    directory = root / '.campaign_evidence' / digest
+    _safe_path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    _safe_path(directory)
+    dest = directory / name
+    _safe_path(dest)
+    if dest.exists():
+        if dest.read_bytes() != raw:
+            raise EvidenceRejected('content-addressed artifact conflict')
+        return dest
+    # Atomic no-replace publication: a hard link wins only if dest is absent.
+    with tempfile.NamedTemporaryFile(dir=directory, delete=True) as temp:
+        temp.write(raw)
+        temp.flush()
+        os.fsync(temp.fileno())
+        try:
+            os.link(temp.name, dest)
+        except FileExistsError:
+            if dest.read_bytes() != raw:
+                raise EvidenceRejected('content-addressed artifact conflict')
+    return dest
+
+
+class EvidenceIngestStore:
+    def __init__(self, db_path):
+        self.db_path = str(db_path)
+
+    def records(self, campaign_id, candidate_id, kind=None):
+        conn = _open_db(self.db_path, read_only=True)
+        try:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_ingested_evidence'").fetchone():
+                return []
+            sql = 'SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=?'
+            args = [campaign_id, candidate_id]
+            if kind is not None:
+                if kind not in ('paper', 'testnet'):
+                    raise EvidenceRejected('invalid kind')
+                sql += ' AND kind=?'
+                args.append(kind)
+            return [dict(row) for row in conn.execute(sql + ' ORDER BY evidence_id', args)]
+        finally:
+            conn.close()
+
+    def ingest(self, kind, campaign_id, candidate_id, session_dir, now_ms, replay_dir=None, *, evidence_root):
+        if kind not in ('paper', 'testnet'):
+            raise EvidenceRejected('invalid kind')
+        session = _safe_path(session_dir, tree=True)
+        root = _safe_path(evidence_root)
+        if not session.is_dir():
+            raise EvidenceRejected('session directory missing')
+        _safe_path(session / 'snapshot.json')
+        raw, snapshot = _json_file(session / 'snapshot.json', dict)
+        if snapshot.get('status') != 'offline' or snapshot.get('mode') != kind:
+            raise EvidenceRejected('session is not offline in requested mode')
+        if kind == 'testnet':
+            gate = snapshot.get('gate_status')
+            if not isinstance(gate, dict) or gate.get('enabled') is not True or gate.get('dry_run') is not False:
+                raise EvidenceRejected('testnet execution not enabled')
+        session_id = snapshot.get('session_id')
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise EvidenceRejected('session identity missing')
+        trades = snapshot.get('trade_history')
+        if not isinstance(trades, list) or len(trades) >= _LIVE_TRADE_HISTORY_CAP:
+            raise EvidenceRejected('trade history incomplete')
+        if not trades:
+            raise EvidenceRejected('no trades to bind timing')
+        if kind == 'testnet' and not any(isinstance(trade, dict) and trade.get('status') == 'CLOSED' for trade in trades):
+            raise EvidenceRejected('testnet requires a closed trade')
+        entries = []
+        for trade in trades:
+            entry = _entry_time_to_epoch_ms(trade.get('entry_time')) if isinstance(trade, dict) else None
+            if entry is None:
+                raise EvidenceRejected('invalid trade timestamp')
+            entries.append(entry)
+        if kind == 'paper' and replay_dir is None:
+            raise EvidenceRejected('paper replay required')
+        with CampaignStore(self.db_path, read_only=True) as store, store.read_snapshot():
+            candidate = store.get_candidate_full(candidate_id)
+            if not candidate or candidate['campaign_id'] != campaign_id or not candidate['yaml_sha256']:
+                raise EvidenceRejected('candidate identity mismatch')
+            rows = store._conn.execute(
+                'SELECT config_id FROM campaign_strategy_links WHERE campaign_id=? AND candidate_id=?', (campaign_id, candidate_id)).fetchall()
+            if len(rows) != 1:
+                raise EvidenceRejected('candidate strategy binding unavailable')
+            config_id = rows[0]['config_id']
+            link = get_config_candidate_link(store, config_id, candidate_id)
+            if not link or link['status'] != 'YAML_HASH_MATCH':
+                raise EvidenceRejected('candidate strategy binding unavailable')
+            strategy = 'campaign_' + _digest(json.dumps([config_id, campaign_id, candidate_id], ensure_ascii=True).encode('utf-8'))
+            identity = {'campaign_id': campaign_id, 'candidate_id': candidate_id, 'strategy': strategy,
+                        'strategy_yaml_sha256': candidate['yaml_sha256']}
+            if any(snapshot.get(k) != v for k, v in identity.items()):
+                raise EvidenceRejected('snapshot identity mismatch')
+            transition = store._conn.execute("SELECT MAX(ts_ms) FROM campaign_transitions WHERE campaign_id=? AND candidate_id=? AND to_state='APPROVED_FOR_PAPER'", (campaign_id, candidate_id)).fetchone()[0]
+            if transition is None or any(entry < transition for entry in entries):
+                raise EvidenceRejected('trade precedes paper approval')
+        metrics_raw = trades_raw = None
+        if kind == 'paper':
+            replay = _safe_path(replay_dir, tree=True)
+            metrics_raw, metrics = _json_file(replay / 'metrics.json', dict)
+            trades_raw, _ = _json_file(replay / 'trades.json', list)
+            if metrics.get('result_class') != RESULT_CLASS_VALIDATED or metrics.get('strategy_yaml_sha256') != identity['strategy_yaml_sha256'] or metrics.get('strategy') != strategy:
+                raise EvidenceRejected('replay identity or result class invalid')
+            start = _date_str_to_epoch_ms(metrics.get('date_from'))
+            end = _date_str_to_epoch_ms(metrics.get('date_to'))
+            if start is None or end is None or start > end or any(not start <= entry < end + 86400000 for entry in entries):
+                raise EvidenceRejected('replay window mismatch')
+        digest = _digest(raw)
+        conn = _open_db(self.db_path, create=False)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(_DDL)
+            existing = conn.execute('SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=? AND kind=? AND session_id=?', (campaign_id, candidate_id, kind, session_id)).fetchone()
+            if existing:
+                if existing['snapshot_sha256'] != digest:
+                    raise EvidenceRejected('session identity already ingested with different bytes')
+                conn.execute('COMMIT')
+                return dict(existing)
+            snapshot_path = _publish(root, digest, 'snapshot.json', raw)
+            replay_path = None
+            if metrics_raw is not None:
+                replay_digest = _digest(metrics_raw + b'\0' + trades_raw)
+                replay_path = _publish(root, replay_digest, 'metrics.json', metrics_raw).parent
+                _publish(root, replay_digest, 'trades.json', trades_raw)
+            evidence_id = _digest(json.dumps([campaign_id, candidate_id, kind, session_id], ensure_ascii=True).encode())
+            conn.execute('INSERT INTO campaign_ingested_evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (evidence_id, campaign_id, candidate_id, kind, session_id, digest, str(snapshot_path), str(replay_path) if replay_path else None, min(entries), max(entries), kind, now_ms))
+            result = dict(conn.execute('SELECT * FROM campaign_ingested_evidence WHERE evidence_id=?', (evidence_id,)).fetchone())
+            conn.execute('COMMIT')
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+
+    def testnet_evidence_file(self, campaign_id, candidate_id, evidence_root):
+        root = _safe_path(evidence_root)
+        refs = []
+        for row in self.records(campaign_id, candidate_id, 'testnet'):
+            path = _safe_path(row['snapshot_copy_path'])
+            try:
+                relative = path.relative_to(root)
+                raw, snapshot = _json_file(path, dict)
+            except ValueError as exc:
+                raise EvidenceRejected('snapshot outside evidence root') from exc
+            if _digest(raw) != row['snapshot_sha256'] or snapshot.get('session_id') != row['session_id'] or snapshot.get('campaign_id') != campaign_id or snapshot.get('candidate_id') != candidate_id:
+                raise EvidenceRejected('stored snapshot mismatch')
+            refs.append({'campaign_id': campaign_id, 'candidate_id': candidate_id,
+                         'strategy': snapshot.get('strategy'), 'strategy_yaml_sha256': snapshot.get('strategy_yaml_sha256'),
+                         'session_id': row['session_id'], 'snapshot_path': relative.as_posix(), 'snapshot_sha256': row['snapshot_sha256']})
+        raw = json.dumps({'sessions': refs}, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        return str(_publish(root, _digest(raw), 'testnet_evidence.json', raw)), str(root)

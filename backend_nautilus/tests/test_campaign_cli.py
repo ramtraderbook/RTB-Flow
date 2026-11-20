@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 import sys
 import subprocess
 from pathlib import Path
@@ -12,6 +13,90 @@ from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.tests.test_campaign_driver import _FakeJobManager, _make_driver, _make_store, _seed_campaign, _seed_candidate_at, _NOW_MS
 from backend_nautilus.tests.test_campaign_driver_stage_runs import Probe
 from backend_nautilus.tests.test_campaign_library_execution import inputs
+from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest, count
+
+
+def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
+    from scripts import run_campaign
+    db, session, replay, snapshot, root = evidence
+    common = ['--db', str(db), '--campaign-id', 'c', '--candidate-id', 'd']
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'ingest-evidence', *common, '--kind', 'paper', '--session-dir', str(session), '--replay-dir', str(replay), '--evidence-root', str(root), '--ts-ms', '1704067400000'])
+    assert run_campaign.main() == 0
+    out = capsys.readouterr()
+    assert out.err == '' and json.loads(out.out)['session_id'] == 's1'
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'evidence', 'list', *common, '--kind', 'paper'])
+    assert run_campaign.main() == 0
+    out = capsys.readouterr()
+    assert out.err == '' and len(json.loads(out.out)) == 1
+    snapshot['candidate_id'] = 'wrong'
+    (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'ingest-evidence', *common, '--kind', 'paper', '--session-dir', str(session), '--replay-dir', str(replay), '--evidence-root', str(root)])
+    assert run_campaign.main() == 2
+    out = capsys.readouterr()
+    assert out.out == '' and out.err == 'snapshot identity mismatch\n' and count(db) == 1
+
+
+def test_run_uses_ingested_paper_and_refuses_external(evidence, monkeypatch, capsys):
+    from backend_nautilus.approval import library_execution as driver
+    from scripts import run_campaign
+    db, _, _, _, root = evidence
+    row = ingest(evidence)
+    seen = []
+    class FakeDriver:
+        def __init__(self, *args, **kwargs): pass
+        async def resume(self, *, now_ms, actor, stage_inputs):
+            from types import SimpleNamespace
+            from backend_nautilus.campaign.contracts import Verdict
+            seen.append(stage_inputs)
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(driver, 'CampaignDriver', FakeDriver)
+    with sqlite3.connect(db) as conn:
+        config = conn.execute('SELECT config_id FROM campaign_strategy_links').fetchone()[0]
+    args = ['run_campaign.py', 'run', '--db', str(db), '--config-id', config, '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', str(root), '--results-root', str(root), '--examples', str(db.parent / 'examples.json'), '--smoke-from', '2024-01-01', '--smoke-to', '2024-01-01', '--actor', 'test', '--ts-ms', '1704067400000', '--run-timeout-s', '1', '--cleanup-timeout-s', '1', '--max-steps', '1']
+    monkeypatch.setattr(sys, 'argv', args)
+    assert run_campaign.main() == 0
+    assert capsys.readouterr().err == ''
+    assert seen[0].paper_session_snapshot_path == row['snapshot_copy_path']
+    assert seen[0].paper_replay_results_dir == row['replay_copy_dir']
+    monkeypatch.setattr(sys, 'argv', args + ['--paper-session-snapshot-path', 'external'])
+    with pytest.raises(SystemExit) as exc:
+        run_campaign.main()
+    output = capsys.readouterr()
+    assert exc.value.code == 2 and output.out == '' and 'unrecognized arguments' in output.err
+
+
+def test_run_uses_ingested_testnet_and_explicit_policy(evidence, monkeypatch, capsys):
+    from backend_nautilus.approval import library_execution as driver
+    from scripts import run_campaign
+    db, session, _, snapshot, root = evidence
+    snapshot['mode'] = 'testnet'
+    (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    ingest(evidence, 'testnet', False)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE campaign_candidates SET state='PAPER_PASSED'")
+        config = conn.execute('SELECT config_id FROM campaign_strategy_links').fetchone()[0]
+    seen = []
+    class FakeDriver:
+        def __init__(self, *args, **kwargs): pass
+        async def resume(self, *, now_ms, actor, stage_inputs):
+            from types import SimpleNamespace
+            from backend_nautilus.campaign.contracts import Verdict
+            seen.append(stage_inputs)
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(driver, 'CampaignDriver', FakeDriver)
+    args = ['run_campaign.py', 'run', '--db', str(db), '--config-id', config, '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', str(root), '--results-root', str(root), '--examples', str(db.parent / 'examples.json'), '--smoke-from', '2024-01-01', '--smoke-to', '2024-01-01', '--actor', 'test', '--ts-ms', '1704067400000', '--run-timeout-s', '1', '--cleanup-timeout-s', '1', '--max-steps', '1', '--testnet-min-sessions', '20', '--testnet-max-age-days', '30']
+    monkeypatch.setattr(sys, 'argv', args)
+    assert run_campaign.main() == 0
+    assert capsys.readouterr().err == ''
+    stage = seen[0]
+    assert stage.testnet_min_sessions == 20 and stage.testnet_max_age_days == 30
+    assert len(json.loads(Path(stage.candidate_evidence_path).read_text())['sessions']) == 1
+    assert stage.sessions_root == str(root)
+    monkeypatch.setattr(sys, 'argv', args + ['--candidate-evidence-path', 'external'])
+    with pytest.raises(SystemExit) as exc:
+        run_campaign.main()
+    out = capsys.readouterr()
+    assert exc.value.code == 2 and out.out == '' and 'unrecognized arguments' in out.err
 
 
 def test_funnel_cli_commands(tmp_path, monkeypatch, capsys):

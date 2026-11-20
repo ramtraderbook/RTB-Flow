@@ -1,0 +1,138 @@
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from backend_nautilus.tests.test_campaign_library_execution import inputs
+
+
+@pytest.fixture
+def evidence(inputs, tmp_path):
+    from backend_nautilus.campaign.library import get_strategy_config
+    from backend_nautilus.campaign.store import CampaignStore
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        digest = get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as conn:
+        conn.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER', yaml_sha256=? WHERE candidate_id='d'", (digest,))
+        conn.execute("INSERT INTO campaign_transitions(campaign_id,candidate_id,from_state,to_state,ts_ms,actor) VALUES ('c','d','OOS_PASSED','APPROVED_FOR_PAPER',1000,'test')")
+    strategy = 'campaign_' + hashlib.sha256(json.dumps([inputs['config_id'], 'c', 'd'], ensure_ascii=True).encode()).hexdigest()
+    session = tmp_path / 'session'
+    session.mkdir()
+    snapshot = {'status': 'offline', 'mode': 'paper', 'session_id': 's1', 'campaign_id': 'c', 'candidate_id': 'd', 'strategy': strategy, 'strategy_yaml_sha256': digest, 'heartbeat_ts': 1704067300000, 'gate_status': {'enabled': True, 'dry_run': False}, 'trade_history': [{'entry_time': 1704067200000, 'status': 'CLOSED', 'direction': 'LONG', 'exit_reason': 'stop_loss'}]}
+    (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    replay = tmp_path / 'replay'
+    replay.mkdir()
+    (replay / 'metrics.json').write_text(json.dumps({'strategy': strategy, 'strategy_yaml_sha256': digest, 'result_class': 'VALIDATED', 'date_from': '2024-01-01', 'date_to': '2024-01-01'}), encoding='utf-8')
+    (replay / 'trades.json').write_text('[]', encoding='utf-8')
+    return inputs['db_path'], session, replay, snapshot, tmp_path / 'evidence'
+
+
+def ingest(evidence, kind='paper', replay=True):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    db, session, replay_dir, _, root = evidence
+    return EvidenceIngestStore(str(db)).ingest(kind, 'c', 'd', session, 1704067400000, replay_dir=replay_dir if replay else None, evidence_root=root)
+
+
+def count(db):
+    with sqlite3.connect(db) as conn:
+        exists = conn.execute("SELECT count(*) FROM sqlite_master WHERE name='campaign_ingested_evidence'").fetchone()[0]
+        return conn.execute('SELECT count(*) FROM campaign_ingested_evidence').fetchone()[0] if exists else 0
+
+
+def test_ingest_rejects_missing_session_without_mutating_database(tmp_path):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    db = tmp_path / 'campaign.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE marker (value INTEGER)')
+        conn.execute('INSERT INTO marker VALUES (1)')
+    before = db.read_bytes()
+    with pytest.raises(EvidenceRejected):
+        EvidenceIngestStore(str(db)).ingest('paper', 'campaign', 'candidate', tmp_path / 'missing', 100, evidence_root=tmp_path)
+    assert db.read_bytes() == before
+
+
+def test_paper_ok_and_idempotent(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    first = ingest(evidence)
+    assert ingest(evidence) == first
+    rows = EvidenceIngestStore(str(evidence[0])).records('c', 'd', 'paper')
+    assert len(rows) == 1 and rows[0]['session_id'] == 's1'
+    assert Path(rows[0]['snapshot_copy_path']).read_bytes() == (evidence[1] / 'snapshot.json').read_bytes()
+    assert (Path(rows[0]['replay_copy_dir']) / 'metrics.json').is_file()
+
+
+def test_testnet_ok_and_evidence_file(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    db, session, _, snapshot, root = evidence
+    snapshot['mode'] = 'testnet'
+    (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    ingest(evidence, 'testnet', False)
+    store = EvidenceIngestStore(str(db))
+    path, sessions_root = store.testnet_evidence_file('c', 'd', root)
+    refs = json.loads(Path(path).read_text(encoding='utf-8'))['sessions']
+    assert len(refs) == 1 and refs[0]['session_id'] == 's1'
+    assert refs[0]['campaign_id'] == 'c' and refs[0]['candidate_id'] == 'd'
+    raw = (Path(sessions_root) / refs[0]['snapshot_path']).read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == refs[0]['snapshot_sha256']
+    assert json.loads(raw) == snapshot
+
+
+@pytest.mark.parametrize('case', ['wrong_sha', 'wrong_candidate', 'before', 'zero', 'online', 'dry_run', 'no_replay', 'not_validated', 'symlink'])
+def test_refusals_leave_records_unchanged(evidence, case):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    db, session, replay, snapshot, _ = evidence
+    kind = 'paper'
+    if case == 'wrong_sha': snapshot['strategy_yaml_sha256'] = 'wrong'
+    if case == 'wrong_candidate': snapshot['candidate_id'] = 'other'
+    if case == 'before': snapshot['trade_history'][0]['entry_time'] = 999
+    if case == 'zero': snapshot['trade_history'] = []
+    if case == 'online': snapshot['status'] = 'running'
+    if case == 'dry_run':
+        kind = 'testnet'
+        snapshot['mode'] = 'testnet'
+        snapshot['gate_status']['dry_run'] = True
+    (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    if case == 'not_validated':
+        metrics = json.loads((replay / 'metrics.json').read_text())
+        metrics['result_class'] = 'COMPAT'
+        (replay / 'metrics.json').write_text(json.dumps(metrics))
+    if case == 'symlink':
+        (session / 'snapshot.json').rename(session / 'original.json')
+        try:
+            (session / 'snapshot.json').symlink_to(session / 'original.json')
+        except OSError:
+            pytest.skip('symlinks unavailable')
+    before = count(db)
+    with pytest.raises(EvidenceRejected) as error:
+        ingest(evidence, kind, case != 'no_replay')
+    if case == 'zero': assert str(error.value) == 'no trades to bind timing'
+    assert count(db) == before
+
+
+@pytest.mark.parametrize('change', ['no_closed', 'disabled'])
+def test_testnet_requires_closed_trade_and_enabled_execution(evidence, change):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    db, session, _, snapshot, _ = evidence
+    snapshot['mode'] = 'testnet'
+    if change == 'no_closed':
+        snapshot['trade_history'][0]['status'] = 'OPEN'
+    else:
+        snapshot['gate_status']['enabled'] = False
+    (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    before = count(db)
+    with pytest.raises(EvidenceRejected):
+        ingest(evidence, 'testnet', False)
+    assert count(db) == before
+
+
+def test_duplicate_different_bytes_rejected(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    ingest(evidence)
+    snapshot = evidence[3]
+    snapshot['heartbeat_ts'] += 1
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    with pytest.raises(EvidenceRejected):
+        ingest(evidence)
+    assert count(evidence[0]) == 1

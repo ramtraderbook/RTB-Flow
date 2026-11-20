@@ -80,6 +80,13 @@ def _positive_int(value):
     return number
 
 
+def _nonnegative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError('must be a nonnegative integer')
+    return number
+
+
 def _probability(value):
     number = float(value)
     if not 0 <= number <= 1:
@@ -98,6 +105,8 @@ def run_candidate(args):
         return None if value is None else str(Path(value).resolve())
 
     stage = StageInputs(
+        testnet_min_sessions=args.testnet_min_sessions,
+        testnet_max_age_days=args.testnet_max_age_days,
         cribado_results_dir=absolute(args.cribado_results_dir),
         replay_results_dir=absolute(args.replay_results_dir),
         oos_results_dir=absolute(args.oos_results_dir),
@@ -113,7 +122,8 @@ def run_candidate(args):
         results_root=absolute(args.results_root), examples_path=absolute(args.examples),
         smoke_from=args.smoke_from, smoke_to=args.smoke_to, run_timeout_s=args.run_timeout_s,
         cleanup_timeout_s=args.cleanup_timeout_s, max_steps=args.max_steps,
-        now_ms=lambda: args.ts_ms, actor=args.actor, stage_inputs=stage))
+        now_ms=lambda: args.ts_ms, actor=args.actor, stage_inputs=stage,
+        allow_real_approval_evidence=args.allow_real_approval_evidence))
 
 
 def main():
@@ -145,8 +155,8 @@ def main():
     approval.add_argument('--ts-ms', type=int, required=True)
     run = commands.add_parser('run', description=(
         'Start or resume a linked candidate from persisted state; no implicit parameter approval. '
-        'Stops at checkpoints, failures or APPROVED_FOR_PAPER; never executes paper/testnet/real. '
-        'Exit 3 means a stage run is BUSY. Exit 4 means preflight blocked.'))
+        'Exit 3 means a stage run is BUSY. Exit 4 means preflight blocked. '
+        'Stops at checkpoints or failures; evaluates ingested evidence only after paper approval. Never executes paper/testnet/real.'))
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'staging-root',
                    'results-root', 'examples', 'smoke-from', 'smoke-to', 'actor'):
         run.add_argument('--' + option, required=True)
@@ -159,6 +169,10 @@ def main():
         run.add_argument('--' + option, help='Existing stage evidence path; supplying it does not generate a fresh run.')
     run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Research trial count override (minimum 2 and current ledger count); omitted uses the ledger with a floor of 2.')
     run.add_argument('--dsr-min', type=_probability, help='Explicit DSR probability floor [0,1]; no financial default.')
+    policy_help = 'required to evaluate the testnet gate; project policy suggests 20 / 30 (MAINNET_MIN_TESTNET_SESSIONS / MAINNET_EVIDENCE_MAX_AGE_DAYS)'
+    run.add_argument('--testnet-min-sessions', type=_positive_int, help=policy_help)
+    run.add_argument('--testnet-max-age-days', type=_nonnegative_int, help=policy_help)
+    run.add_argument('--allow-real-approval-evidence', action='store_true', help='records APPROVED_FOR_REAL evidence only; never arms mainnet')
     preflight = commands.add_parser('preflight', description='Read-only readiness report. Exit 0 if ready, 4 if blocked; OOS coverage is deferred.')
     for option in ('db', 'campaign-id', 'candidate-id'):
         preflight.add_argument('--' + option, required=True)
@@ -174,6 +188,19 @@ def main():
         elif name == 'discard':
             sub.add_argument('--candidate-id', required=True)
             sub.add_argument('--reason', required=True)
+    ingest = commands.add_parser('ingest-evidence', description='Copy offline paper or testnet evidence; never launch a session.')
+    for option in ('db', 'campaign-id', 'candidate-id', 'session-dir'):
+        ingest.add_argument('--' + option, required=True)
+    ingest.add_argument('--kind', choices=('paper', 'testnet'), required=True)
+    ingest.add_argument('--replay-dir')
+    ingest.add_argument('--evidence-root', default=str(Path(__file__).resolve().parents[1] / 'results'))
+    ingest.add_argument('--ts-ms', type=int)
+    evidence = commands.add_parser('evidence', description='Inspect ingested evidence.')
+    evidence_commands = evidence.add_subparsers(dest='evidence_command', required=True)
+    listing = evidence_commands.add_parser('list', description='List ingested evidence.')
+    for option in ('db', 'campaign-id', 'candidate-id'):
+        listing.add_argument('--' + option, required=True)
+    listing.add_argument('--kind', choices=('paper', 'testnet'))
     jobs = commands.add_parser('jobs', description='List durable stage runs.')
     jobs.add_argument('--db', required=True)
     jobs.add_argument('--candidate-id')
@@ -183,7 +210,18 @@ def main():
     release.add_argument('--confirm-no-child', action='store_true', required=True)
     args = parser.parse_args()
     try:
-        if args.command == 'funnel':
+        if args.command in ('ingest-evidence', 'evidence'):
+            if not Path(args.db).is_file():
+                raise ValueError('campaign database not found')
+            from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+            store = EvidenceIngestStore(args.db)
+            if args.command == 'ingest-evidence':
+                result = store.ingest(args.kind, args.campaign_id, args.candidate_id,
+                                      args.session_dir, args.ts_ms if args.ts_ms is not None else int(time.time() * 1000),
+                                      replay_dir=args.replay_dir, evidence_root=args.evidence_root)
+            else:
+                result = store.records(args.campaign_id, args.candidate_id, args.kind)
+        elif args.command == 'funnel':
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')
             from backend_nautilus.campaign.funnel import FunnelStore
