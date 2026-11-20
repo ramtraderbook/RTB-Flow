@@ -2,8 +2,7 @@
 
 **Estrategia**: `{strategy_name}`
 **Outcome**: {outcome}
-**Score aproximado de Cribado (no es aprobación)**: {fitness_score:.4f}
-
+{score_line}
 ### Métricas aproximadas de Cribado (salidas al cierre de vela 5m; no rentabilidad demostrada)
 
 {metrics_text}

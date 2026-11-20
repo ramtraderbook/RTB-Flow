@@ -1348,7 +1348,10 @@ class PromptBuilder:
             iteration_number=iteration,
             strategy_name=last.strategy_name or "(sin nombre)",
             outcome=last.outcome.value,
-            fitness_score=last.fitness_score,
+            score_line=(
+                f"**Score aproximado de Cribado (no es aprobación)**: {last.fitness_score:.4f}\n"
+                if last.outcome in (IterationOutcome.PASS, IterationOutcome.FAIL_FITNESS) else ""
+            ),
             metrics_text=metrics_text,
             result_header=result_header,
             result_detail=result_detail,
@@ -1798,7 +1801,11 @@ class PromptBuilder:
         #   2-8/día    → razonable para scalping/intradía
         #   > 8/día    → demasiado frecuente (context continuo + filters laxos)
         metrics = last.backtest_metrics or {}
-        trades_n = int(metrics.get("total_trades", 0))
+        # Screening (Cribado) rows only carry non-financial evidence: use the entry
+        # signal count there; with no count at all, skip the frequency bands instead
+        # of telling the LLM it made 0 trades.
+        raw_count = metrics.get("total_trades", metrics.get("entry_signal_count"))
+        trades_n = int(raw_count) if raw_count is not None else 0
         # Calcular período en días para normalizar (inline para evitar
         # import circular con iterator.py).
         try:
@@ -1808,9 +1815,9 @@ class PromptBuilder:
             period_days = max(1, (d1 - d0).days)
         except Exception:
             period_days = 99  # fallback razonable si fechas vienen raras
-        trades_per_day = trades_n / period_days
+        trades_per_day = trades_n / period_days if raw_count is not None else None
 
-        if trades_per_day < 0.5:
+        if trades_per_day is not None and trades_per_day < 0.5:
             # CLUSTER B — pocos trades/día. Probable trigger raro en required
             # o mono-trigger raro + optional con thresholds restrictivos.
             # Ejemplos concretos de role=filter para que el LLM no tenga que
@@ -1847,7 +1854,7 @@ class PromptBuilder:
                 "    ❌ `volume_5m_regime == 'EXPLOSIVE'` + otro filtro orderflow demasiado selectivo en required → 0 trades (si combinás dos filtros raros, casi nunca coinciden)\n"
                 "    Regla: máximo UNO raro/selectivo en required; el otro en optional."
             )
-        if trades_per_day > 8:
+        if trades_per_day is not None and trades_per_day > 8:
             # CLUSTER A — demasiados trades/día. Probable context continuo en required.
             instructions.append(
                 f"- **🎯 DEMASIADOS TRADES ({trades_n} en {period_days}d ≈ "
@@ -1879,7 +1886,7 @@ class PromptBuilder:
                 "eso es curve fitting. NO triggers raros — caés a 0 trades. "
                 "Target sano: 2-8 trades/día."
             )
-        elif 0.5 <= trades_per_day <= 8:
+        elif trades_per_day is not None and 0.5 <= trades_per_day <= 8:
             instructions.append(
                 f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ "
                 f"{trades_per_day:.1f}/día). El problema es la calidad del setup, "

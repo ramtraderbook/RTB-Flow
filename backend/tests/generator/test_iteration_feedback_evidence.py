@@ -65,3 +65,33 @@ def test_config_rejection_does_not_blame_financial_prefilter():
         text = builder()._build_iterate_user_prompt(2, result)
         assert failure in text
         assert "Descartada por el prefiltro financiero" not in text
+
+
+def _dated_builder():
+    return PromptBuilder(LLMRunConfig(run_id='test', direction='LONG', date_from='2026-07-25', date_to='2026-08-05',
+                                      catalog_snapshot={'allowed_catalog': {'general': []}}), DesignerConfig())
+
+
+def test_score_line_only_when_cribado_evaluated():
+    invalid = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_VALIDATE, error_msg='bad yaml')
+    assert 'Score aproximado de Cribado' not in builder()._build_iterate_user_prompt(2, invalid)
+    rejected = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                               filter_failures=['PF 0.34 < 1.0', 'screening_financial_prefilter(approximate)'])
+    assert 'Score aproximado de Cribado' in builder()._build_iterate_user_prompt(2, rejected)
+
+
+def test_frequency_guidance_uses_screening_entry_signals_not_zero():
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                             filter_failures=['PF 0.34 < 1.0', 'screening_financial_prefilter(approximate)'],
+                             backtest_metrics={'eligible': True, 'eval_clean': True, 'entry_signal_count': 41})
+    text = _dated_builder()._build_iterate_user_prompt(2, result)
+    assert 'POCOS TRADES (0' not in text
+    assert '41 en 11d' in text
+
+
+def test_frequency_guidance_skipped_without_any_count():
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                             filter_failures=['PF 0.34 < 1.0', 'screening_financial_prefilter(approximate)'],
+                             backtest_metrics={'eligible': True})
+    text = _dated_builder()._build_iterate_user_prompt(2, result)
+    assert 'POCOS TRADES' not in text and 'DEMASIADOS TRADES' not in text and 'Frecuencia razonable' not in text
