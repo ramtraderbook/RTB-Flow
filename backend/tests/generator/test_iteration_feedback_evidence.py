@@ -86,7 +86,7 @@ def test_frequency_guidance_uses_screening_entry_signals_not_zero():
                              backtest_metrics={'eligible': True, 'eval_clean': True, 'entry_signal_count': 41})
     text = _dated_builder()._build_iterate_user_prompt(2, result)
     assert 'POCOS TRADES (0' not in text
-    assert '41 en 11d' in text
+    assert '41 en 12d' in text
 
 
 def test_frequency_guidance_skipped_without_any_count():
@@ -95,3 +95,21 @@ def test_frequency_guidance_skipped_without_any_count():
                              backtest_metrics={'eligible': True})
     text = _dated_builder()._build_iterate_user_prompt(2, result)
     assert 'POCOS TRADES' not in text and 'DEMASIADOS TRADES' not in text and 'Frecuencia razonable' not in text
+
+
+def test_screening_frequency_uses_inclusive_window():
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                             filter_failures=["PF 0.34 < 1.0", "screening_financial_prefilter(approximate)"],
+                             backtest_metrics={"entry_signal_count": 89})
+    text = _dated_builder()._build_iterate_user_prompt(2, result)
+    assert "89 en 12d" in text
+    assert "DEMASIADOS TRADES" not in text
+
+
+def test_activity_rejection_does_not_blame_setup_quality():
+    failure = "screening_activity_min_trades(observed=11,required=12,window_days=12)"
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS, filter_failures=[failure],
+                             backtest_metrics={"entry_signal_count": 11})
+    text = _dated_builder()._build_iterate_user_prompt(2, result)
+    assert failure in text
+    assert "El problema es la calidad del setup" not in text

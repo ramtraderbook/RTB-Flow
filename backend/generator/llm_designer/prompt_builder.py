@@ -1813,9 +1813,15 @@ class PromptBuilder:
             d0 = _dt.strptime(self._run.date_from, "%Y-%m-%d")
             d1 = _dt.strptime(self._run.date_to, "%Y-%m-%d")
             period_days = max(1, (d1 - d0).days)
+            if "total_trades" not in metrics:
+                # Cribado entry signals use the activity gate's inclusive window.
+                period_days = (d1 - d0).days + 1
         except Exception:
             period_days = 99  # fallback razonable si fechas vienen raras
         trades_per_day = trades_n / period_days if raw_count is not None else None
+        # A non-financial activity rejection already explains frequency; never
+        # follow it with "the problem is setup quality".
+        activity_reject = any(str(f).startswith("screening_activity") for f in last.filter_failures)
 
         if trades_per_day is not None and trades_per_day < 0.5:
             # CLUSTER B — pocos trades/día. Probable trigger raro en required
@@ -1886,7 +1892,7 @@ class PromptBuilder:
                 "eso es curve fitting. NO triggers raros — caés a 0 trades. "
                 "Target sano: 2-8 trades/día."
             )
-        elif trades_per_day is not None and 0.5 <= trades_per_day <= 8:
+        elif trades_per_day is not None and 0.5 <= trades_per_day <= 8 and not activity_reject:
             instructions.append(
                 f"- ✅ Frecuencia razonable ({trades_n} en {period_days}d ≈ "
                 f"{trades_per_day:.1f}/día). El problema es la calidad del setup, "
