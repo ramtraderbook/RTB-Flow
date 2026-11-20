@@ -1,9 +1,13 @@
 """Deterministic, offline one-at-a-time sensitivity planning and evaluation.
 
 build_oat_plan returns (canonical plan, mapping of point IDs to YAML bytes).
+
+This package must not import strategy loaders (test_robustness_isolation):
+the caller injects `load_strategy(dict) -> comparable` (the CLI passes the
+Nautilus `parse_strategy_dict`), used to refuse neighbours that load
+identical to the baseline.
 """
 import copy
-from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -11,8 +15,6 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 import yaml
-
-from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
 
 class OATError(ValueError):
@@ -31,8 +33,14 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def build_oat_plan(yaml_bytes, parameters, max_points=50):
-    """Return the canonical envelope and point-id to YAML bytes mapping."""
+def build_oat_plan(yaml_bytes, parameters, max_points=50, *, load_strategy):
+    """Return the canonical envelope and point-id to YAML bytes mapping.
+
+    `load_strategy` is required (fail closed): it maps a parsed YAML dict to a
+    comparable representation of the strategy as the Replay loads it.
+    """
+    if not callable(load_strategy):
+        raise OATError('load_strategy callable required')
     try:
         source = yaml.safe_load(yaml_bytes)
     except (yaml.YAMLError, UnicodeError) as exc:
@@ -42,7 +50,7 @@ def build_oat_plan(yaml_bytes, parameters, max_points=50):
     if not isinstance(parameters, dict) or type(max_points) is not int or max_points < 1:
         raise OATError('invalid parameters or max_points')
     points, files = [], {}
-    baseline = asdict(parse_strategy_dict(yaml.safe_load(yaml_bytes)))
+    baseline = load_strategy(yaml.safe_load(yaml_bytes))
 
     def add(name, offset, value, data):
         point_id = f'p{len(points):04d}'
@@ -95,7 +103,7 @@ def build_oat_plan(yaml_bytes, parameters, max_points=50):
                 target = target[key]
             target[keys[-1]] = value
             data = yaml.safe_dump(modified, sort_keys=False, allow_unicode=True).encode('utf-8')
-            if asdict(parse_strategy_dict(yaml.safe_load(data))) == baseline:
+            if load_strategy(yaml.safe_load(data)) == baseline:
                 raise OATError(f'neighbour p{len(points):04d} is identical to baseline after loading: path not read by the strategy loader, value clamped, or step below resolution')
             add(name, offset, value, data)
     plan = dict(version='oat-v1', baseline_sha256=_hash(yaml_bytes), points=points)

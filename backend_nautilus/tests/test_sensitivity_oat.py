@@ -6,7 +6,25 @@ import sys
 import pytest
 import yaml
 
-from backend_nautilus.analysis.sensitivity_oat import build_oat_plan, evaluate_oat, OATError
+from dataclasses import asdict
+
+from backend_nautilus.analysis.sensitivity_oat import build_oat_plan as _build_oat_plan, evaluate_oat, OATError
+from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+
+
+def _load(data):
+    return asdict(parse_strategy_dict(data))
+
+
+def build_oat_plan(yaml_bytes, parameters, max_points=50):
+    return _build_oat_plan(yaml_bytes, parameters, max_points, load_strategy=_load)
+
+
+def test_load_strategy_is_required():
+    with pytest.raises(TypeError):
+        _build_oat_plan(YAML, {'cooldown_seconds': {'step': 1, 'n_steps': 1}})
+    with pytest.raises(OATError):
+        _build_oat_plan(YAML, {'cooldown_seconds': {'step': 1, 'n_steps': 1}}, load_strategy=None)
 
 YAML = b'name: sample\ncooldown_seconds: 10\nmax_daily_trades: 3\nother: [a, b]\n'
 

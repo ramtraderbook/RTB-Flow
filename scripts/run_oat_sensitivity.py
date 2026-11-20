@@ -8,6 +8,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from backend_nautilus.analysis.sensitivity_oat import OATError, build_oat_plan, evaluate_oat
 
 
+def load_strategy(data):
+    """Canonical view of the strategy exactly as the Nautilus Replay loads it."""
+    from dataclasses import asdict
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    return asdict(parse_strategy_dict(data))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -22,7 +29,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == 'plan':
-            plan, files = build_oat_plan(Path(args.yaml).read_bytes(), json.loads(Path(args.params).read_text(encoding='utf-8')))
+            plan, files = build_oat_plan(Path(args.yaml).read_bytes(), json.loads(Path(args.params).read_text(encoding='utf-8')),
+                                         load_strategy=load_strategy)
             out = Path(args.out)
             out.mkdir(parents=True, exist_ok=True)
             for point in plan['points']:
