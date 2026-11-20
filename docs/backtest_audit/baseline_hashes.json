@@ -11,20 +11,34 @@
       "args": [
         "--legacy-bar-exits"
       ],
-      "excluded_volatile_keys": [],
+      "excluded_volatile_keys": [
+        "gate_metadata.command",
+        "gate_metadata.cwd",
+        "gate_metadata.failed_gates",
+        "gate_metadata.gate_status",
+        "gate_metadata.generated_at_utc",
+        "gate_metadata.nautilus_trader_available",
+        "gate_metadata.nautilus_trader_version",
+        "gate_metadata.python_executable",
+        "gate_metadata.python_version",
+        "gate_metadata.returncode",
+        "gate_metadata.untested_gates",
+        "gate_status"
+      ],
       "hashes": {
         "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
-        "metrics_stable": "82c1a49db542ba2c6f06e951de68b6e0010b8b31e5c6e29e3f63ca171fd17b7d",
+        "metrics_stable": "9c248495a8e2ecc33c9de8420545dca3c8b0ed673e29f26daa96d2b0d5f37446",
         "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
       },
       "hashes_second_run": {
         "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
-        "metrics_stable": "82c1a49db542ba2c6f06e951de68b6e0010b8b31e5c6e29e3f63ca171fd17b7d",
+        "metrics_stable": "9c248495a8e2ecc33c9de8420545dca3c8b0ed673e29f26daa96d2b0d5f37446",
         "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
       },
       "nondeterministic_metric_keys": [],
       "output_files": [
         "equity.json",
+        "execution_evidence.json",
         "metrics.json",
         "report.txt",
         "trades.json"
@@ -40,20 +54,34 @@
     },
     "native_bracket_default": {
       "args": [],
-      "excluded_volatile_keys": [],
+      "excluded_volatile_keys": [
+        "gate_metadata.command",
+        "gate_metadata.cwd",
+        "gate_metadata.failed_gates",
+        "gate_metadata.gate_status",
+        "gate_metadata.generated_at_utc",
+        "gate_metadata.nautilus_trader_available",
+        "gate_metadata.nautilus_trader_version",
+        "gate_metadata.python_executable",
+        "gate_metadata.python_version",
+        "gate_metadata.returncode",
+        "gate_metadata.untested_gates",
+        "gate_status"
+      ],
       "hashes": {
         "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
-        "metrics_stable": "d9691c090f20d440c52b606daddfa7c4c190e4891f28fbbdf25bc78d5e5056aa",
+        "metrics_stable": "97b695e0e2d20eea94aea0d85dac77345121eb1ce6462a882c0bfff6eb1ddf42",
         "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
       },
       "hashes_second_run": {
         "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
-        "metrics_stable": "d9691c090f20d440c52b606daddfa7c4c190e4891f28fbbdf25bc78d5e5056aa",
+        "metrics_stable": "97b695e0e2d20eea94aea0d85dac77345121eb1ce6462a882c0bfff6eb1ddf42",
         "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
       },
       "nondeterministic_metric_keys": [],
       "output_files": [
         "equity.json",
+        "execution_evidence.json",
         "metrics.json",
         "report.txt",
         "trades.json"

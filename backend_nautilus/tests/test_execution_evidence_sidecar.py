@@ -43,17 +43,43 @@ def test_fill_latency_and_compat():
 def test_quality_report(tmp_path):
     import hashlib
     report = tmp_path / 'data_quality.json'
-    raw = b'{"status":"PASS","l2":{"status":"UNAVAILABLE"}}'
+    from backend_nautilus.audit.provenance import build_manifest
+    data = tmp_path / 'data'
+    source = data / 'btcusdt' / 'aggTrades' / f'{DAY}.parquet'
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b'trades')
+    manifest = build_manifest([{'path': f'btcusdt/aggTrades/{DAY}.parquet', 'size': 6,
+                                'sha256': hashlib.sha256(b'trades').hexdigest()}])
+    raw = json.dumps({'status': 'PASS', 'l2': {'status': 'UNAVAILABLE'},
+                      'symbol': 'btcusdt', 'date_from': DAY, 'date_to': DAY,
+                      'manifest_sha256': manifest['manifest_sha256']}).encode()
     report.write_bytes(raw)
-    # Without the auditor's sibling source_manifest.json the dataset hash is unknown.
-    assert evidence(data_quality=read_data_quality_report(report))['run_identity']['dataset_manifest_sha256'] is None
-    (tmp_path / 'source_manifest.json').write_text('{"files": [], "manifest_sha256": "abc"}')
-    result = evidence(data_quality=read_data_quality_report(report))
+    assert evidence(data_quality=read_data_quality_report(report))['data_integrity']['status'] == 'UNBOUND'
+    (tmp_path / 'source_manifest.json').write_text(json.dumps(manifest))
+    quality = read_data_quality_report(report)
+    result = evidence(data_quality=quality, data_dir=data)
     assert result['data_integrity'] == {'status': 'PASS', 'report_sha256': hashlib.sha256(raw).hexdigest(), 'l2_status': 'UNAVAILABLE'}
-    assert result['run_identity']['dataset_manifest_sha256'] == 'abc'
+    assert result['run_identity']['dataset_manifest_sha256'] == manifest['manifest_sha256']
+    source.write_bytes(b'altered')
+    assert evidence(data_quality=quality, data_dir=data)['data_integrity']['status'] == 'UNBOUND'
+    source.write_bytes(b'trades')
+    for changes in ({'symbol': 'ethusdt'}, {'date_from': '2026-03-09'}, {'date_to': '2026-03-11'}):
+        mismatch = evidence(data_quality=quality, **changes)
+        assert mismatch['data_integrity']['status'] == 'UNBOUND'
+        assert mismatch['run_identity']['dataset_manifest_sha256'] is None
+    (tmp_path / 'source_manifest.json').write_text('{"manifest_sha256": "other"}')
+    assert evidence(data_quality=read_data_quality_report(report))['data_integrity']['status'] == 'UNBOUND'
     assert evidence()['data_integrity'] == {'status': 'NOT_AUDITED'}
     assert evidence(data_quality=read_data_quality_report(tmp_path / 'missing'))['data_integrity'] == {'status': 'UNREADABLE'}
     assert evidence(data_quality=read_data_quality_report(tmp_path))['data_integrity'] == {'status': 'UNREADABLE'}
+
+
+def test_report_cannot_bind_unrelated_or_forged_manifest(tmp_path):
+    report = tmp_path / 'data_quality.json'
+    report.write_text(json.dumps({'status': 'PASS', 'l2': {}, 'symbol': 'btcusdt',
+                                  'date_from': DAY, 'date_to': DAY, 'manifest_sha256': 'abc'}))
+    (tmp_path / 'source_manifest.json').write_text('{"files": [], "manifest_sha256": "abc"}')
+    assert evidence(data_quality=read_data_quality_report(report))['data_integrity']['status'] == 'UNBOUND'
 
 
 def test_cli_sidecar_deterministic(tmp_path):
