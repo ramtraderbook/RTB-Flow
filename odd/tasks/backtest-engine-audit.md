@@ -18,11 +18,11 @@ Branch `feat/backtest-engine-audit`, worktree `orca/workspaces/RTB-Flow-v1.0/bac
 
 | ID | Specs | Route | Commit |
 |---|---|---|---|
-| T1 | S1,S2,S3,S4 | inline | pending |
-| T2 | S2,S5 | worker | pending |
-| T3 | S2,S3,S6 | worker | pending |
-| T4 | S2,S7 | inline | pending |
-| T5 | S2,S3 | inline (final hash + baseline re-check) | pending |
+| T1 | S1,S2,S3,S4 | inline | 0e7f6a05 |
+| T2 | S2,S5 | worker + parent fixes | 730cf921 |
+| T3 | S2,S3,S6 | worker + parent fix | 4f8dc3a6 |
+| T4 | S2,S7 | inline | 46c5f8a0 |
+| T5 | S2,S3 | inline (final hash + baseline re-check) | verification only |
 
 ## Log
 
@@ -30,3 +30,5 @@ Branch `feat/backtest-engine-audit`, worktree `orca/workspaces/RTB-Flow-v1.0/bac
 - L2 (user decision): selected "Recomendado: Fase 0 + 1 + 3 + test T06".
 - L3 Evidence: existing `scripts/compare_fills_vs_backtest.py` already covers Phase 2 harness; no real `fills.jsonl` exists → Phase 2 deferred. Phase 4/5/6 deferred. Local cache dir holds only `cache_build_report.json` (39 days 2026-07-25..09-01), no day artifacts.
 - L4 Baseline `code_hash` at 210ae0e1: `0e6566fcee0db35d`.
+- L5 Final evidence: code_hash `0e6566fcee0db35d` unchanged; `backtest_audit_baseline.py --compare` IDENTICAL for both variants; 51 tests passed (determinism, paper parity, L2 translation/determinism, T06, sidecar, auditor). Real-data sanity: aggTrades 2026-10-26 PASS (1,223,983 rows, 0 anomalies); L2 2026-11-18 0 pu gaps, 826,713 diffs applied, 692 ms before first checkpoint; aggTrades 2026-11-18 not downloaded → UNKNOWN (exit 3), as designed.
+- L6 Slice boundary: 4 commits, ~1062 authored lines, past the ~400-line slice; publish as chained PRs per commit (T1/T2/T3/T4) if split.
