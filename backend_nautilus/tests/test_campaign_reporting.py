@@ -33,6 +33,43 @@ from backend_nautilus.campaign.reporting import (
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 
+@pytest.mark.parametrize("details", [
+    {"reason": "other_rejection", "live_trade_count": 1, "replay_trade_count": 1, "comparisons": []},
+    {"reason": "direction_mismatch", "comparisons": [{"matched": True}]},
+])
+def test_paper_rejects_unsupported_or_inconsistent_reason(details):
+    from backend_nautilus.campaign.reporting import _recompute_verdict
+    with pytest.raises(ReportIntegrityError):
+        _recompute_verdict("paper", details, candidate_id="cand1")
+
+
+@pytest.mark.parametrize('details', [{'reason': 'no closed trades'}, {'reason': 'no closed trades', 'live_trade_count': 0}])
+def test_inconclusive_paper_reason_renders(tmp_path, details):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='paper', verdict='INCONCLUSIVE', details=details)
+    report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    panel = next(stage for stage in report.stages if stage.gate_id == 'paper')
+    assert panel.verdict == 'INCONCLUSIVE' and panel.details == details
+
+
+@pytest.mark.parametrize('details', [{}, {'reason': ''}, {'reason': '   '}, {'reason': 42}])
+def test_inconclusive_paper_missing_reason_refused(tmp_path, details):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='paper', verdict='INCONCLUSIVE', details=details)
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+
+
+def test_paper_count_mismatch_is_a_failure():
+    from backend_nautilus.campaign.reporting import _recompute_verdict
+    assert _recompute_verdict("paper", {"reason": "trade_count_mismatch", "live_trade_count": 1,
+                                        "replay_trade_count": 0}, candidate_id="cand1") == Verdict.FAIL
+
+
 _IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
 _OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
 
@@ -1103,6 +1140,45 @@ def test_reporting_refuses_mutated_testnet_evidence_artifact(tmp_path):
     )
     evidence.write_text(json.dumps({"sessions": ["mutated"]}), encoding="utf-8")
 
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize("comparisons", [None, []])
+def test_reporting_paper_count_mismatch_is_readable(tmp_path, comparisons):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.CANDIDATE_REJECTED.value)
+    details = {"reason": "trade_count_mismatch", "live_trade_count": 1,
+               "replay_trade_count": 0, "live_content_bound": False,
+               "session_snapshot_path": "snapshot.json"}
+    if comparisons is not None:
+        details["comparisons"] = comparisons
+    result_id = _insert_gate_result(db_path, campaign_id="camp1", candidate_id="cand1",
+                                    gate_id="paper", verdict="FAIL", details=details)
+    _insert_transition(db_path, campaign_id="camp1", candidate_id="cand1",
+                       from_state="APPROVED_FOR_PAPER", to_state="CANDIDATE_REJECTED",
+                       gate_result_id=result_id)
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    panel = next(stage for stage in report.stages if stage.gate_id == "paper")
+    assert panel.verdict == "FAIL"
+    assert panel.details == details
+
+
+@pytest.mark.parametrize("changes", [
+    {"reason": ""}, {"reason": None}, {"live_trade_count": None},
+    {"replay_trade_count": True}, {"replay_trade_count": -1},
+    {"replay_trade_count": 1}, {"comparisons": None},
+])
+def test_reporting_refuses_malformed_paper_rejection(tmp_path, changes):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    details = {"reason": "trade_count_mismatch", "live_trade_count": 1,
+               "replay_trade_count": 0, "comparisons": []}
+    details.update(changes)
+    _insert_gate_result(db_path, campaign_id="camp1", candidate_id="cand1",
+                        gate_id="paper", verdict="FAIL", details=details)
     with pytest.raises(ReportIntegrityError):
         build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
 

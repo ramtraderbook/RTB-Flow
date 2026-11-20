@@ -22,7 +22,7 @@ from backend_nautilus.approval.contracts import ApprovalError
 from backend_nautilus.campaign.authoring import StaticValidationGate, SemanticVerificationGate
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.driver import CampaignDriver, StageInputs, StageRunBusy
-from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
 from backend_nautilus.campaign.gates.backtest_gates import SmokeGate
 from backend_nautilus.campaign.gates.base import engine_error_result
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, validate_strategy_version
@@ -158,33 +158,37 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
         semantic = load_semantic_inputs(store, campaign_id=campaign_id, path=str(examples_path),
                                         expected_yaml_sha256=actual_config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
         steps = 0
+        initial_real_opt_in = (allow_real_approval_evidence and
+                               candidate['state'] == CampaignState.TESTNET_PASSED.value)
         try:
             while steps < max_steps:
                 row = store.get_candidate_full(candidate_id)
                 state = CampaignState(row['state'])
                 if state in {CampaignState.APPROVED_FOR_REAL, CampaignState.CANDIDATE_REJECTED}:
                     return {'status': 'STOPPED', 'state': state.value, 'steps': steps}
-                if state == CampaignState.TESTNET_PASSED and not allow_real_approval_evidence:
+                if state == CampaignState.TESTNET_PASSED and not initial_real_opt_in:
                     return {'status': 'AWAITING_OWNER', 'state': state.value, 'steps': steps,
                             'next_action': 'review evidence; rerun with --allow-real-approval-evidence to record APPROVED_FOR_REAL evidence (never arms mainnet)'}
                 stage_for_gate = stage_inputs
                 if state in {CampaignState.APPROVED_FOR_PAPER, CampaignState.PAPER_PASSED}:
                     evidence = EvidenceIngestStore(db_path)
                     kind = 'paper' if state == CampaignState.APPROVED_FOR_PAPER else 'testnet'
-                    if kind == 'testnet':
-                        missing = [flag for flag, value in (('--testnet-min-sessions', stage_inputs.testnet_min_sessions),
-                                   ('--testnet-max-age-days', stage_inputs.testnet_max_age_days)) if value is None]
-                        if missing:
-                            raise ValueError('required to evaluate testnet gate: ' + ', '.join(missing))
                     records = evidence.records(campaign_id, candidate_id, kind)
                     if not records:
                         return {'status': 'AWAITING_EVIDENCE', 'kind': kind, 'state': state.value,
                                 'steps': steps, 'next_action': f'run_campaign.py ingest-evidence --kind {kind} ...'}
                     if kind == 'paper':
-                        record = max(records, key=lambda row: (row['ingested_at_ms'], row['evidence_id']))
-                        stage_for_gate = replace(stage_inputs, paper_session_snapshot_path=record['snapshot_copy_path'],
-                                                 paper_replay_results_dir=record['replay_copy_dir'])
+                        try:
+                            snapshot, replay = evidence.verified_paper_inputs(campaign_id, candidate_id)
+                        except EvidenceRejected as exc:
+                            return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': str(exc)}
+                        stage_for_gate = replace(stage_inputs, paper_session_snapshot_path=snapshot,
+                                                 paper_replay_results_dir=replay)
                     else:
+                        missing = [flag for flag, value in (('--testnet-min-sessions', stage_inputs.testnet_min_sessions),
+                                   ('--testnet-max-age-days', stage_inputs.testnet_max_age_days)) if value is None]
+                        if missing:
+                            raise ValueError('required to evaluate testnet gate: ' + ', '.join(missing))
                         path, root = evidence.testnet_evidence_file(campaign_id, candidate_id, results_root)
                         stage_for_gate = replace(stage_inputs, candidate_evidence_path=path, sessions_root=root)
                 if steps:
@@ -266,11 +270,15 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
                         defer_job_cleanup=True)
                     try:
+                        approval_option = {'allow_approved_for_real': True} if initial_real_opt_in else {}
                         outcome = await driver.resume(now_ms=timestamp, actor=actor,
-                            stage_inputs=stage_for_gate)
+                            stage_inputs=stage_for_gate, **approval_option)
                     except StateChanged:
                         return {'status': 'BUSY', 'reason': 'state_changed'}
                     except StageRunBusy as exc:
+                        if exc.reason == 'owner_opt_in_required':
+                            return {'status': 'AWAITING_OWNER', 'state': CampaignState.TESTNET_PASSED.value,
+                                    'steps': steps, 'next_action': 'review evidence; rerun with --allow-real-approval-evidence (never arms mainnet)'}
                         return {'status': 'BUSY', 'reason': exc.reason,
                                 'run_id': exc.run.get('run_id'), 'stage': exc.run.get('stage')}
                     steps += 1

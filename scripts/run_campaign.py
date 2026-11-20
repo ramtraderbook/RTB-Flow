@@ -105,8 +105,8 @@ def run_candidate(args):
         return None if value is None else str(Path(value).resolve())
 
     stage = StageInputs(
-        testnet_min_sessions=args.testnet_min_sessions,
-        testnet_max_age_days=args.testnet_max_age_days,
+        testnet_min_sessions=getattr(args, 'testnet_min_sessions', None),
+        testnet_max_age_days=getattr(args, 'testnet_max_age_days', None),
         cribado_results_dir=absolute(args.cribado_results_dir),
         replay_results_dir=absolute(args.replay_results_dir),
         oos_results_dir=absolute(args.oos_results_dir),
@@ -123,7 +123,7 @@ def run_candidate(args):
         smoke_from=args.smoke_from, smoke_to=args.smoke_to, run_timeout_s=args.run_timeout_s,
         cleanup_timeout_s=args.cleanup_timeout_s, max_steps=args.max_steps,
         now_ms=lambda: args.ts_ms, actor=args.actor, stage_inputs=stage,
-        allow_real_approval_evidence=args.allow_real_approval_evidence))
+        allow_real_approval_evidence=getattr(args, 'allow_real_approval_evidence', False)))
 
 
 def main():
@@ -193,6 +193,8 @@ def main():
         ingest.add_argument('--' + option, required=True)
     ingest.add_argument('--kind', choices=('paper', 'testnet'), required=True)
     ingest.add_argument('--replay-dir')
+    ingest.add_argument('--supersede', metavar='EVIDENCE_ID', help='Replace the active paper evidence before its verdict.')
+    ingest.add_argument('--supersede-reason', metavar='TEXT', help='Required reason for replacing paper evidence.')
     ingest.add_argument('--evidence-root', default=str(Path(__file__).resolve().parents[1] / 'results'))
     ingest.add_argument('--ts-ms', type=int)
     evidence = commands.add_parser('evidence', description='Inspect ingested evidence.')
@@ -218,7 +220,8 @@ def main():
             if args.command == 'ingest-evidence':
                 result = store.ingest(args.kind, args.campaign_id, args.candidate_id,
                                       args.session_dir, args.ts_ms if args.ts_ms is not None else int(time.time() * 1000),
-                                      replay_dir=args.replay_dir, evidence_root=args.evidence_root)
+                                      replay_dir=args.replay_dir, evidence_root=args.evidence_root,
+                                      supersede=args.supersede, supersede_reason=args.supersede_reason)
             else:
                 result = store.records(args.campaign_id, args.candidate_id, args.kind)
         elif args.command == 'funnel':

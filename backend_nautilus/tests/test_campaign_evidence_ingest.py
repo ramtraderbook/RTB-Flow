@@ -136,3 +136,166 @@ def test_duplicate_different_bytes_rejected(evidence):
     with pytest.raises(EvidenceRejected):
         ingest(evidence)
     assert count(evidence[0]) == 1
+
+
+def test_duplicate_changed_replay_rejected(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    ingest(evidence)
+    (evidence[2] / 'trades.json').write_text(json.dumps([{'status': 'CLOSED'}]), encoding='utf-8')
+    with pytest.raises(EvidenceRejected, match='replay differs'):
+        ingest(evidence)
+
+
+@pytest.mark.parametrize('modified', ['snapshot.json', 'metrics.json', 'trades.json', 'legacy'])
+def test_verified_paper_inputs_rejects_tampering_and_legacy(evidence, modified):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    row = ingest(evidence)
+    store = EvidenceIngestStore(str(evidence[0]))
+    assert store.verified_paper_inputs('c', 'd') == (row['snapshot_copy_path'], row['replay_copy_dir'])
+    if modified == 'legacy':
+        with sqlite3.connect(evidence[0]) as conn:
+            conn.execute('UPDATE campaign_ingested_evidence SET replay_files_json=NULL')
+    else:
+        path = Path(row['snapshot_copy_path']) if modified == 'snapshot.json' else Path(row['replay_copy_dir']) / modified
+        path.write_text('tampered', encoding='utf-8')
+    with pytest.raises(EvidenceRejected):
+        store.verified_paper_inputs('c', 'd')
+
+
+def test_publication_directory_changed_refused(evidence, monkeypatch):
+    import os
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    original_link, original_lstat = os.link, os.lstat
+    published_parent = None
+    def link(source, dest, *args, **kwargs):
+        nonlocal published_parent
+        original_link(source, dest, *args, **kwargs)
+        published_parent = Path(dest).parent
+    def lstat(path, *args, **kwargs):
+        info = original_lstat(path, *args, **kwargs)
+        if published_parent is not None and Path(path) == published_parent:
+            class Changed:
+                def __getattr__(self, name):
+                    return info.st_ino + 1 if name == 'st_ino' else getattr(info, name)
+            return Changed()
+        return info
+    monkeypatch.setattr(os, 'link', link)
+    monkeypatch.setattr(os, 'lstat', lstat)
+    with pytest.raises(EvidenceRejected, match='publication directory identity changed'):
+        ingest(evidence)
+    assert count(evidence[0]) == 0
+
+
+def test_directory_identity_changed_during_read_refused(evidence, monkeypatch):
+    import os
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    original_open, original_lstat = os.open, os.lstat
+    opened = False
+    target = evidence[1] / 'snapshot.json'
+    def open_file(path, *args, **kwargs):
+        nonlocal opened
+        fd = original_open(path, *args, **kwargs)
+        if str(path) == str(target):
+            opened = True
+        return fd
+    def lstat(path, *args, **kwargs):
+        info = original_lstat(path, *args, **kwargs)
+        if opened and Path(path) == evidence[1]:
+            class Changed:
+                def __getattr__(self, name):
+                    return info.st_ino + 1 if name == 'st_ino' else getattr(info, name)
+            return Changed()
+        return info
+    monkeypatch.setattr(os, 'open', open_file)
+    monkeypatch.setattr(os, 'lstat', lstat)
+    with pytest.raises(EvidenceRejected, match='directory identity changed'):
+        ingest(evidence)
+
+
+def test_swapped_input_refused(evidence, monkeypatch):
+    import os
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    original = os.open
+    target = evidence[1] / 'snapshot.json'
+    replacement = evidence[1] / 'replacement.json'
+    replacement.write_bytes(target.read_bytes())
+    def swap(path, *args, **kwargs):
+        if str(path) == str(target) and replacement.exists():
+            target.unlink()
+            replacement.rename(target)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(os, 'open', swap)
+    with pytest.raises(EvidenceRejected):
+        ingest(evidence)
+
+
+def test_second_paper_session_requires_explicit_supersede(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    ingest(evidence)
+    evidence[3]['session_id'] = 's2'
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    with pytest.raises(EvidenceRejected, match='active paper evidence exists'):
+        ingest(evidence)
+
+
+def test_supersede_same_session_replay_and_audit(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    first = ingest(evidence)
+    (evidence[2] / 'trades.json').write_text('[{"status":"CLOSED"}]', encoding='utf-8')
+    store = EvidenceIngestStore(str(evidence[0]))
+    second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='correct replay')
+    rows = store.records('c', 'd', 'paper')
+    assert len(rows) == 2
+    old = next(r for r in rows if r['evidence_id'] == first['evidence_id'])
+    assert old['superseded_by'] == second['evidence_id'] and old['supersede_reason'] == 'correct replay'
+    assert store.verified_paper_inputs('c', 'd') == (second['snapshot_copy_path'], second['replay_copy_dir'])
+
+
+@pytest.mark.parametrize('verdict', ['PASS', 'FAIL'])
+def test_second_session_supersede_and_verdict_lock(evidence, verdict):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    first = ingest(evidence)
+    evidence[3]['session_id'] = 's2'
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    store = EvidenceIngestStore(str(evidence[0]))
+    second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='new session')
+    assert store.verified_paper_inputs('c', 'd')[0] == second['snapshot_copy_path']
+    with sqlite3.connect(evidence[0]) as conn:
+        conn.execute("INSERT INTO campaign_gate_results(campaign_id,candidate_id,gate_id,verdict,details_json,produced_at_ms) VALUES ('c','d','paper',?,'{}',1)", (verdict,))
+    evidence[3]['session_id'] = 's3'
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    with pytest.raises(EvidenceRejected, match='paper gate already evaluated'):
+        store.ingest('paper', 'c', 'd', evidence[1], 1704067400002, replay_dir=evidence[2], evidence_root=evidence[4], supersede=second['evidence_id'], supersede_reason='late')
+    assert len(store.records('c', 'd', 'paper')) == 2
+
+
+def test_inconclusive_paper_can_be_superseded(evidence):
+    from backend_nautilus.campaign import machine
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    from backend_nautilus.campaign.store import CampaignStore
+    evidence[3]['trade_history'][0]['status'] = 'OPEN'
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    first = ingest(evidence)
+    with CampaignStore(str(evidence[0])) as campaign:
+        machine.apply_gate_result(campaign, GateResult(gate_id='paper', campaign_id='c', candidate_id='d',
+            verdict=Verdict.INCONCLUSIVE, artifact_path=None, artifact_sha256=None,
+            details={'reason': 'no closed trades'}, produced_at_ms=2), ts_ms=2)
+    evidence[3]['trade_history'][0]['status'] = 'CLOSED'
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    store = EvidenceIngestStore(str(evidence[0]))
+    second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='corrected')
+    assert store.verified_paper_inputs('c', 'd')[0] == second['snapshot_copy_path']
+    assert next(row for row in store.records('c', 'd', 'paper') if row['evidence_id'] == first['evidence_id'])['superseded_by'] == second['evidence_id']
+
+
+def test_legacy_unique_schema_migrates_on_supersede(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, _DDL
+    with sqlite3.connect(evidence[0]) as conn:
+        conn.execute(_DDL.replace('ingested_at_ms INTEGER NOT NULL)', 'ingested_at_ms INTEGER NOT NULL, UNIQUE(campaign_id,candidate_id,kind,session_id))'))
+    first = ingest(evidence)
+    (evidence[2] / 'trades.json').write_text('[{}]', encoding='utf-8')
+    store = EvidenceIngestStore(str(evidence[0]))
+    second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='corrected')
+    assert len(store.records('c', 'd', 'paper')) == 2
+    assert store.verified_paper_inputs('c', 'd')[1] == second['replay_copy_dir']

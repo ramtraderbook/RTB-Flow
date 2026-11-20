@@ -218,7 +218,8 @@ def test_unknown_operation_is_cleanly_refused(tmp_path, command):
     assert (tmp_path / "approval.db").read_bytes() == before
 
 
-def test_accepted_resume_runs_one_library_step(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize('real_runner', [False, True])
+def test_accepted_resume_runs_one_library_step(tmp_path, capsys, monkeypatch, real_runner):
     from backend_nautilus.tests.test_campaign_library_execution import inputs as fixture
     from scripts import run_campaign
     data = fixture.__wrapped__(tmp_path)
@@ -234,15 +235,28 @@ def test_accepted_resume_runs_one_library_step(tmp_path, capsys, monkeypatch):
     def run(args):
         calls.append(args)
         return {'status': 'BUSY', 'stage': 'cribado'}
-    monkeypatch.setattr(run_campaign, 'run_candidate', run)
+    if real_runner:
+        from backend_nautilus.approval import library_execution
+        async def execute(**kwargs):
+            calls.append(kwargs)
+            return {'status': 'BUSY', 'stage': 'cribado'}
+        monkeypatch.setattr(library_execution, 'execute_library', execute)
+    else:
+        monkeypatch.setattr(run_campaign, 'run_candidate', run)
     code = main(['--db', str(data['db_path']), '--results-root', str(data['results_root']), 'resume',
                  '--operation-id', started['operation_id'], '--staging-root', str(data['staging_root']),
                  '--examples', str(data['examples_path']), '--smoke-from', data['smoke_from'],
                  '--smoke-to', data['smoke_to'], '--actor', 'test', '--ts-ms', '0',
                  '--run-timeout-s', '1', '--cleanup-timeout-s', '1'])
     assert code == 3 and json.loads(capsys.readouterr().out)['status'] == 'BUSY'
-    assert len(calls) == 1 and calls[0].max_steps == 1 and calls[0].candidate_id == 'd'
-    assert calls[0].config_id == data['config_id'] and calls[0].campaign_id == 'c'
+    assert len(calls) == 1
+    if real_runner:
+        assert calls[0]['max_steps'] == 1 and calls[0]['candidate_id'] == 'd'
+        assert calls[0]['config_id'] == data['config_id'] and calls[0]['campaign_id'] == 'c'
+        assert calls[0]['allow_real_approval_evidence'] is False
+    else:
+        assert calls[0].max_steps == 1 and calls[0].candidate_id == 'd'
+        assert calls[0].config_id == data['config_id'] and calls[0].campaign_id == 'c'
 
 
 def test_terminal_resume_returns_committed_receipt_without_second_advance(tmp_path, capsys):

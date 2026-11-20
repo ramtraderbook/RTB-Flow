@@ -45,6 +45,7 @@ export default function CampaignActionsPanel({ selected, onRefresh, revision = 0
   const [runs, setRuns] = useState<StageRun[]>([])
   useEffect(() => { fetchLibraryIndex().then(setLibrary).catch(() => setError('No se pudo cargar la biblioteca.')) }, [])
   useEffect(() => { setConfig(selected?.configurations?.[0]?.config_id ?? ''); setSha(selected?.configurations?.[0]?.yaml_sha256 ?? ''); setPreflight(null); setJob(null); setJobId(''); setFunnel(null); setRuns([]); setJobs([]) }, [selected])
+  useEffect(() => { setRealEvidence(false); setMinSessions(''); setMaxAge(''); setKind('paper'); setSessionDir(''); setReplayDir('') }, [selected?.campaign_id, selected?.candidate_id])
   const refresh = useCallback(() => {
     if (!selected) return
     const id = selected.campaign_id

@@ -318,6 +318,8 @@ class EvidenceBody(_Body):
     kind: Literal['paper', 'testnet']
     session_dir: str
     replay_dir: str | None = None
+    supersede: str | None = None
+    supersede_reason: str | None = None
 
 
 def _evidence_path(value, name):
@@ -349,7 +351,8 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
     try:
         return EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
-                                                       _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve())
+                                                       _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
+                                                       supersede=body.supersede, supersede_reason=body.supersede_reason)
     except EvidenceRejected as exc:
         raise HTTPException(409, exc.reason) from exc
 

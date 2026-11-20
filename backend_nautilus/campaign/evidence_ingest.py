@@ -37,7 +37,7 @@ _DDL = '''CREATE TABLE IF NOT EXISTS campaign_ingested_evidence (
     kind TEXT NOT NULL CHECK(kind IN ('paper','testnet')), session_id TEXT NOT NULL,
     snapshot_sha256 TEXT NOT NULL, snapshot_copy_path TEXT NOT NULL, replay_copy_dir TEXT,
     session_started_ms INTEGER NOT NULL, session_ended_ms INTEGER NOT NULL, mode TEXT NOT NULL,
-    ingested_at_ms INTEGER NOT NULL, UNIQUE(campaign_id,candidate_id,kind,session_id))'''
+    ingested_at_ms INTEGER NOT NULL)'''
 
 
 def _safe_path(value, *, tree=False):
@@ -80,11 +80,45 @@ def _safe_path(value, *, tree=False):
     return path
 
 
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _checked_lstat(path):
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+        raise EvidenceRejected('path contains link or reparse point')
+    return info
+
+
+def _read_file(path):
+    path = _safe_path(path)
+    try:
+        parents = [(p, _identity(_checked_lstat(p))) for p in reversed(path.parents)]
+        before = _checked_lstat(path)
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+        with os.fdopen(fd, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or _identity(before) != _identity(opened):
+                raise EvidenceRejected('file identity changed')
+            raw = stream.read()
+            if _identity(_checked_lstat(path)) != _identity(opened):
+                raise EvidenceRejected('file identity changed')
+        for parent, identity in parents:
+            if _identity(_checked_lstat(parent)) != identity:
+                raise EvidenceRejected('directory identity changed')
+        return raw
+    except OSError as exc:
+        raise EvidenceRejected('path cannot be safely read') from exc
+
+
 def _json_file(path, expected):
     try:
-        raw = path.read_bytes()
+        raw = _read_file(path)
         value = json.loads(raw)
     except (OSError, ValueError, UnicodeError) as exc:
+        if isinstance(exc, EvidenceRejected):
+            raise
         raise EvidenceRejected('invalid evidence JSON') from exc
     if not isinstance(value, expected):
         raise EvidenceRejected('invalid evidence JSON')
@@ -103,19 +137,42 @@ def _publish(root, digest, name, raw):
     dest = directory / name
     _safe_path(dest)
     if dest.exists():
-        if dest.read_bytes() != raw:
+        if _read_file(dest) != raw:
             raise EvidenceRejected('content-addressed artifact conflict')
         return dest
-    # Atomic no-replace publication: a hard link wins only if dest is absent.
+    # Atomic no-replace publication; verify both link identity and directory chain.
+    parents = [(p, _identity(_checked_lstat(p))) for p in reversed((directory, *directory.parents))]
     with tempfile.NamedTemporaryFile(dir=directory, delete=True) as temp:
         temp.write(raw)
         temp.flush()
         os.fsync(temp.fileno())
+        source_id = _identity(os.fstat(temp.fileno()))
+        created = False
         try:
-            os.link(temp.name, dest)
-        except FileExistsError:
-            if dest.read_bytes() != raw:
-                raise EvidenceRejected('content-addressed artifact conflict')
+            try:
+                os.link(temp.name, dest)
+                created = True
+            except FileExistsError:
+                if _read_file(dest) != raw:
+                    raise EvidenceRejected('content-addressed artifact conflict')
+                return dest
+            if _identity(_checked_lstat(dest)) != source_id:
+                raise EvidenceRejected('published file identity changed')
+            for parent, identity in parents:
+                if _identity(_checked_lstat(parent)) != identity:
+                    raise EvidenceRejected('publication directory identity changed')
+            if not directory.resolve().is_relative_to(root.resolve()):
+                raise EvidenceRejected('publication outside evidence root')
+        except (OSError, ValueError) as exc:
+            if created:
+                try:
+                    if _identity(os.lstat(dest)) == source_id:
+                        os.unlink(dest)
+                except OSError:
+                    pass
+            if isinstance(exc, EvidenceRejected):
+                raise
+            raise EvidenceRejected('publication cannot be safely verified') from exc
     return dest
 
 
@@ -139,7 +196,7 @@ class EvidenceIngestStore:
         finally:
             conn.close()
 
-    def ingest(self, kind, campaign_id, candidate_id, session_dir, now_ms, replay_dir=None, *, evidence_root):
+    def ingest(self, kind, campaign_id, candidate_id, session_dir, now_ms, replay_dir=None, *, evidence_root, supersede=None, supersede_reason=None):
         if kind not in ('paper', 'testnet'):
             raise EvidenceRejected('invalid kind')
         session = _safe_path(session_dir, tree=True)
@@ -208,20 +265,57 @@ class EvidenceIngestStore:
         try:
             conn.execute('BEGIN IMMEDIATE')
             conn.execute(_DDL)
-            existing = conn.execute('SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=? AND kind=? AND session_id=?', (campaign_id, candidate_id, kind, session_id)).fetchone()
+            schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='campaign_ingested_evidence'").fetchone()[0]
+            if 'UNIQUE(campaign_id,candidate_id,kind,session_id)' in ''.join(schema.split()):
+                conn.execute('ALTER TABLE campaign_ingested_evidence RENAME TO campaign_ingested_evidence_old')
+                conn.execute(_DDL)
+                old_columns = [row['name'] for row in conn.execute('PRAGMA table_info(campaign_ingested_evidence_old)')]
+                if 'replay_files_json' in old_columns:
+                    conn.execute('ALTER TABLE campaign_ingested_evidence ADD COLUMN replay_files_json TEXT')
+                names = ','.join(old_columns)
+                conn.execute(f'INSERT INTO campaign_ingested_evidence ({names}) SELECT {names} FROM campaign_ingested_evidence_old')
+                conn.execute('DROP TABLE campaign_ingested_evidence_old')
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(campaign_ingested_evidence)')}
+            for name, typ in (('superseded_by', 'TEXT'), ('supersede_reason', 'TEXT'), ('superseded_at_ms', 'INTEGER')):
+                if name not in columns:
+                    conn.execute(f'ALTER TABLE campaign_ingested_evidence ADD COLUMN {name} {typ}')
+            if 'replay_files_json' not in columns:
+                conn.execute('ALTER TABLE campaign_ingested_evidence ADD COLUMN replay_files_json TEXT')
+            replay_files = ({'metrics.json': _digest(metrics_raw), 'trades.json': _digest(trades_raw)}
+                            if metrics_raw is not None else None)
+            existing = conn.execute('SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=? AND kind=? AND session_id=? AND superseded_by IS NULL', (campaign_id, candidate_id, kind, session_id)).fetchone()
             if existing:
-                if existing['snapshot_sha256'] != digest:
+                try:
+                    previous_files = json.loads(existing['replay_files_json']) if kind == 'paper' else None
+                except (TypeError, ValueError):
+                    previous_files = None
+                if existing['snapshot_sha256'] == digest and (kind != 'paper' or previous_files == replay_files):
+                    conn.execute('COMMIT')
+                    return dict(existing)
+                if kind != 'paper':
                     raise EvidenceRejected('session identity already ingested with different bytes')
-                conn.execute('COMMIT')
-                return dict(existing)
+                if supersede is None and existing['snapshot_sha256'] == digest:
+                    raise EvidenceRejected('replay differs from the ingested replay; use --supersede EVIDENCE_ID --supersede-reason TEXT')
+            active = conn.execute("SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=? AND kind='paper' AND superseded_by IS NULL", (campaign_id, candidate_id)).fetchall() if kind == 'paper' else []
+            if len(active) > 1:
+                raise EvidenceRejected('paper evidence unavailable or ambiguous')
+            if active:
+                if supersede != active[0]['evidence_id'] or not isinstance(supersede_reason, str) or not supersede_reason.strip():
+                    raise EvidenceRejected('active paper evidence exists; re-ingest with supersede=<evidence_id> and a reason')
+                if conn.execute("SELECT 1 FROM campaign_gate_results WHERE campaign_id=? AND candidate_id=? AND gate_id='paper' AND verdict IN ('PASS','FAIL') LIMIT 1", (campaign_id, candidate_id)).fetchone():
+                    raise EvidenceRejected('paper gate already evaluated; supersede refused')
+            elif supersede is not None or supersede_reason is not None:
+                raise EvidenceRejected('no active paper evidence to supersede')
             snapshot_path = _publish(root, digest, 'snapshot.json', raw)
             replay_path = None
             if metrics_raw is not None:
                 replay_digest = _digest(metrics_raw + b'\0' + trades_raw)
                 replay_path = _publish(root, replay_digest, 'metrics.json', metrics_raw).parent
                 _publish(root, replay_digest, 'trades.json', trades_raw)
-            evidence_id = _digest(json.dumps([campaign_id, candidate_id, kind, session_id], ensure_ascii=True).encode())
-            conn.execute('INSERT INTO campaign_ingested_evidence VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (evidence_id, campaign_id, candidate_id, kind, session_id, digest, str(snapshot_path), str(replay_path) if replay_path else None, min(entries), max(entries), kind, now_ms))
+            evidence_id = _digest(json.dumps([campaign_id, candidate_id, kind, session_id, digest, replay_files, supersede], ensure_ascii=True, sort_keys=True).encode())
+            conn.execute('INSERT INTO campaign_ingested_evidence (evidence_id,campaign_id,candidate_id,kind,session_id,snapshot_sha256,snapshot_copy_path,replay_copy_dir,session_started_ms,session_ended_ms,mode,ingested_at_ms,replay_files_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (evidence_id, campaign_id, candidate_id, kind, session_id, digest, str(snapshot_path), str(replay_path) if replay_path else None, min(entries), max(entries), kind, now_ms, json.dumps(replay_files, sort_keys=True) if replay_files else None))
+            if active:
+                conn.execute('UPDATE campaign_ingested_evidence SET superseded_by=?, supersede_reason=?, superseded_at_ms=? WHERE evidence_id=?', (evidence_id, supersede_reason, now_ms, active[0]['evidence_id']))
             result = dict(conn.execute('SELECT * FROM campaign_ingested_evidence WHERE evidence_id=?', (evidence_id,)).fetchone())
             conn.execute('COMMIT')
             return result
@@ -231,6 +325,28 @@ class EvidenceIngestStore:
             raise
         finally:
             conn.close()
+
+    def verified_paper_inputs(self, campaign_id, candidate_id):
+        rows = [row for row in self.records(campaign_id, candidate_id, 'paper') if row.get('superseded_by') is None]
+        if len(rows) != 1:
+            raise EvidenceRejected('paper evidence unavailable or ambiguous')
+        row = rows[0]
+        try:
+            files = json.loads(row.get('replay_files_json'))
+            if not isinstance(files, dict) or set(files) != {'metrics.json', 'trades.json'}:
+                raise ValueError('missing replay hashes')
+            snapshot = Path(row['snapshot_copy_path'])
+            replay = Path(row['replay_copy_dir'])
+            if _digest(_read_file(snapshot)) != row['snapshot_sha256']:
+                raise EvidenceRejected('stored snapshot mismatch')
+            for name, digest in files.items():
+                if _digest(_read_file(replay / name)) != digest:
+                    raise EvidenceRejected('stored replay mismatch')
+        except (TypeError, ValueError, OSError) as exc:
+            if isinstance(exc, EvidenceRejected):
+                raise
+            raise EvidenceRejected('paper evidence unverifiable') from exc
+        return str(snapshot), str(replay)
 
     def testnet_evidence_file(self, campaign_id, candidate_id, evidence_root):
         root = _safe_path(evidence_root)

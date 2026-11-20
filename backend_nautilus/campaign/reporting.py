@@ -505,9 +505,21 @@ def _recompute_verdict(
         return latency_verdict
 
     if gate_id == "paper":
-        comparisons = details.get("comparisons")
-        if not isinstance(comparisons, list) or not comparisons:
+        comparisons = details.get("comparisons", [])
+        if not isinstance(comparisons, list):
             raise ReportIntegrityError("paper evidence comparisons are malformed")
+        if not comparisons:
+            reason = details.get("reason")
+            live_count = details.get("live_trade_count")
+            replay_count = details.get("replay_trade_count")
+            if (reason != "trade_count_mismatch"
+                    or type(live_count) is not int or live_count < 0
+                    or type(replay_count) is not int or replay_count < 0
+                    or live_count == replay_count):
+                raise ReportIntegrityError("paper rejection evidence is malformed")
+            return Verdict.FAIL
+        if "reason" in details:
+            raise ReportIntegrityError("paper comparison evidence has an unexpected reason")
         if not all(isinstance(item, Mapping) and isinstance(item.get("matched"), bool)
                    for item in comparisons):
             raise ReportIntegrityError("paper evidence comparison is malformed")
@@ -892,7 +904,12 @@ def build_candidate_status_report(
         integrity_checked = False
         if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id in {"smoke", "cribado"}:
             _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])
-        if stored_verdict != Verdict.ENGINE_ERROR.value:
+        if gate_id == "paper" and stored_verdict == Verdict.INCONCLUSIVE.value:
+            reason = details.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ReportIntegrityError("paper inconclusive reason is malformed")
+            # A reason alone cannot independently re-derive the verdict.
+        elif stored_verdict != Verdict.ENGINE_ERROR.value:
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
             if recomputed is not None:
                 integrity_checked = True

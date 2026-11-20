@@ -598,6 +598,7 @@ class CampaignDriver:
         actor: str = "driver",
         stage_inputs: Optional[StageInputs] = None,
         poll_interval_s: float = 2.0,
+        allow_approved_for_real: bool = False,
     ) -> GateResult:
         """Alias semantico de `advance()` para el caso "un proceso previo se
         cayo/reinicio a mitad de campana" (design.md D-8: "estado persistido
@@ -620,6 +621,7 @@ class CampaignDriver:
             actor=actor,
             stage_inputs=stage_inputs,
             poll_interval_s=poll_interval_s,
+            allow_approved_for_real=allow_approved_for_real,
         )
 
     async def advance(
@@ -629,6 +631,7 @@ class CampaignDriver:
         actor: str = "driver",
         stage_inputs: Optional[StageInputs] = None,
         poll_interval_s: float = 2.0,
+        allow_approved_for_real: bool = False,
     ) -> GateResult:
         """Corre EXACTAMENTE el siguiente stage del candidato persistido y
         aplica su resultado via `machine.apply_gate_result()` -- la UNICA
@@ -673,6 +676,8 @@ class CampaignDriver:
             )
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
+        if gate_id == 'approved_for_real' and not allow_approved_for_real:
+            raise StageRunBusy('owner_opt_in_required', None)
 
         funnel, decisive_marker = self._funnel_admission(gate_id, stage_inputs, now_ms)
 

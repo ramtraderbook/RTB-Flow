@@ -377,6 +377,75 @@ def test_confirmed_smoke_timeout_is_retryable(inputs, monkeypatch):
         assert rows[-1]['status'] == 'FAILED'
 
 
+def test_owner_opt_in_bound_to_initial_state_even_on_race(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.driver import CampaignDriver, StageInputs
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='PAPER_PASSED', yaml_sha256=?", (version,))
+    monkeypatch.setattr(execution.EvidenceIngestStore, 'records', lambda *a: [{}])
+    monkeypatch.setattr(execution.EvidenceIngestStore, 'testnet_evidence_file', lambda *a: ('x', 'y'))
+    original = CampaignDriver.resume
+    async def race(self, **kwargs):
+        with sqlite3.connect(inputs['db_path']) as db:
+            db.execute("UPDATE campaign_candidates SET state='TESTNET_PASSED'")
+        return await original(self, **kwargs)
+    monkeypatch.setattr(CampaignDriver, 'resume', race)
+    inputs['stage_inputs'] = StageInputs(testnet_min_sessions=1, testnet_max_age_days=1)
+    inputs['allow_real_approval_evidence'] = True
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'AWAITING_OWNER'
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert store.get_candidate('d')['state'] == 'TESTNET_PASSED'
+        assert not store.list_gate_results('d')
+
+
+def test_paper_rejects_unverified_ingested_copy(inputs, tmp_path, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
+    data = evidence.__wrapped__(inputs, tmp_path)
+    record = ingest(data)
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER'")
+    def reject(*args):
+        raise EvidenceRejected('paper digest mismatch')
+    monkeypatch.setattr(execution.EvidenceIngestStore, 'verified_paper_inputs', reject, raising=False)
+    monkeypatch.setattr(execution, 'CampaignDriver', lambda *a, **kw: pytest.fail('unverified gate'))
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED' and 'paper digest mismatch' in result['error']
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert not store.list_gate_results('d')
+
+
+def test_paper_rejects_tampered_replay_copy(inputs, tmp_path, monkeypatch):
+    import sqlite3
+    from pathlib import Path
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
+    data = evidence.__wrapped__(inputs, tmp_path)
+    record = ingest(data)
+    (Path(record['replay_copy_dir']) / 'trades.json').write_text('[{"tampered": true}]')
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER'")
+    monkeypatch.setattr(execution, 'CampaignDriver', lambda *a, **kw: pytest.fail('tampered gate'))
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED' and result['error']
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert not store.list_gate_results('d')
+
+
+def test_missing_testnet_evidence_precedes_policy(inputs):
+    import sqlite3
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='PAPER_PASSED'")
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'AWAITING_EVIDENCE' and result['kind'] == 'testnet'
+
+
 def test_paper_boundary_never_runs_driver(inputs, monkeypatch):
     import sqlite3
     from backend_nautilus.approval import library_execution as execution
@@ -510,3 +579,28 @@ def test_postmint_changed_state_cannot_skip_preflight(inputs, monkeypatch):
     monkeypatch.setattr(execution.JobManager, 'spawn', lambda *a, **kw: pytest.fail('unpreflighted spawn'))
     result = asyncio.run(execute_library(**inputs))
     assert result['status'] == 'BUSY' and result['reason'] == 'state_changed'
+
+
+def test_execute_paper_uses_superseding_evidence(inputs, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.contracts import Verdict
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
+    data = evidence.__wrapped__(inputs, tmp_path)
+    first = ingest(data)
+    data[3]['session_id'] = 's2'
+    (data[1] / 'snapshot.json').write_text(json.dumps(data[3]), encoding='utf-8')
+    second = EvidenceIngestStore(str(data[0])).ingest('paper', 'c', 'd', data[1], 1704067400001, replay_dir=data[2], evidence_root=data[4], supersede=first['evidence_id'], supersede_reason='correct session')
+    inputs['results_root'] = data[4]
+    seen = []
+    class Driver:
+        def __init__(self, *args, **kwargs): pass
+        async def resume(self, **kwargs):
+            seen.append(kwargs['stage_inputs'])
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['steps'] == 1
+    assert seen[0].paper_session_snapshot_path == second['snapshot_copy_path']
+    assert seen[0].paper_replay_results_dir == second['replay_copy_dir']

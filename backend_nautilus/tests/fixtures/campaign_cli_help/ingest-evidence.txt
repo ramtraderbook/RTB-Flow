@@ -1,0 +1,26 @@
+usage: run_campaign.py ingest-evidence [-h] --db DB --campaign-id CAMPAIGN_ID
+                                       --candidate-id CANDIDATE_ID
+                                       --session-dir SESSION_DIR
+                                       --kind {paper,testnet}
+                                       [--replay-dir REPLAY_DIR]
+                                       [--supersede EVIDENCE_ID]
+                                       [--supersede-reason TEXT]
+                                       [--evidence-root EVIDENCE_ROOT]
+                                       [--ts-ms TS_MS]
+
+Copy offline paper or testnet evidence; never launch a session.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --campaign-id CAMPAIGN_ID
+  --candidate-id CANDIDATE_ID
+  --session-dir SESSION_DIR
+  --kind {paper,testnet}
+  --replay-dir REPLAY_DIR
+  --supersede EVIDENCE_ID
+                        Replace the active paper evidence before its verdict.
+  --supersede-reason TEXT
+                        Required reason for replacing paper evidence.
+  --evidence-root EVIDENCE_ROOT
+  --ts-ms TS_MS
