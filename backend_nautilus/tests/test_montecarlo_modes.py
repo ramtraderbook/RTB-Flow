@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from backend_nautilus.analysis.returns import trade_returns
-from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+from backend_nautilus.analysis.stats.montecarlo import run_montecarlo, run_stress_paths
 from backend_nautilus.analysis.loader import load_run
 from backend_nautilus.analysis.runner import run
 
@@ -42,6 +42,36 @@ def test_stress_determinism_and_permutation_preserved():
     assert stress['drawdown_p50'] <= stress['drawdown_p80'] <= stress['drawdown_p90'] <= stress['drawdown_p95']
     assert stress['final_profit_p10'] <= stress['final_profit_p50'] <= stress['final_profit_p90']
     assert stress['expectancy_ci_low'] <= stress['expectancy_median'] <= stress['expectancy_ci_high']
+
+
+def test_dropout_expectancy_counts_only_executed_trades():
+    trade = dataclasses.replace(load_run(str(FIXTURE)).trades[0], pnl_net=10, haircut_cost_usdt=0)
+    result = run_stress_paths([trade] * 10, 100, np.random.default_rng(42),
+                              n_sims=100, dropout_p=0.5)
+    assert result.expectancy_median == 10
+    assert result.expectancy_ci_low == result.expectancy_ci_high == 10
+    assert result.final_profit_p50 < 100  # dropped trades remain zero equity steps
+
+
+def test_all_dropped_paths_have_no_expectancy():
+    trade = dataclasses.replace(load_run(str(FIXTURE)).trades[0], pnl_net=10, haircut_cost_usdt=0)
+    result = run_stress_paths([trade] * 10, 100, np.random.default_rng(42),
+                              n_sims=10, dropout_p=1)
+    assert result.expectancy_ci_low is None
+    assert result.expectancy_median is None
+    assert result.expectancy_ci_high is None
+    assert result.final_profit_p50 == 0
+
+
+@pytest.mark.parametrize('count', [0, 1])
+def test_degenerate_stress_statistics_are_not_computable(count):
+    trades = load_run(str(FIXTURE)).trades[:count]
+    result = run_stress_paths(trades, 100, np.random.default_rng(42), n_sims=10)
+    for field in ('risk_of_ruin', 'drawdown_p50', 'drawdown_p80', 'drawdown_p90',
+                  'drawdown_p95', 'final_profit_p10', 'final_profit_p50',
+                  'final_profit_p90', 'expectancy_ci_low', 'expectancy_median',
+                  'expectancy_ci_high', 'observed_dd_le_sim_p90'):
+        assert getattr(result, field) is None, field
 
 
 def test_ruin_on_losing_series():

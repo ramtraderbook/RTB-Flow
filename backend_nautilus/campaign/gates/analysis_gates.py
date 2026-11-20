@@ -114,6 +114,33 @@ from backend_nautilus.live.robustness_gate import (
 # ---------------------------------------------------------------------
 
 
+def _wfo_concentration(folds, reported, *, has_reported):
+    """Recompute concentration from OOS total PnL and validate any reported share."""
+    if not isinstance(folds, (list, tuple)):
+        raise ValueError("invalid WFO folds")
+    profits = []
+    for fold in folds:
+        try:
+            value = fold['oos_metrics']['total_pnl']
+        except (KeyError, TypeError):
+            raise ValueError("missing WFO OOS profit") from None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("invalid WFO OOS profit")
+        if math.isfinite(value) and value > 0:
+            profits.append(float(value))
+    total = sum(profits)
+    share = max(profits) / total if profits else None
+    if has_reported:
+        if share is None:
+            valid = reported is None
+        else:
+            valid = (not isinstance(reported, bool) and isinstance(reported, (int, float))
+                     and math.isfinite(reported) and abs(reported - share) <= 1e-9)
+        if not valid:
+            raise ValueError("WFO concentration disagrees with folds")
+    return share
+
+
 class WfoGate:
     """`WFO_PASSED` (spec "WFO_PASSED"): `PASS` requiere `wfo.json["verdict"]
     == "PASS"`. `"WARNING"` es `PASS` SOLO con opt-in explicito de la
@@ -235,11 +262,21 @@ class WfoGate:
         concentration = payload.get("fold_profit_concentration")
         share = concentration.get("max_profitable_fold_share") if isinstance(concentration, dict) else None
         if self._max_fold_profit_share is not None:
-            if not isinstance(share, (int, float)) or isinstance(share, bool) or not math.isfinite(share) or not 0 < share <= 1:
-                verdict = Verdict.INCONCLUSIVE
-                share = None
-            elif share > self._max_fold_profit_share:
-                verdict = Verdict.FAIL
+            try:
+                if concentration is not None and not isinstance(concentration, dict):
+                    raise ValueError("invalid WFO concentration")
+                share = _wfo_concentration(
+                    payload.get('folds'), share,
+                    has_reported=isinstance(concentration, dict) and 'max_profitable_fold_share' in concentration,
+                )
+            except ValueError as exc:
+                return engine_error_result(gate_id=self.gate_id, ctx=ctx, artifact_path=str(path),
+                                           artifact_sha256=digest, reason=str(exc))
+            if verdict != Verdict.FAIL:
+                if share is None:
+                    verdict = Verdict.INCONCLUSIVE
+                elif share > self._max_fold_profit_share:
+                    verdict = Verdict.FAIL
 
         return GateResult(
             gate_id=self.gate_id,
@@ -250,6 +287,9 @@ class WfoGate:
             artifact_sha256=digest,
             details={
                 "max_profitable_fold_share": share,
+                "folds": ([{"oos_metrics": {"total_pnl": fold["oos_metrics"]["total_pnl"]}}
+                           for fold in payload["folds"]]
+                          if self._max_fold_profit_share is not None else None),
                 "max_fold_profit_share": self._max_fold_profit_share,
                 "wfo_verdict": verdict_raw,
                 "accept_warning_opt_in": self._accept_warning,

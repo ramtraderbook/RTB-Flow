@@ -81,6 +81,7 @@ from backend_nautilus.campaign.errors import (
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count
 from backend_nautilus.campaign.gates.base import assert_content_bound
+from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
 
 # Literales del estado OOS expuesto por el reporte de run -- NUNCA las
 # fechas `oos_from`/`oos_to` en si (Finding A, judgment day round de fix --
@@ -358,15 +359,16 @@ def _recompute_verdict(
         if threshold is not None:
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 < threshold <= 1:
                 raise ReportIntegrityError("invalid WFO concentration threshold")
-            if "max_profitable_fold_share" not in details:
-                raise ReportIntegrityError("missing WFO concentration share")
-            share = details["max_profitable_fold_share"]
-            if share is None:
-                return Verdict.INCONCLUSIVE
-            if isinstance(share, bool) or not isinstance(share, (int, float)) or not 0 < share <= 1:
-                raise ReportIntegrityError("invalid WFO concentration share")
-            if share > threshold:
-                return Verdict.FAIL
+            try:
+                share = _wfo_concentration(details.get('folds'), details.get('max_profitable_fold_share'),
+                                           has_reported='max_profitable_fold_share' in details)
+            except ValueError as exc:
+                raise ReportIntegrityError(str(exc)) from exc
+            if wfo_verdict != "FAIL":
+                if share is None:
+                    return Verdict.INCONCLUSIVE
+                if share > threshold:
+                    return Verdict.FAIL
         if wfo_verdict == "PASS":
             return Verdict.PASS
         if wfo_verdict == "WARNING":

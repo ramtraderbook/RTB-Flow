@@ -39,15 +39,60 @@ class Store:
         pass
 
 
-@pytest.mark.parametrize('threshold,share,expected', [(None, .8, Verdict.PASS), (.65, .8, Verdict.FAIL), (.65, .5, Verdict.PASS), (.65, None, Verdict.INCONCLUSIVE)])
-def test_gate_and_reporting(tmp_path, threshold, share, expected):
+
+
+def evaluate(tmp_path, payload, threshold=.65, accept_warning=False):
     path = tmp_path / 'wfo.json'
-    path.write_text(json.dumps({'run': {'strategy': 's', 'date_from': '2026-01-01', 'date_to': '2026-01-04'},
-        'strategy_yaml_sha256': 'h', 'verdict': 'PASS', 'folds': [],
-        'fold_profit_concentration': {'max_profitable_fold_share': share}}))
+    payload['strategy_yaml_sha256'] = 'h'
+    path.write_text(json.dumps(payload))
     ctx = GateContext(campaign_id='c', candidate_id='x', strategy_name='s', results_root='.', now_ms=0, minted_yaml_sha256='h')
-    gate = WfoGate(Store(), accept_warning=False, max_fold_profit_share=threshold)
-    result = gate.evaluate(ctx, wfo_json_path=str(path))
+    return WfoGate(Store(), accept_warning=accept_warning, max_fold_profit_share=threshold).evaluate(ctx, wfo_json_path=str(path))
+
+
+def test_tampered_share_refused(tmp_path):
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    payload = asdict(report([100, 10]))
+    payload['verdict'] = 'PASS'
+    payload['fold_profit_concentration']['max_profitable_fold_share'] = .5
+    result = evaluate(tmp_path, payload)
+    assert result.verdict == Verdict.ENGINE_ERROR
+    details = {'wfo_verdict': 'PASS', 'max_fold_profit_share': .65,
+               'max_profitable_fold_share': .5, 'folds': payload['folds']}
+    with pytest.raises(ReportIntegrityError):
+        _recompute_verdict('wfo', details, candidate_id='x')
+
+
+def test_fail_remains_fail(tmp_path):
+    result = evaluate(tmp_path, asdict(report([-10, -10])))
+    assert result.verdict == Verdict.FAIL
+    assert _recompute_verdict('wfo', result.details, candidate_id='x') == Verdict.FAIL
+
+
+@pytest.mark.parametrize('base,accept,profits,expected', [
+    ('PASS', False, [10, 10], Verdict.PASS),
+    ('WARNING', False, [10, 10], Verdict.INCONCLUSIVE),
+    ('WARNING', True, [10, 10], Verdict.PASS),
+    ('WARNING', True, [100, 10], Verdict.FAIL),
+    ('PASS', False, [-1, -1], Verdict.INCONCLUSIVE),
+])
+def test_threshold_and_legacy(tmp_path, base, accept, profits, expected):
+    payload = asdict(report(profits))
+    payload['verdict'] = base
+    del payload['fold_profit_concentration']
+    result = evaluate(tmp_path, payload, accept_warning=accept)
     assert result.verdict == expected
-    assert result.details['max_profitable_fold_share'] == share
     assert _recompute_verdict('wfo', result.details, candidate_id='x') == expected
+
+
+def test_reporting_tampered_share_refused():
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    details = {'wfo_verdict': 'PASS', 'max_fold_profit_share': .65,
+               'max_profitable_fold_share': .5, 'folds': asdict(report([100, 10]))['folds']}
+    with pytest.raises(ReportIntegrityError):
+        _recompute_verdict('wfo', details, candidate_id='x')
+
+
+def test_reporting_fail_remains_fail():
+    details = {'wfo_verdict': 'FAIL', 'max_fold_profit_share': .65,
+               'max_profitable_fold_share': None, 'folds': asdict(report([-10, -10]))['folds']}
+    assert _recompute_verdict('wfo', details, candidate_id='x') == Verdict.FAIL
