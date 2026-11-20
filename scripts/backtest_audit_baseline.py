@@ -50,6 +50,10 @@ VARIANTS: dict[str, tuple[str, ...]] = {
 VOLATILE_KEY_FRAGMENTS: tuple[str, ...] = (
     "elapsed",
     "wall_clock",
+    # Environmental: copied from the last run_fidelity_gates.py report of the
+    # checkout (status, command, interpreter), not produced by the replay.
+    "gate_metadata",
+    "gate_status",
     "generated_at",
     "run_id",
     "output_dir",
@@ -168,17 +172,27 @@ def compare(baseline_path: Path) -> int:
     stored = json.loads(baseline_path.read_text(encoding="utf-8"))
     current = build_baseline()
     failures: list[str] = []
-    for name, entry in stored["variants"].items():
-        now = current["variants"].get(name)
-        if now is None:
+    variants = stored.get("variants")
+    if not isinstance(variants, dict) or set(variants) != set(VARIANTS):
+        failures.append("stored variant set differs from expected")
+        variants = variants if isinstance(variants, dict) else {}
+    for name in VARIANTS:
+        entry = variants.get(name)
+        now = current.get("variants", {}).get(name)
+        if not isinstance(entry, dict) or not isinstance(now, dict):
             failures.append(f"{name}: variant missing")
             continue
-        for key, digest in entry["hashes"].items():
-            if now["hashes"].get(key) != digest:
-                failures.append(f"{name}.{key}: {digest} -> {now['hashes'].get(key)}")
-        if now["status"] != "PASS":
-            failures.append(f"{name}: nondeterministic {now['nondeterministic_metric_keys']}")
-        print(f"{name}: output_files={now['output_files']}")
+        if entry.get("status") != "PASS":
+            failures.append(f"{name}: stored status is not PASS")
+        hashes = entry.get("hashes")
+        if not isinstance(hashes, dict):
+            hashes = {}
+        for key in ("metrics_stable", "trades", "equity"):
+            if key not in hashes or key not in now.get("hashes", {}) or now["hashes"][key] != hashes[key]:
+                failures.append(f"{name}.{key}: missing or changed")
+        if now.get("status") != "PASS":
+            failures.append(f"{name}: nondeterministic {now.get('nondeterministic_metric_keys')}")
+        print(f"{name}: output_files={now.get('output_files')}")
     for line in failures:
         print(f"DIFF {line}")
     print("IDENTICAL" if not failures else f"CHANGED ({len(failures)})")
