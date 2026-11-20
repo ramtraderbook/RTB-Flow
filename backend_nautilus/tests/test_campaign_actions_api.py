@@ -77,6 +77,22 @@ def test_reads_are_read_only(tmp_path, monkeypatch, populated):
     assert ('campaign_stage_runs' in names) == populated
 
 
+def test_multistep_web_argv_passes_cli_timestamp_guard(tmp_path):
+    import subprocess
+    from backend_nautilus.api import campaign_actions as actions
+
+    body = actions.RunBody(max_steps=2, run_timeout_s=10, cleanup_timeout_s=2,
+                           staging_root=str(tmp_path / 'staging'), examples=str(tmp_path / 'examples'),
+                           smoke_from='2026-01-01', smoke_to='2026-01-02')
+    argv = actions._build_run_argv(tmp_path / 'missing.db', 'c', 'd', 'cfg', body,
+                                   {'staging_root': body.staging_root, 'examples': body.examples})
+    assert '--ts-ms' not in argv
+    result = subprocess.run(argv, cwd=actions._PROJECT_ROOT, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0  # Missing database, after parsing and the timestamp guard.
+    assert '--ts-ms requires --max-steps 1' not in result.stdout + result.stderr
+    assert 'database' in (result.stdout + result.stderr).lower()
+
+
 def test_web_job_lifecycle(tmp_path, monkeypatch):
     import json
     import threading
@@ -125,8 +141,8 @@ def test_web_job_lifecycle(tmp_path, monkeypatch):
     args = observed['args']
     assert args[:4] == [sys.executable, '-B', 'scripts/run_campaign.py', 'run']
     assert args[4:12] == ['--db', str(actions.Path(actions._db_path()).resolve()), '--config-id', 'cfg', '--campaign-id', 'c', '--candidate-id', 'd']
-    assert args[12:24] == ['--results-root', str(tmp_path.resolve()), '--smoke-from', '2026-01-01', '--smoke-to', '2026-01-02', '--actor', 'web-operator', '--ts-ms', args[21], '--max-steps', '1']
-    assert args[24:] == ['--run-timeout-s', '10.0', '--cleanup-timeout-s', '2.0', '--staging-root', str(tmp_path / 'staging'), '--examples', str(tmp_path / 'examples')]
+    assert args[12:22] == ['--results-root', str(tmp_path.resolve()), '--smoke-from', '2026-01-01', '--smoke-to', '2026-01-02', '--actor', 'web-operator', '--max-steps', '1']
+    assert args[22:] == ['--run-timeout-s', '10.0', '--cleanup-timeout-s', '2.0', '--staging-root', str(tmp_path / 'staging'), '--examples', str(tmp_path / 'examples')]
     assert 'secret' not in repr(args)
     assert 'secret' not in (tmp_path / 'campaign_web_jobs' / (job_id + '.log')).read_text()
     assert not actions.job_runner.list('other')

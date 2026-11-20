@@ -182,7 +182,8 @@ def _write_robustness(path, **overrides) -> None:
     # -- same guard `WfoGate` already applies to `wfo.json`. Defaults to the
     # in-sample window; a test can override it to probe the guard itself.
     payload = {
-        "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+        "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO,
+                "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
         "bootstrap": {"pnl_ci_low": 10.0},
         "montecarlo": {"p_value": 0.01},
         "overfit_stats": {"dsr": 0.7, "pbo": 0.2, "n_trials": 25},

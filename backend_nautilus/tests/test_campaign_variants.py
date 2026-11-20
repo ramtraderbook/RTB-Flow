@@ -53,6 +53,27 @@ def test_variant_refused_after_replay_evidence(setup):
     assert snapshot(db) == before
 
 
+@pytest.mark.parametrize('stage', ['replay', 'oos'])
+@pytest.mark.parametrize('status', ['SPAWNING', 'RUNNING'])
+def test_variant_refused_while_stage_in_flight(setup, stage, status):
+    from types import SimpleNamespace
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.funnel import FunnelStore
+
+    db, configs = setup
+    probe = SimpleNamespace(current_identity=lambda: (123, SimpleNamespace(alive=True, created_at=1)))
+    runs = StageRunStore(db, lambda: 2, probe)
+    claim = runs.claim('camp', 'first', stage, 'plan', 'input', 'owner', 100)
+    assert claim.acquired
+    if status == 'RUNNING':
+        runs.mark_spawned(claim.run['run_id'], 'owner', 456, 1)
+    before = snapshot(db)
+    with pytest.raises(ValueError, match='stage in flight'):
+        intake.add_variant(db, configs[1], 'camp', 'v1', 3)
+    assert snapshot(db) == before
+    assert FunnelStore(db).status('camp')['funnel'] is None
+
+
 def test_variants_and_refusals(setup):
     db, configs = setup
     for i in (1, 2):

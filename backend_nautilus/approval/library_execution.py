@@ -170,6 +170,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     return {'status': 'AWAITING_OWNER', 'state': state.value, 'steps': steps,
                             'next_action': 'review evidence; rerun with --allow-real-approval-evidence to record APPROVED_FOR_REAL evidence (never arms mainnet)'}
                 stage_for_gate = stage_inputs
+                paper_evidence_id = None
                 if state in {CampaignState.APPROVED_FOR_PAPER, CampaignState.PAPER_PASSED}:
                     evidence = EvidenceIngestStore(db_path)
                     kind = 'paper' if state == CampaignState.APPROVED_FOR_PAPER else 'testnet'
@@ -178,6 +179,10 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         return {'status': 'AWAITING_EVIDENCE', 'kind': kind, 'state': state.value,
                                 'steps': steps, 'next_action': f'run_campaign.py ingest-evidence --kind {kind} ...'}
                     if kind == 'paper':
+                        active = [record for record in records if record.get('superseded_by') is None]
+                        if len(active) != 1:
+                            return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': 'paper evidence unavailable or ambiguous'}
+                        paper_evidence_id = active[0]['evidence_id']
                         try:
                             snapshot, replay = evidence.verified_paper_inputs(campaign_id, candidate_id)
                         except EvidenceRejected as exc:
@@ -226,6 +231,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             runs.fail(claim.run['run_id'], owner_id)
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': 'step timed out'}
                     except (OSError, RuntimeError, ApprovalError) as exc:
+                        if claim and cleanup_proven[0]:
+                            runs.fail(claim.run['run_id'], owner_id)
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': str(exc)}
                     # A returned bounded runner has confirmed containment cleanup.
                     # An exception during the runner leaves child absence unknown,
@@ -246,10 +253,15 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         CampaignState.WFO_PASSED: ('sensitivity', stage_inputs.robustness_json_path),
                     }
                     planned = spawning.get(state)
-                    if planned and planned[1] is None:
+                    if planned and (planned[1] is None or planned[0] == 'cribado'):
                         report = run_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
                                                providers=preflight_providers)
-                        if not report['ok']:
+                        if planned[1] is None:
+                            blocked = not report['ok']
+                        else:
+                            blocked = any(item['id'] == 'depth_routing' and item['status'] != 'pass'
+                                          for item in report['items'])
+                        if blocked:
                             return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                     staged = stage_validated_yaml(staging_root, name, data, config['version_id'])
                     read_verified_staged_yaml(staged, config['version_id'])
@@ -262,17 +274,48 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                                 raise StateChanged()
                             return super().claim(*args, **kwargs)
 
-                    driver = CampaignDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
+                    class EvidenceChanged(Exception):
+                        pass
+
+                    class CheckedDriver(CampaignDriver):
+                        async def _evaluate_stage(self, gate_id, ctx, inputs, poll_interval_s):
+                            result = await super()._evaluate_stage(gate_id, ctx, inputs, poll_interval_s)
+                            if gate_id == 'paper' and paper_evidence_id is not None:
+                                active = [r['evidence_id'] for r in evidence.records(campaign_id, candidate_id, 'paper')
+                                          if r.get('superseded_by') is None]
+                                if active != [paper_evidence_id]:
+                                    raise EvidenceChanged()
+                                result = replace(result, details={**result.to_plain_dict(), 'evidence_id': paper_evidence_id})
+                            return result
+
+                    paper_claim = None
+                    paper_runs = None
+                    if paper_evidence_id is not None:
+                        paper_runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
+                        plan = hashlib.sha256(json.dumps(['paper', paper_evidence_id]).encode()).hexdigest()
+                        paper_claim = paper_runs.claim(campaign_id, candidate_id, 'paper', plan,
+                            config['version_id'], owner_id, 60_000,
+                            stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000), expected_state=state.value)
+                        if not paper_claim.acquired:
+                            return {'status': 'BUSY', 'reason': paper_claim.reason,
+                                    'run_id': (paper_claim.run or {}).get('run_id'), 'stage': 'paper'}
+
+                    driver = CheckedDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
                         strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
                         logs_dir=str(results_root / 'logs'), job_manager=jobs,
                         owner_id=owner_id, clock=stage_clock,
                         stage_runs=CheckedStageRuns(db_path, stage_clock, SystemProcessProbe()),
                         stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
                         defer_job_cleanup=True)
+                    paper_finished = False
                     try:
                         approval_option = {'allow_approved_for_real': True} if initial_real_opt_in else {}
                         outcome = await driver.resume(now_ms=timestamp, actor=actor,
                             stage_inputs=stage_for_gate, **approval_option)
+                        paper_finished = outcome.verdict in {Verdict.PASS, Verdict.FAIL}
+                    except EvidenceChanged:
+                        return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                'error': 'evidence superseded during evaluation'}
                     except StateChanged:
                         return {'status': 'BUSY', 'reason': 'state_changed'}
                     except StageRunBusy as exc:
@@ -281,6 +324,12 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                                     'steps': steps, 'next_action': 'review evidence; rerun with --allow-real-approval-evidence (never arms mainnet)'}
                         return {'status': 'BUSY', 'reason': exc.reason,
                                 'run_id': exc.run.get('run_id'), 'stage': exc.run.get('stage')}
+                    finally:
+                        if paper_claim is not None:
+                            if paper_finished:
+                                paper_runs.complete(paper_claim.run['run_id'], owner_id, paper_evidence_id)
+                            else:
+                                paper_runs.fail(paper_claim.run['run_id'], owner_id)
                     steps += 1
                     if outcome.verdict in {Verdict.ENGINE_ERROR, Verdict.INCONCLUSIVE}:
                         return {'status': 'BLOCKED', 'state': store.get_candidate(candidate_id)['state'], 'steps': steps}

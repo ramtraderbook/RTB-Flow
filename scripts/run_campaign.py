@@ -102,6 +102,8 @@ def _positive_probability(value):
 
 
 def run_candidate(args):
+    if args.ts_ms is not None and args.max_steps > 1:
+        raise ValueError('--ts-ms requires --max-steps 1')
     # Lazy imports keep the existing intake/checkpoint commands independent.
     import asyncio
     from backend_nautilus.approval.library_execution import execute_library
@@ -130,7 +132,8 @@ def run_candidate(args):
         results_root=absolute(args.results_root), examples_path=absolute(args.examples),
         smoke_from=args.smoke_from, smoke_to=args.smoke_to, run_timeout_s=args.run_timeout_s,
         cleanup_timeout_s=args.cleanup_timeout_s, max_steps=args.max_steps,
-        now_ms=lambda: args.ts_ms, actor=args.actor, stage_inputs=stage,
+        now_ms=lambda: args.ts_ms if args.ts_ms is not None else int(time.time() * 1000),
+        actor=args.actor, stage_inputs=stage,
         allow_real_approval_evidence=getattr(args, 'allow_real_approval_evidence', False)))
 
 
@@ -168,7 +171,7 @@ def main():
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'staging-root',
                    'results-root', 'examples', 'smoke-from', 'smoke-to', 'actor'):
         run.add_argument('--' + option, required=True)
-    run.add_argument('--ts-ms', type=int, required=True, help='Caller metadata timestamp for this invocation; not exchange sim-time.')
+    run.add_argument('--ts-ms', type=int, help='Fixed metadata timestamp for testing only; requires --max-steps 1. Otherwise read wall clock per step (not exchange sim-time).')
     run.add_argument('--run-timeout-s', type=float, required=True, help='Finite positive per-process run budget; not a global deadline.')
     run.add_argument('--cleanup-timeout-s', type=float, required=True, help='Finite positive per-process cleanup budget.')
     run.add_argument('--max-steps', type=int, required=True, help='Positive maximum number of persisted advancement attempts.')

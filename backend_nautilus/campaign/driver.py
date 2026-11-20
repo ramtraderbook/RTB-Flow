@@ -675,6 +675,18 @@ class CampaignDriver:
                 f"candidate_id={self._candidate_id!r} no existe bajo "
                 f"campaign_id={self._campaign_id!r}"
             )
+        # Repair the apply/bind crash window before selecting any subsequent gate.
+        look = self._store._conn.execute(
+            'SELECT candidate_id, verdict FROM campaign_oos_looks WHERE campaign_id=?',
+            (self._campaign_id,),
+        ).fetchone()
+        if look and look['candidate_id'] == self._candidate_id and look['verdict'] is None:
+            rows = [row for row in self._store.list_gate_results(self._candidate_id)
+                    if row['gate_id'] == 'oos' and row['verdict'] in ('PASS', 'FAIL')]
+            if rows:
+                row = rows[-1]
+                self._store.bind_oos_verdict(campaign_id=self._campaign_id,
+                    candidate_id=self._candidate_id, verdict=row['verdict'], gate_result_id=row['id'])
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
         if gate_id == 'approved_for_real' and not allow_approved_for_real:
@@ -959,9 +971,13 @@ class CampaignDriver:
                 sessions_root=stage_inputs.sessions_root,
             )
         if gate_id == "approved_for_real":
-            return ApprovedForRealGate().evaluate(
-                ctx, evidence_links=self._approval_evidence_links()
-            )
+            links = self._approval_evidence_links()
+            error = self._verify_approval_artifacts()
+            if error:
+                return GateResult(gate_id, ctx.campaign_id, ctx.candidate_id,
+                                  Verdict.INCONCLUSIVE, None, None,
+                                  {'evidence_links': links, 'reason': error}, ctx.now_ms)
+            return ApprovedForRealGate().evaluate(ctx, evidence_links=links)
         raise UnknownStageError(
             f"gate_id={gate_id!r} sin handler declarado en driver.py"
         )
@@ -1293,6 +1309,41 @@ class CampaignDriver:
             scenarios_results_root=stage_inputs.results_root,
             latency_results_root=stage_inputs.latency_results_root,
         )
+
+    def _verify_approval_artifacts(self) -> str | None:
+        """Reopen the exact prerequisite artifacts and their referenced files."""
+        def verify(path, digest):
+            if not isinstance(path, str) or not path or not isinstance(digest, str) or not digest:
+                raise ValueError('missing artifact path or hash')
+            if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
+                raise ValueError(f'artifact hash mismatch: {path}')
+
+        try:
+            rows = self._store.list_gate_results(self._candidate_id)
+            for gate in ('replay', 'paper', 'testnet'):
+                row = next(r for r in rows if r['gate_id'] == gate and r['verdict'] == 'PASS')
+                verify(row['artifact_path'], row['artifact_sha256'])
+                details = json.loads(row['details_json'])
+                if gate == 'paper':
+                    refs = details['artifact_refs']
+                    for name in ('metrics', 'trades', 'snapshot'):
+                        verify(refs[name]['path'], refs[name]['sha256'])
+                if gate == 'testnet':
+                    sessions = details['accepted_sessions']
+                    if not isinstance(sessions, list) or not sessions:
+                        raise ValueError('missing accepted testnet sessions')
+                    for session in sessions:
+                        verify(session['snapshot_path'], session['snapshot_sha256'])
+                    evidence = json.loads(Path(row['artifact_path']).read_bytes())
+                    root = Path(details['sessions_root']).resolve()
+                    for session in evidence['sessions']:
+                        path = (root / session['snapshot_path']).resolve()
+                        if root not in path.parents:
+                            raise ValueError('testnet snapshot escapes sessions root')
+                        verify(str(path), session['snapshot_sha256'])
+        except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
+            return f'approval evidence unavailable or invalid: {exc}'
+        return None
 
     def _approval_evidence_links(self) -> dict[str, dict[str, int | str]]:
         """Return exactly one PASS row with a concrete hash for each prerequisite."""

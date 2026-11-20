@@ -106,7 +106,8 @@ def _real_gate_failure(tmp_path, gate_id, store, ctx):
         artifact = tmp_path / "robustness.json"
         artifact.write_text(json.dumps({
             "run": {"strategy": "alpha", "date_from": "2025-12-01",
-                    "date_to": "2026-01-31"},
+                    "date_to": "2026-01-31", "execution_mode": "nautilus_trade_fill",
+                    "validation_status": "VALIDATED"},
             "overfit_stats": {"dsr": 0.1}, "strategy_yaml_sha256": _YAML_SHA,
         }))
         result = SensitivityGate(

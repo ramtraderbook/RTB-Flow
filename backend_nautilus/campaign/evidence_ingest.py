@@ -300,6 +300,13 @@ class EvidenceIngestStore:
             if len(active) > 1:
                 raise EvidenceRejected('paper evidence unavailable or ambiguous')
             if active:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_stage_runs'").fetchone():
+                    try:
+                        busy = conn.execute("SELECT 1 FROM campaign_stage_runs WHERE campaign_id=? AND candidate_id=? AND stage='paper' AND status IN ('SPAWNING','RUNNING') LIMIT 1", (campaign_id, candidate_id)).fetchone()
+                    except sqlite3.DatabaseError as exc:
+                        raise EvidenceRejected('paper stage run cannot be inspected') from exc
+                    if busy:
+                        raise EvidenceRejected('paper stage run active; supersede refused')
                 if supersede != active[0]['evidence_id'] or not isinstance(supersede_reason, str) or not supersede_reason.strip():
                     raise EvidenceRejected('active paper evidence exists; re-ingest with supersede=<evidence_id> and a reason')
                 if conn.execute("SELECT 1 FROM campaign_gate_results WHERE campaign_id=? AND candidate_id=? AND gate_id='paper' AND verdict IN ('PASS','FAIL') LIMIT 1", (campaign_id, candidate_id)).fetchone():

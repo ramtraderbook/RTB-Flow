@@ -502,7 +502,11 @@ def test_postpaper_evidence_only(inputs, tmp_path, monkeypatch, state, flag):
             return SimpleNamespace(verdict=Verdict.PASS)
     monkeypatch.setattr(execution, 'CampaignDriver', Driver)
     monkeypatch.setattr(execution, 'run_preflight', lambda *a, **kw: pytest.fail('preflight'))
-    monkeypatch.setattr(execution.StageRunStore, 'claim', lambda *a, **kw: pytest.fail('producer claim'))
+    original_claim = execution.StageRunStore.claim
+    def claim_paper_only(self, campaign, candidate, stage, *args, **kwargs):
+        assert stage == 'paper'
+        return original_claim(self, campaign, candidate, stage, *args, **kwargs)
+    monkeypatch.setattr(execution.StageRunStore, 'claim', claim_paper_only)
     monkeypatch.setattr(execution.JobManager, 'spawn', lambda *a, **kw: pytest.fail('spawn'))
     result = asyncio.run(execute_library(**inputs))
     if state == 'TESTNET_PASSED' and not flag:
@@ -604,3 +608,29 @@ def test_execute_paper_uses_superseding_evidence(inputs, tmp_path, monkeypatch):
     assert result['steps'] == 1
     assert seen[0].paper_session_snapshot_path == second['snapshot_copy_path']
     assert seen[0].paper_replay_results_dir == second['replay_copy_dir']
+
+
+def test_failed_semantic_run_is_retryable(inputs, monkeypatch):
+    import sqlite3, subprocess, sys
+    from backend_nautilus.approval.library_execution import BoundedSubprocessRunner
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import SystemProcessProbe
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='SMOKE_PASSED' WHERE candidate_id='d'")
+    monkeypatch.setattr(BoundedSubprocessRunner, '__call__', lambda *a, **kw: subprocess.run([sys.executable, '-c', 'import sys; sys.exit(1)'], capture_output=True, text=True))
+    assert asyncio.run(execute_library(**inputs))['status'] == 'BLOCKED'
+    assert asyncio.run(execute_library(**inputs))['status'] == 'BLOCKED'
+    runs = StageRunStore(inputs['db_path'], lambda: 1, SystemProcessProbe()).list_runs('d')
+    assert sorted((r['attempt'], r['status']) for r in runs) == [(1, 'FAILED'), (2, 'FAILED')]
+
+
+def test_supplied_cribado_checks_depth(inputs):
+    import sqlite3
+    from backend_nautilus.campaign.driver import StageInputs
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    inputs['stage_inputs'] = StageInputs(cribado_results_dir='supplied')
+    inputs['preflight_providers']['depth_routing'] = lambda *a: True
+    assert asyncio.run(execute_library(**inputs))['status'] == 'PREFLIGHT_BLOCKED'

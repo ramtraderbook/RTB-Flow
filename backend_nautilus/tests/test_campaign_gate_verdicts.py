@@ -972,6 +972,24 @@ class TestSensitivityGate:
     `date_from`/`date_to` dentro de `_IS_FROM`/`_IS_TO`, y cada test que
     llega a evaluar el veredicto siembra la campana (`_seed_campaign`)."""
 
+    @pytest.mark.parametrize("field,value", [
+        ("execution_mode", "compat_fixed_slippage"),
+        ("validation_status", "SCREENING"),
+        ("strategy", "other-candidate"),
+    ])
+    def test_rejects_non_replay_or_wrong_strategy(self, tmp_path, field, value):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        run = {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO,
+               "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"}
+        run[field] = value
+        path = tmp_path / "robustness.json"
+        path.write_text(json.dumps({"run": run, "strategy_yaml_sha256": _MINTED_HASH,
+                                    "overfit_stats": {"dsr": 0.8}}), encoding="utf-8")
+        result = SensitivityGate(store, SensitivityThresholds(dsr_min=0.7)).evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(path))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
     def test_missing_thresholds_refuses(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         gate = SensitivityGate(store, None)
@@ -989,7 +1007,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "bootstrap": {"pnl_ci_low": -5.0},  # diagnostic-only: negative, never gates
             "montecarlo": {"p_value": 0.9},  # diagnostic-only: high, never gates
             "overfit_stats": {"dsr": 0.7, "pbo": 0.9},  # pbo diagnostic-only, never gates
@@ -1016,7 +1034,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "overfit_stats": {"dsr": DSR_MIN},
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")
@@ -1034,7 +1052,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "bootstrap": {"pnl_ci_low": -999.0},
             "montecarlo": {"p_value": 0.99},
             "overfit_stats": {"dsr": 0.9, "pbo": 1.0},
@@ -1052,7 +1070,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "bootstrap": {"pnl_ci_low": 10.0},
             "montecarlo": {"p_value": 0.01},
             "overfit_stats": {"dsr": 0.1, "pbo": 0.2},
@@ -1070,7 +1088,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "bootstrap": {"pnl_ci_low": 10.0},
             "montecarlo": {"p_value": 0.01},
             "overfit_stats": {"dsr": None, "pbo": None},  # e.g. n_trades < 3
@@ -1095,7 +1113,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "overfit_stats": {"dsr": True},
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")
@@ -1112,7 +1130,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "overfit_stats": {"dsr": float("nan")},
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")
@@ -1177,7 +1195,7 @@ class TestSensitivityGate:
         _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "run": {"strategy": _STRATEGY, "date_from": "2026-04-20", "date_to": _OOS_TO},
+            "run": {"strategy": _STRATEGY, "date_from": "2026-04-20", "date_to": _OOS_TO, "execution_mode": "nautilus_trade_fill", "validation_status": "VALIDATED"},
             "overfit_stats": {"dsr": 0.9},
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")

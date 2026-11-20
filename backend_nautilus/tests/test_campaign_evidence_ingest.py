@@ -299,3 +299,39 @@ def test_legacy_unique_schema_migrates_on_supersede(evidence):
     second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='corrected')
     assert len(store.records('c', 'd', 'paper')) == 2
     assert store.verified_paper_inputs('c', 'd')[1] == second['replay_copy_dir']
+
+
+def test_supersede_refused_during_paper_run(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import SystemProcessProbe
+    first = ingest(evidence)
+    runs = StageRunStore(evidence[0], lambda: 1, SystemProcessProbe())
+    assert runs.claim('c', 'd', 'paper', 'plan', 'input', 'owner', 60000).acquired
+    (evidence[2] / 'trades.json').write_text('[1]', encoding='utf-8')
+    with pytest.raises(EvidenceRejected, match='paper.*run'):
+        EvidenceIngestStore(evidence[0]).ingest('paper', 'c', 'd', evidence[1], 1704067400001,
+            replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='replace')
+
+
+def test_library_refuses_paper_evidence_superseded_before_claim(evidence, inputs, monkeypatch):
+    import asyncio
+    from backend_nautilus.approval.library_execution import execute_library
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    from backend_nautilus.campaign.store import CampaignStore
+    first = ingest(evidence)
+    original = EvidenceIngestStore.verified_paper_inputs
+    def interleave(self, campaign, candidate):
+        paths = original(self, campaign, candidate)
+        (evidence[2] / 'trades.json').write_text('[1]', encoding='utf-8')
+        self.ingest('paper', campaign, candidate, evidence[1], 1704067400001,
+                    replay_dir=evidence[2], evidence_root=evidence[4],
+                    supersede=first['evidence_id'], supersede_reason='replacement')
+        return paths
+    monkeypatch.setattr(EvidenceIngestStore, 'verified_paper_inputs', interleave)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED'
+    assert result['error'] == 'evidence superseded during evaluation'
+    with CampaignStore(str(evidence[0]), read_only=True) as store:
+        assert store.get_candidate('d')['state'] == 'APPROVED_FOR_PAPER'
+        assert not store.list_gate_results('d')

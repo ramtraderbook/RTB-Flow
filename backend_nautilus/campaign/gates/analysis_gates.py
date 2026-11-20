@@ -508,6 +508,15 @@ class SensitivityGate:
         # `assert_window_is_in_sample` (que no asume "sin overlap" ante una
         # ventana no legible).
         run = payload.get("run")
+        if not isinstance(run, dict) or any(run.get(key) != value for key, value in {
+            "execution_mode": "nautilus_trade_fill",
+            "validation_status": "VALIDATED",
+            "strategy": ctx.strategy_name,
+        }.items()):
+            return engine_error_result(
+                gate_id=self.gate_id, ctx=ctx, artifact_path=str(path),
+                artifact_sha256=digest, reason="robustness run is not a validated candidate Replay",
+            )
         run_from = run.get("date_from") if isinstance(run, dict) else None
         run_to = run.get("date_to") if isinstance(run, dict) else None
         self._store.assert_window_is_in_sample(

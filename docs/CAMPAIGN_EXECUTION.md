@@ -59,10 +59,10 @@ Use the Nautilus Python environment and an existing linked candidate. Repeating 
   --staging-root "$STAGING_ROOT" --results-root "$RESULTS_ROOT" \
   --examples "$EXAMPLES_JSON" --smoke-from "$IS_FROM" --smoke-to "$IS_TO" \
   --run-timeout-s "$RUN_TIMEOUT_S" --cleanup-timeout-s "$CLEANUP_TIMEOUT_S" \
-  --max-steps "$MAX_STEPS" --actor "$ACTOR" --ts-ms "$NOW_MS"
+  --max-steps "$MAX_STEPS" --actor "$ACTOR"
 ```
 
-Paths resolve from the invocation directory before entering the service. Smoke dates are inclusive full UTC dates (`YYYY-MM-DD`) inside IS; authored semantic examples retain their half-open windows. `--ts-ms` is the explicit metadata timestamp reused for this bounded invocation, not exchange sim-time. Supply a current timestamp when resuming. `--actor` is a label, not authenticated-human proof.
+Paths resolve from the invocation directory before entering the service. Smoke dates are inclusive full UTC dates (`YYYY-MM-DD`) inside IS; authored semantic examples retain their half-open windows. The CLI reads the wall clock per step for metadata timestamps, not exchange sim-time. `--ts-ms` is only for deterministic single-step tests and requires `--max-steps 1`. `--actor` is a label, not authenticated-human proof.
 
 Optional existing evidence: `--cribado-results-dir`, `--replay-results-dir`, `--oos-results-dir`, `--wfo-json-path`, `--robustness-json-path`, `--scenarios-results-root`, and `--latency-results-root`. These inputs are not represented as newly generated or financially certified. Scenarios/latency default to the explicit results root; absent evidence stops rather than being manufactured. Warning/caution acceptance remains off.
 

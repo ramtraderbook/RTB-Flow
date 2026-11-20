@@ -118,7 +118,7 @@ def _build_run_argv(db, campaign_id, candidate_id, config_id, body, paths):
     argv = [sys.executable, '-B', 'scripts/run_campaign.py', 'run', '--db', str(Path(db).resolve()),
             '--config-id', config_id, '--campaign-id', campaign_id, '--candidate-id', candidate_id,
             '--results-root', str(_RESULTS_ROOT.resolve()), '--smoke-from', body.smoke_from,
-            '--smoke-to', body.smoke_to, '--actor', body.actor, '--ts-ms', str(_now_ms()),
+            '--smoke-to', body.smoke_to, '--actor', body.actor,
             '--max-steps', str(body.max_steps), '--run-timeout-s', str(body.run_timeout_s),
             '--cleanup-timeout-s', str(body.cleanup_timeout_s)]
     for name, value in paths.items():

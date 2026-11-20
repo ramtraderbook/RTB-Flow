@@ -39,6 +39,28 @@ def inventory(root):
             for p in root.rglob('*') if p.is_file() and not p.name.endswith('-shm')}
 
 
+def test_run_multistep_uses_fresh_clock_per_transition(inputs, tmp_path, monkeypatch, capsys):
+    args = command(inputs)[:-2] + ['--max-steps', '2']
+    clock = iter(range(1000, 1100))
+    monkeypatch.setattr(cli.time, 'time', lambda: next(clock))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', [str(SCRIPT), *args])
+    assert cli.main() == 0
+    capsys.readouterr()
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        transitions = store.list_transitions('d')
+        assert len(transitions) == 2
+        assert transitions[0]['ts_ms'] < transitions[1]['ts_ms']
+
+
+def test_run_rejects_fixed_timestamp_for_multiple_steps(inputs, tmp_path):
+    before = inventory(tmp_path)
+    result = invoke(tmp_path, *command(inputs), '--max-steps', '2')
+    assert result.returncode == 2
+    assert '--ts-ms' in result.stderr and '--max-steps' in result.stderr
+    assert inventory(tmp_path) == before
+
+
 def test_run_then_resume_real_service_without_replay(inputs, tmp_path):
     for state in ('GENERATED', 'STATIC_VALIDATED'):
         result = invoke(tmp_path, *command(inputs))

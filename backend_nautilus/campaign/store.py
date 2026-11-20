@@ -835,6 +835,12 @@ class CampaignStore:
                 raise ValueError('campaign OOS already reserved')
             if self._conn.execute("SELECT 1 FROM campaign_gate_results WHERE campaign_id=? AND gate_id='replay' LIMIT 1", (campaign_id,)).fetchone():
                 raise ValueError('campaign already has Replay evidence')
+            stage_table = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_stage_runs'").fetchone()
+            if stage_table and self._conn.execute("""SELECT 1 FROM campaign_stage_runs r
+                JOIN campaign_candidates c ON c.campaign_id=r.campaign_id AND c.candidate_id=r.candidate_id
+                WHERE c.campaign_id=? AND r.stage IN ('replay','oos')
+                AND r.status IN ('SPAWNING','RUNNING') LIMIT 1""", (campaign_id,)).fetchone():
+                raise ValueError('stage in flight')
             table = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
             if table:
                 funnel = self._conn.execute('SELECT status FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
