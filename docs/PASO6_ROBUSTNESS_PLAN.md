@@ -37,6 +37,10 @@
 
 Diagnóstico sobre trades de fresh Replay, no un gate salvo umbrales declarados por la campaña. La permutación existente se conserva; un stream independiente aplica costo fijo y slippage uniforme por trade, bootstrap IID y dropout, en ese orden. `--mc-sims` (1000), `--mc-cost-per-trade` (0), `--mc-slippage-max` (0), `--mc-dropout-p` (0.10) y `--mc-ruin-floor` (0.5) configuran los paths; los costos son moneda cotizada y la ruina es equity estrictamente inferior al piso fraccional. Se publican percentiles de drawdown, profit y expectancy, probabilidad de ruina y comparación del drawdown observado con p90. El bootstrap IID no preserva dependencia serial. DSR expone N, skew, kurtosis cruda, Sharpe por observación, benchmark esperado, PSR contra cero y definición de trials (`--trial-definition`, default `caller-supplied`); la campaña debe declarar `campaign search-cost ledger` al aportar su ledger.
 
+## OAT sensitivity plateau (RTB-MT5 port)
+
+`scripts/run_oat_sensitivity.py plan --yaml Y --params JSON --out DIR` genera un plan y YAMLs por hash; el operador ejecuta cada fresh Replay Nautilus por separado. `evaluate --plan plan.json --results JSON --out report.json` consume el mapa point_id → directorio y exige VALIDATED, `nautilus_trade_fill` y el hash YAML correspondiente. No ejecuta replays ni acepta Cribado. Los vecinos inválidos se excluyen del denominador: `robust_fraction = n_robust / (n_neighbours - n_invalid)`; si todos son inválidos, o el baseline es inválido, no rentable o tiene menos de 10 trades, la fracción es `null`. La API `build_oat_plan` retorna `(plan, mapping de point_id a bytes YAML)`.  La referencia RTB-MT5 es `robust_fraction ≥ 0.70`, retención 0.5 y al menos 10 trades. Es diagnóstico hasta que una campaña declare el umbral, no un gate automático.
+
 ## Fold profit concentration (RTB-MT5 port)
 
 El WFO informa la mayor participación de un fold rentable en el beneficio de folds rentables; la campaña puede declarar `--wfo-max-fold-profit-share` como umbral opcional. La referencia RTB-MT5 es 0.65; sin umbral declarado es diagnóstico, no aprobación automática.
