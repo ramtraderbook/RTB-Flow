@@ -191,7 +191,7 @@ const campaignPath = (id: string) => `${API_BASE}/api/campaigns/${encodeURICompo
 const candidatePath = (id: string, candidate: string) => `${campaignPath(id)}/candidates/${encodeURIComponent(candidate)}`
 async function postJson<T>(url: string, body: unknown, token: string): Promise<T> {
   let response: Response
-  try { response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { 'X-RTB-Live-Token': token } : {}) }, body: JSON.stringify(body) }) }
+  try { response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-RTB-Campaign-Action': '1', ...(token ? { 'X-RTB-Live-Token': token } : {}) }, body: JSON.stringify(body) }) }
   catch (error: any) { throw { status: 0, detail: error?.message ?? 'network error' } as ApiError }
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
@@ -203,7 +203,7 @@ export const createCampaign = (body: { config_id: string; campaign_id: string; c
 export const addVariant = (id: string, body: { config_id: string; candidate_id: string }, token: string) => postJson<unknown>(`${campaignPath(id)}/variants`, body, token)
 export const approveParameters = (id: string, candidate: string, body: { config_id: string; params: Record<string, unknown>; expected_yaml_sha256: string }, token: string) => postJson<unknown>(`${candidatePath(id, candidate)}/approve-parameters`, body, token)
 export const campaignPreflight = (id: string, candidate: string, body: { stage?: string }, token: string) => postJson<Preflight>(`${candidatePath(id, candidate)}/preflight`, body, token)
-export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
+export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string; dsr_min?: number; sensitivity_n_trials?: number }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
 export const openFunnel = (id: string, k: number, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/open`, { k }, token)
 export const freezeFunnel = (id: string, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/freeze`, {}, token)
 export const discardCandidate = (id: string, candidate_id: string, reason: string, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/discard`, { candidate_id, reason }, token)

@@ -10,8 +10,10 @@ from fastapi import Depends, FastAPI
 def request(app, path, host='127.0.0.1', headers=None, method='GET', payload=None):
     async def run():
         transport = httpx.ASGITransport(app=app, client=(host, 1234))
+        defaults = {'Host': 'localhost', 'X-RTB-Campaign-Action': '1'} if method == 'POST' else {}
+        defaults.update(headers or {})
         async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
-            return await client.request(method, path, headers=headers, json=payload)
+            return await client.request(method, path, headers=defaults, json={} if method == 'POST' and payload is None else payload)
     return asyncio.run(run())
 
 
@@ -162,6 +164,108 @@ def test_runner_exit_codes(tmp_path, monkeypatch, code):
     assert job['started_at'] and job['ended_at']
 
 
+def test_run_security_and_thresholds(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kw: None)
+    monkeypatch.setattr(actions, '_config_for_candidate', lambda *args: 'cfg')
+    calls = []
+    monkeypatch.setattr(actions.job_runner, 'start', lambda *args: calls.append(args) or 'job')
+    app = FastAPI()
+    app.include_router(actions.router)
+    url = '/api/campaigns/c/candidates/d/run'
+    body = dict(max_steps=3, run_timeout_s=10, cleanup_timeout_s=2, staging_root='s', examples='e', smoke_from='2026-01-01', smoke_to='2026-01-01')
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    outside = tmp_path.parent / 'outside-metrics-test.json'
+    outside.write_text('{}')
+    try:
+        (evidence / 'metrics.json').symlink_to(outside)
+    except OSError:
+        pytest.skip('symlink creation unavailable')
+    assert request(app, url, method='POST', payload={**body, 'cribado_results_dir': 'evidence'}).status_code == 422
+    assert not calls
+    for value in ('\\\\server\\share', 'bad\x00name', '.', 'CON', 'C:foo'):
+        assert request(app, url, method='POST', payload={**body, 'examples': value}).status_code == 422
+    response = request(app, url, method='POST', payload={**body, 'dsr_min': 0.8, 'sensitivity_n_trials': 3})
+    assert response.status_code == 202
+    argv = calls[-1][2]
+    assert argv[argv.index('--dsr-min') + 1] == '0.8'
+    assert argv[argv.index('--sensitivity-n-trials') + 1] == '3'
+
+
+def test_lexical_rejection_before_resolve(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    app = FastAPI()
+    app.include_router(actions.router)
+    body = dict(max_steps=1, run_timeout_s=1, cleanup_timeout_s=1, staging_root='s', examples='\\\\server\\share', smoke_from='2026-01-01', smoke_to='2026-01-01')
+    monkeypatch.setattr(actions.Path, 'resolve', lambda *args, **kwargs: pytest.fail('resolve called'))
+    assert request(app, '/api/campaigns/c/candidates/d/run', method='POST', payload=body).status_code == 422
+
+
+def test_junction_rejected(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    if os.name != 'nt': pytest.skip('Windows junction')
+    from backend_nautilus.api import campaign_actions as actions
+    target = tmp_path / 'target'
+    target.mkdir()
+    junction = tmp_path / 'junction'
+    result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(junction), str(target)], capture_output=True)
+    if result.returncode: pytest.skip('junction creation unavailable')
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    app = FastAPI()
+    app.include_router(actions.router)
+    body = dict(max_steps=1, run_timeout_s=1, cleanup_timeout_s=1, staging_root='s', examples='junction', smoke_from='2026-01-01', smoke_to='2026-01-01')
+    assert request(app, '/api/campaigns/c/candidates/d/run', method='POST', payload=body).status_code == 422
+
+
+def test_outside_path_rejected_before_inspection(tmp_path, monkeypatch):
+    import os
+    from backend_nautilus.api import campaign_actions as actions
+    root = tmp_path / 'results'
+    root.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', root)
+    scanned = []
+    original = os.scandir
+    def scandir(path):
+        scanned.append(str(path))
+        return original(path)
+    monkeypatch.setattr(actions.os, 'scandir', scandir)
+    app = FastAPI()
+    app.include_router(actions.router)
+    body = dict(max_steps=1, run_timeout_s=1, cleanup_timeout_s=1, staging_root=str(outside),
+                examples='e', smoke_from='2026-01-01', smoke_to='2026-01-01')
+    response = request(app, '/api/campaigns/c/candidates/d/run', method='POST', payload=body)
+    assert response.status_code == 422
+    assert not scanned
+
+
+def test_outer_deadline(tmp_path, monkeypatch):
+    import time
+    from backend_nautilus.api import campaign_actions as actions
+    observed = {}
+    class Process:
+        def __init__(self, args, **kwargs): observed.update(kwargs)
+        def wait(self): return 0
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    runner = actions.CampaignJobRunner(Process)
+    body = actions.RunBody(max_steps=3, run_timeout_s=10, cleanup_timeout_s=2, staging_root='s', examples='e', smoke_from='2026-01-01', smoke_to='2026-01-01')
+    job = runner.start('c', 'd', [], body)
+    for _ in range(200):
+        if runner.get(job)['ended_at']: break
+        time.sleep(.01)
+    assert observed['run_timeout_s'] >= 1e100
+    assert observed['cleanup_timeout_s'] == 62
+
+
 def test_real_containment_launcher(tmp_path, monkeypatch):
     import sys
     import time
@@ -185,6 +289,54 @@ def test_real_containment_launcher(tmp_path, monkeypatch):
             break
         time.sleep(.01)
     assert job['status'] == 'done' and job['exit_code'] == 0 and job['result'] == {'status': 'ok'}
+
+
+@pytest.mark.parametrize('headers,content,expected', [
+    ({'Origin': 'https://evil.example'}, b'', 403),
+    ({'Origin': 'https://evil.example', 'Content-Type': 'text/plain'}, b'{}', 403),
+    ({'Origin': 'https://evil.example', 'Content-Type': 'application/x-www-form-urlencoded'}, b'x=1', 403),
+    ({'Host': 'attacker.example:8001', 'X-RTB-Campaign-Action': '1', 'Content-Type': 'application/json'}, b'{}', 403),
+    ({'Host': 'localhost', 'Content-Type': 'application/json'}, b'{}', 403),
+    ({'Host': 'localhost', 'X-RTB-Campaign-Action': '1', 'Content-Type': 'text/plain'}, b'{}', 415),
+    ({'Host': 'localhost', 'X-RTB-Campaign-Action': '1', 'Content-Type': 'application/json'}, b'', 422),
+    ({'Host': 'localhost', 'Origin': 'http://localhost:5173', 'X-RTB-Campaign-Action': '1', 'Content-Type': 'application/json'}, b'{}', 200),
+])
+def test_browser_mutation_boundary(tmp_path, monkeypatch, headers, content, expected):
+    from fastapi.middleware.cors import CORSMiddleware
+    from backend.lab_app import LAB_CORS_ORIGINS
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    db = tmp_path / 'sentinel.db'
+    db.write_bytes(b'unchanged')
+    calls = []
+    class Store:
+        def freeze(self, *args): calls.append(args)
+        def status(self, campaign_id): return {'ok': True}
+    monkeypatch.setattr(actions, '_existing_funnel', lambda campaign_id: Store())
+    app = FastAPI()
+    app.add_middleware(CORSMiddleware, allow_origins=LAB_CORS_ORIGINS, allow_methods=['*'], allow_headers=['*'])
+    app.include_router(actions.router)
+    async def run():
+        transport = httpx.ASGITransport(app=app, client=('127.0.0.1', 1234))
+        async with httpx.AsyncClient(transport=transport, base_url='http://localhost') as client:
+            return await client.post('/api/campaigns/c/funnel/freeze', headers=headers, content=content)
+    response = asyncio.run(run())
+    assert response.status_code == expected
+    assert bool(calls) == (expected == 200)
+    assert db.read_bytes() == b'unchanged'
+
+
+def test_token_mode_enforces_browser_contract(monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', 'secret')
+    app = FastAPI()
+    app.include_router(actions.router)
+    url = '/api/campaigns/c/funnel/freeze'
+    for headers in (
+        {'X-RTB-Live-Token': 'secret', 'Origin': 'https://evil.example'},
+        {'X-RTB-Live-Token': 'secret', 'X-RTB-Campaign-Action': '0'},
+    ):
+        assert request(app, url, method='POST', headers=headers, payload={}).status_code == 403
 
 
 def test_mutation_workflow(tmp_path, monkeypatch):

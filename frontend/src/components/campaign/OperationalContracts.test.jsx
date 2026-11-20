@@ -15,7 +15,7 @@ function mockFetch() {
     if (options?.method === 'POST') return ok(path.endsWith('/run') ? { job_id: 'j' } : path.endsWith('/preflight') ? { ok: true, items: [] } : {})
     if (path.endsWith('/library')) return ok(library)
     if (path.endsWith('/funnel')) return ok({ funnel: null, members: [], attempts: [], discards: [] })
-    if (path.endsWith('/jobs/j')) return ok({ job_id: 'j', status: 'completed', exit_code: 0 })
+    if (path.endsWith('/jobs/j')) return ok({ job_id: 'j', status: 'done', exit_code: 0 })
     if (path.endsWith('/report')) return ok({ campaign_id: 'c', candidate_id: 'a', current_state: 'MINTED', stages: [] })
     if (path.endsWith('/run-report')) return ok({ campaign_id: 'c', candidate_id: 'a', oos_status: 'reserved', in_sample_metrics: null })
     return ok([])
@@ -59,7 +59,26 @@ describe('operational contracts', () => {
     await user.click(screen.getByRole('button',{name:'Congelar funnel'})); await waitFor(() => expect(posts()).toHaveLength(7)); expect(sent(6)).toEqual({})
     await user.type(screen.getByLabelText('Motivo de descarte'),'motivo'); await user.click(screen.getByRole('button',{name:'Descartar candidato'})); await waitFor(() => expect(posts()).toHaveLength(8)); expect(sent(7)).toEqual({candidate_id:'a',reason:'motivo'})
     expect(posts().map(([url]) => new URL(url,'http://localhost').pathname)).toEqual(['/api/campaigns/actions/create','/api/campaigns/c/variants','/api/campaigns/c/candidates/a/approve-parameters','/api/campaigns/c/candidates/a/preflight','/api/campaigns/c/candidates/a/run','/api/campaigns/c/funnel/open','/api/campaigns/c/funnel/freeze','/api/campaigns/c/funnel/discard'])
+    for (const [, options] of posts()) {
+      expect(options.headers['X-RTB-Campaign-Action']).toBe('1')
+      expect(options.headers['Content-Type']).toBe('application/json')
+      expect(JSON.parse(options.body)).toBeTruthy()
+    }
     expect(local).not.toHaveBeenCalled()
+  })
+  it('sends optional sensitivity values with CLI names and rejects non-finite values', async () => {
+    mockFetch(); render(<CampaignActionsPanel selected={selected} onRefresh={vi.fn()}/>); await screen.findByRole('option',{name:/strategy/})
+    fillRun()
+    fireEvent.change(screen.getByLabelText('Umbral mínimo DSR'), {target:{value:'0.75'}})
+    fireEvent.change(screen.getByLabelText('Número de ensayos de sensibilidad'), {target:{value:'12'}})
+    fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'}))
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(sent(0)).toMatchObject({dsr_min:0.75,sensitivity_n_trials:12})
+    await waitFor(() => expect(screen.getByRole('button',{name:'Ejecutar / reanudar'})).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('Umbral mínimo DSR'), {target:{value:'1e999'}})
+    fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/finito/i)
+    expect(posts()).toHaveLength(1)
   })
   it.each([401,403,409,422])('shows error %i and detail', async status => {
     mockFetch(); fetch.mockImplementation(async (url, opts) => opts?.method === 'POST' ? {ok:false,status,json:async()=>({detail:'denied'})} : ok(new URL(url,'http://localhost').pathname.endsWith('/library') ? library : []))
@@ -78,12 +97,29 @@ describe('operational contracts', () => {
     expect(screen.getByText(/server results root/i)).toBeInTheDocument()
   })
   it.each([[0, 'OK'], [2, 'rechazado'], [3, 'ocupado'], [4, 'preflight bloqueado']])('explains terminal exit %i', async (code, message) => {
-    mockFetch(); const base = fetch.getMockImplementation(); fetch.mockImplementation((url,opts) => String(url).endsWith('/jobs/j') ? Promise.resolve(ok({job_id:'j',status:'completed',exit_code:code})) : base(url,opts))
+    mockFetch(); const base = fetch.getMockImplementation(); fetch.mockImplementation((url,opts) => String(url).endsWith('/jobs/j') ? Promise.resolve(ok({job_id:'j',status:code === 0 ? 'done' : 'error',exit_code:code})) : base(url,opts))
     render(<CampaignActionsPanel selected={selected} onRefresh={vi.fn()}/>); await screen.findByRole('option',{name:/strategy/}); fillRun(); fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'}))
     expect(await screen.findByText(new RegExp(`exit ${code}`))).toHaveTextContent(message)
   })
+  it.each([
+    ['error', 4, { status: 'BLOCKED', error: 'preflight issue' }],
+    ['error', 3, { status: 'BLOCKED', error: 'busy' }],
+    ['timeout', null, { status: 'BLOCKED', error: 'timed out' }],
+    ['done', 0, { status: 'AWAITING_APPROVAL' }],
+  ])('stops polling %s exit %s, displays result and enables resume', async (status, exit_code, result) => {
+    mockFetch(); let calls = 0; const base = fetch.getMockImplementation()
+    fetch.mockImplementation((url, opts) => String(url).endsWith('/jobs/j') ? (calls++, Promise.resolve(ok({job_id:'j', status, exit_code, result}))) : base(url, opts))
+    const refresh = vi.fn(); render(<CampaignActionsPanel selected={selected} onRefresh={refresh}/>); await screen.findByRole('option',{name:/strategy/})
+    fillRun(); vi.useFakeTimers(); fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'}))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByRole('button',{name:'Ejecutar / reanudar'})).toBeEnabled()
+    expect(screen.getByRole('status')).toHaveTextContent(result.status)
+    if (result.error) expect(screen.getByRole('status')).toHaveTextContent(result.error)
+    expect(refresh).toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) }); expect(calls).toBe(1)
+  })
   it('polls every two seconds and stops at terminal status with refresh', async () => {
-    mockFetch(); let calls = 0; const base = fetch.getMockImplementation(); fetch.mockImplementation((url,opts) => String(url).endsWith('/jobs/j') ? Promise.resolve(ok({job_id:'j',status:++calls === 1 ? 'running' : 'completed',exit_code:calls === 1 ? null : 3})) : base(url,opts))
+    mockFetch(); let calls = 0; const base = fetch.getMockImplementation(); fetch.mockImplementation((url,opts) => String(url).endsWith('/jobs/j') ? Promise.resolve(ok({job_id:'j',status:++calls === 1 ? 'running' : 'error',exit_code:calls === 1 ? null : 3})) : base(url,opts))
     const refresh = vi.fn(); render(<CampaignActionsPanel selected={selected} onRefresh={refresh}/>); await screen.findByRole('option',{name:/strategy/})
     fillRun(); vi.useFakeTimers(); fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'})); await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
     expect(calls).toBe(1); const before = refresh.mock.calls.length

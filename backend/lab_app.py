@@ -10,6 +10,8 @@ from fastapi.responses import JSONResponse
 
 from backend.api.lab_routers import available_lab_routers
 
+LAB_CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"]
+
 
 def create_lab_app():
     generator_enabled = os.environ.get("RTB_LAB_GENERATOR") == "1"
@@ -34,7 +36,7 @@ def create_lab_app():
     app = FastAPI(title="RTB-Flow Lab", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"],
+        allow_origins=LAB_CORS_ORIGINS,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -96,5 +98,5 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "backend.lab_app:app", host="127.0.0.1",
-        port=int(os.environ.get("RTB_LAB_PORT") or 8001), reload=False, log_level="info",
+        port=int(os.environ.get("RTB_LAB_PORT") or 8001), reload=False, log_level="info", proxy_headers=False,
     )

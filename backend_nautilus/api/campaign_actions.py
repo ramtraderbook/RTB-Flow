@@ -1,6 +1,9 @@
 """Campaign read views and the shared mutation-access dependency."""
 import hmac
 import json
+import ntpath
+import re
+import stat
 import os
 import sqlite3
 import tempfile
@@ -29,6 +32,15 @@ router = APIRouter(prefix='/api/campaigns')
 
 
 def require_campaign_mutation_access(request: Request):
+    from backend.lab_app import LAB_CORS_ORIGINS
+
+    if request.headers.get('X-RTB-Campaign-Action') != '1':
+        raise HTTPException(403, 'campaign action header required')
+    origin = request.headers.get('Origin')
+    if origin is not None and origin not in LAB_CORS_ORIGINS:
+        raise HTTPException(403, 'campaign origin not allowed')
+    if request.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+        raise HTTPException(415, 'campaign mutations require application/json')
     token = os.environ.get('RTB_LIVE_API_TOKEN', '')
     if token:
         header = request.headers.get('X-RTB-Live-Token', '')
@@ -37,8 +49,13 @@ def require_campaign_mutation_access(request: Request):
         candidates = (header, bearer if scheme.lower() == 'bearer' else '')
         if not any(hmac.compare_digest(value.encode(), token.encode()) for value in candidates):
             raise HTTPException(401, 'campaign mutation requires a valid live token')
-    elif request.client is None or request.client.host not in {'127.0.0.1', '::1'}:
-        raise HTTPException(403, 'campaign mutations are loopback-only when RTB_LIVE_API_TOKEN is unset')
+    else:
+        if request.client is None or request.client.host not in {'127.0.0.1', '::1'}:
+            raise HTTPException(403, 'campaign mutations are loopback-only when RTB_LIVE_API_TOKEN is unset')
+        import re
+        host = request.headers.get('host', '')
+        if not re.fullmatch(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?|::1', host, re.IGNORECASE):
+            raise HTTPException(403, 'campaign host must be loopback when RTB_LIVE_API_TOKEN is unset')
 
 
 def _db_path():
@@ -75,6 +92,8 @@ class RunBody(_Body):
     robustness_json_path: str | None = None
     scenarios_results_root: str | None = None
     latency_results_root: str | None = None
+    dsr_min: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    sensitivity_n_trials: int | None = Field(default=None, ge=2, strict=True)
 
 
 _PATH_FIELDS = ('staging_root', 'examples', 'cribado_results_dir', 'replay_results_dir',
@@ -100,6 +119,10 @@ def _build_run_argv(db, campaign_id, candidate_id, config_id, body, paths):
             '--cleanup-timeout-s', str(body.cleanup_timeout_s)]
     for name, value in paths.items():
         argv.extend(['--' + name.replace('_', '-'), str(value)])
+    for name in ('dsr_min', 'sensitivity_n_trials'):
+        value = getattr(body, name)
+        if value is not None:
+            argv.extend(['--' + name.replace('_', '-'), str(value)])
     return argv
 
 
@@ -144,8 +167,11 @@ class CampaignJobRunner:
             secret = env.pop('RTB_LIVE_API_TOKEN', '')
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 try:
-                    process = self.launcher(argv, cwd=str(_PROJECT_ROOT), run_timeout_s=body.run_timeout_s,
-                                            cleanup_timeout_s=body.cleanup_timeout_s,
+                    process = self.launcher(argv, cwd=str(_PROJECT_ROOT),
+                                            # WindowsJobProcess requires a finite timeout; effectively
+                                            # unbounded here, since the CLI owns process deadlines.
+                                            run_timeout_s=1e100,
+                                            cleanup_timeout_s=body.cleanup_timeout_s + 60,
                                             stdout=stdout, stderr=stderr, env=env)
                     code = process.wait()
                     status = 'done' if code == 0 else 'error'
@@ -198,6 +224,49 @@ def web_job(job_id: str):
     return record
 
 
+def _validate_lexical_path(value, name):
+    drive, tail = ntpath.splitdrive(value)
+    parts = re.split(r'[\\/]+', tail)
+    if (not value or '\x00' in value or value.startswith(('\\\\', '//'))
+            or (drive and (not re.fullmatch(r'[A-Za-z]:', drive) or not tail.startswith(('\\', '/'))))
+            or any(p in ('.', '..') or re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', p.rstrip(' .'), re.I)
+                   for p in parts)):
+        raise HTTPException(422, f'{name} has an invalid path')
+
+
+def _reject_reparse(path, name):
+    def check(item):
+        try:
+            info = os.stat(item, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise HTTPException(422, f'{name} contains a link or reparse point')
+        return info
+
+    try:
+        for part in reversed((path, *path.parents)):
+            check(part)
+        pending = [path]
+        count = 0
+        while pending:
+            current = pending.pop()
+            info = check(current)
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                continue
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > 100000:
+                        raise HTTPException(422, f'{name} directory is too large to validate')
+                    child = Path(entry.path)
+                    child_info = check(child)
+                    if child_info is not None and stat.S_ISDIR(child_info.st_mode):
+                        pending.append(child)
+    except OSError:
+        raise HTTPException(422, f'{name} cannot be safely inspected') from None
+
+
 @router.post('/{campaign_id}/candidates/{candidate_id}/run', status_code=202,
              dependencies=[Depends(require_campaign_mutation_access)])
 def run_action(campaign_id: str, candidate_id: str, body: RunBody):
@@ -207,16 +276,32 @@ def run_action(campaign_id: str, candidate_id: str, body: RunBody):
             raise ValueError()
     except ValueError:
         raise HTTPException(422, 'smoke_from and smoke_to must be ordered ISO dates') from None
+    for name in _PATH_FIELDS:
+        value = getattr(body, name)
+        if value is not None:
+            _validate_lexical_path(value, name)
     root = _RESULTS_ROOT.resolve()
     paths = {}
     for name in _PATH_FIELDS:
         value = getattr(body, name)
         if value is not None:
             path = Path(value)
-            path = (root / path).resolve() if not path.is_absolute() else path.resolve()
-            if not path.is_relative_to(root):
+            path = root / path if not path.is_absolute() else path
+            normalized = os.path.normcase(os.path.normpath(str(path)))
+            root_normalized = os.path.normcase(os.path.normpath(str(root)))
+            try:
+                inside = os.path.commonpath((root_normalized, normalized)) == root_normalized
+            except ValueError:
+                inside = False
+            if not inside:
                 raise HTTPException(422, f'{name} must resolve inside results root')
-            paths[name] = path
+            paths[name] = Path(os.path.normpath(str(path)))
+    for name, path in paths.items():
+        _reject_reparse(path, name)
+        path = path.resolve()
+        if not path.is_relative_to(root):
+            raise HTTPException(422, f'{name} must resolve inside results root')
+        paths[name] = path
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
     config = _config_for_candidate(campaign_id, candidate_id)
     argv = _build_run_argv(_db_path(), campaign_id, candidate_id, config, body, paths)
@@ -342,7 +427,7 @@ def _existing_funnel(campaign_id):
 
 
 @router.post('/{campaign_id}/funnel/freeze', dependencies=[Depends(require_campaign_mutation_access)])
-def freeze_action(campaign_id: str, body: EmptyBody = EmptyBody()):
+def freeze_action(campaign_id: str, body: EmptyBody):
     store = _existing_funnel(campaign_id)
     _call(store.freeze, campaign_id, _now_ms())
     return store.status(campaign_id)
