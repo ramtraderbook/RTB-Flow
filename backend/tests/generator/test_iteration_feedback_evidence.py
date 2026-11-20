@@ -23,3 +23,22 @@ def test_financial_rejection_keeps_failures():
 def test_validation_feedback_preserved():
     result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_VALIDATE, error_msg='bad yaml')
     assert '❌ YAML inválido' in builder()._build_iterate_user_prompt(2, result)
+
+
+def test_nonfinancial_screening_failure_is_not_called_financial():
+    for failure in (
+        "screening_activity_min_trades(observed=1,required=10,window_days=10)",
+        "screening_coverage_ppm",
+    ):
+        result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS, filter_failures=[failure])
+        text = builder()._build_iterate_user_prompt(2, result)
+        assert failure in text
+        assert "Descartada por el prefiltro financiero" not in text
+        assert "gate no financiero" in text
+
+
+def test_financial_marker_keeps_financial_header():
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                             filter_failures=["screening_activity_min_trades(observed=1,required=10,window_days=10)",
+                                              "screening_financial_prefilter(approximate)"])
+    assert "Descartada por el prefiltro financiero aproximado" in builder()._build_iterate_user_prompt(2, result)

@@ -3301,10 +3301,17 @@ async def _start_llm_run_locked(
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"
                 admission_kwargs = {"legacy_request": legacy_request, "legacy_run_config": legacy_config}
             admitted_run_id, request_id, created = await admission(
-                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus,
-                                     "effective_fitness_targets": effective_targets},
+                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
                 **admission_kwargs,
             )
+            if created:
+                # Derived from fitness_targets (already hashed): merged after admission so
+                # the admission hash, and retries of earlier requests, stay unchanged.
+                try:
+                    await storage.merge_run_config_json(
+                        admitted_run_id, {"effective_fitness_targets": effective_targets})
+                except Exception as exc:
+                    logger.warning("No se pudo embeber effective_fitness_targets en config_json: %s", exc)
             if not created:
                 existing = await storage.get_llm_run_config(admitted_run_id)
                 resumable = existing.status in ("staged", "error")

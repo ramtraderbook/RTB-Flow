@@ -87,6 +87,7 @@ def test_staged_run_persists_effective_targets(monkeypatch):
     storage.get_running_batch_run = AsyncMock(return_value=None)
     storage.find_idempotent_request = AsyncMock(return_value=None)
     storage.admit_request_aware_llm_run = AsyncMock(side_effect=lambda run, intent, runtime: (run.run_id, intent.request_id, True))
+    storage.merge_run_config_json = AsyncMock()
     monkeypatch.setattr(routes, '_storage', storage)
     monkeypatch.setattr(routes, '_engine', MagicMock())
     monkeypatch.setattr(routes, '_current_run_id', None)
@@ -99,5 +100,7 @@ def test_staged_run_persists_effective_targets(monkeypatch):
         response = client.post('/api/generator/llm/runs', json={'strategy_request': request_payload(mode='staged', ambiguities=['uncertain'])})
     assert response.status_code == 200, response.text
     runtime = storage.admit_request_aware_llm_run.await_args.args[2]
-    assert runtime['effective_fitness_targets']['min_win_rate'] == 40
-    assert runtime['effective_fitness_targets']['max_stagnation'] == 30
+    assert 'effective_fitness_targets' not in runtime  # admission hash unchanged
+    patch = storage.merge_run_config_json.await_args.args[1]
+    assert patch['effective_fitness_targets']['min_win_rate'] == 40
+    assert patch['effective_fitness_targets']['max_stagnation'] == 30

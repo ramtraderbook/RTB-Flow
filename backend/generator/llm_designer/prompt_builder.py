@@ -1133,7 +1133,15 @@ class PromptBuilder:
             )
         else:
             # FAIL_FITNESS — el caso más común
-            result_header = "⚠️ Descartada por el prefiltro financiero aproximado de Cribado"
+            nonfinancial = bool(last.filter_failures) and all(
+                str(f).startswith("screening_") and not str(f).startswith("screening_financial")
+                for f in last.filter_failures
+            )
+            result_header = (
+                "⚠️ Descartada en el Cribado por actividad o cobertura (gate no financiero)"
+                if nonfinancial else
+                "⚠️ Descartada por el prefiltro financiero aproximado de Cribado"
+            )
             failures_text = "\n".join(f"  - {f}" for f in last.filter_failures)
             result_detail = (
                 f"La estrategia '{last.strategy_name}' NO pasó los filtros:\n{failures_text}"

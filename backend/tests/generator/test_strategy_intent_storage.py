@@ -204,3 +204,33 @@ async def test_idempotency_binds_executable_configuration(storage):
             make_run("llm_config_2"), StrategyIntent.seal(request),
             {"designer": {"model": "two"}, "use_nautilus": True},
         )
+
+
+@pytest.mark.asyncio
+async def test_request_retry_accepts_pre_effective_targets_admission(storage, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from backend.api import generator_routes as routes
+    from backend.tests.generator.strategy_intent_test_helpers import request_payload
+
+    payload = {"strategy_request": request_payload(mode="staged", ambiguities=["uncertain"])}
+    monkeypatch.setattr(routes, "_storage", storage)
+    monkeypatch.setattr(routes, "_engine", MagicMock())
+    for name in ("_current_run_id", "_current_process", "_current_task"):
+        monkeypatch.setattr(routes, name, None)
+    monkeypatch.setattr(routes, "build_allowed_catalog_from_registry", lambda **kwargs: {"general": []})
+
+    admit = storage.admit_request_aware_llm_run
+
+    async def admit_as_old_version(run, intent, runtime, **kwargs):
+        old_runtime = dict(runtime)
+        old_runtime.pop("effective_fitness_targets", None)
+        return await admit(run, intent, old_runtime, **kwargs)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(storage, "admit_request_aware_llm_run", admit_as_old_version)
+        first = await routes.start_llm_run(routes.LLMRunBody.model_validate(payload))
+
+    replay = await routes.start_llm_run(routes.LLMRunBody.model_validate(payload))
+    assert replay["run_id"] == first["run_id"]
+    assert replay["idempotent_replay"] is True
