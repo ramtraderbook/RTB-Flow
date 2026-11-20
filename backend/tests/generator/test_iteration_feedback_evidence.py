@@ -42,3 +42,18 @@ def test_financial_marker_keeps_financial_header():
                              filter_failures=["screening_activity_min_trades(observed=1,required=10,window_days=10)",
                                               "screening_financial_prefilter(approximate)"])
     assert "Descartada por el prefiltro financiero aproximado" in builder()._build_iterate_user_prompt(2, result)
+
+
+def test_integrity_only_rejection_does_not_blame_financial_prefilter():
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS,
+                             filter_failures=["eval_not_clean(eval_errors=1,dropped_values=0)",
+                                              "result_class_unreliable", "screening_eval_clean"])
+    text = builder()._build_iterate_user_prompt(2, result)
+    assert "eval_not_clean" in text
+    assert "Descartada por el prefiltro financiero" not in text
+    assert "gate no financiero" in text
+
+
+def test_plain_fitness_failures_keep_financial_header():
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS, filter_failures=["PF 0.80 < 1.0"])
+    assert "Descartada por el prefiltro financiero aproximado" in builder()._build_iterate_user_prompt(2, result)

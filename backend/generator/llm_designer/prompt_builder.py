@@ -1133,12 +1133,16 @@ class PromptBuilder:
             )
         else:
             # FAIL_FITNESS — el caso más común
-            nonfinancial = bool(last.filter_failures) and all(
-                str(f).startswith("screening_") and not str(f).startswith("screening_financial")
-                for f in last.filter_failures
+            # The Cribado worker tags a financial rejection with this marker; activity,
+            # eligibility and integrity gates (screening_*, eval_*, result_class_*) do not.
+            failures = [str(f) for f in last.filter_failures]
+            gate_tagged = any(f.startswith(("screening_", "eval_", "result_class_")) for f in failures)
+            financial = any(f.startswith("screening_financial_prefilter") for f in failures) or (
+                bool(failures) and not gate_tagged
             )
+            nonfinancial = not financial
             result_header = (
-                "⚠️ Descartada en el Cribado por actividad o cobertura (gate no financiero)"
+                "⚠️ Descartada en el Cribado por un gate no financiero (actividad, cobertura o integridad)"
                 if nonfinancial else
                 "⚠️ Descartada por el prefiltro financiero aproximado de Cribado"
             )
