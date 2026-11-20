@@ -14,15 +14,17 @@ Branch `fix/llm-generator-feedback-effective-config`. Outside the Cribado `code_
 
 ## Tasks
 
-- T1 — S1, S2 — inline — prompt_builder feedback copy + tests — commit: pending
-- T2 — S3, S4, S5 — inline — effective targets helper, prompt rendering, preflight + persistence — commit: pending
-- T3 — S6 — inline — LLMLaunchPreflight renders effective thresholds + Vitest — commit: pending
-- T4 — docs/LLM_GENERATOR.md — inline — commit: pending
-- T5 — judgment day over T1-T4 — pending
-- T6 — real checks: preflight against live Lab API, real short LLM run, Playwright on Generator panel — pending
+- T1 — S1, S2 — worker — prompt_builder feedback copy + tests — commit: c6dbd891 ✅
+- T2 — S3, S4, S5 — worker — effective targets helper, prompt rendering, preflight + persistence — commit: c6dbd891 ✅
+- T3 — S6 — inline — LLMLaunchPreflight renders effective thresholds + Vitest — commit: fd200ca9 ✅
+- T4 — docs/LLM_GENERATOR.md — inline — commit: c6dbd891 ✅
+- T5 — judgment day over c6cc76de..fd200ca9 — JUDGMENT: APPROVED ✅
+- T6 — real checks — preflight live ✅, Playwright ✅, real prompt render ✅; real 2-iteration LLM run PENDING (owner-run: needs the LLM key from .env, blocked for the agent by the secrets guard)
 
 ## Log
 
 - L1 (user, verbatim excerpt): "analiza e interpeta este analisis sobre el modulo generator LLM que hice con otro agente externo, verifica que nos conviene aplicar/implementar/mejorar, constata vs nuestro codigo: [...] todo cambio que hagamos debe venir con dia del juicio, pruebas reales, pruebas del frontend con playwright (lo que convenga segun el caso)"
 - L2 (user decision): "Fase 1: H1 + H3" — "Feedback según origen de evidencia + config efectiva visible y persistida."
 - L3 (evidence): iterator.py:2180-2181 copies passed/fitness from Cribado fitness (not forced 0.0 as the audit said); prompt_builder.py:1043 says "APROBADA". iterator.py:132-146 applies WR 40 / stagnation 30 when keys are omitted while `_format_fitness_targets` prints only submitted keys ("Sin objetivos específicos" for `{}`), and maps `max_consec_losses` while the run key is `max_consec_loss`.
+- L4 (evidence, T5): two blind judges, one shared WARNING (JD-A-001 = JD-B-001): a JSON `null` numeric target raises TypeError in `effective_llm_fitness_targets`, now visible at preflight; previously the same `float(None)` failed later inside the iterator. Informational, no fix round. Final verification: backend/tests/generator 1080 passed; tests/ 1078 passed, 1 skipped; Vitest src/components/generator 174/174.
+- L5 (evidence, T6): isolated Lab from this branch on 127.0.0.1:8011 (fresh temp DB, placeholder Binance env vars, no .env). Live `POST /api/generator/llm/preflight` window 2026-07-25..2026-08-05: cache ready (content check); `fitness_targets {}` -> effective min_win_rate 40.0, max_stagnation 30.0, min_avg_pnl_enabled true; frontend defaults -> min_win_rate 0.0, max_stagnation 100.0, max_dd 25.0, min_avg_pnl_enabled false. Playwright on Lab UI 5183 /generator, "Comprobar requisitos": group "Prefiltro financiero efectivo" shows Win Rate mínimo % 0, Estancamiento máximo % 100, PnL promedio desactivado, caption "métricas aproximadas de Cribado, no aprueba". Real templates rendered through `PromptBuilder.build_request`: first prompt lists the effective defaults under "Prefiltro financiero del operador"; the iteration-2 prompt for a passed result has no "APROBADA" and carries the Cribado-approximate labels. Real LLM run not executed (provider key unavailable to the agent).
