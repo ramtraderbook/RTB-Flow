@@ -48,6 +48,16 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
 
 Output is saved to `results/nautilus_<timestamp>_<strategy>/`.
 
+### Execution evidence
+
+Fresh Replay Nautilus and Replay compat write `execution_evidence.json` beside
+`metrics.json`. It records execution assumptions and unavailable observations;
+synthetic zero-spread quotes are not observed spreads, and the sidecar grants
+no promotion authority. `--data-quality-report PATH` optionally reads an offline
+`data_quality.json` for provenance; absent or unreadable evidence never gates the
+run. Cribado and the separate experimental `nautilus_l2_fill` path do not write
+this sidecar. A sidecar write failure only logs a warning.
+
 ---
 
 ## The 3 Nautilus modes (and when to use each)

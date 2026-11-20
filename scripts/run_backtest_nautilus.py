@@ -359,6 +359,10 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Historical data directory. Default: <project_root>/data.",
     )
     parser.add_argument(
+        "--data-quality-report", default=None,
+        help="Optional data_quality.json for replay evidence only; does not gate the run.",
+    )
+    parser.add_argument(
         "--strategies-dir",
         default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
         help="YAML strategies directory. Default: backend/signals/strategies/.",
@@ -3856,6 +3860,31 @@ def main() -> None:
         strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
         signal_strategy=strat,
     )
+    try:
+        from backend_nautilus.audit.execution_evidence import (
+            build_execution_evidence, read_data_quality_report, write_execution_evidence,
+        )
+        try:
+            git_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT, capture_output=True,
+                text=True, check=True, timeout=5,
+            ).stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            git_sha = None
+        evidence = build_execution_evidence(
+            metrics=metrics, lane=config.execution_mode, date_from=args.date_from,
+            date_to=args.date_to, data_dir=args.data_dir, git_sha=git_sha,
+            strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
+            feed_bracket_quotes=_feed_bracket_quotes,
+            prob_fill_on_limit=args.prob_fill_on_limit, prob_slippage=args.prob_slippage,
+            fill_model_seed=args.fill_model_seed, latency_ms=args.latency_ms,
+            insert_latency_ms=args.insert_latency_ms, cancel_latency_ms=args.cancel_latency_ms,
+            slippage_pct=args.slippage_pct, maker_fees_pct=args.maker_fees_pct,
+            fees_pct=args.fees_pct, data_quality=read_data_quality_report(args.data_quality_report),
+        )
+        write_execution_evidence(out_dir, evidence)
+    except Exception as exc:
+        logger.warning("Could not write execution evidence: %s", exc)
     _publish_fresh_child_completion(out_dir)
 
     # ── Summary ───────────────────────────────────────────────────────────────

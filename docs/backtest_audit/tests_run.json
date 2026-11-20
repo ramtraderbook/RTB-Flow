@@ -1,0 +1,31 @@
+{
+  "git_sha": "210ae0e1a2b9565812df1d3a3f84ddf3a1175487",
+  "runs": [
+    {
+      "command": ".venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_determinism_nautilus_fill.py backend_nautilus/tests/test_paper_parity.py backend_nautilus/tests/test_l2_replay_determinism.py backend_nautilus/tests/test_l2_replay_translation.py -q",
+      "failed": 0,
+      "passed": 30,
+      "result": "PASS",
+      "skipped": 0
+    },
+    {
+      "command": ".venv-nautilus/Scripts/python.exe scripts/backtest_audit_baseline.py --output docs/backtest_audit/baseline_hashes.json",
+      "result": "PASS",
+      "variants": {
+        "legacy_bar_exits": "PASS",
+        "native_bracket_default": "PASS"
+      }
+    },
+    {
+      "command": "scripts/run_fidelity_gates.py",
+      "reason": "out of scope for the green audit; existing CI gate",
+      "result": "NOT_RUN"
+    },
+    {
+      "command": "full backend_nautilus suite",
+      "reason": "nightly runner scripts/run_full_nautilus_suite.py owns it",
+      "result": "NOT_RUN"
+    }
+  ],
+  "schema_version": "1.0"
+}
