@@ -27,6 +27,31 @@ export function ScreeningGateControls() {
   </fieldset>
 }
 
+const num = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+  ? value.toLocaleString('de-DE', { maximumFractionDigits: 4 }) : '—'
+
+/** Effective LLM fitness thresholds (iterator defaults merged), as the approximate Cribado prefilter applies them. */
+function EffectiveFitnessTargets({ targets }: { targets: Record<string, unknown> }) {
+  const rows: [string, string][] = [
+    ['Profit Factor mínimo', num(targets.min_pf)],
+    ['Drawdown máximo %', num(targets.max_dd)],
+    ['Trades mínimos', num(targets.min_trades)],
+    ['Win Rate mínimo %', num(targets.min_win_rate)],
+    ['Pérdidas consecutivas máx.', num(targets.max_consec_loss)],
+    ['PnL promedio por trade', targets.min_avg_pnl_enabled === false ? 'desactivado' : num(targets.min_avg_pnl)],
+    ['Estancamiento máximo %', num(targets.max_stagnation)],
+    ['Payout mínimo', num(targets.min_payout)],
+  ]
+  return <div role="group" aria-label="Prefiltro financiero efectivo">
+    <p>Prefiltro financiero efectivo (métricas aproximadas de Cribado, no aprueba). Solo descarta candidatas; la aprobación sale de un fresh Replay Nautilus.</p>
+    <dl style={{ display: 'grid', gridTemplateColumns: 'auto auto', gap: '2px 12px', margin: 0 }}>
+      {rows.map(([label, value]) => <div key={label} style={{ display: 'contents' }}>
+        <dt>{label}</dt><dd style={{ margin: 0 }}>{value}</dd>
+      </div>)}
+    </dl>
+  </div>
+}
+
 /** Read-only requirements check; normal launch always rechecks server readiness. */
 export function LLMLaunchPreflight() {
   const report = useGeneratorStore((s) => s.llmPreflight)
@@ -43,6 +68,8 @@ export function LLMLaunchPreflight() {
         Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>
       {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
       {report.cache?.message && <p>{report.cache.message}</p>}
+      {report.effective_fitness_targets && typeof report.effective_fitness_targets === 'object'
+        && <EffectiveFitnessTargets targets={report.effective_fitness_targets} />}
       <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>
       <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
         ? `$${money(report.cost.output_only_upper_usd)}` : 'sin estimación'}.

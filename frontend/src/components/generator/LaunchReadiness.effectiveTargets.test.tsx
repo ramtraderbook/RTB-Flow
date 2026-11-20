@@ -1,0 +1,31 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { render, screen, within } from '@testing-library/react'
+
+import { LLMLaunchPreflight } from './LaunchReadiness'
+import { useGeneratorStore } from '../../hooks/useGenerator'
+
+describe('LLM preflight effective targets', () => {
+  const initialState = useGeneratorStore.getState()
+
+  afterEach(() => useGeneratorStore.setState(initialState, true))
+
+  it('shows the effective approximate prefilter thresholds', () => {
+    useGeneratorStore.setState({ llmPreflight: { ready: true, effective_fitness_targets: {
+      min_pf: 1, max_dd: 15, min_trades: 10, min_win_rate: 40, max_consec_loss: 15,
+      min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 30, min_payout: 0,
+    } } })
+    render(<LLMLaunchPreflight />)
+    const block = screen.getByRole('group', { name: 'Prefiltro financiero efectivo' })
+    expect(within(block).getByText('Win Rate mínimo %').nextElementSibling).toHaveTextContent('40')
+    expect(within(block).getByText('Estancamiento máximo %').nextElementSibling).toHaveTextContent('30')
+    expect(within(block).getByText('PnL promedio por trade').nextElementSibling).toHaveTextContent('desactivado')
+    expect(within(block).getByText(/métricas aproximadas de Cribado, no aprueba/)).toBeInTheDocument()
+  })
+
+  it('keeps older preflight reports compatible', () => {
+    useGeneratorStore.setState({ llmPreflight: { ready: true } })
+    render(<LLMLaunchPreflight />)
+    expect(screen.getByText(/requisitos disponibles/)).toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: 'Prefiltro financiero efectivo' })).not.toBeInTheDocument()
+  })
+})
