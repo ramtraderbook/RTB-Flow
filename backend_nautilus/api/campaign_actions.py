@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend_nautilus.campaign.errors import CampaignError, CampaignNotFound, CandidateNotFound
+from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
 from backend_nautilus.campaign.funnel import FunnelStore
 from backend_nautilus.campaign.intake import add_variant, create
 from backend_nautilus.campaign.library import get_strategy_config, list_strategy_links
@@ -94,6 +95,9 @@ class RunBody(_Body):
     latency_results_root: str | None = None
     dsr_min: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     sensitivity_n_trials: int | None = Field(default=None, ge=2, strict=True)
+    testnet_min_sessions: int | None = Field(default=None, ge=1, strict=True)
+    testnet_max_age_days: int | None = Field(default=None, ge=0, strict=True)
+    allow_real_approval_evidence: bool = False
 
 
 _PATH_FIELDS = ('staging_root', 'examples', 'cribado_results_dir', 'replay_results_dir',
@@ -119,10 +123,12 @@ def _build_run_argv(db, campaign_id, candidate_id, config_id, body, paths):
             '--cleanup-timeout-s', str(body.cleanup_timeout_s)]
     for name, value in paths.items():
         argv.extend(['--' + name.replace('_', '-'), str(value)])
-    for name in ('dsr_min', 'sensitivity_n_trials'):
+    for name in ('dsr_min', 'sensitivity_n_trials', 'testnet_min_sessions', 'testnet_max_age_days'):
         value = getattr(body, name)
         if value is not None:
             argv.extend(['--' + name.replace('_', '-'), str(value)])
+    if body.allow_real_approval_evidence:
+        argv.append('--allow-real-approval-evidence')
     return argv
 
 
@@ -306,6 +312,52 @@ def run_action(campaign_id: str, candidate_id: str, body: RunBody):
     config = _config_for_candidate(campaign_id, candidate_id)
     argv = _build_run_argv(_db_path(), campaign_id, candidate_id, config, body, paths)
     return {'job_id': job_runner.start(campaign_id, candidate_id, argv, body)}
+
+
+class EvidenceBody(_Body):
+    kind: Literal['paper', 'testnet']
+    session_dir: str
+    replay_dir: str | None = None
+
+
+def _evidence_path(value, name):
+    _validate_lexical_path(value, name)
+    roots = (_RESULTS_ROOT.resolve(), (_PROJECT_ROOT / 'logs' / 'sessions').resolve())
+    path = Path(value)
+    path = roots[0] / path if not path.is_absolute() else path
+    path = Path(os.path.normpath(str(path)))
+    normalized = os.path.normcase(str(path))
+    def inside(root):
+        try:
+            return os.path.commonpath((os.path.normcase(str(root)), normalized)) == os.path.normcase(str(root))
+        except ValueError:
+            return False
+    if not any(inside(root) for root in roots):
+        raise HTTPException(422, f'{name} must resolve inside results or sessions root')
+    _reject_reparse(path, name)
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root) for root in roots):
+        raise HTTPException(422, f'{name} must resolve inside results or sessions root')
+    return resolved
+
+
+@router.post('/{campaign_id}/candidates/{candidate_id}/evidence',
+             dependencies=[Depends(require_campaign_mutation_access)])
+def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
+    session = _evidence_path(body.session_dir, 'session_dir')
+    replay = _evidence_path(body.replay_dir, 'replay_dir') if body.replay_dir is not None else None
+    _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
+    try:
+        return EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
+                                                       _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve())
+    except EvidenceRejected as exc:
+        raise HTTPException(409, exc.reason) from exc
+
+
+@router.get('/{campaign_id}/candidates/{candidate_id}/evidence')
+def list_evidence(campaign_id: str, candidate_id: str):
+    _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
+    return EvidenceIngestStore(_db_path()).records(campaign_id, candidate_id)
 
 
 class CreateBody(_Body):

@@ -195,6 +195,91 @@ def test_run_security_and_thresholds(tmp_path, monkeypatch):
     assert argv[argv.index('--sensitivity-n-trials') + 1] == '3'
 
 
+def test_evidence_api_security_paths_and_read_only(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions, campaign_routes
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected, EvidenceIngestStore
+    root, sessions = tmp_path / 'results', tmp_path / 'logs' / 'sessions'
+    root.mkdir()
+    sessions.mkdir(parents=True)
+    db = tmp_path / 'db.sqlite'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE sentinel (value TEXT)')
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', root)
+    monkeypatch.setattr(actions, '_PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kw: None)
+    calls = []
+    def ingest(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        if args[3].name == 'bad':
+            raise EvidenceRejected('bad evidence')
+        return {'kind': args[0]}
+    monkeypatch.setattr(EvidenceIngestStore, 'ingest', ingest)
+    app = FastAPI()
+    app.include_router(actions.router)
+    url = '/api/campaigns/c/candidates/d/evidence'
+    before = db.read_bytes()
+    assert request(app, url).json() == []
+    assert db.read_bytes() == before
+    body = {'kind': 'testnet', 'session_dir': str(sessions / 'one')}
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', 'secret')
+    assert request(app, url, method='POST', payload=body).status_code == 401
+    assert request(app, url, method='POST', payload=body, headers={'X-RTB-Live-Token': 'secret', 'Origin': 'https://evil.example'}).status_code == 403
+    assert request(app, url, method='POST', payload=body, headers={'X-RTB-Live-Token': 'secret', 'X-RTB-Campaign-Action': '0'}).status_code == 403
+    assert request(app, url, host='10.0.0.5', method='POST', payload=body, headers={'Authorization': 'Bearer secret'}).status_code == 200
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    assert request(app, url, host='10.0.0.5', method='POST', payload=body).status_code == 403
+    assert request(app, url, method='POST', payload=body, headers={'Host': 'evil.example'}).status_code == 403
+    assert request(app, url, method='POST', payload={**body, 'session_dir': str(root / 'one'), 'replay_dir': str(sessions / 'two')}).status_code == 200
+    assert calls[-1][1]['evidence_root'] == root.resolve()
+    for bad in (str(tmp_path / 'outside'), '../outside', 'CON'):
+        assert request(app, url, method='POST', payload={**body, 'session_dir': bad}).status_code == 422
+    refusal = request(app, url, method='POST', payload={**body, 'session_dir': str(root / 'bad')})
+    assert refusal.status_code == 409 and refusal.json() == {'detail': 'bad evidence'}
+    assert db.read_bytes() == before
+    with sqlite3.connect(db) as conn:
+        assert [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")] == ['sentinel']
+
+
+def test_evidence_real_refusal_preserves_database(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions, campaign_routes
+    db = tmp_path / 'db.sqlite'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE sentinel (value TEXT)')
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kw: None)
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    app = FastAPI()
+    app.include_router(actions.router)
+    before = db.read_bytes()
+    response = request(app, '/api/campaigns/c/candidates/d/evidence', method='POST',
+                       payload={'kind': 'testnet', 'session_dir': 'missing'})
+    assert response.status_code == 409 and response.json() == {'detail': 'session directory missing'}
+    assert db.read_bytes() == before
+
+
+def test_postpaper_run_policy_flags(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kw: None)
+    monkeypatch.setattr(actions, '_config_for_candidate', lambda *args: 'cfg')
+    calls = []
+    monkeypatch.setattr(actions.job_runner, 'start', lambda *args: calls.append(args) or 'job')
+    app = FastAPI()
+    app.include_router(actions.router)
+    body = dict(max_steps=1, run_timeout_s=1, cleanup_timeout_s=1, staging_root='s', examples='e',
+                smoke_from='2026-01-01', smoke_to='2026-01-01', testnet_min_sessions=20,
+                testnet_max_age_days=30, allow_real_approval_evidence=True)
+    response = request(app, '/api/campaigns/c/candidates/d/run', method='POST', payload=body)
+    assert response.status_code == 202
+    argv = calls[0][2]
+    assert argv[argv.index('--testnet-min-sessions') + 1] == '20'
+    assert argv[argv.index('--testnet-max-age-days') + 1] == '30'
+    assert '--allow-real-approval-evidence' in argv
+
+
 def test_lexical_rejection_before_resolve(tmp_path, monkeypatch):
     from backend_nautilus.api import campaign_actions as actions
     monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')

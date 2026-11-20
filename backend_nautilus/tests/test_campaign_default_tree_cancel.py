@@ -22,9 +22,12 @@ def test_default_manager_cancel_does_not_confirm_tree_cleanup(tmp_path, monkeypa
     pidfile = tmp_path / 'grandchild.pid'
     script = tmp_path / 'parent.py'
     script.write_text(
-        'import pathlib, subprocess, sys, time\n'
+        'import os, pathlib, subprocess, sys, time\n'
         'p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
-        f'pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))\n'
+        f'pidfile = pathlib.Path({str(pidfile)!r})\n'
+        'temporary = pidfile.with_suffix(".tmp")\n'
+        'temporary.write_text(str(p.pid))\n'
+        'os.replace(temporary, pidfile)\n'
         'time.sleep(120)\n', encoding='utf-8')
     monkeypatch.setattr(driver_module, '_BACKTEST_CLI', script)
     monkeypatch.setattr(_subprocess_job, 'resolve_nautilus_python', lambda: sys.executable)
@@ -36,15 +39,18 @@ def test_default_manager_cancel_does_not_confirm_tree_cleanup(tmp_path, monkeypa
     async def exercise():
         nonlocal grandchild
         task = asyncio.create_task(driver.advance(now_ms=_NOW_MS, poll_interval_s=0.01))
-        for _ in range(1000):
-            if pidfile.exists():
+        for _ in range(200):
+            try:
                 grandchild = int(pidfile.read_text())
                 break
+            except (FileNotFoundError, ValueError):
+                pass
             if task.done():
                 await task
                 pytest.fail('parent exited before spawning grandchild')
-            await asyncio.sleep(0.01)
-        assert grandchild is not None
+            await asyncio.sleep(0.05)
+        if grandchild is None:
+            pytest.fail('timed out after 10 seconds waiting for a valid grandchild PID')
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

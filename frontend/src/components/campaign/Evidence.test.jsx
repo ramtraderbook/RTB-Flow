@@ -1,0 +1,59 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import CampaignActionsPanel from './CampaignActionsPanel'
+
+const selected = { campaign_id: 'c', candidate_id: 'a', state: 'APPROVED_FOR_PAPER' }
+const ok = data => ({ ok: true, status: 200, json: async () => data })
+const records = [{ evidence_id: 'e', kind: 'paper', session_id: 'session-1', ingested_at_ms: 1700000000000, snapshot_sha256: 'abcdef1234567890' }]
+function setup(result = null) {
+  vi.stubGlobal('fetch', vi.fn(async (url, opts) => {
+    const path = new URL(url, 'http://localhost').pathname
+    if (opts?.method === 'POST') return ok(path.endsWith('/run') ? { job_id: 'j' } : {})
+    if (path.endsWith('/evidence')) return ok(records)
+    if (path.endsWith('/jobs/j')) return ok({ job_id: 'j', status: 'done', exit_code: 0, result })
+    if (path.endsWith('/funnel')) return ok({ funnel: null, members: [], attempts: [], discards: [] })
+    return ok([])
+  }))
+  render(<CampaignActionsPanel selected={selected} onRefresh={vi.fn()} />)
+}
+const posts = () => fetch.mock.calls.filter(([, opts]) => opts?.method === 'POST')
+function run() {
+  for (const [label, value] of [['Staging root','results/staging'],['Examples','results/examples'],['Smoke desde','2026-01-01'],['Smoke hasta','2026-01-02']]) fireEvent.change(screen.getByLabelText(label), { target: { value } })
+  fireEvent.click(screen.getByRole('button', { name: 'Ejecutar / reanudar' }))
+}
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
+describe('post-paper evidence', () => {
+  it('lists evidence and requires replay for paper; sends exact authenticated payload', async () => {
+    setup(); expect(await screen.findByText(/session-1/)).toHaveTextContent('abcdef12')
+    expect(screen.getByText(/session-1/)).toHaveTextContent('paper')
+    fireEvent.change(screen.getByLabelText('Directorio de sesión'), { target: { value: 'logs/sessions/s' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Ingerir evidencia' }))
+    expect(posts()).toHaveLength(0)
+    fireEvent.change(screen.getByLabelText('Directorio de replay'), { target: { value: 'results/r' } })
+    fireEvent.change(screen.getByLabelText(/Token de operador/), { target: { value: 'secret' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Ingerir evidencia' }))
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(new URL(posts()[0][0], 'http://localhost').pathname).toBe('/api/campaigns/c/candidates/a/evidence')
+    expect(posts()[0][1].headers).toEqual({ 'Content-Type': 'application/json', 'X-RTB-Campaign-Action': '1', 'X-RTB-Live-Token': 'secret' })
+    expect(JSON.parse(posts()[0][1].body)).toEqual({kind:'paper',session_dir:'logs/sessions/s',replay_dir:'results/r'})
+  })
+  it('sends testnet without replay and shows 409 reason', async () => {
+    setup(); const base = fetch.getMockImplementation(); fetch.mockImplementation((url, opts) => opts?.method === 'POST' ? Promise.resolve({ok:false,status:409,json:async()=>({detail:'identity mismatch'})}) : base(url, opts))
+    fireEvent.change(screen.getByLabelText('Tipo de evidencia'), {target:{value:'testnet'}})
+    fireEvent.change(screen.getByLabelText('Directorio de sesión'), {target:{value:'logs/sessions/s'}})
+    fireEvent.click(screen.getByRole('button',{name:'Ingerir evidencia'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('409: identity mismatch')
+    expect(JSON.parse(posts()[0][1].body)).toEqual({kind:'testnet',session_dir:'logs/sessions/s'})
+  })
+  it('sends explicit policy and real evidence opt-in', async () => {
+    setup(); fireEvent.change(screen.getByLabelText('Mínimo de sesiones testnet'),{target:{value:'21'}})
+    fireEvent.change(screen.getByLabelText('Edad máxima testnet (días)'),{target:{value:'0'}})
+    fireEvent.click(screen.getByLabelText('Registrar evidencia APPROVED_FOR_REAL (nunca arma mainnet)'))
+    run(); await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(JSON.parse(posts()[0][1].body)).toMatchObject({testnet_min_sessions:21,testnet_max_age_days:0,allow_real_approval_evidence:true})
+  })
+  it.each([[{status:'AWAITING_EVIDENCE',kind:'testnet'},'Ingerí evidencia de testnet'],[{status:'AWAITING_OWNER'},'Revisá la evidencia antes de continuar']])('shows next action for %s', async (result, hint) => {
+    setup(result); run(); expect(await screen.findByText(hint)).toBeInTheDocument()
+    const body = JSON.parse(posts()[0][1].body); expect(body).not.toHaveProperty('testnet_min_sessions'); expect(body).not.toHaveProperty('testnet_max_age_days'); expect(body).not.toHaveProperty('allow_real_approval_evidence')
+  })
+})

@@ -1,11 +1,5 @@
 /**
- * campaignApi.ts — thin READ-ONLY client for the 5 GET endpoints of
- * `backend_nautilus/api/campaign_routes.py` (Phase 5, `campaign-governance-layer`).
- *
- * Deliberately has NO write/mutate function of any kind — the backend router
- * this talks to is GET-only by design (advancing a candidate, revealing OOS,
- * or minting is out of scope; see that router's module docstring). This
- * client must never grow a POST/PUT/DELETE call.
+ * Campaign read and protected mutation client.
  *
  * Response shapes are copied VERBATIM from `campaign_routes.py`'s
  * `_row_to_*_dict` helpers and `campaign/reporting.py`'s `StagePanel`/
@@ -203,7 +197,10 @@ export const createCampaign = (body: { config_id: string; campaign_id: string; c
 export const addVariant = (id: string, body: { config_id: string; candidate_id: string }, token: string) => postJson<unknown>(`${campaignPath(id)}/variants`, body, token)
 export const approveParameters = (id: string, candidate: string, body: { config_id: string; params: Record<string, unknown>; expected_yaml_sha256: string }, token: string) => postJson<unknown>(`${candidatePath(id, candidate)}/approve-parameters`, body, token)
 export const campaignPreflight = (id: string, candidate: string, body: { stage?: string }, token: string) => postJson<Preflight>(`${candidatePath(id, candidate)}/preflight`, body, token)
-export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string; dsr_min?: number; sensitivity_n_trials?: number }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
+export interface EvidenceRecord { evidence_id: string; kind: 'paper' | 'testnet'; session_id: string; ingested_at_ms: number; snapshot_sha256: string }
+export const ingestEvidence = (id: string, candidate: string, body: { kind: 'paper' | 'testnet'; session_dir: string; replay_dir?: string }, token: string) => postJson<EvidenceRecord>(`${candidatePath(id, candidate)}/evidence`, body, token)
+export const listEvidence = (id: string, candidate: string) => getJson<EvidenceRecord[]>(`${candidatePath(id, candidate)}/evidence`)
+export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string; dsr_min?: number; sensitivity_n_trials?: number; testnet_min_sessions?: number; testnet_max_age_days?: number; allow_real_approval_evidence?: boolean }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
 export const openFunnel = (id: string, k: number, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/open`, { k }, token)
 export const freezeFunnel = (id: string, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/freeze`, {}, token)
 export const discardCandidate = (id: string, candidate_id: string, reason: string, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/discard`, { candidate_id, reason }, token)

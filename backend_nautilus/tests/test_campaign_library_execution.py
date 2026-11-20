@@ -402,8 +402,13 @@ def test_postpaper_evidence_only(inputs, tmp_path, monkeypatch, state, flag):
     data = evidence.__wrapped__(inputs, tmp_path)
     db, session, _, snapshot, root = data
     if state == 'APPROVED_FOR_PAPER':
+        from backend_nautilus.campaign.gates.base import GateContext
+        from backend_nautilus.campaign.gates.live_gates import PaperParityGate
         record = ingest(data)
         original = Path(record['snapshot_copy_path']).read_bytes()
+        context = GateContext('c', 'd', snapshot['strategy'], str(root), 1704067400000, snapshot['strategy_yaml_sha256'])
+        baseline = PaperParityGate().evaluate(context, session_snapshot_path=record['snapshot_copy_path'],
+                                              replay_results_dir=record['replay_copy_dir'])
         (session / 'snapshot.json').write_text('{}')
     elif state == 'PAPER_PASSED':
         snapshot['mode'] = 'testnet'
@@ -418,7 +423,13 @@ def test_postpaper_evidence_only(inputs, tmp_path, monkeypatch, state, flag):
     class Driver:
         def __init__(self, *args, **kwargs): pass
         async def resume(self, **kwargs):
-            seen.append(kwargs['stage_inputs'])
+            stage = kwargs['stage_inputs']
+            seen.append(stage)
+            if state == 'APPROVED_FOR_PAPER':
+                actual = PaperParityGate().evaluate(context, session_snapshot_path=stage.paper_session_snapshot_path,
+                                                   replay_results_dir=stage.paper_replay_results_dir)
+                assert actual.verdict == baseline.verdict
+                assert actual.details == baseline.details
             return SimpleNamespace(verdict=Verdict.PASS)
     monkeypatch.setattr(execution, 'CampaignDriver', Driver)
     monkeypatch.setattr(execution, 'run_preflight', lambda *a, **kw: pytest.fail('preflight'))

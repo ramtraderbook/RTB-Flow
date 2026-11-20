@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { addVariant, approveParameters, campaignPreflight, createCampaign, discardCandidate, fetchCampaignJob, fetchCampaignJobs, fetchFunnel, fetchLibraryIndex, fetchStageRuns, freezeFunnel, isApiError, openFunnel, runCampaign, type CampaignJob, type FunnelData, type LibraryStrategy, type Preflight, type StageRun } from './campaignApi'
+import { addVariant, approveParameters, campaignPreflight, createCampaign, discardCandidate, fetchCampaignJob, fetchCampaignJobs, fetchFunnel, fetchLibraryIndex, fetchStageRuns, freezeFunnel, ingestEvidence, listEvidence, isApiError, openFunnel, runCampaign, type CampaignJob, type EvidenceRecord, type FunnelData, type LibraryStrategy, type Preflight, type StageRun } from './campaignApi'
 import CampaignTokenInput from './CampaignTokenInput'
 import FunnelComparison from './FunnelComparison'
 import { redactReservedWindowKeys } from './reservedWindowGuard'
@@ -27,6 +27,13 @@ export default function CampaignActionsPanel({ selected, onRefresh, revision = 0
   const [dsrMin, setDsrMin] = useState('')
   const [sensitivityTrials, setSensitivityTrials] = useState('')
   const [stage, setStage] = useState('')
+  const [kind, setKind] = useState<'paper' | 'testnet'>('paper')
+  const [sessionDir, setSessionDir] = useState('')
+  const [replayDir, setReplayDir] = useState('')
+  const [evidence, setEvidence] = useState<EvidenceRecord[]>([])
+  const [minSessions, setMinSessions] = useState('')
+  const [maxAge, setMaxAge] = useState('')
+  const [realEvidence, setRealEvidence] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -46,6 +53,12 @@ export default function CampaignActionsPanel({ selected, onRefresh, revision = 0
     fetchCampaignJobs(id).then(setJobs).catch(e => setError(isApiError(e) ? guard(e.detail) : 'No se pudieron leer trabajos.'))
   }, [selected])
   useEffect(() => { refresh() }, [refresh, revision])
+  useEffect(() => {
+    let active = true
+    setEvidence([])
+    if (selected) listEvidence(selected.campaign_id, selected.candidate_id).then(rows => { if (active) setEvidence(rows) }).catch(e => { if (active) setError(isApiError(e) ? guard(e.detail) : 'No se pudo leer evidencia.') })
+    return () => { active = false }
+  }, [selected?.campaign_id, selected?.candidate_id, revision])
   useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false) }, [dirty, onDirtyChange])
   useEffect(() => {
     if (!jobId) return
@@ -58,6 +71,8 @@ export default function CampaignActionsPanel({ selected, onRefresh, revision = 0
   const options = library.flatMap(s => (s.versions ?? []).flatMap(v => (v.configurations ?? []).map(c => ({ id: c.config_id, hash: v.yaml_sha256, strategy: s.strategy_id }))))
   const id = selected?.campaign_id ?? ''
   const cand = selected?.candidate_id ?? ''
+  const result = job?.result && typeof job.result === 'object' ? job.result as { status?: string; kind?: string } : null
+  const jobHint = result?.status === 'AWAITING_EVIDENCE' && result.kind ? `Ingerí evidencia de ${guard(result.kind)}` : result?.status === 'AWAITING_OWNER' ? 'Revisá la evidencia antes de continuar' : ''
   const hint = selected?.state === 'MINTED' ? 'Ejecutar Cribado.' : selected?.state === 'CRIBADO_PASSED' && funnel?.funnel?.status?.toLowerCase() !== 'frozen' ? 'Esperar variantes hermanas y congelar el funnel.' : selected?.state === 'APPROVED_FOR_PAPER' ? 'Iniciar paper fuera de Campaign; Campaign solo ingiere evidencia.' : 'Revisar preflight y el estado antes de continuar.'
   return <section aria-label="Acciones de Campaign" className="campaign-evidence"><h2>Acciones operativas</h2><p>Paper, testnet y real se inician fuera de Campaign.</p>
     <CampaignTokenInput value={token} onChange={value => { setToken(value); mark() }} />
@@ -66,7 +81,12 @@ export default function CampaignActionsPanel({ selected, onRefresh, revision = 0
     <label>Nueva campaña <input value={campaign} onChange={e => { setCampaign(e.target.value); mark() }} /></label><label>Nuevo candidato / variante <input value={candidate} onChange={e => { setCandidate(e.target.value); mark() }} /></label>
     <button disabled={busy || !config || !campaign || !candidate} onClick={() => act(() => createCampaign({ config_id: config, campaign_id: campaign, candidate_id: candidate }, token))}>Crear campaña</button>
     <button disabled={busy || !id || !config || !candidate} onClick={() => act(() => addVariant(id, { config_id: config, candidate_id: candidate }, token))}>Agregar variante</button>
-    {selected && <><p>Siguiente acción: {hint}</p><p>Seleccionado: {guard(id)} / {guard(cand)}</p>
+    {selected && <><p>Siguiente acción: {hint}</p>{jobHint && <p>{jobHint}</p>}<p>Seleccionado: {guard(id)} / {guard(cand)}</p>
+      <h3>Evidencia ingerida</h3><ul>{evidence.map(row => <li key={row.evidence_id}>{guard(row.kind)} · {guard(row.session_id)} · {new Date(row.ingested_at_ms).toISOString()} · {guard(row.snapshot_sha256.slice(0, 8))}</li>)}</ul>
+      <label>Tipo de evidencia <select value={kind} onChange={e => { setKind(e.target.value as 'paper' | 'testnet'); mark() }}><option value="paper">paper</option><option value="testnet">testnet</option></select></label>
+      <label>Directorio de sesión <input value={sessionDir} onChange={e => { setSessionDir(e.target.value); mark() }} /></label>
+      <label>Directorio de replay <input value={replayDir} onChange={e => { setReplayDir(e.target.value); mark() }} /></label>
+      <button disabled={busy || !sessionDir.trim() || (kind === 'paper' && !replayDir.trim())} onClick={() => act(async () => { await ingestEvidence(id, cand, { kind, session_dir: sessionDir.trim(), ...(replayDir.trim() ? { replay_dir: replayDir.trim() } : {}) }, token); setEvidence(await listEvidence(id, cand)) })}>Ingerir evidencia</button>
       <label>SHA-256 esperado <input value={sha} onChange={e => { setSha(e.target.value); mark() }} /></label><label>Parámetros JSON <textarea value={params} onChange={e => { setParams(e.target.value); mark() }} /></label>
       <button disabled={busy} onClick={() => act(() => { let parsed: unknown; try { parsed = JSON.parse(params) } catch { throw new Error('Parámetros: JSON inválido.') } if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Parámetros debe ser un objeto JSON.'); return approveParameters(id, cand, { config_id: config, params: parsed as Record<string, unknown>, expected_yaml_sha256: sha }, token) })}>Aprobar parámetros</button>
       <label>Etapa preflight <select value={stage} onChange={e => { setStage(e.target.value); mark() }}><option value="">Automática</option>{['cribado','replay','wfo','sensitivity','scenarios','latency','oos','approved_for_paper'].map(x => <option key={x}>{x}</option>)}</select></label>
@@ -78,7 +98,11 @@ export default function CampaignActionsPanel({ selected, onRefresh, revision = 0
       <label>Smoke desde <input type="date" value={smokeFrom} onChange={e => { setSmokeFrom(e.target.value); mark() }} /></label><label>Smoke hasta <input type="date" value={smokeTo} onChange={e => { setSmokeTo(e.target.value); mark() }} /></label><label>Actor <input value={actor} onChange={e => { setActor(e.target.value); mark() }} /></label>
       <label>Umbral mínimo DSR <input inputMode="decimal" value={dsrMin} onChange={e => { setDsrMin(e.target.value); mark() }} /></label>
       <label>Número de ensayos de sensibilidad <input inputMode="numeric" value={sensitivityTrials} onChange={e => { setSensitivityTrials(e.target.value); mark() }} /></label>
-      <button disabled={busy || !!jobId || steps < 1 || runTimeout <= 0 || cleanup <= 0} onClick={() => act(async () => { if (!stagingRoot.trim() || !examples.trim() || !smokeFrom || !smokeTo || !actor.trim()) throw new Error('Staging root, examples, fechas y actor son requeridos.'); if (!/^\d{4}-\d{2}-\d{2}$/.test(smokeFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(smokeTo) || smokeFrom > smokeTo) throw new Error('Fechas smoke inválidas: desde debe ser anterior o igual a hasta.'); const optional = { dsr_min: dsrMin.trim(), sensitivity_n_trials: sensitivityTrials.trim() }; const thresholds: { dsr_min?: number; sensitivity_n_trials?: number } = {}; for (const key of ['dsr_min', 'sensitivity_n_trials'] as const) { if (optional[key]) { const value = Number(optional[key]); if (!Number.isFinite(value)) throw new Error('Los valores de sensibilidad deben ser números finitos.'); thresholds[key] = value } } const r = await runCampaign(id, cand, { max_steps: steps, run_timeout_s: runTimeout, cleanup_timeout_s: cleanup, staging_root: stagingRoot, examples, smoke_from: smokeFrom, smoke_to: smokeTo, actor, ...thresholds }, token); setJobId(r.job_id) })}>Ejecutar / reanudar</button>
+      <label>Mínimo de sesiones testnet <input type="number" min="1" step="1" placeholder="20" value={minSessions} onChange={e => { setMinSessions(e.target.value); mark() }} /></label>
+      <label>Edad máxima testnet (días) <input type="number" min="0" step="1" placeholder="30" value={maxAge} onChange={e => { setMaxAge(e.target.value); mark() }} /></label>
+      <p>política del proyecto: MAINNET_MIN_TESTNET_SESSIONS / MAINNET_EVIDENCE_MAX_AGE_DAYS</p>
+      <label><input type="checkbox" checked={realEvidence} onChange={e => { setRealEvidence(e.target.checked); mark() }} />Registrar evidencia APPROVED_FOR_REAL (nunca arma mainnet)</label>
+      <button disabled={busy || !!jobId || steps < 1 || runTimeout <= 0 || cleanup <= 0} onClick={() => act(async () => { if (!stagingRoot.trim() || !examples.trim() || !smokeFrom || !smokeTo || !actor.trim()) throw new Error('Staging root, examples, fechas y actor son requeridos.'); if (!/^\d{4}-\d{2}-\d{2}$/.test(smokeFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(smokeTo) || smokeFrom > smokeTo) throw new Error('Fechas smoke inválidas: desde debe ser anterior o igual a hasta.'); const optional = { dsr_min: dsrMin.trim(), sensitivity_n_trials: sensitivityTrials.trim() }; const thresholds: { dsr_min?: number; sensitivity_n_trials?: number } = {}; for (const key of ['dsr_min', 'sensitivity_n_trials'] as const) { if (optional[key]) { const value = Number(optional[key]); if (!Number.isFinite(value)) throw new Error('Los valores de sensibilidad deben ser números finitos.'); thresholds[key] = value } } const policy: { testnet_min_sessions?: number; testnet_max_age_days?: number; allow_real_approval_evidence?: boolean } = {}; for (const [key, raw, minimum] of [['testnet_min_sessions', minSessions, 1], ['testnet_max_age_days', maxAge, 0]] as const) { if (raw.trim()) { const value = Number(raw); if (!Number.isSafeInteger(value) || value < minimum) throw new Error('La política testnet requiere enteros válidos.'); policy[key] = value } } if (realEvidence) policy.allow_real_approval_evidence = true; const r = await runCampaign(id, cand, { max_steps: steps, run_timeout_s: runTimeout, cleanup_timeout_s: cleanup, staging_root: stagingRoot, examples, smoke_from: smokeFrom, smoke_to: smokeTo, actor, ...thresholds, ...policy }, token); setJobId(r.job_id) })}>Ejecutar / reanudar</button>
       <p>Exit: 0 OK · 2 rechazado · 3 ocupado · 4 preflight bloqueado.</p>{job && <p role="status">Trabajo {guard(job.job_id)}: {guard(job.status)} · exit {job.exit_code ?? '—'} {job.exit_code != null ? ({ 0: 'OK', 2: 'rechazado', 3: 'ocupado', 4: 'preflight bloqueado' } as Record<number, string>)[job.exit_code] ?? '' : ''}{job.result != null && <> · resultado: {guard(JSON.stringify(job.result))}</>}</p>}
       <p>Trabajos: {jobs.map(j => `${guard(j.job_id)}: ${guard(j.status)}`).join(' · ') || 'ninguno'}</p>
       <label>Shortlist K <input type="number" min="1" value={k} onChange={e => { setK(Number(e.target.value)); mark() }} /></label><button disabled={busy || k < 1} onClick={() => act(() => openFunnel(id, k, token))}>Abrir funnel</button><button disabled={busy} onClick={() => act(() => freezeFunnel(id, token))}>Congelar funnel</button>
