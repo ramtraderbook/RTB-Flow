@@ -350,3 +350,12 @@ def get_run_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
         except ReportIntegrityError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     return dataclasses.asdict(report)
+
+
+# Both component routers already own the full campaign prefix.
+from backend_nautilus.api.campaign_actions import router as actions_router
+
+_combined_router = APIRouter()
+_combined_router.include_router(router)
+_combined_router.include_router(actions_router)
+router = _combined_router

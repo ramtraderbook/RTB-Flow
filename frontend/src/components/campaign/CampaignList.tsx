@@ -67,6 +67,8 @@ export default function CampaignList({
             <div
               key={campaign.campaign_id}
               role="option"
+              tabIndex={0}
+              onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(campaign.campaign_id) } }}
               aria-selected={campaign.campaign_id === selectedCampaignId}
               style={styles.row(campaign.campaign_id === selectedCampaignId, i % 2 === 1)}
               onClick={() => onSelect(campaign.campaign_id)}

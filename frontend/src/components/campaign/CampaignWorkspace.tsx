@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import CampaignPagedIndex from './CampaignPagedIndex'
+import CampaignActionsPanel from './CampaignActionsPanel'
 import { reportUrl } from './reportUrl'
 import { fetchLibraryIndex, libraryYamlUrl, isApiError,
   type ApiError, type ConfigurationLink, type ExecutionIndex, type ResultIndex, type LibraryStrategy } from './campaignApi'
@@ -14,7 +15,7 @@ import { ACCENT, BORDER, PANEL, TEXT_PRIMARY, TEXT_SECONDARY, INPUT_BG } from '.
 import './CampaignWorkspace.css'
 
 type View = 'executions' | 'results' | 'library'
-type Identity = { campaign_id: string; candidate_id: string }
+type Identity = { campaign_id: string; candidate_id: string; state?: string; configurations?: ConfigurationLink[] }
 const labels: Record<View, string> = { executions: 'Ejecuciones', results: 'Resultados', library: 'Biblioteca' }
 const descriptions: Record<View, string> = {
   executions: 'Estado registrado y último intento de cada candidato.',
@@ -60,10 +61,12 @@ function Configuration({ config }: { config: ConfigurationLink }) {
   </details>
 }
 
-function Evidence({ identity }: { identity: Identity }) {
+function Evidence({ identity, revision }: { identity: Identity; revision: number }) {
   const artifacts = useCandidateArtifacts(identity.campaign_id, identity.candidate_id)
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { heading.current?.focus() }, [])
+  const previousRevision = useRef(revision)
+  useEffect(() => { if (previousRevision.current !== revision) { previousRevision.current = revision; artifacts.refresh() } }, [revision, artifacts.refresh])
   return <section className="campaign-evidence" aria-label="Detalle del candidato">
     <div className="campaign-toolbar">
       <h2 ref={heading} tabIndex={-1}>Evidencia de <Text value={identity.candidate_id} /></h2>
@@ -146,14 +149,20 @@ export default function CampaignWorkspace() {
     return requested === 'results' || requested === 'library' ? requested : 'executions'
   })
   const [selected, setSelected] = useState<Identity | null>(null)
+  const [actionsOpen, setActionsOpen] = useState(false)
+  const [searchDirty, setSearchDirty] = useState(false)
+  const [actionsDirty, setActionsDirty] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const refresh = useCallback(() => setRevision(value => value + 1), [])
+  useEffect(() => { if (searchDirty || actionsDirty) return; const timer = setInterval(refresh, 15000); return () => clearInterval(timer) }, [searchDirty, actionsDirty, refresh])
   return <section className="campaign-workspace" style={palette} aria-label="Campaigns">
     <header className="campaign-header">
       <div><p className="campaign-eyebrow">Estrategias / Validación</p>
         <h1>Campaigns<span aria-hidden="true">.</span></h1>
         <p className="campaign-intro">De la estrategia a la evidencia.</p>
       </div>
-      <div className="campaign-access"><span className="campaign-readonly">Solo lectura</span>
-        <p>Seguimiento de YAML y evidencia, solo lectura. No arma paper, testnet ni real.</p>
+      <div className="campaign-access"><span className="campaign-readonly">Acciones protegidas</span>
+        <p>Seguimiento de YAML y evidencia. No arma paper, testnet ni real.</p>
       </div>
     </header>
     <nav className="campaign-toolbar" aria-label="Secciones de Campaigns">
@@ -161,12 +170,14 @@ export default function CampaignWorkspace() {
         onClick={() => { setView(id); setSelected(null) }}><span className="campaign-nav-number" aria-hidden="true">0{index + 1}</span>
         <span>{labels[id]}</span><span className="campaign-nav-arrow" aria-hidden="true">↗</span></button>)}
     </nav>
-    <div className="campaign-view-intro"><p>{descriptions[view]}</p><span>Actualización manual</span></div>
+    <div className="campaign-view-intro"><p>{descriptions[view]}</p><span>Actualización periódica y manual</span></div>
     <div id="campaign-index" key={view}>
-      {view !== 'library' && <CampaignPagedIndex view={view}>{rows => <Runs rows={rows} select={setSelected} />}</CampaignPagedIndex>}
+      {view !== 'library' && <CampaignPagedIndex view={view} externalRevision={revision} onDirtyChange={setSearchDirty}>{rows => <Runs rows={rows} select={setSelected} />}</CampaignPagedIndex>}
       {view === 'library' && <Index fetcher={fetchLibraryIndex} title="Biblioteca" empty="No hay estrategias registradas.">{rows => <Library rows={rows} select={setSelected} />}</Index>}
     </div>
     <p className="campaign-disclaimer"><span aria-hidden="true">ⓘ </span>Índice de estado; no certifica evidencia ni rentabilidad. Abrí el detalle para ver cada etapa y sus motivos.</p>
-    {selected && <Evidence key={JSON.stringify([selected.campaign_id, selected.candidate_id])} identity={selected} />}
+    <button onClick={() => setActionsOpen(value => !value)}>{actionsOpen ? 'Cerrar consola' : 'Consola operativa'}</button>
+    {actionsOpen && <CampaignActionsPanel selected={selected} onRefresh={refresh} revision={revision} onDirtyChange={setActionsDirty} />}
+    {selected && <Evidence key={JSON.stringify([selected.campaign_id, selected.candidate_id])} identity={selected} revision={revision} />}
   </section>
 }

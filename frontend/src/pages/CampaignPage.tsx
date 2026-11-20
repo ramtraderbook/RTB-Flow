@@ -41,8 +41,8 @@ export class CampaignErrorBoundary extends Component<any, any> {
             El panel de gobierno de campañas falló al renderizar.
           </div>
           <div style={{ color: '#9ca3af', marginBottom: 10 }}>
-            Esta es una vista de solo lectura — nada del backend se vio afectado. Recargue la
-            página. Revise la consola del navegador para ver el stack trace capturado.
+            No se pudo confirmar el estado de las acciones. Recargue la
+            página y verifique el backend. Revise la consola del navegador para ver el stack trace capturado.
           </div>
           {redacted && (
             <div role="alert" style={{ color: '#fca5a5', fontWeight: 'bold', marginBottom: 6 }}>

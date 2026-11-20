@@ -183,6 +183,35 @@ export const libraryYamlUrl = (strategyId: string, hash: string) =>
 
 // ── Endpoints ────────────────────────────────────────────────────────────
 
+export interface CampaignJob { job_id: string; campaign_id: string; candidate_id: string; status: string; exit_code: number | null; result: unknown; started_at: string | null; ended_at: string | null }
+export interface StageRun { run_id: string; candidate_id: string; stage: string; status: string; attempt: number; heartbeat_at_ms: number | null; deadline_at_ms: number | null }
+export interface FunnelData { funnel: { status: string; shortlist_k: number; winner_candidate_id: string | null } | null; members: { position: number; candidate_id: string; activity_trades: number | null }[]; attempts: { position: number; candidate_id: string; verdict: string }[]; discards: unknown[] }
+export interface Preflight { ok: boolean; items: { id: string; severity: string; status: string; detail: string }[] }
+const campaignPath = (id: string) => `${API_BASE}/api/campaigns/${encodeURIComponent(id)}`
+const candidatePath = (id: string, candidate: string) => `${campaignPath(id)}/candidates/${encodeURIComponent(candidate)}`
+async function postJson<T>(url: string, body: unknown, token: string): Promise<T> {
+  let response: Response
+  try { response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { 'X-RTB-Live-Token': token } : {}) }, body: JSON.stringify(body) }) }
+  catch (error: any) { throw { status: 0, detail: error?.message ?? 'network error' } as ApiError }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}))
+    throw { status: response.status, detail: typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? `HTTP ${response.status}`) } as ApiError
+  }
+  return response.json() as Promise<T>
+}
+export const createCampaign = (body: { config_id: string; campaign_id: string; candidate_id: string }, token: string) => postJson<unknown>(`${API_BASE}/api/campaigns/actions/create`, body, token)
+export const addVariant = (id: string, body: { config_id: string; candidate_id: string }, token: string) => postJson<unknown>(`${campaignPath(id)}/variants`, body, token)
+export const approveParameters = (id: string, candidate: string, body: { config_id: string; params: Record<string, unknown>; expected_yaml_sha256: string }, token: string) => postJson<unknown>(`${candidatePath(id, candidate)}/approve-parameters`, body, token)
+export const campaignPreflight = (id: string, candidate: string, body: { stage?: string }, token: string) => postJson<Preflight>(`${candidatePath(id, candidate)}/preflight`, body, token)
+export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
+export const openFunnel = (id: string, k: number, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/open`, { k }, token)
+export const freezeFunnel = (id: string, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/freeze`, {}, token)
+export const discardCandidate = (id: string, candidate_id: string, reason: string, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/discard`, { candidate_id, reason }, token)
+export const fetchCampaignJob = (id: string) => getJson<CampaignJob>(`${API_BASE}/api/campaigns/jobs/${encodeURIComponent(id)}`)
+export const fetchCampaignJobs = (id: string) => getJson<CampaignJob[]>(`${API_BASE}/api/campaigns/jobs?campaign_id=${encodeURIComponent(id)}`)
+export const fetchFunnel = (id: string) => getJson<FunnelData>(`${campaignPath(id)}/funnel`)
+export const fetchStageRuns = (id: string) => getJson<StageRun[]>(`${campaignPath(id)}/stage-runs`)
+
 export function fetchCampaigns(): Promise<Campaign[]> {
   return getJson<Campaign[]>(`${API_BASE}/api/campaigns`)
 }

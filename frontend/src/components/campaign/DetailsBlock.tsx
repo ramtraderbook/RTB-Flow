@@ -67,6 +67,11 @@ function decimalPlaces(n: number): number {
   return Math.min(firstSig + 3, 20)
 }
 
+function nestedValue(v: unknown): React.ReactNode {
+  if (v !== null && typeof v === 'object') return <ul>{Object.entries(v).map(([key, value]) => <li key={key}>{key}: {nestedValue(value)}</li>)}</ul>
+  return <span>{formatValue(v)}</span>
+}
+
 function formatValue(v: unknown): string {
   if (v === null || v === undefined) return '—'
   if (typeof v === 'number' && Number.isFinite(v)) {
@@ -129,12 +134,13 @@ export default function DetailsBlock({
             {entries.map(([k, v]) => (
               <tr key={k}>
                 <td style={styles.keyCell}>{k}</td>
-                <td style={styles.valueCell}>{formatValue(v)}</td>
+                <td style={styles.valueCell}>{nestedValue(v)}</td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
+      <details><summary>JSON</summary><pre>{JSON.stringify(value, null, 2)}</pre></details>
     </div>
   )
 }

@@ -10,8 +10,8 @@ const states = ['IDEA', 'GENERATED', 'STATIC_VALIDATED', 'SMOKE_PASSED', 'SEMANT
   'SCENARIOS_PASSED', 'LATENCY_PASSED', 'OOS_PASSED', 'APPROVED_FOR_PAPER',
   'PAPER_PASSED', 'TESTNET_PASSED', 'APPROVED_FOR_REAL', 'CANDIDATE_REJECTED']
 
-export default function CampaignPagedIndex({ view, children }: {
-  view: 'executions' | 'results'; children: (rows: Row[]) => ReactNode
+export default function CampaignPagedIndex({ view, children, externalRevision = 0, onDirtyChange }: {
+  view: 'executions' | 'results'; children: (rows: Row[]) => ReactNode; externalRevision?: number; onDirtyChange?: (dirty: boolean) => void
 }) {
   const [query, setQuery] = useState<IndexQuery>({ page: 1, page_size: 25, q: '', state: '', sort: 'newest' })
   const [draft, setDraft] = useState('')
@@ -29,7 +29,8 @@ export default function CampaignPagedIndex({ view, children }: {
         ? error : { status: 0, detail: 'No se pudo leer la página.' } })
     })
     return () => { active = false }
-  }, [view, query, revision])
+  }, [view, query, revision, externalRevision])
+  useEffect(() => { onDirtyChange?.(draft !== query.q); return () => onDirtyChange?.(false) }, [draft, query.q, onDirtyChange])
   const title = view === 'executions' ? 'Ejecuciones' : 'Resultados'
   return <>
     <div className="campaign-toolbar campaign-index-heading">

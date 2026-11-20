@@ -111,6 +111,8 @@ export default function CandidateList({
               <div
                 key={candidate.candidate_id}
                 role="option"
+                tabIndex={0}
+                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(candidate.candidate_id) } }}
                 aria-selected={candidate.candidate_id === selectedCandidateId}
                 style={styles.row(candidate.candidate_id === selectedCandidateId, i % 2 === 1)}
                 onClick={() => onSelect(candidate.candidate_id)}
