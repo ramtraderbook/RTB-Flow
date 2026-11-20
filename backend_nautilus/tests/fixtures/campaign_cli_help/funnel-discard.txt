@@ -1,0 +1,12 @@
+usage: run_campaign.py funnel discard [-h] --db DB --campaign-id CAMPAIGN_ID
+                                      --candidate-id CANDIDATE_ID
+                                      --reason REASON
+
+Discard the campaign funnel.
+
+options:
+  -h, --help            show this help message and exit
+  --db DB
+  --campaign-id CAMPAIGN_ID
+  --candidate-id CANDIDATE_ID
+  --reason REASON

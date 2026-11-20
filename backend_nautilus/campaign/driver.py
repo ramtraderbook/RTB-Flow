@@ -674,37 +674,7 @@ class CampaignDriver:
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
 
-        # Do not create funnel tables for campaigns that never opted in.
-        conn = self._store._conn
-        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
-        has_funnel = table and conn.execute('SELECT 1 FROM campaign_funnels WHERE campaign_id=?', (self._campaign_id,)).fetchone()
-        funnel = FunnelStore(self._store._db_path) if has_funnel else None
-        if funnel is None and gate_id == 'replay':
-            count = conn.execute('SELECT COUNT(*) FROM campaign_candidates WHERE campaign_id=?',
-                                 (self._campaign_id,)).fetchone()[0]
-            if count > 1:
-                raise StageRunBusy('funnel_required', None)
-        decisive_marker = None
-        if funnel is not None and gate_id == 'replay' and stage_inputs.replay_results_dir is not None:
-            raise StageRunBusy('funnel_requires_fresh_replay', None)
-        if funnel is not None and gate_id in ('replay', 'oos'):
-            funnel.reconcile(self._campaign_id, now_ms)
-        if funnel is not None and gate_id == 'replay':
-            state = funnel.status(self._campaign_id)
-            status = state['funnel']['status']
-            if status == 'OPEN':
-                raise StageRunBusy('funnel_not_frozen', None)
-            if status in ('WINNER', 'NONE_PASS'):
-                raise StageRunBusy('funnel_closed', None)
-            if self._candidate_id not in {member['candidate_id'] for member in state['members']}:
-                raise StageRunBusy('not_shortlisted', None)
-            current = funnel.next_decisive(self._campaign_id)
-            if current is None or current['candidate_id'] != self._candidate_id:
-                raise StageRunBusy('funnel_out_of_order', None)
-            decisive_marker = {'position': current['position'],
-                               'frozen_after_gate_id': funnel._boundary(conn, self._campaign_id, current['position'])}
-        if funnel is not None and gate_id == 'oos' and not funnel.is_oos_eligible(self._campaign_id, self._candidate_id):
-            raise StageRunBusy('funnel_not_winner', None)
+        funnel, decisive_marker = self._funnel_admission(gate_id, stage_inputs, now_ms)
 
         ctx_base = dict(
             campaign_id=self._campaign_id,
@@ -734,6 +704,13 @@ class CampaignDriver:
             if not claim.acquired:
                 raise StageRunBusy(claim.reason, claim.run)
             self._active_run = claim.run
+            if gate_id in ('replay', 'oos'):
+                try:
+                    funnel, decisive_marker = self._funnel_admission(gate_id, stage_inputs, now_ms)
+                except BaseException:
+                    self._stage_runs.release(claim.run['run_id'], self._owner_id)
+                    self._active_run = None
+                    raise
             if claim.reason == 'recovered_output':
                 self._sensitivity_recovered = gate_id == 'sensitivity'
                 field = {'cribado': 'cribado_results_dir', 'replay': 'replay_results_dir',
@@ -841,6 +818,39 @@ class CampaignDriver:
             self._active_run = None
             self._active_job = None
             self._job_started = False
+
+    def _funnel_admission(self, gate_id, stage_inputs, now_ms):
+        # No tables are created for campaigns that never opted in.
+        conn = self._store._conn
+        table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
+        has_funnel = table and conn.execute('SELECT 1 FROM campaign_funnels WHERE campaign_id=?', (self._campaign_id,)).fetchone()
+        funnel = FunnelStore(self._store._db_path) if has_funnel else None
+        if funnel is None and gate_id == 'replay':
+            count = conn.execute('SELECT COUNT(*) FROM campaign_candidates WHERE campaign_id=?', (self._campaign_id,)).fetchone()[0]
+            if count > 1:
+                raise StageRunBusy('funnel_required', None)
+        marker = None
+        if funnel is not None and gate_id == 'replay' and stage_inputs.replay_results_dir is not None:
+            raise StageRunBusy('funnel_requires_fresh_replay', None)
+        if funnel is not None and gate_id in ('replay', 'oos'):
+            funnel.reconcile(self._campaign_id, now_ms)
+        if funnel is not None and gate_id == 'replay':
+            state = funnel.status(self._campaign_id)
+            status = state['funnel']['status']
+            if status == 'OPEN':
+                raise StageRunBusy('funnel_not_frozen', None)
+            if status in ('WINNER', 'NONE_PASS'):
+                raise StageRunBusy('funnel_closed', None)
+            if self._candidate_id not in {member['candidate_id'] for member in state['members']}:
+                raise StageRunBusy('not_shortlisted', None)
+            current = funnel.next_decisive(self._campaign_id)
+            if current is None or current['candidate_id'] != self._candidate_id:
+                raise StageRunBusy('funnel_out_of_order', None)
+            marker = {'position': current['position'],
+                      'frozen_after_gate_id': funnel._boundary(conn, self._campaign_id, current['position'])}
+        if funnel is not None and gate_id == 'oos' and not funnel.is_oos_eligible(self._campaign_id, self._candidate_id):
+            raise StageRunBusy('funnel_not_winner', None)
+        return funnel, marker
 
     def _cancel_active_job(self):
         try:

@@ -86,6 +86,12 @@ class FunnelStore:
             if row and row['shortlist_k'] != shortlist_k:
                 raise FunnelConflict('shortlist_k differs from existing funnel')
             if not row:
+                stage_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_stage_runs'").fetchone()
+                if stage_table and conn.execute("""SELECT 1 FROM campaign_stage_runs r
+                    JOIN campaign_candidates c ON c.campaign_id=r.campaign_id AND c.candidate_id=r.candidate_id
+                    WHERE c.campaign_id=? AND r.stage IN ('replay','oos')
+                    AND r.status IN ('SPAWNING','RUNNING') LIMIT 1""", (campaign_id,)).fetchone():
+                    raise FunnelConflict('stage in flight')
                 if conn.execute("SELECT 1 FROM campaign_oos_looks WHERE campaign_id=?", (campaign_id,)).fetchone() or conn.execute("SELECT 1 FROM campaign_gate_results WHERE campaign_id=? AND gate_id='replay'", (campaign_id,)).fetchone():
                     raise FunnelConflict('campaign already revealed OOS or attempted Replay')
                 conn.execute("INSERT INTO campaign_funnels VALUES (?, 'funnel-v1', ?, 'OPEN', NULL, NULL, 1)", (campaign_id, shortlist_k))

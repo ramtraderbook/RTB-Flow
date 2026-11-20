@@ -165,12 +165,15 @@ def main():
     preflight.add_argument('--stage', choices=('cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'))
     funnel = commands.add_parser('funnel', description='Manage a frozen Replay shortlist; no financial approval.')
     funnel_commands = funnel.add_subparsers(dest='funnel_command', required=True)
-    for name in ('open', 'freeze', 'status'):
+    for name in ('open', 'freeze', 'status', 'discard'):
         sub = funnel_commands.add_parser(name, description=f'{name.capitalize()} the campaign funnel.')
         sub.add_argument('--db', required=True)
         sub.add_argument('--campaign-id', required=True)
         if name == 'open':
             sub.add_argument('--k', type=_positive_int, default=2, help='Maximum shortlist size (default 2).')
+        elif name == 'discard':
+            sub.add_argument('--candidate-id', required=True)
+            sub.add_argument('--reason', required=True)
     jobs = commands.add_parser('jobs', description='List durable stage runs.')
     jobs.add_argument('--db', required=True)
     jobs.add_argument('--candidate-id')
@@ -189,6 +192,8 @@ def main():
                 funnels.open_funnel(args.campaign_id, args.k)
             elif args.funnel_command == 'freeze':
                 funnels.freeze(args.campaign_id, int(time.time() * 1000))
+            elif args.funnel_command == 'discard':
+                funnels.discard(args.campaign_id, args.candidate_id, args.reason, int(time.time() * 1000))
             result = funnels.status(args.campaign_id)
             if result['funnel'] is None:
                 raise ValueError('campaign funnel not found')

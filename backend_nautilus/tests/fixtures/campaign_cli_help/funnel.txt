@@ -1,9 +1,9 @@
-usage: run_campaign.py funnel [-h] {open,freeze,status} ...
+usage: run_campaign.py funnel [-h] {open,freeze,status,discard} ...
 
 Manage a frozen Replay shortlist; no financial approval.
 
 positional arguments:
-  {open,freeze,status}
+  {open,freeze,status,discard}
 
 options:
   -h, --help            show this help message and exit
