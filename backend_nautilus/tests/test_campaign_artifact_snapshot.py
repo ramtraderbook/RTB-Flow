@@ -16,7 +16,6 @@ from backend_nautilus.tests.test_campaign_search_cost import _make_store
 
 def test_replay_swapped_source_keeps_three_distinct_trials(tmp_path, monkeypatch):
     db, store = _make_store(tmp_path)
-    _seed_campaign(db, 'camp1')
     original = ReplayGate.evaluate
     def swap(self, ctx, **kwargs):
         path = tmp_path / 'input' / 'metrics.json'
@@ -27,12 +26,14 @@ def test_replay_swapped_source_keeps_three_distinct_trials(tmp_path, monkeypatch
     monkeypatch.setattr(ReplayGate, 'evaluate', swap)
     for leverage in (1, 2, 3):
         candidate = f'cand{leverage}'
-        _seed_candidate_at(db, 'camp1', candidate, 'CRIBADO_PASSED')
+        campaign = f'camp{leverage}'
+        _seed_campaign(db, campaign)
+        _seed_candidate_at(db, campaign, candidate, 'CRIBADO_PASSED')
         source = tmp_path / 'input'
         _write_metrics(source, {'date_from': _IS_FROM, 'date_to': _IS_TO,
             'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000,
             'leverage': leverage, 'slippage_pct': 0.02, 'fees_pct': 0.05})
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id=candidate)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), campaign_id=campaign, candidate_id=candidate)
         result = _run(driver.advance(now_ms=_NOW_MS + leverage, stage_inputs=StageInputs(replay_results_dir=str(source))))
         assert result.verdict.value == 'PASS'
         assert result.details['search_cost']['execution_config']['leverage'] == leverage

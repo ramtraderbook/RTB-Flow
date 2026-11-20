@@ -26,6 +26,19 @@ def _advance(driver, tmp_path, candidate, stage, result_class, trades=1):
     return _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(**{stage + '_results_dir': str(path)})))
 
 
+def _fresh_replay(driver, tmp_path, candidate, result_class):
+    path = tmp_path / (candidate + 'fresh' + result_class)
+    def produce():
+        _write_metrics(path, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+                              'result_class': result_class, 'total_trades': 1,
+                              'execution_mode': 'nautilus_trade_fill'})
+        return str(path), 'done', None
+    driver._jobs._plan.append(produce)
+    result = _run(driver.advance(now_ms=_NOW_MS))
+    assert len(driver._jobs.spawn_calls) == 1
+    return result
+
+
 def _setup(tmp_path):
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
@@ -59,6 +72,41 @@ def _state(db, candidate, state):
         conn.execute('UPDATE campaign_candidates SET state=? WHERE candidate_id=?', (state, candidate))
 
 
+def test_funnel_refuses_caller_replay_without_side_effects(tmp_path):
+    db, store, funnel = _setup(tmp_path)
+    _screen_all(tmp_path, store, funnel)
+    driver, jobs = _driver(store, tmp_path, 'a')
+    before = _count_rows(db, 'campaign_gate_results')
+    runs_before = driver._stage_runs.list_runs('a')
+    with pytest.raises(StageRunBusy) as exc:
+        _advance(driver, tmp_path, 'a', 'replay', 'VALIDATED')
+    assert exc.value.reason == 'funnel_requires_fresh_replay'
+    assert _count_rows(db, 'campaign_gate_results') == before
+    assert funnel.status('camp1')['attempts'] == []
+    assert not jobs.spawn_calls
+    assert driver._stage_runs.list_runs('a') == runs_before
+
+
+@pytest.mark.parametrize('mode', [None, 'compat_fixed_slippage', 'nautilus_l2_fill'])
+def test_funnel_fresh_replay_requires_native_mode(tmp_path, mode):
+    db, store, funnel = _setup(tmp_path)
+    _screen_all(tmp_path, store, funnel)
+    driver, jobs = _driver(store, tmp_path, 'a')
+    path = tmp_path / 'spawned'
+    def produce():
+        payload = {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED', 'total_trades': 1}
+        if mode is not None:
+            payload['execution_mode'] = mode
+        _write_metrics(path, payload)
+        return str(path), 'done', None
+    jobs._plan.append(produce)
+    result = _run(driver.advance(now_ms=_NOW_MS))
+    assert result.verdict == Verdict.ENGINE_ERROR
+    assert len(jobs.spawn_calls) == 1
+    assert funnel.status('camp1')['attempts'] == []
+    assert funnel.status('camp1')['funnel']['winner_candidate_id'] is None
+
+
 def test_funnel_sequence_and_oos(tmp_path):
     db, store, funnel = _setup(tmp_path)
     a, _ = _driver(store, tmp_path, 'a')
@@ -72,9 +120,9 @@ def test_funnel_sequence_and_oos(tmp_path):
     c, _ = _driver(store, tmp_path, 'c')
     _busy(c, 'not_shortlisted', db)
     _busy(b, 'funnel_out_of_order', db)
-    assert _advance(a, tmp_path, 'a', 'replay', 'BLOCKED').verdict == Verdict.FAIL
+    assert _fresh_replay(a, tmp_path, 'a', 'BLOCKED').verdict == Verdict.FAIL
     assert funnel.next_decisive('camp1')['candidate_id'] == 'b'
-    assert _advance(b, tmp_path, 'b', 'replay', 'VALIDATED').verdict == Verdict.PASS
+    assert _fresh_replay(b, tmp_path, 'b', 'VALIDATED').verdict == Verdict.PASS
     assert funnel.status('camp1')['funnel']['winner_candidate_id'] == 'b'
     _state(db, 'c', 'LATENCY_PASSED')
     before = _count_rows(db, 'campaign_oos_looks')
@@ -90,7 +138,7 @@ def test_all_fail_closes_funnel(tmp_path):
     _screen_all(tmp_path, store, funnel)
     for candidate in ('a', 'b'):
         driver, _ = _driver(store, tmp_path, candidate)
-        assert _advance(driver, tmp_path, candidate, 'replay', 'BLOCKED').verdict == Verdict.FAIL
+        assert _fresh_replay(driver, tmp_path, candidate, 'BLOCKED').verdict == Verdict.FAIL
     assert funnel.status('camp1')['funnel']['status'] == 'NONE_PASS'
     c, _ = _driver(store, tmp_path, 'c')
     _busy(c, 'funnel_closed', db)
@@ -104,7 +152,7 @@ def test_inconclusive_is_retryable(tmp_path, monkeypatch):
     async def inconclusive(*args):
         return replace(await original(*args), verdict=Verdict.INCONCLUSIVE)
     monkeypatch.setattr(a, '_evaluate_stage', inconclusive)
-    assert _advance(a, tmp_path, 'a', 'replay', 'VALIDATED').verdict == Verdict.INCONCLUSIVE
+    assert _fresh_replay(a, tmp_path, 'a', 'VALIDATED').verdict == Verdict.INCONCLUSIVE
     assert funnel.status('camp1')['attempts'] == []
     assert funnel.next_decisive('camp1')['candidate_id'] == 'a'
 
@@ -132,7 +180,7 @@ def test_reconcile_after_winning_replay_crash(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(FunnelStore, 'record_attempt', lambda *args: (_ for _ in ()).throw(RuntimeError('crash')))
         with pytest.raises(RuntimeError, match='crash'):
-            _advance(a, tmp_path, 'a', 'replay', 'VALIDATED')
+            _fresh_replay(a, tmp_path, 'a', 'VALIDATED')
     assert funnel.status('camp1')['attempts'] == []
     _state(db, 'a', 'LATENCY_PASSED')
     assert _advance(a, tmp_path, 'a', 'oos', 'VALIDATED').verdict == Verdict.PASS
@@ -140,12 +188,15 @@ def test_reconcile_after_winning_replay_crash(tmp_path, monkeypatch):
     assert _count_rows(db, 'campaign_oos_looks') == 1
 
 
-def test_concurrent_reconcile(tmp_path):
+def test_concurrent_reconcile(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     db, store, funnel = _setup(tmp_path)
     _screen_all(tmp_path, store, funnel)
-    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='a', gate_id='replay',
-        verdict='PASS', artifact_path=None, artifact_sha256='hash', details_json='{}', produced_at_ms=1)
+    driver, _ = _driver(store, tmp_path, 'a')
+    with monkeypatch.context() as patch:
+        patch.setattr(FunnelStore, 'record_attempt', lambda *args: (_ for _ in ()).throw(RuntimeError('crash')))
+        with pytest.raises(RuntimeError, match='crash'):
+            _fresh_replay(driver, tmp_path, 'a', 'VALIDATED')
     other = FunnelStore(db)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda f: f.reconcile('camp1', 2), [funnel, other]))
@@ -154,6 +205,88 @@ def test_concurrent_reconcile(tmp_path):
     assert len(before['attempts']) == 1
     funnel.reconcile('camp1', 3)
     assert funnel.status('camp1') == before
+
+
+def test_multi_candidate_requires_funnel_before_replay(tmp_path):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'a', 'MINTED')
+    _seed_candidate_at(db, 'camp1', 'b', 'IDEA')
+    a, jobs = _driver(store, tmp_path, 'a')
+    assert _advance(a, tmp_path, 'a', 'cribado', 'SCREENING').verdict == Verdict.PASS
+    before = _count_rows(db, 'campaign_gate_results')
+    runs = a._stage_runs.list_runs('a')
+    with pytest.raises(StageRunBusy, match='funnel_required'):
+        _advance(a, tmp_path, 'a', 'replay', 'VALIDATED')
+    assert _count_rows(db, 'campaign_gate_results') == before
+    assert a._stage_runs.list_runs('a') == runs
+    assert not jobs.spawn_calls
+    FunnelStore(db).open_funnel('camp1', 2)
+
+
+def test_replay_persists_decisive_admission_marker(tmp_path):
+    db, store, funnel = _setup(tmp_path)
+    _screen_all(tmp_path, store, funnel)
+    member = funnel.next_decisive('camp1')
+    boundary = funnel._boundary(store._conn, 'camp1', member['position'])
+    driver, _ = _driver(store, tmp_path, 'a')
+    result = _fresh_replay(driver, tmp_path, 'a', 'VALIDATED')
+    assert result.details['funnel_decisive'] == {
+        'position': member['position'], 'frozen_after_gate_id': boundary}
+
+
+@pytest.mark.parametrize('stage,supplied', [('replay', False), ('replay', True), ('oos', False), ('oos', True)])
+def test_open_rejected_during_claimed_stage(tmp_path, monkeypatch, stage, supplied):
+    from backend_nautilus.campaign.funnel import FunnelConflict
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'a', 'MINTED')
+    driver, jobs = _driver(store, tmp_path, 'a')
+    _advance(driver, tmp_path, 'a', 'cribado', 'SCREENING')
+    if stage == 'oos':
+        _state(db, 'a', 'LATENCY_PASSED')
+    funnel = FunnelStore(db)
+    original = driver._stage_runs.claim
+    before = _count_rows(db, 'campaign_gate_results')
+    def claim(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with pytest.raises(FunnelConflict, match='^stage in flight$'):
+            funnel.open_funnel('camp1')
+        assert funnel.status('camp1')['funnel'] is None
+        raise RuntimeError('stop after claim')
+    monkeypatch.setattr(driver._stage_runs, 'claim', claim)
+    inputs = StageInputs(**{stage + '_results_dir': str(tmp_path)}) if supplied else StageInputs()
+    with pytest.raises(RuntimeError, match='stop after claim'):
+        _run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs))
+    assert _count_rows(db, 'campaign_gate_results') == before
+    assert not jobs.spawn_calls
+
+
+@pytest.mark.parametrize('stage,supplied,reason', [('replay', False, 'funnel_not_frozen'), ('replay', True, 'funnel_requires_fresh_replay'), ('oos', False, 'funnel_not_winner'), ('oos', True, 'funnel_not_winner')])
+def test_funnel_opened_before_claim_rechecks_admission(tmp_path, monkeypatch, stage, supplied, reason):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'a', 'MINTED')
+    driver, jobs = _driver(store, tmp_path, 'a')
+    _advance(driver, tmp_path, 'a', 'cribado', 'SCREENING')
+    if stage == 'oos':
+        _state(db, 'a', 'LATENCY_PASSED')
+    funnel = FunnelStore(db)
+    original = driver._stage_runs.claim
+    before = _count_rows(db, 'campaign_gate_results')
+    def claim(*args, **kwargs):
+        funnel.open_funnel('camp1')
+        if stage == 'replay' and not supplied:
+            _seed_candidate_at(db, 'camp1', 'b', 'MINTED')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(driver._stage_runs, 'claim', claim)
+    inputs = StageInputs(**{stage + '_results_dir': str(tmp_path)}) if supplied else StageInputs()
+    with pytest.raises(StageRunBusy) as exc:
+        _run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs))
+    assert exc.value.reason == reason
+    assert _count_rows(db, 'campaign_gate_results') == before
+    assert not jobs.spawn_calls
+    assert driver._stage_runs.list_runs('a')[-1]['status'] == 'RELEASED'
 
 
 def test_no_funnel_preserves_single_candidate(tmp_path):

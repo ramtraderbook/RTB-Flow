@@ -12,16 +12,17 @@ def test_fill_model_changes_count_as_distinct_trials(tmp_path):
     from backend_nautilus.tests.test_campaign_driver import (_make_driver, _FakeJobManager, _run,
         _write_metrics, _NOW_MS, _IS_FROM, _IS_TO)
     db, store = _make_store(tmp_path)
-    _seed_campaign(db, 'camp1')
     for index, probability in enumerate((0.2, 0.5, 0.8)):
+        campaign = f'camp{index}'
         candidate = f'cand{index}'
-        _seed_candidate_at(db, 'camp1', candidate, 'CRIBADO_PASSED')
+        _seed_campaign(db, campaign)
+        _seed_candidate_at(db, campaign, candidate, 'CRIBADO_PASSED')
         results = tmp_path / candidate
         _write_metrics(results, {'date_from': _IS_FROM, 'date_to': _IS_TO,
             'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000,
             'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05,
             'fill_model': {'prob_fill_on_limit': probability}})
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id=candidate)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), campaign_id=campaign, candidate_id=candidate)
         assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results)))).verdict == Verdict.PASS
     assert SearchCostStore(db).count_trials('camp1') == 3
 
@@ -265,13 +266,14 @@ def test_jd_a002_latency_configuration_distinct(tmp_path):
     from backend_nautilus.campaign.search_cost import SearchCostStore
     from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_metrics, _NOW_MS, _IS_FROM, _IS_TO
     db, store = _make_store(tmp_path)
-    _seed_campaign(db, 'camp1')
     for i in range(3):
+        campaign = f'camp{i}'
         candidate = f'cand{i}'
-        _seed_candidate_at(db, 'camp1', candidate, 'CRIBADO_PASSED')
+        _seed_campaign(db, campaign)
+        _seed_candidate_at(db, campaign, candidate, 'CRIBADO_PASSED')
         output = tmp_path / candidate
         _write_metrics(output, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000, 'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05, 'latency_model_ms': {'base': i * 10}})
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id=candidate)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), campaign_id=campaign, candidate_id=candidate)
         assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(output)))).verdict.value == 'PASS'
     assert SearchCostStore(db).count_trials('camp1') == 3
 

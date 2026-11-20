@@ -679,6 +679,14 @@ class CampaignDriver:
         table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
         has_funnel = table and conn.execute('SELECT 1 FROM campaign_funnels WHERE campaign_id=?', (self._campaign_id,)).fetchone()
         funnel = FunnelStore(self._store._db_path) if has_funnel else None
+        if funnel is None and gate_id == 'replay':
+            count = conn.execute('SELECT COUNT(*) FROM campaign_candidates WHERE campaign_id=?',
+                                 (self._campaign_id,)).fetchone()[0]
+            if count > 1:
+                raise StageRunBusy('funnel_required', None)
+        decisive_marker = None
+        if funnel is not None and gate_id == 'replay' and stage_inputs.replay_results_dir is not None:
+            raise StageRunBusy('funnel_requires_fresh_replay', None)
         if funnel is not None and gate_id in ('replay', 'oos'):
             funnel.reconcile(self._campaign_id, now_ms)
         if funnel is not None and gate_id == 'replay':
@@ -693,6 +701,8 @@ class CampaignDriver:
             current = funnel.next_decisive(self._campaign_id)
             if current is None or current['candidate_id'] != self._candidate_id:
                 raise StageRunBusy('funnel_out_of_order', None)
+            decisive_marker = {'position': current['position'],
+                               'frozen_after_gate_id': funnel._boundary(conn, self._campaign_id, current['position'])}
         if funnel is not None and gate_id == 'oos' and not funnel.is_oos_eligible(self._campaign_id, self._candidate_id):
             raise StageRunBusy('funnel_not_winner', None)
 
@@ -745,6 +755,8 @@ class CampaignDriver:
                     if hashlib.sha256(artifact).hexdigest() != gate_result.artifact_sha256:
                         raise ValueError('artifact changed after verdict')
                     payload = json.loads(artifact)
+                    if funnel is not None and gate_id == 'replay' and payload.get('execution_mode') != 'nautilus_trade_fill':
+                        raise ValueError('funnel replay requires execution_mode nautilus_trade_fill')
                     if funnel is not None and gate_id == 'cribado':
                         gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                             'total_trades': payload.get('total_trades')})
@@ -797,6 +809,9 @@ class CampaignDriver:
                         artifact_path=gate_result.artifact_path, artifact_sha256=None,
                         reason=f'cannot bind search cost to artifact: {exc}')
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(), 'search_cost': data})
+            if decisive_marker is not None:
+                gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
+                                                             'funnel_decisive': decisive_marker})
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
             if funnel is not None and gate_id == 'cribado':
                 try:

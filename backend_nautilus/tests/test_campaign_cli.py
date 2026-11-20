@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sys
 import subprocess
@@ -31,13 +32,37 @@ def test_funnel_cli_commands(tmp_path, monkeypatch, capsys):
     assert code == 0 and err == '' and json.loads(out)['funnel']['status'] == 'OPEN'
     code, out, err = invoke('open', '--k', '3')
     assert code == 2 and out == '' and 'shortlist_k differs' in err
+    artifact = tmp_path / 'cribado.json'
+    data = b'{"total_trades":2}'
+    artifact.write_bytes(data)
     store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado',
-        verdict='PASS', artifact_path=None, artifact_sha256='hash', details_json='{"total_trades":2}', produced_at_ms=1)
+        verdict='PASS', artifact_path=str(artifact), artifact_sha256=hashlib.sha256(data).hexdigest(),
+        details_json='{"total_trades":2}', produced_at_ms=1)
     code, out, err = invoke('freeze')
     assert code == 0 and err == '' and json.loads(out)['funnel']['status'] == 'FROZEN'
 
 
-@pytest.mark.parametrize('subcommand', ['', 'open', 'freeze', 'status'])
+def test_funnel_discard_cli(tmp_path, monkeypatch, capsys):
+    from scripts import run_campaign
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    def invoke(*args):
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'funnel', *args, '--db', db, '--campaign-id', 'camp1'])
+        code = run_campaign.main()
+        result = capsys.readouterr()
+        return code, result.out, result.err
+    assert invoke('open')[0] == 0
+    code, out, err = invoke('discard', '--candidate-id', 'cand1', '--reason', 'depth preflight')
+    assert code == 0 and err == '' and json.loads(out)['discards'][0]['reason'] == 'depth preflight'
+    assert invoke('freeze')[0] == 0
+    before = store._conn.execute('SELECT COUNT(*) FROM campaign_funnel_discards').fetchone()[0]
+    code, out, err = invoke('discard', '--candidate-id', 'cand1', '--reason', 'again')
+    assert (code, out, err) == (2, '', 'discard requires an open funnel\n')
+    assert store._conn.execute('SELECT COUNT(*) FROM campaign_funnel_discards').fetchone()[0] == before
+
+
+@pytest.mark.parametrize('subcommand', ['', 'open', 'freeze', 'status', 'discard'])
 def test_funnel_help_snapshot(tmp_path, subcommand):
     root = Path(__file__).resolve().parents[2]
     args = [sys.executable, '-B', str(root / 'scripts/run_campaign.py'), 'funnel']

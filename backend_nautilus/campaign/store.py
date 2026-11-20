@@ -833,6 +833,8 @@ class CampaignStore:
                 raise ValueError('candidate already exists')
             if self._conn.execute('SELECT 1 FROM campaign_oos_looks WHERE campaign_id=?', (campaign_id,)).fetchone():
                 raise ValueError('campaign OOS already reserved')
+            if self._conn.execute("SELECT 1 FROM campaign_gate_results WHERE campaign_id=? AND gate_id='replay' LIMIT 1", (campaign_id,)).fetchone():
+                raise ValueError('campaign already has Replay evidence')
             table = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
             if table:
                 funnel = self._conn.execute('SELECT status FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
@@ -846,6 +848,11 @@ class CampaignStore:
                 duplicate = self._conn.execute('SELECT 1 FROM campaign_candidates c LEFT JOIN campaign_strategy_links l ON l.candidate_id=c.candidate_id LEFT JOIN campaign_strategy_configs cfg ON cfg.config_id=l.config_id WHERE c.campaign_id=? AND (cfg.version_id=? OR c.yaml_sha256=?)', (campaign_id, version_id, version_id)).fetchone()
                 if duplicate:
                     raise ValueError('duplicate campaign YAML')
+            # Lazy DDL and funnel creation share the candidate insertion lock.
+            from backend_nautilus.campaign.funnel import _DDL
+            for ddl in _DDL:
+                self._conn.execute(ddl)
+            self._conn.execute("INSERT OR IGNORE INTO campaign_funnels VALUES (?, 'funnel-v1', 2, 'OPEN', NULL, NULL, 1)", (campaign_id,))
             self._conn.execute("INSERT INTO campaign_candidates (candidate_id, campaign_id, state, params_json, owner_approval_ts_ms, approved_params_sha256, created_at_ms, updated_at_ms) VALUES (?, ?, 'IDEA', ?, ?, ?, ?, ?)", (candidate_id, campaign_id, params_json, owner_approval_ts_ms, approved_params_sha256, now_ms, now_ms))
             if binding is not None:
                 self._attach_link(config_id, campaign_id, candidate_id)
@@ -1069,6 +1076,18 @@ class CampaignStore:
         "APPROVED_FOR_REAL",
     })
 
+    def _assert_oos_funnel_eligible(self, campaign_id: str, candidate_id: str) -> None:
+        """Called under the same write lock as OOS reservation or consumption."""
+        table = self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_funnels'").fetchone()
+        funnel = (self._conn.execute('SELECT status, winner_candidate_id FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone() if table else None)
+        if funnel is not None:
+            eligible = funnel['status'] == 'WINNER' and funnel['winner_candidate_id'] == candidate_id
+        else:
+            count = self._conn.execute('SELECT COUNT(*) FROM campaign_candidates WHERE campaign_id=?', (campaign_id,)).fetchone()[0]
+            eligible = count <= 1
+        if not eligible:
+            raise OosRevealNotEligibleError('campaign funnel has no eligible winner')
+
     def reveal_oos_window(
         self,
         *,
@@ -1171,6 +1190,7 @@ class CampaignStore:
             ).fetchone()
 
             if existing is None:
+                self._assert_oos_funnel_eligible(campaign_id, candidate_id)
                 self._conn.execute(
                     "INSERT INTO campaign_oos_looks (campaign_id, "
                     "candidate_id, yaml_sha256, revealed_at_ms, verdict, "
@@ -1191,6 +1211,7 @@ class CampaignStore:
                         f"candidate_id={candidate_id!r} (identidad y hash no "
                         f"matchean un retry legitimo)"
                     )
+                self._assert_oos_funnel_eligible(campaign_id, candidate_id)
                 # Retry legitimo: no se muta la fila, solo se re-devuelven
                 # las mismas fechas ya congeladas de `campaigns`.
 
@@ -1316,6 +1337,7 @@ class CampaignStore:
             ) from exc
 
         try:
+            self._assert_oos_funnel_eligible(campaign_id, candidate_id)
             cursor = self._conn.execute(
                 "UPDATE campaign_oos_looks SET verdict = ?, gate_result_id = ? "
                 "WHERE campaign_id = ? AND candidate_id = ? AND verdict IS NULL",

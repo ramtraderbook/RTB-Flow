@@ -14,6 +14,8 @@ Prueba EXPLICITAMENTE los escenarios "at minimum" del launch prompt:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 
 import pytest
@@ -86,6 +88,30 @@ def _seed_candidate(
     )
     con.commit()
     con.close()
+
+
+def _seed_winner(tmp_path, db_path, store):
+    from backend_nautilus.campaign.funnel import FunnelStore
+
+    funnel = FunnelStore(db_path)
+    funnel.open_funnel("camp1", 1)
+    artifact = tmp_path / "cribado.json"
+    data = b'{"total_trades":2}'
+    artifact.write_bytes(data)
+    store.record_gate_evidence_only(campaign_id="camp1", candidate_id="candA", gate_id="cribado",
+        verdict="PASS", artifact_path=str(artifact), artifact_sha256=hashlib.sha256(data).hexdigest(),
+        details_json="{}", produced_at_ms=1)
+    funnel.discard("camp1", "candB", "fixture non-finalist", 1)
+    funnel.freeze("camp1", 2)
+    member = funnel.next_decisive("camp1")
+    boundary = funnel._boundary(store._conn, "camp1", member["position"])
+    marker = {"funnel_decisive": {"position": member["position"], "frozen_after_gate_id": boundary}}
+    gate = store.record_gate_evidence_only(campaign_id="camp1", candidate_id="candA", gate_id="replay",
+        verdict="PASS", artifact_path=None, artifact_sha256="replay-hash", details_json=json.dumps(marker), produced_at_ms=3)
+    store._conn.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,gate_result_id) VALUES (?,?,?,?,?,?,?)",
+        ("camp1", "candA", "CRIBADO_PASSED", "REPLAY_PASSED", 3, "test", gate))
+    funnel.record_attempt("camp1", gate, 3)
+    assert funnel.status("camp1")["funnel"]["winner_candidate_id"] == "candA"
 
 
 def _oos_row(db_path: str, campaign_id: str) -> sqlite3.Row | None:
@@ -325,14 +351,17 @@ class TestRevealOosWindow:
         _seed_campaign(db_path, "camp1")
         _seed_candidate(db_path, "camp1", "candA", yaml_sha256="hashA")
         _seed_candidate(db_path, "camp1", "candB", yaml_sha256="hashB")
+        _seed_winner(tmp_path, db_path, store)
 
         store.reveal_oos_window(
             campaign_id="camp1", candidate_id="candA", yaml_sha256="hashA", ts_ms=1000
         )
+        before = dict(_oos_row(db_path, "camp1"))
         with pytest.raises(OosAlreadySpentError):
             store.reveal_oos_window(
                 campaign_id="camp1", candidate_id="candB", yaml_sha256="hashB", ts_ms=2000
             )
+        assert dict(_oos_row(db_path, "camp1")) == before
         # candB nunca recibio fechas -- la fila sigue atribuida a candA.
         row = _oos_row(db_path, "camp1")
         assert row["candidate_id"] == "candA"
@@ -342,6 +371,7 @@ class TestRevealOosWindow:
         _seed_campaign(db_path, "camp1")
         _seed_candidate(db_path, "camp1", "candA", yaml_sha256="hashA")
         _seed_candidate(db_path, "camp1", "candB", yaml_sha256="hashB")
+        _seed_winner(tmp_path, db_path, store)
 
         store.reveal_oos_window(
             campaign_id="camp1", candidate_id="candA", yaml_sha256="hashA", ts_ms=1000
@@ -350,10 +380,13 @@ class TestRevealOosWindow:
             campaign_id="camp1", candidate_id="candA", verdict="FAIL", gate_result_id=None
         )
 
+        before = dict(_oos_row(db_path, "camp1"))
         with pytest.raises(OosAlreadySpentError):
             store.reveal_oos_window(
                 campaign_id="camp1", candidate_id="candB", yaml_sha256="hashB", ts_ms=3000
             )
+        assert dict(_oos_row(db_path, "camp1")) == before
+        assert store.get_oos_status("camp1") == (True, True)
 
     def test_different_campaigns_have_independent_budgets(self, tmp_path):
         db_path, store = _make_store(tmp_path)
@@ -507,19 +540,21 @@ class TestEngineErrorRetry:
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate(db_path, "camp1", "candA", yaml_sha256="hashA")
-        # candB was ALSO minted with the same content/hash -- its own
-        # eligibility precondition (Finding J) must pass BEFORE we can
-        # exercise the "different candidate, same hash" piggyback refusal.
+        # Same hash cannot bypass the funnel's candidate identity guard.
         _seed_candidate(db_path, "camp1", "candB", yaml_sha256="hashA")
+        _seed_winner(tmp_path, db_path, store)
 
         store.reveal_oos_window(
             campaign_id="camp1", candidate_id="candA", yaml_sha256="hashA", ts_ms=1000
         )
         # verdict still NULL (ENGINE_ERROR simulated) -- candB tries the "retry".
+        before = dict(_oos_row(db_path, "camp1"))
         with pytest.raises(OosAlreadySpentError):
             store.reveal_oos_window(
                 campaign_id="camp1", candidate_id="candB", yaml_sha256="hashA", ts_ms=2000
             )
+        assert dict(_oos_row(db_path, "camp1")) == before
+        assert store.get_oos_status("camp1") == (True, False)
 
     def test_same_candidate_different_hash_is_refused_defensively(self, tmp_path):
         """Un yaml_sha256 distinto para el MISMO candidato no puede ocurrir
@@ -599,14 +634,17 @@ class TestBindOosVerdict:
         _seed_campaign(db_path, "camp1")
         _seed_candidate(db_path, "camp1", "candA", yaml_sha256="hashA")
         _seed_candidate(db_path, "camp1", "candB", yaml_sha256="hashB")
+        _seed_winner(tmp_path, db_path, store)
         store.reveal_oos_window(
             campaign_id="camp1", candidate_id="candA", yaml_sha256="hashA", ts_ms=1000
         )
 
+        before = dict(_oos_row(db_path, "camp1"))
         with pytest.raises(OosAlreadySpentError):
             store.bind_oos_verdict(
                 campaign_id="camp1", candidate_id="candB", verdict="PASS", gate_result_id=1
             )
+        assert dict(_oos_row(db_path, "camp1")) == before
 
         # El look sigue SIN consumir -- candA (el que revelo) puede seguir
         # bindeando legitimamente despues del intento rehusado de candB.

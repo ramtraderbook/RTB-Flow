@@ -35,6 +35,24 @@ def snapshot(db):
                 dict(store.get_campaign_full('camp')))
 
 
+def test_variant_automatically_opens_funnel(setup):
+    from backend_nautilus.campaign.funnel import FunnelStore
+    db, configs = setup
+    intake.add_variant(db, configs[1], 'camp', 'v1', 2)
+    funnel = FunnelStore(db).status('camp')['funnel']
+    assert (funnel['status'], funnel['shortlist_k'], funnel['policy_version']) == ('OPEN', 2, 'funnel-v1')
+
+
+def test_variant_refused_after_replay_evidence(setup):
+    db, configs = setup
+    with CampaignStore(db) as store:
+        store.record_gate_evidence_only(campaign_id='camp', candidate_id='first', gate_id='replay', verdict='FAIL', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=2)
+    before = snapshot(db)
+    with pytest.raises(ValueError, match='Replay'):
+        intake.add_variant(db, configs[1], 'camp', 'v1', 3)
+    assert snapshot(db) == before
+
+
 def test_variants_and_refusals(setup):
     db, configs = setup
     for i in (1, 2):
