@@ -55,6 +55,8 @@ position_size:
             'cribado_cache_coverage': lambda *a: {'uncovered_dates': [], 'build_command': 'build'},
             'depth_routing': lambda *a: False, 'oi_window': lambda *a: False,
             'funding_table': lambda: True,
+            'fidelity_gate_fresh': lambda: True,
+            'oi_history_coverage': lambda *a: [],
         })
 
 

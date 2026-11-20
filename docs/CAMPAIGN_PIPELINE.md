@@ -1,5 +1,9 @@
 # Campaign pipeline: current intake safety
 
+## Replay and OOS verdicts
+
+Non-validated evidence caused by fidelity gates, missing historical feed coverage or truncated data is INCONCLUSIVE and retryable; unknown causes are also INCONCLUSIVE. Strategy validation WARNING or non-promotable strategies are FAIL. These outcomes do not grant promotion. Preflight checks fidelity freshness for Replay/OOS/WFO and IS OI coverage for Replay/OOS; it never reveals OOS dates.
+
 ## Funnel
 
 A winner terminally rejected downstream before any OOS reservation is reconciled to the next frozen finalist, with an append-only `REJECTED_DOWNSTREAM` audit event preserving the original PASS. The decisive boundary advances, so the next finalist requires its own fresh admitted Replay; exhaustion yields `NONE_PASS`. A reserved or consumed OOS look prevents advancement, and a rejected winner is never OOS-eligible.

@@ -79,7 +79,7 @@ from backend_nautilus.campaign.errors import (
     ReportIntegrityError,
 )
 from backend_nautilus.campaign.store import CampaignStore
-from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count
+from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_verdict
 from backend_nautilus.campaign.gates.base import assert_content_bound
 from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
 
@@ -343,7 +343,11 @@ def _recompute_verdict(
                 f"'result_class' ausente en la evidencia persistida -- "
                 f"rehusado, ReplayGate/OosGate siempre la estampan"
             )
-        return Verdict.PASS if details.get("result_class") == "VALIDATED" else Verdict.FAIL
+        verdict, _ = _replay_verdict(details)
+        minimum = details.get('min_trades_check')
+        if verdict is Verdict.PASS and isinstance(minimum, Mapping) and minimum.get('below_min') is True:
+            return Verdict.FAIL
+        return verdict
 
     if gate_id == "wfo":
         # WfoGate.evaluate(): PASS si wfo_verdict=="PASS"; WARNING mapea a

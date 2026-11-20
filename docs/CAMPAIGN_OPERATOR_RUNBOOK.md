@@ -2,6 +2,8 @@
 
 Campaign no lanza sesiones paper ni testnet, no arma mainnet y nunca ordena por PnL/WR de Cribado. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
+Antes de Replay, OOS o WFO, el checkout que ejecuta Campaign necesita un resumen de fidelity gates vigente y aprobado: `scripts/run_fidelity_gates.py --gate-scope pr`. Asegure cobertura `oi_history` para las ventanas IS y OOS; preflight revisa solo IS y no revela OOS. Un resumen ausente, obsoleto o fallido bloquea preflight.
+
 ## Un candidato
 
 Use el Python Nautilus como `PY`, una DB existente `DB`, YAML y SHA-256 verificado (`YAML`, `SHA`), brief completo JSON (`BRIEF`), parámetros aprobados (`PARAMS`), ejemplos semánticos (`EXAMPLES`), IDs `CONFIG`, `CAMPAIGN`, `CANDIDATE`, directorios `STAGING`, `RESULTS` y fechas IS inclusivas `FROM`, `TO`. `TS` es un timestamp actual en milisegundos; el import devuelve el `config_id`. Los ejemplos deben tener ventanas UTC de días completos dentro de IS. Los ejemplos usan sintaxis shell; sustituya todas las variables por valores propios.

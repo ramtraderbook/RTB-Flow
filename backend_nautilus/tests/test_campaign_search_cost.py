@@ -119,7 +119,8 @@ def test_driver_records_outcomes(tmp_path, stage, verdict):
     _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED' if stage == 'cribado' else 'CRIBADO_PASSED')
     results = tmp_path / 'metrics'
     result_class = ('SCREENING' if stage == 'cribado' else 'VALIDATED') if verdict == 'PASS' else 'BLOCKED'
-    _write_metrics(results, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': result_class, 'total_trades': 1})
+    _write_metrics(results, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': result_class, 'total_trades': 1,
+                             'validation_status': 'WARNING' if stage == 'replay' and verdict == 'FAIL' else 'OK'})
     driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
     inputs = StageInputs(**{stage + '_results_dir': str(results)})
     assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs)).verdict.value == verdict

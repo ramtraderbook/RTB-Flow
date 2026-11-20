@@ -31,6 +31,7 @@ def _fresh_replay(driver, tmp_path, candidate, result_class):
     def produce():
         _write_metrics(path, {'date_from': _IS_FROM, 'date_to': _IS_TO,
                               'result_class': result_class, 'total_trades': 1,
+                              'validation_status': 'WARNING' if result_class == 'BLOCKED' else 'OK',
                               'execution_mode': 'nautilus_trade_fill'})
         return str(path), 'done', None
     driver._jobs._plan.append(produce)

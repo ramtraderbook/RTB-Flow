@@ -166,7 +166,7 @@ def test_real_job_interruption_and_uncertainty(inputs, tmp_path, monkeypatch, un
         binding = None
         try:
             async def ready():
-                while not marker.exists():
+                while not marker.exists() or not marker.read_text():
                     if task.done():
                         pytest.fail(f'ended before synthetic readiness: {task.result()}')
                     await asyncio.sleep(0.01)
@@ -211,7 +211,7 @@ def test_oos_failure_consumes_once_and_resume_stops(inputs, tmp_path):
     metrics = output / 'metrics.json'
     metrics.write_text(json.dumps({'strategy': name, 'strategy_yaml_sha256': digest,
         'date_from': '2024-03-01', 'date_to': '2024-04-01',
-        'result_class': 'SCREENING', 'total_trades': 1}), encoding='utf-8')
+        'result_class': 'SCREENING', 'total_trades': 1, 'validation_status': 'WARNING'}), encoding='utf-8')
     inputs['stage_inputs'] = StageInputs(oos_results_dir=str(output))
     assert asyncio.run(execution.execute_library(**inputs)) == {
         'status': 'STEP_LIMIT', 'state': 'CANDIDATE_REJECTED', 'steps': 1}

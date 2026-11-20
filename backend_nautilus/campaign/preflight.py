@@ -1,4 +1,5 @@
 """Read-only readiness checks; the reserved OOS window is never accessed."""
+import os
 from pathlib import Path
 
 from backend_nautilus.campaign.store import CampaignStore
@@ -79,6 +80,17 @@ def _funding():
     return (_ROOT / 'data/btcusdt/funding_rate/funding_rates.json').is_file()
 
 
+def _fidelity():
+    from scripts.run_backtest_nautilus import get_gate_status
+    path = os.environ.get('RTB_FIDELITY_GATES_SUMMARY', str(_ROOT / 'fidelity_gates_summary.json'))
+    return get_gate_status(path).get('gate_status') == 'passed'
+
+
+def _oi_coverage(start, end):
+    from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+    return historical_feed_coverage(str(_ROOT / 'data'), 'btcusdt', start, end)['feeds']['oi_history']['missing_dates']
+
+
 def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, providers=None):
     """Return deterministic JSON-ready readiness evidence, without any writes."""
     if not isinstance(db_path_or_store, CampaignStore):
@@ -110,7 +122,8 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
         raise ValueError('unknown preflight stage')
     supplied = providers or {}
     defaults = {'aggtrades_coverage_is': _coverage, 'cribado_cache_coverage': _cache,
-                'depth_routing': _depth, 'oi_window': _oi, 'funding_table': _funding}
+                'depth_routing': _depth, 'oi_window': _oi, 'funding_table': _funding,
+                'fidelity_gate_fresh': _fidelity, 'oi_history_coverage': _oi_coverage}
     items = []
 
     def item(key, severity, scope, action):
@@ -154,4 +167,20 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
             raise ValueError('invalid funding result')
         return ('pass' if found else 'fail', 'funding table present' if found else 'funding table absent')
     item('funding_table', 'advisory', 'IS', funding)
+    def fidelity(fn):
+        if stage not in {'replay', 'oos', 'wfo'}:
+            return 'deferred', 'only required for Replay, OOS and WFO'
+        passed = fn()
+        if not isinstance(passed, bool):
+            raise ValueError('invalid fidelity status')
+        return ('pass' if passed else 'fail', 'fresh fidelity gate passed' if passed else 'run scripts/run_fidelity_gates.py --gate-scope pr')
+    item('fidelity_gate_fresh', 'blocking' if stage in {'replay', 'oos', 'wfo'} else 'advisory', 'replay/oos/wfo', fidelity)
+    def oi_coverage(fn):
+        if stage not in {'replay', 'oos'}:
+            return 'deferred', 'only required for Replay and OOS'
+        missing = fn(start, end)
+        if not isinstance(missing, list):
+            raise ValueError('invalid OI coverage')
+        return ('fail' if missing else 'pass', f'IS OI missing days: {len(missing)}; OOS deferred')
+    item('oi_history_coverage', 'blocking' if stage in {'replay', 'oos'} else 'advisory', 'IS only', oi_coverage)
     return {'ok': not any(i['severity'] == 'blocking' and i['status'] in ('fail', 'unknown') for i in items), 'items': items}

@@ -15,6 +15,8 @@ def providers(**overrides):
         'depth_routing': lambda data: False,
         'oi_window': lambda data: False,
         'funding_table': lambda: True,
+        'fidelity_gate_fresh': lambda: True,
+        'oi_history_coverage': lambda start, end: [],
     }
     result.update(overrides)
     return result
@@ -44,6 +46,38 @@ def test_check_pass_fail_unknown(inputs, check, value, expected):
     item = next(i for i in unknown['items'] if i['id'] == check)
     assert item['status'] == 'unknown'
     assert unknown['ok'] == (item['severity'] == 'advisory')
+
+
+@pytest.mark.parametrize('stage', ['replay', 'wfo', 'oos'])
+def test_fidelity_and_is_oi_blocking(inputs, stage):
+    from backend_nautilus.campaign.preflight import run_preflight
+    calls = []
+    p = providers(fidelity_gate_fresh=lambda: False,
+                  oi_history_coverage=lambda start, end: calls.append((start, end)) or ['missing'])
+    report = run_preflight(inputs['db_path'], 'c', 'd', stage=stage, providers=p)
+    items = {item['id']: item for item in report['items']}
+    assert not report['ok']
+    assert items['fidelity_gate_fresh']['status'] == 'fail'
+    assert items['fidelity_gate_fresh']['severity'] == 'blocking'
+    if stage == 'replay':
+        assert items['oi_history_coverage']['status'] == 'fail'
+        assert items['oi_history_coverage']['severity'] == 'blocking'
+    assert all('2024-03-01' not in str(call) and '2024-04-01' not in str(call) for call in calls)
+
+
+@pytest.mark.parametrize('case,expected', [('missing', False), ('stale', False), ('failed', False), ('fresh', True)])
+def test_fidelity_summary_freshness(tmp_path, monkeypatch, case, expected):
+    from datetime import datetime, timedelta, timezone
+    from backend_nautilus.campaign import preflight
+    path = tmp_path / 'summary.json'
+    monkeypatch.setenv('RTB_FIDELITY_GATES_SUMMARY', str(path))
+    if case != 'missing':
+        now = datetime.now(timezone.utc)
+        generated = now - timedelta(days=9) if case == 'stale' else now
+        path.write_text(json.dumps({'generated_at_utc': generated.isoformat(),
+            'gate_status': 'failed' if case == 'failed' else 'passed',
+            'nautilus_trader_available': True, 'python_executable': sys.executable}), encoding='utf-8')
+    assert preflight._fidelity() is expected
 
 
 def test_cache_never_creates_absent_root(tmp_path, monkeypatch):

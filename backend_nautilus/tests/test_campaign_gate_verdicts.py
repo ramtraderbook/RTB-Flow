@@ -537,6 +537,35 @@ class TestCribadoGate:
             )
 
 
+@pytest.mark.parametrize('changes,expected', [
+    ({'gate_status': 'untested'}, Verdict.INCONCLUSIVE),
+    ({'historical_feed_coverage_validation_status': 'WARNING'}, Verdict.INCONCLUSIVE),
+    ({'days_missing': ['2026-01-02']}, Verdict.INCONCLUSIVE),
+    ({'max_ticks': 1}, Verdict.INCONCLUSIVE),
+    ({'validation_status': 'WARNING'}, Verdict.FAIL),
+    ({'is_promotable': False}, Verdict.FAIL),
+])
+@pytest.mark.parametrize('gate_cls', [ReplayGate, OosGate])
+def test_nonvalidated_cause_and_reporting(tmp_path, gate_cls, changes, expected):
+    from backend_nautilus.campaign.reporting import _recompute_verdict
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, 'camp1')
+    is_oos = gate_cls is OosGate
+    results = tmp_path / 'result'
+    payload = {'date_from': _OOS_FROM if is_oos else _IS_FROM,
+               'date_to': _OOS_TO if is_oos else _IS_TO,
+               'result_class': 'EXPERIMENTAL', 'strategy_yaml_sha256': _MINTED_HASH,
+               'gate_status': 'passed', 'validation_status': 'VALIDATED',
+               'historical_feed_coverage_validation_status': 'VALIDATED',
+               'days_missing': [], 'max_ticks': 0, 'is_promotable': True, **changes}
+    _write_metrics(results, payload)
+    kwargs = {'expected_oos_from': _OOS_FROM, 'expected_oos_to': _OOS_TO} if is_oos else {}
+    result = gate_cls(store).evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results), **kwargs)
+    assert result.verdict == expected
+    assert result.details.get('reason')
+    assert _recompute_verdict(result.gate_id, result.details, candidate_id='cand1') == expected
+
+
 class TestReplayGate:
     def test_pass_requires_validated(self, tmp_path):
         db_path, store = _make_store(tmp_path)
@@ -569,7 +598,7 @@ class TestReplayGate:
         result = gate.evaluate(
             _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
         )
-        assert result.verdict == Verdict.FAIL
+        assert result.verdict == Verdict.INCONCLUSIVE
         assert result.details["execution_mode"] == "nautilus_l2_fill"
 
     def test_engine_error_unparseable_artifact_never_pass(self, tmp_path):
@@ -692,7 +721,7 @@ class TestReplayGate:
             _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
             min_trades=1,
         )
-        assert result.verdict == Verdict.FAIL
+        assert result.verdict == Verdict.INCONCLUSIVE
 
     def test_min_trades_configured_but_total_trades_missing_is_engine_error(self, tmp_path):
         db_path, store = _make_store(tmp_path)
@@ -780,7 +809,7 @@ class TestOosGate:
             _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
             expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO,
         )
-        assert result.verdict == Verdict.FAIL
+        assert result.verdict == Verdict.INCONCLUSIVE
 
     def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
         """Finding D."""

@@ -85,6 +85,7 @@ def _real_gate_failure(tmp_path, gate_id, store, ctx):
             "date_from": window[0], "date_to": window[1],
             "result_class": "SCREENING", "execution_mode": "nautilus_trade_fill",
             "total_trades": 0,
+            "validation_status": "WARNING" if gate_id in {"replay", "oos"} else "OK",
         }
         artifact = root / "metrics.json"; artifact.write_text(json.dumps(payload))
         if gate_id == "cribado":

@@ -87,6 +87,36 @@ def _is_integer_count(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _replay_verdict(metrics: Any) -> tuple[Verdict, str]:
+    if metrics.get('result_class') == RESULT_CLASS_VALIDATED:
+        return Verdict.PASS, 'validated replay'
+    if metrics.get('validation_status') == 'WARNING':
+        return Verdict.FAIL, 'strategy validation WARNING: approximated indicators'
+    if metrics.get('is_promotable') is False:
+        return Verdict.FAIL, 'strategy is not promotable'
+    status = metrics.get('gate_status')
+    if status != 'passed':
+        return Verdict.INCONCLUSIVE, f'fidelity gate {status or "unknown"} in this checkout; run scripts/run_fidelity_gates.py'
+    if metrics.get('historical_feed_coverage_validation_status') == 'WARNING' and metrics.get('validation_status') == 'VALIDATED':
+        return Verdict.INCONCLUSIVE, 'historical feed coverage WARNING'
+    if metrics.get('days_missing'):
+        return Verdict.INCONCLUSIVE, 'replay has missing data days'
+    ticks = metrics.get('max_ticks')
+    if isinstance(ticks, (int, float)) and not isinstance(ticks, bool) and ticks > 0:
+        return Verdict.INCONCLUSIVE, 'replay truncated by max_ticks'
+    return Verdict.INCONCLUSIVE, 'unknown non-validated result'
+
+
+def _replay_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+    # Do not persist missing-day dates: OOS details must not expose the window.
+    return {'result_class': payload.get('result_class'),
+            'gate_status': payload.get('gate_status'),
+            'validation_status': payload.get('validation_status'),
+            'historical_feed_coverage_validation_status': payload.get('historical_feed_coverage_validation_status'),
+            'days_missing': bool(payload.get('days_missing')),
+            'max_ticks': payload.get('max_ticks'), 'is_promotable': payload.get('is_promotable')}
+
+
 class BoundedReplayWitnessGate:
     """Imports an already verified bounded Fresh witness without replaying it."""
 
@@ -536,7 +566,8 @@ class ReplayGate:
 
         result_class = payload.get("result_class")
         total_trades = payload.get("total_trades")
-        verdict = Verdict.PASS if result_class == RESULT_CLASS_VALIDATED else Verdict.FAIL
+        evidence = _replay_evidence(payload)
+        verdict, reason = _replay_verdict(evidence)
 
         min_trades_check: dict[str, Any] | None = None
         if min_trades is not None:
@@ -567,10 +598,12 @@ class ReplayGate:
                 "total_trades": total_trades,
                 "below_min": below_min,
             }
-            if below_min:
+            if below_min and verdict is Verdict.PASS:
                 verdict = Verdict.FAIL
+                reason = 'minimum trade count not reached'
 
         details: dict[str, Any] = {
+            **evidence, 'reason': reason,
             "result_class": result_class,
             "execution_mode": payload.get("execution_mode"),
             "total_trades": total_trades,
@@ -674,7 +707,8 @@ class OosGate:
             )
 
         result_class = payload.get("result_class")
-        verdict = Verdict.PASS if result_class == RESULT_CLASS_VALIDATED else Verdict.FAIL
+        evidence = _replay_evidence(payload)
+        verdict, reason = _replay_verdict(evidence)
         return GateResult(
             gate_id=self.gate_id,
             campaign_id=ctx.campaign_id,
@@ -690,6 +724,7 @@ class OosGate:
                 # rama de arriba ya retorno para `False`). La ventana en si
                 # solo vive en `campaign_oos_looks`, detras de
                 # `reveal_oos_window`.
+                **evidence, 'reason': reason,
                 "result_class": result_class,
                 "window_matched": True,
             },
