@@ -1,0 +1,71 @@
+{
+  "fixture": {
+    "data_dir": "backend_nautilus/tests/fixtures/data",
+    "day": "2026-03-10",
+    "max_ticks": 10000,
+    "strategy": "05152026_diagnostic_vwap_tap_fidelity"
+  },
+  "schema_version": "1.0",
+  "variants": {
+    "legacy_bar_exits": {
+      "args": [
+        "--legacy-bar-exits"
+      ],
+      "excluded_volatile_keys": [],
+      "hashes": {
+        "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
+        "metrics_stable": "82c1a49db542ba2c6f06e951de68b6e0010b8b31e5c6e29e3f63ca171fd17b7d",
+        "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
+      },
+      "hashes_second_run": {
+        "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
+        "metrics_stable": "82c1a49db542ba2c6f06e951de68b6e0010b8b31e5c6e29e3f63ca171fd17b7d",
+        "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
+      },
+      "nondeterministic_metric_keys": [],
+      "output_files": [
+        "equity.json",
+        "metrics.json",
+        "report.txt",
+        "trades.json"
+      ],
+      "status": "PASS",
+      "summary": {
+        "execution_mode": "nautilus_trade_fill",
+        "exit_model": "bar_close_heuristic",
+        "final_capital": 498.19011684,
+        "total_pnl": -1.8098831600000267,
+        "total_trades": 1
+      }
+    },
+    "native_bracket_default": {
+      "args": [],
+      "excluded_volatile_keys": [],
+      "hashes": {
+        "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
+        "metrics_stable": "d9691c090f20d440c52b606daddfa7c4c190e4891f28fbbdf25bc78d5e5056aa",
+        "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
+      },
+      "hashes_second_run": {
+        "equity": "904754b2a16481035f194f4a24bc107686107151af9626ed508c2c723739412b",
+        "metrics_stable": "d9691c090f20d440c52b606daddfa7c4c190e4891f28fbbdf25bc78d5e5056aa",
+        "trades": "23fcf8947a2ecc0039928f7d19edba8382583f6f57bc4d7b3ca95296120af56f"
+      },
+      "nondeterministic_metric_keys": [],
+      "output_files": [
+        "equity.json",
+        "metrics.json",
+        "report.txt",
+        "trades.json"
+      ],
+      "status": "PASS",
+      "summary": {
+        "execution_mode": "nautilus_trade_fill",
+        "exit_model": "native_bracket",
+        "final_capital": 498.19011684,
+        "total_pnl": -1.8098831600000267,
+        "total_trades": 1
+      }
+    }
+  }
+}

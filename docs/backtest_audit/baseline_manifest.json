@@ -1,0 +1,29 @@
+{
+  "branch": "feat/backtest-engine-audit (from master)",
+  "cache_schema_version": 1,
+  "cribado_code_hash": "0e6566fcee0db35d",
+  "economics": {
+    "capital": "CLI default",
+    "execution_mode": "nautilus_trade_fill",
+    "fees_pct": 0.055,
+    "leverage": "CLI default"
+  },
+  "fixture": {
+    "aggtrades_parquet": "backend_nautilus/tests/fixtures/data/btcusdt/aggTrades/2026-03-10.parquet",
+    "aggtrades_sha256": "24ffc82ce773eb7e10c45b4c9d1b8a92532f32c7851319e86af3c9f3e834ed47",
+    "max_ticks": 10000,
+    "strategy_yaml": "backend/signals/strategies/05152026_diagnostic_vwap_tap_fidelity.yaml",
+    "strategy_yaml_sha256": "6aa485df989a298f1b9527df5e949beb27dca1fa6f7dcb44f8a8bf6217dc2d6e"
+  },
+  "git_sha": "210ae0e1a2b9565812df1d3a3f84ddf3a1175487",
+  "limitations": [
+    "Fixture produces 1 trade: native_bracket and legacy_bar_exits give identical trades/equity on it, so it pins determinism and the no-economic-change gate, not model divergence.",
+    "No real paper/testnet fills exist in the repo (no fills.jsonl): Replay-vs-Paper economic parity is NOT_MEASURED."
+  ],
+  "nautilus_trader": "1.227.0",
+  "pandas": "2.3.3",
+  "platform": "Windows-2022Server-10.0.20348-SP0",
+  "pyarrow": "24.0.0",
+  "python": "3.14.4",
+  "schema_version": "1.0"
+}
