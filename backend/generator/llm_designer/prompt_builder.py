@@ -1134,9 +1134,11 @@ class PromptBuilder:
         else:
             # FAIL_FITNESS — el caso más común
             # The Cribado worker tags a financial rejection with this marker; activity,
-            # eligibility and integrity gates (screening_*, eval_*, result_class_*) do not.
+            # eligibility, integrity and config gates (screening_*, eval_*, result_class_*,
+            # INVALID_CONFIG:, NAUTILUS_UNSUPPORTED:) do not.
             failures = [str(f) for f in last.filter_failures]
-            gate_tagged = any(f.startswith(("screening_", "eval_", "result_class_")) for f in failures)
+            gate_tagged = any(f.startswith(("screening_", "eval_", "result_class_", "INVALID_CONFIG",
+                                            "NAUTILUS_UNSUPPORTED")) for f in failures)
             financial = any(f.startswith("screening_financial_prefilter") for f in failures) or (
                 bool(failures) and not gate_tagged
             )

@@ -57,3 +57,11 @@ def test_integrity_only_rejection_does_not_blame_financial_prefilter():
 def test_plain_fitness_failures_keep_financial_header():
     result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS, filter_failures=["PF 0.80 < 1.0"])
     assert "Descartada por el prefiltro financiero aproximado" in builder()._build_iterate_user_prompt(2, result)
+
+
+def test_config_rejection_does_not_blame_financial_prefilter():
+    for failure in ("INVALID_CONFIG: allowed_market_modes must not be empty", "NAUTILUS_UNSUPPORTED: lthttf_x"):
+        result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_FITNESS, filter_failures=[failure])
+        text = builder()._build_iterate_user_prompt(2, result)
+        assert failure in text
+        assert "Descartada por el prefiltro financiero" not in text
