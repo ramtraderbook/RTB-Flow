@@ -21,6 +21,13 @@ from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 
 
+def staged_strategy_name(config_id: str, campaign_id: str, candidate_id: str) -> str:
+    """Derive the stable, path-safe staging name for a linked candidate."""
+    return 'campaign_' + hashlib.sha256(
+        json.dumps([config_id, campaign_id, candidate_id], ensure_ascii=True).encode('utf-8')
+    ).hexdigest()
+
+
 def advance_library_step(
     store: CampaignStore, *, config_id: str, campaign_id: str, candidate_id: str,
     staging_root: str | Path, now_ms: int, actor: str, smoke_results_dir: str,
@@ -66,9 +73,7 @@ def advance_library_step(
                 raise ValueError('YAML parameters mismatch')
 
     # IDs are opaque; only a fixed prefix and a hexadecimal digest reach a path.
-    name = 'campaign_' + hashlib.sha256(
-        json.dumps([config_id, campaign_id, candidate_id], ensure_ascii=True).encode('utf-8')
-    ).hexdigest()
+    name = staged_strategy_name(config_id, campaign_id, candidate_id)
     validate_staging_input(staging_root, name, data, config['version_id'])
     staged = stage_validated_yaml(staging_root, name, data, config['version_id'])
     verified = read_verified_staged_yaml(staged, config['version_id'])

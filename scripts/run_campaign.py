@@ -16,11 +16,12 @@ from backend_nautilus.campaign.errors import CampaignError
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.intake import add_variant, create, prepare, persist
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config
+from backend_nautilus.campaign.library_runner import staged_strategy_name
 from backend_nautilus.campaign.reporting import build_candidate_status_report
 from backend_nautilus.campaign.store import CampaignStore
 
 
-def status(db, config_id, campaign_id, candidate_id):
+def status(db, config_id, campaign_id, candidate_id, staging_root=None):
     if not Path(db).is_file():
         raise ValueError('campaign database not found')
     with CampaignStore(db, read_only=True) as store, store.read_snapshot():
@@ -38,8 +39,17 @@ def status(db, config_id, campaign_id, candidate_id):
         stages = [dict(gate_id=stage.gate_id, present=stage.present, verdict=stage.verdict,
                        linked_to_transition=stage.linked_to_transition,
                        integrity_checked=stage.integrity_checked) for stage in report.stages]
-        return dict(config_id=config_id, link_status=link['status'], campaign_id=report.campaign_id,
-                    candidate_id=report.candidate_id, current_state=report.current_state, stages=stages)
+        name = staged_strategy_name(config_id, campaign_id, candidate_id)
+        result = dict(config_id=config_id, link_status=link['status'], campaign_id=report.campaign_id,
+                      candidate_id=report.candidate_id, current_state=report.current_state, stages=stages,
+                      staged_strategy_name=name, yaml_sha256=store.get_candidate_full(candidate_id)['yaml_sha256'])
+        if staging_root is not None:
+            directory = str(Path(staging_root).resolve())
+            result['staging_dir'] = directory
+            result['paper_launch_hint'] = (f'run_live_nautilus.py --strategy {name} --strategies-dir {directory} '
+                                           f'--campaign-id {campaign_id} --candidate-id {candidate_id} '
+                                           '(paper; Campaign never launches it)')
+        return result
 
 
 def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, expected_hash, ts_ms):
@@ -158,6 +168,7 @@ def main():
         'Read persisted campaign progress only; no execution or approval.'))
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id'):
         status_parser.add_argument('--' + option, required=True)
+    status_parser.add_argument('--staging-root', help='Staging directory for the read-only paper launch hint.')
     approval = commands.add_parser('approve-parameters', description=(
         'Explicit operator parameter checkpoint; orchestration stops and waits. '
         'Not financial approval, execution, promotion or arming.'))
@@ -166,11 +177,13 @@ def main():
     approval.add_argument('--ts-ms', type=int, required=True)
     run = commands.add_parser('run', description=(
         'Start or resume a linked candidate from persisted state; no implicit parameter approval. '
-        'Exit 3 means a stage run is BUSY. Exit 4 means preflight blocked. '
+        'Exit 3 means a stage run is BUSY. Exit 0 means normal completion, 2 error, 4 preflight blocked, 5 awaiting evidence or owner approval. '
         'Stops at checkpoints or failures; evaluates ingested evidence only after paper approval. Never executes paper/testnet/real.'))
     for option in ('db', 'config-id', 'campaign-id', 'candidate-id', 'staging-root',
-                   'results-root', 'examples', 'smoke-from', 'smoke-to', 'actor'):
+                   'examples', 'smoke-from', 'smoke-to', 'actor'):
         run.add_argument('--' + option, required=True)
+    default_results = str(Path(__file__).resolve().parents[1] / 'results')
+    run.add_argument('--results-root', default=default_results, help='Defaults to repository results; pass the identical non-default root to ingest-evidence --evidence-root.')
     run.add_argument('--ts-ms', type=int, help='Fixed metadata timestamp for testing only; requires --max-steps 1. Otherwise read wall clock per step (not exchange sim-time).')
     run.add_argument('--run-timeout-s', type=float, required=True, help='Finite positive per-process run budget; not a global deadline.')
     run.add_argument('--cleanup-timeout-s', type=float, required=True, help='Finite positive per-process cleanup budget.')
@@ -207,7 +220,7 @@ def main():
     ingest.add_argument('--replay-dir')
     ingest.add_argument('--supersede', metavar='EVIDENCE_ID', help='Replace the active paper evidence before its verdict.')
     ingest.add_argument('--supersede-reason', metavar='TEXT', help='Required reason for replacing paper evidence.')
-    ingest.add_argument('--evidence-root', default=str(Path(__file__).resolve().parents[1] / 'results'))
+    ingest.add_argument('--evidence-root', default=default_results, help='Defaults to repository results; pass the identical non-default root to run --results-root.')
     ingest.add_argument('--ts-ms', type=int)
     evidence = commands.add_parser('evidence', description='Inspect ingested evidence.')
     evidence_commands = evidence.add_subparsers(dest='evidence_command', required=True)
@@ -280,7 +293,7 @@ def main():
         elif args.command == 'create':
             result = create(args.db, args.config_id, args.campaign_id, args.candidate_id, args.ts_ms)
         elif args.command == 'status':
-            result = status(args.db, args.config_id, args.campaign_id, args.candidate_id)
+            result = status(args.db, args.config_id, args.campaign_id, args.candidate_id, args.staging_root)
         else:
             yaml_bytes = Path(args.yaml).read_bytes()
             brief_bytes = Path(args.brief).read_bytes()
@@ -294,6 +307,8 @@ def main():
         return 3
     if (args.command == 'preflight' and not result['ok']) or (isinstance(result, dict) and result.get('status') == 'PREFLIGHT_BLOCKED'):
         return 4
+    if args.command == 'run' and result.get('status') in {'AWAITING_EVIDENCE', 'AWAITING_OWNER', 'AWAITING_APPROVAL'}:
+        return 5
     return 0
 
 

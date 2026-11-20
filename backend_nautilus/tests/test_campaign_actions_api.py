@@ -211,6 +211,31 @@ def test_run_security_and_thresholds(tmp_path, monkeypatch):
     assert argv[argv.index('--sensitivity-n-trials') + 1] == '3'
 
 
+def test_run_wfo_and_producer_roots(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kw: None)
+    monkeypatch.setattr(actions, '_config_for_candidate', lambda *args: 'cfg')
+    calls = []
+    monkeypatch.setattr(actions.job_runner, 'start', lambda *args: calls.append(args) or 'job')
+    app = FastAPI(); app.include_router(actions.router)
+    url = '/api/campaigns/c/candidates/d/run'
+    body = dict(max_steps=1, run_timeout_s=1, cleanup_timeout_s=1, staging_root='s', examples='e', smoke_from='2026-01-01', smoke_to='2026-01-01')
+    for value in (0, -0.1, 1.1, 'nan'):
+        assert request(app, url, method='POST', payload={**body, 'wfo_max_fold_profit_share': value}).status_code == 422
+    for field in ('latency_results_root', 'scenarios_results_root'):
+        assert request(app, url, method='POST', payload={**body, field: '../outside'}).status_code == 422
+    assert not calls
+    for value in (0.65, 1):
+        response = request(app, url, method='POST', payload={**body, 'latency_results_root': 'latency', 'scenarios_results_root': 'scenarios', 'wfo_max_fold_profit_share': value})
+        assert response.status_code == 202
+        argv = calls[-1][2]
+        assert argv[argv.index('--latency-results-root') + 1] == str(tmp_path / 'latency')
+        assert argv[argv.index('--scenarios-results-root') + 1] == str(tmp_path / 'scenarios')
+        assert float(argv[argv.index('--wfo-max-fold-profit-share') + 1]) == value
+
+
 def test_evidence_api_security_paths_and_read_only(tmp_path, monkeypatch):
     from backend_nautilus.api import campaign_actions as actions, campaign_routes
     from backend_nautilus.campaign.evidence_ingest import EvidenceRejected, EvidenceIngestStore

@@ -361,9 +361,9 @@ class StageInputs:
       `sensitivity_n_trials` abajo, y `_resolve_replay_results_dir`);
       provisto explicitamente, el driver evita el spawn por completo (mismo
       comportamiento que `wfo_json_path`/los `*_results_dir` de arriba).
-    - `sensitivity_n_trials`: al spawnear, `None` deriva el conteo del
-      ledger con piso 2; un override debe alcanzar el ledger y el piso 2.
-      Ignorado cuando `robustness_json_path` ya fue provisto.
+    - `sensitivity_n_trials`: `None` deriva el conteo del ledger con piso 2;
+      un override debe alcanzar el ledger y el piso 2. El reporte, incluido
+      uno provisto o recuperado, debe reflejar al menos el conteo resuelto.
     - `sensitivity_thresholds`: `SensitivityThresholds` -- ausente/incompleta
       ⇒ `ThresholdsNotConfigured` (el propio gate se rehusa, comportamiento
       YA shippeado en Fase 3, sin cambio aca).
@@ -714,6 +714,7 @@ class CampaignDriver:
                 if override is not None and (isinstance(override, bool) or not isinstance(override, int) or override < max(2, ledger_count)):
                     raise SensitivityTrialCountTooLow(f'override={override!r} ledger={ledger_count} (minimum={max(2, ledger_count)})')
                 plan['resolved_n_trials'] = override if override is not None else max(2, ledger_count)
+                self._resolved_sensitivity_trials = plan['resolved_n_trials']
             digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"), default=repr).encode()).hexdigest()
             claim = self._stage_runs.claim(self._campaign_id, self._candidate_id, gate_id, digest,
                                            candidate_row["yaml_sha256"], self._owner_id,
@@ -1191,11 +1192,8 @@ class CampaignDriver:
             # errores de invocacion del driver son excepciones, nunca un
             # `GateResult` `ENGINE_ERROR` (ese contrato queda reservado para
             # un fallo GENUINO del subprocess/artefacto ya en curso).
-            ledger_count = self._search_cost.count_trials(ctx.campaign_id)
             override = stage_inputs.sensitivity_n_trials
-            if override is not None and (isinstance(override, bool) or not isinstance(override, int) or override < max(2, ledger_count)):
-                raise SensitivityTrialCountTooLow(f'override={override!r} ledger={ledger_count} (minimum={max(2, ledger_count)})')
-            n_trials = override if override is not None else max(2, ledger_count)
+            n_trials = self._resolved_sensitivity_trials
             replay_results_dir = self._resolve_replay_results_dir(stage_inputs)
             robustness_json_path, spawn_error = await self._spawn_robustness(
                 results_dir=replay_results_dir,
@@ -1218,30 +1216,33 @@ class CampaignDriver:
         except (OSError, ValueError) as exc:
             return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
                                        artifact_sha256=None, reason=f'robustness snapshot failed: {exc}')
-        # Validate the echoed DSR search cost for every source, including recovered
-        # outputs, against the ledger as it stands at evaluation time.
+        # Bind to the claimed plan and also fail closed if the ledger grew.
         ledger_count = self._search_cost.count_trials(ctx.campaign_id)
+        resolved = self._resolved_sensitivity_trials
+        resolved_source = 'override' if stage_inputs.sensitivity_n_trials is not None else 'ledger'
         source = ('recovered' if self._sensitivity_recovered else
                   'supplied' if stage_inputs.robustness_json_path is not None else
                   'ledger' if override is None else 'override')
         echoed = None
         try:
             echoed = json.loads(artifact)['overfit_stats']['n_trials']
-            if isinstance(echoed, bool) or not isinstance(echoed, int) or echoed < max(2, ledger_count):
-                raise ValueError(f'n_trials={echoed!r}, ledger={ledger_count}')
+            if isinstance(echoed, bool) or not isinstance(echoed, int) or echoed < max(resolved, ledger_count):
+                raise ValueError(f'n_trials={echoed!r}, resolved_n_trials={resolved}, ledger={ledger_count}')
         except (OSError, ValueError, TypeError, KeyError) as exc:
             error = engine_error_result(gate_id=gate.gate_id, ctx=ctx,
                 artifact_path=str(robustness_json_path), artifact_sha256=None,
-                reason=f'robustness n_trials missing or below current ledger: {exc}')
+                reason=f'robustness n_trials missing or below resolved plan/current ledger: {exc}')
             return replace(error, details={**error.to_plain_dict(), 'n_trials': echoed,
-                                           'n_trials_source': source, 'ledger_n_trials': ledger_count})
+                'n_trials_source': source, 'ledger_n_trials': ledger_count,
+                'resolved_n_trials': resolved, 'resolved_n_trials_source': resolved_source})
         result = gate.evaluate(ctx, robustness_json_path=robustness_json_path, artifact_bytes=artifact)
         if result.artifact_sha256 != hashlib.sha256(artifact).hexdigest():
             return engine_error_result(gate_id=gate.gate_id, ctx=ctx,
                 artifact_path=str(robustness_json_path), artifact_sha256=None,
                 reason='robustness artifact changed during evaluation')
         return replace(result, details={**result.to_plain_dict(), 'n_trials': echoed,
-                                        'n_trials_source': source, 'ledger_n_trials': ledger_count})
+            'n_trials_source': source, 'ledger_n_trials': ledger_count,
+            'resolved_n_trials': resolved, 'resolved_n_trials_source': resolved_source})
 
     def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
         """Resuelve el directorio de resultados que `_spawn_robustness`

@@ -75,6 +75,42 @@ def test_preflight_blocks_before_stage_claim_or_spawn(inputs, monkeypatch):
         assert db.execute("SELECT state FROM campaign_candidates WHERE candidate_id='d'").fetchone()[0] == 'MINTED'
 
 
+@pytest.mark.parametrize('state', ['STATIC_VALIDATED', 'SMOKE_PASSED'])
+def test_pre_mint_missing_coverage_blocks_without_claim(inputs, monkeypatch, state):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute('UPDATE campaign_candidates SET state=?', (state,))
+    seen = []
+    def coverage(start, end):
+        seen.append((start, end))
+        return {'complete': False, 'missing_days': [start]}
+    inputs['preflight_providers']['aggtrades_coverage_is'] = coverage
+    monkeypatch.setattr(execution.BoundedSubprocessRunner, '__call__', lambda *a, **kw: pytest.fail('spawned'))
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED'
+    assert seen == [('2024-01-01', '2024-01-01')]
+    assert any(i['id'] == 'aggtrades_coverage_oos' and i['status'] == 'deferred' for i in result['report']['items'])
+    with sqlite3.connect(inputs['db_path']) as db:
+        assert db.execute('SELECT count(*) FROM campaign_stage_runs').fetchone()[0] == 0
+        assert db.execute('SELECT state FROM campaign_candidates').fetchone()[0] == state
+
+
+def test_testnet_rejected_evidence_is_blocked(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    from backend_nautilus.campaign.driver import StageInputs
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='PAPER_PASSED'")
+    inputs['stage_inputs'] = StageInputs(testnet_min_sessions=1, testnet_max_age_days=1)
+    monkeypatch.setattr(execution.EvidenceIngestStore, 'records', lambda *a: [{}])
+    def reject(*args):
+        raise EvidenceRejected('testnet digest mismatch')
+    monkeypatch.setattr(execution.EvidenceIngestStore, 'testnet_evidence_file', reject)
+    assert asyncio.run(execute_library(**inputs)) == {'status': 'BLOCKED', 'state': 'PAPER_PASSED', 'steps': 0, 'error': 'testnet digest mismatch'}
+
+
 def test_writable_store_is_existing_only_and_rechecked(inputs, monkeypatch):
     from backend_nautilus.approval import library_execution as execution
     original = execution.CampaignStore

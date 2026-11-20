@@ -1,6 +1,7 @@
 usage: run_campaign.py status [-h] --db DB --config-id CONFIG_ID
                               --campaign-id CAMPAIGN_ID
                               --candidate-id CANDIDATE_ID
+                              [--staging-root STAGING_ROOT]
 
 Read persisted campaign progress only; no execution or approval.
 
@@ -10,3 +11,5 @@ options:
   --config-id CONFIG_ID
   --campaign-id CAMPAIGN_ID
   --candidate-id CANDIDATE_ID
+  --staging-root STAGING_ROOT
+                        Staging directory for the read-only paper launch hint.

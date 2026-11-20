@@ -93,6 +93,7 @@ class RunBody(_Body):
     robustness_json_path: str | None = None
     scenarios_results_root: str | None = None
     latency_results_root: str | None = None
+    wfo_max_fold_profit_share: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
     dsr_min: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     sensitivity_n_trials: int | None = Field(default=None, ge=2, strict=True)
     testnet_min_sessions: int | None = Field(default=None, ge=1, strict=True)
@@ -123,7 +124,7 @@ def _build_run_argv(db, campaign_id, candidate_id, config_id, body, paths):
             '--cleanup-timeout-s', str(body.cleanup_timeout_s)]
     for name, value in paths.items():
         argv.extend(['--' + name.replace('_', '-'), str(value)])
-    for name in ('dsr_min', 'sensitivity_n_trials', 'testnet_min_sessions', 'testnet_max_age_days'):
+    for name in ('wfo_max_fold_profit_share', 'dsr_min', 'sensitivity_n_trials', 'testnet_min_sessions', 'testnet_max_age_days'):
         value = getattr(body, name)
         if value is not None:
             argv.extend(['--' + name.replace('_', '-'), str(value)])

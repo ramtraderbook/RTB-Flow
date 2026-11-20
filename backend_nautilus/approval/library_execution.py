@@ -26,7 +26,7 @@ from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, Evide
 from backend_nautilus.campaign.gates.backtest_gates import SmokeGate
 from backend_nautilus.campaign.gates.base import engine_error_result
 from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, validate_strategy_version
-from backend_nautilus.campaign.library_runner import advance_library_step
+from backend_nautilus.campaign.library_runner import advance_library_step, staged_strategy_name
 from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
@@ -99,7 +99,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                                         expected_yaml_sha256=config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
     # This is the stable name established by advance_library_step; the stage
     # writer and verifier remain the existing authorities.
-    name = 'campaign_' + hashlib.sha256(json.dumps([config_id, campaign_id, candidate_id], ensure_ascii=True).encode('utf-8')).hexdigest()
+    name = staged_strategy_name(config_id, campaign_id, candidate_id)
     validate_staging_input(staging_root, name, data, config['version_id'])
     owner_id = 'library:' + uuid.uuid4().hex
     stage_clock = clock or (lambda: time.time_ns() // 1_000_000)
@@ -194,7 +194,10 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                                    ('--testnet-max-age-days', stage_inputs.testnet_max_age_days)) if value is None]
                         if missing:
                             raise ValueError('required to evaluate testnet gate: ' + ', '.join(missing))
-                        path, root = evidence.testnet_evidence_file(campaign_id, candidate_id, results_root)
+                        try:
+                            path, root = evidence.testnet_evidence_file(campaign_id, candidate_id, results_root)
+                        except EvidenceRejected as exc:
+                            return {'status': 'BLOCKED', 'state': state.value, 'steps': steps, 'error': str(exc)}
                         stage_for_gate = replace(stage_inputs, candidate_evidence_path=path, sessions_root=root)
                 if steps:
                     timestamp = now_ms()
@@ -207,6 +210,21 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     def claim_for(dispatched_state):
                         nonlocal claim, runs
                         stage = 'smoke' if dispatched_state == CampaignState.STATIC_VALIDATED else 'semantic_verification'
+                        from backend_nautilus.campaign.preflight import _coverage
+                        providers = dict(preflight_providers or {})
+                        coverage = providers.get('aggtrades_coverage_is', _coverage)
+                        windows = ([(smoke_from, smoke_to)] if stage == 'smoke' else
+                                   [(w.date_from, w.date_to) for w in semantic.day_windows])
+                        def selected_coverage(_start, _end):
+                            results = [coverage(start, end) for start, end in windows]
+                            if any(not isinstance(r['complete'], bool) for r in results):
+                                raise ValueError('invalid coverage')
+                            return {'complete': all(r['complete'] for r in results),
+                                    'missing_days': [day for r in results for day in r['missing_days']]}
+                        providers['aggtrades_coverage_is'] = selected_coverage
+                        report = run_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers)
+                        if not report['ok']:
+                            return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                         runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
                         plan = hashlib.sha256(json.dumps([stage, config['version_id'], smoke_from, smoke_to,
                             semantic.examples_file], sort_keys=True, default=str).encode()).hexdigest()

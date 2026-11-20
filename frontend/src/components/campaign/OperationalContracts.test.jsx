@@ -80,6 +80,15 @@ describe('operational contracts', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/finito/i)
     expect(posts()).toHaveLength(1)
   })
+  it('sends producer roots and WFO threshold', async () => {
+    mockFetch(); render(<CampaignActionsPanel selected={selected} onRefresh={vi.fn()}/>); fillRun()
+    fireEvent.change(screen.getByLabelText('Latency results root'), {target:{value:'latency_stress'}})
+    fireEvent.change(screen.getByLabelText('Scenarios results root'), {target:{value:'scenarios'}})
+    fireEvent.change(screen.getByLabelText('Concentración máxima WFO'), {target:{value:'0.65'}})
+    fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'}))
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(sent(0)).toMatchObject({latency_results_root:'latency_stress',scenarios_results_root:'scenarios',wfo_max_fold_profit_share:0.65})
+  })
   it.each([401,403,409,422])('shows error %i and detail', async status => {
     mockFetch(); fetch.mockImplementation(async (url, opts) => opts?.method === 'POST' ? {ok:false,status,json:async()=>({detail:'denied'})} : ok(new URL(url,'http://localhost').pathname.endsWith('/library') ? library : []))
     render(<CampaignActionsPanel selected={null} onRefresh={vi.fn()}/>); await screen.findByRole('option',{name:/strategy/})

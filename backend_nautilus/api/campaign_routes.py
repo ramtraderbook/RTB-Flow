@@ -40,15 +40,8 @@ LECTURA.** Ningun endpoint de este router muta el estado de una campana,
 arma nada, ni gasta la mirada OOS -- todos delegan EXCLUSIVAMENTE en
 lecturas de `CampaignStore` (listados directos) o en
 `campaign.reporting.build_*` (que a su vez son puramente de lectura, ver
-docstring de modulo de `reporting.py`). Si una accion del operador
-necesitara mutar (avanzar un candidato, revelar OOS, mintear), este slice
-DELIBERADAMENTE no la construye -- eso requeriria exponer
-`campaign.driver.CampaignDriver`/`campaign.machine` por HTTP, lo cual trae
-su propia superficie de autenticacion/autorizacion (design.md Open
-Questions: `approve_parameters()` ya documenta que esta capa carece de un
-parametro de actor/autenticacion) que este slice NO resuelve. Un futuro
-slice de escritura debe decidir esa superficie explicitamente, no heredarla
-implicitamente de este router de lectura.
+docstring de modulo de `reporting.py`). Las acciones mutantes viven separadas en `campaign_actions.py` y usan
+`require_campaign_mutation_access`; las lecturas permanecen GET-only.
 
 **No solo no gasta la mirada -- tampoco la revela (Finding A, judgment day
 round de fix -- BLOCKER/CRITICAL).** Ningun endpoint de este router expone
@@ -64,9 +57,8 @@ Notas de implementacion:
   `APIRouter` importado y registrado en `backend/main.py` bajo el mismo
   guard `try/except ImportError`, sin autenticacion adicional a la que esos
   routers ya tienen (ninguna, salvo el propio binding de red del backend --
-  `RTB_LIVE_API_TOKEN` es un mecanismo aparte, exclusivo de
-  `live_routes.py`'s endpoints MUTANTES, y este router no mueve ningun
-  estado que ese token protegeria).
+  `RTB_LIVE_API_TOKEN` tambien protege las acciones mutantes de campana
+  cuando esta configurado; estas lecturas no requieren token).
 - `CampaignStore` abre una conexion sqlite3 sincrona por request (mismo
   costo marginal que cualquier conexion sqlite3 local; no hay pool porque
   ningun otro modulo de `campaign/` lo usa tampoco). **Este router NO llama

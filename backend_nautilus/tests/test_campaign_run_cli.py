@@ -39,6 +39,30 @@ def inventory(root):
             for p in root.rglob('*') if p.is_file() and not p.name.endswith('-shm')}
 
 
+@pytest.mark.parametrize('outcome', ['AWAITING_APPROVAL', 'AWAITING_OWNER', 'AWAITING_EVIDENCE'])
+def test_waiting_exit_is_five(inputs, tmp_path, monkeypatch, capsys, outcome):
+    result = {'status': outcome, 'state': 'SEMANTIC_VERIFIED'}
+    monkeypatch.setattr(cli, 'run_candidate', lambda args: result)
+    monkeypatch.setattr(sys, 'argv', [str(SCRIPT), *command(inputs)])
+    assert cli.main() == 5
+    captured = capsys.readouterr()
+    assert captured.out == json.dumps(result, sort_keys=True, separators=(',', ':')) + '\n'
+    assert captured.err == ''
+
+
+def test_status_staging_details_are_read_only(inputs, tmp_path):
+    result = invoke(tmp_path, 'status', '--db', inputs['db_path'], '--config-id', inputs['config_id'], '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', 'stage')
+    assert result.returncode == 0 and result.stderr == ''
+    output = json.loads(result.stdout)
+    from backend_nautilus.campaign.library_runner import staged_strategy_name
+    name = staged_strategy_name(inputs['config_id'], 'c', 'd')
+    assert output['staged_strategy_name'] == name
+    assert output['staging_dir'] == str(tmp_path / 'stage')
+    assert output['yaml_sha256'] is None
+    assert output['paper_launch_hint'] == f'run_live_nautilus.py --strategy {name} --strategies-dir {tmp_path / "stage"} --campaign-id c --candidate-id d (paper; Campaign never launches it)'
+    assert not (tmp_path / 'stage').exists()
+
+
 def test_run_multistep_uses_fresh_clock_per_transition(inputs, tmp_path, monkeypatch, capsys):
     args = command(inputs)[:-2] + ['--max-steps', '2']
     clock = iter(range(1000, 1100))
@@ -93,7 +117,7 @@ def test_run_forwards_explicit_inputs_and_preserves_outcome(inputs, tmp_path, mo
             '--sensitivity-n-trials','12','--dsr-min',str(dsr),'--scenarios-results-root','results',
             '--latency-results-root','results/latency_stress']
     monkeypatch.setattr(sys, 'argv', [str(SCRIPT), *args])
-    assert cli.main() == 0
+    assert cli.main() == (5 if status == 'AWAITING_APPROVAL' else 0)
     output = capsys.readouterr()
     assert (output.out, output.err) == (json.dumps(result,sort_keys=True,separators=(',',':'))+'\n','')
     assert seen.pop('now_ms')() == 0

@@ -332,6 +332,49 @@ def test_jd_a004_supplied_report_rejects_undercount(tmp_path, count):
     assert result.verdict == Verdict.ENGINE_ERROR
 
 
+@pytest.mark.parametrize('origin', ['supplied', 'fresh', 'recovered'])
+@pytest.mark.parametrize('echo', [2, 99])
+def test_override_echo_uses_planned_count(tmp_path, origin, echo):
+    import hashlib
+    from dataclasses import asdict
+    from backend_nautilus.campaign.driver import StageInputs, _STAGE_INPUT_FIELDS
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.process_identity import ProcessIdentity
+    from backend_nautilus.tests.test_campaign_stage_runs import Probe
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_robustness, _NOW_MS, _MINTED_HASH
+    from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
+    output = tmp_path / 'robustness.json'
+    _write_robustness(output, overfit_stats={'dsr': 0.7, 'pbo': 0.2, 'n_trials': echo})
+    inputs = StageInputs(sensitivity_n_trials=99, replay_results_dir=str(tmp_path),
+        robustness_json_path=str(output) if origin == 'supplied' else None,
+        sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))
+    jobs = _FakeJobManager([lambda: (output, 'done', None)] if origin == 'fresh' else [])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    if origin == 'recovered':
+        probe = Probe()
+        runs = StageRunStore(db, lambda: 100, probe)
+        plan = {'gate_id': 'sensitivity', 'minted_yaml_sha256': _MINTED_HASH,
+                'stage_inputs': {key: asdict(inputs)[key] for key in _STAGE_INPUT_FIELDS['sensitivity']},
+                'resolved_n_trials': 99}
+        digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':'), default=repr).encode()).hexdigest()
+        claim = runs.claim('camp1', 'cand1', 'sensitivity', digest, _MINTED_HASH, 'old', 100, expected_state='WFO_PASSED')
+        runs.mark_spawned(claim.run['run_id'], 'old', 20, 2.0)
+        runs.set_output(claim.run['run_id'], 'old', str(output))
+        probe.states[10] = ProcessIdentity(False, None)
+        driver._stage_runs = runs
+    result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs))
+    assert result.verdict == (Verdict.ENGINE_ERROR if echo == 2 else Verdict.PASS)
+    assert store.get_candidate('cand1')['state'] == ('WFO_PASSED' if echo == 2 else 'SENSITIVITY_PASSED')
+    details = json.loads(store.list_gate_results('cand1')[-1]['details_json'])
+    assert details['resolved_n_trials'] == 99
+    assert details['resolved_n_trials_source'] == 'override'
+    if echo == 2:
+        assert '2' in details['reason'] and '99' in details['reason']
+
+
 @pytest.mark.parametrize('plan_count', [2, 3])
 def test_jd_a003_recovery_rechecks_current_ledger(tmp_path, plan_count):
     import hashlib

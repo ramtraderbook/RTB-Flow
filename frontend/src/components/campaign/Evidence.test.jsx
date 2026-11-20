@@ -24,8 +24,8 @@ function run() {
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 describe('post-paper evidence', () => {
   it('lists evidence and requires replay for paper; sends exact authenticated payload', async () => {
-    setup(); expect(await screen.findByText(/session-1/)).toHaveTextContent('abcdef12')
-    expect(screen.getByText(/session-1/)).toHaveTextContent('paper')
+    setup(); expect(await screen.findByText(/session-1/, {selector: 'li'})).toHaveTextContent('abcdef12')
+    expect(screen.getByText(/session-1/, {selector: 'li'})).toHaveTextContent('paper')
     fireEvent.change(screen.getByLabelText('Directorio de sesión'), { target: { value: 'logs/sessions/s' } })
     fireEvent.click(screen.getByRole('button', { name: 'Ingerir evidencia' }))
     expect(posts()).toHaveLength(0)
@@ -36,6 +36,22 @@ describe('post-paper evidence', () => {
     expect(new URL(posts()[0][0], 'http://localhost').pathname).toBe('/api/campaigns/c/candidates/a/evidence')
     expect(posts()[0][1].headers).toEqual({ 'Content-Type': 'application/json', 'X-RTB-Campaign-Action': '1', 'X-RTB-Live-Token': 'secret' })
     expect(JSON.parse(posts()[0][1].body)).toEqual({kind:'paper',session_dir:'logs/sessions/s',replay_dir:'results/r'})
+  })
+  it('shows active and superseded evidence and replaces active with a required reason', async () => {
+    records.push({evidence_id:'old-id-123456',kind:'paper',session_id:'old',ingested_at_ms:1700000000000,snapshot_sha256:'abcdef1234567890',superseded_by:'e'})
+    try {
+      setup(); expect(await screen.findByText(/session-1/, {selector: 'li'})).toHaveTextContent('Activa')
+      expect(screen.getByText(/old/)).toHaveTextContent('Reemplazada')
+      expect(screen.getByText(/old/)).toHaveTextContent('old-id-1')
+      fireEvent.change(screen.getByLabelText('Directorio de sesión'), {target:{value:'s'}})
+      fireEvent.change(screen.getByLabelText('Directorio de replay'), {target:{value:'r'}})
+      fireEvent.change(screen.getByLabelText('Reemplazar evidencia activa'), {target:{value:'e'}})
+      expect(screen.getByRole('button',{name:'Ingerir evidencia'})).toBeDisabled()
+      fireEvent.change(screen.getByLabelText('Motivo del reemplazo'), {target:{value:'corrección'}})
+      fireEvent.click(screen.getByRole('button',{name:'Ingerir evidencia'}))
+      await waitFor(() => expect(posts()).toHaveLength(1))
+      expect(JSON.parse(posts()[0][1].body)).toEqual({kind:'paper',session_dir:'s',replay_dir:'r',supersede:'e',supersede_reason:'corrección'})
+    } finally { records.pop() }
   })
   it('sends testnet without replay and shows 409 reason', async () => {
     setup(); const base = fetch.getMockImplementation(); fetch.mockImplementation((url, opts) => opts?.method === 'POST' ? Promise.resolve({ok:false,status:409,json:async()=>({detail:'identity mismatch'})}) : base(url, opts))

@@ -43,7 +43,9 @@ def test_idea_status_exact_and_readonly(setup):
         stages = [dict(gate_id=gate, present=False, verdict=None,
             linked_to_transition=False, integrity_checked=False) for gate in GATE_TARGETS]
         expected = {'config_id': config, 'link_status': 'REQUESTED_UNVERIFIED',
-                    'campaign_id': 'c', 'candidate_id': 'd', 'current_state': 'IDEA', 'stages': stages}
+                    'campaign_id': 'c', 'candidate_id': 'd', 'current_state': 'IDEA', 'stages': stages,
+                    'staged_strategy_name': 'campaign_' + hashlib.sha256(json.dumps([config, 'c', 'd'], ensure_ascii=True).encode('utf-8')).hexdigest(),
+                    'yaml_sha256': None}
         assert (result.returncode, result.stdout, result.stderr) == (0, json.dumps(expected, sort_keys=True, separators=(',', ':')) + '\n', '')
         assert (db.read_bytes(), wal.read_bytes()) == before
         assert BRIEF['oos_from'] not in result.stdout and BRIEF['oos_to'] not in result.stdout

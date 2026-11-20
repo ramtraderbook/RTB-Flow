@@ -1,0 +1,70 @@
+# Campaign: guía de operación
+
+Campaign no lanza sesiones paper ni testnet, no arma mainnet y nunca ordena por PnL/WR de Cribado. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
+
+## Un candidato
+
+Use el Python Nautilus como `PY`, una DB existente `DB`, YAML y SHA-256 verificado (`YAML`, `SHA`), brief completo JSON (`BRIEF`), parámetros aprobados (`PARAMS`), ejemplos semánticos (`EXAMPLES`), IDs `CONFIG`, `CAMPAIGN`, `CANDIDATE`, directorios `STAGING`, `RESULTS` y fechas IS inclusivas `FROM`, `TO`. `TS` es un timestamp actual en milisegundos; el import devuelve el `config_id`. Los ejemplos deben tener ventanas UTC de días completos dentro de IS. Los ejemplos usan sintaxis shell; sustituya todas las variables por valores propios.
+
+```sh
+"$PY" -B scripts/run_campaign.py import-yaml --yaml "$YAML" --expected-sha256 "$SHA" --strategy-id "$STRATEGY" --brief "$BRIEF" --db "$DB"
+"$PY" -B scripts/run_campaign.py create --db "$DB" --config-id "$CONFIG" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --ts-ms "$TS"
+"$PY" -B scripts/run_campaign.py approve-parameters --db "$DB" --config-id "$CONFIG" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --params "$PARAMS" --expected-yaml-sha256 "$SHA" --ts-ms "$TS"
+"$PY" -B scripts/run_campaign.py preflight --db "$DB" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --stage cribado
+```
+
+Ejecute/reanude el siguiente comando, inspeccionando `status` y `state` en cada respuesta. Elija `DSR_MIN` y presupuestos positivos; `--wfo-max-fold-profit-share` es opcional, sin default. No use `--ts-ms` salvo pruebas deterministas con `--max-steps 1`.
+
+```sh
+"$PY" -B scripts/run_campaign.py run --db "$DB" --config-id "$CONFIG" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --staging-root "$STAGING" --results-root "$RESULTS" --examples "$EXAMPLES" --smoke-from "$FROM" --smoke-to "$TO" --actor operator --run-timeout-s "$RUN_TIMEOUT" --cleanup-timeout-s "$CLEANUP_TIMEOUT" --max-steps 20 --dsr-min "$DSR_MIN"
+```
+
+El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → sensibilidad → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`.
+
+La política de DSR decidida por el owner cuenta identidades de trials entre campañas del mismo símbolo con ventanas IS superpuestas. Sin `--sensitivity-n-trials` se usa `max(2, ledger global)`; un override no puede ser inferior. El umbral DSR debe ser explícito.
+
+Tras `APPROVED_FOR_PAPER` obtenga el nombre staged y la sugerencia de lanzamiento, y lance paper **fuera** de Campaign:
+
+```sh
+"$PY" -B scripts/run_campaign.py status --db "$DB" --config-id "$CONFIG" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --staging-root "$STAGING"
+"$PY" -B scripts/run_campaign.py ingest-evidence --db "$DB" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --kind paper --session-dir "$PAPER_SESSION" --replay-dir "$REPLAY_DIR" --evidence-root "$RESULTS"
+```
+
+Repita `run` hasta `PAPER_PASSED`. El operador ejecuta sesiones testnet fuera de Campaign; ingiera cada una y repita `run` añadiendo la política explícita, por ejemplo `--testnet-min-sessions 20 --testnet-max-age-days 30`:
+
+```sh
+"$PY" -B scripts/run_campaign.py ingest-evidence --db "$DB" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --kind testnet --session-dir "$TESTNET_SESSION" --evidence-root "$RESULTS"
+```
+
+En `TESTNET_PASSED`, revise la evidencia y repita `run` con `--allow-real-approval-evidence` para registrar `APPROVED_FOR_REAL`; no habilita órdenes. `--results-root` y `--evidence-root` deben coincidir; ambos default a `<repo>/results`. La evidencia paper activa puede reemplazarse antes de veredicto terminal con `ingest-evidence --supersede EVIDENCE_ID --supersede-reason TEXT` junto con los demás argumentos de ingestión.
+
+## Funnel de variantes
+
+Importe cada YAML y brief como arriba. Cree el primer candidato y, antes de añadir variantes, opcionalmente abra el funnel con K elegido; `add-variant` abre K=2 automáticamente si no existe:
+
+```sh
+"$PY" -B scripts/run_campaign.py funnel open --db "$DB" --campaign-id "$CAMPAIGN" --k "$K"
+"$PY" -B scripts/run_campaign.py add-variant --db "$DB" --campaign-id "$CAMPAIGN" --candidate-id "$VARIANT" --config-id "$VARIANT_CONFIG"
+"$PY" -B scripts/run_campaign.py funnel status --db "$DB" --campaign-id "$CAMPAIGN"
+"$PY" -B scripts/run_campaign.py funnel freeze --db "$DB" --campaign-id "$CAMPAIGN"
+"$PY" -B scripts/run_campaign.py funnel discard --db "$DB" --campaign-id "$CAMPAIGN" --candidate-id "$VARIANT" --reason "$REASON"
+```
+
+Apruebe parámetros y ejecute preflight/run para cada variante con sus propios IDs y SHA. Descarte solo mientras OPEN; freeze espera resultados Cribado pendientes y puede ocurrir automáticamente. El orden congelado usa actividad verificada y luego ID, nunca métricas financieras. El Replay decisivo es fresco y secuencial; solo el ganador llega a OOS. Continúe con ese ganador como en el flujo individual.
+
+## Diagnóstico y recuperación
+
+Exit 0 significa invocación terminada, no PASS; 2 error; 3 BUSY; 4 PREFLIGHT_BLOCKED; 5 espera aprobación, evidencia u owner. Revise el JSON y corrija la causa antes de reanudar. Para trabajos persistidos:
+
+```sh
+"$PY" -B scripts/run_campaign.py jobs --db "$DB" --candidate-id "$CANDIDATE"
+"$PY" -B scripts/run_campaign.py release-run --db "$DB" --run-id "$RUN_ID" --confirm-no-child
+```
+
+Solo libere tras comprobar independientemente que ningún hijo queda activo; la expiración del lease no prueba limpieza. Ante `cleanup_unconfirmed`, no relance a ciegas. La UI pierde el historial de jobs al reiniciar; los stage runs durables son la autoridad.
+
+Diagnósticos opcionales: los reportes de robustez incluyen caminos MC de estrés y procedencia DSR; OAT se ejecuta aparte mediante `scripts/run_oat_sensitivity.py --help`. Son diagnósticos, no aprobación automática; consulte [pipeline](CAMPAIGN_PIPELINE.md).
+
+## Consola web
+
+En `/campaigns`, use las acciones protegidas para crear/agregar variantes, aprobar parámetros, preflight, run/resume, gestionar funnel e ingerir o reemplazar evidencia; el job se consulta por polling. Las lecturas son GET públicas. Las mutaciones requieren token `RTB_LIVE_API_TOKEN` por header o Bearer si está configurado; si no, peer y Host loopback. Siempre exigen `X-RTB-Campaign-Action: 1`, JSON y Origin permitido si se envía. Rutas de ejecución deben quedar bajo results; evidencia bajo results o `logs/sessions`. El CLI sigue siendo necesario para `release-run`.
