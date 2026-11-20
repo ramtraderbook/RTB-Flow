@@ -72,6 +72,23 @@ from typing import Any
 import numpy as np
 
 
+LLM_FITNESS_TARGET_DEFAULTS = {
+    "min_pf": 1.0, "max_dd": 15.0, "min_trades": 10,
+    "min_win_rate": 40.0, "max_consec_loss": 15, "min_avg_pnl": 0.0,
+    "min_avg_pnl_enabled": True, "max_stagnation": 30.0, "min_payout": 0.0,
+}
+
+
+def effective_llm_fitness_targets(targets: dict | None) -> dict:
+    """Resuelve los umbrales efectivos del LLM sin modificar los defaults AUTO."""
+    targets = targets or {}
+    return {
+        key: (targets.get(key) is not False if key == "min_avg_pnl_enabled"
+              else type(default)(targets.get(key, default)))
+        for key, default in LLM_FITNESS_TARGET_DEFAULTS.items()
+    }
+
+
 # ─── Dataclasses ──────────────────────────────────────────────────────────────
 
 

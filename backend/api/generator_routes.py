@@ -2907,6 +2907,7 @@ async def get_catalog() -> list[dict]:
 @router.post("/llm/preflight")
 def llm_launch_preflight(body: LLMRunBody) -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
+    from backend.generator.fitness import effective_llm_fitness_targets
     from backend.llm.catalog import load_catalog
     from backend.llm.factory import list_available_providers
 
@@ -2954,7 +2955,8 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
     return {"ready": cache["ready"] and configured and model_available and launch_ready,
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
-            "launch": launch}
+            "launch": launch,
+            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
 
 
 def _preflight_launch_checks(body: LLMRunBody) -> dict:
@@ -3245,6 +3247,8 @@ async def _start_llm_run_locked(
     logger.info("[llm_run timing] catalog_snapshot build: %.1fs", time.perf_counter() - _t_catalog)
 
     # Persistir el run en DB — incluye config_json con designer embebido
+    from backend.generator.fitness import effective_llm_fitness_targets
+    effective_targets = effective_llm_fitness_targets(run_config.fitness_targets)
     _t_db = time.perf_counter()
     try:
         # Enriquecer config_json con la config del designer para que el worker pueda reconstruirla
@@ -3297,7 +3301,8 @@ async def _start_llm_run_locked(
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"
                 admission_kwargs = {"legacy_request": legacy_request, "legacy_run_config": legacy_config}
             admitted_run_id, request_id, created = await admission(
-                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus,
+                                     "effective_fitness_targets": effective_targets},
                 **admission_kwargs,
             )
             if not created:
@@ -3333,11 +3338,12 @@ async def _start_llm_run_locked(
                 await storage.merge_run_config_json(run_id, {
                     "designer": designer_dict,
                     "use_nautilus": body.use_nautilus,
+                    "effective_fitness_targets": effective_targets,
                 })
             except Exception as exc:
                 if getattr(body, 'generator_features', None) is not None or 'planner_mode' in body.designer.model_fields_set:
                     raise HTTPException(status_code=500, detail="No se pudieron persistir generator_features o planner_mode") from exc
-                logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
+                logger.warning("No se pudo embeber designer_dict/effective_fitness_targets en config_json: %s", exc)
     except StrategyIntentConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except HTTPException:

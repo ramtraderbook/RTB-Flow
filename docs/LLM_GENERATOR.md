@@ -991,6 +991,22 @@ un Replay Nautilus completo.
 - **Auditable:** `fitness_json.screening_evidence.financial_prefilter` =
   `{verdict, approximate: true, failures}`; los fallos concretos y el marcador
   `screening_financial_prefilter(approximate)` quedan en `filter_failures`.
+- **Umbrales efectivos (LLM).** Si un run LLM omite una clave de `fitness_targets`,
+  el iterador aplica su default (PF 1,0 · DD 15% · trades 10 · WR 40% · pérdidas
+  consecutivas 15 · PnL medio 0 · estancamiento 30% · payout 0). Estos defaults
+  difieren de los del frontend (WR 0, estancamiento 100) y de AUTO. Para que no
+  queden ocultos, `POST /api/generator/llm/preflight` devuelve
+  `effective_fitness_targets`, cada run LLM nuevo lo persiste en su `config_json`,
+  el panel "Requisitos de lanzamiento LLM" lo muestra antes de iniciar y el primer
+  prompt del LLM lista esos mismos umbrales efectivos (no solo las claves enviadas).
+  Un único resolvedor (`effective_llm_fitness_targets` en
+  `backend/generator/fitness.py`) alimenta al iterador, al prompt, al preflight y a
+  la persistencia. Los defaults no cambiaron.
+- **Qué le decimos al LLM.** El feedback de iteración nunca dice "aprobada": una
+  candidata que pasa se reporta como *elegible en el prefiltro Cribado (métricas
+  aproximadas)*, y aclara que solo un fresh Replay Nautilus confirma PnL. Una que
+  falla se reporta como *descartada por el prefiltro financiero aproximado*. Las
+  métricas y el fitness score del prompt se etiquetan como aproximados del Cribado.
 - **El Replay acotado del milestone no es una aprobación de rendimiento:** valida con
   una ventana de 7 días (`BOUNDED_EXECUTABILITY_FIDELITY`: comprueba ejecución con
   fills fieles). La aprobación por filtros se hace sobre un Replay de ventana

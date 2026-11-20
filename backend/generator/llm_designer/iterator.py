@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
-from backend.generator.fitness import FitnessEvaluator, FitnessFilters
+from backend.generator.fitness import FitnessEvaluator, FitnessFilters, effective_llm_fitness_targets
 from backend.generator.nautilus_indicator_gate import (
     find_unsupported_nautilus_indicators,
     build_unsupported_error_message,
@@ -131,17 +131,17 @@ def classify_llm_request_failure(exc: BaseException) -> tuple[IterationOutcome, 
 
 def _make_fitness_filters(run_config: LLMRunConfig) -> FitnessFilters:
     """Convierte fitness_targets dict → FitnessFilters."""
-    t = run_config.fitness_targets
+    t = effective_llm_fitness_targets(run_config.fitness_targets)
     return FitnessFilters(
-        min_profit_factor=float(t.get("min_pf", 1.0)),
-        max_drawdown_pct=float(t.get("max_dd", 15.0)),
-        min_trades=int(t.get("min_trades", 10)),
-        min_win_rate=float(t.get("min_win_rate", 40.0)),
-        max_consecutive_losses=int(t.get("max_consec_loss", 15)),
-        min_avg_trade_pnl=float(t.get("min_avg_pnl", 0.0)),
-        min_avg_trade_pnl_enabled=t.get("min_avg_pnl_enabled") is not False,
-        max_stagnation_pct=float(t.get("max_stagnation", 30.0)),
-        min_payout_ratio=float(t.get("min_payout", 0.0)),
+        min_profit_factor=t["min_pf"],
+        max_drawdown_pct=t["max_dd"],
+        min_trades=t["min_trades"],
+        min_win_rate=t["min_win_rate"],
+        max_consecutive_losses=t["max_consec_loss"],
+        min_avg_trade_pnl=t["min_avg_pnl"],
+        min_avg_trade_pnl_enabled=t["min_avg_pnl_enabled"],
+        max_stagnation_pct=t["max_stagnation"],
+        min_payout_ratio=t["min_payout"],
     )
 
 

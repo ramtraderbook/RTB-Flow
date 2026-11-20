@@ -9,7 +9,9 @@ Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpet
 - **Período de evaluación**: {date_from} → {date_to}
 - **Módulos permitidos**: {allowed_modules_text}
 
-## Objetivos de fitness (deben cumplirse TODOS)
+## Prefiltro financiero del operador (deben cumplirse TODOS)
+
+Aplicado sobre métricas aproximadas de Cribado, con salidas al cierre de vela 5m; no demuestra rentabilidad.
 
 {fitness_targets_text}
 

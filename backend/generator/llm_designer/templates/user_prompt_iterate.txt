@@ -2,9 +2,9 @@
 
 **Estrategia**: `{strategy_name}`
 **Outcome**: {outcome}
-**Fitness score**: {fitness_score:.4f}
+**Score aproximado de Cribado (no es aprobación)**: {fitness_score:.4f}
 
-### Métricas del backtest
+### Métricas aproximadas de Cribado (salidas al cierre de vela 5m; no rentabilidad demostrada)
 
 {metrics_text}
 

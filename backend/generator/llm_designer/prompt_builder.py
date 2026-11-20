@@ -22,6 +22,7 @@ from backend.generator.llm_designer.indicator_catalog import (
     serialize_catalog_for_prompt,
 )
 from backend.generator.models import LLMRunConfig
+from backend.generator.fitness import effective_llm_fitness_targets
 from backend.generator.llm_designer.brief_context import format_untrusted_strategy_brief
 from backend.generator.strategy_intent import (
     StrategyIntent,
@@ -1041,10 +1042,12 @@ class PromptBuilder:
             result_detail = f'Repetiste una estrategia existente: {last.error_msg}. No se ejecutó backtest.'
             iteration_instructions = 'Generá una estrategia nueva y distinta.'
         elif last.passed:
-            result_header = "✅ Estrategia APROBADA"
+            result_header = "🟡 Elegible en el prefiltro Cribado (métricas aproximadas)"
             result_detail = (
-                f"La estrategia '{last.strategy_name}' pasó todos los filtros "
-                f"con fitness={last.fitness_score:.4f}.\n\n"
+                f"La estrategia '{last.strategy_name}' pasó el gate de actividad y el prefiltro "
+                "financiero del operador con métricas aproximadas de Cribado (salidas al cierre "
+                "de vela 5m). Esto no es aprobación ni rentabilidad demostrada; solo un "
+                "Replay Nautilus fresh confirma el PnL.\n\n"
                 "Genera una NUEVA estrategia diferente para explorar más el espacio de soluciones."
             )
             iteration_instructions = (
@@ -1130,7 +1133,7 @@ class PromptBuilder:
             )
         else:
             # FAIL_FITNESS — el caso más común
-            result_header = "⚠️ Estrategia RECHAZADA por fitness"
+            result_header = "⚠️ Descartada por el prefiltro financiero aproximado de Cribado"
             failures_text = "\n".join(f"  - {f}" for f in last.filter_failures)
             result_detail = (
                 f"La estrategia '{last.strategy_name}' NO pasó los filtros:\n{failures_text}"
@@ -1341,26 +1344,24 @@ class PromptBuilder:
     # ── Helpers de formato ────────────────────────────────────────────────────
 
     def _format_fitness_targets(self) -> str:
-        targets = self._run.fitness_targets
-        if not targets:
-            return "- Sin objetivos específicos — maximizar fitness score general."
+        targets = effective_llm_fitness_targets(self._run.fitness_targets)
         lines = []
         mapping = {
             "min_pf": ("Profit Factor mínimo", "≥ {v}"),
             "max_dd": ("Drawdown máximo", "≤ {v}%"),
             "min_trades": ("Trades mínimos", "≥ {v}"),
             "min_win_rate": ("Win Rate mínimo", "≥ {v}%"),
-            "max_consec_losses": ("Pérdidas consecutivas máx.", "≤ {v}"),
+            "max_consec_loss": ("Pérdidas consecutivas máx.", "≤ {v}"),
             "min_avg_pnl": ("PnL promedio por trade", "≥ ${v}"),
             "max_stagnation": ("Estancamiento máximo", "≤ {v}%"),
+            "min_payout": ("Payout mínimo", "≥ {v}"),
         }
         for key, (label, fmt) in mapping.items():
-            if key in targets and not (key == "min_avg_pnl" and targets.get("min_avg_pnl_enabled") is False):
-                lines.append(f"- **{label}**: {fmt.format(v=targets[key])}")
-        if not lines:
-            for k, v in targets.items():
-                if k != "min_avg_pnl_enabled" and not (k == "min_avg_pnl" and targets.get("min_avg_pnl_enabled") is False):
-                    lines.append(f"- {k}: {v}")
+            if key == "min_avg_pnl" and not targets["min_avg_pnl_enabled"]:
+                continue
+            if key == "min_payout" and targets[key] <= 0:
+                continue
+            lines.append(f"- **{label}**: {fmt.format(v=targets[key])}")
         return "\n".join(lines)
 
     def _format_exit_constraints(self) -> str:
