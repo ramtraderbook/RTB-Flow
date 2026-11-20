@@ -229,6 +229,8 @@ def test_ledger_count_above_floor_used_for_spawn(tmp_path):
     assert result.verdict == Verdict.PASS
     assert result.details['n_trials_source'] == 'ledger'
     assert jobs.spawn_calls[0]['cmd_args'][-1] == '3'
+    args = jobs.spawn_calls[0]['cmd_args']
+    assert args[args.index('--trial-definition') + 1] == 'campaign search-cost ledger'
 
 
 def test_crash_after_apply_backfills(tmp_path, monkeypatch):

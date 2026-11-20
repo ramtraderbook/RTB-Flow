@@ -161,6 +161,24 @@ class BootstrapBlock:
 
 
 @dataclass(frozen=True)
+class StressPaths:
+    n_sims: int
+    risk_of_ruin: float
+    drawdown_p50: float
+    drawdown_p80: float
+    drawdown_p90: float
+    drawdown_p95: float
+    final_profit_p10: float
+    final_profit_p50: float
+    final_profit_p90: float
+    expectancy_ci_low: float
+    expectancy_median: float
+    expectancy_ci_high: float
+    observed_max_drawdown: float
+    observed_dd_le_sim_p90: bool
+
+
+@dataclass(frozen=True)
 class MonteCarloBlock:
     n_permutations: int
     method: str  # "trade_order_permutation"
@@ -176,6 +194,7 @@ class MonteCarloBlock:
     p_value: float
     maxdd_p95: float
     maxdd_p99: float
+    stress_paths: StressPaths | None = None
 
 
 @dataclass(frozen=True)
@@ -233,6 +252,13 @@ class OverfitStats:
     # "single_config_diagnostic" (same disclaimer, never used for gating).
     pbo_status: str  # "single_config_diagnostic" | "insufficient_data" | "not_selected"
     pbo_n_splits: int | None
+    n_observations: int | None = None
+    skewness: float | None = None
+    raw_kurtosis: float | None = None
+    sharpe_per_observation: float | None = None
+    benchmark_sharpe: float | None = None
+    psr_vs_zero: float | None = None
+    trial_definition: str | None = None
 
 
 @dataclass(frozen=True)

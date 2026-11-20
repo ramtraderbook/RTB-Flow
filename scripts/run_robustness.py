@@ -141,6 +141,12 @@ Examples:
         "--n-permutations", type=int, default=10_000,
         help="Monte Carlo trade-order permutations. Default: 10000.",
     )
+    parser.add_argument("--mc-sims", type=int, default=1000, help="Stress path count (default 1000).")
+    parser.add_argument("--mc-cost-per-trade", type=float, default=0.0, help="Extra quote-currency cost per trade.")
+    parser.add_argument("--mc-slippage-max", type=float, default=0.0, help="Maximum uniform extra slippage per trade.")
+    parser.add_argument("--mc-dropout-p", type=float, default=0.1, help="Trade dropout probability (default 0.1).")
+    parser.add_argument("--mc-ruin-floor", type=float, default=0.5, help="Ruin equity floor as fraction of capital.")
+    parser.add_argument("--trial-definition", default="caller-supplied", help="Provenance of DSR trial count.")
     parser.add_argument(
         "--capital", type=float, default=None,
         help="Override initial_capital if metrics.json lacks 'capital'. Default: None.",
@@ -295,6 +301,12 @@ def main(argv: list[str] | None = None) -> int:
             n_resamples=args.n_resamples,
             n_permutations=args.n_permutations,
             analyses=selected,
+            mc_sims=args.mc_sims,
+            mc_cost_per_trade=args.mc_cost_per_trade,
+            mc_slippage_max=args.mc_slippage_max,
+            mc_dropout_p=args.mc_dropout_p,
+            mc_ruin_floor=args.mc_ruin_floor,
+            trial_definition=args.trial_definition,
         )
 
         output_path = args.output or os.path.join(args.input, "robustness.json")
@@ -317,6 +329,9 @@ def main(argv: list[str] | None = None) -> int:
         # predating Phase 4) keeps old artifacts, and any consumer that never
         # reads this field, parsing unchanged.
         report_dict["strategy_yaml_sha256"] = _strategy_yaml_sha256_from_metrics(inputs.metrics)
+        report_dict["config"] = {"mc_sims": args.mc_sims, "mc_cost_per_trade": args.mc_cost_per_trade,
+                                 "mc_slippage_max": args.mc_slippage_max, "mc_dropout_p": args.mc_dropout_p,
+                                 "mc_ruin_floor": args.mc_ruin_floor}
         with open(output_path, "w", encoding="utf-8") as fh:
             json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
 

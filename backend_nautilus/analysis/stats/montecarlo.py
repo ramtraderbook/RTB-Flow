@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from backend_nautilus.analysis.contracts import MonteCarloBlock, RobustnessInputError, Trade
+from backend_nautilus.analysis.contracts import MonteCarloBlock, RobustnessInputError, StressPaths, Trade
 from backend_nautilus.analysis.returns import adjusted_pnl_net
 from backend_nautilus.analysis.returns import sharpe as sharpe_of
 
@@ -50,6 +50,34 @@ def _max_drawdown_pct(pnl_path: np.ndarray, initial_capital: float) -> float:
         drawdown = np.where(running_peak > 0, (running_peak - equity) / running_peak, 1.0)
     drawdown = np.clip(drawdown, 0.0, 1.0)
     return float(np.max(drawdown)) * 100.0
+
+
+def run_stress_paths(trades: list[Trade], initial_capital: float, rng: np.random.Generator,
+                     n_sims: int = 1000, cost_per_trade: float = 0.0,
+                     slippage_max: float = 0.0, dropout_p: float = 0.1,
+                     ruin_floor_frac: float = 0.5) -> StressPaths:
+    """Simulate cost, IID bootstrap and dropout in that order; diagnostic only."""
+    if (n_sims < 1 or not np.isfinite([cost_per_trade, slippage_max, dropout_p, ruin_floor_frac]).all()
+            or cost_per_trade < 0 or slippage_max < 0 or not 0 <= dropout_p <= 1
+            or not 0 <= ruin_floor_frac <= 1):
+        raise RobustnessInputError("invalid Monte Carlo stress parameters")
+    pnl = np.array([adjusted_pnl_net(t) for t in trades], dtype=float)
+    dd, profit, expectancy, ruin = [], [], [], []
+    for _ in range(n_sims):
+        costed = pnl - cost_per_trade - rng.uniform(0, slippage_max, len(pnl))
+        path = costed[rng.integers(0, len(pnl), len(pnl))] if len(pnl) else costed
+        path = np.where(rng.random(len(pnl)) < dropout_p, 0.0, path)
+        equity = initial_capital + np.cumsum(path)
+        ruin.append(bool(np.any(equity < ruin_floor_frac * initial_capital)))
+        dd.append(_max_drawdown_pct(path, initial_capital))
+        profit.append(float(np.sum(path)))
+        expectancy.append(float(np.mean(path)) if len(path) else 0.0)
+    d50, d80, d90, d95 = map(float, np.percentile(dd, [50, 80, 90, 95]))
+    p10, p50, p90 = map(float, np.percentile(profit, [10, 50, 90]))
+    e_low, e_mid, e_high = map(float, np.percentile(expectancy, [2.5, 50, 97.5]))
+    observed = _max_drawdown_pct(pnl, initial_capital)
+    return StressPaths(n_sims, float(np.mean(ruin)), d50, d80, d90, d95,
+                       p10, p50, p90, e_low, e_mid, e_high, observed, observed <= d90)
 
 
 def run_montecarlo(

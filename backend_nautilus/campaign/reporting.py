@@ -352,6 +352,21 @@ def _recompute_verdict(
         # antes) -- si igual aparece aca en una fila persistida, es
         # evidencia corrupta, no un caso legitimo sin recompute posible.
         wfo_verdict = details.get("wfo_verdict")
+        if wfo_verdict not in ("PASS", "WARNING", "FAIL"):
+            raise ReportIntegrityError(f"invalid wfo_verdict={wfo_verdict!r}")
+        threshold = details.get("max_fold_profit_share")
+        if threshold is not None:
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 < threshold <= 1:
+                raise ReportIntegrityError("invalid WFO concentration threshold")
+            if "max_profitable_fold_share" not in details:
+                raise ReportIntegrityError("missing WFO concentration share")
+            share = details["max_profitable_fold_share"]
+            if share is None:
+                return Verdict.INCONCLUSIVE
+            if isinstance(share, bool) or not isinstance(share, (int, float)) or not 0 < share <= 1:
+                raise ReportIntegrityError("invalid WFO concentration share")
+            if share > threshold:
+                return Verdict.FAIL
         if wfo_verdict == "PASS":
             return Verdict.PASS
         if wfo_verdict == "WARNING":

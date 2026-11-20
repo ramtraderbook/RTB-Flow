@@ -211,6 +211,15 @@ def build_report(
     if dsr is not None and dsr <= DSR_HARD_FAIL_MAX:
         verdict = "FAIL"
 
+    profits = [float(f.oos_metrics.total_pnl) for f in recomputed
+               if math.isfinite(float(f.oos_metrics.total_pnl)) and f.oos_metrics.total_pnl > 0]
+    total = sum(profits)
+    concentration = {
+        "max_profitable_fold_share": max(profits) / total if profits else None,
+        "profitable_fold_profits": profits,
+        "total_positive_profit": total,
+        "n_profitable_folds": len(profits),
+    }
     return WfoReport(
         schema_version=SCHEMA_VERSION,
         generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -224,5 +233,6 @@ def build_report(
         dsr=dsr,
         dsr_incomplete=dsr_incomplete,
         decay_incomplete=decay_incomplete,
+        fold_profit_concentration=concentration,
         fitness_metric_haircut_aware=fitness_metric in _HAIRCUT_AWARE_FITNESS_METRICS,
     )

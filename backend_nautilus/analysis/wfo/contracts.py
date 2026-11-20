@@ -229,6 +229,7 @@ class WfoReport:
     # when this is True (mirrors `dsr_incomplete`'s pattern): a run with a
     # degenerate-IS fold is not a clean PASS.
     decay_incomplete: bool = False
+    fold_profit_concentration: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # R4-005: DERIVE (never trust the caller's/default's raw value) --

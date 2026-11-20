@@ -123,9 +123,12 @@ class WfoGate:
 
     gate_id = "wfo"
 
-    def __init__(self, store: CampaignStore, *, accept_warning: bool) -> None:
+    def __init__(self, store: CampaignStore, *, accept_warning: bool, max_fold_profit_share: float | None = None) -> None:
+        if max_fold_profit_share is not None and (isinstance(max_fold_profit_share, bool) or not isinstance(max_fold_profit_share, (int, float)) or not 0 < max_fold_profit_share <= 1):
+            raise ValueError('max_fold_profit_share must be in (0, 1]')
         self._store = store
         self._accept_warning = accept_warning
+        self._max_fold_profit_share = max_fold_profit_share
 
     def evaluate(self, ctx: GateContext, *, wfo_json_path: str) -> GateResult:
         path = Path(wfo_json_path)
@@ -229,6 +232,15 @@ class WfoGate:
                 reason=f"wfo.json verdict={verdict_raw!r} no reconocido",
             )
 
+        concentration = payload.get("fold_profit_concentration")
+        share = concentration.get("max_profitable_fold_share") if isinstance(concentration, dict) else None
+        if self._max_fold_profit_share is not None:
+            if not isinstance(share, (int, float)) or isinstance(share, bool) or not math.isfinite(share) or not 0 < share <= 1:
+                verdict = Verdict.INCONCLUSIVE
+                share = None
+            elif share > self._max_fold_profit_share:
+                verdict = Verdict.FAIL
+
         return GateResult(
             gate_id=self.gate_id,
             campaign_id=ctx.campaign_id,
@@ -237,6 +249,8 @@ class WfoGate:
             artifact_path=str(path),
             artifact_sha256=digest,
             details={
+                "max_profitable_fold_share": share,
+                "max_fold_profit_share": self._max_fold_profit_share,
                 "wfo_verdict": verdict_raw,
                 "accept_warning_opt_in": self._accept_warning,
                 "oos_profitable_count": payload.get("oos_profitable_count"),

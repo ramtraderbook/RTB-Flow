@@ -94,6 +94,13 @@ def _probability(value):
     return number
 
 
+def _positive_probability(value):
+    number = _probability(value)
+    if number == 0:
+        raise argparse.ArgumentTypeError('must be in (0, 1]')
+    return number
+
+
 def run_candidate(args):
     # Lazy imports keep the existing intake/checkpoint commands independent.
     import asyncio
@@ -111,6 +118,7 @@ def run_candidate(args):
         replay_results_dir=absolute(args.replay_results_dir),
         oos_results_dir=absolute(args.oos_results_dir),
         wfo_json_path=absolute(args.wfo_json_path),
+        wfo_max_fold_profit_share=getattr(args, 'wfo_max_fold_profit_share', None),
         robustness_json_path=absolute(args.robustness_json_path),
         sensitivity_n_trials=args.sensitivity_n_trials,
         sensitivity_thresholds=None if args.dsr_min is None else SensitivityThresholds(dsr_min=args.dsr_min),
@@ -169,6 +177,7 @@ def main():
         run.add_argument('--' + option, help='Existing stage evidence path; supplying it does not generate a fresh run.')
     run.add_argument('--sensitivity-n-trials', type=_positive_int, help='Research trial count override (minimum 2 and current ledger count); omitted uses the ledger with a floor of 2.')
     run.add_argument('--dsr-min', type=_probability, help='Explicit DSR probability floor [0,1]; no financial default.')
+    run.add_argument('--wfo-max-fold-profit-share', type=_positive_probability, help='Optional maximum profitable-fold share (0,1]; RTB-MT5 reference 0.65, no default applied.')
     policy_help = 'required to evaluate the testnet gate; project policy suggests 20 / 30 (MAINNET_MIN_TESTNET_SESSIONS / MAINNET_EVIDENCE_MAX_AGE_DAYS)'
     run.add_argument('--testnet-min-sessions', type=_positive_int, help=policy_help)
     run.add_argument('--testnet-max-age-days', type=_nonnegative_int, help=policy_help)

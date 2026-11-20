@@ -215,7 +215,7 @@ _STAGE_INPUT_FIELDS = {
     "cribado": ("cribado_results_dir",),
     "replay": ("replay_results_dir",),
     "oos": ("oos_results_dir",),
-    "wfo": ("wfo_json_path", "accept_wfo_warning"),
+    "wfo": ("wfo_json_path", "accept_wfo_warning", "wfo_max_fold_profit_share"),
     "sensitivity": ("robustness_json_path", "replay_results_dir", "sensitivity_n_trials", "sensitivity_thresholds"),
 }
 
@@ -385,6 +385,7 @@ class StageInputs:
     results_root: str = "results"
     latency_results_root: str = "results/latency_stress"
     accept_wfo_warning: bool = False
+    wfo_max_fold_profit_share: Optional[float] = None
     accept_scenarios_caution: bool = False
     candidate_evidence_path: Optional[str] = None
     sessions_root: Optional[str] = None
@@ -1139,7 +1140,8 @@ class CampaignDriver:
     async def _evaluate_wfo(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
     ) -> GateResult:
-        gate = WfoGate(self._store, accept_warning=stage_inputs.accept_wfo_warning)
+        gate = WfoGate(self._store, accept_warning=stage_inputs.accept_wfo_warning,
+                       max_fold_profit_share=stage_inputs.wfo_max_fold_profit_share)
         wfo_json_path = stage_inputs.wfo_json_path
         if wfo_json_path is None:
             is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
@@ -1182,6 +1184,8 @@ class CampaignDriver:
             robustness_json_path, spawn_error = await self._spawn_robustness(
                 results_dir=replay_results_dir,
                 n_trials=n_trials,
+                trial_definition=('campaign search-cost ledger' if override is None
+                                  else 'operator override (>= campaign search-cost ledger)'),
                 poll_interval_s=poll_interval_s,
             )
             if robustness_json_path is None:
@@ -1501,7 +1505,8 @@ class CampaignDriver:
             return None, (job.error or f"job status={job.status!r}")
         return self._job_output(job), None
 
-    async def _spawn_robustness(self, *, results_dir: str, n_trials: int, poll_interval_s: float):
+    async def _spawn_robustness(self, *, results_dir: str, n_trials: int, poll_interval_s: float,
+                                trial_definition: str = 'campaign search-cost ledger'):
         """Phase 8 (`campaign-governance-layer`): spawnea `scripts/
         run_robustness.py --input <results_dir> --n-trials <n_trials>`
         (NUNCA un flag de cache -- ese CLI no expone ninguno, y de todas
@@ -1525,7 +1530,9 @@ class CampaignDriver:
 
         `--n-trials` viaja siempre explicito, derivado del ledger o de un
         override validado por `_evaluate_sensitivity`."""
-        cmd_args = ["--input", results_dir, "--n-trials", str(n_trials)]
+        # `--n-trials` queda ultimo: los consumidores existentes leen su valor al final del argv.
+        cmd_args = ["--input", results_dir, "--trial-definition", trial_definition,
+                    "--n-trials", str(n_trials)]
         _assert_no_cache_flag_for_stage("sensitivity", cmd_args)
         try:
             job = await self._jobs.spawn(

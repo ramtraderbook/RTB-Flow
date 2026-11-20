@@ -19,6 +19,7 @@ NO agregar `= 1` ni ningun otro default a esta firma.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -101,7 +102,7 @@ def _norm_ppf(p: float) -> float:
     return -num / den
 
 
-def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
+def _run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
     """Calcula la porcion DSR de `OverfitStats` (los campos PBO se llenan
     en A6/A7, aca quedan `None`/"insufficient_data" placeholders).
 
@@ -248,3 +249,18 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
         pbo_status="insufficient_data",
         pbo_n_splits=None,
     )
+
+
+def run_dsr(returns: np.ndarray, n_trials: int, trial_definition: str = "caller-supplied") -> OverfitStats:
+    """Preserve DSR calculation and expose its inputs and zero-benchmark PSR."""
+    result = _run_dsr(returns, n_trials)
+    psr = None
+    sr = result.sharpe_per_obs
+    if sr is not None:
+        denominator = 1.0 - result.skew * sr + (result.kurtosis - 1.0) * sr**2 / 4.0
+        if denominator > 0:
+            psr = float(_norm_cdf(sr * math.sqrt(returns.size - 1) / math.sqrt(denominator)))
+    return replace(result, n_observations=int(returns.size), skewness=result.skew,
+                   raw_kurtosis=result.kurtosis, sharpe_per_observation=sr,
+                   benchmark_sharpe=result.psr_benchmark, psr_vs_zero=psr,
+                   trial_definition=trial_definition)

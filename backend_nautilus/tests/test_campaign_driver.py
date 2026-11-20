@@ -744,7 +744,7 @@ class TestAdvanceViaProvidedArtifacts:
         assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
         assert len(jobs.spawn_calls) == 1
         assert jobs.spawn_calls[0]["cmd_args"] == [
-            "--input", str(replay_dir), "--n-trials", "25",
+            "--input", str(replay_dir), "--trial-definition", "operator override (>= campaign search-cost ledger)", "--n-trials", "25",
         ]
         assert jobs.spawn_calls[0]["allow_cache_flag"] is False
 
@@ -786,7 +786,7 @@ class TestAdvanceViaProvidedArtifacts:
         assert result.verdict == Verdict.PASS
         assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
         assert jobs.spawn_calls[0]["cmd_args"] == [
-            "--input", str(replay_dir), "--n-trials", "25",
+            "--input", str(replay_dir), "--trial-definition", "operator override (>= campaign search-cost ledger)", "--n-trials", "25",
         ]
 
     def test_sensitivity_spawn_failure_becomes_engine_error_not_exception(self, tmp_path):

@@ -66,6 +66,10 @@ JD-B-001 showed production creates one candidate per campaign, so a per-campaign
 
 Owner answer (verbatim, 2026-11-19): «Global: mismo símbolo + ventanas IS superpuestas (Recomendado, ya implementado)».
 
+### L9 — F7 comparison (RTB-MT5 main a0e1e647 read from a temp clone)
+
+Already equivalent in Flow: order-permutation MC, DSR with explicit trials, diagnostic PBO proxy (MT5 has no CSCV), purged WFO + Optuna, scenario/latency stress. Ports (diagnostic first; gate only with explicit declared thresholds): P1 WFO max profitable-fold profit share (MT5 ≤ 0.65, walkforward/models.py:128-213); P2 MC cost/slippage, dropout (10%), bootstrap, ruin probability (floor 50%), DD p50/p80/p90/p95, profit p10/p50/p90 (robustness/engine.py, montecarlo_gate.py: observed maxDD ≤ simulated p90 default); P3 DSR provenance (skew, raw kurtosis, N, benchmark SR, trial definition; analytics/sharpe.py); P4 OAT sensitivity plateau (±n steps, robust neighbour = profitable and ≥ 50% baseline, pass ≥ 70%; sensitivity/grid.py, sensitivity_gate.py:205-230).
+
 ### L3 — Diagnosis evidence
 
 Backend real (18 states, driver dispatches Cribado→Replay→WFO→Sensitivity→Scenarios→Latency→OOS→APPROVED_FOR_PAPER via `scripts/run_campaign.py run`); paper/testnet gates evaluate evidence only; `/campaigns` GET-only; prior feature `odd/tasks/campaign-yaml-orchestration.md` closed (merged 42c8199). Audit `docs/audits/CAMPAIGNS_MT5_COMPARISON_2026-11-13.md` findings A/B/D/E not confirmed fixed. RTB-MT5 ROADMAP migrations 047–061 (durable jobs, funnel-v1, real-tick admission); commit history unavailable (404).

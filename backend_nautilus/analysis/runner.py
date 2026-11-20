@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime, timezone
+from dataclasses import replace
 
 import numpy as np
 
@@ -37,7 +38,7 @@ from backend_nautilus.analysis.returns import sharpe as sharpe_of
 from backend_nautilus.analysis.returns import trade_returns
 from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
 from backend_nautilus.analysis.stats.dsr import run_dsr
-from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+from backend_nautilus.analysis.stats.montecarlo import run_montecarlo, run_stress_paths
 from backend_nautilus.analysis.stats.pbo import run_pbo
 from backend_nautilus.analysis.stats.whatif import run_whatif
 
@@ -153,6 +154,12 @@ def run(
     n_resamples: int = 10_000,
     n_permutations: int = 10_000,
     analyses: Iterable[str] | None = None,
+    mc_sims: int = 1000,
+    mc_cost_per_trade: float = 0.0,
+    mc_slippage_max: float = 0.0,
+    mc_dropout_p: float = 0.1,
+    mc_ruin_floor: float = 0.5,
+    trial_definition: str = "caller-supplied",
 ) -> RobustnessReport:
     """Ejecuta el pipeline de robustez Familia A sobre `inputs`.
 
@@ -198,7 +205,7 @@ def run(
     # corre. Se derivan las cinco aunque solo dos consuman RNG, para que el
     # indice de bootstrap/montecarlo sea estable pase lo que pase (y para que
     # un subconjunto reproduzca bit-exact los valores del paquete completo).
-    child_seqs = np.random.SeedSequence(seed).spawn(len(ALL_ANALYSES))
+    child_seqs = np.random.SeedSequence(seed).spawn(len(ALL_ANALYSES) + 1)
 
     bootstrap_block = None
     if "bootstrap" in selected:
@@ -221,6 +228,10 @@ def run(
             rng=montecarlo_rng,
             n_permutations=n_permutations,
         )
+        stress_rng = np.random.default_rng(child_seqs[len(ALL_ANALYSES)])
+        stress = run_stress_paths(trades, inputs.initial_capital, stress_rng, mc_sims,
+                                  mc_cost_per_trade, mc_slippage_max, mc_dropout_p, mc_ruin_floor)
+        montecarlo_block = replace(montecarlo_block, stress_paths=stress)
 
     whatif_block = run_whatif(trades=trades) if "whatif" in selected else None
 
@@ -231,7 +242,7 @@ def run(
     overfit_stats = None
     if dsr_selected or pbo_selected:
         if dsr_selected:
-            dsr_stats = run_dsr(returns=returns, n_trials=n_trials)
+            dsr_stats = run_dsr(returns=returns, n_trials=n_trials, trial_definition=trial_definition)
             dsr_n_trials: int | None = int(n_trials)
             dsr_sharpe = (
                 float(dsr_stats.sharpe_per_obs) if dsr_stats.sharpe_per_obs is not None else None
@@ -268,6 +279,13 @@ def run(
             pbo=pbo_value,
             pbo_status=pbo_status,
             pbo_n_splits=pbo_n_splits,
+            n_observations=dsr_stats.n_observations if dsr_selected else None,
+            skewness=dsr_stats.skewness if dsr_selected else None,
+            raw_kurtosis=dsr_stats.raw_kurtosis if dsr_selected else None,
+            sharpe_per_observation=dsr_stats.sharpe_per_observation if dsr_selected else None,
+            benchmark_sharpe=dsr_stats.benchmark_sharpe if dsr_selected else None,
+            psr_vs_zero=dsr_stats.psr_vs_zero if dsr_selected else None,
+            trial_definition=dsr_stats.trial_definition if dsr_selected else None,
         )
 
     analyses_run = tuple(name for name in ALL_ANALYSES if name in selected)

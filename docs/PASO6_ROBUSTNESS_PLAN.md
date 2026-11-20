@@ -33,6 +33,14 @@
 
 ---
 
+## Monte Carlo stress paths & DSR provenance (RTB-MT5 port)
+
+Diagnóstico sobre trades de fresh Replay, no un gate salvo umbrales declarados por la campaña. La permutación existente se conserva; un stream independiente aplica costo fijo y slippage uniforme por trade, bootstrap IID y dropout, en ese orden. `--mc-sims` (1000), `--mc-cost-per-trade` (0), `--mc-slippage-max` (0), `--mc-dropout-p` (0.10) y `--mc-ruin-floor` (0.5) configuran los paths; los costos son moneda cotizada y la ruina es equity estrictamente inferior al piso fraccional. Se publican percentiles de drawdown, profit y expectancy, probabilidad de ruina y comparación del drawdown observado con p90. El bootstrap IID no preserva dependencia serial. DSR expone N, skew, kurtosis cruda, Sharpe por observación, benchmark esperado, PSR contra cero y definición de trials (`--trial-definition`, default `caller-supplied`); la campaña debe declarar `campaign search-cost ledger` al aportar su ledger.
+
+## Fold profit concentration (RTB-MT5 port)
+
+El WFO informa la mayor participación de un fold rentable en el beneficio de folds rentables; la campaña puede declarar `--wfo-max-fold-profit-share` como umbral opcional. La referencia RTB-MT5 es 0.65; sin umbral declarado es diagnóstico, no aprobación automática.
+
 ## 1. Objetivo
 
 Construir una **capa de análisis desacoplada sobre el motor Nautilus** (NO otro motor de
