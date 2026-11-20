@@ -289,6 +289,38 @@ def test_funnel_opened_before_claim_rechecks_admission(tmp_path, monkeypatch, st
     assert driver._stage_runs.list_runs('a')[-1]['status'] == 'RELEASED'
 
 
+@pytest.mark.parametrize('reserved,last', [(False, False), (True, False), (False, True)])
+def test_downstream_rejection_reconciles_winner(tmp_path, reserved, last):
+    from backend_nautilus.campaign import machine
+    from backend_nautilus.campaign.contracts import GateResult
+    db, store, funnel = _setup(tmp_path)
+    _screen_all(tmp_path, store, funnel)
+    a, _ = _driver(store, tmp_path, 'a')
+    assert _fresh_replay(a, tmp_path, 'a', 'VALIDATED').verdict == Verdict.PASS
+    if reserved:
+        digest = store.get_candidate_full('a')['yaml_sha256']
+        store.reveal_oos_window(campaign_id='camp1', candidate_id='a', yaml_sha256=digest, ts_ms=_NOW_MS)
+    if last:
+        # The other finalist has already been terminally rejected.
+        _state(db, 'b', 'CANDIDATE_REJECTED')
+    machine.apply_gate_result(store, GateResult(gate_id='wfo', campaign_id='camp1', candidate_id='a',
+        verdict=Verdict.FAIL, artifact_path=None, artifact_sha256=None, details={}, produced_at_ms=_NOW_MS), ts_ms=_NOW_MS)
+    assert not funnel.is_oos_eligible('camp1', 'a')
+    b, _ = _driver(store, tmp_path, 'b')
+    if reserved:
+        _busy(b, 'funnel_closed', db)
+        assert funnel.status('camp1')['funnel']['winner_candidate_id'] == 'a'
+    elif last:
+        funnel.reconcile('camp1', _NOW_MS)
+        assert funnel.status('camp1')['funnel']['status'] == 'NONE_PASS'
+    else:
+        assert _fresh_replay(b, tmp_path, 'b', 'VALIDATED').verdict == Verdict.PASS
+        assert funnel.is_oos_eligible('camp1', 'b')
+    if not reserved:
+        attempts = funnel.status('camp1')['attempts']
+        assert [(r['candidate_id'], r['verdict']) for r in attempts if r['candidate_id'] == 'a'] == [('a', 'PASS'), ('a', 'REJECTED_DOWNSTREAM')]
+
+
 def test_no_funnel_preserves_single_candidate(tmp_path):
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')

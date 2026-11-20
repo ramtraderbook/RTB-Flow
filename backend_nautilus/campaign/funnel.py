@@ -39,6 +39,11 @@ _DDL = (
     """CREATE TABLE IF NOT EXISTS campaign_funnel_discards (
         campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL, reason TEXT NOT NULL,
         discarded_at_ms INTEGER NOT NULL, PRIMARY KEY(campaign_id, candidate_id))""",
+    '''CREATE TABLE IF NOT EXISTS campaign_funnel_events (
+        campaign_id TEXT NOT NULL, position INTEGER NOT NULL, candidate_id TEXT NOT NULL,
+        replay_gate_result_id INTEGER NOT NULL, verdict TEXT NOT NULL,
+        artifact_sha256 TEXT, recorded_at_ms INTEGER NOT NULL,
+        UNIQUE(campaign_id, position, verdict))''',
     '''CREATE TABLE IF NOT EXISTS campaign_funnel_attempts (
         campaign_id TEXT NOT NULL, position INTEGER NOT NULL, candidate_id TEXT NOT NULL,
         replay_gate_result_id INTEGER NOT NULL, verdict TEXT NOT NULL,
@@ -169,6 +174,19 @@ class FunnelStore:
                 self._freeze(conn, campaign_id, now_ms)
             except FunnelNotReady:
                 pass
+            rejected = conn.execute("""SELECT m.position, m.candidate_id FROM campaign_funnels f
+                JOIN campaign_candidates c ON c.campaign_id=f.campaign_id AND c.candidate_id=f.winner_candidate_id
+                JOIN campaign_funnel_members m ON m.campaign_id=f.campaign_id AND m.candidate_id=c.candidate_id
+                WHERE f.campaign_id=? AND f.status='WINNER' AND c.state='CANDIDATE_REJECTED'
+                AND NOT EXISTS (SELECT 1 FROM campaign_oos_looks o WHERE o.campaign_id=f.campaign_id)""", (campaign_id,)).fetchone()
+            if rejected:
+                boundary = conn.execute('SELECT COALESCE(MAX(id),0) FROM campaign_gate_results WHERE campaign_id=?', (campaign_id,)).fetchone()[0]
+                conn.execute("INSERT INTO campaign_funnel_events VALUES (?,?,?,?,?,?,?)",
+                             (campaign_id, rejected['position'], rejected['candidate_id'], boundary, 'REJECTED_DOWNSTREAM', None, now_ms))
+                conn.execute('UPDATE campaign_funnel_boundaries SET frozen_after_gate_id=? WHERE campaign_id=?', (boundary, campaign_id))
+                conn.execute("UPDATE campaign_funnels SET status='FROZEN', winner_candidate_id=NULL, version=version+1 WHERE campaign_id=?", (campaign_id,))
+                if _current(conn, campaign_id) is None:
+                    conn.execute("UPDATE campaign_funnels SET status='NONE_PASS' WHERE campaign_id=?", (campaign_id,))
             while True:
                 member = _current(conn, campaign_id)
                 if member is None:
@@ -279,12 +297,22 @@ class FunnelStore:
             conn.execute('BEGIN')
             row = conn.execute('SELECT * FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
             members = conn.execute('SELECT * FROM campaign_funnel_members WHERE campaign_id=? ORDER BY position', (campaign_id,)).fetchall()
-            attempts = conn.execute('SELECT * FROM campaign_funnel_attempts WHERE campaign_id=? ORDER BY position', (campaign_id,)).fetchall()
+            attempts = conn.execute('''SELECT * FROM campaign_funnel_attempts WHERE campaign_id=?
+                UNION ALL SELECT * FROM campaign_funnel_events WHERE campaign_id=? ORDER BY position, recorded_at_ms''', (campaign_id, campaign_id)).fetchall()
             discards = conn.execute('SELECT * FROM campaign_funnel_discards WHERE campaign_id=? ORDER BY candidate_id', (campaign_id,)).fetchall()
             return {'funnel': dict(row) if row else None, 'members': [dict(r) for r in members], 'attempts': [dict(r) for r in attempts], 'discards': [dict(r) for r in discards]}
         finally:
             conn.close()
 
     def is_oos_eligible(self, campaign_id, candidate_id):
-        funnel = self.status(campaign_id)['funnel']
-        return funnel is None or (funnel['status'] == 'WINNER' and funnel['winner_candidate_id'] == candidate_id)
+        conn = _open_db(self.db_path, read_only=True)
+        try:
+            funnel = conn.execute('SELECT status, winner_candidate_id FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
+            if funnel is None:
+                return True
+            if funnel['status'] != 'WINNER' or funnel['winner_candidate_id'] != candidate_id:
+                return False
+            candidate = conn.execute('SELECT state FROM campaign_candidates WHERE campaign_id=? AND candidate_id=?', (campaign_id, candidate_id)).fetchone()
+            return candidate is not None and candidate['state'] != 'CANDIDATE_REJECTED'
+        finally:
+            conn.close()

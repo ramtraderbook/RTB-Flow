@@ -184,6 +184,26 @@ def test_jd_activity_comes_from_verified_artifact_not_details(tmp_path):
     assert [(m['candidate_id'], m['activity_trades']) for m in funnel.status('camp')['members']] == [('b', 9)]
 
 
+def test_downstream_rejection_invalidates_prior_next_member_replay(tmp_path):
+    from backend_nautilus.campaign.funnel import NonDecisive
+    db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0), ('b', 'PASS', 1, 0)])
+    funnel.freeze('camp', 1)
+    funnel.record_attempt('camp', _replay(store, 'a', 'PASS'), 2)
+    old = _replay(store, 'b', 'PASS')
+    store._conn.execute("UPDATE campaign_candidates SET state='REPLAY_PASSED' WHERE candidate_id='a'")
+    machine.apply_gate_result(store, GateResult(gate_id='wfo', campaign_id='camp', candidate_id='a',
+        verdict=Verdict.FAIL, artifact_path=None, artifact_sha256=None, details={}, produced_at_ms=3), ts_ms=3)
+    funnel.reconcile('camp', 4)
+    assert funnel.next_decisive('camp')['candidate_id'] == 'b'
+    assert not [a for a in funnel.status('camp')['attempts'] if a['candidate_id'] == 'b']
+    with pytest.raises(NonDecisive):
+        funnel.record_attempt('camp', old, 4)
+    fresh = _replay(store, 'b', 'PASS')
+    funnel.record_attempt('camp', fresh, 5)
+    assert funnel.status('camp')['funnel']['winner_candidate_id'] == 'b'
+    assert funnel.is_oos_eligible('camp', 'b')
+
+
 def test_jd_out_of_turn_evidence_cannot_be_reused(tmp_path):
     db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0), ('b', 'PASS', 1, 0)])
     funnel.freeze('camp', 1)

@@ -40,6 +40,8 @@ En `TESTNET_PASSED`, revise la evidencia y repita `run` con `--allow-real-approv
 
 ## Funnel de variantes
 
+Si el ganador es rechazado después del Replay y aún no se reservó OOS, el próximo intento reconcilia el funnel: conserva el PASS y agrega `REJECTED_DOWNSTREAM`, y exige un Replay fresco del siguiente finalista. Sin finalistas queda `NONE_PASS`. Si OOS ya fue reservado o consumido, no se avanza; el ganador rechazado no es elegible para OOS.
+
 Importe cada YAML y brief como arriba. Cree el primer candidato y, antes de añadir variantes, opcionalmente abra el funnel con K elegido; `add-variant` abre K=2 automáticamente si no existe:
 
 ```sh
