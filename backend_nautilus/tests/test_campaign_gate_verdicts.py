@@ -566,6 +566,30 @@ def test_nonvalidated_cause_and_reporting(tmp_path, gate_cls, changes, expected)
     assert _recompute_verdict(result.gate_id, result.details, candidate_id='cand1') == expected
 
 
+@pytest.mark.parametrize('gate_cls', [ReplayGate, OosGate])
+@pytest.mark.parametrize('changes', [
+    {'validation_status': 'WARNING'}, {'is_promotable': False},
+    {'gate_status': 'failed'},
+])
+def test_contradictory_validated_is_inconclusive(tmp_path, gate_cls, changes):
+    from backend_nautilus.campaign.reporting import _recompute_verdict
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, 'camp1')
+    is_oos = gate_cls is OosGate
+    results = tmp_path / 'result'
+    payload = {'date_from': _OOS_FROM if is_oos else _IS_FROM,
+               'date_to': _OOS_TO if is_oos else _IS_TO,
+               'result_class': 'VALIDATED', 'strategy_yaml_sha256': _MINTED_HASH,
+               'gate_status': 'passed', 'validation_status': 'VALIDATED',
+               'is_promotable': True, **changes}
+    _write_metrics(results, payload)
+    kwargs = {'expected_oos_from': _OOS_FROM, 'expected_oos_to': _OOS_TO} if is_oos else {}
+    result = gate_cls(store).evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results), **kwargs)
+    assert result.verdict == Verdict.INCONCLUSIVE
+    assert result.details['reason'] == 'contradictory classification'
+    assert _recompute_verdict(result.gate_id, result.details, candidate_id='cand1') == Verdict.INCONCLUSIVE
+
+
 class TestReplayGate:
     def test_pass_requires_validated(self, tmp_path):
         db_path, store = _make_store(tmp_path)

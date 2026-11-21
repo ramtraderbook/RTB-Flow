@@ -76,8 +76,63 @@ def test_fidelity_summary_freshness(tmp_path, monkeypatch, case, expected):
         generated = now - timedelta(days=9) if case == 'stale' else now
         path.write_text(json.dumps({'generated_at_utc': generated.isoformat(),
             'gate_status': 'failed' if case == 'failed' else 'passed',
-            'nautilus_trader_available': True, 'python_executable': sys.executable}), encoding='utf-8')
+            'nautilus_trader_available': True, 'python_executable': sys.executable,
+            'failed_gates': []}), encoding='utf-8')
     assert preflight._fidelity() is expected
+
+
+@pytest.mark.parametrize('change,expected', [
+    ({}, True), ({'generated_at_utc': '2024-01-11T00:00:01Z'}, False),
+    ({'generated_at_utc': '2024-01-02T23:59:59Z'}, False),
+    ({'generated_at_utc': 'bad'}, False), ({'generated_at_utc': None}, False),
+    ({'python_executable': 'wrong-python'}, False),
+    ({'nautilus_trader_available': False}, False), ({'gate_status': 'failed'}, False),
+    ({'failed_gates': ['bad']}, False), ({'untested_gates': ['bad']}, False),
+    ({'untested_gates': 1}, False), ({'untested_gates': None}, False),
+    ({'untested_gates': ''}, False), ({'untested_gates': {}}, False),
+    ({'failed_gates': None}, False), ({'failed_gates': ''}, False),
+    ({'failed_gates': {}}, False), ({'failed_gates': 0}, False),
+    ({'python_executable': 1}, False), ({'gate_status': []}, False),
+    ({'nautilus_trader_available': 1}, False), ({'generated_at_utc': []}, False),
+    ({'untested_gates': []}, True),
+])
+def test_fidelity_summary_contract(tmp_path, monkeypatch, change, expected):
+    from backend_nautilus.campaign import preflight
+    executable = tmp_path / 'python.exe'
+    executable.touch()
+    monkeypatch.setenv('RTB_NAUTILUS_PYTHON', str(executable))
+    path = tmp_path / 'summary.json'
+    monkeypatch.setenv('RTB_FIDELITY_GATES_SUMMARY', str(path))
+    data = {'generated_at_utc': '2024-01-10T00:00:00Z', 'python_executable': str(executable),
+            'nautilus_trader_available': True, 'gate_status': 'passed', 'failed_gates': []}
+    data.update(change)
+    path.write_text(json.dumps(data), encoding='utf-8')
+    assert preflight._fidelity(clock=lambda: '2024-01-10T00:00:00Z') is expected
+
+
+def test_oos_only_fidelity_blocks(inputs):
+    from backend_nautilus.campaign.preflight import run_preflight
+    report = run_preflight(inputs['db_path'], 'c', 'd', stage='oos', providers=providers(
+        aggtrades_coverage_is=lambda *a: {'complete': False, 'missing_days': ['missing']},
+        oi_history_coverage=lambda *a: ['missing']))
+    assert report['ok']
+    assert [i['id'] for i in report['items'] if i['severity'] == 'blocking'] == ['fidelity_gate_fresh']
+
+
+def test_fidelity_does_not_bind_fresh_manifest(tmp_path):
+    import os
+    import subprocess
+    from backend_nautilus.api.fresh_run_artifacts import prepare_fresh_artifacts
+    run_dir = prepare_fresh_artifacts(result_root=tmp_path, nautilus_run_id='naut_probe',
+        expected_binding={}, yaml_content='name: probe', argv=['python'],
+        process_identity={'pid': 0, 'started_at_ns': 1})
+    manifest = run_dir / 'run-manifest.json'
+    before = manifest.read_bytes()
+    env = dict(os.environ, RTB_FRESH_ARTIFACT_DIR=str(run_dir), RTB_FRESH_STARTED_AT_NS='1')
+    subprocess.run([sys.executable, '-B', '-c',
+        'from backend_nautilus.campaign.preflight import _fidelity; _fidelity()'],
+        env=env, check=True)
+    assert manifest.read_bytes() == before
 
 
 def test_cache_never_creates_absent_root(tmp_path, monkeypatch):

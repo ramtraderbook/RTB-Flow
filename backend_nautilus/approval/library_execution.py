@@ -269,6 +269,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         CampaignState.CRIBADO_PASSED: ('replay', stage_inputs.replay_results_dir),
                         CampaignState.REPLAY_PASSED: ('wfo', stage_inputs.wfo_json_path),
                         CampaignState.WFO_PASSED: ('sensitivity', stage_inputs.robustness_json_path),
+                        CampaignState.LATENCY_PASSED: ('oos', stage_inputs.oos_results_dir),
                     }
                     planned = spawning.get(state)
                     if planned and (planned[1] is None or planned[0] == 'cribado'):

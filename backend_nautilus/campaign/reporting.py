@@ -343,7 +343,11 @@ def _recompute_verdict(
                 f"'result_class' ausente en la evidencia persistida -- "
                 f"rehusado, ReplayGate/OosGate siempre la estampan"
             )
-        verdict, _ = _replay_verdict(details)
+        # Rows predating the cause-aware gate lack its reason field.
+        if 'reason' not in details:
+            verdict = Verdict.PASS if details['result_class'] == 'VALIDATED' else Verdict.FAIL
+        else:
+            verdict, _ = _replay_verdict(details)
         minimum = details.get('min_trades_check')
         if verdict is Verdict.PASS and isinstance(minimum, Mapping) and minimum.get('below_min') is True:
             return Verdict.FAIL

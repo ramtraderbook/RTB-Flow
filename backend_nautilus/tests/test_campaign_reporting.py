@@ -1335,3 +1335,12 @@ def test_reporting_refuses_testnet_session_evidence(tmp_path, claimed, accepted,
 
     with pytest.raises(ReportIntegrityError):
         build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize("gate_id", ["replay", "oos"])
+def test_legacy_nonvalidated_evidence_rederives_fail(gate_id):
+    from backend_nautilus.campaign.reporting import _recompute_verdict
+    from backend_nautilus.campaign.contracts import Verdict
+    details = {"result_class": "EXPERIMENTAL", "execution_mode": "nautilus_trade_fill",
+               "total_trades": 38, "min_trades_check": {"below_min": False}}
+    assert _recompute_verdict(gate_id, details, candidate_id="cand1") == Verdict.FAIL

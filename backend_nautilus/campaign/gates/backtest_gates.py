@@ -89,6 +89,11 @@ def _is_integer_count(value: Any) -> bool:
 
 def _replay_verdict(metrics: Any) -> tuple[Verdict, str]:
     if metrics.get('result_class') == RESULT_CLASS_VALIDATED:
+        status_present = metrics.get('gate_status_present', metrics.get('gate_status') is not None)
+        if (metrics.get('validation_status') == 'WARNING'
+                or metrics.get('is_promotable') is False
+                or (status_present and metrics.get('gate_status') != 'passed')):
+            return Verdict.INCONCLUSIVE, 'contradictory classification'
         return Verdict.PASS, 'validated replay'
     if metrics.get('validation_status') == 'WARNING':
         return Verdict.FAIL, 'strategy validation WARNING: approximated indicators'
@@ -111,6 +116,7 @@ def _replay_evidence(payload: dict[str, Any]) -> dict[str, Any]:
     # Do not persist missing-day dates: OOS details must not expose the window.
     return {'result_class': payload.get('result_class'),
             'gate_status': payload.get('gate_status'),
+            'gate_status_present': 'gate_status' in payload,
             'validation_status': payload.get('validation_status'),
             'historical_feed_coverage_validation_status': payload.get('historical_feed_coverage_validation_status'),
             'days_missing': bool(payload.get('days_missing')),

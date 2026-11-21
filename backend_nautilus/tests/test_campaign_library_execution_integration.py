@@ -31,6 +31,19 @@ def mint_fixture(inputs):
     return staged.stem, hashlib.sha256(staged.read_bytes()).hexdigest()
 
 
+def test_oos_preflight_blocks_before_reveal(inputs, monkeypatch):
+    mint_fixture(inputs)
+    set_fixture_state(inputs, 'MINTED', 'LATENCY_PASSED')
+    inputs['preflight_providers']['fidelity_gate_fresh'] = lambda: False
+    async def spawn_error(*args, **kwargs):
+        raise OSError('injected spawn error')
+    monkeypatch.setattr(execution.JobManager, 'spawn', spawn_error)
+    result = asyncio.run(execution.execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED'
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        assert store.get_oos_status('c') == (False, False)
+
+
 @pytest.mark.parametrize('missing_first', [False, True])
 def test_service_real_oos_one_look(inputs, tmp_path, monkeypatch, missing_first):
     name, digest = mint_fixture(inputs)

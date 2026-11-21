@@ -1,6 +1,9 @@
 """Read-only readiness checks; the reserved OOS window is never accessed."""
+import json
 import os
 from pathlib import Path
+
+from backend_nautilus.api import _subprocess_job as jobs
 
 from backend_nautilus.campaign.store import CampaignStore
 
@@ -80,10 +83,29 @@ def _funding():
     return (_ROOT / 'data/btcusdt/funding_rate/funding_rates.json').is_file()
 
 
-def _fidelity():
-    from scripts.run_backtest_nautilus import get_gate_status
+def _fidelity(*, clock=jobs._utc_iso):
+    """Read the summary without importing the executable or binding a Fresh run."""
     path = os.environ.get('RTB_FIDELITY_GATES_SUMMARY', str(_ROOT / 'fidelity_gates_summary.json'))
-    return get_gate_status(path).get('gate_status') == 'passed'
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        python = data['python_executable']
+        failed = data['failed_gates']
+        untested = data.get('untested_gates', [])
+        if (not isinstance(python, str) or not python
+                or not isinstance(failed, list) or failed
+                or not isinstance(untested, list) or untested):
+            return False
+        normalize = lambda value: os.path.normcase(os.path.realpath(value))
+        if normalize(python) != normalize(jobs.resolve_nautilus_python()):
+            return False
+        generated = jobs.datetime.fromisoformat(data['generated_at_utc'].replace('Z', '+00:00'))
+        now = jobs.datetime.fromisoformat(clock().replace('Z', '+00:00'))
+        age = (now - generated).total_seconds()
+        return (data.get('nautilus_trader_available') is True
+                and data.get('gate_status') == 'passed'
+                and 0 <= age <= 7 * 86400)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return False
 
 
 def _oi_coverage(start, end):
@@ -182,5 +204,5 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
         if not isinstance(missing, list):
             raise ValueError('invalid OI coverage')
         return ('fail' if missing else 'pass', f'IS OI missing days: {len(missing)}; OOS deferred')
-    item('oi_history_coverage', 'blocking' if stage in {'replay', 'oos'} else 'advisory', 'IS only', oi_coverage)
+    item('oi_history_coverage', 'blocking' if stage == 'replay' else 'advisory', 'IS only', oi_coverage)
     return {'ok': not any(i['severity'] == 'blocking' and i['status'] in ('fail', 'unknown') for i in items), 'items': items}
