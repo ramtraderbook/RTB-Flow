@@ -82,3 +82,65 @@ def test_index_segments_do_not_split_at_healthy_periodic_checkpoints():
     gap = rows + [_diff(140, 46, 50, 44), _cp(150, 60), _diff(160, 61, 65, 60)]
     assert list(index_segments(gap, warmup_ms=0, safety_margin_ms=0)) == [
         L2Segment(100, 130, True), L2Segment(150, 160, True)]
+
+
+def _assert_lanes(monkeypatch, rows, *, applied, clears, segments, gaps, reseeds=0, seeds=None):
+    """Compare observable row decisions across translation, indexing, audit and bound replay."""
+    monkeypatch.setattr(l2_runner, "iter_manifest_rows", lambda _: iter(rows))
+    assert l2_runner._continuity(object()) == {"gaps": gaps, "reseeds": reseeds}
+    assert list(index_segments(rows, 0, 0)) == [L2Segment(a, b, True) for a, b in segments]
+    cycles = [event for cycle in iter_continuous_bound_cycles(
+        rows, [], accumulator=BoundBarAccumulator(start_ms=0, end_ms=1_000_000, timeframes=("5m",))) for event in cycle]
+    assert [e["timestamp"] for e in cycles if e["kind"] == "diff"] == applied
+    assert [e["timestamp"] for e in cycles if e["kind"] == "clear"] == clears
+    if seeds is None:
+        seeds = [a for a, _ in segments]
+    assert [e["timestamp"] for e in cycles if e["kind"] == "checkpoint"] == seeds
+    events = list(translate_l2_rows(rows))
+    assert [e.ts_ns // 1_000_000 for e in events if e.action == "CLEAR"] == sorted(seeds + clears)
+    assert [e.ts_ns // 1_000_000 for e in events if e.action == "UPDATE"] == applied
+
+
+def test_jd_a_001_snapshot_spanning_bridge(monkeypatch):
+    rows = [_cp(1, 100), _diff(2, 98, 104, 97), _diff(3, 105, 110, 104)]
+    _assert_lanes(monkeypatch, rows, applied=[2, 3], clears=[], segments=[(1, 3)], gaps=0)
+
+
+def test_jd_a_002_inverted_after_applied_diff(monkeypatch):
+    rows = [_cp(1, 10), _diff(2, 11, 20, 10), _diff(3, 25, 24, 20)]
+    _assert_lanes(monkeypatch, rows, applied=[2], clears=[3], segments=[(1, 2)], gaps=1)
+
+
+def test_jd_a_003_inverted_folded_diff(monkeypatch):
+    rows = [_cp(1, 100), _diff(2, 105, 99, 98), _diff(3, 101, 104, 100)]
+    _assert_lanes(monkeypatch, rows, applied=[], clears=[2], segments=[(1, 1)], gaps=1)
+
+
+def test_jd_a_004_periodic_checkpoint_does_not_hide_gap(monkeypatch):
+    rows = [_cp(1, 10), _diff(2, 11, 30, 10), _cp(3, 35), _diff(3, 35, 35, 34)]
+    _assert_lanes(monkeypatch, rows, applied=[2], clears=[3], segments=[(1, 2)], gaps=1)
+
+
+def test_jd_a_005_checkpoint_never_extends_segment(monkeypatch):
+    rows = [_cp(1, 10), _cp(100, 20)]
+    _assert_lanes(monkeypatch, rows, applied=[], clears=[], segments=[(1, 1)], gaps=0)
+    assert list(index_segments(rows, 10, 0)) == [L2Segment(1, 1, False)]
+    rows = [_cp(1, 10), _diff(2, 11, 20, 10), _cp(100, 30), _diff(101, 31, 35, 30)]
+    _assert_lanes(monkeypatch, rows, applied=[2], clears=[101], segments=[(1, 2)], gaps=1)
+    assert list(index_segments(rows, 10, 0)) == [L2Segment(1, 2, False)]
+
+
+def test_jd_a_006_stale_checkpoint_does_not_reseed(monkeypatch):
+    rows = [_cp(1, 10), _diff(2, 11, 20, 10), _diff(3, 25, 30, 24),
+            _cp(4, 20), _diff(5, 21, 25, 20), _cp(6, 30), _diff(7, 31, 35, 30)]
+    _assert_lanes(monkeypatch, rows, applied=[2, 7], clears=[3], segments=[(1, 2), (6, 7)], gaps=1, reseeds=1)
+
+
+def test_jd_a_007_stale_diff_cannot_move_cursor_backwards(monkeypatch):
+    rows = [_cp(1, 10), _diff(2, 11, 20, 10), _diff(3, 10, 12, 20), _diff(4, 13, 15, 12)]
+    _assert_lanes(monkeypatch, rows, applied=[2], clears=[3], segments=[(1, 2)], gaps=1)
+
+
+def test_recorder_healthy_periodic_checkpoints_cross_lane(monkeypatch):
+    rows = FUTURES_ROWS + [_cp(125, 35), _diff(125, 31, 35, 30), _diff(130, 36, 40, 35)]
+    _assert_lanes(monkeypatch, rows, applied=[110, 120, 125, 130], clears=[], segments=[(100, 130)], gaps=0)

@@ -31,7 +31,7 @@ def test_gap_clears_and_suppresses_until_a_later_checkpoint_reseeds():
 
 
 def test_first_pass_marks_short_continuous_segments_ineligible():
-    rows = [{"kind": "checkpoint", "timestamp": 0, "last_u": 1}, {"kind": "diff", "timestamp": 5, "pu": 1, "u": 2}]
+    rows = [{"kind": "checkpoint", "timestamp": 0, "last_u": 1}, {"kind": "diff", "timestamp": 5, "U": 2, "pu": 1, "u": 2}]
     assert list(index_segments(rows, warmup_ms=4, safety_margin_ms=2)) == [L2Segment(0, 5, False)]
 
 

@@ -36,30 +36,64 @@ def _key(row: dict) -> tuple[int, int, int, int, int]:
             int(row.get("last_u", row.get("U", 0))), int(row.get("u", row.get("last_u", 0))), int(row.get("source_order", 0)))
 
 
-def is_folded_into_seed(diff: dict, seed_u: int | None) -> bool:
-    """True for a diff already contained in the seeding snapshot.
+class FuturesL2Continuity:
+    """Shared fail-closed USD-M sequence state for all raw replay lanes.
 
-    Binance USD-M futures local-book procedure: after taking a snapshot with
-    ``lastUpdateId``, drop every event with ``u <= lastUpdateId``; continuity
-    (``pu == previous u``) starts with the first later event.  ``seed_u`` is the
-    snapshot ``last_u`` until the first post-snapshot diff applies, else None.
-    ``U == previous u + 1`` is the Spot rule and is deliberately not required.
+    Binance USD-M futures local-book procedure: drop events folded into the
+    seeding snapshot (``u <= lastUpdateId``); the first later event must bridge
+    it (``pu == lastUpdateId`` or ``U <= lastUpdateId``); afterwards each event
+    needs ``pu == previous u`` and ``u > previous u``.  ``U == previous u + 1``
+    is the Spot rule and is deliberately not required (futures ``U`` jumps).
+    Healthy periodic checkpoints are ignored; after a gap only a later,
+    strictly newer checkpoint reseeds.
     """
-    return seed_u is not None and int(diff["u"]) <= seed_u
 
+    def __init__(self) -> None:
+        self.last_u: int | None = None
+        self.checkpoint_timestamp: int | None = None
+        self.seed_u: int | None = None
+        self.suppressed = True
+
+    def on_checkpoint(self, timestamp: int, last_u: int) -> str:
+        if self.last_u is None:
+            result = "seed"
+        elif self.suppressed and timestamp > self.checkpoint_timestamp and last_u > self.last_u:
+            result = "reseed"
+        else:
+            return "ignore"
+        self.last_u = self.seed_u = last_u
+        self.checkpoint_timestamp = timestamp
+        self.suppressed = False
+        return result
+
+    def on_diff(self, U: int, u: int, pu: int) -> str:
+        if self.suppressed:
+            return "suppressed"
+        if u < U:
+            self.suppressed = True
+            return "gap"
+        if self.seed_u is not None:
+            if u <= self.seed_u:
+                return "drop"
+            valid = pu == self.seed_u or U <= self.seed_u
+        else:
+            valid = pu == self.last_u and u > self.last_u
+        if not valid:
+            self.suppressed = True
+            return "gap"
+        self.last_u = u
+        self.seed_u = None
+        return "apply"
 
 def translate_l2_rows(rows: Iterable[dict]) -> Iterator[L2Delta]:
     """Translate an already manifest-ordered stream without materializing it.
 
-    Continuity follows the Binance USD-M futures local-book procedure (see
-    :func:`is_folded_into_seed`): diffs already folded into the seeding
-    checkpoint are dropped, then each diff needs ``pu == previous u``.
-    A discontinuity emits CLEAR and drops every later diff until a checkpoint
-    reseeds the local book.  This intentionally does not use the legacy
-    gap-tolerant reconstructor.
+    The shared futures state machine drops folded diffs, accepts a snapshot
+    bridge, and requires advancing chained diffs thereafter. A discontinuity
+    emits CLEAR and suppresses diffs until a genuinely newer checkpoint.
     """
     book = {"bid": {}, "ask": {}}
-    seeded = False; last_u: int | None = None; seed_u: int | None = None
+    continuity = FuturesL2Continuity()
     previous = None; ordinal = 0; ordinal_timestamp = None
     for row in rows:
         key = _key(row)
@@ -76,51 +110,49 @@ def translate_l2_rows(rows: Iterable[dict]) -> Iterator[L2Delta]:
             ordinal += 1
             return value
         if row.get("kind") == "checkpoint":
-            book = {"bid": {}, "ask": {}}; seeded = True; last_u = seed_u = int(row["last_u"])
+            if continuity.on_checkpoint(timestamp, int(row["last_u"])) == "ignore":
+                continue
+            book = {"bid": {}, "ask": {}}
             yield emit("CLEAR")
             for side in ("bid", "ask"):
                 for price, quantity in _levels(row, side):
                     if quantity > 0:
                         book[side][price] = quantity; yield emit("ADD", side, price, quantity)
             continue
-        if not seeded or row.get("kind") != "diff":
+        if row.get("kind") != "diff":
             continue
-        if is_folded_into_seed(row, seed_u):
-            continue
-        if int(row["pu"]) != last_u:
-            book = {"bid": {}, "ask": {}}; seeded = False; last_u = seed_u = None
+        decision = continuity.on_diff(int(row["U"]), int(row["u"]), int(row["pu"]))
+        if decision == "gap":
+            book = {"bid": {}, "ask": {}}
             yield emit("CLEAR")
+        if decision != "apply":
             continue
-        seed_u = None
         for side in ("bid", "ask"):
             for price, quantity in _levels(row, side):
                 action = "DELETE" if quantity == 0 else ("UPDATE" if price in book[side] else "ADD")
                 if quantity == 0: book[side].pop(price, None)
                 else: book[side][price] = quantity
                 yield emit(action, side, price, quantity)
-        last_u = int(row["u"])
 
 
 def index_segments(rows: Iterable[dict], warmup_ms: int, safety_margin_ms: int) -> Iterator[L2Segment]:
     """First bounded pass: describe continuous ranges; rerun the input for replay."""
-    start = end = None; last_u = seed_u = None
+    start = end = None
+    continuity = FuturesL2Continuity()
     def close():
         if start is not None and end is not None:
             yield L2Segment(start, end, end - start >= warmup_ms + safety_margin_ms)
     for row in rows:
         timestamp = int(row["timestamp"])
         if row.get("kind") == "checkpoint":
-            if start is not None and last_u is not None:
-                # Periodic checkpoint inside a healthy stream: continuity is
-                # carried by the diffs (as iter_continuous_bound_cycles does).
+            if continuity.on_checkpoint(timestamp, int(row["last_u"])) != "ignore":
+                yield from close()
+                start = end = timestamp
+        elif row.get("kind") == "diff":
+            decision = continuity.on_diff(int(row["U"]), int(row["u"]), int(row["pu"]))
+            if decision == "gap":
+                yield from close()
+                start = end = None
+            elif decision == "apply":
                 end = timestamp
-                continue
-            yield from close(); start = end = timestamp; last_u = seed_u = int(row["last_u"])
-        elif start is not None and row.get("kind") == "diff":
-            if is_folded_into_seed(row, seed_u):
-                continue
-            if int(row["pu"]) != last_u:
-                yield from close(); start = end = last_u = seed_u = None
-            else:
-                end = timestamp; last_u = int(row["u"]); seed_u = None
     yield from close()

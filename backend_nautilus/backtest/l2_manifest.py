@@ -555,58 +555,41 @@ def iter_validated_segment_cycles(context: ValidatedL2Context, segment: BundleSe
 def iter_continuous_bound_cycles(raw_events: Iterator[dict] | list[dict], auxiliary_events: Iterator[dict] | list[dict], *, accumulator: object, max_aux_events: int = 4_096) -> Iterator[list[dict]]:
     """Apply exact futures continuity and suppress auxiliary output across gaps.
 
-    Binance USD-M futures: diffs folded into the seeding checkpoint
-    (``u <= last_u``) are dropped, then a diff is continuous iff
-    ``pu == previous u`` and ``u >= U``.  ``U == previous u + 1`` is the Spot
-    rule and is not required (futures ``U`` may jump).
+    Continuity decisions use the shared futures state machine. Auxiliary events
+    are suppressed after a gap until a genuinely newer checkpoint reseeds.
     """
-    from backend_nautilus.backtest.l2_replay import is_folded_into_seed
+    from backend_nautilus.backtest.l2_replay import FuturesL2Continuity
     if not hasattr(accumulator, "push") or not hasattr(accumulator, "discard"):
         raise TypeError("bound accumulator is invalid")
     auxiliary = iter(auxiliary_events)
     pending: list[dict] = []
     next_aux = next(auxiliary, None)
-    previous_u: int | None = None
-    seed_u: int | None = None
-    checkpoint_timestamp: int | None = None
-    suppressed = True
+    continuity = FuturesL2Continuity()
     clear_emitted = False
     for raw in raw_events:
         timestamp, kind = int(raw["timestamp"]), raw["kind"]
         while next_aux is not None and int(next_aux["timestamp"]) <= timestamp:
-            if previous_u is None or not suppressed:
+            if continuity.last_u is None or not continuity.suppressed:
                 pending.append(next_aux)
                 pending.extend(accumulator.push(next_aux))
                 if len(pending) > max_aux_events:
                     raise ValueError("pending auxiliary state reached fixed bound before source L2 anchor")
             next_aux = next(auxiliary, None)
         if kind == "checkpoint":
-            snapshot_u = int(raw["last_u"])
-            is_initial_seed = previous_u is None
-            is_genuine_reseed = (
-                suppressed
-                and checkpoint_timestamp is not None
-                and timestamp > checkpoint_timestamp
-                and snapshot_u > previous_u
-            )
-            if is_initial_seed or is_genuine_reseed:
-                previous_u, checkpoint_timestamp, suppressed, clear_emitted = snapshot_u, timestamp, False, False
-                seed_u = snapshot_u
+            if continuity.on_checkpoint(timestamp, int(raw["last_u"])) != "ignore":
+                clear_emitted = False
                 yield merge_bundle_events([raw], pending)
                 pending = []
             continue
-        if not suppressed and is_folded_into_seed(raw, seed_u):
-            continue
-        valid = (not suppressed and previous_u is not None and int(raw["u"]) >= int(raw["U"]) and int(raw["pu"]) == previous_u)
-        if valid:
-            previous_u = int(raw["u"])
-            seed_u = None
+        decision = continuity.on_diff(int(raw["U"]), int(raw["u"]), int(raw["pu"]))
+        if decision == "apply":
             yield merge_bundle_events([raw], pending)
             pending = []
             continue
-        if not clear_emitted:
+        if decision == "drop":
+            continue
+        if decision == "gap" or (decision == "suppressed" and continuity.last_u is None and not clear_emitted):
             accumulator.discard()
             yield [{"kind": "clear", "timestamp": timestamp, "source_order": raw.get("source_order", 0), "row_order": raw.get("row_order", 0)}]
             clear_emitted = True
         pending = []
-        suppressed = True
