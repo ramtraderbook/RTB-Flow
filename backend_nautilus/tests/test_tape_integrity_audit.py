@@ -222,7 +222,8 @@ def test_usdm_futures_u_jump_with_continuous_pu_passes_and_flags_replay_lane(tmp
     """Real recorder pattern: Binance USD-M futures chains pu == previous u while
     U jumps past previous u + 1, plus periodic checkpoints whose last_u is
     already ahead. Continuous per Binance -> PASS, but the raw-L2 replay lane's
-    Spot-style U == previous_u + 1 rule would reject the jumping diffs."""
+    Spot-style U == previous_u + 1 rule was dropped from the replay lanes, which
+    now share the auditor's state machine, so no replay-lane rejection exists."""
     root = tmp_path / 'data'
     save(root, 'agg_trade', trades())
     jump = [dict(diff(11, 20, 10), U=15), dict(diff(12, 30, 20), U=25), dict(diff(14, 31, 30), U=31)]
@@ -232,7 +233,7 @@ def test_usdm_futures_u_jump_with_continuous_pu_passes_and_flags_replay_lane(tmp
     l2 = report['l2']
     assert code == 0 and report['status'] == 'PASS'
     assert l2['gaps'] == 0 and l2['diffs_applied'] == 3
-    assert l2['replay_lane_rejects'] == 2
+    assert 'replay_lane_rejects' not in l2
     assert l2['continuity_rule'] == 'binance_usdm_futures_pu_equals_previous_u'
 
 

@@ -22,7 +22,7 @@ from nautilus_trader.trading.strategy import Strategy, StrategyConfig
 from backend_nautilus.backtest.l2_lifecycle import L2Segment, SegmentExecutionState, run_l2_segments
 from backend_nautilus.backtest.l2_manifest import L2Manifest, ValidatedL2Context, iter_manifest_rows, iter_validated_segment_cycles, validate_manifest
 from backend_nautilus.backtest.l2_native import add_l2_venue, iter_native_l2_batches, require_native_l2_support
-from backend_nautilus.backtest.l2_replay import index_segments, translate_l2_rows
+from backend_nautilus.backtest.l2_replay import FuturesL2Continuity, index_segments, translate_l2_rows
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.data.catalog_helpers import BAR_SPECS, make_instrument
@@ -129,16 +129,13 @@ def _plain(value: Any) -> Any:
 
 
 def _continuity(manifest: L2Manifest) -> dict[str, int]:
-    seeded = awaiting_reseed = False; previous = None; gaps = reseeds = 0
+    continuity = FuturesL2Continuity()
+    gaps = reseeds = 0
     for row in iter_manifest_rows(manifest):
         if row["kind"] == "checkpoint":
-            reseeds += int(awaiting_reseed)
-            seeded, previous = True, int(row["last_u"])
-            awaiting_reseed = False
-        elif seeded and int(row["pu"]) != previous:
-            gaps += 1; seeded = False; awaiting_reseed = True; previous = None
-        elif seeded:
-            previous = int(row["u"])
+            reseeds += int(continuity.on_checkpoint(int(row["timestamp"]), int(row["last_u"])) == "reseed")
+        elif row["kind"] == "diff":
+            gaps += int(continuity.on_diff(int(row["U"]), int(row["u"]), int(row["pu"])) == "gap")
     return {"gaps": gaps, "reseeds": reseeds}
 
 

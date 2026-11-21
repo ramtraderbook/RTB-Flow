@@ -8,6 +8,7 @@ import pandas as pd
 from backend_nautilus.audit.provenance import build_manifest, source_entry
 from backend_nautilus.backtest.data_coverage import _inclusive_dates
 from backend_nautilus.backtest.l2_manifest import _COLUMNS
+from backend_nautilus.backtest.l2_replay import FuturesL2Continuity
 from backend_nautilus.backtest.l2_replay import _key
 
 _REQUIRED = {'timestamp', 'price', 'quantity', 'is_buyer_maker'}
@@ -108,13 +109,13 @@ def _l2(root, symbol, dates, entries):
     events = [event for event in events if start <= event[0] <= end]
     result = {'status': 'AVAILABLE' if events or issues else 'UNAVAILABLE', 'segments': [], 'gaps': 0,
               'diffs_applied': 0, 'diffs_suppressed': 0, 'diffs_stale': 0, 'issues': issues,
-              'continuity_rule': 'binance_usdm_futures_pu_equals_previous_u',
-              'replay_lane_rejects': 0}
+              'continuity_rule': 'binance_usdm_futures_pu_equals_previous_u'}
     if not events:
         return result
-    state, reason, last = 'INVALID_GAP', 'before_snapshot', None
-    checkpoint_ts = None
-    seed = None  # snapshot last_u until the first post-snapshot diff applies
+    # Same state machine as every raw-L2 replay lane, so the audit classifies
+    # each row exactly as the replay will.
+    continuity = FuturesL2Continuity()
+    state, reason = 'INVALID_GAP', 'before_snapshot'
     segment_start = start
     def transition(timestamp, new_state, new_reason):
         nonlocal state, reason, segment_start
@@ -124,33 +125,21 @@ def _l2(root, symbol, dates, entries):
             segment_start, state, reason = timestamp, new_state, new_reason
     for ts, _, _, _, _, kind, row in events:
         if kind == 'checkpoint':
-            snapshot = int(row['last_u'])
-            if last is None or (state != 'VALID' and ts > checkpoint_ts and snapshot > last):
-                last, checkpoint_ts, seed = snapshot, ts, snapshot
+            if continuity.on_checkpoint(ts, int(row['last_u'])) in ('seed', 'reseed'):
                 transition(ts, 'VALID', None)
-        elif state != 'VALID':
-            result['diffs_suppressed'] += 1
-        elif seed is not None and int(row['u']) <= seed:
-            # Binance local-book procedure: drop events already folded into
-            # the snapshot (u <= lastUpdateId); continuity starts after them.
+            continue
+        outcome = continuity.on_diff(int(row['U']), int(row['u']), int(row['pu']))
+        if outcome == 'apply':
+            result['diffs_applied'] += 1
+        elif outcome == 'drop':
+            # Folded into the seeding snapshot (u <= lastUpdateId).
             result['diffs_stale'] += 1
-            if int(row['u']) < int(row['U']):
-                result['gaps'] += 1
-                transition(ts, 'INVALID_GAP', 'pu_discontinuity')
-        elif int(row['pu']) != last or int(row['u']) < int(row['U']):
-            # Binance USD-M futures continuity: pu == previous u (U may jump).
+        elif outcome == 'gap':
             result['gaps'] += 1
             result['diffs_suppressed'] += 1
             transition(ts, 'INVALID_GAP', 'pu_discontinuity')
         else:
-            result['diffs_applied'] += 1
-            seed = None
-            if int(row['U']) != last + 1:
-                # Continuous per Binance futures, but the raw-L2 replay lane
-                # (l2_manifest.iter_continuous_bound_cycles) applies the Spot
-                # rule U == previous_u + 1 and would CLEAR here.
-                result['replay_lane_rejects'] += 1
-            last = int(row['u'])
+            result['diffs_suppressed'] += 1
     last_ts = events[-1][0]
     result['segments'].append({'start_ts': segment_start, 'end_ts': last_ts, 'status': state, 'reason': reason})
     if last_ts < end:
