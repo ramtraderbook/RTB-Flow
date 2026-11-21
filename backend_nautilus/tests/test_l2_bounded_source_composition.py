@@ -56,11 +56,12 @@ def test_validated_cycles_aggregate_each_trade_once_with_exact_ohlcv_quantity(tm
 def test_validated_bundle_streams_later_checkpoint_for_gap_reseed_in_timestamp_order(tmp_path):
     from backend_nautilus.backtest.l2_manifest import iter_bundle_segment_rows, iter_validated_segment_cycles
     bundle, authority, files = _write_producer_bundle(tmp_path, strategy_fixture="l2_aggtrade_rsi_long.yaml")
-    _rewrite_bound_rows(bundle, files, checkpoints=[(10, 0), (15, 3), (17, 4), (18, 6), (18, 6), (20, 8)], diffs=[(10, 1, 1, 0), (12, 3, 3, 1), (15, 4, 4, 3), (16, 6, 6, 4), (18, 7, 7, 6), (20, 8, 8, 7)], trades=[(10, 100.0, 1.0), (12, 101.0, 1.0), (15, 102.0, 1.0), (16, 103.0, 1.0), (18, 104.0, 1.0), (20, 105.0, 1.0)])
+    _rewrite_bound_rows(bundle, files, checkpoints=[(10, 0), (15, 3), (17, 4), (18, 6), (18, 6), (20, 8)], diffs=[(10, 1, 1, 0), (12, 3, 3, 2), (15, 4, 4, 3), (16, 6, 6, 5), (18, 7, 7, 6), (20, 8, 8, 7)], trades=[(10, 100.0, 1.0), (12, 101.0, 1.0), (15, 102.0, 1.0), (16, 103.0, 1.0), (18, 104.0, 1.0), (20, 105.0, 1.0)])
     context = validate_replay_bundle(bundle, authority, project_id="rtb")
     rows = list(iter_bundle_segment_rows(context.bundle, context.bundle.segments[0]))
     assert [(row["timestamp"], row["kind"], row["segment_role"]) for row in rows] == [(10, "checkpoint", "seed"), (10, "diff", "continuous"), (12, "diff", "continuous"), (15, "checkpoint", "reseed"), (15, "diff", "continuous"), (16, "diff", "continuous"), (17, "checkpoint", "reseed"), (18, "checkpoint", "reseed"), (18, "diff", "continuous"), (20, "checkpoint", "reseed"), (20, "diff", "continuous")]
     cycles = list(iter_validated_segment_cycles(context, context.bundle.segments[0]))
+    # pu gaps at 12 (pu=2 != 1) and 16 (pu=5 != 4) clear and need a reseed.
     assert [[event["kind"] for event in cycle] for cycle in cycles] == [["agg_trade", "checkpoint"], ["diff"], ["clear"], ["checkpoint"], ["diff"], ["clear"], ["checkpoint"], ["diff"], ["agg_trade", "diff"]]
     assert list(iter_validated_segment_cycles(context, context.bundle.segments[0])) == cycles
 def test_validated_cycles_prove_42_complete_single_owned_bars(tmp_path):
@@ -127,7 +128,9 @@ def test_validated_segment_cycles_use_only_bound_rows_and_aggtrade_paths(tmp_pat
     context = validate_replay_bundle(bundle, authority, project_id="rtb")
     cycles = list(iter_validated_segment_cycles(context, context.bundle.segments[0]))
     kinds = [event["kind"] for cycle in cycles for event in cycle]
-    assert kinds == ["agg_trade", "checkpoint", "clear", "checkpoint", "clear"]
+    # Futures procedure: the diff at 10 (u=1) is already folded into the seed
+    # checkpoint (last_u=1) and is dropped; the diff at 20 chains pu=1 == u.
+    assert kinds == ["agg_trade", "checkpoint", "agg_trade", "diff"]
     assert all(event.get("source_order") is not None for cycle in cycles for event in cycle if event["kind"] in {"agg_trade", "bar"})
 def test_segment_rows_choose_only_the_latest_checkpoint_seed(tmp_path):
     from backend_nautilus.backtest.l2_manifest import iter_bundle_segment_rows
@@ -145,7 +148,7 @@ def test_continuity_emits_one_clear_discards_bars_and_requires_later_checkpoint_
     raw = [
         {"timestamp": 0, "kind": "checkpoint", "last_u": 0, "source_order": 0, "row_order": 0},
         {"timestamp": 10, "kind": "diff", "U": 1, "u": 1, "pu": 0, "source_order": 0, "row_order": 1},
-        {"timestamp": 20, "kind": "diff", "U": 3, "u": 3, "pu": 1, "source_order": 0, "row_order": 2},
+        {"timestamp": 20, "kind": "diff", "U": 3, "u": 3, "pu": 2, "source_order": 0, "row_order": 2},
         {"timestamp": 30, "kind": "diff", "U": 4, "u": 4, "pu": 3, "source_order": 0, "row_order": 3},
         {"timestamp": 35, "kind": "checkpoint", "last_u": 1, "source_order": 1, "row_order": 0},
         {"timestamp": 40, "kind": "checkpoint", "last_u": 9, "source_order": 1, "row_order": 1},
