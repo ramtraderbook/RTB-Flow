@@ -48,6 +48,33 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
 
 Output is saved to `results/nautilus_<timestamp>_<strategy>/`.
 
+### Run independent replays in parallel
+
+Use this for a shortlist of strategies sharing a date range. It can reduce the
+elapsed time for the **batch**, not for one strategy. Each strategy runs in its
+own process; the command never splits a replay across dates.
+
+```bash
+python scripts/run_replays_parallel.py \
+    --strategies momentum_long vpoc_4h_breakout_long \
+    --from 2026-03-09 --to 2026-03-11 \
+    --workers 2 --output results/replay_batch_march \
+    -- --capital 1000 --leverage 5
+```
+
+Run with the Nautilus venv. `--output` must be new. Use full option names after
+`--` for common replay settings; Cribado (`--use-nautilus-cache`) is not allowed.
+Start with the default of up to two workers and measure RAM and elapsed time on
+your workload before increasing concurrency. `--workers 1` is a serial control.
+
+Relative replay inputs resolve from the caller's working directory, just as in
+an individual replay. Read `summary.json` for each status, raw child `exit_code`,
+requested/covered days and missing dates; `<strategy>/run.log` has child output.
+`BLOCKED` parity results and `PARTIAL` date coverage make the batch exit nonzero
+even when the child exited 0; successful runs remain available. Ctrl+C cancels
+queued runs, terminates active child processes and exits 130 after writing a
+summary. A completed result does not itself grant promotion authority.
+
 ### Execution evidence
 
 Fresh Replay Nautilus and Replay compat write `execution_evidence.json` beside
