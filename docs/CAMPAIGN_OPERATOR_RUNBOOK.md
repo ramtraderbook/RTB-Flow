@@ -32,6 +32,8 @@ Tras `APPROVED_FOR_PAPER` obtenga el nombre staged y la sugerencia de lanzamient
 "$PY" -B scripts/run_campaign.py ingest-evidence --db "$DB" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --kind paper --session-dir "$PAPER_SESSION" --replay-dir "$REPLAY_DIR" --evidence-root "$RESULTS"
 ```
 
+Cada `snapshot.json` necesita su `snapshot.json.sig`; Campaign verifica la firma al ingerir y al revalidar. La clave local está en `%LOCALAPPDATA%/RTB-Flow/evidence_hmac.key` (Windows DPAPI); `RTB_EVIDENCE_KEY_PATH` permite otra ubicación. En otros sistemas el default es `~/.local/share/RTB-Flow/evidence_hmac.key` con permisos 0600. Resguarde la clave de forma segura: cambiar de máquina o usuario invalida la verificación salvo que se restaure una clave que pueda descifrarse; DPAPI la vincula al usuario/máquina. La firma prueba posesión de la clave, no la verdad operativa de la sesión.
+
 Repita `run` hasta `PAPER_PASSED`. El operador ejecuta sesiones testnet fuera de Campaign; ingiera cada una y repita `run` añadiendo la política explícita, por ejemplo `--testnet-min-sessions 20 --testnet-max-age-days 30`:
 
 ```sh

@@ -22,6 +22,7 @@ from backend_nautilus.campaign.gates.live_gates import (
 )
 from backend_nautilus.campaign.library import get_config_candidate_link
 from backend_nautilus.campaign.store import CampaignStore, _open_db
+from backend_nautilus.campaign.evidence_signing import _verify_bytes
 
 
 class EvidenceRejected(ValueError):
@@ -37,7 +38,7 @@ _DDL = '''CREATE TABLE IF NOT EXISTS campaign_ingested_evidence (
     kind TEXT NOT NULL CHECK(kind IN ('paper','testnet')), session_id TEXT NOT NULL,
     snapshot_sha256 TEXT NOT NULL, snapshot_copy_path TEXT NOT NULL, replay_copy_dir TEXT,
     session_started_ms INTEGER NOT NULL, session_ended_ms INTEGER NOT NULL, mode TEXT NOT NULL,
-    ingested_at_ms INTEGER NOT NULL)'''
+    ingested_at_ms INTEGER NOT NULL, signing_key_id TEXT)'''
 
 
 def _safe_path(value, *, tree=False):
@@ -129,6 +130,21 @@ def _digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _verified_signature(path, raw, expected_key_id=None):
+    signature_path = path.with_name(path.name + '.sig')
+    _safe_path(signature_path)
+    if not signature_path.exists():
+        raise EvidenceRejected('unsigned')
+    signature = _read_file(signature_path)
+    try:
+        ok, reason = _verify_bytes(raw, signature, expected_key_id)
+    except (OSError, ValueError) as exc:
+        raise EvidenceRejected('signature verification unavailable') from exc
+    if not ok:
+        raise EvidenceRejected(reason)
+    return signature
+
+
 def _publish(root, digest, name, raw):
     directory = root / '.campaign_evidence' / digest
     _safe_path(directory)
@@ -205,6 +221,8 @@ class EvidenceIngestStore:
             raise EvidenceRejected('session directory missing')
         _safe_path(session / 'snapshot.json')
         raw, snapshot = _json_file(session / 'snapshot.json', dict)
+        signature = _verified_signature(session / 'snapshot.json', raw)
+        signing_key_id = json.loads(signature)['key_id']
         if snapshot.get('status') != 'offline' or snapshot.get('mode') != kind:
             raise EvidenceRejected('session is not offline in requested mode')
         if kind == 'testnet':
@@ -281,10 +299,14 @@ class EvidenceIngestStore:
                     conn.execute(f'ALTER TABLE campaign_ingested_evidence ADD COLUMN {name} {typ}')
             if 'replay_files_json' not in columns:
                 conn.execute('ALTER TABLE campaign_ingested_evidence ADD COLUMN replay_files_json TEXT')
+            if 'signing_key_id' not in columns:
+                conn.execute('ALTER TABLE campaign_ingested_evidence ADD COLUMN signing_key_id TEXT')
             replay_files = ({'metrics.json': _digest(metrics_raw), 'trades.json': _digest(trades_raw)}
                             if metrics_raw is not None else None)
             existing = conn.execute('SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=? AND kind=? AND session_id=? AND superseded_by IS NULL', (campaign_id, candidate_id, kind, session_id)).fetchone()
             if existing:
+                if existing['signing_key_id'] != signing_key_id:
+                    raise EvidenceRejected('key_mismatch')
                 try:
                     previous_files = json.loads(existing['replay_files_json']) if kind == 'paper' else None
                 except (TypeError, ValueError):
@@ -314,13 +336,14 @@ class EvidenceIngestStore:
             elif supersede is not None or supersede_reason is not None:
                 raise EvidenceRejected('no active paper evidence to supersede')
             snapshot_path = _publish(root, digest, 'snapshot.json', raw)
+            _publish(root, digest, 'snapshot.json.sig', signature)
             replay_path = None
             if metrics_raw is not None:
                 replay_digest = _digest(metrics_raw + b'\0' + trades_raw)
                 replay_path = _publish(root, replay_digest, 'metrics.json', metrics_raw).parent
                 _publish(root, replay_digest, 'trades.json', trades_raw)
             evidence_id = _digest(json.dumps([campaign_id, candidate_id, kind, session_id, digest, replay_files, supersede], ensure_ascii=True, sort_keys=True).encode())
-            conn.execute('INSERT INTO campaign_ingested_evidence (evidence_id,campaign_id,candidate_id,kind,session_id,snapshot_sha256,snapshot_copy_path,replay_copy_dir,session_started_ms,session_ended_ms,mode,ingested_at_ms,replay_files_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', (evidence_id, campaign_id, candidate_id, kind, session_id, digest, str(snapshot_path), str(replay_path) if replay_path else None, min(entries), max(entries), kind, now_ms, json.dumps(replay_files, sort_keys=True) if replay_files else None))
+            conn.execute('INSERT INTO campaign_ingested_evidence (evidence_id,campaign_id,candidate_id,kind,session_id,snapshot_sha256,snapshot_copy_path,replay_copy_dir,session_started_ms,session_ended_ms,mode,ingested_at_ms,replay_files_json,signing_key_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (evidence_id, campaign_id, candidate_id, kind, session_id, digest, str(snapshot_path), str(replay_path) if replay_path else None, min(entries), max(entries), kind, now_ms, json.dumps(replay_files, sort_keys=True) if replay_files else None, signing_key_id))
             if active:
                 conn.execute('UPDATE campaign_ingested_evidence SET superseded_by=?, supersede_reason=?, superseded_at_ms=? WHERE evidence_id=?', (evidence_id, supersede_reason, now_ms, active[0]['evidence_id']))
             result = dict(conn.execute('SELECT * FROM campaign_ingested_evidence WHERE evidence_id=?', (evidence_id,)).fetchone())
@@ -333,6 +356,18 @@ class EvidenceIngestStore:
         finally:
             conn.close()
 
+    def verify_stored_snapshot(self, campaign_id, candidate_id, kind, path):
+        """Verify an exact ingested snapshot against its persisted trust root."""
+        path = _safe_path(path)
+        rows = [row for row in self.records(campaign_id, candidate_id, kind)
+                if row.get('superseded_by') is None and _safe_path(row['snapshot_copy_path']) == path]
+        if len(rows) != 1 or not rows[0].get('signing_key_id'):
+            raise EvidenceRejected('stored signature binding unavailable')
+        raw = _read_file(path)
+        if _digest(raw) != rows[0]['snapshot_sha256']:
+            raise EvidenceRejected('stored snapshot mismatch')
+        _verified_signature(path, raw, rows[0]['signing_key_id'])
+
     def verified_paper_inputs(self, campaign_id, candidate_id):
         rows = [row for row in self.records(campaign_id, candidate_id, 'paper') if row.get('superseded_by') is None]
         if len(rows) != 1:
@@ -344,8 +379,12 @@ class EvidenceIngestStore:
                 raise ValueError('missing replay hashes')
             snapshot = Path(row['snapshot_copy_path'])
             replay = Path(row['replay_copy_dir'])
-            if _digest(_read_file(snapshot)) != row['snapshot_sha256']:
+            raw = _read_file(snapshot)
+            if _digest(raw) != row['snapshot_sha256']:
                 raise EvidenceRejected('stored snapshot mismatch')
+            if not row.get('signing_key_id'):
+                raise EvidenceRejected('stored signature binding unavailable')
+            _verified_signature(snapshot, raw, row['signing_key_id'])
             for name, digest in files.items():
                 if _digest(_read_file(replay / name)) != digest:
                     raise EvidenceRejected('stored replay mismatch')
@@ -365,6 +404,9 @@ class EvidenceIngestStore:
                 raw, snapshot = _json_file(path, dict)
             except ValueError as exc:
                 raise EvidenceRejected('snapshot outside evidence root') from exc
+            if not row.get('signing_key_id'):
+                raise EvidenceRejected('stored signature binding unavailable')
+            _verified_signature(path, raw, row['signing_key_id'])
             if _digest(raw) != row['snapshot_sha256'] or snapshot.get('session_id') != row['session_id'] or snapshot.get('campaign_id') != campaign_id or snapshot.get('candidate_id') != candidate_id:
                 raise EvidenceRejected('stored snapshot mismatch')
             refs.append({'campaign_id': campaign_id, 'candidate_id': candidate_id,

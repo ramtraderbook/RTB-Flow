@@ -1195,28 +1195,28 @@ def _contained_child_path(root: str, *parts: str) -> str:
     return child
 
 
-def _atomic_write_json(path: str, payload: dict, *, indent: int | None = 2) -> None:
+def _atomic_write_json(path: str, payload: dict, *, indent: int | None = 2) -> bytes:
     """Write JSON via a unique same-directory temp file + os.replace."""
+    encoded = (json.dumps(payload, indent=indent, default=str, allow_nan=False) + "\n").replace("\n", os.linesep).encode("utf-8")
     target = os.path.realpath(path)
     directory = os.path.dirname(target)
     os.makedirs(directory, exist_ok=True)
     tmp_path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
+            "wb",
             delete=False,
             dir=directory,
             prefix=f".{os.path.basename(target)}.",
             suffix=".tmp",
         ) as f:
             tmp_path = f.name
-            json.dump(payload, f, indent=indent, default=str, allow_nan=False)
-            f.write("\n")
+            f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, target)
         tmp_path = None
+        return encoded
     finally:
         if tmp_path is not None:
             try:
@@ -2767,6 +2767,37 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
         logging.getLogger(__name__).warning("Could not save state to %s: %s", state_file, exc)
 
 
+def _init_snapshot_signing(args, log):
+    if getattr(args, 'mainnet_exec', False):
+        return None
+    try:
+        from backend_nautilus.campaign.evidence_signing import load_or_create_key
+        return load_or_create_key()
+    except Exception as exc:
+        log.error('Could not initialize session snapshot signing: %s', exc)
+        return None
+
+
+_snapshot_locks_guard = threading.Lock()
+_snapshot_locks: dict[str, threading.Lock] = {}
+
+
+def _write_signed_session_snapshot(path, snapshot, log, signing_key):
+    """Serialize each snapshot and its sidecar; sign the exact published bytes."""
+    identity = os.path.normcase(os.path.realpath(path))
+    with _snapshot_locks_guard:
+        lock = _snapshot_locks.setdefault(identity, threading.Lock())
+    with lock:
+        payload = _atomic_write_json(path, snapshot, indent=None)
+        if signing_key is None:
+            return
+        try:
+            from backend_nautilus.campaign.evidence_signing import sign_bytes
+            sign_bytes(path, payload, signing_key)
+        except Exception as exc:
+            log.error("Could not sign session snapshot %s: %s", path, exc)
+
+
 # ── Publisher thread (live snapshot for FastAPI/frontend) ─────────────────────
 
 class _PublisherThread(threading.Thread):
@@ -2814,6 +2845,7 @@ class _PublisherThread(threading.Thread):
         node: Optional[Any] = None,
         flatten_watcher: Optional[Any] = None,
         instrument_id: Optional[Any] = None,
+        signing_key: Optional[tuple[str, bytes]] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         self._strategy = strategy
@@ -2840,6 +2872,7 @@ class _PublisherThread(threading.Thread):
         # Each node instance resolves its own paths via _resolve_session_paths().
         self._SNAPSHOT_FILE = snapshot_file
         self._SNAPSHOT_FILE_TMP = snapshot_file_tmp
+        self._signing_key = signing_key
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.publisher")
         self._equity_history: list[list] = []   # [[ts_ms, capital], ...]
@@ -3566,7 +3599,7 @@ class _PublisherThread(threading.Thread):
                         "skipping this write (final offline snapshot wins)."
                     )
                     break
-                _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
+                _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
             except Exception as exc:
                 self._log.debug("Publisher error: %s", exc)
 
@@ -3594,7 +3627,7 @@ class _PublisherThread(threading.Thread):
         """
         try:
             snapshot = self._build_snapshot()
-            _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
+            _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
         except Exception as exc:
             self._log.debug("Synchronous flush-on-event snapshot error: %s", exc)
 
@@ -3622,7 +3655,7 @@ class _PublisherThread(threading.Thread):
             snapshot = self._build_snapshot()  # re-reads native ledger incl. final trade
             snapshot["status"] = "offline"
             snapshot["heartbeat_ts"] = int(time.time() * 1000)
-            _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
+            _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
             self._log.info(
                 "Final offline snapshot persisted: %d trades",
                 len(snapshot.get("trade_history", [])),
@@ -5747,6 +5780,7 @@ def main() -> None:
         node=node,
         flatten_watcher=flatten_watcher,
         instrument_id=INSTRUMENT_ID,
+        signing_key=_init_snapshot_signing(args, log),
     )
     publisher.start()
 

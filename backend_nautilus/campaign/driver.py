@@ -1320,6 +1320,8 @@ class CampaignDriver:
                 raise ValueError(f'artifact hash mismatch: {path}')
 
         try:
+            from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+            evidence_store = EvidenceIngestStore(self._store._db_path)
             rows = self._store.list_gate_results(self._candidate_id)
             for gate in ('replay', 'paper', 'testnet'):
                 row = next(r for r in rows if r['gate_id'] == gate and r['verdict'] == 'PASS')
@@ -1329,12 +1331,14 @@ class CampaignDriver:
                     refs = details['artifact_refs']
                     for name in ('metrics', 'trades', 'snapshot'):
                         verify(refs[name]['path'], refs[name]['sha256'])
+                    evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'paper', refs['snapshot']['path'])
                 if gate == 'testnet':
                     sessions = details['accepted_sessions']
                     if not isinstance(sessions, list) or not sessions:
                         raise ValueError('missing accepted testnet sessions')
                     for session in sessions:
                         verify(session['snapshot_path'], session['snapshot_sha256'])
+                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', session['snapshot_path'])
                     evidence = json.loads(Path(row['artifact_path']).read_bytes())
                     root = Path(details['sessions_root']).resolve()
                     for session in evidence['sessions']:
@@ -1342,6 +1346,7 @@ class CampaignDriver:
                         if root not in path.parents:
                             raise ValueError('testnet snapshot escapes sessions root')
                         verify(str(path), session['snapshot_sha256'])
+                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path)
         except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
             return f'approval evidence unavailable or invalid: {exc}'
         return None

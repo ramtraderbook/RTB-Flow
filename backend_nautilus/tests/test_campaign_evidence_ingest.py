@@ -9,7 +9,8 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 
 
 @pytest.fixture
-def evidence(inputs, tmp_path):
+def evidence(inputs, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(tmp_path / 'evidence.key'))
     from backend_nautilus.campaign.library import get_strategy_config
     from backend_nautilus.campaign.store import CampaignStore
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
@@ -32,6 +33,8 @@ def evidence(inputs, tmp_path):
 def ingest(evidence, kind='paper', replay=True):
     from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
     db, session, replay_dir, _, root = evidence
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    sign_snapshot(session / 'snapshot.json')
     return EvidenceIngestStore(str(db)).ingest(kind, 'c', 'd', session, 1704067400000, replay_dir=replay_dir if replay else None, evidence_root=root)
 
 
@@ -51,6 +54,51 @@ def test_ingest_rejects_missing_session_without_mutating_database(tmp_path):
     with pytest.raises(EvidenceRejected):
         EvidenceIngestStore(str(db)).ingest('paper', 'campaign', 'candidate', tmp_path / 'missing', 100, evidence_root=tmp_path)
     assert db.read_bytes() == before
+
+
+def test_unsigned_refused_without_database_changes(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
+    before = evidence[0].read_bytes()
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    with pytest.raises(EvidenceRejected, match='unsigned'):
+        EvidenceIngestStore(str(evidence[0])).ingest('paper', 'c', 'd', evidence[1], 1704067400000, replay_dir=evidence[2], evidence_root=evidence[4])
+    assert evidence[0].read_bytes() == before
+
+
+@pytest.mark.parametrize('reason', ['payload_hash_mismatch', 'key_mismatch'])
+def test_bad_signature_ingest_preserves_database_bytes(evidence, monkeypatch, tmp_path, reason):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    db, session, replay, _, root = evidence
+    sign_snapshot(session / 'snapshot.json')
+    if reason == 'payload_hash_mismatch':
+        (session / 'snapshot.json').write_text('{}')
+    else:
+        monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(tmp_path / 'other-key'))
+    before = db.read_bytes()
+    with pytest.raises(EvidenceRejected, match=reason):
+        EvidenceIngestStore(str(db)).ingest('paper', 'c', 'd', session, 1704067400000, replay_dir=replay, evidence_root=root)
+    assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize('kind', ['paper', 'testnet'])
+def test_stored_key_binding_rejects_redirected_valid_key(evidence, monkeypatch, tmp_path, kind):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    if kind == 'testnet':
+        evidence[3]['mode'] = 'testnet'
+        (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]))
+    row = ingest(evidence, kind, kind == 'paper')
+    assert row['signing_key_id']
+    monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(tmp_path / 'other-key'))
+    path = Path(row['snapshot_copy_path'])
+    sign_snapshot(path)
+    store = EvidenceIngestStore(str(evidence[0]))
+    with pytest.raises(EvidenceRejected, match='key_mismatch'):
+        if kind == 'paper':
+            store.verified_paper_inputs('c', 'd')
+        else:
+            store.testnet_evidence_file('c', 'd', evidence[4])
 
 
 def test_paper_ok_and_idempotent(evidence):
@@ -162,6 +210,27 @@ def test_verified_paper_inputs_rejects_tampering_and_legacy(evidence, modified):
         store.verified_paper_inputs('c', 'd')
 
 
+@pytest.mark.parametrize('kind', ['paper', 'testnet'])
+def test_stored_signature_is_revalidated(evidence, kind):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    if kind == 'testnet':
+        evidence[3]['mode'] = 'testnet'
+        (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    row = ingest(evidence, kind, kind == 'paper')
+    path = Path(row['snapshot_copy_path'])
+    signature = path.with_name(path.name + '.sig')
+    assert signature.read_bytes() == (evidence[1] / 'snapshot.json.sig').read_bytes()
+    sig = json.loads(signature.read_text())
+    sig['mac'] = '0' * 64
+    signature.write_text(json.dumps(sig))
+    store = EvidenceIngestStore(str(evidence[0]))
+    with pytest.raises(EvidenceRejected, match='bad_mac'):
+        if kind == 'paper':
+            store.verified_paper_inputs('c', 'd')
+        else:
+            store.testnet_evidence_file('c', 'd', evidence[4])
+
+
 def test_publication_directory_changed_refused(evidence, monkeypatch):
     import os
     from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
@@ -258,12 +327,15 @@ def test_second_session_supersede_and_verdict_lock(evidence, verdict):
     evidence[3]['session_id'] = 's2'
     (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
     store = EvidenceIngestStore(str(evidence[0]))
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    sign_snapshot(evidence[1] / 'snapshot.json')
     second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='new session')
     assert store.verified_paper_inputs('c', 'd')[0] == second['snapshot_copy_path']
     with sqlite3.connect(evidence[0]) as conn:
         conn.execute("INSERT INTO campaign_gate_results(campaign_id,candidate_id,gate_id,verdict,details_json,produced_at_ms) VALUES ('c','d','paper',?,'{}',1)", (verdict,))
     evidence[3]['session_id'] = 's3'
     (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
+    sign_snapshot(evidence[1] / 'snapshot.json')
     with pytest.raises(EvidenceRejected, match='paper gate already evaluated'):
         store.ingest('paper', 'c', 'd', evidence[1], 1704067400002, replay_dir=evidence[2], evidence_root=evidence[4], supersede=second['evidence_id'], supersede_reason='late')
     assert len(store.records('c', 'd', 'paper')) == 2
@@ -284,6 +356,8 @@ def test_inconclusive_paper_can_be_superseded(evidence):
     evidence[3]['trade_history'][0]['status'] = 'CLOSED'
     (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]), encoding='utf-8')
     store = EvidenceIngestStore(str(evidence[0]))
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    sign_snapshot(evidence[1] / 'snapshot.json')
     second = store.ingest('paper', 'c', 'd', evidence[1], 1704067400001, replay_dir=evidence[2], evidence_root=evidence[4], supersede=first['evidence_id'], supersede_reason='corrected')
     assert store.verified_paper_inputs('c', 'd')[0] == second['snapshot_copy_path']
     assert next(row for row in store.records('c', 'd', 'paper') if row['evidence_id'] == first['evidence_id'])['superseded_by'] == second['evidence_id']

@@ -1,10 +1,14 @@
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.driver import StageInputs
+from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
+from backend_nautilus.tests.test_campaign_library_execution import inputs
 from backend_nautilus.tests.test_campaign_driver import (
     _make_store, _seed_campaign, _seed_candidate_at, _make_driver,
     _FakeJobManager, _write_metrics, _run, _NOW_MS, _OOS_FROM, _OOS_TO,
@@ -30,26 +34,30 @@ def test_oos_recovers_after_bind_crash(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('damage', ['none', 'missing_snapshot', 'changed_replay', 'changed_paper', 'changed_testnet'])
-def test_approval_checks_artifacts(tmp_path, damage):
-    db, store = _make_store(tmp_path)
-    _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'TESTNET_PASSED')
-    snapshot = tmp_path / 'snapshot.json'
-    snapshot.write_text('{}')
+def test_approval_checks_artifacts(tmp_path, damage, evidence):
+    paper = ingest(evidence)
+    evidence[3]['mode'] = 'testnet'
+    (evidence[1] / 'snapshot.json').write_text(json.dumps(evidence[3]))
+    testnet = ingest(evidence, 'testnet', False)
+    db = str(evidence[0])
+    store = CampaignStore(db)
+    store._conn.execute("UPDATE campaign_candidates SET state='TESTNET_PASSED' WHERE candidate_id='d'")
+    snapshot = Path(paper['snapshot_copy_path'])
+    testnet_snapshot = Path(testnet['snapshot_copy_path'])
     digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     ref = {'path': str(snapshot), 'sha256': digest(snapshot)}
-    session = {'snapshot_path': str(snapshot), 'snapshot_sha256': digest(snapshot)}
+    session = {'snapshot_path': str(testnet_snapshot), 'snapshot_sha256': digest(testnet_snapshot)}
     paths = {}
     for gate in ('replay', 'paper', 'testnet'):
         path = tmp_path / (gate + '.json')
         paths[gate] = path
-        path.write_text(json.dumps({'sessions': [{'snapshot_path': snapshot.name, 'snapshot_sha256': digest(snapshot)}]}) if gate == 'testnet' else '{}')
+        path.write_text(json.dumps({'sessions': [{'snapshot_path': str(testnet_snapshot.relative_to(tmp_path)), 'snapshot_sha256': digest(testnet_snapshot)}]}) if gate == 'testnet' else '{}')
         details = {'accepted_sessions': [session], 'sessions_root': str(tmp_path)} if gate == 'testnet' else ({'artifact_refs': {name: ref for name in ('metrics', 'trades', 'snapshot')}} if gate == 'paper' else {})
-        store._conn.execute('INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES (?,?,?,?,?,?,?,?)', ('camp1','cand1',gate,'PASS',str(path),digest(path),json.dumps(details),0))
+        store._conn.execute('INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES (?,?,?,?,?,?,?,?)', ('c','d',gate,'PASS',str(path),digest(path),json.dumps(details),0))
     if damage == 'missing_snapshot':
         snapshot.unlink()
     elif damage.startswith('changed_'):
         paths[damage.removeprefix('changed_')].write_text('tampered')
-    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), campaign_id='c', candidate_id='d')
     result = _run(driver.advance(now_ms=_NOW_MS, allow_approved_for_real=True))
     assert result.verdict == (Verdict.PASS if damage == 'none' else Verdict.INCONCLUSIVE)

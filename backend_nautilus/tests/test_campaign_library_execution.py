@@ -445,7 +445,7 @@ def test_paper_rejects_unverified_ingested_copy(inputs, tmp_path, monkeypatch):
     from backend_nautilus.approval import library_execution as execution
     from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
     from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
-    data = evidence.__wrapped__(inputs, tmp_path)
+    data = evidence.__wrapped__(inputs, tmp_path, monkeypatch)
     record = ingest(data)
     with sqlite3.connect(inputs['db_path']) as db:
         db.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER'")
@@ -464,7 +464,7 @@ def test_paper_rejects_tampered_replay_copy(inputs, tmp_path, monkeypatch):
     from pathlib import Path
     from backend_nautilus.approval import library_execution as execution
     from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
-    data = evidence.__wrapped__(inputs, tmp_path)
+    data = evidence.__wrapped__(inputs, tmp_path, monkeypatch)
     record = ingest(data)
     (Path(record['replay_copy_dir']) / 'trades.json').write_text('[{"tampered": true}]')
     with sqlite3.connect(inputs['db_path']) as db:
@@ -506,7 +506,7 @@ def test_postpaper_evidence_only(inputs, tmp_path, monkeypatch, state, flag):
     from backend_nautilus.campaign.contracts import Verdict
     from backend_nautilus.campaign.driver import StageInputs
     from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
-    data = evidence.__wrapped__(inputs, tmp_path)
+    data = evidence.__wrapped__(inputs, tmp_path, monkeypatch)
     db, session, _, snapshot, root = data
     if state == 'APPROVED_FOR_PAPER':
         from backend_nautilus.campaign.gates.base import GateContext
@@ -629,10 +629,12 @@ def test_execute_paper_uses_superseding_evidence(inputs, tmp_path, monkeypatch):
     from backend_nautilus.campaign.contracts import Verdict
     from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
     from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest
-    data = evidence.__wrapped__(inputs, tmp_path)
+    data = evidence.__wrapped__(inputs, tmp_path, monkeypatch)
     first = ingest(data)
     data[3]['session_id'] = 's2'
     (data[1] / 'snapshot.json').write_text(json.dumps(data[3]), encoding='utf-8')
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    sign_snapshot(data[1] / 'snapshot.json')
     second = EvidenceIngestStore(str(data[0])).ingest('paper', 'c', 'd', data[1], 1704067400001, replay_dir=data[2], evidence_root=data[4], supersede=first['evidence_id'], supersede_reason='correct session')
     inputs['results_root'] = data[4]
     seen = []

@@ -20,6 +20,8 @@ def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
     from scripts import run_campaign
     db, session, replay, snapshot, root = evidence
     common = ['--db', str(db), '--campaign-id', 'c', '--candidate-id', 'd']
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    sign_snapshot(session / 'snapshot.json')
     monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'ingest-evidence', *common, '--kind', 'paper', '--session-dir', str(session), '--replay-dir', str(replay), '--evidence-root', str(root), '--ts-ms', '1704067400000'])
     assert run_campaign.main() == 0
     out = capsys.readouterr()
@@ -30,6 +32,7 @@ def test_evidence_cli_ingest_list_and_refusal(evidence, monkeypatch, capsys):
     assert out.err == '' and len(json.loads(out.out)) == 1
     snapshot['candidate_id'] = 'wrong'
     (session / 'snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    sign_snapshot(session / 'snapshot.json')
     monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'ingest-evidence', *common, '--kind', 'paper', '--session-dir', str(session), '--replay-dir', str(replay), '--evidence-root', str(root)])
     assert run_campaign.main() == 2
     out = capsys.readouterr()
