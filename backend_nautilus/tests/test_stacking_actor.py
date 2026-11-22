@@ -14,6 +14,7 @@ import re
 import pytest
 
 from backend_nautilus.data.depth_data import BucketedDepthSnapshot
+from backend_nautilus.indicators.depth import stacking_actor
 from backend_nautilus.indicators.depth.stacking_actor import (
     DEPTH_INDICATOR_THROTTLE_S,
     StackingActor,
@@ -134,6 +135,106 @@ class TestSignificantLastTieBreak:
         )
         assert last["price"] == 70300.0
         assert last["qty"] == pytest.approx(0.7)
+
+
+_REGROUPING_VIEW = [
+    stacking_actor.StackingEvent(1000.0, "bid", 1.0, 1, True),
+    stacking_actor.StackingEvent(1001.0, "bid", 1e16, 2, True),
+    stacking_actor.StackingEvent(1000.0, "bid", 1.0, 2, False),
+    stacking_actor.StackingEvent(1000.0, "ask", 2.0, 2, True),
+    stacking_actor.StackingEvent(1100.0, "ask", 4.0, 1, True),
+]
+
+
+def test_publish_recomputes_price_flags_when_mark_changes():
+    registry = RegistryAdapter()
+    actor = StackingActor(registry=registry)
+    flags = ("stacking_near_price", "sat_on_bid", "sat_on_offer")
+    # 1000: all bids and the 2.0 ask are within 50; 1500: nothing within 200.
+    for mark, expected in ((1000.0, True), (1500.0, False), (1000.0, True)):
+        actor._publish(_REGROUPING_VIEW, mark)
+        assert [registry.get(key) for key in flags] == [expected] * 3, mark
+
+
+@pytest.mark.parametrize("publish_refreshing", [False, True])
+def test_publish_preserves_baseline_values_at_boundaries(publish_refreshing, caplog):
+    registry = RegistryAdapter()
+    actor = StackingActor(registry=registry, publish_unavailable_refreshing=publish_refreshing)
+    for key in _UNRECOVERABLE_KEYS:
+        registry.set(key, "other producer")
+    # A side other than bid/ask counts in zones and significance, not in side totals.
+    view = [*_REGROUPING_VIEW, stacking_actor.StackingEvent(1200.0, "unknown", 9.0, 2, True)]
+    expected = {
+        "stacking_bid_volume_5m": sum([1.0, 1e16, 1.0]),
+        "stacking_ask_volume_5m": 6.0,
+        "stacking_bid_count_5m": 3,
+        "stacking_ask_count_5m": 2,
+        "stacking_dominant": "BID",
+        "stacking_significant_last": {"price": 1200.0, "side": "unknown", "qty": 9.0, "timestamp": 2},
+        "stacking_zones": [
+            {"price": 1200, "bid_qty": 0.0, "ask_qty": 9.0},
+            {"price": 1100, "bid_qty": 0.0, "ask_qty": 4.0},
+            {"price": 1000, "bid_qty": 1e16, "ask_qty": 2.0},
+        ],
+        "stacking_direction_signal": "BULLISH",
+    }
+    # Inclusive 50 sat-on and 200 near-price distances; nonpositive mark means no data.
+    marks = (
+        (950.0, (True, True, True)),
+        (949.9999999999999, (True, False, False)),
+        (1250.0, (True, False, False)),
+        (1400.0, (True, False, False)),
+        (1400.0000000000002, (False, False, False)),
+        (0.0, (False, False, False)),
+        (-1.0, (False, False, False)),
+        (950.0, (True, True, True)),
+    )
+    with caplog.at_level(logging.WARNING, logger=stacking_actor.__name__):
+        for mark, flags in marks:
+            actor._publish(view, mark)
+            assert {key: registry.get(key) for key in _RECOVERABLE_KEYS} == {
+                **expected,
+                "stacking_near_price": flags[0],
+                "sat_on_bid": flags[1],
+                "sat_on_offer": flags[2],
+            }, mark
+            assert [registry.get(key) for key in _UNRECOVERABLE_KEYS] == [
+                None if publish_refreshing else "other producer"
+            ] * 3
+    warnings = [r.message for r in caplog.records if r.name == stacking_actor.__name__]
+    assert warnings == (
+        ([stacking_actor._COVERAGE_WARNING] if publish_refreshing else [])
+        + [stacking_actor._NO_MARK_PRICE_WARNING]
+    )
+
+
+def test_publish_buckets_repeated_prices_once_without_combining_zone_additions(monkeypatch):
+    registry = RegistryAdapter()
+    actor = StackingActor(registry=registry)
+    bucket = stacking_actor._bucket
+    calls = []
+
+    def track_bucket(price):
+        calls.append(price)
+        return bucket(price)
+
+    monkeypatch.setattr(stacking_actor, "_bucket", track_bucket)
+    # Event-order addition in the 1000 zone gives 1 + 1e16 + 1 == 1e16;
+    # subtotalling by price first would give (1 + 1) + 1e16 == 1e16 + 2.
+    actor._publish(_REGROUPING_VIEW, 1000.0)
+    key, upper = bucket(1000.0), bucket(1100.0)
+    assert registry.get("stacking_zones") == [
+        {"price": upper, "bid_qty": 0.0, "ask_qty": 4.0},
+        {"price": key, "bid_qty": 1e16, "ask_qty": 2.0},
+    ]
+    assert registry.get("stacking_bid_volume_5m") == sum([1.0, 1e16, 1.0])
+    assert registry.get("stacking_ask_volume_5m") == 6.0
+    assert registry.get("stacking_bid_count_5m") == 3
+    assert registry.get("stacking_ask_count_5m") == 2
+    assert registry.get("stacking_significant_last") == {
+        "side": "ask", "price": 1000.0, "qty": 2.0, "timestamp": 2,
+    }
+    assert calls == [1000.0, 1001.0, 1100.0]
 
 
 class TestSeedThenDeltaPublishesElevenKeys:

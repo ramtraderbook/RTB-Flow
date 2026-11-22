@@ -228,61 +228,59 @@ class StackingActor(Actor):
     # ------------------------------------------------------------------
 
     def _publish(self, view: list[StackingEvent], mark_price: float) -> None:
-        bid_events = [e for e in view if e.side == "bid"]
-        ask_events = [e for e in view if e.side == "ask"]
-
-        stacking_bid_volume_5m = sum(e.qty_added for e in bid_events)
-        stacking_ask_volume_5m = sum(e.qty_added for e in ask_events)
-        stacking_bid_count_5m = len(bid_events)
-        stacking_ask_count_5m = len(ask_events)
-
+        bid_qtys, ask_qtys = [], []
+        near_bids, near_asks = [], []
+        # A nonpositive mark means no data, not a price reference.
+        has_mark_price = mark_price > 0
+        stacking_near_price = False
+        last = None
+        zones = {}
+        # Reuse the bucket and distance for identical prices within this view only.
+        by_price = {}
+        for e in view:
+            price = e.bucket_price
+            info = by_price.get(price)
+            if info is None:
+                key = _bucket(price)
+                entry = zones.get(key)
+                if entry is None:
+                    entry = zones[key] = {"price": key, "bid_qty": 0.0, "ask_qty": 0.0}
+                distance = abs(price - mark_price) if has_mark_price else None
+                near_sat = distance is not None and distance <= SAT_ON_RANGE
+                if distance is not None and distance <= NEAR_PRICE_RANGE:
+                    stacking_near_price = True
+                info = by_price[price] = (entry, near_sat)
+            entry, near_sat = info
+            qty = e.qty_added
+            if e.side == "bid":
+                bid_qtys.append(qty)
+                entry["bid_qty"] += qty
+                if near_sat:
+                    near_bids.append(qty)
+            else:
+                entry["ask_qty"] += qty
+                if e.side == "ask":
+                    ask_qtys.append(qty)
+                    if near_sat:
+                        near_asks.append(qty)
+            # Prefer the last-appended significant event on timestamp ties.
+            if e.significant and (last is None or e.ts_event_ns >= last.ts_event_ns):
+                last = e
+        # Keep builtin sum and each side's event order for float parity.
+        stacking_bid_volume_5m = sum(bid_qtys)
+        stacking_ask_volume_5m = sum(ask_qtys)
+        stacking_bid_count_5m = len(bid_qtys)
+        stacking_ask_count_5m = len(ask_qtys)
         if stacking_bid_volume_5m > stacking_ask_volume_5m:
             stacking_dominant = "BID"
         elif stacking_ask_volume_5m > stacking_bid_volume_5m:
             stacking_dominant = "ASK"
         else:
             stacking_dominant = "NEUTRAL"
-
-        significant_events = [e for e in view if e.significant]
-        stacking_significant_last: dict[str, Any] | None = None
-        if significant_events:
-            # C3: pick the LAST-appended event on a ts_event_ns tie (matches
-            # Legacy `_calculate_indicators` — backend/indicators/depth/
-            # stacking.py — which does `reversed(list(self._events))` and
-            # takes the first match, i.e. most-recently-appended). Plain
-            # `max(..., key=ts_event_ns)` returns the FIRST-appended event on
-            # a tie (Python's max keeps the first maximal element), which
-            # diverges from Legacy ordering whenever two events share a
-            # timestamp. Break ties by list index (secondary key) to prefer
-            # the later-appended event.
-            _, last = max(
-                enumerate(significant_events),
-                key=lambda pair: (pair[1].ts_event_ns, pair[0]),
-            )
-            stacking_significant_last = {
-                "price": last.bucket_price,
-                "side": last.side,
-                "qty": last.qty_added,
-                "timestamp": last.ts_event_ns,
-            }
-
-        # G7: mark_price<=0 (no-data, ej. snapshot anterior al primer tick de
-        # mark price) NUNCA se usa como referencia de distancia — se trata
-        # como "sin dato" (False), no como un mid fantasma en $0 (consistencia
-        # con ExhaustionActor/DepthSnapshotActor).
-        has_mark_price = mark_price > 0
-        stacking_near_price = has_mark_price and any(
-            abs(e.bucket_price - mark_price) <= NEAR_PRICE_RANGE for e in view
-        )
-
-        zones: dict[float, dict[str, Any]] = {}
-        for e in view:
-            key = _bucket(e.bucket_price)
-            entry = zones.setdefault(key, {"price": key, "bid_qty": 0.0, "ask_qty": 0.0})
-            if e.side == "bid":
-                entry["bid_qty"] += e.qty_added
-            else:
-                entry["ask_qty"] += e.qty_added
+        stacking_significant_last = None if last is None else {
+            "price": last.bucket_price, "side": last.side, "qty": last.qty_added,
+            "timestamp": last.ts_event_ns,
+        }
         stacking_zones = sorted(zones.values(), key=lambda z: z["price"], reverse=True)
 
         if stacking_bid_volume_5m > stacking_ask_volume_5m * 1.5:
@@ -308,22 +306,8 @@ class StackingActor(Actor):
         # this actor's sat_on_bid/sat_on_offer is the ONLY producer here and
         # never carries the passive-absorption meaning. Do not conflate the
         # two when reasoning about strategy YAMLs referencing these keys.
-        sat_on_bid = has_mark_price and (
-            sum(
-                e.qty_added
-                for e in bid_events
-                if abs(e.bucket_price - mark_price) <= SAT_ON_RANGE
-            )
-            >= SAT_ON_THRESHOLD_BTC
-        )
-        sat_on_offer = has_mark_price and (
-            sum(
-                e.qty_added
-                for e in ask_events
-                if abs(e.bucket_price - mark_price) <= SAT_ON_RANGE
-            )
-            >= SAT_ON_THRESHOLD_BTC
-        )
+        sat_on_bid = has_mark_price and sum(near_bids) >= SAT_ON_THRESHOLD_BTC
+        sat_on_offer = has_mark_price and sum(near_asks) >= SAT_ON_THRESHOLD_BTC
 
         aggregate: dict[str, Any] = {
             "stacking_bid_volume_5m": stacking_bid_volume_5m,
