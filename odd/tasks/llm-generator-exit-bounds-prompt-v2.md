@@ -13,15 +13,16 @@ Generator only: never edit `backend_nautilus/**`, BacktestConfig, cache/code_has
 
 ## Tasks
 
-- T1 — S1, S2 — writer A — exit-band validator + iterator insertion + tests — commit: pending
-- T2 — S3, S4 — writer B — system prompt v2 opt-in + feature flag (backend + frontend) + tests — commit: pending
-- T3 — docs (docs/LLM_GENERATOR.md) — inline — pending
-- T4 — judgment day + independent verify (Risk item 3) — pending
-- T5 — real checks: short real classic run with v2 on; Playwright for the feature checkbox — pending
+- T1 — S1, S2 — writer A + fixes — commits 17a32060, 602b64c0, cd6a313d, 6febc2ec ✅
+- T2 — S3, S4 — writer B + inline template — commits 25b1d36a, 602b64c0, cd6a313d, 6febc2ec ✅
+- T3 — docs (docs/LLM_GENERATOR.md) — in 25b1d36a ✅
+- T4 — judgment day APPROVED (0 rows both judges) + 3 independent verify rounds ✅
+- T5 — Playwright ✅; real LLM run PENDING (blocked: the LLM key lives only in the Desktop checkout, where another session's backtest benchmark is running; not interfering)
 
 ## Log
 
 - L1 (user, verbatim excerpt): "luego continua con tus recomendaciones. y analiza el siguiente documento donde detallamos mas mejoras para el generator LLM. mira que me recomiendas implementar para mejorar el genrator LLM. Recueda los objetivos del programa y no perder fidelidad ni determinismo, no romper el programa.. [...] trabaja en un rama que tengo a otro egente trbajando en mejoras del backtesting en otra sesion.... no interfieras..."
 - L2 (user decision): "1 + 2 (rangos de exits + prompt v2)".
 - L3 (evidence): exit bands only appear as prompt text (prompt_builder.py ~1390-1417); exit_policy.py enforces only context_invalidation/exit_on_exhaustion; iterator validates then reapplies exit policy (iterator.py ~1827-1927) before Cribado (~2125). system_prompt.txt:129, 135-137, 224, 276 contain the unbacked claims; `_build_system_prompt()` returns the raw template (prompt_builder.py ~862).
+- L5 (evidence): Judgment Day on a94df45d..25b1d36a: judges A and B returned 0 rows, so JUDGMENT: APPROVED. Independent verify (Risk item 3), round 1 found the loader-default bypass (omitted tp1_close_pct/max_hold_seconds execute as 50/0), lost filter_failures persistence, a fixed 2.0R floor and "El edge existe" in v2 feedback, and the quality dashboard missing exit_bounds; all fixed in 602b64c0. Round 2 found string/bool close/hold values, clamped 101, implicit structure trailing, and the v2 SL/timeout advice ignoring bands; fixed in cd6a313d (RED observed: 6 tests failed on 602b64c0). Round 3 found close outside (0,100] admitted by a custom band and v2 inventing an SL band when none was set; fixed in 6febc2ec. The shared storage rejection write now keeps filter_failures for every layer instead of nulling them; consumers checked, no behavior change. Known, accepted: the milestone v1 prompt still suggests 40-50% partial closes for 1h, which the default 100% band now rejects (the operator band rules). Suites: backend/tests/generator 1144 passed; tests/ + exit_policy 1123 passed, 1 skipped; Vitest generator+hooks 275 passed. Playwright on an isolated Lab from this worktree (127.0.0.1:8011, temp DB, placeholder Binance env, no .env): the v2 checkbox is absent in milestone and present in classic; when checked the preflight body carries `generator_features: {system_prompt_v2_v1: true}`; preflight 200 with no config_errors.
 - L4 (decision): writer A found that the loader uses truthy fallback and `take_profit`/`take_profit_2` aliases, not presence-based top-level `tp1_rr`. The parent chose to mirror the loader (option B) so the validator checks the value that actually executes. Feature flags live in backend/generator/features.py (writer B surface extended).
