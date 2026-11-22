@@ -11,11 +11,20 @@ def _effective_object(strategy: dict, nested: dict, top_key: str, nested_key: st
 
 
 def _loader_exit_number(ec: dict, key: str):
-    """Mirror loader defaults, casts and bounds for the two exit-config fields."""
+    """Mirror the loader's defaults and hold cast; non-numeric raw values are returned as-is.
+
+    Omitted/null values take the loader default (tp1_close_pct 50, max_hold_seconds 0).
+    A present value must be a real number: strings/bools are returned unchanged so the
+    numeric check rejects them. tp1_close_pct is compared raw (the canonical validator
+    rejects values outside 0-100 instead of clamping); max_hold_seconds uses the
+    loader's int cast.
+    """
     value = ec.get(key)
-    if key == 'tp1_close_pct':
-        return max(0.0, min(100.0, 50.0 if value is None else float(value)))
-    return max(0, 0 if value is None else int(value))
+    if value is None:
+        return 50.0 if key == 'tp1_close_pct' else 0
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return value
+    return float(value) if key == 'tp1_close_pct' else max(0, int(value))
 
 
 def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None) -> list[str]:
@@ -74,7 +83,8 @@ def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None
             trailing = {}
         flat = ec.get("trailing_type")
         enabled = trailing.get("enabled", flat is not None)
-        kind = trailing.get("type", flat)
+        # The loader executes `structure` when an enabled trailing block omits `type`.
+        kind = trailing.get("type", flat if flat is not None else ("structure" if trailing else None))
         if enabled and kind != "none" and kind not in constraints["trailing_types"]:
             failures.append(f"EXIT_RANGE_TRAILING: exit_config.trailing_type={kind!r} fuera de los tipos permitidos {constraints['trailing_types']}")
     return failures

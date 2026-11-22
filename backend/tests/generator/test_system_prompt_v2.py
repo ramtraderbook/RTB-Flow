@@ -103,3 +103,26 @@ def test_feature_mapping_and_serialization():
     assert asdict(f)['system_prompt_v2_v1'] is True
     with pytest.raises(ValueError):
         GeneratorFeatures.from_mapping({'system_prompt_v2_v1': 1})
+
+
+def test_v2_sl_and_timeout_feedback_follow_operator_bands():
+    prompt = builder(True, exit_constraints={"sl_range": [0.3, 0.5], "max_hold_range": [7200, 9000]})
+    feedback = prompt._format_metrics({
+        "total_trades": 10,
+        "by_exit_reason": {"stop_loss": {"count": 8, "win_rate": 0}, "take_profit_1": {"count": 1, "win_rate": 100},
+                           "max_hold_time": {"count": 0}},
+    })
+    assert "0.4→0.7%" not in feedback and "[0.3, 0.5]" in feedback
+    timeouts = prompt._format_metrics({"total_trades": 10, "by_exit_reason": {"max_hold_time": {"count": 8}}})
+    assert "probar 2×" not in timeouts and "[7200, 9000]" in timeouts
+
+
+def test_off_sl_and_timeout_feedback_unchanged():
+    prompt = builder(False)
+    feedback = prompt._format_metrics({
+        "total_trades": 10,
+        "by_exit_reason": {"stop_loss": {"count": 8, "win_rate": 0}, "take_profit_1": {"count": 1, "win_rate": 100}},
+    })
+    assert "(ej: 0.4→0.7%)" in feedback
+    timeouts = prompt._format_metrics({"total_trades": 10, "by_exit_reason": {"max_hold_time": {"count": 8}}})
+    assert "probar 2×: 7200→14400" in timeouts

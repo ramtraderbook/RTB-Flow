@@ -1532,8 +1532,11 @@ class PromptBuilder:
                     f"⚠️ **SL>>TP**: {sl_count} stop-outs (incl. trailing) vs {tp_count} take_profit "
                     f"(ratio {sl_count/max(tp_count,1):.1f}×). "
                     "El SL se gatilla mucho antes que el TP — está demasiado ajustado para "
-                    "la volatilidad del trigger TF. Acciones: SUBIR `stop_loss.value` (ej: 0.4→0.7%) "
-                    "o cambiar a triggers con momentum más limpio. "
+                    "la volatilidad del trigger TF. Acciones: SUBIR `stop_loss.value` "
+                    + (f"dentro del rango `sl_range` del operador: {(self._run.exit_constraints or {}).get('sl_range')} "
+                       if getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'system_prompt_v2_v1', False) else
+                       "(ej: 0.4→0.7%) ")
+                    + "o cambiar a triggers con momentum más limpio. "
                     + (f"Respetá el rango `tp1_range` del operador: {(self._run.exit_constraints or {}).get('tp1_range')}."
                        if getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'system_prompt_v2_v1', False) else
                        "NO bajes `tp1_rr` por debajo de 2.0: acercar TP1 suele destruir el edge neto después de fees.")
@@ -1551,7 +1554,11 @@ class PromptBuilder:
                     f"⚠️ **TIMEOUTS**: {timeout_count}/{total_trades} "
                     f"({timeout_count/total_trades*100:.0f}%) trades salieron por max_hold. "
                     "TP1 no se alcanza dentro de `max_hold_seconds`. Acciones: "
-                    "(1) SUBIR `max_hold_seconds` (probar 2×: 7200→14400 o 14400→28800); "
+                    + (f"(1) SUBIR `max_hold_seconds` dentro del rango `max_hold_range` del operador "
+                       f"({(self._run.exit_constraints or {}).get('max_hold_range')}); si ya está en el máximo, pasá al punto 2; "
+                       if getattr(getattr(self._cfg, "features", None), "system_prompt_v2_v1", False) else
+                       "(1) SUBIR `max_hold_seconds` (probar 2×: 7200→14400 o 14400→28800); ")
+                    + 
                     "(2) si persiste, cambiar `required_conditions` por indicadores con más "
                     "momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*`). "
                     + (f"Considerá los costos estimados del run: {self._format_v2_costs()} "

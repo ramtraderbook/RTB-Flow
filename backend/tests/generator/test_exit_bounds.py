@@ -123,6 +123,9 @@ async def test_exit_rejection_persists_both_columns(tmp_path):
                 row = await cursor.fetchone()
             assert row and json.loads(row[0]) == result.filter_failures
         assert any(e.startswith('EXIT_RANGE_TP1:') for e in result.filter_failures)
+        async with db._conn.execute('SELECT rejection_layer, accepted FROM llm_iterations WHERE run_id = ?', (iterator._run.run_id,)) as cursor:
+            layer_row = await cursor.fetchone()
+        assert layer_row == ('exit_bounds', 0)
     finally:
         await db.close()
 
@@ -248,3 +251,23 @@ async def test_independent_run_bands_do_not_change_other_run_or_data_cache(tmp_p
     assert first._eval_via_nautilus_subprocess.await_count == 2
     second._eval_via_nautilus_subprocess.assert_not_awaited()
     assert first._data_cache is cache and first._data_cache_key == ('a', 'b', 'c')
+
+
+@pytest.mark.parametrize("field,value,band_key,band,code", [
+    ("tp1_close_pct", "100", "tp1_close_range", [100, 100], "TP1_CLOSE"),
+    ("tp1_close_pct", 101, "tp1_close_range", [100, 100], "TP1_CLOSE"),
+    ("tp1_close_pct", True, "tp1_close_range", [1, 1], "TP1_CLOSE"),
+    ("max_hold_seconds", "7200", "max_hold_range", [7200, 7200], "MAX_HOLD"),
+])
+def test_close_and_hold_reject_invalid_raw_values(field, value, band_key, band, code):
+    data = strategy()
+    data["exit_config"][field] = value
+    failures = validate_generated_exit_bounds(data, {band_key: band})
+    assert any(error.startswith(f"EXIT_RANGE_{code}:") for error in failures)
+
+
+def test_implicit_structure_trailing_respects_operator_types():
+    data = strategy()
+    data["exit_config"]["trailing"] = {"enabled": True}
+    assert not validate_generated_exit_bounds(data, {"trailing_types": ["structure"]})
+    assert any(e.startswith("EXIT_RANGE_TRAILING:") for e in validate_generated_exit_bounds(data, {"trailing_types": ["breakeven"]}))

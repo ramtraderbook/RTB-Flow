@@ -281,7 +281,7 @@ exit_config:
 Los valores de exits del ejemplo son ilustrativos: usá los rangos del operador y la EXIT POLICY del user prompt (sección "Restricciones de salida"), que es autoritativa.
 
 **Si el feedback de iteración previa muestra >50% de trades salidos por `max_hold_time` o `timeout`**:
-1. SUBIR `max_hold_seconds` (probar 2x) ANTES de bajar tp1_rr.
+1. SUBIR `max_hold_seconds` dentro del rango `max_hold_seconds` del operador ANTES de bajar tp1_rr; si ya está en el máximo, pasá al punto 2.
 2. Si persiste, los triggers no anticipan movimiento — cambiar `required_conditions` por indicadores con más momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*` en lugar de filtros pasivos).
 3. Respetá el rango TP1 del operador; preferí cambiar el trigger antes que forzar el RR.
 
