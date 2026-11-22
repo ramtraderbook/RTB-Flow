@@ -23,6 +23,7 @@ Generator-only: never edit `backend_nautilus/**`, the cache/code_hash surface or
 - L1 (user, verbatim): "si open code se quda sin creditos, pasas a OpenIA y tambien quisera retomar Antrophic (ya tenemos creditos API) (configura OPUS 5.5, Sonet 5.5, Haiku 5.5)"
 - L2 (user, verbatim): "o alguna prueba haces con opencode, otra prueba con openIA y otra prueba con antropic asi probamos diferentes modelos"
 - L3 (decisions): fallback model gpt-6.1-sol; A/B stops on Zen credit exhaustion; Exp3 models: DeepSeek V4.1 Flash (Zen), gpt-6.1-sol, Claude Sonnet 5.5, Claude Haiku 5.5, Claude Opus 5.5.
+- L7 (user, verbatim): "vas a gastar 125$ en el experimento?" — clarified: $120 was the sum of worst-case per-run reservations; the harness checks spent + the NEXT run's reservation against the cap. Expected real spend for exp3 is about $25 ($15-35). Owner decision: "Los 5 modelos, tope US$ 40" → run exp3 with `--max-total-usd 40`.
 - L6 (evidence/decisions): the verify rounds found these issues, all fixed with tests:
   - classifier false positives on "billing" and "credit card";
   - a missed Zen 401 disabled-model credit error;
