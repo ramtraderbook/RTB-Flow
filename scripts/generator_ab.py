@@ -85,6 +85,16 @@ def _copied(strategy):
     return stop.get('value', .5) == .4 and tp == 2.5 and _loader_exit_number(ec, 'tp1_close_pct') == 100 and _loader_exit_number(ec, 'max_hold_seconds') == 14400 and (not enabled or trailing.get('type', ec.get('trailing_type')) == 'none')
 
 
+def _normalize_yaml(text):
+    """Normalize stored YAML exactly like the generator parser (multi-document streams, fences)."""
+    from backend.generator.llm_designer.response_parser import ResponseParser
+    try:
+        parsed = ResponseParser()._finalize_yaml(text, '', '')
+    except Exception:
+        return None
+    return parsed.yaml_content if getattr(parsed, 'success', False) else None
+
+
 def compute_metrics(rows, status=None, run=None):
     rejection = dict.fromkeys(('parse', 'semantic', 'exit_bounds', 'fire_rate', 'duplicate', 'other'), 0)
     reached = candidates = valid = 0
@@ -113,9 +123,10 @@ def compute_metrics(rows, status=None, run=None):
         text = row.get('yaml_content')
         if text:
             try:
-                parsed = yaml.safe_load(text)
+                normalized = _normalize_yaml(text)
+                parsed = yaml.safe_load(normalized) if normalized else None
                 if isinstance(parsed, dict):
-                    fp = thesis_fingerprint(text)
+                    fp = thesis_fingerprint(normalized)
                     if entered: copied.append(_copied(parsed))
             except Exception:
                 if entered: copied.append(None)
@@ -177,7 +188,7 @@ def _find_run_by_label(client, label, launching_at):
     """Search the bounded recent list; insufficient history requires manual reconciliation."""
     try:
         bound = datetime.fromisoformat(launching_at.replace('Z', '+00:00')) - timedelta(seconds=120)
-        runs = client.request('GET', '/api/generator/runs?limit=200')
+        runs = client.request('GET', '/api/generator/runs?limit=100')
         runs = runs if isinstance(runs, list) else _object(runs).get('runs')
         if not isinstance(runs, list): raise ValueError('invalid run list')
         matches = []
@@ -194,7 +205,7 @@ def _find_run_by_label(client, label, launching_at):
                 matches.append(run_id)
         if len(matches) > 1: raise RuntimeError('Multiple matching runs; manual reconciliation required.')
         # A list shorter than the page size is the complete history: no match means not created.
-        if not reached_old and len(runs) >= 200: raise RuntimeError('Run history insufficient; manual reconciliation required.')
+        if not reached_old and len(runs) >= 100: raise RuntimeError('Run history insufficient; manual reconciliation required.')
         return matches[0] if matches else None
     except RuntimeError:
         raise
@@ -233,6 +244,8 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         key = _key(item)
         previous = latest.get(key, {})
         if previous.get('event') == 'done': continue
+        if previous.get('event') == 'lost' or any(r.get('event') == 'lost' for r in latest.values()):
+            break  # spend of a lost run is unknown: fail closed, no further launches
         identity = {k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
         label = f"ab:{nonce[:8]}:{digest[:8]}:{item['experiment']}:{item['brief_id']}:{item['arm']}:{item['rep']}"
         if previous.get('event') == 'launching':
@@ -284,7 +297,9 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
                 time.sleep(poll_seconds)
         except HTTPError as exc:
             if exc.code != 404: raise
-            _append(path, {**identity, 'event': 'launch_failed', 'run_id': run_id, 'reason': 'not_found', 'manifest_sha256': digest})
+            # A created (possibly paid) run vanished: its spend is unknown. Never relaunch it,
+            # not even with --retry-failed; stop launching anything else.
+            _append(path, {**identity, 'event': 'lost', 'run_id': run_id, 'reason': 'not_found', 'manifest_sha256': digest})
             break
         rows = client.request('GET', f'/api/generator/llm/runs/{run_id}/iterations')
         detail = client.request('GET', f'/api/generator/runs/{run_id}')

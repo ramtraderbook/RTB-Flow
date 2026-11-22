@@ -161,19 +161,18 @@ def test_resume_launched_and_budget(tmp_path):
     assert client.launches == 1
 
 
-def test_unknown_run_requires_explicit_retry(tmp_path):
+def test_vanished_launched_run_is_lost_not_retried(tmp_path):
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp1', corpus)[:1]
     api = FakeAPI(interrupt=True)
     with pytest.raises(ConnectionError): ab.execute(plan, api, tmp_path, poll_seconds=0)
     api.interrupt, api.missing = False, True
     ab.execute(plan, api, tmp_path, poll_seconds=0)
-    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['event'] == 'launch_failed'
+    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['event'] == 'lost'
     api.missing = False
     ab.execute(plan, api, tmp_path, poll_seconds=0)
-    assert api.launches == 1
     ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
-    assert api.launches == 2
+    assert api.launches == 1  # a created run is never relaunched
 
 
 @pytest.mark.parametrize('state', ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'])
@@ -302,3 +301,48 @@ def test_reconcile_stops_at_runs_older_than_launch():
     runs = [{'run_id': 'new', 'created_at': '2026-11-22T00:01:00+00:00', 'config_json': json.dumps({'label': 'other'})},
             {'run_id': 'old_match', 'created_at': '2026-11-21T00:00:00+00:00', 'config_json': json.dumps({'label': 'mine'})}]
     assert ab._find_run_by_label(_ListAPI(runs), 'mine', '2026-11-22T00:00:00+00:00') is None
+
+
+def test_diversity_agrees_for_raw_and_normalized_yaml():
+    from backend.generator.llm_designer.response_parser import ResponseParser
+    raw = "---\nname: test\ndirection: LONG\nprimary_timeframe: 5m\n---\nnote: extra\n"
+    parsed = ResponseParser()._finalize_yaml(raw, "", "")
+    assert parsed.success
+    row = {"outcome": "duplicate", "cost_usd": .01}
+    for text in (parsed.yaml_raw, parsed.yaml_content):
+        assert ab.compute_metrics([{**row, "yaml_content": text}])["diversity"] == 1
+
+
+def test_reconciliation_uses_supported_history_query(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import generator_routes as routes
+
+    class Storage:
+        async def get_runs(self, limit):
+            return [{"run_id": "paid", "created_at": "2026-11-22T00:00:01+00:00"}]
+
+    monkeypatch.setattr(routes, "_get_storage", Storage)
+    app = FastAPI()
+    app.include_router(routes.router)
+
+    class API:
+        def request(self, method, path, body=None):
+            if path == "/api/generator/runs/paid":
+                return {"config_json": {"label": "mine"}}
+            response = TestClient(app).request(method, path)
+            response.raise_for_status()
+            return response.json()
+
+    assert ab._find_run_by_label(API(), "mine", "2026-11-22T00:00:00+00:00") == "paid"
+
+
+def test_lost_run_is_never_relaunched_even_with_retry_flag(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:2]
+    api = FakeAPI(missing=True)
+    ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['event'] == 'lost'
+    api.missing = False
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 1
