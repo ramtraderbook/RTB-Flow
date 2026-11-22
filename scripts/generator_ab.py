@@ -23,6 +23,7 @@ from backend.generator.screening_priority import thesis_fingerprint
 
 CORPUS = ROOT / 'scripts/generator_ab_corpus/briefs_v1.json'
 V3 = ('exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1', 'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1')
+DESIGNER_MAX_TOKENS = 8192
 EXIT = {'sl_range': [0.3, 1.5], 'tp1_range': [2.0, 3.5], 'tp2_range': [3.0, 5.0], 'trailing_types': ['breakeven'], 'max_hold_range': [7200, 28800], 'tp1_close_range': [100., 100.], 'exit_on_exhaustion': 'deny', 'context_invalidation': 'deny'}
 UNKNOWN = 'unknown'
 EXP3_ARMS = {
@@ -40,7 +41,7 @@ def arm_budget(arm):
     entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
     inp = Decimal(str(entry['input_price_per_1m']))
     out = Decimal(str(entry['output_price_per_1m']))
-    return float((Decimal(16) * (16000 * inp + 4096 * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
+    return float((Decimal(16) * (16000 * inp + DESIGNER_MAX_TOKENS * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
 
 
 def load_corpus():
@@ -73,7 +74,7 @@ def run_body(item, budget):
         'screening_gates': {'min_trades_floor': 5, 'min_trades_per_day': .15, 'max_trades_per_day': 30, 'min_active_bucket_pct': .30},
         'indicator_filters': {'modules': ['orderflow', 'general'], 'families': None, 'exclude': []},
         'use_memory': False, 'memory_top_n': 5, 'memory_mode': 'off', 'enabled_archetypes': [brief['archetype']] if brief['archetype'] else None},
-        'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': 8192, 'response_format': 'yaml_strategy', 'target_passed': 3, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
+        'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': DESIGNER_MAX_TOKENS, 'response_format': 'yaml_strategy', 'target_passed': 3, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
     body['designer']['provider_fallback'] = 'none'
     if arm in EXP3_ARMS:
         body['designer']['provider'], body['designer']['model'] = EXP3_ARMS[arm]

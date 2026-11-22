@@ -25,6 +25,7 @@ def checkpoint(run_id: str, result: IterationResult) -> dict:
         'outcome': result.outcome.value, 'yaml_sha256': yaml_sha256(
             getattr(result, '_checkpoint_persisted_yaml', result.yaml_content) or ''),
         'transient_provider_error': result.transient_provider_error,
+        'quota_exhaustion': getattr(result, '_quota_exhaustion', False),
         'screening_evidence': {key: evidence[key] for key in keys if key in evidence},
     }
 
@@ -59,6 +60,7 @@ def valid_checkpoint(run_id: str, number: int, row: dict) -> dict | None:
             or saved.get('outcome') != row['outcome']
             or saved.get('yaml_sha256') != yaml_sha256(row.get('yaml_content') or '')
             or type(saved.get('transient_provider_error')) is not bool
+            or type(saved.get('quota_exhaustion', False)) is not bool
             or not isinstance(saved.get('screening_evidence'), dict)):
         return None
     return saved
@@ -108,7 +110,7 @@ def restore_streaks(run_id: str, rows: list[dict]) -> tuple[int, int]:
         failures = next_consecutive_failures(failures, result)
         if result.passed:
             provider_errors = 0
-        elif transient:
+        elif transient or bool(saved and saved.get('quota_exhaustion', False)):
             provider_errors += 1
         elif outcome not in (IterationOutcome.SKIPPED.value, 'duplicate'):
             provider_errors = 0

@@ -15,7 +15,12 @@ from backend.llm.exceptions import LLMAPIError, LLMConfigError, LLMRateLimitErro
         (LLMAPIError("credit exhausted", status_code=403, provider="opencode_zen"), True),
         (LLMAPIError("quota depleted", status_code=400, provider="opencode_zen"), True),
         (LLMAPIError("Billing address is invalid", status_code=400, provider="opencode_zen"), False),
-        (LLMAPIError("payment issue", status_code=400, provider="opencode_zen"), True),
+        (LLMAPIError("payment issue", status_code=400, provider="opencode_zen"), False),
+        (LLMAPIError("Credit card billing address is invalid", status_code=400, provider="opencode_zen"), False),
+        (LLMAPIError("out of credits", status_code=400, provider="opencode_zen"), True),
+        (LLMAPIError("credit balance is too low", status_code=400, provider="opencode_zen"), True),
+        (LLMAPIError("quota exceeded", status_code=400, provider="opencode_zen"), True),
+        (LLMAPIError("insufficient_quota", status_code=400, provider="opencode_zen"), True),
         (LLMAPIError("unauthorized", status_code=401, provider="opencode_zen"), False),
         (LLMAPIError("forbidden", status_code=403, provider="opencode_zen"), False),
         (LLMAPIError("credit", status_code=500, provider="opencode_zen"), False),
@@ -141,7 +146,7 @@ async def test_iteration_fallback(tmp_path, monkeypatch, kind):
                 config = await storage.get_run_config_dict("fallback")
                 event = config["provider_fallback_event"]
                 assert (event["from_provider"], event["from_model"], event["to_provider"], event["to_model"], event["iteration"]) == ("opencode_zen", "deepseek-v4.1-flash", "openai", "gpt-6.1-sol", 2)
-                assert event["reason"] and event["at"]
+                assert event["reason"] and event["at"] and event['phase'] == 'designer'
                 rows = await storage.get_run_iterations("fallback")
                 assert len(rows) == 3
                 assert [row["cost_usd"] for row in rows] == pytest.approx([.0001, .0007, .0007])
@@ -194,6 +199,7 @@ async def test_secondary_request_credit_fallback(stage, mode, tmp_path, monkeypa
         assert openai.generate.await_args.args[0].model == 'gpt-6.1-sol'
         event = storage.merge_run_config_json.await_args.args[1]['provider_fallback_event']
         assert event['iteration'] == 1 and event['reason'] == 'credit_exhaustion'
+        assert event['phase'] == stage
         assert 'switched to openai' in caplog.text
         assert result.cost_usd == pytest.approx(.01)
     else:
@@ -203,7 +209,12 @@ async def test_secondary_request_credit_fallback(stage, mode, tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('provider_name', 'error'), [
+    ('opencode_zen', LLMAPIError('payment required', status_code=402, provider='opencode_zen')),
+    ('openai', LLMAPIError('openai: sin saldo o cuota (HTTP 429). You exceeded your current quota', status_code=429, provider='openai')),
+    ('anthropic', LLMAPIError('Solicitud invalida a Anthropic: credit balance is too low', status_code=400, provider='anthropic')),
+])
+async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch, provider_name, error):
     import json
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -215,7 +226,7 @@ async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch):
 
     it, provider, _, storage = setup_iterator(False, 'off', PlannerResult())
     _enable_structured(it)
-    it._cfg.provider = 'opencode_zen'
+    it._cfg.provider = provider_name
     it._cfg.provider_fallback = 'none'
     it._run.max_iterations = 3
     draft, _ = _valid_draft_json()
@@ -223,7 +234,7 @@ async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch):
     it._structured_adapter().allowed_catalog = {'general': names}
     response = provider.generate.return_value
     response.content = draft
-    provider.generate.side_effect = [item for _ in range(3) for item in (response, LLMAPIError('payment required', status_code=402, provider='opencode_zen'))]
+    provider.generate.side_effect = [item for _ in range(3) for item in (response, error)]
     storage.get_run_config_dict = AsyncMock(return_value={})
     storage.merge_run_config_json = AsyncMock()
     storage.update_run_stats = AsyncMock()
@@ -234,6 +245,7 @@ async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch):
     assert [item.outcome for item in summary.iterations] == [IterationOutcome.FAIL_PROVIDER] * 3
     assert summary.stop_reason == StopReason.PROVIDER_UNAVAILABLE
     assert provider.generate.await_count == 6
+    assert all(call.kwargs['outcome'] == 'fail_provider' for call in storage.save_rejected_strategy.await_args_list)
 
 
 @pytest.mark.asyncio

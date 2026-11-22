@@ -1375,17 +1375,18 @@ modelo `gpt-6.1-sol`.
 
 - **Cuándo se dispara:** una request a `opencode_zen` falla por falta de créditos. Eso es un
   HTTP 402, o un 4xx no transitorio (incluido un 401) cuyo mensaje hable de
-  saldo/créditos/cuota/pago/facturación (`backend/generator/llm_designer/provider_fallback.py`).
+  agotamiento de saldo/créditos/cuota o pago requerido (`backend/generator/llm_designer/provider_fallback.py`).
   Un 401 de autenticación común, un 5xx, un timeout o un rate limit **no** lo disparan.
 - **Qué hace:** si el designer tiene `provider_fallback: "openai"` (el default), el iterador pasa
   el resto del run a `openai` / `gpt-6.1-sol` y reintenta una sola vez la iteración que falló.
   Todas las llamadas siguientes (designer, planificador, reparación) usan el nuevo proveedor.
   Cambia una sola vez por run y lo registra con un WARNING.
 - **Trazabilidad:** el `config_json` del run guarda `provider_fallback_event` con `from_provider`,
-  `from_model`, `to_provider`, `to_model`, `iteration`, `reason` y `at`. Las iteraciones desde ese
-  número corrieron con OpenAI. El `cost_usd` de cada iteración usa el uso reportado por el
-  proveedor que respondió. No hay columna de proveedor por iteración porque sería un cambio de
-  esquema.
+  `from_model`, `to_provider`, `to_model`, `iteration`, `phase` (`designer`, `planner` o `repair`),
+  `reason` y `at`. La iteración de frontera puede mezclar proveedores: llamadas anteriores de esa
+  iteración pueden haber usado Zen; la llamada reintentada y las siguientes usan OpenAI.
+  El `cost_usd` suma el uso reportado por los proveedores que respondieron. No hay columna de
+  proveedor por iteración porque sería un cambio de esquema.
 - **Si OpenAI no está configurado** (sin `OPENAI_API_KEY`), no se cambia nada y el run falla
   igual que hoy (`fail_provider`). El preflight informa `provider_fallback: {mode, target,
   configured}`.
