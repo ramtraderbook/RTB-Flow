@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "briefs": [
+    {"id":"L01","direction":"LONG","brief":"Busco continuación alcista con delta comprador y volumen creciente en 5m.","archetype":"momentum_continuation","trigger_timeframes":["5m"]},
+    {"id":"L02","direction":"LONG","brief":"Comprar rechazo de mínimos con recuperación del VWAP en 15m.","archetype":"mean_reversion_rejection","trigger_timeframes":["15m"]},
+    {"id":"L03","direction":"LONG","brief":"Buscar ruptura alcista confirmada por volumen en 5m y 15m.","archetype":"breakout_confirmation","trigger_timeframes":["5m","15m"]},
+    {"id":"L04","direction":"LONG","brief":"Busco squeeze alcista con interés abierto y delta positivos en 1h.","archetype":"positioning_squeeze_continuation","trigger_timeframes":["1h"]},
+    {"id":"L05","direction":"LONG","brief":"Comprar continuación sobre VWAP con confirmación de actividad en 15m.","archetype":"momentum_continuation","trigger_timeframes":["15m"]},
+    {"id":"L06","direction":"LONG","brief":"Comprar y vender simultáneamente la misma señal, con delta alcista y bajista a la vez.","archetype":"mean_reversion_rejection","trigger_timeframes":["5m"],"contradictory":true},
+    {"id":"S01","direction":"SHORT","brief":"Busco continuación bajista con delta vendedor y volumen creciente en 5m.","archetype":"momentum_continuation","trigger_timeframes":["5m"]},
+    {"id":"S02","direction":"SHORT","brief":"Vender rechazo de máximos con pérdida del VWAP en 15m.","archetype":"mean_reversion_rejection","trigger_timeframes":["15m"]},
+    {"id":"S03","direction":"SHORT","brief":"Buscar ruptura bajista confirmada por volumen en 5m y 15m.","archetype":"breakout_confirmation","trigger_timeframes":["5m","15m"]},
+    {"id":"S04","direction":"SHORT","brief":"Busco squeeze bajista con interés abierto y delta negativos en 1h.","archetype":"positioning_squeeze_continuation","trigger_timeframes":["1h"]},
+    {"id":"S05","direction":"SHORT","brief":"Vender continuación bajo VWAP con actividad en 15m y salidas ajustadas.","archetype":"momentum_continuation","trigger_timeframes":["15m"],"exit_constraints":{"sl_range":[0.4,0.5],"tp1_range":[2.1,2.2],"tp2_range":[3.1,3.2],"trailing_types":["breakeven"],"max_hold_range":[7200,7500],"tp1_close_range":[100.0,100.0],"exit_on_exhaustion":"deny","context_invalidation":"deny"}},
+    {"id":"S06","direction":"SHORT","brief":"Vender ruptura de rango con confirmación de delta en 1h.","archetype":"breakout_confirmation","trigger_timeframes":["1h"]}
+  ]
+}

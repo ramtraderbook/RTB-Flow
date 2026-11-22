@@ -1,0 +1,326 @@
+"""Offline-plannable, sequential Generator A/B runner; never starts Replay itself."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import yaml
+from backend.generator.llm_designer.exit_bounds import _effective_object, _loader_exit_number
+from backend.generator.screening_priority import thesis_fingerprint
+
+CORPUS = ROOT / 'scripts/generator_ab_corpus/briefs_v1.json'
+V3 = ('exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1', 'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1')
+EXIT = {'sl_range': [0.3, 1.5], 'tp1_range': [2.0, 3.5], 'tp2_range': [3.0, 5.0], 'trailing_types': ['breakeven'], 'max_hold_range': [7200, 28800], 'tp1_close_range': [100., 100.], 'exit_on_exhaustion': 'deny', 'context_invalidation': 'deny'}
+UNKNOWN = 'unknown'
+
+
+def load_corpus():
+    data = json.loads(CORPUS.read_text(encoding='utf-8'))
+    canonical = json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    return data['briefs'], hashlib.sha256(canonical).hexdigest()
+
+
+def make_plan(experiment, corpus):
+    arms = ('v1', 'v2') if experiment == 'exp1' else ('milestone', 'classic_v3')
+    reps = 2 if experiment == 'exp1' else 1
+    result = []
+    for i, brief in enumerate(corpus):
+        for rep in range(1, reps + 1):
+            order = arms if (i + rep - 1) % 2 == 0 else arms[::-1]
+            for arm in order:
+                result.append({'experiment': experiment, 'brief_id': brief['id'], 'arm': arm, 'rep': rep, 'brief': brief})
+    return result
+
+
+def run_body(item, budget):
+    brief, arm = item['brief'], item['arm']
+    body = {'strategy_brief': brief['brief'], 'run_config': {
+        'direction': brief['direction'], 'trigger_timeframes': brief['trigger_timeframes'],
+        'context_timeframes': ['4h', '1D'], 'backtest_mode': 'precise',
+        'date_from': '2026-07-25', 'date_to': '2026-08-05', 'max_iterations': 8,
+        'initial_capital': 1000, 'leverage': 1, 'sizing_mode': 'fixed_usd', 'sizing_params': {'fixed_usd_amount': 250},
+        'exit_constraints': brief.get('exit_constraints', EXIT),
+        'fitness_targets': {'min_pf': 1., 'max_dd': 25., 'min_trades': 10, 'min_win_rate': 0, 'max_consec_loss': 15, 'min_avg_pnl': 0, 'min_avg_pnl_enabled': False, 'max_stagnation': 100., 'min_payout': 0},
+        'screening_gates': {'min_trades_floor': 5, 'min_trades_per_day': .15, 'max_trades_per_day': 30, 'min_active_bucket_pct': .30},
+        'indicator_filters': {'modules': ['orderflow', 'general'], 'families': None, 'exclude': []},
+        'use_memory': False, 'memory_top_n': 5, 'memory_mode': 'off', 'enabled_archetypes': [brief['archetype']] if brief['archetype'] else None},
+        'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': 8192, 'response_format': 'yaml_strategy', 'target_passed': 3, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
+    if arm == 'v2': body['generator_features'] = {'system_prompt_v2_v1': True}
+    if arm == 'classic_v3':
+        body['generator_features'] = dict.fromkeys(V3, True)
+        body['designer']['planner_mode'] = 'separate'
+    return body
+
+
+def _object(value):
+    if isinstance(value, str):
+        try: value = json.loads(value)
+        except ValueError: return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _copied(strategy):
+    ec = strategy.get('exit_config') or {}
+    if not isinstance(ec, dict): return None
+    stop, _ = _effective_object(strategy, ec, 'stop_loss', 'stop_loss')
+    tp, field = _effective_object(strategy, ec, 'take_profit', 'tp1_rr')
+    if not isinstance(stop, dict) or stop.get('type') not in ('fixed_pct', 'pct_from_entry', 'pct', 'percentage'): return False
+    if field == 'take_profit':
+        if not isinstance(tp, dict) or tp.get('type') != 'rr_ratio': return False
+        tp = tp.get('value', 2.0)
+    trailing = ec.get('trailing') or {}
+    if not isinstance(trailing, dict): return None
+    enabled = trailing.get('enabled', ec.get('trailing_type') is not None)
+    return stop.get('value', .5) == .4 and tp == 2.5 and _loader_exit_number(ec, 'tp1_close_pct') == 100 and _loader_exit_number(ec, 'max_hold_seconds') == 14400 and (not enabled or trailing.get('type', ec.get('trailing_type')) == 'none')
+
+
+def compute_metrics(rows, status=None, run=None):
+    rejection = dict.fromkeys(('parse', 'semantic', 'exit_bounds', 'fire_rate', 'duplicate', 'other'), 0)
+    reached = candidates = valid = 0
+    candidates_known = True
+    fingerprints = set()
+    copied = []
+    first = []
+    for row in rows:
+        outcome = row.get('outcome')
+        layer = row.get('rejection_layer')
+        if outcome == 'fail_parse': rejection['parse'] += 1
+        elif outcome == 'duplicate': rejection['duplicate'] += 1
+        elif outcome == 'fail_validate': rejection[layer if layer in ('exit_bounds', 'fire_rate') else 'semantic'] += 1
+        elif outcome in ('fail_provider', 'fail_backtest'): rejection['other'] += 1
+        if outcome in ('pass', 'fail_fitness', 'fail_backtest', 'duplicate', 'skipped'): valid += 1
+        if outcome in ('pass', 'fail_fitness', 'fail_backtest'):
+            reached += 1
+            if outcome != 'fail_backtest':
+                gate = _object(_object(row.get('fitness_json')).get('screening_evidence')).get('activity_gate')
+                if isinstance(gate, dict) and gate.get('verdict') == 'candidate':
+                    candidates += 1
+                elif not (isinstance(gate, dict) and gate.get('verdict') == 'rejected' and gate.get('rule') != 'gate_unavailable'):
+                    candidates_known = False
+        fp = _object(row.get('hypothesis_card')).get('fingerprint')
+        text = row.get('yaml_content')
+        if text:
+            try:
+                parsed = yaml.safe_load(text)
+                if isinstance(parsed, dict):
+                    if not fp: fp = thesis_fingerprint(text)
+                    if outcome in ('pass', 'fail_fitness', 'fail_backtest'): copied.append(_copied(parsed))
+            except Exception:
+                if outcome in ('pass', 'fail_fitness', 'fail_backtest'): copied.append(None)
+        elif outcome in ('pass', 'fail_fitness', 'fail_backtest'): copied.append(None)
+        if fp and fp != 'UNKNOWN': fingerprints.add(fp)
+        if 'first_pass_valid' in row and isinstance(row['first_pass_valid'], bool): first.append(row['first_pass_valid'])
+    costs = [r.get('cost_usd') for r in rows]
+    cost = sum(costs) if all(isinstance(c, (float, int)) and not isinstance(c, bool) and math.isfinite(c) and c >= 0 for c in costs) else UNKNOWN
+    token_values = [(r.get('tokens_in'), r.get('tokens_out')) for r in rows]
+    tokens = sum(a+b for a,b in token_values) if all(isinstance(a, int) and isinstance(b, int) and a >= 0 and b >= 0 for a,b in token_values) else UNKNOWN
+    cand = candidates if candidates_known else UNKNOWN
+    share = sum(copied)/len(copied) if copied and None not in copied else UNKNOWN
+    return {'iterations': len(rows), 'valid_final': valid, 'first_pass_valid': sum(first) if len(first) == len(rows) and rows else UNKNOWN,
+            'cribado_reached': reached, 'cribado_pct': reached / len(rows) * 100 if rows else UNKNOWN,
+            'candidates': cand, 'rejections': rejection, 'exit_bounds': rejection['exit_bounds'],
+            'diversity': len(fingerprints) if all(r.get('yaml_content') or r.get('outcome') in ('fail_parse', 'fail_provider') for r in rows) else UNKNOWN,
+            'copied_exit_share': share, 'cost_usd': cost, 'tokens': tokens,
+            'usd_per_valid': cost / valid if valid and cost != UNKNOWN else UNKNOWN,
+            'tokens_per_valid': tokens / valid if valid and tokens != UNKNOWN else UNKNOWN,
+            'usd_per_candidate': cost / cand if isinstance(cand, int) and cand and cost != UNKNOWN else UNKNOWN,
+            'tokens_per_candidate': tokens / cand if isinstance(cand, int) and cand and tokens != UNKNOWN else UNKNOWN}
+
+
+def compare_pair(experiment, base, treatment):
+    """Per-brief sign for transparency: 'better' | 'tie' | 'worse' | 'inconclusive'."""
+    keys = ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share') if experiment == 'exp1' else ('candidates', 'diversity', 'cost_usd')
+    if any(not isinstance(d.get(k), (int, float)) for d in (base, treatment) for k in keys): return 'inconclusive'
+    delta = treatment['candidates'] - base['candidates']
+    return 'better' if delta > 0 else 'worse' if delta < 0 else 'tie'
+
+
+MIN_USABLE_BRIEFS = 10
+
+
+def decide(experiment, pairs, arms):
+    """Pre-registered rule on paired totals over usable briefs (see docs/generator_evals/AB_PLAN.md)."""
+    usable = [p for p in pairs if p['verdict'] != 'inconclusive']
+    if len(usable) < MIN_USABLE_BRIEFS: return 'inconclusive'
+    base, treat = arms
+    total = lambda arm, key: sum(p[arm][key] for p in usable)
+    if experiment == 'exp1':
+        ok = (total(treat, 'candidates') >= 0.9 * total(base, 'candidates')
+              and total(treat, 'diversity') >= total(base, 'diversity')
+              and total(treat, 'exit_bounds') < total(base, 'exit_bounds')
+              and total(treat, 'copied_exit_share') < total(base, 'copied_exit_share'))
+    else:
+        ok = (total(treat, 'candidates') > total(base, 'candidates')
+              and total(treat, 'diversity') > total(base, 'diversity')
+              and total(treat, 'cost_usd') <= 1.5 * total(base, 'cost_usd'))
+    return 'pass' if ok else 'fail'
+
+
+class Client:
+    def __init__(self, base_url): self.base_url = base_url.rstrip('/')
+    def request(self, method, path, body=None):
+        payload = json.dumps(body).encode() if body is not None else None
+        request = Request(self.base_url + path, data=payload, method=method, headers={'Content-Type': 'application/json'})
+        with urlopen(request, timeout=30) as response: return json.load(response)
+
+
+def _find_run_by_label(client, label, limit=30):
+    """Reconcile an ambiguous launch: the run label is unique per (experiment, brief, arm, rep).
+
+    The run list does not expose config_json, so the most recent runs' details are read.
+    """
+    try:
+        runs = client.request('GET', f'/api/generator/runs?limit={limit}')
+    except Exception:
+        raise RuntimeError('Cannot reconcile an ambiguous launch: run list unavailable.')
+    runs = runs if isinstance(runs, list) else _object(runs).get('runs', [])
+    for run in runs if isinstance(runs, list) else []:
+        run_id = run.get('run_id')
+        if not run_id: continue
+        try:
+            detail = client.request('GET', f'/api/generator/runs/{run_id}')
+        except Exception:
+            raise RuntimeError(f'Cannot reconcile an ambiguous launch: run {run_id} unreadable.')
+        if _object(_object(detail).get('config_json')).get('label') == label:
+            return run_id
+    return None
+
+
+def _key(item): return tuple(item[k] for k in ('experiment', 'brief_id', 'arm', 'rep'))
+
+
+def _append(path, record):
+    with path.open('a', encoding='utf-8') as f:
+        f.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
+        f.flush()
+
+
+def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False):
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / 'results.jsonl'
+    records = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
+    _, digest = load_corpus()
+    if any(r.get('manifest_sha256') != digest for r in records): raise RuntimeError('Corpus manifest changed; refusing resume.')
+    latest = {_key(r): r for r in records}
+    done = {k: r for k, r in latest.items() if r.get('event') == 'done'}
+    costs = [r['metrics']['cost_usd'] for r in records if r.get('event') == 'done']
+    if any(not isinstance(c, (int, float)) for c in costs): raise RuntimeError('Unknown historical cost; refusing another launch.')
+    total = sum(costs)
+    for item in plan:
+        key = _key(item)
+        previous = latest.get(key, {})
+        if previous.get('event') == 'done': continue
+        identity = {k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
+        label = f"ab:{digest[:8]}:{item['experiment']}:{item['brief_id']}:{item['arm']}:{item['rep']}"
+        if previous.get('event') == 'launching':
+            found = _find_run_by_label(client, label)
+            if found:
+                previous = {'event': 'launched', 'run_id': found}
+                _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
+            else:
+                previous = {'event': 'launch_failed'}
+                _append(path, {**identity, 'event': 'launch_failed', 'reason': 'not_created', 'manifest_sha256': digest})
+        if previous.get('event') == 'launch_failed' and not retry_failed: break
+        if previous.get('event') == 'launched':
+            run_id = previous['run_id']
+        else:
+            if total + run_budget > max_total_usd + 1e-12: break
+            body = run_body(item, run_budget)
+            body['run_config']['label'] = label
+            preflight = client.request('POST', '/api/generator/llm/preflight', body)
+            if not (preflight.get('ready') is True and _object(preflight.get('cache')).get('ready') is True and _object(preflight.get('provider')).get('configured') is True and _object(preflight.get('provider')).get('model_available') is True): break
+            _append(path, {**identity, 'event': 'launching', 'manifest_sha256': digest})
+            endpoint = '/api/generator/llm/milestones' if item['arm'] == 'milestone' else '/api/generator/llm/runs'
+            try:
+                response = client.request('POST', endpoint, body)
+            except HTTPError as exc:
+                # The server answered: no run was created (validation, conflict, server error).
+                _append(path, {**identity, 'event': 'launch_failed', 'reason': f'http_{exc.code}', 'manifest_sha256': digest})
+                break
+            run_id = response.get('run_id') if isinstance(response, dict) else None
+            if not run_id:
+                _append(path, {**identity, 'event': 'launch_failed', 'reason': 'no_run_id', 'manifest_sha256': digest})
+                break
+            _append(path, {**identity, 'event': 'launched', 'run_id': run_id, 'launched_at': datetime.now(timezone.utc).isoformat(), 'manifest_sha256': digest})
+        milestone = {}
+        try:
+            while True:
+                status = client.request('GET', f'/api/generator/llm/runs/{run_id}/status')
+                if item['arm'] == 'milestone':
+                    milestone = client.request('GET', f'/api/generator/llm/milestones/{run_id}')
+                    if milestone.get('state') in ('VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'): break
+                elif status.get('status') in ('completed', 'stopped', 'failed', 'error', 'interrupted'):
+                    break
+                time.sleep(poll_seconds)
+        except HTTPError as exc:
+            if exc.code != 404: raise
+            _append(path, {**identity, 'event': 'launch_failed', 'run_id': run_id, 'reason': 'not_found', 'manifest_sha256': digest})
+            break
+        rows = client.request('GET', f'/api/generator/llm/runs/{run_id}/iterations')
+        detail = client.request('GET', f'/api/generator/runs/{run_id}')
+        config = _object(detail.get('config_json'))
+        metrics = compute_metrics(rows, status, detail)
+        if status.get('status') in ('failed', 'error', 'interrupted', 'stopped') or milestone.get('state') == 'FAILED':
+            for name in ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share'): metrics[name] = UNKNOWN
+        record = {**identity, 'event': 'done', 'run_id': run_id, 'status': status.get('status'), 'milestone_state': milestone.get('state'), 'manifest_sha256': digest, 'metrics': metrics, 'system_prompt_version': config.get('system_prompt_version', UNKNOWN), 'system_prompt_sha256': config.get('system_prompt_sha256', UNKNOWN)}
+        _append(path, record)
+        done[key] = record
+        if not isinstance(metrics['cost_usd'], (int, float)): break
+        total += metrics['cost_usd']
+    return list(done.values())
+
+
+def summary(plan, records):
+    done = {_key(r): r for r in records}
+    pairs = []
+    experiment = plan[0]['experiment']
+    arms = ('v1', 'v2') if experiment == 'exp1' else ('milestone', 'classic_v3')
+    for brief_id in dict.fromkeys(p['brief_id'] for p in plan):
+        arm_rows = [[r['metrics'] for k, r in done.items() if k[0] == experiment and k[1] == brief_id and k[2] == arm] for arm in arms]
+        expected = 2 if experiment == 'exp1' else 1
+        def aggregate(rows):
+            keys = ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share', 'cost_usd')
+            return {key: sum(r[key] for r in rows)/len(rows) if len(rows) == expected and all(isinstance(r.get(key), (int, float)) for r in rows) else UNKNOWN for key in keys}
+        a, b = map(aggregate, arm_rows)
+        pairs.append({'brief_id': brief_id, arms[0]: a, arms[1]: b, 'verdict': compare_pair(experiment, a, b)})
+    verdict = decide(experiment, pairs, arms)
+    signs = {k: sum(p['verdict'] == k for p in pairs) for k in ('better', 'tie', 'worse', 'inconclusive')}
+    return {'experiment': experiment, 'verdict': verdict, 'brief_signs': signs, 'min_usable_briefs': MIN_USABLE_BRIEFS, 'pairs': pairs, 'note': 'V3 is a bundle; individual attribution requires ablations.' if experiment == 'exp2' else 'No defaults are changed.'}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--experiment', choices=('exp1', 'exp2'), required=True)
+    parser.add_argument('--base-url', default='http://127.0.0.1:8001')
+    parser.add_argument('--out', required=True)
+    parser.add_argument('--max-total-usd', type=float, default=6.)
+    parser.add_argument('--max-run-usd', type=float, default=.15)
+    parser.add_argument('--dry-plan', action='store_true')
+    parser.add_argument('--retry-failed', action='store_true')
+    args = parser.parse_args()
+    if not (math.isfinite(args.max_total_usd) and math.isfinite(args.max_run_usd) and args.max_total_usd > 0 and args.max_run_usd > 0):
+        parser.error('Budgets must be finite and positive')
+    corpus, digest = load_corpus()
+    plan = make_plan(args.experiment, corpus)
+    if args.dry_plan:
+        print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
+        return
+    records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed)
+    result = summary(plan, records)
+    out = Path(args.out)
+    (out / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    (out / 'summary.md').write_text('# Comparación A/B\n\n```json\n' + json.dumps(result, indent=2, ensure_ascii=False) + '\n```\n', encoding='utf-8')
+    print('Verdict:', result['verdict'])
+
+
+if __name__ == '__main__': main()

@@ -1,0 +1,173 @@
+{
+ "id": 40,
+ "run_id": "llm_acaffc755c6a",
+ "status": "completed",
+ "mode": "manual",
+ "config_json": "{\"run_id\": \"llm_acaffc755c6a\", \"run_type\": \"llm\", \"source\": \"web\", \"strategy_brief\": \"LONG intradia: continuacion alcista cuando el delta acumulado confirma y el precio sostiene por encima del VWAP de sesion\", \"direction\": \"LONG\", \"trigger_timeframes\": [\"5m\", \"15m\", \"1h\"], \"context_timeframes\": [\"4h\", \"1D\"], \"backtest_mode\": \"precise\", \"date_from\": \"2026-07-25\", \"date_to\": \"2026-08-05\", \"max_iterations\": 2, \"initial_capital\": 1000.0, \"leverage\": 1, \"sizing_mode\": \"fixed_usd\", \"sizing_params\": {\"fixed_usd_amount\": 250}, \"exit_constraints\": {\"sl_range\": [0.3, 1.5], \"tp1_range\": [2.0, 3.5], \"tp2_range\": [3.0, 5.0], \"trailing_types\": [\"breakeven\"], \"max_hold_range\": [7200, 28800], \"tp1_close_range\": [100.0, 100.0], \"exit_on_exhaustion\": \"deny\", \"context_invalidation\": \"deny\"}, \"fitness_targets\": {\"min_pf\": 1.0, \"max_dd\": 25.0, \"min_trades\": 10, \"min_win_rate\": 0, \"max_consec_loss\": 15, \"min_avg_pnl\": 0, \"min_avg_pnl_enabled\": false, \"max_stagnation\": 100.0, \"min_payout\": 0, \"target_passed\": 3}, \"indicator_filters\": {\"modules\": [\"orderflow\", \"general\"], \"families\": null, \"exclude\": []}, \"catalog_snapshot\": {\"trimmed_for_fixture\": true}, \"status\": \"in_progress\", \"best_fitness\": 0.0, \"passed_count\": 0, \"failed_count\": 0, \"created_at\": \"\", \"updated_at\": \"\", \"slippage_pct\": 0.01, \"taker_fee\": 0.00055, \"maker_fee\": 0.0002, \"imbalance_warmup_days\": 0, \"label\": \"t6_feedback_effective_config\", \"archetype\": null, \"enabled_archetypes\": null, \"use_memory\": false, \"memory_top_n\": 5, \"memory_mode\": \"off\", \"designer\": {\"provider\": \"opencode_zen\", \"model\": \"deepseek-v4.1-flash\", \"temperature\": 0.7, \"temperature_override\": false, \"max_tokens\": 8192, \"response_format\": \"yaml_strategy\", \"target_passed\": 3, \"max_budget_usd\": 1.0, \"max_failures\": 12, \"patience\": 15, \"dry_run\": false, \"context_window_budget\": 0.85, \"max_context_turns\": 6}, \"use_nautilus\": true, \"effective_fitness_targets\": {\"min_pf\": 1.0, \"max_dd\": 25.0, \"min_trades\": 10, \"min_win_rate\": 0.0, \"max_consec_loss\": 15, \"min_avg_pnl\": 0.0, \"min_avg_pnl_enabled\": false, \"max_stagnation\": 100.0, \"min_payout\": 0.0}, \"iteration_stats\": {\"duplicate_count\": 0, \"other_count\": 0}}",
+ "total_generated": 0,
+ "total_tested": 2,
+ "total_passed": 0,
+ "total_failed": 2,
+ "elapsed_seconds": 0.0,
+ "created_at": "2026-11-20T11:04:53.484952+00:00",
+ "completed_at": "2026-11-20T11:05:20.658931+00:00",
+ "run_type": "llm",
+ "source": "web",
+ "direction": "LONG",
+ "trigger_timeframes": [
+  "5m",
+  "15m",
+  "1h"
+ ],
+ "context_timeframes": [
+  "4h",
+  "1D"
+ ],
+ "backtest_mode": "precise",
+ "date_from": "2026-07-25",
+ "date_to": "2026-08-05",
+ "max_iterations": 2,
+ "initial_capital": 1000.0,
+ "leverage": 1,
+ "sizing_mode": "fixed_usd",
+ "sizing_params": {
+  "fixed_usd_amount": 250
+ },
+ "exit_constraints": {
+  "sl_range": [
+   0.3,
+   1.5
+  ],
+  "tp1_range": [
+   2.0,
+   3.5
+  ],
+  "tp2_range": [
+   3.0,
+   5.0
+  ],
+  "trailing_types": [
+   "breakeven"
+  ],
+  "max_hold_range": [
+   7200,
+   28800
+  ],
+  "tp1_close_range": [
+   100.0,
+   100.0
+  ],
+  "exit_on_exhaustion": "deny",
+  "context_invalidation": "deny"
+ },
+ "fitness_targets": {
+  "min_pf": 1.0,
+  "max_dd": 25.0,
+  "min_trades": 10,
+  "min_win_rate": 0,
+  "max_consec_loss": 15,
+  "min_avg_pnl": 0,
+  "min_avg_pnl_enabled": false,
+  "max_stagnation": 100.0,
+  "min_payout": 0,
+  "target_passed": 3
+ },
+ "indicator_filters": {
+  "modules": [
+   "orderflow",
+   "general"
+  ],
+  "families": null,
+  "exclude": []
+ },
+ "catalog_snapshot": "trimmed_for_fixture",
+ "best_fitness": 0.0,
+ "passed_count": 0,
+ "failed_count": 2,
+ "updated_at": "2026-11-20T11:05:20.658931+00:00",
+ "error_message": null,
+ "stop_reason": "max_iterations",
+ "stop_requested": 0,
+ "pause_requested": 0,
+ "request_id": null,
+ "worker_nonce": null,
+ "worker_handshake": 0,
+ "worker_pid": null,
+ "worker_created": null,
+ "worker_heartbeat_at": null,
+ "launch_nonce": null,
+ "launch_started_at": null,
+ "strategies": [
+  {
+   "id": 64,
+   "strategy_name": "long_cvd_rising_volume_p85_anchor",
+   "direction": "LONG",
+   "fitness_score": 0.0,
+   "profit_factor": 0.3411279053827065,
+   "win_rate": 21.951219512195124,
+   "max_drawdown_pct": -2.2612141484834525,
+   "total_trades": 41,
+   "net_profit": -22.44391280506011,
+   "ret_dd_ratio": null,
+   "stagnation_pct": null,
+   "stability": null,
+   "sharpe": -9.24641236381587,
+   "avg_duration_minutes": 136.82926829268294,
+   "payout_ratio": null,
+   "max_consecutive_losses": 7,
+   "passes_filters": 0,
+   "filter_failures": "[\"PF 0.34 < 1.0\", \"screening_financial_prefilter(approximate)\"]",
+   "created_at": "2026-11-20T11:05:20.650837+00:00",
+   "iteration_number": 2,
+   "yaml_path": "name: long_cvd_rising_volume_p85_anchor\ndirection: LONG\nrequired_conditions:\n- module: orderflow\n  indicator: cvd_direction_15m\n  operator: ==\n  value: RISING\n  description: 'CVD 15m en tendencia alcista: el flujo agresor neto acumula a favor de la continuacion, no es ruido de una\n    sola barra'\n- module: general\n  indicator: volume_15m_percentile\n  operator: '>='\n  value: 85\n  description: 'Volumen 15m en percentil >=85: expansion de participacion real sosteniendo el momentum, ancla selectiva que\n    evita operar drift de bajo volumen'\noptional_conditions:\n  min_required: 1\n  conditions:\n  - module: orderflow\n    indicator: delta_accum_24bars_5m\n    operator: '>'\n    value: 0\n    description: 'Delta acumulado de las ultimas 96 barras 5m positivo: sesgo neto del periodo acompana la continuacion'\n  - module: orderflow\n    indicator: cvd_percentile_1h\n    operator: '>='\n    value: 55\n    description: 'Nivel de CVD 1h en la mitad superior de su ciclo de reset: posicionamiento neto comprador en el horizonte\n      intradia'\n  - module: orderflow\n    indicator: delta_accum_24bars_4h\n    operator: '>'\n    value: 0\n    description: 'Delta acumulado 4h positivo: el sesgo macro no contradice la entrada intradia'\n  - module: general\n    indicator: trades_5m_increasing\n    operator: ==\n    value: RISING\n    description: 'Actividad de trades 5m en ascenso: flujo nuevo entrando para sostener la continuacion'\nexit_config:\n  stop_loss:\n    type: pct_from_entry\n    value: 0.4\n  tp1_rr: 2.5\n  tp1_close_pct: 100\n  trailing:\n    enabled: false\n  max_hold_seconds: 14400\n  context_invalidation: false\n  exit_on_exhaustion: false\nposition_size:\n  sizing_mode: fixed_usd\n  fixed_usd_amount: 250.0\n",
+   "backtest_duration_seconds": null,
+   "fitness_passed": 0,
+   "fitness_failures": "[\"PF 0.34 < 1.0\", \"screening_financial_prefilter(approximate)\"]",
+   "exit_breakdown": "{}",
+   "trade_distribution": "{}",
+   "equity_summary": "{}",
+   "llm_provider": "opencode_zen",
+   "llm_model": "deepseek-v4.1-flash",
+   "llm_reasoning": "The guard rejected: continuous directional + lax volume filter without selective causal anchor. Solution: add in required_conditions a selective anchor: OI change/trend, tap/breakout de nivel de precio, VWAP position, o volume_*_percentile >= 85.\n\nAvailable indicators in ALLOWED: no OI indicators (oi_trend not in list). No VWAP position indicators (price_above_vwap_session not in catalog). So the only available anchor is `volume_15m_percentile >= 85` (numeric percentile). Or `trades_15m_percentile >= 85`.\n\nSo build:\nrequired_conditions:\n1. orderflow: cvd_direction_15m == \"RISING\" (intraday filter, orderflow_momentum) — satisfies RA01 slot 1\n2. general: volume_15m_percentile >= 85 (volume_regime intraday filter — selective anchor) — satisfies RA01 slot 2 and anchor.\n\nNote memory says cvd_direction_5m and volume_15m_regime failed combos — avoid those; use cvd_direction_15m and volume_15m_percentile.\n\nBoth are filters → R01 fine. R02: different families. R03: both have horizons scalping/intraday → ok.\n\nOptional: delta_accum_24bars_5m > 0, cvd_percentile_1h >= 55, trades_5m_increasing == \"RISING\", delta_accum_24bars_4h > 0.\n\nFire-rate: volume_15m_percentile >= 85 → ~15% of bars; cvd_direction_15m RISING ~35%. Combined ~5-8% → maybe 3-6 trades/day. Good.\n\nExits: SL 0.4, tp1_rr 2.5, tp1_close_pct 100, trailing false, max_hold 14400, context_invalidation false, exit_on_exhaustion false. TP2 not required but range given 3.0-5.0 — optional field. Skip.\n\nAlso brief mentions VWAP; not available. Fine.\n\nName: long_cvd_rising_volume_percentile_anchor.",
+   "submission_source": "auto",
+   "result_class": "SCREENING",
+   "fitness_json": "{\"passed\": false, \"score\": 0.0, \"failures\": [\"PF 0.34 < 1.0\", \"screening_financial_prefilter(approximate)\"], \"fitness_score\": 0.0, \"passes_filters\": false, \"filter_failures\": [\"PF 0.34 < 1.0\", \"screening_financial_prefilter(approximate)\"], \"direction\": \"LONG\", \"profit_factor\": 0.3411279053827065, \"win_rate\": 21.951219512195124, \"max_drawdown_pct\": -2.2612141484834525, \"total_trades\": 41, \"net_profit\": -22.44391280506011, \"max_consecutive_losses\": 7, \"sharpe\": -9.24641236381587, \"avg_duration_minutes\": 136.82926829268294, \"screening_evidence\": {\"schema_version\": \"1.0\", \"result_class\": \"SCREENING\", \"semantic_valid\": true, \"indicators_supported\": true, \"eval_clean\": true, \"coverage_ppm\": 1000000, \"entry_signal_count\": 41, \"eligible\": false, \"activity_gate\": {\"verdict\": \"candidate\", \"failed_tier\": null, \"rule\": null, \"observed\": null, \"required\": null, \"window_days\": 12, \"low_sample\": false, \"coverage_unavailable\": false}, \"financial_prefilter\": {\"verdict\": \"rejected\", \"approximate\": true, \"failures\": [\"PF 0.34 < 1.0\"]}}}"
+  },
+  {
+   "id": 62,
+   "strategy_name": "long_cvd_rising_volume_expansion",
+   "direction": "LONG",
+   "fitness_score": null,
+   "profit_factor": null,
+   "win_rate": null,
+   "max_drawdown_pct": null,
+   "total_trades": null,
+   "net_profit": null,
+   "ret_dd_ratio": null,
+   "stagnation_pct": null,
+   "stability": null,
+   "sharpe": null,
+   "avg_duration_minutes": null,
+   "payout_ratio": null,
+   "max_consecutive_losses": null,
+   "passes_filters": 0,
+   "filter_failures": "[]",
+   "created_at": "2026-11-20T11:05:01.586008+00:00",
+   "iteration_number": 1,
+   "yaml_path": "name: long_cvd_rising_volume_expansion\ndirection: LONG\nrequired_conditions:\n- module: orderflow\n  indicator: cvd_direction_5m\n  operator: ==\n  value: RISING\n  description: 'Tendencia reciente del CVD en 5m al alza: el flujo agresor neto se esta acumulando a favor del movimiento'\n- module: general\n  indicator: volume_15m_regime\n  operator: ==\n  value: HIGH\n  description: 'Volumen 15m en percentil >=75: la continuacion alcista tiene participacion real, no es deriva de mercado muerto'\noptional_conditions:\n  min_required: 1\n  conditions:\n  - module: orderflow\n    indicator: cvd_direction_15m\n    operator: ==\n    value: RISING\n    description: 'CVD 15m tambien al alza: el sesgo comprador no es ruido de una sola barra rapida'\n  - module: orderflow\n    indicator: cvd_percentile_1h\n    operator: '>='\n    value: 55\n    description: 'Nivel de CVD 1h en la mitad superior de su ciclo de reset: posicionamiento neto comprador'\n  - module: orderflow\n    indicator: delta_accum_24bars_5m\n    operator: '>'\n    value: 0\n    description: 'Delta acumulado de las ultimas 96 barras 5m positivo: sesgo neto del periodo acompana'\n  - module: general\n    indicator: trades_5m_increasing\n    operator: ==\n    value: RISING\n    description: 'Actividad de trades 5m en ascenso: entrada de flujo nuevo sosteniendo la continuacion'\nexit_config:\n  stop_loss:\n    type: pct_from_entry\n    value: 0.4\n  tp1_rr: 2.5\n  tp1_close_pct: 100\n  trailing:\n    enabled: false\n  max_hold_seconds: 14400\n  context_invalidation: false\n  exit_on_exhaustion: false\n",
+   "backtest_duration_seconds": null,
+   "fitness_passed": 0,
+   "fitness_failures": "[]",
+   "exit_breakdown": "{}",
+   "trade_distribution": "{}",
+   "equity_summary": "{}",
+   "llm_provider": "opencode_zen",
+   "llm_model": "deepseek-v4.1-flash",
+   "llm_reasoning": "The brief: LONG intradía, continuación alcista cuando el delta acumulado confirma y el precio sostiene por encima del VWAP de sesión.\n\nBut VWAP indicators aren't in the allowed list (no price_above_vwap_session available in this run). Allowed modules: orderflow, general. General list has volume/trades indicators only — no VWAP. Orderflow has delta/cvd.\n\nArchetype momentum_continuation requires:\n- orderflow_momentum (scalping/intraday): e.g. cvd_direction_5m or cvd_percentile_5m or delta_accum_24bars_5m\n- volume_regime (scalping/intraday): volume_5m_regime or volume_15m_regime or volume_15m_increasing etc.\n\nRole constraints in required: must not be role=trigger or role=context.\n- cvd_direction_5m role=filter ✅\n- delta_accum_24bars_5m role=either ✅\n- volume_5m_regime role=filter ✅\n- volume_15m_regime role=filter ✅\n- volume_15m_increasing role=filter ✅\n- cvd_percentile_5m role=either ✅\n- cvd_percentile_1h role=either, horizon=intraday ✅\n\nR02: no 2+ with same (family, horizon). So if I use cvd_direction_5m (orderflow_momentum, scalping) and volume_5m_regime (volume_regime, scalping) — different families, fine.\n\nR03: at least one required with horizon scalping or intraday ✅.\n\nFire-rate concern: cvd_direction_5m == \"RISING\" alone is fairly common (~ maybe 30-40%). volume_5m_regime == \"HIGH\" is 20-25%. Combined maybe 8-12%. Hmm — cvd_direction_5m RISING plus volume_5m_regime HIGH... let's think. That could be reasonable but maybe still a lot. Let's aim for a mid-frequency combo.\n\nBetter thesis: use delta_accum_24bars_5m > 0 (8h net delta positive, confirms bias) + volume_5m_regime == \"HIGH\" (participation). But that combo was flagged: `delta_accum_24bars_5m > 0` + `volume_*_regime != \"DEAD\"` → 483 trades, PF 0.61. That's the anti-pattern. Escape noted: `delta_accum_24bars_5m > 0` + `oi_trend_1h == \"rising\"` — but oi_trend not available this run.\n\nHmm. So need a better structural anchor. Available families: orderflow_momentum, volume_regime, trade_activity.\n\nOptions for stronger selectivity:\n- Use cvd_percentile_15m >= 70 (family orderflow_momentum, horizon=scalping?? — note it says cvd_percentile_15m [family=orderflow_momentum, horizon=scalping, role=either]). Interesting, horizon=scalping but name 15m.\n- volume_15m_increasing == \"SURGE\" (filter, intraday) — rare-ish.\n\nGiven constraints, let's craft: required:\n1. cvd_direction_5m == \"RISING\" (orderflow_momentum, scalping, filter) — recent CVD uptrend = timing\n2. volume_15m_regime == \"HIGH\" (volume_regime, intraday, filter) — participation\n\nThat's 2 required, different families, different horizons (scalping + intraday). R02 fine. R03 fine.\n\nFire rate: cvd RISING ~40%, volume HIGH ~20% → ~10% of bars. Over 12 days of 5m bars = 3456 bars → ~350 triggers. Too many? Actually 10% of 3456 = 345 signals, but trades limited by one-at-a-time position; realistically ~30-60 trades over 12 days. That's fine (2-5/day).\n\nHmm, but volume_15m_regime HIGH ≥75 percentile → 25% of bars. cvd_direction RISING maybe 35%. Combined ~12%. Might be ~40 trades. OK.\n\nAlternatively add a third required with structural anchor: cvd_divergence_hidden_5m == \"BULLISH\"? That's rare. Or cvd_percentile_15m >= 60.\n\nLet me consider: required is 1-2 indicators per instructions. Keep 2.\n\nActually, consider making required slightly stronger: use cvd_direction_15m == \"RISING\" (intraday) + volume_5m_regime \"HIGH\"/\"EXPLOSIVE\"? Can't use == with list; would need optional. Let's do volume_15m_increasing == \"SURGE\"? Too rare combined.\n\nI'll go with:\nrequired:\n- cvd_direction_5m == \"RISING\" (timing, scalping)\n- volume_15m_regime != \"DEAD\"... no, that's too lax (85% of bars). Use == \"HIGH\"? Hmm, but \"HIGH\" is >=75 percentile which means only 25% of bars. Combined ~10-12%. Good.\n\nActually consider that with volume_15m_regime HIGH, we demand volume in top 25%. In a 12-day window (Jul 25 - Aug 5, 2026), fine.\n\nHmm — but should I worry that CVD direction RISING + high volume could be a chase entry? Add optional conditions with mins.\n\nOptional (min_required: 1):\n- orderflow cvd_direction_15m == \"RISING\" (intraday, filter) — confirmation on higher TF\n- orderflow delta_accum_24bars_5m > 0 (scalping, either) — net bias positive\n- general trades_5m_increasing in SURGE/RISING — use two conditions with == in optional (min_required handles)\n- orderflow cvd_divergence_hidden_5m == \"BULLISH\" — continuation divergence\n- general volume_5m_regime == \"EXPLOSIVE\"\n\nCareful with R02 — that only applies to required. Optional likely fine but keep diversity.\n\nNote: duplicate (family, horizon) in optional is fine presumably.\n\nLet's set optional min_required: 2 with 4 conditions? Instruction says 2-4 options with min_required 1 or 2. I'll use min_required: 1 with 4 conditions to keep fire rate.\n\nExits: EXIT POLICY: SL 0.3-1.5, tp1_rr 2.0-3.5, tp2 range given but tp1_close_pct 100 only. trailing permitido: breakeven. max_hold 7200-28800s. context_invalidation false explicit, exit_on_exhaustion false explicit.\n\nI'll set: SL 0.4, tp1_rr 2.5, tp1_close_pct 100, trailing enabled: false (breakeven is allowed but not required; safest to disable — actually \"Trailing permitido: breakeven\" means breakeven trailing allowed. System default says enabled false. I'll keep false), max_hold_seconds: 14400, context_invalidation: false, exit_on_exhaustion: false.\n\nShould I include tp2? tp1_close_pct is 100% so tp2 irrelevant. Skip tp2 to keep clean. Schema example doesn't include tp2.\n\nDescriptions needed for each condition.\n\nValue types: cvd_direction_5m value \"RISING\" as string. volume_15m_regime value \"HIGH\".\n\nWrite YAML.\n\nName: long_cvd_rising_volume_high\n\nLet me finalize.\n\nOne more check on the anti-pattern list: cvd_direction_5m alone is not in the anti-pattern table (cvd_change_5m > 0 is). Combining with volume regime HIGH satisfies \"escape\" pattern style: flow + volume filter. But the guidance also says need a structural anchor. Without OI/VWAP available, volume regime + 15m CVD direction is the best available.\n\nMaybe make required use cvd_percentile_15m >= 55 instead of cvd_direction_5m? That gives a normalized anchor. Hmm, cvd_percentile_15m has horizon=scalping role=either. That's a stronger anchor: CVD in upper half of its reset cycle range. Combine with cvd_direction_5m? Both orderflow_momentum/scalping → R02 violation (same family, same horizon). cvd_percentile_15m horizon scalping, cvd_direction_5m horizon scalping → same family+horizon → R02 violation. So pick one.\n\nI could use cvd_direction_5m (scalping) + volume_15m_regime (intraday) as required, and cvd_percentile_1h >= 50 (intraday, orderflow_momentum, either) as optional anchor.\n\nActually a numeric threshold like >= 60 on percentile is reasonable and not extreme. I'll add cvd_percentile_1h >= 55 as optional.\n\nFinal YAML.",
+   "submission_source": "auto",
+   "result_class": "LEGACY",
+   "fitness_json": "{\"passed\": false, \"score\": 0.0, \"failures\": [\"Combinaci\\u00f3n de indicador direccional continuo + filtro de volumen/actividad laxa sin ancla causal selectiva: suele sobre-operar y no generaliza. SOLUCI\\u00d3N \\u2014 agrega en required_conditions (NO en optional_conditions) al menos una ancla selectiva: OI change/trend, tap/breakout de nivel de precio, VWAP position, o volume_*_percentile >= 85. Una ancla en optional_conditions NO satisface este guard porque min_required puede no exigirla en cada trade.\"]}"
+  }
+ ],
+ "config": "trimmed_for_fixture"
+}

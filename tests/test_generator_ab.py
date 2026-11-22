@@ -1,0 +1,184 @@
+import importlib.util
+import json
+from pathlib import Path
+from urllib.error import HTTPError
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / 'tests/fixtures/generator_ab'
+spec = importlib.util.spec_from_file_location('generator_ab', ROOT / 'scripts/generator_ab.py')
+ab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ab)
+
+
+def fixture(name):
+    return json.loads((FIXTURES / name).read_text(encoding='utf-8'))
+
+
+def test_corpus_and_plan():
+    corpus, digest = ab.load_corpus()
+    assert digest == '71c4d98bf3abe446c3857d4c6620e8c0376cafff870f955b0d38c48982f3f49f'
+    assert len(corpus) == 12 and sum(x['direction'] == 'LONG' for x in corpus) == 6
+    assert len({x['archetype'] for x in corpus}) == 4
+    assert sum(x.get('contradictory', False) for x in corpus) == 1
+    assert sum('exit_constraints' in x for x in corpus) == 1
+    plan = ab.make_plan('exp1', corpus)
+    assert len(plan) == 48 and [p['arm'] for p in plan[:6]] == ['v1','v2','v2','v1','v2','v1']
+    assert len(ab.make_plan('exp2', corpus)) == 24
+
+
+def test_real_metrics():
+    rows, status, run = (fixture(x) for x in ('iterations_classic.json', 'status_classic.json', 'run_classic.json'))
+    m = ab.compute_metrics(rows, status, run)
+    assert m['iterations'] == 2
+    assert m['valid_final'] == 1 and m['first_pass_valid'] == 'unknown'
+    assert m['cribado_reached'] == 1 and m['cribado_pct'] == 50
+    assert m['candidates'] == 1
+    assert m['rejections'] == {'parse': 0, 'semantic': 0, 'exit_bounds': 0, 'fire_rate': 1, 'duplicate': 0, 'other': 0}
+    assert m['copied_exit_share'] == 1
+    assert m['cost_usd'] == pytest.approx(.0130653)
+    assert m['tokens'] == 33093
+    assert m['usd_per_candidate'] == pytest.approx(.0130653)
+
+
+def _pairs(n, base, treat, arms=('v1', 'v2'), experiment='exp1'):
+    return [{'brief_id': f'b{i}', arms[0]: base, arms[1]: treat, 'verdict': ab.compare_pair(experiment, base, treat)} for i in range(n)]
+
+
+def test_verdict_boundaries_on_paired_totals():
+    base = {'candidates': 10, 'diversity': 2, 'exit_bounds': 2, 'copied_exit_share': .5, 'cost_usd': 1}
+    ok = {'candidates': 9, 'diversity': 2, 'exit_bounds': 1, 'copied_exit_share': .4, 'cost_usd': 1.5}
+    assert ab.decide('exp1', _pairs(12, base, ok), ('v1', 'v2')) == 'pass'          # exactly -10 % candidates
+    assert ab.decide('exp1', _pairs(12, base, {**ok, 'candidates': 8.999}), ('v1', 'v2')) == 'fail'
+    assert ab.decide('exp1', _pairs(12, base, {**ok, 'exit_bounds': 2}), ('v1', 'v2')) == 'fail'   # must lower
+    # Ties per brief no longer force a fail: zero exit rejections in both arms of some briefs.
+    zero = {**base, 'exit_bounds': 0}
+    mixed = _pairs(6, base, ok) + _pairs(6, zero, {**ok, 'exit_bounds': 0})
+    assert ab.decide('exp1', mixed, ('v1', 'v2')) == 'pass'
+    arms2 = ('milestone', 'classic_v3')
+    m_ok = {**ok, 'candidates': 11, 'diversity': 3, 'cost_usd': 1.5}
+    assert ab.decide('exp2', _pairs(12, base, m_ok, arms2, 'exp2'), arms2) == 'pass'           # exactly 1.5x cost
+    assert ab.decide('exp2', _pairs(12, base, {**m_ok, 'cost_usd': 1.51}, arms2, 'exp2'), arms2) == 'fail'
+
+
+def test_unknown_evidence_excludes_briefs_and_needs_ten_usable():
+    base = {'candidates': 10, 'diversity': 2, 'exit_bounds': 2, 'copied_exit_share': .5, 'cost_usd': 1}
+    ok = {'candidates': 10, 'diversity': 2, 'exit_bounds': 1, 'copied_exit_share': .4, 'cost_usd': 1}
+    unknown = {**ok, 'copied_exit_share': 'unknown'}
+    assert ab.compare_pair('exp1', base, unknown) == 'inconclusive'
+    assert ab.decide('exp1', _pairs(10, base, ok) + _pairs(2, base, unknown), ('v1', 'v2')) == 'pass'
+    assert ab.decide('exp1', _pairs(9, base, ok) + _pairs(3, base, unknown), ('v1', 'v2')) == 'inconclusive'
+
+
+class FakeAPI:
+    def __init__(self, state='VALIDATED', interrupt=False, missing=False, ready=True):
+        self.state, self.interrupt, self.missing, self.ready = state, interrupt, missing, ready
+        self.launches = 0
+        self.polls = 0
+    def request(self, method, path, body=None):
+        if path.endswith('/preflight'):
+            return {'ready': self.ready, 'cache': {'ready': self.ready}, 'provider': {'configured': self.ready, 'model_available': self.ready}}
+        if method == 'POST':
+            self.launches += 1
+            self.bodies = getattr(self, 'bodies', []) + [body]
+            if getattr(self, 'post_error', None): raise HTTPError(path, self.post_error, 'boom', None, None)
+            if getattr(self, 'post_drop', False): raise ConnectionError('response lost')
+            return {'run_id': 'llm_acaffc755c6a'}
+        if '/api/generator/runs?' in path:
+            return [{'run_id': r['run_id']} for r in getattr(self, 'runs', [])]
+        if getattr(self, 'runs', None) and path.startswith('/api/generator/runs/'):
+            match = [r for r in self.runs if path.endswith(r['run_id'])]
+            if match and 'config_json' in match[0] and not path.endswith('/iterations'): return match[0]
+        if path.endswith('/status'):
+            self.polls += 1
+            if self.interrupt: raise ConnectionError('interrupted')
+            if self.missing: raise HTTPError(path, 404, 'missing', None, None)
+            return fixture('status_classic.json')
+        if '/milestones/' in path:
+            return {'run_id': 'llm_acaffc755c6a', 'state': self.state, 'shortlist': [], 'attempts': [], 'candidate': None, 'downstream_calls': 0}
+        if path.endswith('/iterations'): return fixture('iterations_classic.json')
+        return fixture('run_classic.json')
+
+
+def test_resume_launched_and_budget(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:2]
+    client = FakeAPI(interrupt=True)
+    with pytest.raises(ConnectionError): ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0)
+    events = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines()]
+    assert events[-1]['event'] == 'launched' and events[-1]['run_id'] == 'llm_acaffc755c6a' and events[-1]['launched_at']
+    client.interrupt = False
+    records = ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0)
+    assert client.launches == 1 and len(records) == 1
+    assert records[0]['metrics']['cost_usd'] == pytest.approx(.0130653)
+    ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0)
+    assert client.launches == 1
+
+
+def test_unknown_run_requires_explicit_retry(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI(interrupt=True)
+    with pytest.raises(ConnectionError): ab.execute(plan, api, tmp_path, poll_seconds=0)
+    api.interrupt, api.missing = False, True
+    ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['event'] == 'launch_failed'
+    api.missing = False
+    ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert api.launches == 1
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 2
+
+
+@pytest.mark.parametrize('state', ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'])
+def test_milestone_terminal_states(tmp_path, state):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp2', corpus)[:1]
+    api = FakeAPI(state=state)
+    records = ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert len(records) == 1 and api.polls == 1
+    assert records[0]['milestone_state'] == state
+
+
+def test_preflight_stops(tmp_path):
+    corpus, _ = ab.load_corpus()
+    api = FakeAPI(ready=False)
+    assert not ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert api.launches == 0
+
+
+def test_launch_http_error_is_launch_failed_and_label_is_unique(tmp_path):
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI(); api.post_error = 409
+    assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
+    last = json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])
+    assert last['event'] == 'launch_failed' and last['reason'] == 'http_409'
+    assert api.bodies[0]['run_config']['label'] == f"ab:{digest[:8]}:exp1:{plan[0]['brief_id']}:{plan[0]['arm']}:{plan[0]['rep']}"
+
+
+def test_ambiguous_launch_is_reconciled_by_label(tmp_path):
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI(); api.post_drop = True
+    with pytest.raises(ConnectionError): ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['event'] == 'launching'
+    api.post_drop = False
+    label = api.bodies[0]['run_config']['label']
+    api.runs = [{'run_id': 'llm_acaffc755c6a', 'config_json': json.dumps({'label': label})}]
+    records = ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert api.launches == 1 and len(records) == 1 and records[0]['run_id'] == 'llm_acaffc755c6a'
+
+
+def test_ambiguous_launch_not_created_needs_retry_flag(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI(); api.post_drop = True
+    with pytest.raises(ConnectionError): ab.execute(plan, api, tmp_path, poll_seconds=0)
+    api.post_drop = False
+    assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert api.launches == 1
+    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['reason'] == 'not_created'
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 2
