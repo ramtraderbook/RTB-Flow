@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
@@ -742,6 +743,7 @@ class StagePanel:
     linked_to_transition: bool
     details: Optional[Mapping[str, Any]]
     integrity_checked: bool
+    mc_stress: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -947,6 +949,23 @@ def build_candidate_status_report(
                         f"reporte nunca renderiza un panel inconsistente"
                     )
 
+        mc_stress = None
+        if gate_id == "sensitivity" and stored_verdict != Verdict.ENGINE_ERROR.value and (row["artifact_path"] or row["artifact_sha256"]):
+            data = _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+            try:
+                payload = json.loads(data)
+                if not isinstance(payload, Mapping):
+                    raise ValueError("not an object")
+                assert_content_bound(artifact_path=row["artifact_path"], stored_hash=payload.get("strategy_yaml_sha256"), expected_yaml_sha256=candidate_row["yaml_sha256"])
+                montecarlo = payload.get("montecarlo")
+                stress = montecarlo.get("stress_paths") if isinstance(montecarlo, Mapping) else None
+                if isinstance(stress, Mapping):
+                    # Only known numeric fields cross the general report boundary.
+                    keys = ("n_sims", "risk_of_ruin", "drawdown_p50", "drawdown_p80", "drawdown_p90", "drawdown_p95", "final_profit_p10", "final_profit_p50", "final_profit_p90")
+                    mc_stress = {key: stress[key] for key in keys if isinstance(stress.get(key), (int, float)) and not isinstance(stress[key], bool) and math.isfinite(stress[key])}
+            except (ValueError, UnicodeError, ContentMismatchError) as exc:
+                raise ReportIntegrityError("invalid sensitivity artifact or candidate binding") from exc
+
         stages.append(
             StagePanel(
                 gate_id=gate_id,
@@ -959,6 +978,7 @@ def build_candidate_status_report(
                 linked_to_transition=row["id"] in linked_gate_result_ids,
                 details=details,
                 integrity_checked=integrity_checked,
+                mc_stress=mc_stress,
             )
         )
 

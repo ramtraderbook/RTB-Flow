@@ -22,6 +22,10 @@ Manage an existing database with `python scripts/run_campaign.py funnel open --d
 
 WFO reports the share of positive OOS fold profit from the largest profitable fold as a diagnostic, without changing its verdict. `run --wfo-max-fold-profit-share` optionally gates this share (range `(0,1]`): above the declared limit fails, missing share is inconclusive. RTB-MT5 references 0.65; no threshold is applied by default. WFO inputs are Replay, never Cribado PnL.
 
+## Diagnósticos de sensibilidad en el informe
+
+El informe muestra DSR, umbral, PBO diagnóstico y ensayos registrados, más Monte Carlo estrés leído del artefacto de sensibilidad verificado por hash y ligado al YAML. Los parámetros de estrés no se guardan en el artefacto actual y se muestran como no disponibles; OAT es una herramienta offline sin vínculo con candidatos de campaña. Ninguno de estos diagnósticos concede aprobación ni cambia el veredicto.
+
 ## Search cost and DSR
 
 Committed Cribado and Replay PASS, FAIL and INCONCLUSIVE gate evidence is the source of truth for search cost; ENGINE_ERROR, smoke and OOS are excluded. The count spans all campaigns in the database with the same symbol and overlapping campaign IS windows. All eligible attempts in each such campaign count, even when an individual attempt's evaluated window does not overlap the target campaign's IS window. This accounts for reuse of the same market data across campaigns. Execution projections use the same calculation.

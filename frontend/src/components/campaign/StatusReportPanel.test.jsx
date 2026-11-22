@@ -29,6 +29,26 @@ function report(overrides = {}) {
 }
 
 describe('StatusReportPanel', () => {
+  it('shows sensitivity diagnostics and verified stress without inventing OAT', () => {
+    const s = stage({ gate_id: 'sensitivity', details: { criteria: {
+      dsr: { value: 0.72, bound: 0.6, status: 'PASS' }, pbo: { value: 0.2, status: 'DIAGNOSTIC' },
+    }, n_trials: 1234 }, mc_stress: { n_sims: 1234, risk_of_ruin: 0.1,
+      drawdown_p50: 1, drawdown_p80: 2, drawdown_p90: 3, drawdown_p95: 4,
+      final_profit_p10: -10, final_profit_p50: 1234.56, final_profit_p90: 30 } })
+    render(<StatusReportPanel state={{ data: report({ stages: [s] }), loading: false, error: null }} />)
+    const card = within(screen.getByTestId('stage-sensitivity'))
+    expect(card.getByText(/1\.234,56/)).toBeInTheDocument()
+    expect(card.getByText(/Probabilidad de ruina: 10,00%/)).toBeInTheDocument()
+    expect(card.getByText(/DSR: 0,72/)).toBeInTheDocument()
+    expect(card.getByText(/OAT: no disponible/)).toBeInTheDocument()
+    expect(card.getByText(/parámetros.*no disponible/i)).toBeInTheDocument()
+  })
+
+  it('shows absent stress without inventing values', () => {
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', present: false })] }), loading: false, error: null }} />)
+    expect(screen.getByText(/Monte Carlo.*no disponible/i)).toBeInTheDocument()
+    expect(screen.getByText(/OAT: no disponible/)).toBeInTheDocument()
+  })
   it('renders a loading state', () => {
     render(<StatusReportPanel state={{ data: null, loading: true, error: null }} />)
     expect(screen.getByText(/Cargando reporte/)).toBeInTheDocument()

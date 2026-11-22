@@ -20,6 +20,7 @@ import { gateLabel } from './gateLabels'
 import { integrityCheckedExplanation } from './integrityChecked'
 import { redactReservedWindowKeys } from './reservedWindowGuard'
 import { formatTimestamp } from '../../utils/formatNumber'
+import { formatNumber } from '../../utils/format'
 import {
   BORDER,
   TEXT_PRIMARY,
@@ -168,6 +169,28 @@ function GuardedArtifactPath({ path }: { path: string }) {
   )
 }
 
+function SensitivitySummary({ stage }: { stage: StagePanel }) {
+  const details = stage.present ? stage.details : null
+  const criteria = details?.criteria as Record<string, Record<string, unknown>> | undefined
+  const dsr = criteria?.dsr
+  const pbo = criteria?.pbo
+  const stress = stage.present ? stage.mc_stress : null
+  const number = (v: unknown, decimals = 2) => typeof v === 'number' && Number.isFinite(v) ? formatNumber(v, decimals) : 'no disponible'
+  const percent = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? `${formatNumber(v * 100)}%` : 'no disponible'
+  return <div style={{ color: TEXT_SECONDARY, fontSize: 11, fontFamily: MONO, lineHeight: 1.6 }}>
+    <div>DSR: {number(dsr?.value)} · Umbral: {number(dsr?.bound)} · PBO (diagnóstico): {number(pbo?.value)} · Ensayos: {number(details?.n_trials, 0)}</div>
+    {stress ? <>
+      <div>Monte Carlo estrés · Simulaciones: {number(stress.n_sims, 0)}</div>
+      <div>Probabilidad de ruina: {percent(stress.risk_of_ruin)}</div>
+      <div>Drawdown P50 / P80 / P90 / P95: {number(stress.drawdown_p50)} / {number(stress.drawdown_p80)} / {number(stress.drawdown_p90)} / {number(stress.drawdown_p95)}</div>
+      <div>PnL final P10 / P50 / P90: {number(stress.final_profit_p10)} / {number(stress.final_profit_p50)} / {number(stress.final_profit_p90)}</div>
+      <div>Parámetros de estrés: no disponible en el artefacto.</div>
+    </> : <div>Monte Carlo estrés: no disponible</div>}
+    <div>OAT: no disponible — herramienta offline no vinculada a candidatos de campaña.</div>
+    <div>Diagnósticos de solo lectura; no constituyen aprobación.</div>
+  </div>
+}
+
 function StageCard({ stage, currentState }: { stage: StagePanel; currentState: string }) {
   // `present` and `verdict` are independent fields in the API shape —
   // `present: true, verdict: null` is a valid combination. `verdictChrome`
@@ -213,6 +236,7 @@ function StageCard({ stage, currentState }: { stage: StagePanel; currentState: s
       </div>
 
       {stage.present && <div style={styles.integrityExplanation}>{explanation}</div>}
+      {stage.gate_id === 'sensitivity' && <SensitivitySummary stage={stage} />}
 
       {stage.present && (
         <>

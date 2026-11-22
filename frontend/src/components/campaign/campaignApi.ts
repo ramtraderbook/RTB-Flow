@@ -90,6 +90,7 @@ export interface StagePanel {
   linked_to_transition: boolean
   details: Record<string, unknown> | null
   integrity_checked: boolean
+  mc_stress?: Record<string, number> | null
 }
 
 export interface CandidateStatusReport {

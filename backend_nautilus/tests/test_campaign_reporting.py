@@ -1281,6 +1281,20 @@ def test_reporting_refuses_testnet_policy_or_snapshot_drift(tmp_path, mutation):
         build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
 
 
+def test_sensitivity_stress_read_from_verified_artifact(tmp_path):
+    db, store = _seed_reporting_candidate(tmp_path)
+    stress = {'n_sims': 1234, 'risk_of_ruin': 0.1, 'drawdown_p95': 23.4}
+    ref = _json_ref(tmp_path / 'robustness.json', {'strategy_yaml_sha256': 'h', 'montecarlo': {'stress_paths': stress}})
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='sensitivity', verdict='PASS',
+                        details={'criteria': {'dsr': {'status': 'PASS'}}}, artifact_path=ref['path'], artifact_sha256=ref['sha256'])
+    report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    panel = next(s for s in report.stages if s.gate_id == 'sensitivity')
+    assert panel.mc_stress == stress
+    (tmp_path / 'robustness.json').write_text('{}', encoding='utf-8')
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+
+
 def _seed_reporting_candidate(tmp_path):
     db_path, store = _make_store(tmp_path)
     _seed_campaign(db_path, "camp1")
