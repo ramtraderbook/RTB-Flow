@@ -10,6 +10,14 @@ def _effective_object(strategy: dict, nested: dict, top_key: str, nested_key: st
     return (top, top_key) if top else (nested.get(nested_key), f"exit_config.{nested_key}")
 
 
+def _loader_exit_number(ec: dict, key: str):
+    """Mirror loader defaults, casts and bounds for the two exit-config fields."""
+    value = ec.get(key)
+    if key == 'tp1_close_pct':
+        return max(0.0, min(100.0, 50.0 if value is None else float(value)))
+    return max(0, 0 if value is None else int(value))
+
+
 def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None) -> list[str]:
     """Reject unverifiable or out-of-band generated values; never rewrite them."""
     constraints = exit_constraints or {}
@@ -19,12 +27,10 @@ def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None
     failures: list[str] = []
 
     def check(code: str, field: str, value, band, unit: str = "") -> None:
-        try:
-            number = float(value) if not isinstance(value, bool) else float("nan")
-            valid = math.isfinite(number) and band[0] <= number <= band[1]
-        except (TypeError, ValueError, IndexError, OverflowError):
-            valid = False
-        if not valid:
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            failures.append(f"{code}: {field}={value!r}; tipo no numérico; rango del operador {band} {unit}".rstrip())
+            return
+        if not band[0] <= value <= band[1]:
             failures.append(f"{code}: {field}={value!r} fuera del rango del operador {band} {unit}".rstrip())
 
     if "sl_range" in constraints:
@@ -50,13 +56,17 @@ def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None
                 continue
             value = value.get("value", default)
             field += ".value"
-        if value is not None:
+        if value is not None or field.startswith(top + '.'):
             check(code, field, value, constraints[band_key], "(RR)")
 
     for key, band_key, code in (("tp1_close_pct", "tp1_close_range", "EXIT_RANGE_TP1_CLOSE"),
                                 ("max_hold_seconds", "max_hold_range", "EXIT_RANGE_MAX_HOLD")):
-        if band_key in constraints and ec.get(key) is not None:
-            check(code, f"exit_config.{key}", ec[key], constraints[band_key])
+        if band_key in constraints:
+            try:
+                value = _loader_exit_number(ec, key)
+            except (TypeError, ValueError, OverflowError):
+                value = ec.get(key)
+            check(code, f"exit_config.{key}", value, constraints[band_key])
 
     if "trailing_types" in constraints:
         trailing = ec.get("trailing") or {}
@@ -64,7 +74,7 @@ def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None
             trailing = {}
         flat = ec.get("trailing_type")
         enabled = trailing.get("enabled", flat is not None)
-        kind = trailing.get("type", flat if flat is not None else "structure")
-        if enabled and kind not in (None, "none") and kind not in constraints["trailing_types"]:
+        kind = trailing.get("type", flat)
+        if enabled and kind != "none" and kind not in constraints["trailing_types"]:
             failures.append(f"EXIT_RANGE_TRAILING: exit_config.trailing_type={kind!r} fuera de los tipos permitidos {constraints['trailing_types']}")
     return failures

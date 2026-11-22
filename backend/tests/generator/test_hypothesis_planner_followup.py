@@ -82,7 +82,7 @@ async def test_exploration_only_after_yaml_reaches_evaluation(tmp_path):
         observed.append(list(args[3]))
         return planned
     planner.plan_brief.side_effect = plan
-    strategy = {'name': 's', 'direction': 'LONG', 'required_conditions': [{'module': 'general', 'indicator': 'delta', 'operator': '>', 'value': 1}], 'exit_config': {'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
+    strategy = {'name': 's', 'direction': 'LONG', 'required_conditions': [{'module': 'general', 'indicator': 'delta', 'operator': '>', 'value': 1}], 'exit_config': {'tp1_close_pct': 100, 'max_hold_seconds': 14400, 'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
     response = SimpleNamespace(content=yaml.safe_dump(strategy), reasoning='', latency_ms=1, finish_reason='', usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=0))
     provider.generate.side_effect = [LLMTimeoutError('timeout'), response]
     storage.find_cross_run_match = AsyncMock(return_value=None)

@@ -49,7 +49,7 @@ _AFTER_SEMANTIC = ('pass', 'fail_fitness', 'fail_backtest', 'duplicate', 'skippe
 # indicadores de Cribado, crítico). hypothesis_direction_mismatch se emite antes y
 # después del validador, así que no implica éxito semántico. config y archetype
 # rechazan antes de éxito semántico y no pertenecen a este conjunto.
-_AFTER_SEMANTIC_LAYERS = ('fire_rate', 'cribado_gate', 'critic')
+_AFTER_SEMANTIC_LAYERS = ('fire_rate', 'cribado_gate', 'critic', 'exit_bounds')
 _TERMINAL = _AFTER_SEMANTIC + ('fail_parse', 'fail_validate', 'fail_provider')
 
 

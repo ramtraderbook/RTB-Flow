@@ -1022,8 +1022,9 @@ class GeneratorStorage:
                     run_id, iteration, strategy_name, yaml_content, raw_yaml,
                     passes_filters, created_at, outcome,
                     rejection_layer, rejection_details, accepted,
-                    cost_usd, latency_ms, tokens_in, tokens_out, llm_audit_json
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    cost_usd, latency_ms, tokens_in, tokens_out, llm_audit_json, filter_failures
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?,
+                          (SELECT filter_failures FROM llm_iterations WHERE run_id = ? AND iteration = ?))
                 """,
                 (
                     run_id,
@@ -1040,6 +1041,8 @@ class GeneratorStorage:
                     tokens_in,
                     tokens_out,
                     audit_blob or "",
+                    run_id,
+                    iteration_number,
                 ),
             )
             await conn.commit()

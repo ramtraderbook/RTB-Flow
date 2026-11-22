@@ -88,6 +88,16 @@ def test_milestone_refuses_classic_feature():
                                          'generator_features': {'system_prompt_v2_v1': True}})
 
 
+def test_feedback_v2_uses_operator_tp_range_and_off_preserves_old_text():
+    metrics = {'total_trades': 20, 'by_exit_reason': {'stop_loss': {'count': 8}, 'take_profit_1': {'count': 1, 'win_rate': 100}}}
+    on = builder(True, exit_constraints={'tp1_range': [1, 1.5]})._format_metrics(metrics)
+    assert 'por debajo de 2.0' not in on and 'El edge existe' not in on
+    assert '1.5' in on
+    off = builder(False)._format_metrics(metrics)
+    assert 'NO bajes `tp1_rr` por debajo de 2.0: acercar TP1 suele destruir el edge neto después de fees.' in off
+    assert 'El edge existe — los triggers son selectivos pero el SL los mata antes. NO bajes `tp1_rr` por debajo de 2.0;' in off
+
+
 def test_feature_mapping_and_serialization():
     f = GeneratorFeatures.from_mapping({'system_prompt_v2_v1': True})
     assert asdict(f)['system_prompt_v2_v1'] is True

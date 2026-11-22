@@ -4,6 +4,12 @@ import pytest
 from backend.generator.quality_report import build_quality_report, render_quality_markdown
 
 
+def test_exit_bounds_counts_as_semantic_success():
+    report = build_quality_report({}, [{'outcome': 'fail_validate', 'rejection_layer': 'exit_bounds'}], [])
+    assert report['funnel']['parsed'] == 1
+    assert report['funnel']['semantic_ok'] == 1
+
+
 def test_config_rejection_is_parsed_but_not_semantically_validated():
     rows = [{'outcome': 'fail_validate', 'rejection_layer': layer}
             for layer in ('config', 'archetype', 'fire_rate')]

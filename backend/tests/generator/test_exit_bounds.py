@@ -61,6 +61,72 @@ def test_failures_identify_value_and_band(field, value, code):
     assert "permit" in failure or "rango" in failure
 
 
+@pytest.mark.parametrize('value', [None, 'omitted'])
+def test_loader_defaults_are_checked_without_mutation(value):
+    data = strategy()
+    for key in ('tp1_close_pct', 'max_hold_seconds'):
+        if value == 'omitted':
+            data['exit_config'].pop(key)
+        else:
+            data['exit_config'][key] = value
+    original = copy.deepcopy(data)
+    errors = validate_generated_exit_bounds(data, default_llm_exit_constraints())
+    assert {e.split(':')[0] for e in errors} == {'EXIT_RANGE_TP1_CLOSE', 'EXIT_RANGE_MAX_HOLD'}
+    assert data == original
+
+
+def test_loader_integer_cast_is_checked():
+    data = strategy()
+    data['exit_config']['max_hold_seconds'] = 7200.9
+    assert validate_generated_exit_bounds(data, {'max_hold_range': [7200.5, 8000]})[0].startswith('EXIT_RANGE_MAX_HOLD:')
+
+
+@pytest.mark.parametrize('field,value,code', [('sl', '0.4', 'EXIT_RANGE_SL'), ('sl', True, 'EXIT_RANGE_SL'), ('tp1', '2.5', 'EXIT_RANGE_TP1'), ('tp1', None, 'EXIT_RANGE_TP1'), ('tp2', False, 'EXIT_RANGE_TP2')])
+def test_non_numeric_exit_values_rejected(field, value, code):
+    data = strategy()
+    if field == 'sl':
+        data['exit_config']['stop_loss']['value'] = value
+    else:
+        data['take_profit' if field == 'tp1' else 'take_profit_2'] = {'type': 'rr_ratio', 'value': value}
+    assert any(e.startswith(code + ':') and 'tipo no numérico' in e for e in validate_generated_exit_bounds(data, default_llm_exit_constraints()))
+
+
+@pytest.mark.parametrize('trailing', [{'enabled': True}, {'enabled': True, 'type': None}])
+def test_enabled_trailing_requires_type(trailing):
+    data = strategy()
+    data['exit_config']['trailing'] = trailing
+    assert any(e.startswith('EXIT_RANGE_TRAILING:') for e in validate_generated_exit_bounds(data, {'trailing_types': ['breakeven']}))
+
+
+@pytest.mark.asyncio
+async def test_exit_rejection_persists_both_columns(tmp_path):
+    import json
+    from backend.generator.storage import GeneratorStorage
+    from backend.storage.database import Database
+    db = Database(str(tmp_path / 'bounds.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        iterator, provider, _, _ = setup_iterator(False, 'off', PlannerResult())
+        iterator._storage = storage
+        await storage.save_llm_run(iterator._run)
+        data = strategy()
+        data['exit_config']['tp1_rr'] = 9
+        provider.generate.return_value = SimpleNamespace(content=yaml.safe_dump(data), reasoning='', latency_ms=1, finish_reason='', usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=0))
+        iterator._validate_strategy = MagicMock(return_value=[])
+        iterator._run_semantic_validation_with_retry = AsyncMock(side_effect=lambda **kw: (kw['yaml_dict'], kw['result'], False))
+        with patch('backend.signals.strategy_validator.autocorrect_modules_from_catalog', return_value=([], [])):
+            result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
+        for table in ('llm_iterations', 'generator_strategies'):
+            async with db._conn.execute(f'SELECT filter_failures FROM {table} WHERE run_id = ?', (iterator._run.run_id,)) as cursor:
+                row = await cursor.fetchone()
+            assert row and json.loads(row[0]) == result.filter_failures
+        assert any(e.startswith('EXIT_RANGE_TP1:') for e in result.filter_failures)
+    finally:
+        await db.close()
+
+
 def test_missing_band_keys_skip_and_disabled_trailing_passes():
     data = strategy()
     data["exit_config"]["stop_loss"] = {"type": "atr_multiple", "value": 2}

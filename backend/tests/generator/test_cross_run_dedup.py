@@ -64,7 +64,7 @@ async def test_loop_cross_run_behavior(tmp_path, kind):
                            catalog_snapshot={'allowed_catalog': {'general': []}})
         await storage.save_llm_run(cfg)
         proposed = {'name': 'alpha', 'direction': 'LONG', 'required_conditions': [],
-                    'exit_config': {'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
+                    'exit_config': {'tp1_close_pct': 100, 'max_hold_seconds': 14400, 'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
         evaluated = _apply_position_size_override(proposed, cfg)
         prior = dict(evaluated)
         if kind == 'same_thesis':
@@ -135,7 +135,7 @@ async def test_second_run_with_identical_proposal_skips_backtest(tmp_path):
         storage = GeneratorStorage(db)
         await storage.initialize()
         proposed = {'name': 'alpha', 'direction': 'LONG', 'required_conditions': [],
-                    'exit_config': {'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
+                    'exit_config': {'tp1_close_pct': 100, 'max_hold_seconds': 14400, 'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
         calls = []
 
         async def run_once(run_id):

@@ -13,7 +13,7 @@ from backend.tests.generator.test_hypothesis_planner_iterator import card, setup
 
 
 def response(direction='LONG', indicator='delta'):
-    strategy = {'name': 's', 'direction': direction, 'required_conditions': [{'module': 'general', 'indicator': indicator, 'operator': '>', 'value': 1}], 'exit_config': {'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
+    strategy = {'name': 's', 'direction': direction, 'required_conditions': [{'module': 'general', 'indicator': indicator, 'operator': '>', 'value': 1}], 'exit_config': {'tp1_close_pct': 100, 'max_hold_seconds': 14400, 'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
     return SimpleNamespace(content=yaml.safe_dump(strategy), reasoning='', latency_ms=1, finish_reason='', usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=0))
 
 

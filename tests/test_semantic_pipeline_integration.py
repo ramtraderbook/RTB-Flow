@@ -56,6 +56,7 @@ exit_config:
     value: 0.5
   take_profit:
     tp1_pct: 0.8
+  tp1_close_pct: 100
   context_invalidation: false
   max_hold_seconds: 7200
 """

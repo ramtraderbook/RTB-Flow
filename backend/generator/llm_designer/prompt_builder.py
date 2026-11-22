@@ -1533,8 +1533,10 @@ class PromptBuilder:
                     f"(ratio {sl_count/max(tp_count,1):.1f}×). "
                     "El SL se gatilla mucho antes que el TP — está demasiado ajustado para "
                     "la volatilidad del trigger TF. Acciones: SUBIR `stop_loss.value` (ej: 0.4→0.7%) "
-                    "o cambiar a triggers con momentum más limpio. NO bajes `tp1_rr` por debajo "
-                    "de 2.0: acercar TP1 suele destruir el edge neto después de fees."
+                    "o cambiar a triggers con momentum más limpio. "
+                    + (f"Respetá el rango `tp1_range` del operador: {(self._run.exit_constraints or {}).get('tp1_range')}."
+                       if getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'system_prompt_v2_v1', False) else
+                       "NO bajes `tp1_rr` por debajo de 2.0: acercar TP1 suele destruir el edge neto después de fees.")
                 )
             elif sl_count >= 5 and tp_count == 0:
                 diagnostics.append(
@@ -1566,10 +1568,12 @@ class PromptBuilder:
                     diagnostics.append(
                         f"💡 **TP1 confiable pero raro**: {tp1_count} TP1 hits con WR {tp1_wr:.0f}%, "
                         f"pero solo {tp_count}/{total_trades} ({tp_count/total_trades*100:.0f}%) "
-                        "trades llegan a TP. El edge existe — los triggers son selectivos pero el "
-                        "SL los mata antes. NO bajes `tp1_rr` por debajo de 2.0; primero ajusta "
-                        "la tesis de entrada, usa triggers con más momentum direccional o amplía "
-                        "`max_hold_seconds` si el setup necesita más desarrollo."
+                        "trades llegan a TP. "
+                        + (f"Revisá la tesis de entrada y el rango `tp1_range` del operador: {(self._run.exit_constraints or {}).get('tp1_range')}."
+                           if getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'system_prompt_v2_v1', False) else
+                           "El edge existe — los triggers son selectivos pero el SL los mata antes. "
+                           "NO bajes `tp1_rr` por debajo de 2.0; primero ajusta la tesis de entrada, "
+                           "usa triggers con más momentum direccional o amplía `max_hold_seconds` si el setup necesita más desarrollo.")
                     )
 
             for d in diagnostics:

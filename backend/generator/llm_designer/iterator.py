@@ -3472,6 +3472,7 @@ class StrategyIterator:
                 "passed": result.passed,
                 "score": result.fitness_score,
                 "failures": result.filter_failures,
+                "filter_failures": result.filter_failures,
             }
             if fitness_result is not None:
                 if hasattr(fitness_result, "to_dict"):
