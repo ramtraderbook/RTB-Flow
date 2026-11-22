@@ -75,6 +75,11 @@ def validate_generated_exit_bounds(strategy: dict, exit_constraints: dict | None
                 value = _loader_exit_number(ec, key)
             except (TypeError, ValueError, OverflowError):
                 value = ec.get(key)
+            if (key == "tp1_close_pct" and isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value) and not 0 < value <= 100):
+                # Canonical validation rejects close percentages outside (0, 100] whatever the band.
+                failures.append(f"{code}: exit_config.{key}={value!r} fuera del rango válido (0, 100]")
+                continue
             check(code, f"exit_config.{key}", value, constraints[band_key])
 
     if "trailing_types" in constraints:

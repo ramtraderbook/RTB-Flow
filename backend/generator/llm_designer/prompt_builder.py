@@ -1425,6 +1425,10 @@ class PromptBuilder:
 
     def _format_sl_range(self) -> str:
         ec = self._run.exit_constraints
+        if ("sl_range" not in (ec or {})
+                and getattr(getattr(getattr(self, '_cfg', None), 'features', None), 'system_prompt_v2_v1', False)):
+            # v2 never invents a band the operator did not set.
+            return "los valores que justifique tu tesis (el operador no fijó `sl_range`)"
         sl_range = ec.get("sl_range", [0.3, 0.8])
         if isinstance(sl_range, (list, tuple)) and len(sl_range) >= 2:
             return f"{sl_range[0]}% y {sl_range[1]}%"

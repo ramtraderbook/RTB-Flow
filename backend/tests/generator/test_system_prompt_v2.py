@@ -126,3 +126,10 @@ def test_off_sl_and_timeout_feedback_unchanged():
     assert "(ej: 0.4→0.7%)" in feedback
     timeouts = prompt._format_metrics({"total_trades": 10, "by_exit_reason": {"max_hold_time": {"count": 8}}})
     assert "probar 2×: 7200→14400" in timeouts
+
+
+def test_v2_first_request_does_not_invent_an_sl_band():
+    on = builder(True, exit_constraints={"max_hold_range": [7200, 9000]})
+    assert "0.3% y 0.8%" not in on._format_sl_range()
+    off = builder(False, exit_constraints={"max_hold_range": [7200, 9000]})
+    assert off._format_sl_range() == "0.3% y 0.8%"

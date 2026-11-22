@@ -271,3 +271,11 @@ def test_implicit_structure_trailing_respects_operator_types():
     data["exit_config"]["trailing"] = {"enabled": True}
     assert not validate_generated_exit_bounds(data, {"trailing_types": ["structure"]})
     assert any(e.startswith("EXIT_RANGE_TRAILING:") for e in validate_generated_exit_bounds(data, {"trailing_types": ["breakeven"]}))
+
+
+@pytest.mark.parametrize("close_pct, band", [(0, [0, 100]), (101, [100, 110])])
+def test_operator_band_cannot_admit_invalid_tp1_close(close_pct, band):
+    data = strategy()
+    data["exit_config"]["tp1_close_pct"] = close_pct
+    errors = validate_generated_exit_bounds(data, {"tp1_close_range": band})
+    assert any(e.startswith("EXIT_RANGE_TP1_CLOSE:") for e in errors)
