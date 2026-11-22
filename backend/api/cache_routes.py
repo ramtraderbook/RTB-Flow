@@ -208,7 +208,7 @@ def _classify_nautilus_cache(cache_dir: Path, symbol: str):
     (``cache_dir`` roto/no accesible durante el glob) — el caller decide cómo
     degradar la respuesta.
     """
-    from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
+    from backend_nautilus.backtest.cache import accepted_code_hashes, resolve_nautilus_cache_context
 
     context = resolve_nautilus_cache_context(
         symbol=symbol,
@@ -231,13 +231,13 @@ def _classify_nautilus_cache(cache_dir: Path, symbol: str):
             if f_symbol != context.symbol:
                 continue  # otro symbol — no aplica a este contexto
             if (
-                code_hash == context.code_hash
+                code_hash in accepted_code_hashes(context.code_hash)
                 and actor_plan_hash == context.actor_plan_hash
                 and mode == context.execution_mode
                 and engine_order_hash == context.engine_order_hash
             ):
                 valid.add(date)
-            elif code_hash != context.code_hash:
+            elif code_hash not in accepted_code_hashes(context.code_hash):
                 stale.add(date)
             # else: code_hash matchea pero otro componente difiere → contexto
             # de build distinto, NO "código viejo" — no cuenta como stale.

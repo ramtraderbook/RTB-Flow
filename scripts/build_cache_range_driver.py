@@ -65,6 +65,7 @@ if hasattr(sys.stderr, "reconfigure"):
 # ── imports (after path setup) ────────────────────────────────────────────────
 
 from backend_nautilus.backtest.cache import (  # noqa: E402
+    accepted_code_hashes,
     check_nautilus_cache_coverage,
     resolve_nautilus_cache_context,
 )
@@ -362,7 +363,7 @@ def _marker_is_valid(
     if marker is None:
         return False
     hashes_match = (
-        marker.get("code_hash") == context.code_hash
+        marker.get("code_hash") in accepted_code_hashes(context.code_hash)
         and marker.get("actor_plan_hash") == context.actor_plan_hash
         and marker.get("engine_order_hash") == context.engine_order_hash
     )

@@ -33,6 +33,7 @@ def _cache(start, end):
         # Reuse the canonical reader's validation and stale/corrupt handling;
         # never expose its constructor or write methods on this view.
         _path_for = CacheStorage._path_for
+        _read_path_for = CacheStorage._read_path_for
         _candidate_paths_for_date = CacheStorage._candidate_paths_for_date
         _read_raw = CacheStorage._read_raw
         _raw_key = CacheStorage._raw_key

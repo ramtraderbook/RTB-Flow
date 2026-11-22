@@ -21,6 +21,7 @@ from backend_nautilus.backtest.cache import (
     RegistrySnapshot,
     _compute_hash_for_backend_nautilus,
     _engine_order_hash,
+    accepted_code_hashes,
     actor_plan_with_imbalance_warmup,
     day_cached_with_matching_warmup,
     is_dead_day,
@@ -92,7 +93,11 @@ class NautilusCacheStorage:
         return self._storage.exists(self._key_for(date))
 
     def save(self, day: NautilusDayCache) -> None:
-        key = self._key_for(day.date, code_hash=day.code_hash or None)
+        current_hash = _code_hash()
+        code_hash = day.code_hash or current_hash
+        if code_hash in accepted_code_hashes(current_hash):
+            code_hash = current_hash
+        key = self._key_for(day.date, code_hash=code_hash)
         snapshots = [
             RegistrySnapshot(
                 timestamp_ms=int(snap.get("ts_event_ms") or snap.get("timestamp_ms") or snap.get("ts_capture_ms") or 0),

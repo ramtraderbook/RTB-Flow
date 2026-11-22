@@ -1178,7 +1178,8 @@ mode.
 
 `backend_nautilus/backtest/cache.py` is the **canonical strict cache implementation** for Nautilus-native cache.
 
-- Native cache key schema is strict: `date + symbol + code_hash + actor_plan_hash + execution_mode`.
+- Native cache key schema is strict: `date + symbol + code_hash + actor_plan_hash + execution_mode + engine_order_hash`.
+- The code hash strips carriage returns from hashed inputs, making LF and CRLF equivalent. Readers accept legacy raw hash `671fa38ee0a9f268` only while the normalized tree hashes to `ed244264f188eb38`; writers use the normalized hash. Any real hashed-input change drops this alias. Other key and payload validation is unchanged. Check coverage with `python -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('2026-01-01','2026-10-26'); print(r.resolved_context.code_hash, len(r.uncovered_dates))"`.
 - `--use-nautilus-cache` hard-fails when any requested day is missing, stale, or invalid.
 - To recover from native cache errors, rebuild the cache or run fresh replay with no cache flags.
 - Fresh replay is the validation path; native cache is `SCREENING` only.

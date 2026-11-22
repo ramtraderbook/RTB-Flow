@@ -16,7 +16,7 @@ import os
 import pickle
 import tempfile
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,16 @@ _log = logging.getLogger(__name__)
 #     assembles)
 #   - _validate_snapshot_payload_structure's accepted payload shape
 CACHE_SCHEMA_VERSION = 1
+LEGACY_CODE_HASH_ALIASES = {"ed244264f188eb38": "671fa38ee0a9f268"}
+
+
+def accepted_code_hashes(current: str) -> set[str]:
+    """Accept the historical raw hash only for its exact normalized tree."""
+    result = {current}
+    if current in LEGACY_CODE_HASH_ALIASES:
+        result.add(LEGACY_CODE_HASH_ALIASES[current])
+    return result
+
 CACHE_SOURCE_NAUTILUS_NATIVE = "nautilus_native"
 CACHE_DIR_DEFAULT = Path("data/nautilus_indicator_cache/btcusdt_precise")
 SCREENING_USAGE_MARKER = "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED"
@@ -324,7 +334,7 @@ def _code_hash(indicator_dirs: list[Path]) -> str:
         if not directory.exists():
             continue
         for py_file in sorted(directory.rglob("*.py")):
-            hasher.update(py_file.read_bytes())
+            hasher.update(py_file.read_bytes().replace(b"\r", b""))
     return hasher.hexdigest()[:16]
 
 
@@ -430,7 +440,7 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
         if not directory.exists():
             continue
         for py_file in sorted(directory.rglob("*.py")):
-            hasher.update(py_file.read_bytes())
+            hasher.update(py_file.read_bytes().replace(b"\r", b""))
 
     # Hash specific backtest-core files (WS-B.5 expansion + PR1/A catalog_helpers
     # + A1 actor_planner). actor_planner.py SELECTS which value-producing actors
@@ -444,12 +454,12 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
     for relative_path in _HASHED_SPECIFIC_FILES:
         specific_file = project_root / relative_path
         if specific_file.exists():
-            hasher.update(specific_file.read_bytes())
+            hasher.update(specific_file.read_bytes().replace(b"\r", b""))
 
     # config.py: only the cache-relevant field defs, not the whole file (see
     # _config_cache_relevant_source docstring above _code_hash).
     config_path = project_root / "backend_nautilus" / "backtest" / "config.py"
-    hasher.update(_config_cache_relevant_source(config_path))
+    hasher.update(_config_cache_relevant_source(config_path).replace(b"\r", b""))
 
     # WU2 (cribado-cache-hardening): fold the human-controlled
     # CACHE_SCHEMA_VERSION lever into the hash (see its docstring above) —
@@ -668,7 +678,7 @@ def day_cached_with_matching_warmup(
     metadata, ya que ``is_dead_day`` necesita el payload real de snapshots —
     sigue siendo IO de archivo plano, sin dependencia del engine.
     """
-    if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+    if not storage.exists(key) or storage._is_corrupt(storage._read_path_for(key)):
         return False
     metadata = storage.load_metadata_only(key)
     if metadata is None:
@@ -790,9 +800,20 @@ class CacheStorage:
     def _path_for(self, key: CacheKey) -> Path:
         return self.cache_dir / key.file_name()
 
+    def _read_path_for(self, key: CacheKey) -> Path:
+        """Prefer the canonical artifact; fall back only to the pinned alias."""
+        canonical = self._path_for(key)
+        if canonical.exists():
+            return canonical
+        for code_hash in sorted(accepted_code_hashes(key.code_hash) - {key.code_hash}):
+            path = self._path_for(replace(key, code_hash=code_hash))
+            if path.exists():
+                return path
+        return canonical
+
     def exists(self, key: CacheKey) -> bool:
-        """Return True only for exact canonical Nautilus-native artifacts."""
-        return self._path_for(key).exists()
+        """Return True for canonical or explicitly compatible artifacts."""
+        return self._read_path_for(key).exists()
 
     def save(self, day_cache: DayCache) -> None:
         """Save a day's cache to the strict canonical schema.
@@ -964,7 +985,8 @@ class CacheStorage:
             "execution_mode": (requested.execution_mode, found.execution_mode),
             "engine_order_hash": (requested.engine_order_hash, found.engine_order_hash),
         }
-        return [name for name, (expected, actual) in checks.items() if expected != actual]
+        return [name for name, (expected, actual) in checks.items()
+                if (actual not in accepted_code_hashes(expected) if name == "code_hash" else expected != actual)]
 
     def _stale_message(self, requested: CacheKey, found: CacheKey, fields: list[str]) -> str:
         return (
@@ -1009,7 +1031,7 @@ class CacheStorage:
         Returns ``None`` for missing/stale/corrupt artifacts — same
         no-hard-reject contract as ``load()``.
         """
-        path = self._path_for(key)
+        path = self._read_path_for(key)
         if not path.exists():
             return None
         try:
@@ -1017,7 +1039,7 @@ class CacheStorage:
             stored_key = self._raw_key(data, key)
         except Exception:
             return None
-        if self._stale_fields(key, stored_key):
+        if self._stale_fields(key, stored_key) or stored_key.code_hash != path.name.split("__")[2]:
             return None
         return dict(data.get("metadata") or {})
 
@@ -1029,7 +1051,7 @@ class CacheStorage:
         readability check ONLY; it does not impose any warmup_days or schema
         minimum, preserving the existing no-hard-reject contract on read.
         """
-        path = self._path_for(key)
+        path = self._read_path_for(key)
         if not path.exists():
             candidates = self._candidate_paths_for_date(key)
             if candidates:
@@ -1061,6 +1083,8 @@ class CacheStorage:
             return None
 
         stale = self._stale_fields(key, stored_key)
+        if stored_key.code_hash != path.name.split("__")[2] and "code_hash" not in stale:
+            stale.append("code_hash")
         if stale:
             self._warn_stale(key, stored_key)
             return None
@@ -1084,7 +1108,7 @@ class CacheStorage:
 
     def load_strict(self, key: CacheKey) -> DayCache:
         """Load and validate one day, raising named cache-contract errors."""
-        path = self._path_for(key)
+        path = self._read_path_for(key)
         if not path.exists():
             candidates = self._candidate_paths_for_date(key)
             if candidates:
@@ -1099,6 +1123,8 @@ class CacheStorage:
         data = self._read_raw(path)
         stored_key = self._raw_key(data, key)
         stale = self._stale_fields(key, stored_key)
+        if stored_key.code_hash != path.name.split("__")[2] and "code_hash" not in stale:
+            stale.append("code_hash")
         if stale:
             raise CacheStaleError(self._stale_message(key, stored_key, stale))
         if data.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -1212,7 +1238,7 @@ class CacheStorage:
         stale: list[str] = []
 
         for key in keys:
-            exact_path = self._path_for(key)
+            exact_path = self._read_path_for(key)
             if exact_path.exists():
                 # File with the exact name exists — still check for staleness
                 # (key fields embedded in the name match, but schema/source may not).
@@ -1225,7 +1251,8 @@ class CacheStorage:
                     missing.append(key.date)
                     continue
 
-                if self._stale_fields(key, stored_key):
+                if (self._stale_fields(key, stored_key)
+                        or stored_key.code_hash != exact_path.name.split("__")[2]):
                     stale.append(key.date)
                     continue
                 if data.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -1327,7 +1354,7 @@ class CacheStorage:
                 mismatches.append((raw_key.date, raw_key.engine_order_hash))
                 continue
 
-            is_valid = raw_key.code_hash == current_code_hash
+            is_valid = raw_key.code_hash in accepted_code_hashes(current_code_hash)
             (valid if is_valid else stale).append(raw_key.date)
 
         if mismatches:

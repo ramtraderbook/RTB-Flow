@@ -32,6 +32,16 @@ CONFIG_PATH = (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_hash_tree(tmp_path, monkeypatch):
+    from backend_nautilus.tests.test_code_hash_coverage import _copy_hashed_inputs_to
+    root = Path(__file__).resolve().parents[2]
+    _copy_hashed_inputs_to(tmp_path, root)
+    compute = _compute_hash_for_backend_nautilus
+    monkeypatch.setitem(globals(), 'CONFIG_PATH', tmp_path / 'backend_nautilus/backtest/config.py')
+    monkeypatch.setitem(globals(), '_compute_hash_for_backend_nautilus', lambda: compute(tmp_path))
+
+
 def _with_patched_config(original: str, patched: str, fn):
     assert CONFIG_PATH.exists(), f"config.py not found: {CONFIG_PATH}"
     CONFIG_PATH.write_text(patched, encoding="utf-8")
@@ -306,7 +316,7 @@ def test_all_found_fields_blacklisted_falls_back_to_whole_file_hash(tmp_path):
 
 def test_indicator_dir_change_still_changes_hash_regression():
     """Regression: indicator dir changes must still change the hash (no over-exclusion)."""
-    project_root = Path(__file__).resolve().parent.parent.parent
+    project_root = CONFIG_PATH.parents[2]
     general_dir = project_root / "backend_nautilus" / "indicators" / "general"
     py_files = sorted(general_dir.rglob("*.py"))
     if not py_files:

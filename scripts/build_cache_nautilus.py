@@ -345,7 +345,7 @@ def _select_canary_date(days: list[tuple[str, int]], cache_dir: str, cache_conte
         key = CacheKey.from_context(cache_context, date=day_str)
         if not storage.exists(key):
             continue
-        path = storage._path_for(key)
+        path = storage._read_path_for(key)
         if storage._is_corrupt(path):
             continue
         day = storage.load(key)

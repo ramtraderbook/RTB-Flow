@@ -135,6 +135,25 @@ def test_fidelity_does_not_bind_fresh_manifest(tmp_path):
     assert manifest.read_bytes() == before
 
 
+def test_cache_accepts_legacy_alias_without_writes(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from backend_nautilus.backtest import cache
+    from backend_nautilus.campaign import preflight
+    root = tmp_path / 'data/nautilus_indicator_cache/btcusdt_precise'
+    monkeypatch.setattr(cache, '_compute_hash_for_backend_nautilus', lambda: 'ed244264f188eb38')
+    context = cache.resolve_nautilus_cache_context()
+    key = cache.CacheKey.from_context(context, date='2024-01-01')
+    cache.CacheStorage(root).save_empty(replace(key, code_hash='671fa38ee0a9f268'))
+    before = {path.name: path.read_bytes() for path in root.iterdir()}
+    monkeypatch.setattr(preflight, '_ROOT', tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert preflight._cache(key.date, key.date)['uncovered_dates'] == []
+    assert {path.name: path.read_bytes() for path in root.iterdir()} == before
+    monkeypatch.setattr(cache, '_compute_hash_for_backend_nautilus', lambda: 'changed')
+    assert preflight._cache(key.date, key.date)['uncovered_dates'] == [key.date]
+    assert {path.name: path.read_bytes() for path in root.iterdir()} == before
+
+
 def test_cache_never_creates_absent_root(tmp_path, monkeypatch):
     from backend_nautilus.campaign import preflight
     monkeypatch.setattr(preflight, '_ROOT', tmp_path)
