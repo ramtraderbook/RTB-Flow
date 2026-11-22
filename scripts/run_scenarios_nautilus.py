@@ -439,6 +439,10 @@ def _run(args: argparse.Namespace) -> int:
     )
     out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
     os.makedirs(out_root, exist_ok=True)
+    if args.output:
+        # Create the custom --output parent before the (hours-long) replays so
+        # a missing directory cannot discard a finished run at write time.
+        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
     identity = ScenarioRunIdentity(
         strategy=args.strategy,

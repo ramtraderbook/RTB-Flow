@@ -253,3 +253,21 @@ def test_from_after_to_rejected(monkeypatch):
         monkeypatch,
         ["--strategy", "momentum_long", "--from", "2026-03-10", "--to", "2026-03-05"],
     )
+
+
+def test_output_in_missing_directory_is_created(monkeypatch, tmp_path):
+    """A custom --output whose parent does not exist must not lose the run."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_run_all_scenarios(identity, specs, output_root, **kwargs):
+        return _seg(10.0, total_trades=5), [(spec, _seg(9.0)) for spec in specs]
+
+    monkeypatch.setattr(cli, "run_all_scenarios", fake_run_all_scenarios)
+    output_path = tmp_path / "nested" / "dir" / "scenarios.json"
+    rc = cli.main(["--strategy", "momentum_long", "--from", "2026-03-01", "--to", "2026-03-05",
+                   "--output", str(output_path), "--yes"])
+    assert rc == 0
+    assert output_path.is_file()
+    assert (output_path.parent / "SUMMARY.md").is_file()
