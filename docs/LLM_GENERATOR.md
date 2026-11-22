@@ -1387,9 +1387,16 @@ modelo `gpt-6.1-sol`.
   iteración pueden haber usado Zen; la llamada reintentada y las siguientes usan OpenAI.
   El `cost_usd` suma el uso reportado por los proveedores que respondieron. No hay columna de
   proveedor por iteración porque sería un cambio de esquema.
-- **Si OpenAI no está configurado** (sin `OPENAI_API_KEY`), no se cambia nada y el run falla
-  igual que hoy (`fail_provider`). El preflight informa `provider_fallback: {mode, target,
-  configured}`.
+- **Si no hay cambio posible**, el run se corta enseguida con `stop_reason=provider_unavailable` e
+  iteración `fail_provider`, porque reintentar no sirve. Esto pasa cuando:
+  - OpenAI no está configurado (sin `OPENAI_API_KEY`);
+  - el fallback está en `none`;
+  - el run ya alcanzó su presupuesto;
+  - el proveedor sin créditos es otro (OpenAI `insufficient_quota`, Anthropic con saldo bajo).
+  
+  Los errores transitorios (5xx, timeouts) siguen como antes: no consumen `max_failures` y cortan
+  tras 3 seguidos. Fuera de estos casos, el loop del iterador se comporta igual que antes del
+  fallback. El preflight informa `provider_fallback: {mode, target, configured}`.
 - **Desactivar:** `provider_fallback: "none"`. El harness A/B siempre lo envía así: si Zen se
   queda sin créditos, el experimento se frena en lugar de mezclar modelos
   (`docs/generator_evals/AB_PLAN.md`).

@@ -242,9 +242,10 @@ async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch, pro
     issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
     monkeypatch.setattr(module, 'validate_strategy_for_archetype', lambda **kw: SimpleNamespace(is_valid=False, errors=[issue]))
     summary = await it.run(str(tmp_path), str(tmp_path))
-    assert [item.outcome for item in summary.iterations] == [IterationOutcome.FAIL_PROVIDER] * 3
+    # Exhausted quota stops at once (retrying cannot help): one design + one repair call.
+    assert [item.outcome for item in summary.iterations] == [IterationOutcome.FAIL_PROVIDER]
     assert summary.stop_reason == StopReason.PROVIDER_UNAVAILABLE
-    assert provider.generate.await_count == 6
+    assert provider.generate.await_count == 2
     assert all(call.kwargs['outcome'] == 'fail_provider' for call in storage.save_rejected_strategy.await_args_list)
 
 
@@ -287,7 +288,8 @@ async def test_repair_credit_at_budget_does_not_retry_and_stops(tmp_path, monkey
     issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
     monkeypatch.setattr(module, 'validate_strategy_for_archetype', lambda **kw: SimpleNamespace(is_valid=False, errors=[issue]))
     summary = await it.run(str(tmp_path), str(tmp_path))
-    assert summary.stop_reason == StopReason.BUDGET_EXCEEDED
+    # Budget reached → no paid fallback retry; Zen has no credits → the provider is the stop cause.
+    assert summary.stop_reason == StopReason.PROVIDER_UNAVAILABLE
     assert summary.total_cost_usd == pytest.approx(1.0)
     openai.generate.assert_not_awaited()
     assert not any('provider_fallback_event' in call.args[1] for call in storage.merge_run_config_json.await_args_list)

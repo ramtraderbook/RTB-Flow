@@ -50,7 +50,7 @@ def test_exp3_plan_budgets_and_bodies():
     assert ab.run_body(ab.make_plan('exp1', corpus)[0], .15)['designer']['provider_fallback'] == 'none'
 
 
-@pytest.mark.parametrize('failure', ['reason', 'iteration'])
+@pytest.mark.parametrize('failure', ['reason'])  # a recovered fail_provider row alone no longer halts
 def test_provider_failure_stops_and_survives_resume(tmp_path, failure, capsys):
     corpus, _ = ab.load_corpus()
     class Failed(FakeAPI):
@@ -521,3 +521,34 @@ def test_s5_launch_intent_is_fsynced_before_post(tmp_path, monkeypatch):
     api = API()
     ab.execute(ab.make_plan("exp1", corpus)[:1], api, tmp_path, poll_seconds=0)
     assert api.launches == 1
+
+
+def test_recovered_provider_error_does_not_halt_experiment(tmp_path):
+    class Recovered(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/status'):
+                return {'status': 'completed', 'stop_reason': 'target_reached'}
+            if path.endswith('/iterations'):
+                rows = fixture('iterations_classic.json')
+                return [{**rows[0], 'outcome': 'fail_provider'}] + rows
+            return super().request(method, path, body)
+    corpus, _ = ab.load_corpus()
+    api = Recovered()
+    records = ab.execute(ab.make_plan('exp1', corpus)[:2], api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 2
+    assert not any(record.get('provider_failure') for record in records)
+
+
+@pytest.mark.parametrize('experiment', ['exp1', 'exp3'])
+def test_pass_target_cannot_shorten_eight_iteration_comparison(experiment):
+    corpus, _ = ab.load_corpus()
+    for item in ab.make_plan(experiment, corpus):
+        body = ab.run_body(item, ab.arm_budget(item['arm']) if experiment == 'exp3' else .15)
+        assert body['run_config']['max_iterations'] == 8
+        assert body['designer']['target_passed'] >= 8
+
+
+def test_exp2_keeps_equal_pass_target_for_both_lanes():
+    corpus, _ = ab.load_corpus()
+    targets = {ab.run_body(i, .15)['designer']['target_passed'] for i in ab.make_plan('exp2', corpus)}
+    assert targets == {3}

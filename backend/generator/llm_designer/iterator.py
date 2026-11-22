@@ -688,6 +688,17 @@ class StrategyIterator:
                     summary.stop_reason = StopReason.STOPPED
                     break
 
+                if getattr(iter_result, "_quota_exhaustion", False):
+                    # Credits/quota exhausted and no fallback applied: retrying cannot help.
+                    # Stop now and report the provider as the cause (not max_failures).
+                    summary.failed_count += 1
+                    logger.error(
+                        "[StrategyIterator] iter=%d cuota/créditos del proveedor agotados "
+                        "— abortando run con stop_reason=provider_unavailable.", iteration,
+                    )
+                    summary.stop_reason = StopReason.PROVIDER_UNAVAILABLE
+                    break
+
                 consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
@@ -701,8 +712,7 @@ class StrategyIterator:
                         logger.warning(
                             "[StrategyIterator] No se pudo persistir winner a memoria: %s", exc,
                         )
-                elif (getattr(iter_result, "transient_provider_error", False)
-                      or getattr(iter_result, "_quota_exhaustion", False)):
+                elif getattr(iter_result, "transient_provider_error", False):
                     # Provider error transitorio (HTTP 5xx, timeout, etc) — NO es
                     # falla del LLM ni del YAML. NO debe consumir max_failures.
                     summary.failed_count += 1  # sí contar en stats globales
@@ -794,10 +804,6 @@ class StrategyIterator:
                     logger.warning("[StrategyIterator] No se pudo actualizar run stats: %s", exc)
 
                 last_result = iter_result
-
-                if summary.total_cost_usd >= self._cfg.max_budget_usd:
-                    summary.stop_reason = StopReason.BUDGET_EXCEEDED
-                    break
 
                 # ── Log progreso ──────────────────────────────────────────────────
                 status = "PASS" if iter_result.passed else iter_result.outcome.value

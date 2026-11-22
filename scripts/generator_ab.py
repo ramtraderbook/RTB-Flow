@@ -64,6 +64,8 @@ def make_plan(experiment, corpus):
 
 def run_body(item, budget):
     brief, arm = item['brief'], item['arm']
+    # Equal iterations per arm: a pass target below max_iterations could end a classic run early.
+    max_iter_target = 8
     body = {'strategy_brief': brief['brief'], 'run_config': {
         'direction': brief['direction'], 'trigger_timeframes': brief['trigger_timeframes'],
         'context_timeframes': ['4h', '1D'], 'backtest_mode': 'precise',
@@ -74,7 +76,7 @@ def run_body(item, budget):
         'screening_gates': {'min_trades_floor': 5, 'min_trades_per_day': .15, 'max_trades_per_day': 30, 'min_active_bucket_pct': .30},
         'indicator_filters': {'modules': ['orderflow', 'general'], 'families': None, 'exclude': []},
         'use_memory': False, 'memory_top_n': 5, 'memory_mode': 'off', 'enabled_archetypes': [brief['archetype']] if brief['archetype'] else None},
-        'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': DESIGNER_MAX_TOKENS, 'response_format': 'yaml_strategy', 'target_passed': 3, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
+        'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': DESIGNER_MAX_TOKENS, 'response_format': 'yaml_strategy', 'target_passed': 3 if item['experiment'] == 'exp2' else max_iter_target, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
     body['designer']['provider_fallback'] = 'none'
     if arm in EXP3_ARMS:
         body['designer']['provider'], body['designer']['model'] = EXP3_ARMS[arm]
@@ -364,7 +366,9 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         detail = client.request('GET', f'/api/generator/runs/{run_id}')
         config = _object(detail.get('config_json'))
         metrics = compute_metrics(rows, status, detail)
-        provider_failure = status.get('stop_reason') == 'provider_unavailable' or any(row.get('outcome') == 'fail_provider' for row in rows)
+        # A recovered transient provider error is not a credit failure: only a run the
+        # iterator stopped for the provider (quota/credits or repeated outages) halts the experiment.
+        provider_failure = status.get('stop_reason') == 'provider_unavailable'
         if provider_failure or status.get('status') in ('failed', 'error', 'interrupted', 'stopped') or milestone.get('state') == 'FAILED':
             for name in ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share'): metrics[name] = UNKNOWN
         record = {**identity, 'event': 'done', 'run_id': run_id, 'status': status.get('status'), 'milestone_state': milestone.get('state'), 'manifest_sha256': digest, 'metrics': metrics, 'system_prompt_version': config.get('system_prompt_version', UNKNOWN), 'system_prompt_sha256': config.get('system_prompt_sha256', UNKNOWN)}
