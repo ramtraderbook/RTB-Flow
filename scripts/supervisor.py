@@ -55,8 +55,10 @@ if sys.stderr.encoding and sys.stderr.encoding.lower() != "utf-8":
 try:
     import requests
 except ImportError:
-    print("Error: instala 'requests' → pip install requests")
-    sys.exit(1)
+    if __name__ == "__main__":
+        print("Error: instala 'requests' → pip install requests")
+        sys.exit(1)
+    requests = None
 
 # ── Paths ───────────────────────────────────────────────────────────────────
 ROOT_DIR = Path(__file__).resolve().parent.parent

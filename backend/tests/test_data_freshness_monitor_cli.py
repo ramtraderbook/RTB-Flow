@@ -140,7 +140,9 @@ def test_default_credentials_outside_repo(monkeypatch, tmp_path, capsys, localap
     assert 'telegram_monitor.ini' in capsys.readouterr().err
 
 
-def test_data_settings_with_separate_credentials(tmp_path):
+def test_data_settings_with_separate_credentials(tmp_path, monkeypatch):
+    monkeypatch.delenv('BINANCE_API_KEY', raising=False)
+    monkeypatch.delenv('BINANCE_API_SECRET', raising=False)
     from backend.config import Settings
     data_env = tmp_path / 'data.env'
     data_env.write_text('BINANCE_API_KEY=dummy\nBINANCE_API_SECRET=dummy\n', encoding='utf-8')
