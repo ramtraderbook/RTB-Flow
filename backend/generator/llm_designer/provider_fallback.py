@@ -4,10 +4,10 @@ from backend.llm.exceptions import LLMAPIError, LLMConfigError, LLMRateLimitErro
 
 def is_credit_exhaustion(exc: BaseException) -> bool:
     """Return whether a Zen HTTP failure indicates exhausted credit."""
-    words = ("balance", "credit", "quota", "payment", "billing")
+    words = ("balance", "credit", "quota", "payment")
     if isinstance(exc, LLMConfigError):
         message = str(exc).lower()
-        return message.startswith("opencode_zen: api key invalida.") and any(word in message for word in words)
+        return message.startswith("opencode_zen:") and any(word in message for word in words)
     if not isinstance(exc, LLMAPIError) or isinstance(exc, LLMRateLimitError):
         return False
     status = exc.status_code

@@ -40,7 +40,7 @@ def arm_budget(arm):
     entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
     inp = Decimal(str(entry['input_price_per_1m']))
     out = Decimal(str(entry['output_price_per_1m']))
-    return float((Decimal(8) * (16000 * inp + 8192 * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
+    return float((Decimal(16) * (16000 * inp + 4096 * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
 
 
 def load_corpus():

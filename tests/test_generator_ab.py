@@ -35,10 +35,15 @@ def test_exp3_plan_budgets_and_bodies():
     assert len(plan) == 60
     assert [p['arm'] for p in plan[:5]] == arms
     assert [p['arm'] for p in plan[5:10]] == arms[1:] + arms[:1]
-    expected = {'zen_deepseek': ('opencode_zen', 'deepseek-v4.1-flash', .15), 'openai_sol': ('openai', 'gpt-6.1-sol', 1.14), 'claude_sonnet': ('anthropic', 'claude-sonnet-5-5', 1.14), 'claude_haiku': ('anthropic', 'claude-haiku-5-5', .06), 'claude_opus': ('anthropic', 'claude-opus-5-5', 2.28)}
+    expected = {'zen_deepseek': ('opencode_zen', 'deepseek-v4.1-flash', .20), 'openai_sol': ('openai', 'gpt-6.1-sol', 1.46), 'claude_sonnet': ('anthropic', 'claude-sonnet-5-5', 1.46), 'claude_haiku': ('anthropic', 'claude-haiku-5-5', .08), 'claude_opus': ('anthropic', 'claude-opus-5-5', 2.92)}
+    from decimal import Decimal, ROUND_CEILING
+    import yaml
+    catalog = yaml.safe_load((ROOT / 'backend/llm/catalog.yaml').read_text(encoding='utf-8'))
     for item in plan[:5]:
         provider, model, budget = expected[item['arm']]
-        assert ab.arm_budget(item['arm']) == budget
+        entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
+        reservation = (Decimal(16) * (16000 * Decimal(str(entry['input_price_per_1m'])) + 4096 * Decimal(str(entry['output_price_per_1m']))) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING)
+        assert ab.arm_budget(item['arm']) == budget == float(reservation)
         body = ab.run_body(item, budget)
         assert (body['designer']['provider'], body['designer']['model'], body['designer']['provider_fallback']) == (provider, model, 'none')
         assert 'generator_features' not in body

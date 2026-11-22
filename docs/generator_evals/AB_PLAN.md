@@ -44,17 +44,17 @@ No se cambian defaults automáticamente.
 
 ## Experimento 3 — comparación descriptiva de modelos
 
-El mismo corpus de 12 briefs se ejecuta una vez por brazo, con orden intercalado y primer brazo rotativo: 60 runs, hasta 480 iteraciones. Todos usan classic, prompt v1, temperatura 0,7 solicitada explícitamente y memoria apagada. Los modelos y presupuestos por run, calculados del catálogo con 8 × (16.000 tokens de entrada + 8.192 de salida) × precios y margen del 25 %, redondeados hacia arriba al centavo, son:
+El mismo corpus de 12 briefs se ejecuta una vez por brazo, con orden intercalado y primer brazo rotativo: 60 runs, hasta 480 iteraciones. Todos usan classic, prompt v1, temperatura 0,7 solicitada explícitamente y memoria apagada. Los modelos y presupuestos por run, calculados del catálogo con 8 × 2 llamadas × (16.000 tokens de entrada + 4.096 de salida) × precios y margen del 25 %, redondeados hacia arriba al centavo, son:
 
 | Brazo | Proveedor / modelo | USD por run |
 |---|---|---:|
-| zen_deepseek | opencode_zen / deepseek-v4.1-flash | 0,15 |
-| openai_sol | openai / gpt-6.1-sol | 1,14 |
-| claude_sonnet | anthropic / claude-sonnet-5-5 | 1,14 |
-| claude_haiku | anthropic / claude-haiku-5-5 | 0,06 |
-| claude_opus | anthropic / claude-opus-5-5 | 2,28 |
+| zen_deepseek | opencode_zen / deepseek-v4.1-flash | 0,20 |
+| openai_sol | openai / gpt-6.1-sol | 1,46 |
+| claude_sonnet | anthropic / claude-sonnet-5-5 | 1,46 |
+| claude_haiku | anthropic / claude-haiku-5-5 | 0,08 |
+| claude_opus | anthropic / claude-opus-5-5 | 2,92 |
 
-La suma presupuestada es USD 57,24; con la reserva adicional predeterminada de USD 0,10 por run, la estimación reservada es USD 63,24. Son estimaciones, no garantías de facturación ni de que las ocho iteraciones quepan si el consumo real supera los supuestos. El tope global sigue siendo configurable y por defecto USD 6; `--max-run-usd` solo aplica a exp1/exp2. El preflight verifica cada proveedor y modelo antes del lanzamiento. Los modelos aún requieren smoke real autorizado; algunos proveedores pueden no admitir temperatura.
+La suma presupuestada es USD 73,44; con la reserva adicional predeterminada de USD 0,10 por run, la estimación reservada es USD 79,44. Estos presupuestos son reservas conservadoras para el lanzamiento, no costos esperados. Son estimaciones, no garantías de facturación ni de que las ocho iteraciones quepan si el consumo real supera los supuestos. El tope global sigue siendo configurable y por defecto USD 6; `--max-run-usd` solo aplica a exp1/exp2. El preflight verifica cada proveedor y modelo antes del lanzamiento. Los modelos aún requieren smoke real autorizado. El catálogo marca `supports_temperature: false` para gpt-6.1-sol: no acepta temperatura, por lo que ese brazo no la controla; es un factor de confusión aceptado.
 
 El resumen es descriptivo: totales y promedios por brief de candidatas, diversidad, YAML finales válidos, rechazos por capa, exit_bounds, costo y costo por válido/candidata; muestra ranking de candidatas por brief. No hay regla de aprobación ni cambio de defaults. Métricas sin evidencia son `unknown`.
 

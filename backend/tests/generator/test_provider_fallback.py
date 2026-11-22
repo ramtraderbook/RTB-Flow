@@ -14,7 +14,7 @@ from backend.llm.exceptions import LLMAPIError, LLMConfigError, LLMRateLimitErro
         (LLMAPIError("INSUFFICIENT BALANCE", status_code=400, provider="opencode_zen"), True),
         (LLMAPIError("credit exhausted", status_code=403, provider="opencode_zen"), True),
         (LLMAPIError("quota depleted", status_code=400, provider="opencode_zen"), True),
-        (LLMAPIError("billing failure", status_code=401, provider="opencode_zen"), True),
+        (LLMAPIError("Billing address is invalid", status_code=400, provider="opencode_zen"), False),
         (LLMAPIError("payment issue", status_code=400, provider="opencode_zen"), True),
         (LLMAPIError("unauthorized", status_code=401, provider="opencode_zen"), False),
         (LLMAPIError("forbidden", status_code=403, provider="opencode_zen"), False),
@@ -30,6 +30,22 @@ from backend.llm.exceptions import LLMAPIError, LLMConfigError, LLMRateLimitErro
 )
 def test_credit_exhaustion(error, expected):
     assert is_credit_exhaustion(error) is expected
+
+
+@pytest.mark.parametrize(("status", "message", "expected"), [
+    (401, "Model is disabled due to insufficient credits", True),
+    (401, "Invalid API key", False),
+    (400, "Billing address is invalid", False),
+    (402, "Payment required", True),
+])
+def test_real_zen_error_classification(status, message, expected):
+    import httpx
+    from backend.llm.opencode_zen_provider import OpenCodeZenProvider
+
+    response = httpx.Response(status, json={"error": {"message": message}})
+    with pytest.raises((LLMConfigError, LLMAPIError)) as raised:
+        OpenCodeZenProvider._raise_for_status(None, response)
+    assert is_credit_exhaustion(raised.value) is expected
 
 
 def test_body_and_loader_roundtrip():
