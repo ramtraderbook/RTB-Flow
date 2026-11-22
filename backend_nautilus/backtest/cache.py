@@ -48,10 +48,17 @@ LEGACY_CODE_HASH_ALIASES = {"ed244264f188eb38": "671fa38ee0a9f268"}
 
 def accepted_code_hashes(current: str) -> set[str]:
     """Accept the historical raw hash only for its exact normalized tree."""
+    if not isinstance(current, str):
+        return set()
     result = {current}
     if current in LEGACY_CODE_HASH_ALIASES:
         result.add(LEGACY_CODE_HASH_ALIASES[current])
     return result
+
+def is_accepted_code_hash(current: str, candidate: object) -> bool:
+    """Reject malformed stored hashes without raising."""
+    return isinstance(candidate, str) and candidate in accepted_code_hashes(current)
+
 
 CACHE_SOURCE_NAUTILUS_NATIVE = "nautilus_native"
 CACHE_DIR_DEFAULT = Path("data/nautilus_indicator_cache/btcusdt_precise")
@@ -828,6 +835,7 @@ class CacheStorage:
         evaluator would only discover the corruption deep inside ``load()``
         instead of triggering a clean rebuild.
         """
+        key = day_cache.key
         metadata = dict(day_cache.metadata)
         metadata.setdefault("cache_schema_version", CACHE_SCHEMA_VERSION)
         metadata.setdefault("source", CACHE_SOURCE_NAUTILUS_NATIVE)
@@ -839,7 +847,7 @@ class CacheStorage:
             "key": {
                 "date": day_cache.key.date,
                 "symbol": day_cache.key.symbol.upper(),
-                "code_hash": day_cache.key.code_hash,
+                "code_hash": key.code_hash,
                 "actor_plan_hash": day_cache.key.actor_plan_hash,
                 "execution_mode": day_cache.key.execution_mode,
                 "engine_order_hash": day_cache.key.engine_order_hash,
@@ -849,7 +857,7 @@ class CacheStorage:
             "total_ticks": day_cache.total_ticks,
             "timeframes": day_cache.timeframes,
         }
-        path = self._path_for(day_cache.key)
+        path = self._path_for(key)
         self._atomic_write(path, data)
 
     def _atomic_write(self, path: Path, data: dict[str, Any]) -> None:
@@ -986,7 +994,7 @@ class CacheStorage:
             "engine_order_hash": (requested.engine_order_hash, found.engine_order_hash),
         }
         return [name for name, (expected, actual) in checks.items()
-                if (actual not in accepted_code_hashes(expected) if name == "code_hash" else expected != actual)]
+                if (not is_accepted_code_hash(expected, actual) if name == "code_hash" else expected != actual)]
 
     def _stale_message(self, requested: CacheKey, found: CacheKey, fields: list[str]) -> str:
         return (
@@ -1354,7 +1362,9 @@ class CacheStorage:
                 mismatches.append((raw_key.date, raw_key.engine_order_hash))
                 continue
 
-            is_valid = raw_key.code_hash in accepted_code_hashes(current_code_hash)
+            parts = path.name.split("__")
+            is_valid = (len(parts) >= 3 and is_accepted_code_hash(current_code_hash, raw_key.code_hash)
+                        and parts[2] == raw_key.code_hash)
             (valid if is_valid else stale).append(raw_key.date)
 
         if mismatches:

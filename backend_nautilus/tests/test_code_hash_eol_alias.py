@@ -1,5 +1,5 @@
 """EOL-neutral cache identity and bounded legacy compatibility."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -9,6 +9,74 @@ from backend_nautilus.tests.test_code_hash_coverage import _copy_hashed_inputs_t
 
 PIN = "ed244264f188eb38"
 LEGACY = "671fa38ee0a9f268"
+
+
+def write_legacy(store, key, metadata=None):
+    store._atomic_write(store._path_for(key), {
+        'schema_version': cache.CACHE_SCHEMA_VERSION,
+        'source': cache.CACHE_SOURCE_NAUTILUS_NATIVE,
+        'key': asdict(key), 'metadata': metadata or {}, 'snapshots': [],
+        'total_ticks': 0, 'timeframes': [],
+    })
+
+
+def test_malformed_hash_is_a_miss(tmp_path):
+    store = cache.CacheStorage(tmp_path)
+    ctx = cache.resolve_nautilus_cache_context(code_hash=PIN)
+    key = cache.CacheKey.from_context(ctx, date="2026-01-01")
+    store.save_empty(key)
+    path = tmp_path / key.file_name()
+    raw = store._read_raw(path)
+    raw["key"]["code_hash"] = []
+    store._atomic_write(path, raw)
+    assert store.load(key) is None
+
+
+def test_malformed_marker_is_invalid():
+    from scripts.build_cache_range_driver import _marker_is_valid
+    ctx = cache.resolve_nautilus_cache_context(code_hash=PIN)
+    assert not _marker_is_valid({"code_hash": [], "actor_plan_hash": ctx.actor_plan_hash, "engine_order_hash": ctx.engine_order_hash}, ctx)
+
+
+def test_malformed_hash_strict_and_integrity(tmp_path):
+    store = cache.CacheStorage(tmp_path)
+    key = cache.CacheKey.from_context(cache.resolve_nautilus_cache_context(code_hash=PIN), date="2026-01-01")
+    store.save_empty(key)
+    path = tmp_path / key.file_name()
+    raw = store._read_raw(path)
+    raw['key']['code_hash'] = []
+    store._atomic_write(path, raw)
+    with pytest.raises(cache.CacheStaleError):
+        store.load_strict(key)
+    assert store.check_integrity(PIN) == ([], [key.date], [])
+    assert cache.accepted_code_hashes([]) == set()
+
+
+def test_integrity_rejects_mixed_filename_and_payload(tmp_path):
+    store = cache.CacheStorage(tmp_path)
+    key = cache.CacheKey.from_context(cache.resolve_nautilus_cache_context(code_hash=PIN), date="2026-01-01")
+    store.save_empty(key)
+    path = tmp_path / key.file_name()
+    raw = store._read_raw(path)
+    raw['key']['code_hash'] = LEGACY
+    store._atomic_write(path, raw)
+    assert store.check_integrity(PIN) == ([], [key.date], [])
+
+
+def test_writers_do_not_write_legacy_after_hash_change(tmp_path, monkeypatch):
+    from backend_nautilus.backtest import nautilus_cache
+    monkeypatch.setattr(cache, '_compute_hash_for_backend_nautilus', lambda *args: 'changed')
+    monkeypatch.setattr(nautilus_cache, '_code_hash', lambda: 'changed')
+    key = cache.CacheKey.from_context(cache.resolve_nautilus_cache_context(code_hash=LEGACY), date='2026-01-01')
+    storage = cache.CacheStorage(tmp_path)
+    storage.save_empty(key)
+    assert storage._read_raw(tmp_path / key.file_name())['key']['code_hash'] == LEGACY
+    assert storage.load(replace(key, code_hash='changed')) is None
+    facade = nautilus_cache.NautilusCacheStorage(tmp_path)
+    with pytest.raises(ValueError):
+        facade.save(nautilus_cache.NautilusDayCache(date='2026-01-02', snapshots=[], code_hash=LEGACY))
+    facade.save(nautilus_cache.NautilusDayCache(date='2026-01-02', snapshots=[]))
+    assert facade.load('2026-01-02').code_hash == 'changed'
 
 
 def test_indicator_hash_is_independent_of_line_endings(tmp_path):
@@ -44,7 +112,7 @@ def test_alias_readers_and_writer(tmp_path):
     context = cache.resolve_nautilus_cache_context(code_hash=PIN)
     key = cache.CacheKey.from_context(context, date="2026-01-01")
     old = replace(key, code_hash=LEGACY)
-    storage.save(cache.DayCache(old, [], metadata={"warmup_days": 0, "chunk_start_day": "2026-01-01"}))
+    write_legacy(storage, old, {"warmup_days": 0, "chunk_start_day": "2026-01-01"})
     assert storage.exists(key)
     assert storage.load(key).key == old
     assert storage.load_strict(key).key == old
@@ -62,7 +130,7 @@ def test_canonical_filename_with_legacy_payload_is_stale(tmp_path):
     storage = cache.CacheStorage(tmp_path)
     key = cache.CacheKey.from_context(cache.resolve_nautilus_cache_context(code_hash=PIN), date="2026-01-01")
     legacy = replace(key, code_hash=LEGACY)
-    storage.save(cache.DayCache(legacy, []))
+    write_legacy(storage, legacy)
     (tmp_path / key.file_name()).write_bytes((tmp_path / legacy.file_name()).read_bytes())
     assert storage.load(key) is None
     with pytest.raises(cache.CacheStaleError):
@@ -75,13 +143,14 @@ def test_legacy_coverage_and_facade_rewrite(tmp_path, monkeypatch):
     context = cache.resolve_nautilus_cache_context()
     key = cache.CacheKey.from_context(context, date="2026-01-01")
     storage = cache.CacheStorage(tmp_path)
-    storage.save(cache.DayCache(replace(key, code_hash=LEGACY), []))
+    write_legacy(storage, replace(key, code_hash=LEGACY))
     assert not cache.check_nautilus_cache_coverage(key.date, key.date, cache_dir=tmp_path).uncovered_dates
     facade = NautilusCacheStorage(tmp_path)
     loaded = facade.load(key.date)
     assert loaded.code_hash == LEGACY
-    facade.save(loaded)
-    assert storage._read_raw(tmp_path / key.file_name())["key"]["code_hash"] == PIN
+    with pytest.raises(ValueError):
+        facade.save(loaded)
+    assert not (tmp_path / key.file_name()).exists()
     monkeypatch.setattr(cache, "_compute_hash_for_backend_nautilus", lambda *args: "changed")
     assert cache.check_nautilus_cache_coverage(key.date, key.date, cache_dir=tmp_path).uncovered_dates == [key.date]
 
