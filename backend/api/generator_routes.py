@@ -2255,7 +2255,7 @@ async def _quality_bundle(storage, run_id: str) -> tuple[dict, dict, dict]:
         row = await storage.get_strategy_by_id(strategy.get('id')) if strategy.get('id') is not None else None
         if row is not None:
             records.append(await _research_record_for(storage, row, config, iterations))
-    return run, config, build_quality_report(run, iterations, records)
+    return run, config, build_quality_report({**run, 'config': config}, iterations, records)
 
 
 @router.get("/llm/runs/{run_id}/quality/compare/{other_run_id}")

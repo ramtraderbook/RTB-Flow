@@ -1386,7 +1386,16 @@ rechaza igual que el resto de los flags V3) cambia `system_prompt.txt` por
   fire-rate.
 
 Con el flag apagado, el prompt es byte a byte el de siempre: hay un test golden con su sha256.
-Adoptarlo como default queda sujeto al A/B.
+Adoptarlo como default queda sujeto al A/B (`docs/generator_evals/AB_PLAN.md`,
+`scripts/generator_ab.py`).
+
+**Identidad del prompt por run.** En la primera iteración, cada run LLM guarda en su `config_json`
+los campos `system_prompt_version` (`v1`/`v2`) y `system_prompt_sha256`, que es el sha256 del prompt
+de sistema base ya renderizado. Los agregados del planificador y del borrador estructurado los
+identifican los `generator_features` persistidos. Si un run reanudado trae otra identidad, se
+conserva la original y se registra un warning. Si falla la persistencia, el run sigue igual.
+`quality_report` y la comparación de runs usan esos campos; los runs históricos quedan como
+`unknown`.
 
 ### Validación de rango de fechas
 

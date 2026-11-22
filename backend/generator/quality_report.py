@@ -79,7 +79,8 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
             fingerprints.add(fingerprint)
     finished = [r for r in iterations if r.get('outcome') in _TERMINAL]
     applicable_rows = [r for r, a, d in zip(iterations, audits, drafts) if _parsed(r) and ('structured_draft' not in a or _object(d.get('metrics')).get('schema_success') is True)]
-    designer = _object(_object(run.get('config') or run.get('config_json')).get('designer'))
+    config = _object(run.get('config') or run.get('config_json'))
+    designer = _object(config.get('designer'))
     attribution = {'run_id': run.get('run_id')}
     for key in ('provider', 'model'):
         value = run.get(key) or designer.get(key)
@@ -99,6 +100,7 @@ def build_quality_report(run: dict, iterations: list[dict], research_records: li
     return _safe({
         'schema_version': 1,
         **attribution,
+        'generation': {key: config.get(key) or 'unknown' for key in ('system_prompt_version', 'system_prompt_sha256')},
         'funnel': {
             'planned': sum(isinstance(a.get('hypothesis_card'), dict) for a in audits) if any('hypothesis_card' in a for a in audits) else 'not_applicable',
             'parsed': sum(_parsed(r) for r in iterations),
@@ -150,7 +152,8 @@ _GENERATION_DEFAULTS = {'provider': None, 'model': None, 'temperature': 0.7, 'te
                         'max_tokens': 4096, 'planner_mode': 'off', 'critic_mode': 'deterministic',
                         'response_format': 'yaml_strategy',
                         'context_window_budget': 0.85, 'max_context_turns': 6}
-_GENERATION_FIELDS = tuple(_GENERATION_DEFAULTS) + ('features_enabled',)
+_PROMPT_FIELDS = ('system_prompt_version', 'system_prompt_sha256')
+_GENERATION_FIELDS = tuple(_GENERATION_DEFAULTS) + ('features_enabled',) + _PROMPT_FIELDS
 
 
 def _canonical(value):
@@ -301,9 +304,12 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
         values = {key: _canonical(designer.get(key, default) if designer.get(key) is not None else default)
                   for key, default in _GENERATION_DEFAULTS.items()}
         values['features_enabled'] = sorted(k for k, v in features.items() if v is True)
+        values.update({key: config.get(key) or 'unknown' for key in _PROMPT_FIELDS})
         return values
     gen_a, gen_b = generation(config_a), generation(config_b)
-    gen_fields = {key: {'a': gen_a[key], 'b': gen_b[key], 'equal': gen_a[key] == gen_b[key]} for key in _GENERATION_FIELDS}
+    gen_fields = {key: {'a': gen_a[key], 'b': gen_b[key],
+                        'equal': None if key in _PROMPT_FIELDS and 'unknown' in (gen_a[key], gen_b[key]) else gen_a[key] == gen_b[key]}
+                  for key in _GENERATION_FIELDS}
     return _safe({
         'schema_version': 1,
         'a': {'run_id': run_a.get('run_id'), 'report': report_a},
@@ -311,10 +317,11 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
         'corpus': {'comparable': comparable, 'differences': sorted(differences), 'missing': sorted(missing),
                    'fields': fields, 'digest_scope': 'this_response', 'catalog_drift': catalog_drift,
                    'catalog_drift_fraction': drift_fraction, 'catalog_type_changes': type_changes},
-        'generation': {'differences': sorted(k for k, v in gen_fields.items() if not v['equal']),
+        'generation': {'differences': sorted(k for k, v in gen_fields.items() if v['equal'] is False),
                        'fields': gen_fields,
-                       # No se persiste versión de plantilla de prompt: desconocida, nunca igual.
-                       'prompt_template_version': 'unknown'},
+                       'prompt_template_version': (gen_fields['system_prompt_version']
+                                                   if gen_fields['system_prompt_version']['equal'] is not None
+                                                   else 'unknown')},
     })
 
 

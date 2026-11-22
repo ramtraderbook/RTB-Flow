@@ -636,6 +636,21 @@ class StrategyIterator:
                         break
                     logger.info("[StrategyIterator] Loop reanudado en iteración %d", iteration)
 
+                # Record the original base prompt once; never replace resume provenance.
+                if iteration == start_iteration:
+                    try:
+                        identity = self._prompt_builder.system_prompt_identity()
+                        config = await self._storage.get_run_config_dict(run_id)
+                        present = {key: config[key] for key in identity if key in config}
+                        if any(present[key] != identity[key] for key in present):
+                            logger.warning("[StrategyIterator] Existing system prompt identity differs; preserving original for run %s", run_id)
+                        elif not present:
+                            await self._storage.merge_run_config_json(run_id, identity)
+                        elif len(present) != len(identity):
+                            logger.warning("[StrategyIterator] Incomplete system prompt identity; preserving original for run %s", run_id)
+                    except Exception as exc:
+                        logger.warning("[StrategyIterator] System prompt identity not persisted: %s", exc)
+
                 # ── Ejecutar iteración ────────────────────────────────────────────
                 logger.info("[StrategyIterator] Iteración %d/%d", iteration, max_iter)
                 iter_result = await self._run_iteration(

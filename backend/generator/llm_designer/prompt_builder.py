@@ -7,6 +7,7 @@ Lee templates desde archivos .txt y los rellena con el contexto del run.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import random
 from html import escape
@@ -858,6 +859,13 @@ class PromptBuilder:
         if d == "BOTH":
             return random.choice(["LONG", "SHORT"])
         return d
+
+    def system_prompt_identity(self) -> dict[str, str]:
+        """Identify the rendered base strategy system prompt for this run."""
+        return {
+            "system_prompt_version": "v2" if getattr(getattr(self._cfg, "features", None), "system_prompt_v2_v1", False) else "v1",
+            "system_prompt_sha256": hashlib.sha256(self._build_system_prompt().encode("utf-8")).hexdigest(),
+        }
 
     def _build_system_prompt(self) -> str:
         """Retorna el prompt versionado o el texto original sin cambios."""

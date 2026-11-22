@@ -4,6 +4,23 @@ import pytest
 from backend.generator.quality_report import build_quality_report, render_quality_markdown
 
 
+def test_prompt_identity_report_and_comparison():
+    from backend.generator.quality_report import compare_quality_runs
+    a = {'system_prompt_version': 'v1', 'system_prompt_sha256': 'a' * 64}
+    b = {'system_prompt_version': 'v2', 'system_prompt_sha256': 'b' * 64}
+    report_a = build_quality_report({'config_json': json.dumps(a)}, [], [])
+    report_b = build_quality_report({'config': b}, [], [])
+    assert report_a['generation'] == a
+    assert report_b['generation'] == b
+    generation = compare_quality_runs({}, a, report_a, {}, b, report_b)['generation']
+    assert generation['fields']['system_prompt_version'] == {'a': 'v1', 'b': 'v2', 'equal': False}
+    assert generation['fields']['system_prompt_sha256'] == {'a': 'a' * 64, 'b': 'b' * 64, 'equal': False}
+    assert {'system_prompt_version', 'system_prompt_sha256'} <= set(generation['differences'])
+    historical = compare_quality_runs({}, {}, {}, {}, {}, {})['generation']
+    assert historical['prompt_template_version'] == 'unknown'
+    assert historical['fields']['system_prompt_version']['equal'] is None
+
+
 def test_exit_bounds_counts_as_semantic_success():
     report = build_quality_report({}, [{'outcome': 'fail_validate', 'rejection_layer': 'exit_bounds'}], [])
     assert report['funnel']['parsed'] == 1
