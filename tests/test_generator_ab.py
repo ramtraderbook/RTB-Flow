@@ -221,17 +221,15 @@ def test_ambiguous_launch_is_reconciled_by_label(tmp_path):
     assert api.launches == 1 and len(records) == 1 and records[0]['run_id'] == 'llm_acaffc755c6a'
 
 
-def test_ambiguous_launch_not_created_needs_retry_flag(tmp_path):
+def test_ambiguous_launch_not_created_is_never_auto_retried(tmp_path):
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp1', corpus)[:1]
     api = FakeAPI(); api.post_drop = True
     assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
-    api.post_drop = False
-    assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
-    assert api.launches == 1
     assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['reason'] == 'transport'
+    api.post_drop = False
     ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
-    assert api.launches == 2
+    assert api.launches == 1  # could have committed late: manual review only
 
 
 def _launching_plan(tmp_path):
@@ -382,3 +380,47 @@ def test_s5_other_experiment_cannot_launch_during_milestone_replay(tmp_path, mon
         ab.execute(ab.make_plan('exp2', corpus)[:1], api, tmp_path, poll_seconds=0)
     ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
     assert api.launches == 1
+
+
+
+def test_definitive_4xx_rejection_can_be_retried_explicitly(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI(); api.post_error = 422
+    ab.execute(plan, api, tmp_path, poll_seconds=0)
+    api.post_error = None
+    ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert api.launches == 1
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 2
+
+
+def test_5xx_rejection_is_not_auto_retried(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI(); api.post_error = 503
+    ab.execute(plan, api, tmp_path, poll_seconds=0)
+    api.post_error = None
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 1
+
+
+def test_unresolved_launch_of_other_key_blocks_other_experiment(tmp_path):
+    corpus, _ = ab.load_corpus()
+    api = FakeAPI(); api.post_drop = True
+    ab.execute(ab.make_plan('exp2', corpus)[:1], api, tmp_path, poll_seconds=0)   # ambiguous -> launch_failed transport/not_created
+    api.post_drop = False
+    ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert api.launches == 1
+
+
+def test_lock_prevents_concurrent_invocations(tmp_path):
+    corpus, _ = ab.load_corpus()
+    (tmp_path / '.lock').write_text('')
+    api = FakeAPI()
+    with pytest.raises(RuntimeError, match='lock'):
+        ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert api.launches == 0
+    (tmp_path / '.lock').unlink()
+    ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert not (tmp_path / '.lock').exists() and api.launches == 1

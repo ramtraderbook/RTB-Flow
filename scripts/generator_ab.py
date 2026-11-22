@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -222,8 +223,26 @@ def _append(path, record):
         f.flush()
 
 
+def _retryable(record):
+    """Only a definitive 4xx rejection proves no run was created; anything else needs manual review."""
+    return record.get('event') == 'launch_failed' and str(record.get('reason', '')).startswith('http_4') and not record.get('run_id')
+
+
 def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False, reserve_margin_usd=.10):
     out.mkdir(parents=True, exist_ok=True)
+    lock = out / '.lock'
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        raise RuntimeError(f'Another harness invocation holds {lock}; remove it only if no invocation is running.')
+    os.close(fd)
+    try:
+        return _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd):
     path = out / 'results.jsonl'
     session_path = out / 'session.json'
     if not session_path.exists():
@@ -246,11 +265,12 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         if previous.get('event') == 'done': continue
         if previous.get('event') == 'lost' or any(r.get('event') == 'lost' for r in latest.values()):
             break  # spend of a lost run is unknown: fail closed, no further launches
-        if previous.get('event') == 'launch_failed' and previous.get('run_id'):
-            break  # legacy journal: a run was created for this key; never relaunch it
-        # One run at a time across every experiment sharing this journal: an unfinished
-        # run of another key (e.g. a milestone still in Replay) must be resumed first.
-        if any(r.get('event') in ('launching', 'launched') for k, r in latest.items() if k != key):
+        if previous.get('event') == 'launch_failed' and not _retryable(previous):
+            break  # possibly created (timeout, 5xx, not_created, legacy): manual review, never auto-retry
+        # One run at a time across every experiment sharing this journal: any other key that is
+        # unfinished or unresolved (e.g. a milestone still in Replay, an ambiguous launch) blocks.
+        if any(r.get('event') in ('launching', 'launched') or (r.get('event') == 'launch_failed' and not _retryable(r))
+               for k, r in latest.items() if k != key):
             break
         identity = {k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
         label = f"ab:{nonce[:8]}:{digest[:8]}:{item['experiment']}:{item['brief_id']}:{item['arm']}:{item['rep']}"
