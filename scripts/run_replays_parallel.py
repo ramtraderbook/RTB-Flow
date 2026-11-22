@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -37,6 +38,32 @@ RUNNER = PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 FORBIDDEN_PASSTHROUGH = ("--strategy", "--output", "--from", "--to", "--use-nautilus-cache")
 STRATEGY_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(10)}
+
+
+def available_memory_gib() -> tuple[str, float | None]:
+    """Return available physical memory, or an explicitly unavailable probe."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD),
+                            *[(name, ctypes.c_ulonglong) for name in
+                              ("total_phys", "avail_phys", "total_page", "avail_page",
+                               "total_virtual", "avail_virtual", "avail_extended")]]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return "windows", status.avail_phys / 2**30
+        elif sys.platform.startswith("linux"):
+            with open('/proc/meminfo', encoding='ascii') as source:
+                for line in source:
+                    if line.startswith('MemAvailable:'):
+                        return 'linux', int(line.split()[1]) / 2**20
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    return 'unavailable', None
 
 
 def default_workers(n_runs: int) -> int:
@@ -159,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--to", dest="date_to", required=True)
     parser.add_argument("--workers", type=int, default=None, help="Parallel processes (default: up to 2).")
     parser.add_argument("--output", required=True, help="New output directory; one sub-directory per strategy.")
+    parser.add_argument("--worker-ram-gib", type=float, default=3.0, help="Estimated RAM per replay in GiB (default: 3).")
+    parser.add_argument("--reserve-ram-gib", type=float, default=2.0, help="Free RAM reserve in GiB (default: 2).")
+    parser.add_argument("--memory-settle-s", type=float, default=120.0, help="Reserve growth for recently admitted workers (default: 120 seconds).")
+    parser.add_argument("--no-memory-guard", action="store_true", help="Disable memory admission control.")
     args = parser.parse_args(argv)
     if any(not STRATEGY_STEM.fullmatch(s) or s.upper() in WINDOWS_DEVICES for s in args.strategies):
         parser.error("strategy names must be YAML stems using letters, digits, underscores or hyphens")
@@ -170,6 +201,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{flag} is not allowed after --; use full replay option names")
     if args.workers is not None and args.workers < 1:
         parser.error("--workers must be >= 1")
+    if not math.isfinite(args.worker_ram_gib) or args.worker_ram_gib <= 0:
+        parser.error("--worker-ram-gib must be finite and > 0")
+    if not math.isfinite(args.reserve_ram_gib) or args.reserve_ram_gib < 0:
+        parser.error("--reserve-ram-gib must be finite and >= 0")
+    if not math.isfinite(args.memory_settle_s) or args.memory_settle_s < 0:
+        parser.error("--memory-settle-s must be finite and >= 0")
     workers = min(args.workers or default_workers(len(args.strategies)), len(args.strategies))
     root = Path(args.output).absolute()
     try:
@@ -181,21 +218,53 @@ def main(argv: list[str] | None = None) -> int:
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {}
     pending = set()
-    strategies = iter(args.strategies)
+    admitted_at = {}
+    next_index = 0
+    memory_waits = {}
+    wait_started = None
+    guard = {"enabled": not args.no_memory_guard, "worker_ram_gib": args.worker_ram_gib,
+             "reserve_ram_gib": args.reserve_ram_gib, "memory_settle_s": args.memory_settle_s,
+             "required_gib": args.worker_ram_gib * 1.3 + args.reserve_ram_gib,
+             "probe": "not_probed", "throttled": False, "wait_s": 0.0}
+    probe_unavailable = False
+    if guard['enabled']:
+        probe, available = available_memory_gib()
+        probe_unavailable = available is None
+        guard['probe'] = 'unavailable' if probe_unavailable else probe
     interrupted = False
     try:
         while True:
-            while len(pending) < workers:
-                s = next(strategies, None)
-                if s is None:
-                    break
+            while len(pending) < workers and next_index < len(args.strategies):
+                if guard['enabled']:
+                    probe, available = available_memory_gib()
+                    probe_unavailable |= available is None
+                    guard['probe'] = 'unavailable' if probe_unavailable else probe
+                    now = time.monotonic()
+                    young = sum(now - admitted_at[f] < args.memory_settle_s for f in pending)
+                    required = guard['required_gib'] + young * args.worker_ram_gib
+                    # Always permit one replay for forward progress, as before.
+                    if pending and (available is None or available < required):
+                        guard['throttled'] = True
+                        if wait_started is None:
+                            wait_started = time.perf_counter()
+                        break
+                s = args.strategies[next_index]
+                next_index += 1
+                if wait_started is not None:
+                    elapsed = time.perf_counter() - wait_started
+                    memory_waits[s] = elapsed
+                    guard['wait_s'] += elapsed
+                    wait_started = None
                 future = pool.submit(run_one, s, args.date_from, args.date_to, root, extra, manager)
                 futures[s] = future
                 pending.add(future)
+                admitted_at[future] = time.monotonic()
             if not pending:
                 break
             # A bounded wait lets Windows dispatch SIGINT before any replenishment.
             done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                admitted_at.pop(future, None)
     except KeyboardInterrupt:
         interrupted = True
         manager.cancel()
@@ -206,8 +275,15 @@ def main(argv: list[str] | None = None) -> int:
     results = [futures[s].result() if s in futures and not futures[s].cancelled() else
                {"strategy": s, "exit_code": None, "status": "CANCELLED", "elapsed_s": 0,
                 "output_dir": str(root / s)} for s in args.strategies]
+    if wait_started is not None:
+        elapsed = time.perf_counter() - wait_started
+        memory_waits[args.strategies[next_index]] = elapsed
+        guard['wait_s'] += elapsed
+    for result in results:
+        result['memory_wait_s'] = round(memory_waits.get(result['strategy'], 0.0), 3)
+    guard['wait_s'] = round(guard['wait_s'], 3)
     wall = time.perf_counter() - started
-    summary = {"date_from": args.date_from, "date_to": args.date_to, "workers": workers, "passthrough": extra,
+    summary = {"memory_guard": guard, "date_from": args.date_from, "date_to": args.date_to, "workers": workers, "passthrough": extra,
                "wall_s": round(wall, 1), "sum_of_run_s": round(sum(r["elapsed_s"] for r in results), 1),
                "runs": sorted(results, key=lambda r: r["strategy"])}
     (root / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -215,6 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{r['status']:<9} {r['strategy']:<45} {r['elapsed_s']:>8.1f}s "
               f"trades={r.get('total_trades')} pnl={r.get('total_pnl')} "
               f"days={r.get('days_covered')}/{r.get('days_requested')} missing={r.get('days_missing')}")
+    if guard['throttled']:
+        print(f"MEMORY_THROTTLED wait_s={guard['wait_s']}")
+    if probe_unavailable:
+        print("MEMORY_PROBE_UNAVAILABLE: memory headroom unknown; guard admits at most one replay")
     print(f"wall={summary['wall_s']}s sum_of_runs={summary['sum_of_run_s']}s workers={workers}")
     return 130 if interrupted else (0 if all(r["status"] == "OK" for r in results) else 1)
 

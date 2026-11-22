@@ -67,6 +67,20 @@ Run with the Nautilus venv. `--output` must be new. Use full option names after
 Start with the default of up to two workers and measure RAM and elapsed time on
 your workload before increasing concurrency. `--workers 1` is a serial control.
 
+The default memory guard admits another replay only if available physical RAM is
+at least `--worker-ram-gib` × 1.3 + `--reserve-ram-gib` (defaults 3.0 and
+2.0 GiB), plus one `--worker-ram-gib` for each running replay admitted less
+than `--memory-settle-s` seconds ago (default 120). It probes before each
+admission and retries while waiting; it never stops a replay, and always starts
+one when none is running. The settle window is a heuristic: replays may grow
+after it expires, and the estimate is not a hard memory limit. Windows and Linux expose available RAM;
+if the probe is unavailable, the guard fails closed: one replay may run, but no
+additional replay starts until headroom is known or the running replay finishes.
+Use `--no-memory-guard` to disable it. `summary.json` records guard settings,
+probe (`not_probed` when disabled, `unavailable` if a probe failed), throttling
+and wait time, including per-run `memory_wait_s`; throttling prints
+`MEMORY_THROTTLED`, and probe failure prints `MEMORY_PROBE_UNAVAILABLE`.
+
 Relative replay inputs resolve from the caller's working directory, just as in
 an individual replay. Read `summary.json` for each status, raw child `exit_code`,
 requested/covered days and missing dates; `<strategy>/run.log` has child output.
@@ -74,6 +88,38 @@ requested/covered days and missing dates; `<strategy>/run.log` has child output.
 even when the child exited 0; successful runs remain available. Ctrl+C cancels
 queued runs, terminates active child processes and exits 130 after writing a
 summary. A completed result does not itself grant promotion authority.
+
+### Compare replay performance across code trees
+
+Run `scripts/benchmark_nautilus_replay.py` with the Nautilus venv to compare
+fresh processes in alternating paired order, for example:
+
+```bash
+python scripts/benchmark_nautilus_replay.py \
+    --baseline-ref HEAD --candidate-tree . --strategy momentum_long \
+    --from 2026-03-09 --to 2026-03-11 --pairs 3 \
+    --output results/replay_benchmark -- --data-dir "$PWD/data" --capital 1000 --leverage 5
+```
+
+A `--baseline-ref` export contains only tracked files, so pass `--data-dir`
+explicitly. Gitignored inputs that the replay reads from its own tree, such as
+the funding table `data/btcusdt/funding_rate/funding_rates.json`, are missing
+from that export: funding may be modelled on one side only and parity fails.
+For economic comparisons that need them, use `--baseline-tree PATH` with a
+checkout that has the same inputs. With `--pairs 1` the first run pays the
+cold-start cost, so prefer 3 or more pairs.
+
+Use `--baseline-tree PATH` instead of `--baseline-ref REF` for an existing tree.
+The output directory must be new. Replay options follow `--`; cache mode and
+benchmark-owned options are rejected. Explicit replay path options resolve relative
+to the caller, and path options must use their full names. `--parity-report` is
+a boolean switch, not a path. `--hash-registry` also checks the ordered
+stream of `RegistryAdapter.set` and `set_snapshot` writes, adding overhead to
+both sides; in-place mutation of an already published object is not seen. `summary.json`
+reports per-run wall/CPU/peak memory, paired deltas and parity of trades, equity
+and stable metrics. Exit 1 indicates a failure or parity mismatch. Timings depend
+on host load; fixture parity is not a substitute for real-data fidelity evidence
+or live/paper validation.
 
 ### Execution evidence
 

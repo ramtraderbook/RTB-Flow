@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -233,6 +235,90 @@ def test_cancel_kills_unresponsive_child_and_blocks_new_launch(monkeypatch):
     monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('launched after cancellation'))
     assert manager.start(['never']) is None
     assert events == ['terminate', 'wait', 'kill']
+
+
+@pytest.mark.parametrize('available,disabled,expected_peak,throttled', [
+    (0, False, 1, True), (6, False, 1, True), (100, False, 3, False),
+    (None, False, 1, True), (None, True, 3, False), (0, True, 3, False),
+])
+def test_memory_admission(tmp_path, monkeypatch, capsys, available, disabled, expected_peak, throttled):
+    lock = threading.Lock()
+    active = peak = 0
+    def stub(strategy, date_from, date_to, root, extra, manager):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.3)
+        with lock:
+            active -= 1
+        return {'strategy': strategy, 'exit_code': 0, 'status': 'OK', 'elapsed_s': 0.3, 'output_dir': str(root / strategy)}
+    monkeypatch.setattr(rp, 'run_one', stub)
+    def probe():
+        if disabled:
+            pytest.fail('disabled guard probed memory')
+        return ('linux', available) if available is not None else ('unavailable', None)
+    monkeypatch.setattr(rp, 'available_memory_gib', probe)
+    root = tmp_path / 'batch'
+    args = ['--strategies', 'a', 'b', 'c', '--from', DAY, '--to', DAY, '--workers', '3', '--output', str(root)]
+    assert rp.main(args + (['--no-memory-guard'] if disabled else [])) == 0
+    summary = json.loads((root / 'summary.json').read_text())
+    guard = summary['memory_guard']
+    assert peak == expected_peak and guard['throttled'] is throttled
+    assert guard['enabled'] is not disabled
+    assert guard['required_gib'] == pytest.approx(5.9)
+    assert guard['probe'] == ('not_probed' if disabled else 'unavailable' if available is None else 'linux')
+    assert (guard['wait_s'] > 0) is throttled
+    assert all(r['status'] == 'OK' and 'memory_wait_s' in r for r in summary['runs'])
+    output = capsys.readouterr().out
+    assert ('MEMORY_THROTTLED' in output) is throttled
+    assert ('MEMORY_PROBE_UNAVAILABLE' in output) is (available is None and not disabled)
+
+
+@pytest.mark.parametrize('option,value', [('--worker-ram-gib', '0'), ('--worker-ram-gib', 'nan'),
+    ('--reserve-ram-gib', '-1'), ('--reserve-ram-gib', 'inf'), ('--memory-settle-s', 'nan')])
+def test_invalid_memory_options(tmp_path, capsys, option, value):
+    root = tmp_path / 'batch'
+    with pytest.raises(SystemExit) as exc:
+        rp.main(['--strategies', 'a', '--from', DAY, '--to', DAY, '--output', str(root), option, value])
+    assert exc.value.code == 2 and not root.exists()
+    output = capsys.readouterr()
+    assert not output.out and 'error:' in output.err
+
+
+def test_burst_reserves_young_workers_until_settled(tmp_path, monkeypatch):
+    clock = [0.0]
+    submitted = []
+    probes = []
+    class Future:
+        def __init__(self, strategy): self.strategy = strategy
+        def cancelled(self): return False
+        def result(self):
+            return {'strategy': self.strategy, 'exit_code': 0, 'status': 'OK',
+                    'elapsed_s': 0, 'output_dir': self.strategy}
+    class Pool:
+        def __init__(self, **kwargs): pass
+        def submit(self, fn, strategy, *args):
+            future = Future(strategy); submitted.append(future); return future
+        def shutdown(self, **kwargs): pass
+    def fake_wait(pending, **kwargs):
+        assert len(submitted) == int(clock[0] / 120) + 1
+        if len(submitted) < 4:
+            clock[0] += 120
+            return set(), pending
+        return pending, set()
+    def probe():
+        probes.append(clock[0])
+        return 'linux', 6
+    monkeypatch.setattr(rp, 'ThreadPoolExecutor', Pool)
+    monkeypatch.setattr(rp, 'wait', fake_wait)
+    monkeypatch.setattr(rp.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(rp, 'available_memory_gib', probe)
+    root = tmp_path / 'batch'
+    assert rp.main(['--strategies', 'a', 'b', 'c', 'd', '--from', DAY, '--to', DAY,
+                    '--workers', '4', '--output', str(root)]) == 0
+    assert probes == [0, 0, 0, 120, 120, 240, 240, 360]
+    assert json.loads((root / 'summary.json').read_text())['memory_guard']['throttled']
 
 
 def test_default_workers_is_conservative(monkeypatch):
