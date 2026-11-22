@@ -3261,7 +3261,6 @@ async def _start_llm_run_locked(
         # Enriquecer config_json con la config del designer para que el worker pueda reconstruirla
         designer_dict = {
             "provider": designer_config.provider,
-            "provider_fallback": designer_config.provider_fallback,
             "model": designer_config.model,
             "temperature": designer_config.temperature,
             # M-4: sin esto el override manual de temperatura se perdía en el
@@ -3277,6 +3276,9 @@ async def _start_llm_run_locked(
             "context_window_budget": designer_config.context_window_budget,
             "max_context_turns": designer_config.max_context_turns,
         }
+        # Preserve pre-fallback request admission hashes for the default.
+        if designer_config.provider_fallback != 'openai':
+            designer_dict['provider_fallback'] = designer_config.provider_fallback
         if 'planner_mode' in body.designer.model_fields_set:
             designer_dict['planner_mode'] = designer_config.planner_mode
         if 'critic_mode' in body.designer.model_fields_set:

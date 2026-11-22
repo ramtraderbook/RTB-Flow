@@ -688,6 +688,12 @@ class StrategyIterator:
                     summary.stop_reason = StopReason.STOPPED
                     break
 
+                if summary.total_cost_usd >= self._cfg.max_budget_usd:
+                    summary.failed_count += int(not iter_result.passed)
+                    summary.passed_count += int(iter_result.passed)
+                    summary.stop_reason = StopReason.BUDGET_EXCEEDED
+                    break
+
                 consecutive_failures = next_consecutive_failures(consecutive_failures, iter_result)
                 if iter_result.passed:
                     summary.passed_count += 1
@@ -701,7 +707,7 @@ class StrategyIterator:
                         logger.warning(
                             "[StrategyIterator] No se pudo persistir winner a memoria: %s", exc,
                         )
-                elif getattr(iter_result, "transient_provider_error", False):
+                elif iter_result.outcome == IterationOutcome.FAIL_PROVIDER:
                     # Provider error transitorio (HTTP 5xx, timeout, etc) — NO es
                     # falla del LLM ni del YAML. NO debe consumir max_failures.
                     summary.failed_count += 1  # sí contar en stats globales
@@ -1388,6 +1394,37 @@ class StrategyIterator:
         logger.warning("[StrategyIterator] Zen credit exhaustion: switched to openai/gpt-6.1-sol at iteration %d", iteration)
         return True
 
+    async def _generate_with_credit_fallback(self, request, iteration, current_cost=0.0, provider=None):
+        """Retry the same request once after a run-wide credit switch."""
+        from backend.llm.base import LLMUsage
+        try:
+            return await (provider or self._provider).generate(request)
+        except Exception as exc:
+            usage = getattr(exc, 'usage', None)
+            billed = usage.estimated_cost_usd if isinstance(usage, LLMUsage) else 0.0
+            if self._total_cost + current_cost + billed >= self._cfg.max_budget_usd:
+                raise
+            if not await self._switch_credit_provider(exc, iteration):
+                raise
+            request.model = self._cfg.model
+            try:
+                response = await self._provider.generate(request)
+            except Exception as retry_error:
+                if isinstance(usage, LLMUsage):
+                    retry_usage = getattr(retry_error, 'usage', None)
+                    if not isinstance(retry_usage, LLMUsage):
+                        retry_usage = LLMUsage()
+                    retry_usage.prompt_tokens += usage.prompt_tokens
+                    retry_usage.completion_tokens += usage.completion_tokens
+                    retry_usage.estimated_cost_usd += usage.estimated_cost_usd
+                    retry_error.usage = retry_usage
+                raise
+            if isinstance(usage, LLMUsage):
+                response.usage.prompt_tokens += usage.prompt_tokens
+                response.usage.completion_tokens += usage.completion_tokens
+                response.usage.estimated_cost_usd += usage.estimated_cost_usd
+            return response
+
     async def _run_iteration(
         self,
         iteration: int,
@@ -1410,6 +1447,7 @@ class StrategyIterator:
             if self._hypothesis_planner is None:
                 self._hypothesis_planner = HypothesisPlanner(self._provider)
             planner = self._hypothesis_planner
+            planner.generate_request = lambda request, cost: self._generate_with_credit_fallback(request, iteration, cost, planner.provider)
             # Respect the remaining run budget, including retries inside the planner.
             planner.max_budget_usd = max(0.0, self._cfg.max_budget_usd - self._total_cost)
             allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
@@ -1457,7 +1495,7 @@ class StrategyIterator:
                         rejection_payload={'error_type': type(exc).__name__, 'status_code': getattr(exc, 'status_code', None), 'provider': getattr(exc, 'provider', None), **planner_details},
                     )
                     from backend.llm.exceptions import LLMConfigError
-                    if isinstance(exc, LLMConfigError):
+                    if isinstance(exc, LLMConfigError) and not is_credit_exhaustion(exc):
                         logger.error('[StrategyIterator] Error de configuración del provider — abortando run para no agotar el presupuesto en reintentos inútiles.')
                         raise exc
                 else:
@@ -1563,13 +1601,7 @@ class StrategyIterator:
                                   f"{self._cfg.provider}/{self._cfg.model or 'default'}")
         t_llm_start = time.time()
         try:
-            try:
-                response = await self._provider.generate(request)
-            except Exception as zen_error:
-                if not await self._switch_credit_provider(zen_error, iteration):
-                    raise
-                request.model = self._cfg.model
-                response = await self._provider.generate(request)
+            response = await self._generate_with_credit_fallback(request, iteration, result.cost_usd)
         except Exception as exc:
             from backend.llm.exceptions import (
                 LLMConfigError, LLMAPIError, LLMTimeoutError, LLMConnectionError,
@@ -1643,7 +1675,7 @@ class StrategyIterator:
                 await self._persist_iteration(result, iteration)
 
             # Errores de configuración/credenciales NO se resuelven reintentando.
-            if isinstance(exc, LLMConfigError):
+            if isinstance(exc, LLMConfigError) and not is_credit_exhaustion(exc):
                 logger.error(
                     "[StrategyIterator] Error de configuración del provider — "
                     "abortando run para no agotar el presupuesto en reintentos inútiles."
@@ -2766,7 +2798,7 @@ class StrategyIterator:
                 retry_request = self._structured_request(retry_request, retry_adapter)
 
             try:
-                retry_response = await self._provider.generate(retry_request)
+                retry_response = await self._generate_with_credit_fallback(retry_request, iteration, result.cost_usd)
             except Exception as exc:
                 from backend.llm.base import LLMUsage
                 billed_usage = getattr(exc, "usage", None)
@@ -2778,6 +2810,13 @@ class StrategyIterator:
                     "[StrategyIterator] Error LLM en semantic retry iter=%d intento=%d: %s",
                     iteration, attempt + 1, exc,
                 )
+                if is_credit_exhaustion(exc):
+                    result.outcome = IterationOutcome.FAIL_PROVIDER
+                    result.error_msg = f'Provider error [{type(exc).__name__}]: {exc}'
+                    result.transient_provider_error = False
+                    await self._persist_rejected(result, iteration, 'provider', result.error_msg,
+                                                 {'error_type': type(exc).__name__, 'status_code': getattr(exc, 'status_code', None), 'provider': getattr(exc, 'provider', None)})
+                    return yaml_dict, result, True
                 # Si el LLM falla en el retry, usar la versión anterior y continuar
                 break
 

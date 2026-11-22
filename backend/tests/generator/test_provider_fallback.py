@@ -153,3 +153,129 @@ async def test_iteration_fallback(tmp_path, monkeypatch, kind):
             assert "provider_fallback_event" not in await storage.get_run_config_dict("fallback")
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['planner', 'repair'])
+@pytest.mark.parametrize('mode', ['switch', 'disabled', 'unconfigured'])
+async def test_secondary_request_credit_fallback(stage, mode, tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.generator.features import GeneratorFeatures
+    from backend.generator.llm_designer import iterator as module
+    from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
+    from backend.generator.llm_designer.models import DesignerConfig, IterationOutcome, IterationResult
+    from backend.generator.models import LLMRunConfig
+    from backend.llm import factory
+    from backend.llm.base import LLMResponse, LLMUsage
+
+    run = LLMRunConfig(run_id='secondary', strategy_brief='test', date_from='2026-01-01', date_to='2026-01-02', indicator_filters={'modules': ['general']}, catalog_snapshot={'allowed_catalog': {'general': []}})
+    cfg = DesignerConfig(provider='opencode_zen', model='deepseek-v4.1-flash', provider_fallback='none' if mode == 'disabled' else 'openai', planner_mode='separate', features=GeneratorFeatures(hypothesis_planner_v1=stage == 'planner'))
+    zen, openai, storage = MagicMock(), MagicMock(), MagicMock()
+    zen.default_model = 'deepseek-v4.1-flash'
+    zen.generate = AsyncMock(side_effect=LLMAPIError('payment required', status_code=402, provider='opencode_zen'))
+    openai.generate = AsyncMock(return_value=LLMResponse(content='bad', model='gpt-6.1-sol', provider='openai', usage=LLMUsage(prompt_tokens=2, completion_tokens=3, estimated_cost_usd=.01)))
+    storage.get_run_config_dict = AsyncMock(return_value={})
+    storage.merge_run_config_json = AsyncMock()
+    storage.save_rejected_strategy = AsyncMock()
+    storage.save_llm_iteration = AsyncMock()
+    monkeypatch.setattr(factory, 'list_available_providers', lambda: [{'provider': 'openai', 'configured': mode != 'unconfigured'}])
+    monkeypatch.setattr(module, 'get_provider', MagicMock(return_value=openai))
+    it = module.StrategyIterator(run, cfg, storage, zen, hypothesis_planner=HypothesisPlanner(zen, max_retries=0))
+    if stage == 'planner':
+        result = await it._run_iteration(1, None, str(tmp_path), str(tmp_path))
+    else:
+        issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
+        monkeypatch.setattr(module, 'validate_strategy_for_archetype', lambda **kw: SimpleNamespace(is_valid=False, errors=[issue]))
+        result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PARSE)
+        _, result, _ = await it._run_semantic_validation_with_retry({}, result, 1, 0, 0, 0, 0, run.run_id)
+    if mode == 'switch':
+        openai.generate.assert_awaited_once()
+        assert openai.generate.await_args.args[0].model == 'gpt-6.1-sol'
+        event = storage.merge_run_config_json.await_args.args[1]['provider_fallback_event']
+        assert event['iteration'] == 1 and event['reason'] == 'credit_exhaustion'
+        assert 'switched to openai' in caplog.text
+        assert result.cost_usd == pytest.approx(.01)
+    else:
+        openai.generate.assert_not_awaited()
+        assert result.outcome == IterationOutcome.FAIL_PROVIDER
+        storage.merge_run_config_json.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_last_iteration_repair_credit_stops_run(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from backend.generator.llm_designer import iterator as module
+    from backend.generator.llm_designer.hypothesis_planner import PlannerResult
+    from backend.generator.llm_designer.models import IterationOutcome, StopReason
+    from backend.tests.generator.test_hypothesis_planner_iterator import setup_iterator
+    from backend.tests.generator.test_structured_iterator import _enable_structured, _valid_draft_json
+
+    it, provider, _, storage = setup_iterator(False, 'off', PlannerResult())
+    _enable_structured(it)
+    it._cfg.provider = 'opencode_zen'
+    it._cfg.provider_fallback = 'none'
+    it._run.max_iterations = 3
+    draft, _ = _valid_draft_json()
+    names = [c['indicator'] for group in ('required_conditions', 'optional_conditions') for c in json.loads(draft)[group]]
+    it._structured_adapter().allowed_catalog = {'general': names}
+    response = provider.generate.return_value
+    response.content = draft
+    provider.generate.side_effect = [item for _ in range(3) for item in (response, LLMAPIError('payment required', status_code=402, provider='opencode_zen'))]
+    storage.get_run_config_dict = AsyncMock(return_value={})
+    storage.merge_run_config_json = AsyncMock()
+    storage.update_run_stats = AsyncMock()
+    storage.mark_run_completed = AsyncMock()
+    issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
+    monkeypatch.setattr(module, 'validate_strategy_for_archetype', lambda **kw: SimpleNamespace(is_valid=False, errors=[issue]))
+    summary = await it.run(str(tmp_path), str(tmp_path))
+    assert [item.outcome for item in summary.iterations] == [IterationOutcome.FAIL_PROVIDER] * 3
+    assert summary.stop_reason == StopReason.PROVIDER_UNAVAILABLE
+    assert provider.generate.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_repair_credit_at_budget_does_not_retry_and_stops(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.generator.llm_designer import iterator as module
+    from backend.generator.llm_designer.hypothesis_planner import PlannerResult
+    from backend.generator.llm_designer.models import StopReason
+    from backend.llm import factory
+    from backend.llm.base import LLMUsage
+    from backend.tests.generator.test_hypothesis_planner_iterator import setup_iterator
+    from backend.tests.generator.test_structured_iterator import _enable_structured, _valid_draft_json
+
+    it, provider, _, storage = setup_iterator(False, 'off', PlannerResult())
+    _enable_structured(it)
+    it._cfg.provider = 'opencode_zen'
+    it._cfg.provider_fallback = 'openai'
+    it._cfg.max_budget_usd = 1.0
+    it._run.max_iterations = 1
+    draft, _ = _valid_draft_json()
+    names = [c['indicator'] for group in ('required_conditions', 'optional_conditions') for c in json.loads(draft)[group]]
+    it._structured_adapter().allowed_catalog = {'general': names}
+    response = provider.generate.return_value
+    response.content = draft
+    error = LLMAPIError('payment required', status_code=402, provider='opencode_zen')
+    error.usage = LLMUsage(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=.8)
+    provider.generate.side_effect = [response, error]
+    openai = MagicMock()
+    from backend.llm.base import LLMResponse
+    openai.generate = AsyncMock(return_value=LLMResponse(content='bad', model='gpt-6.1-sol', provider='openai'))
+    monkeypatch.setattr(module, 'get_provider', MagicMock(return_value=openai))
+    monkeypatch.setattr(factory, 'list_available_providers', lambda: [{'provider': 'openai', 'configured': True}])
+    storage.get_run_config_dict = AsyncMock(return_value={})
+    storage.merge_run_config_json = AsyncMock()
+    storage.update_run_stats = AsyncMock()
+    storage.mark_run_completed = AsyncMock()
+    issue = SimpleNamespace(rule_id='R02', message='bad', offending_indicators=[], details={})
+    monkeypatch.setattr(module, 'validate_strategy_for_archetype', lambda **kw: SimpleNamespace(is_valid=False, errors=[issue]))
+    summary = await it.run(str(tmp_path), str(tmp_path))
+    assert summary.stop_reason == StopReason.BUDGET_EXCEEDED
+    assert summary.total_cost_usd == pytest.approx(1.0)
+    openai.generate.assert_not_awaited()
+    assert not any('provider_fallback_event' in call.args[1] for call in storage.merge_run_config_json.await_args_list)
