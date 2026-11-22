@@ -119,7 +119,7 @@ def _pct_diff(price: float, level: float) -> float | None:
 
 
 def _find_nearest_nodes(
-    profile: dict, price: float
+    profile: dict, price: float, sorted_levels: list | None = None
 ) -> tuple[float | None, float | None]:
     """Encuentra el High-Volume Node y Low-Volume Node más cercanos a `price`.
 
@@ -140,18 +140,30 @@ def _find_nearest_nodes(
         (hvn_price, lvn_price) — None por lado si no hay candidato calificado,
         o si el perfil tiene <3 bins, o si el volumen del VPOC es <= 0
         (perfil plano/vacío → sin extremo interior real).
+
+    `sorted_levels`, si se pasa, debe ser exactamente `sorted(profile.items())`
+    (las calculadoras lo cachean para no reordenar el perfil en cada publicación).
     """
     if not price:
         return None, None
-    sorted_levels = sorted(profile.items())
+    if sorted_levels is None:
+        sorted_levels = sorted(profile.items())
+    return _nearest_from_candidates(_scan_node_candidates(sorted_levels), price)
+
+
+def _scan_node_candidates(sorted_levels: list) -> tuple[list[float], list[float]] | None:
+    """Candidatos HVN/LVN de `_find_nearest_nodes`; no depende del precio actual.
+
+    Returns None cuando no hay extremo interior posible (<3 bins o VPOC <= 0).
+    """
     n = len(sorted_levels)
     if n < 3:
-        return None, None
+        return None
 
     vols = [v["vol"] for _, v in sorted_levels]
     vpoc_vol = max(vols)
     if vpoc_vol <= 0:
-        return None, None
+        return None
 
     hvn_candidates: list[float] = []
     lvn_candidates: list[float] = []
@@ -164,14 +176,23 @@ def _find_nearest_nodes(
             hvn_candidates.append(price_i)
         if vol_i < prev_vol and vol_i < next_vol and vol_i <= LVN_MAX_VPOC_FRACTION * vpoc_vol:
             lvn_candidates.append(price_i)
+    return hvn_candidates, lvn_candidates
 
+
+def _nearest_from_candidates(
+    candidates: tuple[list[float], list[float]] | None, price: float
+) -> tuple[float | None, float | None]:
+    """Candidato más cercano a `price` por lado; empates al precio más bajo."""
+    if candidates is None:
+        return None, None
+    hvn_candidates, lvn_candidates = candidates
     hvn = min(hvn_candidates, key=lambda p: abs(price - p)) if hvn_candidates else None
     lvn = min(lvn_candidates, key=lambda p: abs(price - p)) if lvn_candidates else None
     return hvn, lvn
 
 
 def _classify_shape(
-    profile: dict, vpoc_price: float | None
+    profile: dict, vpoc_price: float | None, sorted_levels: list | None = None
 ) -> tuple[str | None, str | None]:
     """Clasifica la FORMA del histograma de Volume Profile y deriva un bias.
 
@@ -204,7 +225,8 @@ def _classify_shape(
     """
     if not vpoc_price:
         return None, None
-    sorted_levels = sorted(profile.items())
+    if sorted_levels is None:
+        sorted_levels = sorted(profile.items())
     n = len(sorted_levels)
     if n < 3:
         return None, None
@@ -294,7 +316,26 @@ class _TapTracker:
 
 # ─── _VPCalculator ────────────────────────────────────────────────────────────
 
-class _VPCalculator:
+class _SortedLevelsMixin:
+    """Cachea `sorted(self._profile.items())` mientras no cambie el set de buckets.
+
+    Las entradas referencian los dicts vivos de cada bucket, así que las sumas
+    in-place de volumen se ven sin reordenar. El set de buckets solo crece (los
+    trades agregan claves) salvo en los métodos que limpian y rellenan el perfil,
+    que invalidan el cache ANTES de recalcular; el chequeo de longitud cubre las
+    claves nuevas. Las listas devueltas son de solo lectura.
+    """
+
+    _levels_cache: list | None = None
+
+    def _sorted_levels(self) -> list:
+        levels = self._levels_cache
+        if levels is None or len(levels) != len(self._profile):
+            levels = self._levels_cache = sorted(self._profile.items())
+        return levels
+
+
+class _VPCalculator(_SortedLevelsMixin):
     """Calcula VP para un timeframe basado en trades en vivo.
 
     Mantiene un perfil de volumen por bin de precio y calcula
@@ -333,7 +374,7 @@ class _VPCalculator:
         if not self._profile:
             return {}
 
-        sorted_levels = sorted(self._profile.items())
+        sorted_levels = self._sorted_levels()
         total_vol = sum(v["vol"] for v in self._profile.values())
 
         if total_vol == 0:
@@ -405,6 +446,7 @@ class _VPCalculator:
             klines: Lista de dicts con high, low, close, volume.
         """
         self._profile.clear()
+        self._levels_cache = None
         for k in klines:
             h = k.get("high", 0)
             l = k.get("low", 0)
@@ -424,12 +466,13 @@ class _VPCalculator:
         if result:
             self._bar_profiles.append({**result, "bar_start_ms": self._bar_start_ms})
         self._profile = defaultdict(lambda: {"vol": 0.0, "buy": 0.0, "sell": 0.0})
+        self._levels_cache = None
         return result
 
 
 # ─── _KlineVPCalculator ────────────────────────────────────────────────────────
 
-class _KlineVPCalculator:
+class _KlineVPCalculator(_SortedLevelsMixin):
     """Calcula VP para timeframes basados en klines históricos (1M, 6M, 1Y).
 
     Cada kline aporta su volumen al bin correspondiente a su precio typical.
@@ -451,6 +494,9 @@ class _KlineVPCalculator:
         )
         self._klines: deque[dict] = deque(maxlen=max_klines)
         self._current: dict = {}
+        # Candidatos HVN/LVN: el perfil kline solo cambia en _build_profile.
+        self._node_candidates: tuple | None = None
+        self._node_candidates_valid = False
 
     def _typical_price(self, kline: dict) -> float:
         """Precio typical = (H + L + C) / 3."""
@@ -465,6 +511,9 @@ class _KlineVPCalculator:
             return {}
 
         self._profile.clear()
+        # Invalidar ANTES de rellenar: _compute() corre dentro de este método.
+        self._levels_cache = None
+        self._node_candidates_valid = False
         for k in self._klines:
             tp = self._typical_price(k)
             vol = k.get("volume", 0)
@@ -479,7 +528,7 @@ class _KlineVPCalculator:
         if not self._profile:
             return {}
 
-        sorted_levels = sorted(self._profile.items())
+        sorted_levels = self._sorted_levels()
         total_vol = sum(v["vol"] for v in self._profile.values())
 
         if total_vol == 0:
@@ -555,6 +604,15 @@ class _KlineVPCalculator:
         self._current = self._build_profile()
         return self._current
 
+    def nearest_nodes(self, price: float) -> tuple[float | None, float | None]:
+        """Igual a `_find_nearest_nodes(self._profile, price)`, sin reescanear el perfil."""
+        if not price:
+            return None, None
+        if not self._node_candidates_valid:
+            self._node_candidates = _scan_node_candidates(self._sorted_levels())
+            self._node_candidates_valid = True
+        return _nearest_from_candidates(self._node_candidates, price)
+
     def get_current(self) -> dict:
         """Retorna el último cálculo de VPOC/VAH/VAL calculado."""
         return self._current
@@ -599,7 +657,11 @@ class NakedVPOCTracker:
         }
 
     def _get_tolerance(self, timeframe: str, vpoc_price: float) -> float:
-        """Tolerancia absoluta en USD basada en porcentaje por TF."""
+        """Tolerancia absoluta en USD basada en porcentaje por TF.
+
+        `check_touched` repite esta misma cuenta inline (corre en cada trade);
+        mantener ambas idénticas.
+        """
         pct = self._TOLERANCE_BY_TF.get(timeframe, 0.0005)
         return vpoc_price * pct
 
@@ -647,12 +709,15 @@ class NakedVPOCTracker:
         """
         all_removed: list[dict] = []
         remaining: dict[str, list[dict]] = {}
+        # Corre en cada trade: misma cuenta que _get_tolerance, inline.
+        tolerance_by_tf = self._TOLERANCE_BY_TF
 
         for category, vpocs in self._vpocs.items():
             still_valid = []
             for vpoc in vpocs:
-                tol = self._get_tolerance(vpoc["timeframe"], vpoc["price"])
-                if abs(current_price - vpoc["price"]) <= tol:
+                vpoc_price = vpoc["price"]
+                tol = vpoc_price * tolerance_by_tf.get(vpoc["timeframe"], 0.0005)
+                if abs(current_price - vpoc_price) <= tol:
                     all_removed.append(vpoc)
                 else:
                     still_valid.append(vpoc)
@@ -1067,7 +1132,8 @@ class VolumeProfileCalculator:
                 # Distance-to-VPOC/VAH + nearest HVN/LVN (P1a enrichment)
                 result[f"price_vs_vpoc_{tf}_pct"] = _pct_diff(price, vp["vpoc"])
                 result[f"price_vs_vah_{tf}_pct"] = _pct_diff(price, vp["vah"])
-                hvn, lvn = _find_nearest_nodes(calc._profile, price)
+                levels = calc._sorted_levels()
+                hvn, lvn = _find_nearest_nodes(calc._profile, price, levels)
                 result[f"hvn_nearest_{tf}"] = hvn
                 result[f"lvn_nearest_{tf}"] = lvn
 
@@ -1080,7 +1146,7 @@ class VolumeProfileCalculator:
                 result[f"value_area_state_{tf}"] = self._value_area_state(price, vp["vah"], vp["val"])
 
                 # Profile shape + bias (p2c) — trade-TF-only, screening-tier.
-                shape, bias = _classify_shape(calc._profile, vp["vpoc"])
+                shape, bias = _classify_shape(calc._profile, vp["vpoc"], levels)
                 result[f"profile_shape_{tf}"] = shape
                 result[f"profile_bias_{tf}"] = bias
 
@@ -1109,7 +1175,7 @@ class VolumeProfileCalculator:
                 # Distance-to-VPOC/VAH + nearest HVN/LVN (P1a enrichment)
                 result[f"price_vs_vpoc_{tf}_pct"] = _pct_diff(price, vp["vpoc"])
                 result[f"price_vs_vah_{tf}_pct"] = _pct_diff(price, vp["vah"])
-                hvn, lvn = _find_nearest_nodes(calc._profile, price)
+                hvn, lvn = calc.nearest_nodes(price)
                 result[f"hvn_nearest_{tf}"] = hvn
                 result[f"lvn_nearest_{tf}"] = lvn
 
