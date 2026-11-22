@@ -346,3 +346,39 @@ def test_lost_run_is_never_relaunched_even_with_retry_flag(tmp_path):
     api.missing = False
     ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
     assert api.launches == 1
+
+
+def test_s5_timeout_before_commit_does_not_repost(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    api = FakeAPI()
+    api.post_drop = True
+    ab.execute(plan, api, tmp_path, poll_seconds=0)   # POST lost, nothing found yet -> launch_failed
+    api.post_drop = False
+    api.runs = [{'run_id': 'llm_acaffc755c6a', 'created_at': '9999-01-01T00:00:00+00:00',
+                 'config_json': json.dumps({'label': api.bodies[0]['run_config']['label']})}]
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 1
+
+
+def test_s5_legacy_not_found_record_is_never_retried(tmp_path):
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    (tmp_path / 'session.json').write_text(json.dumps({'nonce': 'a' * 32}))
+    key = {k: plan[0][k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
+    (tmp_path / 'results.jsonl').write_text(json.dumps({**key, 'event': 'launch_failed', 'run_id': 'llm_old',
+                                                         'reason': 'not_found', 'manifest_sha256': digest}) + '\n')
+    api = FakeAPI()
+    ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
+    assert api.launches == 0
+
+
+def test_s5_other_experiment_cannot_launch_during_milestone_replay(tmp_path, monkeypatch):
+    corpus, _ = ab.load_corpus()
+    api = FakeAPI(state='VALIDATING')
+    def interrupt(_seconds): raise KeyboardInterrupt
+    monkeypatch.setattr(ab.time, 'sleep', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ab.execute(ab.make_plan('exp2', corpus)[:1], api, tmp_path, poll_seconds=0)
+    ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert api.launches == 1

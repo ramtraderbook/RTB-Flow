@@ -246,6 +246,12 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         if previous.get('event') == 'done': continue
         if previous.get('event') == 'lost' or any(r.get('event') == 'lost' for r in latest.values()):
             break  # spend of a lost run is unknown: fail closed, no further launches
+        if previous.get('event') == 'launch_failed' and previous.get('run_id'):
+            break  # legacy journal: a run was created for this key; never relaunch it
+        # One run at a time across every experiment sharing this journal: an unfinished
+        # run of another key (e.g. a milestone still in Replay) must be resumed first.
+        if any(r.get('event') in ('launching', 'launched') for k, r in latest.items() if k != key):
+            break
         identity = {k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
         label = f"ab:{nonce[:8]}:{digest[:8]}:{item['experiment']}:{item['brief_id']}:{item['arm']}:{item['rep']}"
         if previous.get('event') == 'launching':
@@ -254,9 +260,15 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
                 previous = {'event': 'launched', 'run_id': found}
                 _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
             else:
-                previous = {'event': 'launch_failed'}
-                _append(path, {**identity, 'event': 'launch_failed', 'reason': 'not_created', 'manifest_sha256': digest})
+                previous = {'event': 'launch_failed', 'launching_at': previous['launching_at']}
+                _append(path, {**identity, 'event': 'launch_failed', 'reason': 'not_created', 'launching_at': previous['launching_at'], 'manifest_sha256': digest})
         if previous.get('event') == 'launch_failed' and not retry_failed: break
+        if previous.get('event') == 'launch_failed' and previous.get('launching_at'):
+            # The earlier POST may have committed after it failed: reconcile again before re-POSTing.
+            found = _find_run_by_label(client, label, previous['launching_at'])
+            if found:
+                previous = {'event': 'launched', 'run_id': found}
+                _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
         if previous.get('event') == 'launched':
             run_id = previous['run_id']
         else:
@@ -275,7 +287,7 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
                 found = _find_run_by_label(client, label, launching_at)
                 if not found:
                     reason = f'http_{exc.code}' if isinstance(exc, HTTPError) else 'transport'
-                    _append(path, {**identity, 'event': 'launch_failed', 'reason': reason, 'manifest_sha256': digest})
+                    _append(path, {**identity, 'event': 'launch_failed', 'reason': reason, 'launching_at': launching_at, 'manifest_sha256': digest})
                     break
                 response = {'run_id': found}
                 _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
