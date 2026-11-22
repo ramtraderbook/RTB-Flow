@@ -424,3 +424,44 @@ def test_lock_prevents_concurrent_invocations(tmp_path):
     (tmp_path / '.lock').unlink()
     ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
     assert not (tmp_path / '.lock').exists() and api.launches == 1
+
+
+@pytest.mark.parametrize("event", ["launching", "launch_failed"])
+def test_s5_ambiguous_journal_record_never_reposts(tmp_path, event):
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan("exp1", corpus)[:1]
+    identity = {k: plan[0][k] for k in ("experiment", "brief_id", "arm", "rep")}
+    record = {**identity, "event": event, "manifest_sha256": digest}
+    if event == "launching":
+        record["launching_at"] = "2026-11-22T00:00:00+00:00"
+    else:
+        record["reason"] = "http_409"  # legacy: no timestamp or run ID
+    (tmp_path / "session.json").write_text(json.dumps({"nonce": "a" * 32}))
+    (tmp_path / "results.jsonl").write_text(json.dumps(record) + "\n")
+    api = FakeAPI()
+    ab.execute(plan, api, tmp_path, retry_failed=True, poll_seconds=0)
+    ab.execute(plan, api, tmp_path, retry_failed=True, poll_seconds=0)
+    assert api.launches == 0
+
+
+def test_s5_launch_intent_is_fsynced_before_post(tmp_path, monkeypatch):
+    journal = tmp_path / "results.jsonl"
+    synced = []
+    real_fsync = ab.os.fsync
+
+    def track_fsync(fd):
+        real_fsync(fd)
+        if journal.exists():
+            synced.append(json.loads(journal.read_text().splitlines()[-1])["event"])
+
+    class API(FakeAPI):
+        def request(self, method, path, body=None):
+            if method == "POST" and path.endswith("/llm/runs"):
+                assert synced and synced[-1] == "launching"
+            return super().request(method, path, body)
+
+    monkeypatch.setattr(ab.os, "fsync", track_fsync)
+    corpus, _ = ab.load_corpus()
+    api = API()
+    ab.execute(ab.make_plan("exp1", corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert api.launches == 1

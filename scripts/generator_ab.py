@@ -221,11 +221,13 @@ def _append(path, record):
     with path.open('a', encoding='utf-8') as f:
         f.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
         f.flush()
+        os.fsync(f.fileno())  # a launch intent must survive a host crash
 
 
 def _retryable(record):
     """Only a definitive 4xx rejection proves no run was created; anything else needs manual review."""
-    return record.get('event') == 'launch_failed' and str(record.get('reason', '')).startswith('http_4') and not record.get('run_id')
+    return (record.get('event') == 'launch_failed' and str(record.get('reason', '')).startswith('http_4')
+            and not record.get('run_id') and bool(record.get('launching_at')))  # legacy records without a timestamp: manual
 
 
 def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False, reserve_margin_usd=.10):
@@ -280,9 +282,9 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
                 previous = {'event': 'launched', 'run_id': found}
                 _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
             else:
-                previous = {'event': 'launch_failed', 'launching_at': previous['launching_at']}
                 _append(path, {**identity, 'event': 'launch_failed', 'reason': 'not_created', 'launching_at': previous['launching_at'], 'manifest_sha256': digest})
-        if previous.get('event') == 'launch_failed' and not retry_failed: break
+                break  # the original POST may still commit: manual review, never auto-retry
+        if previous.get('event') == 'launch_failed' and (not retry_failed or not _retryable(previous)): break
         if previous.get('event') == 'launch_failed' and previous.get('launching_at'):
             # The earlier POST may have committed after it failed: reconcile again before re-POSTing.
             found = _find_run_by_label(client, label, previous['launching_at'])
