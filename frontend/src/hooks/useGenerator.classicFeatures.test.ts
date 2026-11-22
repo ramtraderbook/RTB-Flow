@@ -80,13 +80,14 @@ it('defaults to DeepSeek V4.1 Flash on OpenCode Zen', () => {
   expect(DEFAULT_CONFIG.llm.model).toBe('deepseek-v4.1-flash')
 })
 
-it('hides Anthropic, Claude-via-Zen and retired models from the selectors', async () => {
+// Owner decision 2026-11-22: Anthropic is back in the Generator; only retired models stay hidden.
+it('shows Anthropic and Claude models and hides only retired models', async () => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => (url.endsWith('/providers')
     ? { providers: [{ provider: 'anthropic' }, { provider: 'opencode_zen' }, { provider: 'openai' }] }
     : { models: [{ model: 'deepseek-v4.1-flash', family: 'oss' }, { model: 'claude-opus-5', family: 'claude' },
         { model: 'qwen-old', family: 'oss', deprecated: true }, { model: 'glm-5.3', family: 'oss' }] }) })))
   await useGeneratorStore.getState().loadLLMProviders()
-  expect(useGeneratorStore.getState().llmProviders).toEqual(['opencode_zen', 'openai'])
+  expect(useGeneratorStore.getState().llmProviders).toEqual(['anthropic', 'opencode_zen', 'openai'])
   await useGeneratorStore.getState().loadLLMModels('opencode_zen')
-  expect(useGeneratorStore.getState().llmModels.opencode_zen).toEqual(['deepseek-v4.1-flash', 'glm-5.3'])
+  expect(useGeneratorStore.getState().llmModels.opencode_zen).toEqual(['deepseek-v4.1-flash', 'claude-opus-5', 'glm-5.3'])
 })
