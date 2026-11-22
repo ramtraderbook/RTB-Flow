@@ -694,6 +694,14 @@ forma parte de `FULL_ACTOR_ORDER`. **Pero ojo:** registrar un actor depth NUEVO 
 
 Si el `code_hash` cambió y no lo esperabas, alguien tocó la superficie de arriba.
 
+**Fin de línea (EOL):** el hash lee los bytes crudos, así que CRLF vs LF lo cambia. Con
+`core.autocrlf=true` los archivos salen CRLF, salvo `volume_profile_history.py` y
+`footprint_history.py`, que `.gitattributes` fija en LF (así quedaron en el checkout que
+construyó el cache). Con eso cualquier checkout Windows reproduce el hash del cache. No
+tocar esas reglas ni renormalizar EOL sin autorización: invalida todo el cache. El arreglo
+definitivo (hash insensible a EOL en `cache.py`) queda para la próxima reconstrucción que
+haga falta por otro motivo; en Linux/CI el hash puede diferir mientras tanto.
+
 ### Warmup: el chunk 0 arranca FRÍO por diseño
 
 `chunk_with_warmup()` (`cache_build_core.py`) **no** inyecta warmup al chunk 0 —
