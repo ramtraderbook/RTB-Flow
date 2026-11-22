@@ -28,6 +28,53 @@ def test_corpus_and_plan():
     assert len(ab.make_plan('exp2', corpus)) == 24
 
 
+def test_exp3_plan_budgets_and_bodies():
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp3', corpus)
+    arms = ['zen_deepseek', 'openai_sol', 'claude_sonnet', 'claude_haiku', 'claude_opus']
+    assert len(plan) == 60
+    assert [p['arm'] for p in plan[:5]] == arms
+    assert [p['arm'] for p in plan[5:10]] == arms[1:] + arms[:1]
+    expected = {'zen_deepseek': ('opencode_zen', 'deepseek-v4.1-flash', .15), 'openai_sol': ('openai', 'gpt-6.1-sol', 1.14), 'claude_sonnet': ('anthropic', 'claude-sonnet-5-5', 1.14), 'claude_haiku': ('anthropic', 'claude-haiku-5-5', .06), 'claude_opus': ('anthropic', 'claude-opus-5-5', 2.28)}
+    for item in plan[:5]:
+        provider, model, budget = expected[item['arm']]
+        assert ab.arm_budget(item['arm']) == budget
+        body = ab.run_body(item, budget)
+        assert (body['designer']['provider'], body['designer']['model'], body['designer']['provider_fallback']) == (provider, model, 'none')
+        assert 'generator_features' not in body
+    assert ab.run_body(ab.make_plan('exp1', corpus)[0], .15)['designer']['provider_fallback'] == 'none'
+
+
+@pytest.mark.parametrize('failure', ['reason', 'iteration'])
+def test_provider_failure_stops_and_survives_resume(tmp_path, failure, capsys):
+    corpus, _ = ab.load_corpus()
+    class Failed(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/status') and failure == 'reason':
+                return {**fixture('status_classic.json'), 'stop_reason': 'provider_unavailable'}
+            if path.endswith('/iterations') and failure == 'iteration':
+                rows = fixture('iterations_classic.json'); rows[0]['outcome'] = 'fail_provider'; return rows
+            return super().request(method, path, body)
+    api = Failed(); plan = ab.make_plan('exp1', corpus)[:2]
+    records = ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 1 and records[0]['provider_failure'] is True
+    assert records[0]['metrics']['candidates'] == 'unknown'
+    assert 'credits' in capsys.readouterr().err.lower()
+    ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 1
+
+
+def test_exp3_descriptive_summary():
+    corpus, _ = ab.load_corpus(); plan = ab.make_plan('exp3', corpus)
+    metrics = ab.compute_metrics(fixture('iterations_classic.json'))
+    records = [{**{k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}, 'metrics': metrics} for item in plan]
+    result = ab.summary(plan, records)
+    assert result['verdict'] == 'descriptive'
+    assert len(result['arms']) == 5 and len(result['brief_ranks']) == 12
+    assert result['arms']['zen_deepseek']['sums']['candidates'] == 12
+    assert result['arms']['zen_deepseek']['means']['candidates'] == 1
+
+
 def test_real_metrics():
     rows, status, run = (fixture(x) for x in ('iterations_classic.json', 'status_classic.json', 'run_classic.json'))
     m = ab.compute_metrics(rows, status, run)

@@ -9,6 +9,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING
 from uuid import uuid4
 from pathlib import Path
 from urllib.error import HTTPError
@@ -24,6 +25,22 @@ CORPUS = ROOT / 'scripts/generator_ab_corpus/briefs_v1.json'
 V3 = ('exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1', 'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1')
 EXIT = {'sl_range': [0.3, 1.5], 'tp1_range': [2.0, 3.5], 'tp2_range': [3.0, 5.0], 'trailing_types': ['breakeven'], 'max_hold_range': [7200, 28800], 'tp1_close_range': [100., 100.], 'exit_on_exhaustion': 'deny', 'context_invalidation': 'deny'}
 UNKNOWN = 'unknown'
+EXP3_ARMS = {
+    'zen_deepseek': ('opencode_zen', 'deepseek-v4.1-flash'),
+    'openai_sol': ('openai', 'gpt-6.1-sol'),
+    'claude_sonnet': ('anthropic', 'claude-sonnet-5-5'),
+    'claude_haiku': ('anthropic', 'claude-haiku-5-5'),
+    'claude_opus': ('anthropic', 'claude-opus-5-5'),
+}
+
+
+def arm_budget(arm):
+    provider, model = EXP3_ARMS[arm]
+    catalog = yaml.safe_load((ROOT / 'backend/llm/catalog.yaml').read_text(encoding='utf-8'))
+    entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
+    inp = Decimal(str(entry['input_price_per_1m']))
+    out = Decimal(str(entry['output_price_per_1m']))
+    return float((Decimal(8) * (16000 * inp + 8192 * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
 
 
 def load_corpus():
@@ -33,12 +50,12 @@ def load_corpus():
 
 
 def make_plan(experiment, corpus):
-    arms = ('v1', 'v2') if experiment == 'exp1' else ('milestone', 'classic_v3')
+    arms = ('v1', 'v2') if experiment == 'exp1' else tuple(EXP3_ARMS) if experiment == 'exp3' else ('milestone', 'classic_v3')
     reps = 2 if experiment == 'exp1' else 1
     result = []
     for i, brief in enumerate(corpus):
         for rep in range(1, reps + 1):
-            order = arms if (i + rep - 1) % 2 == 0 else arms[::-1]
+            order = arms[i % len(arms):] + arms[:i % len(arms)] if experiment == 'exp3' else arms if (i + rep - 1) % 2 == 0 else arms[::-1]
             for arm in order:
                 result.append({'experiment': experiment, 'brief_id': brief['id'], 'arm': arm, 'rep': rep, 'brief': brief})
     return result
@@ -57,6 +74,9 @@ def run_body(item, budget):
         'indicator_filters': {'modules': ['orderflow', 'general'], 'families': None, 'exclude': []},
         'use_memory': False, 'memory_top_n': 5, 'memory_mode': 'off', 'enabled_archetypes': [brief['archetype']] if brief['archetype'] else None},
         'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': 8192, 'response_format': 'yaml_strategy', 'target_passed': 3, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
+    body['designer']['provider_fallback'] = 'none'
+    if arm in EXP3_ARMS:
+        body['designer']['provider'], body['designer']['model'] = EXP3_ARMS[arm]
     if arm == 'v2': body['generator_features'] = {'system_prompt_v2_v1': True}
     if arm == 'classic_v3':
         body['generator_features'] = dict.fromkeys(V3, True)
@@ -261,6 +281,9 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
     costs = [r['metrics']['cost_usd'] for r in records if r.get('event') == 'done']
     if any(not isinstance(c, (int, float)) for c in costs): raise RuntimeError('Unknown historical cost; refusing another launch.')
     total = sum(costs)
+    if any(r.get('provider_failure') for r in latest.values()):
+        print('Provider failure; credits may be exhausted. No further runs will be launched.', file=sys.stderr)
+        return list(done.values())
     for item in plan:
         key = _key(item)
         previous = latest.get(key, {})
@@ -294,8 +317,9 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         if previous.get('event') == 'launched':
             run_id = previous['run_id']
         else:
-            if total + run_budget + reserve_margin_usd > max_total_usd + 1e-12: break
-            body = run_body(item, run_budget)
+            budget = arm_budget(item['arm']) if item['experiment'] == 'exp3' else run_budget
+            if total + budget + reserve_margin_usd > max_total_usd + 1e-12: break
+            body = run_body(item, budget)
             body['run_config']['label'] = label
             preflight = client.request('POST', '/api/generator/llm/preflight', body)
             if not (preflight.get('ready') is True and _object(preflight.get('cache')).get('ready') is True and _object(preflight.get('provider')).get('configured') is True and _object(preflight.get('provider')).get('model_available') is True): break
@@ -339,20 +363,49 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         detail = client.request('GET', f'/api/generator/runs/{run_id}')
         config = _object(detail.get('config_json'))
         metrics = compute_metrics(rows, status, detail)
-        if status.get('status') in ('failed', 'error', 'interrupted', 'stopped') or milestone.get('state') == 'FAILED':
+        provider_failure = status.get('stop_reason') == 'provider_unavailable' or any(row.get('outcome') == 'fail_provider' for row in rows)
+        if provider_failure or status.get('status') in ('failed', 'error', 'interrupted', 'stopped') or milestone.get('state') == 'FAILED':
             for name in ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share'): metrics[name] = UNKNOWN
         record = {**identity, 'event': 'done', 'run_id': run_id, 'status': status.get('status'), 'milestone_state': milestone.get('state'), 'manifest_sha256': digest, 'metrics': metrics, 'system_prompt_version': config.get('system_prompt_version', UNKNOWN), 'system_prompt_sha256': config.get('system_prompt_sha256', UNKNOWN)}
+        if provider_failure: record['provider_failure'] = True
         _append(path, record)
         done[key] = record
+        if provider_failure:
+            print('Provider failure; credits may be exhausted. No further runs will be launched.', file=sys.stderr)
+            break
         if not isinstance(metrics['cost_usd'], (int, float)): break
         total += metrics['cost_usd']
     return list(done.values())
+
+
+def _exp3_summary(plan, done):
+    arms = {}
+    keys = ('candidates', 'diversity', 'valid_final', 'exit_bounds', 'cost_usd', 'usd_per_valid', 'usd_per_candidate')
+    for arm in EXP3_ARMS:
+        rows = [done.get(_key(item)) for item in plan if item['arm'] == arm]
+        def values(key):
+            return [r['metrics'].get(key) if r and not r.get('provider_failure') else UNKNOWN for r in rows]
+        def aggregate(vals, mean=False):
+            return sum(vals) / len(vals) if mean and all(isinstance(v, (int, float)) for v in vals) else sum(vals) if all(isinstance(v, (int, float)) for v in vals) else UNKNOWN
+        sums = {key: aggregate(values(key)) for key in keys}
+        means = {key: aggregate(values(key), True) for key in keys}
+        layers = ('parse', 'semantic', 'exit_bounds', 'fire_rate', 'duplicate', 'other')
+        for target, mean in ((sums, False), (means, True)):
+            target['rejections'] = {layer: aggregate([r['metrics'].get('rejections', {}).get(layer, UNKNOWN) if r and not r.get('provider_failure') else UNKNOWN for r in rows], mean) for layer in layers}
+        arms[arm] = {'sums': sums, 'means': means}
+    ranks = []
+    for brief_id in dict.fromkeys(p['brief_id'] for p in plan):
+        scores = {item['arm']: (done[_key(item)]['metrics'].get('candidates', UNKNOWN) if _key(item) in done and not done[_key(item)].get('provider_failure') else UNKNOWN) for item in plan if item['brief_id'] == brief_id}
+        ranking = sorted((arm for arm in scores if isinstance(scores[arm], (int, float))), key=lambda arm: -scores[arm])
+        ranks.append({'brief_id': brief_id, 'candidates': scores, 'ranking': ranking})
+    return {'experiment': 'exp3', 'verdict': 'descriptive', 'arms': arms, 'brief_ranks': ranks, 'note': 'Descriptive only; no defaults are changed.'}
 
 
 def summary(plan, records):
     done = {_key(r): r for r in records}
     pairs = []
     experiment = plan[0]['experiment']
+    if experiment == 'exp3': return _exp3_summary(plan, done)
     arms = ('v1', 'v2') if experiment == 'exp1' else ('milestone', 'classic_v3')
     for brief_id in dict.fromkeys(p['brief_id'] for p in plan):
         arm_rows = [[r['metrics'] for k, r in done.items() if k[0] == experiment and k[1] == brief_id and k[2] == arm] for arm in arms]
@@ -369,7 +422,7 @@ def summary(plan, records):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--experiment', choices=('exp1', 'exp2'), required=True)
+    parser.add_argument('--experiment', choices=('exp1', 'exp2', 'exp3'), required=True)
     parser.add_argument('--base-url', default='http://127.0.0.1:8001')
     parser.add_argument('--out', required=True)
     parser.add_argument('--max-total-usd', type=float, default=6.)
@@ -383,7 +436,8 @@ def main():
     corpus, digest = load_corpus()
     plan = make_plan(args.experiment, corpus)
     if args.dry_plan:
-        print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
+        budgets = {arm: arm_budget(arm) for arm in EXP3_ARMS} if args.experiment == 'exp3' else {arm: args.max_run_usd for arm in dict.fromkeys(p['arm'] for p in plan)}
+        print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'arms': list(budgets), 'per_arm_budget_usd': budgets, 'total_reserved_estimate_usd': round(sum(budgets[p['arm']] + args.reserve_margin_usd for p in plan), 2), 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
         return
     records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed, reserve_margin_usd=args.reserve_margin_usd)
     result = summary(plan, records)

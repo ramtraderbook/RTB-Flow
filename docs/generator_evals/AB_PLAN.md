@@ -42,6 +42,24 @@ Cada brief usa el promedio de sus repeticiones. Si cualquiera de los 12 briefs t
 
 No se cambian defaults automáticamente.
 
+## Experimento 3 — comparación descriptiva de modelos
+
+El mismo corpus de 12 briefs se ejecuta una vez por brazo, con orden intercalado y primer brazo rotativo: 60 runs, hasta 480 iteraciones. Todos usan classic, prompt v1, temperatura 0,7 solicitada explícitamente y memoria apagada. Los modelos y presupuestos por run, calculados del catálogo con 8 × (16.000 tokens de entrada + 8.192 de salida) × precios y margen del 25 %, redondeados hacia arriba al centavo, son:
+
+| Brazo | Proveedor / modelo | USD por run |
+|---|---|---:|
+| zen_deepseek | opencode_zen / deepseek-v4.1-flash | 0,15 |
+| openai_sol | openai / gpt-6.1-sol | 1,14 |
+| claude_sonnet | anthropic / claude-sonnet-5-5 | 1,14 |
+| claude_haiku | anthropic / claude-haiku-5-5 | 0,06 |
+| claude_opus | anthropic / claude-opus-5-5 | 2,28 |
+
+La suma presupuestada es USD 57,24; con la reserva adicional predeterminada de USD 0,10 por run, la estimación reservada es USD 63,24. Son estimaciones, no garantías de facturación ni de que las ocho iteraciones quepan si el consumo real supera los supuestos. El tope global sigue siendo configurable y por defecto USD 6; `--max-run-usd` solo aplica a exp1/exp2. El preflight verifica cada proveedor y modelo antes del lanzamiento. Los modelos aún requieren smoke real autorizado; algunos proveedores pueden no admitir temperatura.
+
+El resumen es descriptivo: totales y promedios por brief de candidatas, diversidad, YAML finales válidos, rechazos por capa, exit_bounds, costo y costo por válido/candidata; muestra ranking de candidatas por brief. No hay regla de aprobación ni cambio de defaults. Métricas sin evidencia son `unknown`.
+
+**Fallo de proveedor (todos los experimentos):** cada run envía `provider_fallback: "none"`. Si el run termina con `provider_unavailable` o alguna iteración `fail_provider`, se registra `provider_failure: true` y se detienen nuevos lanzamientos, incluso al reanudar; los créditos pueden estar agotados. Las métricas para el veredicto de exp1/exp2 quedan desconocidas y el resultado es inconcluso.
+
 **Reanudación:** `session.json` guarda un nonce único por directorio; se rehúsa reanudar resultados sin ese archivo. Cada label es `ab:<nonce8>:<manifest8>:<experimento>:<brief>:<brazo>:<repetición>`. Ante cualquier fallo del POST se buscan hasta 200 runs recientes desde 120 segundos antes de `launching_at`. Un match se reanuda; ninguno queda `launch_failed` (`http_<código>` o `transport`); historial insuficiente o matches múltiples requieren reconciliación manual. Un `launching` interrumpido se reconcilia al reanudar; sin match queda `not_created` y solo se relanza con `--retry-failed`.
 
 Limitaciones: LLM estocástico; deduplicación e historial de DB compartida pueden sesgar resultados pese al orden alternado; Cribado aproxima exits y no valida PnL/WR. Replay no es criterio de comparación. El costo por run suma `cost_usd` de cada iteración; si falta algún importe es `unknown` y detiene nuevos lanzamientos. Tokens suman `tokens_in` + `tokens_out`; los cocientes dividen el costo o tokens del run entero por YAML final válido o candidata de actividad, respectivamente. Costos, tokens, huellas y configuración del prompt pueden ser desconocidos cuando la API no expone evidencia completa.
