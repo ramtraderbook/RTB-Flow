@@ -97,7 +97,7 @@ def restore_streaks(run_id: str, rows: list[dict]) -> tuple[int, int]:
     El outcome persistido siempre cuenta; la transitoriedad sólo se acepta desde un
     checkpoint válido. Sin él se asume no transitorio, lo que nunca otorga intentos extra.
     """
-    from backend.generator.llm_designer.iterator import next_consecutive_failures
+    from backend.generator.llm_designer.iterator import StrategyIterator, next_consecutive_failures
 
     failures = 0
     provider_errors = 0
@@ -107,10 +107,15 @@ def restore_streaks(run_id: str, rows: list[dict]) -> tuple[int, int]:
         outcome = row['outcome']
         result = IterationResult(iteration=number, outcome=outcome, passed=outcome == IterationOutcome.PASS.value,
                                  transient_provider_error=transient)
+        if bool(saved and saved.get('quota_exhaustion', False)):
+            # Live loop stops at once on exhausted quota (before the failure streak):
+            # resume must not grant another call nor count it as an ordinary failure.
+            provider_errors = max(provider_errors + 1, StrategyIterator._MAX_CONSECUTIVE_PROVIDER_ERRORS)
+            continue
         failures = next_consecutive_failures(failures, result)
         if result.passed:
             provider_errors = 0
-        elif transient or bool(saved and saved.get('quota_exhaustion', False)):
+        elif transient:
             provider_errors += 1
         elif outcome not in (IterationOutcome.SKIPPED.value, 'duplicate'):
             provider_errors = 0

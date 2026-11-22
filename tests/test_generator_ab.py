@@ -237,7 +237,7 @@ def test_milestone_terminal_states(tmp_path, state):
     plan = ab.make_plan('exp2', corpus)[:1]
     api = FakeAPI(state=state)
     records = ab.execute(plan, api, tmp_path, poll_seconds=0)
-    assert len(records) == 1 and api.polls == 1
+    assert len(records) == 1 and api.polls == 2  # one poll + the final status read after the terminal state
     assert records[0]['milestone_state'] == state
 
 
@@ -552,3 +552,25 @@ def test_exp2_keeps_equal_pass_target_for_both_lanes():
     corpus, _ = ab.load_corpus()
     targets = {ab.run_body(i, .15)['designer']['target_passed'] for i in ab.make_plan('exp2', corpus)}
     assert targets == {3}
+
+
+def test_milestone_terminal_poll_cannot_miss_provider_stop(tmp_path):
+    class FinishingMilestone(FakeAPI):
+        terminal = False
+        def request(self, method, path, body=None):
+            if path.endswith("/status"):
+                if not self.terminal:
+                    return {"status": "in_progress", "stop_reason": None}
+                return {"status": "completed", "stop_reason": "provider_unavailable"}
+            if "/milestones/" in path and method == "GET":
+                self.terminal = True
+                return {"state": "COMPLETED_NO_VALIDATED_CANDIDATE"}
+            return super().request(method, path, body)
+    corpus, _ = ab.load_corpus()
+    api = FinishingMilestone()
+    plan = ab.make_plan("exp2", corpus)[:2]
+    result = ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 1
+    assert result[0]["provider_failure"] is True
+    ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 1

@@ -352,7 +352,11 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
                 status = client.request('GET', f'/api/generator/llm/runs/{run_id}/status')
                 if item['arm'] == 'milestone':
                     milestone = client.request('GET', f'/api/generator/llm/milestones/{run_id}')
-                    if milestone.get('state') in ('VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'): break
+                    if milestone.get('state') in ('VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'):
+                        # Read the final run status after the terminal milestone state so a
+                        # provider stop recorded in between is never missed.
+                        status = client.request('GET', f'/api/generator/llm/runs/{run_id}/status')
+                        break
                 elif status.get('status') in ('completed', 'stopped', 'failed', 'error', 'interrupted'):
                     break
                 time.sleep(poll_seconds)

@@ -45,8 +45,11 @@ def test_resume_restores_quota_streak_without_counting_other_provider_errors():
         result._quota_exhaustion = quota
         rows.append({'run_id': 'r', 'iteration': number, 'outcome': result.outcome.value,
                      'yaml_content': '', 'llm_audit_json': json.dumps({'exploration_checkpoint': checkpoint('r', result)})})
-    assert restore_streaks('r', rows[:2]) == (2, 2)
-    assert restore_streaks('r', rows) == (4, 1)
+    # A quota row is a terminal provider stop: it forces the cutoff and is not an ordinary failure.
+    assert restore_streaks('r', rows[:1]) == (0, 3)
+    # A later non-quota, non-transient provider failure resets the provider streak (baseline rule).
+    assert restore_streaks('r', rows[:3]) == (1, 0)
+    assert restore_streaks('r', rows) == (1, 3)
 
 
 @pytest.mark.asyncio
@@ -112,3 +115,34 @@ async def test_quota_is_reported_as_provider_unavailable(tmp_path, provider_name
     assert summary.iterations[0].outcome == IterationOutcome.FAIL_PROVIDER
     assert summary.stop_reason == StopReason.PROVIDER_UNAVAILABLE
     assert len(summary.iterations) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_iterations", [1, 4])
+async def test_resume_preserves_terminal_quota_stop(max_iterations, tmp_path):
+    from backend.generator.features import GeneratorFeatures
+    from backend.generator.llm_designer.exploration_checkpoint import checkpoint
+    import json
+
+    it, _, _, storage = setup_iterator(False, "off", PlannerResult())
+    it._cfg.features = GeneratorFeatures(exploration_progress_v1=True)
+    it._run.max_iterations = max_iterations
+    result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PROVIDER)
+    result._quota_exhaustion = True
+    run_id = it._run.run_id
+    storage.get_run_iterations = AsyncMock(return_value=[{
+        "run_id": run_id, "iteration": 1, "outcome": "fail_provider",
+        "yaml_content": "", "llm_audit_json": json.dumps({
+            "exploration_checkpoint": checkpoint(run_id, result),
+        }),
+    }])
+    storage.get_run_config_dict = AsyncMock(return_value={})
+    storage.merge_run_config_json = AsyncMock()
+    storage.update_run_stats = AsyncMock()
+    storage.mark_run_completed = AsyncMock()
+    it._run_iteration = AsyncMock(side_effect=AssertionError("extra provider call"))
+
+    summary = await it.run(str(tmp_path), str(tmp_path))
+    assert summary.stop_reason == StopReason.PROVIDER_UNAVAILABLE
+    assert summary.failed_count == 1
+    it._run_iteration.assert_not_awaited()
