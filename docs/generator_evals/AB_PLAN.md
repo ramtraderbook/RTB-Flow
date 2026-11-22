@@ -12,6 +12,12 @@ Un archivo `.lock` en `--out` impide dos invocaciones simultáneas. Si una invoc
 
 Los registros heredados de versiones anteriores sin `launching_at` tampoco se reintentan nunca. Hay un caso en classic en que el servidor responde 409 después de guardar la fila: la reserva del worker falla antes de lanzarlo, así que esa fila queda sin worker y sin gasto. Reintentarla no duplica ningún gasto.
 
+**Riesgos residuales aceptados** (fuera del control del script, documentados por la verificación independiente):
+- Usar `--base-url` contra el Lab directo, nunca detrás de un proxy: un 4xx de un intermediario podría no ser definitivo.
+- La durabilidad de la entrada de directorio de un journal recién creado ante un corte de energía depende del sistema de archivos (NTFS registra los metadatos en su journal).
+- Si se borra a mano un `.lock` que está en uso, se rompe la serialización.
+- Si el Lab arranca un Replay pero falla al arrancar su vigilante, el script puede considerar terminado un milestone cuyo Replay sigue activo. Es un bug del Lab, no del harness.
+
 **Limitaciones aceptadas:** no se soporta usar dos `--out` distintos al mismo tiempo, retroceder el reloj del sistema durante el experimento, ni borrar runs a mano mientras el experimento corre. La reconciliación consulta los últimos 100 runs, que es el máximo de la API.
 
 **Advertencia sobre el tope:** `--max-total-usd` es una cota conservadora, no una garantía de facturación. Con contabilidad completa, como mucho el último run puede superar su reserva. Los reintentos del proveedor sin uso reportado tampoco quedan acotados. Fijá el tope por debajo de lo que estás dispuesto a gastar. Ante un fallo de POST se reconcilia inmediatamente por label; si no se puede demostrar la cobertura del historial o hay múltiples matches, exige reconciliación manual. No compartir directorio entre operadores concurrentes.

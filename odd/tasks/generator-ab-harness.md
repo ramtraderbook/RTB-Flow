@@ -15,16 +15,22 @@ Generator-only: never edit `backend_nautilus/**`, the cache/code_hash surface, C
 
 ## Tasks
 
-- T1 — S1 — prompt version + sha persisted, quality report/compare read it — commit: pending
-- T2 — S2, S3, S4, S5, S6, S7 — corpus JSON + harness script + summary — commit: pending
-- T3 — docs (docs/generator_evals/ or docs/LLM_GENERATOR.md) — pending
-- T4 — judgment day + independent verify — pending
+- T1 — S1 — prompt version + sha persisted, quality report/compare read it — commits d6d1f46d, 6421e701 ✅
+- T2 — S2, S3, S4, S5, S6, S7 — corpus JSON + harness script + summary — commits d5f06a0b, 6421e701, 399a49e7, c8b0dea9, 923c760b, 52509eb6 ✅
+- T3 — docs (docs/generator_evals/AB_PLAN.md, docs/LLM_GENERATOR.md) ✅
+- T4 — judgment day APPROVED (judge B 0 rows; judge A 6 WARNING) + 5 independent verify rounds ✅ (residual risks documented)
 - T5 — (after Desktop free) real v2 smoke run, then Experiment 1, then Experiment 2 — pending
 
 ## Log
 
 - L1 (user, verbatim): "si tienes que reiniciar pues reinicar y luego:Siguiente paso recomendado: cuando el Desktop esté libre, hacer el run real con v2. Después armar el plan del A/B, que compara el prompt actual contra el v2 y classic contra milestone sobre un corpus fijo de briefs. Te lo presento antes de gastar tokens."
 - L2 (user decision): "Experimentos 1 y 2" (~US$ 3–5 in tokens, many hours for milestone's Replays).
+- L6 (evidence): Judgment Day on 64882275..d6d1f46d: judge B 0 rows; judge A 6 WARNING (launch error/timeout/reconciliation/milestone/trailing/verdict). No severe rows, so APPROVED. Independent verify (Risk items 3/6), 5 rounds, findings fixed with RED observed on each:
+  - round 1: non-hard cap, empty rows as $0, non-unique labels, 30-run lookup, HTTP 500 after commit, pre-Cribado rows counted as reached, mixed diversity definitions, the >=10-brief rule, the compare field type change;
+  - round 2: limit 200 > route max 100, 404 lost runs retried, multi-document YAML;
+  - round 3: retry without re-reconciliation, legacy records, cross-experiment overlap;
+  - round 4: not_created re-POST, timestamp-less 4xx, no fsync.
+  Policy now: only definitive 4xx with a launching_at are retryable; any unresolved key blocks; exclusive .lock; fsync. Round 5 confirmed all three closed and listed four residual paths outside the harness's control (proxy 4xx, directory durability, manually removed live lock, a Lab Replay watcher failure); the parent accepted and documented them in AB_PLAN.md. A racing edit+commit emptied AB_PLAN.md in 52509eb6; restored in the next commit. Suites: tests + backend/tests/generator 2265 passed, 1 skipped; tests/test_generator_ab.py 38 passed; Vitest generator 176 passed.
 - L5 (decision): the harness writer found that the quality endpoint 404s without quality_dashboard_v1, that first-attempt validity is not exposed (the audit field is stripped and semantic retries exist), that no copied-exit metric exists, and that Exp2 bundles seven V3 features. Parent decision:
   - Compute metrics client-side from the run/iterations endpoints.
   - Report `valid_final` (valid after retries) always; report `first_pass_valid` when derivable, else `unknown`.
