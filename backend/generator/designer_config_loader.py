@@ -22,6 +22,7 @@ def designer_config_from_payload(designer_payload: dict, run_id: str) -> Designe
 
     return DesignerConfig(
         provider=designer_payload.get("provider", "anthropic"),
+        provider_fallback=designer_payload.get("provider_fallback", "openai"),
         model=designer_payload.get("model"),
         temperature=float(designer_payload.get("temperature", 0.7)),
         # M-4: reconstruir el override manual de temperatura (antes se ignoraba).

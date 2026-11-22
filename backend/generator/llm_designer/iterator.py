@@ -33,6 +33,7 @@ from backend.generator.nautilus_indicator_gate import (
     build_unsupported_error_message,
 )
 from backend.generator.llm_designer.context_manager import ContextManager
+from backend.generator.llm_designer.provider_fallback import is_credit_exhaustion
 from backend.generator.llm_designer.exploration_progress import ExplorationProgress
 from backend.generator.llm_designer.exit_bounds import validate_generated_exit_bounds
 from backend.generator.llm_designer.exit_policy import (
@@ -1353,6 +1354,40 @@ class StrategyIterator:
 
     # ── Ejecución de una iteración ────────────────────────────────────────────
 
+    async def _switch_credit_provider(self, exc: Exception, iteration: int) -> bool:
+        """Persist and activate the one permitted Zen credit fallback."""
+        if (self._cfg.provider_fallback != "openai" or self._cfg.provider != "opencode_zen"
+                or not is_credit_exhaustion(exc)):
+            return False
+        from backend.llm.factory import list_available_providers
+        from backend.llm.exceptions import LLMConfigError
+        if not any(p["provider"] == "openai" and p["configured"] for p in list_available_providers()):
+            return False
+        config = await self._storage.get_run_config_dict(self._run.run_id)
+        if config.get("provider_fallback_event"):
+            return False
+        try:
+            provider = get_provider("openai", model="gpt-6.1-sol")
+        except LLMConfigError:
+            return False
+        event = {
+            "from_provider": "opencode_zen", "from_model": self._cfg.model or self._provider.default_model,
+            "to_provider": "openai", "to_model": "gpt-6.1-sol", "iteration": iteration,
+            "reason": "credit_exhaustion", "at": datetime.now(timezone.utc).isoformat(),
+        }
+        designer = dict(config.get("designer") or {})
+        designer.update(provider="openai", model="gpt-6.1-sol")
+        await self._storage.merge_run_config_json(self._run.run_id, {
+            "provider_fallback_event": event, "designer": designer,
+        })
+        self._provider = provider
+        self._cfg.provider, self._cfg.model = "openai", "gpt-6.1-sol"
+        self._ctx_manager._provider = provider
+        if self._hypothesis_planner is not None:
+            self._hypothesis_planner.provider = provider
+        logger.warning("[StrategyIterator] Zen credit exhaustion: switched to openai/gpt-6.1-sol at iteration %d", iteration)
+        return True
+
     async def _run_iteration(
         self,
         iteration: int,
@@ -1528,7 +1563,13 @@ class StrategyIterator:
                                   f"{self._cfg.provider}/{self._cfg.model or 'default'}")
         t_llm_start = time.time()
         try:
-            response = await self._provider.generate(request)
+            try:
+                response = await self._provider.generate(request)
+            except Exception as zen_error:
+                if not await self._switch_credit_provider(zen_error, iteration):
+                    raise
+                request.model = self._cfg.model
+                response = await self._provider.generate(request)
         except Exception as exc:
             from backend.llm.exceptions import (
                 LLMConfigError, LLMAPIError, LLMTimeoutError, LLMConnectionError,

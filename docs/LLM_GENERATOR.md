@@ -1368,6 +1368,31 @@ tanto la vía YAML como el borrador tipado.
 - **Aislamiento.** Cada run se juzga solo con sus propios rangos. No toca el motor, los fills, el
   caché ni el `code_hash`.
 
+### Fallback de proveedor por créditos (OpenCode Zen → OpenAI)
+
+Decisión del owner (2026-11-22): "si open code se quda sin creditos, pasas a OpenIA", con el
+modelo `gpt-6.1-sol`.
+
+- **Cuándo se dispara:** una request a `opencode_zen` falla por falta de créditos. Eso es un
+  HTTP 402, o un 4xx no transitorio (incluido un 401) cuyo mensaje hable de
+  saldo/créditos/cuota/pago/facturación (`backend/generator/llm_designer/provider_fallback.py`).
+  Un 401 de autenticación común, un 5xx, un timeout o un rate limit **no** lo disparan.
+- **Qué hace:** si el designer tiene `provider_fallback: "openai"` (el default), el iterador pasa
+  el resto del run a `openai` / `gpt-6.1-sol` y reintenta una sola vez la iteración que falló.
+  Todas las llamadas siguientes (designer, planificador, reparación) usan el nuevo proveedor.
+  Cambia una sola vez por run y lo registra con un WARNING.
+- **Trazabilidad:** el `config_json` del run guarda `provider_fallback_event` con `from_provider`,
+  `from_model`, `to_provider`, `to_model`, `iteration`, `reason` y `at`. Las iteraciones desde ese
+  número corrieron con OpenAI. El `cost_usd` de cada iteración usa el uso reportado por el
+  proveedor que respondió. No hay columna de proveedor por iteración porque sería un cambio de
+  esquema.
+- **Si OpenAI no está configurado** (sin `OPENAI_API_KEY`), no se cambia nada y el run falla
+  igual que hoy (`fail_provider`). El preflight informa `provider_fallback: {mode, target,
+  configured}`.
+- **Desactivar:** `provider_fallback: "none"`. El harness A/B siempre lo envía así: si Zen se
+  queda sin créditos, el experimento se frena en lugar de mezclar modelos
+  (`docs/generator_evals/AB_PLAN.md`).
+
 ### Prompt de sistema v2 (opt-in, carril classic)
 
 El flag `system_prompt_v2_v1` (checkbox "Prompt de sistema v2" del carril classic; milestone lo

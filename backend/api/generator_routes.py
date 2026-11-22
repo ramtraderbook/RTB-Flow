@@ -625,6 +625,7 @@ class LLMRunConfigBody(_StrictLLMBody):
 class LLMDesignerConfigBody(_StrictLLMBody):
     """Parámetros del loop autónomo del LLM Designer."""
     provider: str = "opencode_zen"
+    provider_fallback: Literal["openai", "none"] = "openai"
     model: str | None = None
     temperature: float = 0.7
     temperature_override: bool = False
@@ -867,6 +868,7 @@ def _build_designer_config(body: LLMRunBody):
     d = body.designer
     return DesignerConfig(
         provider=d.provider,
+        provider_fallback=d.provider_fallback,
         model=d.model,
         temperature=d.temperature,
         temperature_override=d.temperature_override,
@@ -2925,8 +2927,11 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
     provider = catalog.get(body.designer.provider)
     model_id = body.designer.model or (provider.default_model if provider else None)
     model = provider.models.get(model_id) if provider else None
+    available_providers = list_available_providers()
     configured = any(p["provider"] == body.designer.provider and p["configured"]
-                     for p in list_available_providers())
+                     for p in available_providers)
+    fallback_configured = any(p["provider"] == "openai" and p["configured"]
+                              for p in available_providers)
     model_available = model is not None and not model.deprecated
     critic_tokens = (max(64, min(1500, body.designer.max_tokens))
                      if body.designer.critic_mode == 'llm' else 0)
@@ -2956,6 +2961,8 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
             "launch": launch,
+            "provider_fallback": {"mode": body.designer.provider_fallback,
+                                  "target": "openai/gpt-6.1-sol", "configured": fallback_configured},
             "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
 
 
@@ -3254,6 +3261,7 @@ async def _start_llm_run_locked(
         # Enriquecer config_json con la config del designer para que el worker pueda reconstruirla
         designer_dict = {
             "provider": designer_config.provider,
+            "provider_fallback": designer_config.provider_fallback,
             "model": designer_config.model,
             "temperature": designer_config.temperature,
             # M-4: sin esto el override manual de temperatura se perdía en el

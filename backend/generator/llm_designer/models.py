@@ -61,6 +61,9 @@ class DesignerConfig:
     provider: str = "openai"
     """Proveedor del Generator: 'openai' | 'anthropic' | 'opencode_zen'."""
 
+    provider_fallback: str = "openai"
+    """Fallback for Zen credit exhaustion: 'openai' or 'none'."""
+
     model: str | None = None
     """Modelo específico. Si None, usa el default_model del proveedor."""
 
@@ -150,6 +153,8 @@ class DesignerConfig:
     """'llm' suma el crítico LLM consultivo (M6.3) al determinístico; requiere hypothesis_critic_v1."""
 
     def __post_init__(self) -> None:
+        if self.provider_fallback not in ("openai", "none"):
+            raise ValueError("provider_fallback must be 'openai' or 'none'")
         if self.planner_mode not in ("off", "separate", "embedded"):
             raise ValueError("planner_mode must be 'off', 'separate' or 'embedded'")
         if self.critic_mode not in ("deterministic", "llm"):
