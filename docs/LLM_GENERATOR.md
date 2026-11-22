@@ -1342,6 +1342,52 @@ Estas validaciones protegen el budget de tokens y evitan que configuraciones inv
 iteraciones. **No son optimización de régimen** — son contratos de formato/rango que si se violan
 garantizan fallo total en todas las iteraciones del run.
 
+### Rangos de salida del operador (antes del Cribado)
+
+Los rangos `exit_constraints` del run (`sl_range` en %, `tp1_range`/`tp2_range` en RR,
+`tp1_close_range` en %, `max_hold_range` en segundos, `trailing_types`) son **autoridad del
+operador**, no una sugerencia para el LLM. `validate_generated_exit_bounds()`
+(`backend/generator/llm_designer/exit_bounds.py`) revisa el YAML final, después de reintentos
+y de la EXIT POLICY, y **antes** de deduplicar y del Cribado. Lo llama `iterator.py`, y cubre
+tanto la vía YAML como el borrador tipado.
+
+- **Rechaza, nunca recorta.** Un valor fuera de rango deja la iteración en `fail_validate`
+  (capa `exit_bounds`) con códigos `EXIT_RANGE_SL`, `EXIT_RANGE_SL_UNIT`, `EXIT_RANGE_SL_MISSING`,
+  `EXIT_RANGE_TP1`, `EXIT_RANGE_TP2`, `EXIT_RANGE_TP1_CLOSE`, `EXIT_RANGE_MAX_HOLD` y
+  `EXIT_RANGE_TRAILING`. Cada uno indica el valor observado y el rango permitido, y el siguiente
+  prompt los muestra. No se lanza ningún subprocess de Cribado.
+- **Mismo valor que se ejecuta.** El SL y los TP se resuelven con la misma precedencia que el
+  loader canónico de Nautilus: fallback por valor *truthy* desde `stop_loss`, `take_profit` y
+  `take_profit_2` de nivel superior hacia `exit_config`. El loader no se modifica.
+- **Unidades.** Solo los SL porcentuales (`fixed_pct`, `pct_from_entry`, `pct`, `percentage`) se
+  comparan con `sl_range`. `atr_multiple`/`below_indicator` se rechazan con `EXIT_RANGE_SL_UNIT`
+  cuando hay `sl_range`, porque la banda del operador está en %. Un SL ausente o `none` da
+  `EXIT_RANGE_SL_MISSING`.
+- **Sin banda, sin chequeo.** Si falta una clave del rango, no se valida ese campo. El trailing
+  desactivado siempre pasa.
+- **Aislamiento.** Cada run se juzga solo con sus propios rangos. No toca el motor, los fills, el
+  caché ni el `code_hash`.
+
+### Prompt de sistema v2 (opt-in, carril classic)
+
+El flag `system_prompt_v2_v1` (checkbox "Prompt de sistema v2" del carril classic; milestone lo
+rechaza igual que el resto de los flags V3) cambia `system_prompt.txt` por
+`system_prompt_v2.txt`. El v2 es una copia del v1 con cortes quirúrgicos:
+
+- Saca toda afirmación de rentabilidad sin recibo de Replay: "demostró edge real (PF 1.20)",
+  la tabla de anti-patrones con PF, "triggers con edge medido", "PF 1.20, WR 50%, 60 trades" y
+  "Replícá EXACTAMENTE".
+- Saca los límites fijos que contradicen al operador: "rango válido 0.3–0.6", "NUNCA usar 50" y
+  "tp1_rr mínimo 2.0".
+- Muestra los costos del run (taker, maker, slippage y una estimación round-trip) y los rangos de
+  salida del operador, cada uno en un bloque dinámico marcado. El breakeven se explica con una
+  fórmula en lugar de una tabla fija.
+- Conserva todas las reglas de naming, catálogo, formato YAML, R01-R08/RA01 y la guía de
+  fire-rate.
+
+Con el flag apagado, el prompt es byte a byte el de siempre: hay un test golden con su sha256.
+Adoptarlo como default queda sujeto al A/B.
+
 ### Validación de rango de fechas
 
 **Problema:** Un rango inverso (`date_from >= date_to`, e.g. `2026-10-01 → 2025-03-10`) causa

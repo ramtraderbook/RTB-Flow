@@ -173,7 +173,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
   const llm = config.llm
   const classic = llm.launch_lane === 'classic'
   const featureNames = ['exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1',
-    'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1']
+    'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1', 'system_prompt_v2_v1']
   const selected = Object.fromEntries(featureNames.filter((name) => llm.features?.[name] === true).map((name) => [name, true]))
   return {
     ...(classic && Object.keys(selected).length ? { generator_features: selected } : {}),

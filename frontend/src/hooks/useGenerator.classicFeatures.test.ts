@@ -3,7 +3,7 @@ import { DEFAULT_CONFIG, buildLLMRunBody, useGeneratorStore } from './useGenerat
 
 const initial = useGeneratorStore.getState()
 const ready = { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true } }
-const flags = ['exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1', 'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1']
+const flags = ['exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesis_planner_v1', 'structured_strategy_draft_v1', 'hypothesis_critic_v1', 'research_record_v1', 'quality_dashboard_v1', 'system_prompt_v2_v1']
 beforeEach(() => useGeneratorStore.setState({ ...initial, config: { ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, strategy_brief: 'test' } } }, true))
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 

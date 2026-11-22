@@ -452,6 +452,7 @@ function LLMConfigSection() {
             ['hypothesis_critic_v1', 'Crítico causal'],
             ['research_record_v1', 'Registro de investigación'],
             ['quality_dashboard_v1', 'Panel de calidad'],
+            ['system_prompt_v2_v1', 'Prompt de sistema v2 (sin claims de rentabilidad)'],
           ] as const).map(([key, label]) => <label key={key} style={S.checkRow}>
             <input type="checkbox" style={S.checkBox} checked={llm.features?.[key] === true}
               onChange={(e) => setLLMConfig({

@@ -860,8 +860,21 @@ class PromptBuilder:
         return d
 
     def _build_system_prompt(self) -> str:
-        """Retorna el system prompt (estático, no varía por iteración)."""
-        return self._system_tpl.strip()
+        """Retorna el prompt versionado o el texto original sin cambios."""
+        if not getattr(getattr(self._cfg, "features", None), "system_prompt_v2_v1", False):
+            return self._system_tpl.strip()
+        return _load_template("system_prompt_v2.txt").replace(
+            "{costs}", self._format_v2_costs()
+        ).replace("{ranges}", self._format_exit_constraints()).strip()
+
+    def _format_v2_costs(self) -> str:
+        taker = self._run.taker_fee * 100
+        maker = self._run.maker_fee * 100
+        slippage = self._run.slippage_pct
+        estimate = 2 * taker + 2 * slippage
+        return (f"Taker: {taker:g}% por dirección; maker: {maker:g}% por dirección; "
+                f"slippage: {slippage:g}% por dirección. Estimación ida y cierre "
+                f"con taker y slippage según config del run: {estimate:g}%.")
 
     # ── User prompts ──────────────────────────────────────────────────────────
 
@@ -1539,7 +1552,10 @@ class PromptBuilder:
                     "(1) SUBIR `max_hold_seconds` (probar 2×: 7200→14400 o 14400→28800); "
                     "(2) si persiste, cambiar `required_conditions` por indicadores con más "
                     "momentum direccional (`delta_*`, `cvd_direction_*`, `oi_trend_*`). "
-                    "NO bajar `tp1_rr` por debajo de 2.0 — con costos 0.13% RT el edge desaparece."
+                    + (f"Considerá los costos estimados del run: {self._format_v2_costs()} "
+                       "Respetá las restricciones de salida del operador."
+                       if getattr(getattr(self._cfg, "features", None), "system_prompt_v2_v1", False) else
+                       "NO bajar `tp1_rr` por debajo de 2.0 — con costos 0.13% RT el edge desaparece.")
                 )
 
             # CASO 3: TP1 fire bajo aunque tenga WR alto — los triggers son válidos pero raros

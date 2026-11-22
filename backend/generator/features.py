@@ -13,6 +13,7 @@ class GeneratorFeatures:
     research_record_v1: bool = False
     quality_dashboard_v1: bool = False
     unified_cli_v1: bool = False
+    system_prompt_v2_v1: bool = False
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, object]) -> "GeneratorFeatures":
