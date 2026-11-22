@@ -12,10 +12,10 @@ Generator-only: never edit `backend_nautilus/**`, the cache/code_hash surface or
 
 ## Tasks
 
-- T1 — S1 — frontend selector + Vitest + docs — commit: pending
-- T2 — S2 — backend fallback (iterator/provider selection/routes designer field/preflight) + tests + docs — commit: pending
-- T3 — S3, S4 — harness: provider_fallback none, stop on provider failure, exp3 arms/budgets/summary + tests + AB_PLAN docs — commit: pending
-- T4 — judgment day + independent verify — pending
+- T1 — S1 — frontend selector + Vitest + docs — 14b98ab4 ✅
+- T2 — S2 — backend fallback — 3470cc5b, 1ec0c5ae, 8b8d0660, b6bd03d8, 22af86db, HEAD ✅
+- T3 — S3, S4 — harness — 4f999ff1 + the same fix commits ✅
+- T4 — judgment day APPROVED (round 1 fixed JD-A-001/JD-B-001, re-judged verified) + 4 independent verify rounds ✅
 - T5 — (Desktop free) real smoke per provider (Zen, OpenAI, 3 Claude), then Exp1, Exp2, Exp3 — pending
 
 ## Log
@@ -23,5 +23,21 @@ Generator-only: never edit `backend_nautilus/**`, the cache/code_hash surface or
 - L1 (user, verbatim): "si open code se quda sin creditos, pasas a OpenIA y tambien quisera retomar Antrophic (ya tenemos creditos API) (configura OPUS 5.5, Sonet 5.5, Haiku 5.5)"
 - L2 (user, verbatim): "o alguna prueba haces con opencode, otra prueba con openIA y otra prueba con antropic asi probamos diferentes modelos"
 - L3 (decisions): fallback model gpt-6.1-sol; A/B stops on Zen credit exhaustion; Exp3 models: DeepSeek V4.1 Flash (Zen), gpt-6.1-sol, Claude Sonnet 5.5, Claude Haiku 5.5, Claude Opus 5.5.
+- L6 (evidence/decisions): the verify rounds found these issues, all fixed with tests:
+  - classifier false positives on "billing" and "credit card";
+  - a missed Zen 401 disabled-model credit error;
+  - planner and repair paths not switching providers;
+  - the admission hash changed by the new default field (fixed by omitting the default);
+  - quota from OpenAI/Anthropic in a last-iteration repair recorded as fail_validate;
+  - exp3 budgets not fitting repairs or 8192 output tokens;
+  - a REGRESSION I introduced in the shared iterator: a post-accounting BUDGET_EXCEEDED break that changed stop reasons and accounting on normal runs (removed; the no-error loop is now identical to b77666b4);
+  - resume not preserving a terminal quota stop;
+  - the harness missing a provider stop on milestone terminal polling.
+  Parent decisions:
+  - Exhausted quota/credits with no possible fallback stops the run at once with PROVIDER_UNAVAILABLE.
+  - The harness halts only when stop_reason == provider_unavailable.
+  - target_passed is 8 for exp1/exp3 classic arms and 3 for both exp2 lanes.
+  - The Sol temperature confound is accepted.
+  Suites: backend/tests/generator + tests 2331 passed, 1 skipped; Vitest hooks+generator 280 passed.
 - L5 (decision): per-iteration provider/model columns would need a storage schema change (high-risk). Attribution is narrowed: the persisted `provider_fallback_event.iteration` marks the boundary (iterations >= it ran on the fallback provider), and each iteration's `cost_usd` must be computed with the provider/model that actually answered. No storage.py changes. After the switch, every later call in the run (designer, planner, semantic repair) uses the new provider.
 - L4 (evidence): catalog backend/llm/catalog.yaml already lists claude-*-5-5 direct Anthropic models (not called live); frontend hides Anthropic (useGenerator.ts HIDDEN_PROVIDERS ~168-170, 787-796; Claude filter ~814-819); no backend ban; LLMAPIError 4xx → FAIL_PROVIDER, consecutive failures stop with PROVIDER_UNAVAILABLE (iterator.py:109-130, 609-612, 710-725); no failover exists.
