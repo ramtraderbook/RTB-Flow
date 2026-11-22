@@ -94,14 +94,14 @@ export default function Header() {
       style={{ backgroundColor: '#0d1320' }}
     >
       {/* Logo + Nav */}
-      <div className="flex items-center gap-4 min-w-[220px]">
-        <div className="flex items-center gap-2">
+      <div className="flex min-w-[120px] flex-1 items-center gap-4 lg:min-w-[180px]">
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
           <span className="font-semibold text-base tracking-wider" style={{ color: '#3b82f6' }}>
             RTB-Flow
           </span>
-          <span className="text-sm text-fg-muted">v1.0</span>
+          <span className="hidden text-sm text-fg-muted lg:inline">v1.0</span>
         </div>
-        <div className="flex items-center" style={{ borderLeft: '1px solid #1e293b', paddingLeft: '12px', gap: '4px' }}>
+        <nav aria-label="Principal" className="flex min-w-0 items-center overflow-x-auto whitespace-nowrap" style={{ borderLeft: '1px solid #1e293b', paddingLeft: '12px', gap: '4px' }}>
           {profile !== 'lab' && <NavLink
             to="/"
             end
@@ -293,16 +293,16 @@ export default function Header() {
             CAMPAIGNS
           </NavLink>
           </>}
-        </div>
+        </nav>
       </div>
 
       {/* Centro: precio */}
-      <div className="flex flex-col items-center">
+      <div data-header-market className="flex shrink-0 flex-col items-center px-3">
         <div className="flex items-baseline gap-3">
-          <span className="text-sm font-medium tracking-widest text-fg-dim">
+          <span className="hidden text-sm font-medium tracking-widest text-fg-dim lg:inline">
             BTCUSDT PERP
           </span>
-            <span className="font-mono font-semibold text-3xl text-fg">
+            <span className="font-mono font-semibold text-2xl text-fg xl:text-3xl">
             {price.last ? formatNumber(price.last, 2) : '—'}
           </span>
         </div>
@@ -313,23 +313,25 @@ export default function Header() {
               {price.mark ? formatNumber(price.mark, 2) : '—'}
             </span>
           </span>
-          <span className="text-fg-dim text-xs">
+          <span className="hidden text-fg-dim text-xs lg:inline">
             Funding: <span style={{ color: general.funding_rate_current >= 0 ? '#22c55e' : '#f43f5e' }}>
               {general.funding_rate_current != null ? formatNumber(general.funding_rate_current, 4) : price.funding_rate != null ? formatNumber(price.funding_rate, 4) : '0,0000'}%
             </span>
-            {' | '}
-            <span style={{ color: '#475569' }}>{fmtCountdown(general.next_funding_countdown_s)}</span>
-            {' | '}
-            <span style={{ color: '#64748b', fontSize: '10px' }}>
-              {general.funding_direction === 'long_pays' ? 'Long paga' :
-               general.funding_direction === 'short_pays' ? 'Short paga' : ''}
+            <span className="hidden xl:inline">
+              {' | '}
+              <span style={{ color: '#475569' }}>{fmtCountdown(general.next_funding_countdown_s)}</span>
+              {' | '}
+              <span style={{ color: '#64748b', fontSize: '10px' }}>
+                {general.funding_direction === 'long_pays' ? 'Long paga' :
+                 general.funding_direction === 'short_pays' ? 'Short paga' : ''}
+              </span>
             </span>
           </span>
         </div>
       </div>
 
       {/* Derecha: alertas + estado conexión */}
-      <div className="flex items-center gap-3 min-w-[220px] justify-end">
+      <div className="flex shrink-0 items-center gap-3 justify-end">
         {/* I3 fix: the dockable-workspace mode toggle (+ reset, dockable-only)
             lives in the ALWAYS-VISIBLE header, next to the layout preset
             selector — previously it was reachable only from column 5, which
@@ -343,7 +345,7 @@ export default function Header() {
             <div className={`w-2.5 h-2.5 rounded-full ${status.label !== 'LIVE' ? 'blink' : ''}`} style={{ backgroundColor: status.dot }} />
             <span className="text-sm font-semibold" style={{ color: status.color }}>{status.label}</span>
           </div>
-          <span className="text-[10px] uppercase tracking-[0.18em]" style={{ color: '#64748b' }}>{status.detail}</span>
+          <span className="hidden text-[10px] uppercase tracking-[0.18em] lg:block" style={{ color: '#64748b' }}>{status.detail}</span>
         </div>
       </div>
     </header>
