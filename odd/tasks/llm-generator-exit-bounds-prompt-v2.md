@@ -1,0 +1,27 @@
+# LLM Generator — operator exit bands enforced before Cribado + opt-in system prompt v2
+
+V5 audit P0 items, owner choice "1 + 2 (rangos de exits + prompt v2)". Branch `feat/llm-generator-exit-bounds-prompt-v2` from origin/master a94df45d.
+Generator only: never edit `backend_nautilus/**`, BacktestConfig, cache/code_hash surface, Campaigns. Another session works on backtesting in its own worktree: do not touch it.
+
+## Specs
+
+- S1 (V5 P0 quote): "añadir `validate_generated_exit_bounds(yaml_dict, effective_run_constraints)` **antes de Cribado**, después de coerciones/reintentos, en las vías YAML y draft tipado. No reescribir, normalizar ni recortar automáticamente el número emitido por el LLM; rechazar con código `EXIT_RANGE_*`, explicarlo al siguiente intento y guardar valor observado/permitido. Validar unidades por tipo: SL % frente a ATR múltiplo/nivel no son intercambiables; TP RR frente a nivel de precio tampoco. Comprobar precedencia top-level/nested con el parser actual; sin alterar el parser canónico."
+  Decisions: bands come from the run's `exit_constraints`; a missing band key skips that check; bounds inclusive. Effective value mirrors the canonical loader exactly (backend_nautilus/signals/strategy_loader.py ~283-320: truthy fallback from top-level `stop_loss`, `take_profit`, `take_profit_2` to `exit_config`), so the validated value is the one that executes (see L4). SL: percent types (`fixed_pct`, `pct_from_entry`, `pct`, `percentage`) are checked against `sl_range` (%); `none`/missing stop → `EXIT_RANGE_SL_MISSING`; `atr_multiple`/`below_indicator` → `EXIT_RANGE_SL_UNIT` when `sl_range` is set (the operator band is in % and cannot be verified). `tp1_rr`/`tp2_rr` vs `tp1_range`/`tp2_range` when present; `tp1_close_pct` vs `tp1_close_range` when present; `max_hold_seconds` vs `max_hold_range` when present; `trailing_type` (other than none/absent) must be in `trailing_types` when set. Each failure text names field, observed value and allowed range.
+- S2 (V5 P0 quote): "**RED obligatorio:** un YAML estructuralmente válido con SL/TP/max_hold fuera de la banda del run **debe rechazarse sin llamar a** `_eval_via_nautilus_subprocess`; el mismo YAML con valores permitidos mantiene su comportamiento. Cambiar `exit_constraints` en un run NO modifica resultados de otro ni invalida caché." Rejection = `IterationOutcome.FAIL_VALIDATE` with the `EXIT_RANGE_*` strings in `filter_failures`, persisted like other validation rejections, so the next prompt shows them.
+- S3 (V5 P0 quote): "crear una plantilla `prompt_v2` opt-in y controlada por versión [...]: guía neutral sobre tipos/sintaxis, invariantes de protección, familias permitidas; costos siempre derivados del run y etiquetados (maker, taker, slippage, dirección/cierre); ejemplos de estrategias **sintéticos**, sin PnL/WR/PF, o respaldados por receipt exacto verificado. [...] **No alterar el comportamiento `features OFF` accidentalmente**". Opt-in through a new classic-lane generator feature `system_prompt_v2_v1` (backend features + frontend feature list/checkbox). v2 removes: "demostró edge real (PF 1.20…)", "rango válido 0.3–0.6", fixed "0.13% round-trip", "NUNCA usar 50", the PF/WR/trades/PnL example and "Replicá EXACTAMENTE", and any other PF/WR/PnL performance claim; keeps structural/syntax/catalog-frequency guidance; renders the run's taker/maker fees and slippage and the operator exit ranges.
+- S4 (V5 P0 quote): "**Tests:** cambiar costos y rangos del run debe cambiar SOLO el bloque dinámico relevante; el prompt nunca contradice el brief sellado; 0 referencias a «edge demostrado» sin `replay_receipt` verificable; prompt OFF con golden test." Also the dynamic text in prompt_builder that hardcodes "costos 0.13% RT" follows the run costs when v2 is on.
+
+## Tasks
+
+- T1 — S1, S2 — writer A — exit-band validator + iterator insertion + tests — commit: pending
+- T2 — S3, S4 — writer B — system prompt v2 opt-in + feature flag (backend + frontend) + tests — commit: pending
+- T3 — docs (docs/LLM_GENERATOR.md) — inline — pending
+- T4 — judgment day + independent verify (Risk item 3) — pending
+- T5 — real checks: short real classic run with v2 on; Playwright for the feature checkbox — pending
+
+## Log
+
+- L1 (user, verbatim excerpt): "luego continua con tus recomendaciones. y analiza el siguiente documento donde detallamos mas mejoras para el generator LLM. mira que me recomiendas implementar para mejorar el genrator LLM. Recueda los objetivos del programa y no perder fidelidad ni determinismo, no romper el programa.. [...] trabaja en un rama que tengo a otro egente trbajando en mejoras del backtesting en otra sesion.... no interfieras..."
+- L2 (user decision): "1 + 2 (rangos de exits + prompt v2)".
+- L3 (evidence): exit bands only appear as prompt text (prompt_builder.py ~1390-1417); exit_policy.py enforces only context_invalidation/exit_on_exhaustion; iterator validates then reapplies exit policy (iterator.py ~1827-1927) before Cribado (~2125). system_prompt.txt:129, 135-137, 224, 276 contain the unbacked claims; `_build_system_prompt()` returns the raw template (prompt_builder.py ~862).
+- L4 (decision): writer A found that the loader uses truthy fallback and `take_profit`/`take_profit_2` aliases, not presence-based top-level `tp1_rr`. The parent chose to mirror the loader (option B) so the validator checks the value that actually executes. Feature flags live in backend/generator/features.py (writer B surface extended).

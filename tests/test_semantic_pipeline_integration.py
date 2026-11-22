@@ -52,11 +52,12 @@ optional_conditions:
       description: Volumen alto (soporte, no required)
 exit_config:
   stop_loss:
-    sl_pct: 0.5
+    type: pct_from_entry
+    value: 0.5
   take_profit:
     tp1_pct: 0.8
   context_invalidation: false
-  max_hold_seconds: 1800
+  max_hold_seconds: 7200
 """
 
 # YAML semánticamente inválido: usa role_hint=trigger en required_conditions

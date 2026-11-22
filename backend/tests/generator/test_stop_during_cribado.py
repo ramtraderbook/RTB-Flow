@@ -34,7 +34,7 @@ async def _run(tmp_path, enabled, *, max_iterations=5, budget=10, external=False
             strategy = {'name': 'strategy_1', 'direction': 'LONG',
                         'required_conditions': [{'module': 'general', 'indicator': 'indicator_1',
                                                  'operator': '>', 'value': 1}],
-                        'exit_config': {'context_invalidation': False}}
+                        'exit_config': {'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
             return SimpleNamespace(content=yaml.safe_dump(strategy), reasoning='', latency_ms=1, finish_reason='',
                                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5,
                                                          estimated_cost_usd=0.07))

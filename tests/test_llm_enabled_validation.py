@@ -21,7 +21,7 @@ def _draft(enabled):
         'required_conditions': [{'module': 'orderflow', 'indicator': 'delta_5m',
                                  'operator': '>', 'value': 0, 'description': 'trigger'}],
         'optional_min_required': 0, 'optional_conditions': [],
-        'exit_config': {},
+        'exit_config': {'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}},
     }
     if enabled is not ABSENT:
         draft['enabled'] = enabled

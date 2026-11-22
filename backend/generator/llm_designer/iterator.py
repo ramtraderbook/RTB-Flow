@@ -34,6 +34,7 @@ from backend.generator.nautilus_indicator_gate import (
 )
 from backend.generator.llm_designer.context_manager import ContextManager
 from backend.generator.llm_designer.exploration_progress import ExplorationProgress
+from backend.generator.llm_designer.exit_bounds import validate_generated_exit_bounds
 from backend.generator.llm_designer.exit_policy import (
     apply_exit_policy,
     normalize_exit_policy,
@@ -1944,6 +1945,19 @@ class StrategyIterator:
             sort_keys=False,
             width=120,
         )
+
+        # Validate the final YAML after semantic retries and policy coercion, before dedupe or Cribado.
+        exit_bounds_errors = validate_generated_exit_bounds(yaml_dict, self._run.exit_constraints)
+        if exit_bounds_errors:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.filter_failures = exit_bounds_errors
+            result.error_msg = "Rechazado por rangos de salida: " + "; ".join(exit_bounds_errors)
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(
+                result=result, iteration_number=iteration, rejection_layer="exit_bounds",
+                rejection_details=result.error_msg, rejection_payload={"errors": exit_bounds_errors},
+            )
+            return result
 
         # ── 5c. Fire-rate guard (guidance → enforcement) ─────────────────────
         # Los runs recientes demostraron que ciertos patrones son YAML válido pero

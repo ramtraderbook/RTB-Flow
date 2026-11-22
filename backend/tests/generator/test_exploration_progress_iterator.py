@@ -46,7 +46,7 @@ async def run_loop(tmp_path, *, enabled=False, repeated=False, actions=(), budge
             strategy = {'name': f'strategy_{count}', 'direction': 'LONG',
                         'required_conditions': [{'module': 'general', 'indicator': f'indicator_{thesis}',
                                                  'operator': '>', 'value': 1}],
-                        'exit_config': {'context_invalidation': False}}
+                        'exit_config': {'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
             return SimpleNamespace(content=yaml.safe_dump(strategy), reasoning='', latency_ms=1, finish_reason='',
                                    usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1,
                                                          estimated_cost_usd=1 if action == 'cost' else 0))
