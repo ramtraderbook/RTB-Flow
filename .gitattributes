@@ -1,1 +1,8 @@
 *.cmd text eol=crlf
+
+# Cribado code_hash reads raw bytes. These two hashed files are LF in the
+# production working tree that built the cache; pin them so every checkout
+# reproduces the same code_hash. Do not change without owner authorization
+# (invalidates the whole Cribado cache). See CLAUDE.md "Superficie de invalidacion".
+backend_nautilus/indicators/general/volume_profile_history.py text eol=lf
+backend_nautilus/indicators/orderflow/footprint_history.py text eol=lf
