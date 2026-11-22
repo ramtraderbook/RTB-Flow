@@ -33,7 +33,7 @@ type Comparison = {
   b?: { run_id?: string; report?: QualityReport }
   corpus?: { comparable?: boolean | 'unknown' | 'catalog_drift'; differences?: string[]; missing?: string[]; catalog_drift_fraction?: number | null; catalog_type_changes?: number;
     catalog_drift?: Record<string, { only_a_count: number; only_b_count: number; shared_count: number; only_a: string[]; only_b: string[] }> | null }
-  generation?: { differences?: string[]; fields?: Record<string, { a: unknown; b: unknown }>; prompt_template_version?: string }
+  generation?: { differences?: string[]; fields?: Record<string, { a: unknown; b: unknown }>; prompt_template_version?: string; system_prompt_identity?: { a?: unknown; b?: unknown; equal?: boolean | null } }
 }
 const show = (value: unknown) => {
   if (Array.isArray(value)) return value.join(', ') || '∅'
@@ -115,7 +115,10 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
           {comparison.corpus?.comparable === true || comparison.corpus?.comparable === 'catalog_drift'
             ? stages.map(([stage, label]) => <div key={stage}>{label}: {formatStage(funnelA[stage])} → {formatStage(funnelB[stage])}</div>)
             : <div>El embudo no se compara entre corpus distintos o desconocidos.</div>}
-          <div>Versión de plantilla de prompt: desconocida (no se persiste).</div>
+          <div>Versión de plantilla de prompt: {comparison.generation?.system_prompt_identity
+            ? `${show(comparison.generation.system_prompt_identity.a)} → ${show(comparison.generation.system_prompt_identity.b)}`
+            : comparison.generation?.prompt_template_version && comparison.generation.prompt_template_version !== 'unknown'
+              ? comparison.generation.prompt_template_version : 'desconocida'}</div>
           <p>Comparación descriptiva, no financiera: no ordena ni aprueba estrategias.</p>
         </div>
       )}

@@ -171,6 +171,16 @@ describe('LLMQualityPanel', () => {
     expect(screen.getByText(/Versión de plantilla de prompt: desconocida/)).toBeInTheDocument()
   })
 
+  it('shows persisted prompt identity in a comparison', async () => {
+    const comparison = { a: { report: report(1) }, b: { report: report(1) }, corpus: { comparable: true }, generation: { system_prompt_identity: { a: 'v1', b: 'v2', equal: false } } }
+    vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve({ ok: true, json: async () => url.includes('/compare/') ? comparison : report(1) })))
+    render(<LLMQualityPanel runId="run-1" />)
+    await screen.findByText('YAML parseado → 1')
+    fireEvent.change(screen.getByLabelText('Run a comparar'), { target: { value: 'run-2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comparar' }))
+    expect(await screen.findByText('Versión de plantilla de prompt: v1 → v2')).toBeInTheDocument()
+  })
+
   it('explains when the other run cannot be compared', async () => {
     const fetchMock = vi.fn((url: string) => Promise.resolve(url.includes('/compare/')
       ? { ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) }

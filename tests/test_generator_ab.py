@@ -67,8 +67,53 @@ def test_unknown_evidence_excludes_briefs_and_needs_ten_usable():
     ok = {'candidates': 10, 'diversity': 2, 'exit_bounds': 1, 'copied_exit_share': .4, 'cost_usd': 1}
     unknown = {**ok, 'copied_exit_share': 'unknown'}
     assert ab.compare_pair('exp1', base, unknown) == 'inconclusive'
-    assert ab.decide('exp1', _pairs(10, base, ok) + _pairs(2, base, unknown), ('v1', 'v2')) == 'pass'
+    assert ab.decide('exp1', _pairs(10, base, ok) + _pairs(2, base, unknown), ('v1', 'v2')) == 'inconclusive'
     assert ab.decide('exp1', _pairs(9, base, ok) + _pairs(3, base, unknown), ('v1', 'v2')) == 'inconclusive'
+
+
+def test_cribado_gate_and_yaml_diversity():
+    text = 'name: test\nrequired_conditions: []\n'
+    rows = [{'outcome': 'fail_backtest', 'rejection_layer': 'cribado_gate', 'yaml_content': text, 'hypothesis_card': {'fingerprint': 'planner1'}, 'cost_usd': 0},
+            {'outcome': 'fail_backtest', 'rejection_layer': 'cribado_gate', 'yaml_content': text, 'hypothesis_card': {'fingerprint': 'planner2'}, 'cost_usd': 0}]
+    metrics = ab.compute_metrics(rows)
+    assert metrics['cribado_reached'] == 0 and metrics['cribado_pct'] == 0
+    assert metrics['diversity'] == 1
+
+
+def test_empty_iterations_cost_unknown():
+    assert ab.compute_metrics([])['cost_usd'] == 'unknown'
+
+
+def test_missing_session_refuses_resume(tmp_path):
+    (tmp_path / 'results.jsonl').write_text('', encoding='utf-8')
+    with pytest.raises(RuntimeError, match='session'):
+        ab.execute([], FakeAPI(), tmp_path)
+
+
+def test_http_500_reconciles_committed_run(tmp_path):
+    corpus, _ = ab.load_corpus()
+    class Committed(FakeAPI):
+        def request(self, method, path, body=None):
+            if method == 'POST' and not path.endswith('/preflight'):
+                self.launches += 1
+                self.runs = [{'run_id': 'llm_acaffc755c6a', 'created_at': '9999-01-01T00:00:00+00:00', 'config_json': json.dumps({'label': body['run_config']['label']})},
+                             {'run_id': 'old', 'created_at': '2000-01-01T00:00:00+00:00'}]
+                raise HTTPError(path, 500, 'boom', None, None)
+            if '/api/generator/runs?' in path:
+                return self.runs
+            return super().request(method, path, body)
+    api = Committed()
+    records = ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, poll_seconds=0)
+    assert len(records) == 1 and api.launches == 1
+    events = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines()]
+    assert events[0]['launching_at'] and events[1]['reconciled'] is True
+
+
+def test_reservation_margin(tmp_path):
+    corpus, _ = ab.load_corpus()
+    api = FakeAPI()
+    assert not ab.execute(ab.make_plan('exp1', corpus)[:1], api, tmp_path, max_total_usd=.15, run_budget=.15, poll_seconds=0)
+    assert api.launches == 0
 
 
 class FakeAPI:
@@ -86,7 +131,7 @@ class FakeAPI:
             if getattr(self, 'post_drop', False): raise ConnectionError('response lost')
             return {'run_id': 'llm_acaffc755c6a'}
         if '/api/generator/runs?' in path:
-            return [{'run_id': r['run_id']} for r in getattr(self, 'runs', [])]
+            return getattr(self, 'runs', []) + [{'run_id': 'old', 'created_at': '2000-01-01T00:00:00+00:00'}]
         if getattr(self, 'runs', None) and path.startswith('/api/generator/runs/'):
             match = [r for r in self.runs if path.endswith(r['run_id'])]
             if match and 'config_json' in match[0] and not path.endswith('/iterations'): return match[0]
@@ -105,14 +150,14 @@ def test_resume_launched_and_budget(tmp_path):
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp1', corpus)[:2]
     client = FakeAPI(interrupt=True)
-    with pytest.raises(ConnectionError): ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0)
+    with pytest.raises(ConnectionError): ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0, reserve_margin_usd=0)
     events = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines()]
     assert events[-1]['event'] == 'launched' and events[-1]['run_id'] == 'llm_acaffc755c6a' and events[-1]['launched_at']
     client.interrupt = False
-    records = ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0)
+    records = ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0, reserve_margin_usd=0)
     assert client.launches == 1 and len(records) == 1
     assert records[0]['metrics']['cost_usd'] == pytest.approx(.0130653)
-    ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0)
+    ab.execute(plan, client, tmp_path, max_total_usd=.15, poll_seconds=0, reserve_margin_usd=0)
     assert client.launches == 1
 
 
@@ -155,18 +200,24 @@ def test_launch_http_error_is_launch_failed_and_label_is_unique(tmp_path):
     assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
     last = json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])
     assert last['event'] == 'launch_failed' and last['reason'] == 'http_409'
-    assert api.bodies[0]['run_config']['label'] == f"ab:{digest[:8]}:exp1:{plan[0]['brief_id']}:{plan[0]['arm']}:{plan[0]['rep']}"
+    nonce = json.loads((tmp_path / 'session.json').read_text())['nonce']
+    assert api.bodies[0]['run_config']['label'] == f"ab:{nonce[:8]}:{digest[:8]}:exp1:{plan[0]['brief_id']}:{plan[0]['arm']}:{plan[0]['rep']}"
 
 
 def test_ambiguous_launch_is_reconciled_by_label(tmp_path):
     corpus, digest = ab.load_corpus()
     plan = ab.make_plan('exp1', corpus)[:1]
     api = FakeAPI(); api.post_drop = True
-    with pytest.raises(ConnectionError): ab.execute(plan, api, tmp_path, poll_seconds=0)
-    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['event'] == 'launching'
+    old_request = api.request
+    def interrupted(method, path, body=None):
+        if '/api/generator/runs?' in path: raise ConnectionError()
+        return old_request(method, path, body)
+    api.request = interrupted
+    with pytest.raises(RuntimeError): ab.execute(plan, api, tmp_path, poll_seconds=0)
+    api.request = old_request
     api.post_drop = False
     label = api.bodies[0]['run_config']['label']
-    api.runs = [{'run_id': 'llm_acaffc755c6a', 'config_json': json.dumps({'label': label})}]
+    api.runs = [{'run_id': 'llm_acaffc755c6a', 'created_at': '9999-01-01T00:00:00+00:00', 'config_json': json.dumps({'label': label})}]
     records = ab.execute(plan, api, tmp_path, poll_seconds=0)
     assert api.launches == 1 and len(records) == 1 and records[0]['run_id'] == 'llm_acaffc755c6a'
 
@@ -175,10 +226,79 @@ def test_ambiguous_launch_not_created_needs_retry_flag(tmp_path):
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp1', corpus)[:1]
     api = FakeAPI(); api.post_drop = True
-    with pytest.raises(ConnectionError): ab.execute(plan, api, tmp_path, poll_seconds=0)
+    assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
     api.post_drop = False
     assert not ab.execute(plan, api, tmp_path, poll_seconds=0)
     assert api.launches == 1
-    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['reason'] == 'not_created'
+    assert json.loads((tmp_path / 'results.jsonl').read_text().splitlines()[-1])['reason'] == 'transport'
     ab.execute(plan, api, tmp_path, poll_seconds=0, retry_failed=True)
     assert api.launches == 2
+
+
+def _launching_plan(tmp_path):
+    corpus, _ = ab.load_corpus()
+    return ab.make_plan('exp1', corpus)[:1]
+
+
+def test_empty_iterations_stop_further_launches(tmp_path):
+    corpus, _ = ab.load_corpus()
+    class Empty(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/iterations'): return []
+            return super().request(method, path, body)
+    api = Empty()
+    records = ab.execute(ab.make_plan('exp1', corpus)[:2], api, tmp_path, max_total_usd=10, run_budget=.15, poll_seconds=0)
+    assert api.launches == 1 and records[0]['metrics']['cost_usd'] == 'unknown'
+
+
+def test_invalid_iteration_cost_stops_further_launches(tmp_path):
+    corpus, _ = ab.load_corpus()
+    class BadCost(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/iterations'):
+                rows = fixture('iterations_classic.json'); rows[0]['cost_usd'] = None; return rows
+            return super().request(method, path, body)
+    api = BadCost()
+    ab.execute(ab.make_plan('exp1', corpus)[:2], api, tmp_path, max_total_usd=10, run_budget=.15, poll_seconds=0)
+    assert api.launches == 1
+
+
+def test_copied_exit_denominator_excludes_pre_cribado_rows():
+    rows = fixture('iterations_classic.json')
+    gate = {'outcome': 'fail_backtest', 'rejection_layer': 'cribado_gate', 'cost_usd': 0,
+            'yaml_content': 'name: x\nexit_config:\n  stop_loss: {type: pct_from_entry, value: 1.0}\n  tp1_rr: 3\n'}
+    assert ab.compute_metrics(rows + [gate])['copied_exit_share'] == ab.compute_metrics(rows)['copied_exit_share']
+
+
+class _ListAPI(FakeAPI):
+    def __init__(self, runs, **kw):
+        super().__init__(**kw); self.listing = runs
+    def request(self, method, path, body=None):
+        if '/api/generator/runs?' in path: return self.listing
+        if path.startswith('/api/generator/runs/') and not path.endswith(('/iterations', '/status')):
+            match = [r for r in self.listing if path.endswith(r['run_id'])]
+            if match: return match[0]
+        return super().request(method, path, body)
+
+
+def test_reconcile_short_complete_history_means_not_created():
+    api = _ListAPI([{'run_id': 'r1', 'created_at': '9999-01-01T00:00:00+00:00', 'config_json': json.dumps({'label': 'other'})}])
+    assert ab._find_run_by_label(api, 'mine', '2026-11-22T00:00:00+00:00') is None
+
+
+def test_reconcile_full_page_without_older_run_requires_manual():
+    runs = [{'run_id': f'r{i}', 'created_at': '9999-01-01T00:00:00+00:00', 'config_json': '{}'} for i in range(200)]
+    with pytest.raises(RuntimeError, match='manual'):
+        ab._find_run_by_label(_ListAPI(runs), 'mine', '2026-11-22T00:00:00+00:00')
+
+
+def test_reconcile_multiple_matches_requires_manual():
+    runs = [{'run_id': f'r{i}', 'created_at': '9999-01-01T00:00:00+00:00', 'config_json': json.dumps({'label': 'mine'})} for i in range(2)]
+    with pytest.raises(RuntimeError, match='manual'):
+        ab._find_run_by_label(_ListAPI(runs), 'mine', '2026-11-22T00:00:00+00:00')
+
+
+def test_reconcile_stops_at_runs_older_than_launch():
+    runs = [{'run_id': 'new', 'created_at': '2026-11-22T00:01:00+00:00', 'config_json': json.dumps({'label': 'other'})},
+            {'run_id': 'old_match', 'created_at': '2026-11-21T00:00:00+00:00', 'config_json': json.dumps({'label': 'mine'})}]
+    assert ab._find_run_by_label(_ListAPI(runs), 'mine', '2026-11-22T00:00:00+00:00') is None

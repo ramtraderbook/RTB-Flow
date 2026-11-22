@@ -7,7 +7,8 @@ import json
 import math
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -99,7 +100,8 @@ def compute_metrics(rows, status=None, run=None):
         elif outcome == 'fail_validate': rejection[layer if layer in ('exit_bounds', 'fire_rate') else 'semantic'] += 1
         elif outcome in ('fail_provider', 'fail_backtest'): rejection['other'] += 1
         if outcome in ('pass', 'fail_fitness', 'fail_backtest', 'duplicate', 'skipped'): valid += 1
-        if outcome in ('pass', 'fail_fitness', 'fail_backtest'):
+        entered = outcome in ('pass', 'fail_fitness') or (outcome == 'fail_backtest' and not layer)
+        if entered:
             reached += 1
             if outcome != 'fail_backtest':
                 gate = _object(_object(row.get('fitness_json')).get('screening_evidence')).get('activity_gate')
@@ -107,21 +109,21 @@ def compute_metrics(rows, status=None, run=None):
                     candidates += 1
                 elif not (isinstance(gate, dict) and gate.get('verdict') == 'rejected' and gate.get('rule') != 'gate_unavailable'):
                     candidates_known = False
-        fp = _object(row.get('hypothesis_card')).get('fingerprint')
+        fp = None
         text = row.get('yaml_content')
         if text:
             try:
                 parsed = yaml.safe_load(text)
                 if isinstance(parsed, dict):
-                    if not fp: fp = thesis_fingerprint(text)
-                    if outcome in ('pass', 'fail_fitness', 'fail_backtest'): copied.append(_copied(parsed))
+                    fp = thesis_fingerprint(text)
+                    if entered: copied.append(_copied(parsed))
             except Exception:
-                if outcome in ('pass', 'fail_fitness', 'fail_backtest'): copied.append(None)
-        elif outcome in ('pass', 'fail_fitness', 'fail_backtest'): copied.append(None)
+                if entered: copied.append(None)
+        elif entered: copied.append(None)
         if fp and fp != 'UNKNOWN': fingerprints.add(fp)
         if 'first_pass_valid' in row and isinstance(row['first_pass_valid'], bool): first.append(row['first_pass_valid'])
     costs = [r.get('cost_usd') for r in rows]
-    cost = sum(costs) if all(isinstance(c, (float, int)) and not isinstance(c, bool) and math.isfinite(c) and c >= 0 for c in costs) else UNKNOWN
+    cost = sum(costs) if costs and all(isinstance(c, (float, int)) and not isinstance(c, bool) and math.isfinite(c) and c >= 0 for c in costs) else UNKNOWN
     token_values = [(r.get('tokens_in'), r.get('tokens_out')) for r in rows]
     tokens = sum(a+b for a,b in token_values) if all(isinstance(a, int) and isinstance(b, int) and a >= 0 and b >= 0 for a,b in token_values) else UNKNOWN
     cand = candidates if candidates_known else UNKNOWN
@@ -145,13 +147,10 @@ def compare_pair(experiment, base, treatment):
     return 'better' if delta > 0 else 'worse' if delta < 0 else 'tie'
 
 
-MIN_USABLE_BRIEFS = 10
-
-
 def decide(experiment, pairs, arms):
     """Pre-registered rule on paired totals over usable briefs (see docs/generator_evals/AB_PLAN.md)."""
     usable = [p for p in pairs if p['verdict'] != 'inconclusive']
-    if len(usable) < MIN_USABLE_BRIEFS: return 'inconclusive'
+    if len(pairs) != 12 or len(usable) != 12: return 'inconclusive'
     base, treat = arms
     total = lambda arm, key: sum(p[arm][key] for p in usable)
     if experiment == 'exp1':
@@ -174,26 +173,33 @@ class Client:
         with urlopen(request, timeout=30) as response: return json.load(response)
 
 
-def _find_run_by_label(client, label, limit=30):
-    """Reconcile an ambiguous launch: the run label is unique per (experiment, brief, arm, rep).
-
-    The run list does not expose config_json, so the most recent runs' details are read.
-    """
+def _find_run_by_label(client, label, launching_at):
+    """Search the bounded recent list; insufficient history requires manual reconciliation."""
     try:
-        runs = client.request('GET', f'/api/generator/runs?limit={limit}')
-    except Exception:
-        raise RuntimeError('Cannot reconcile an ambiguous launch: run list unavailable.')
-    runs = runs if isinstance(runs, list) else _object(runs).get('runs', [])
-    for run in runs if isinstance(runs, list) else []:
-        run_id = run.get('run_id')
-        if not run_id: continue
-        try:
+        bound = datetime.fromisoformat(launching_at.replace('Z', '+00:00')) - timedelta(seconds=120)
+        runs = client.request('GET', '/api/generator/runs?limit=200')
+        runs = runs if isinstance(runs, list) else _object(runs).get('runs')
+        if not isinstance(runs, list): raise ValueError('invalid run list')
+        matches = []
+        reached_old = False
+        for run in runs:
+            created = datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))
+            if created.tzinfo is None: created = created.replace(tzinfo=timezone.utc)
+            if created < bound:
+                reached_old = True
+                break
+            run_id = run['run_id']
             detail = client.request('GET', f'/api/generator/runs/{run_id}')
-        except Exception:
-            raise RuntimeError(f'Cannot reconcile an ambiguous launch: run {run_id} unreadable.')
-        if _object(_object(detail).get('config_json')).get('label') == label:
-            return run_id
-    return None
+            if _object(_object(detail).get('config_json')).get('label') == label:
+                matches.append(run_id)
+        if len(matches) > 1: raise RuntimeError('Multiple matching runs; manual reconciliation required.')
+        # A list shorter than the page size is the complete history: no match means not created.
+        if not reached_old and len(runs) >= 200: raise RuntimeError('Run history insufficient; manual reconciliation required.')
+        return matches[0] if matches else None
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError('Cannot reconcile launch; manual reconciliation required.') from exc
 
 
 def _key(item): return tuple(item[k] for k in ('experiment', 'brief_id', 'arm', 'rep'))
@@ -205,9 +211,16 @@ def _append(path, record):
         f.flush()
 
 
-def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False):
+def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False, reserve_margin_usd=.10):
     out.mkdir(parents=True, exist_ok=True)
     path = out / 'results.jsonl'
+    session_path = out / 'session.json'
+    if not session_path.exists():
+        if path.exists(): raise RuntimeError('Missing session.json; refusing resume.')
+        with session_path.open('x', encoding='utf-8') as f:
+            json.dump({'nonce': uuid4().hex}, f)
+    session = json.loads(session_path.read_text(encoding='utf-8'))
+    nonce = session['nonce']
     records = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
     _, digest = load_corpus()
     if any(r.get('manifest_sha256') != digest for r in records): raise RuntimeError('Corpus manifest changed; refusing resume.')
@@ -221,9 +234,9 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         previous = latest.get(key, {})
         if previous.get('event') == 'done': continue
         identity = {k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
-        label = f"ab:{digest[:8]}:{item['experiment']}:{item['brief_id']}:{item['arm']}:{item['rep']}"
+        label = f"ab:{nonce[:8]}:{digest[:8]}:{item['experiment']}:{item['brief_id']}:{item['arm']}:{item['rep']}"
         if previous.get('event') == 'launching':
-            found = _find_run_by_label(client, label)
+            found = _find_run_by_label(client, label, previous['launching_at'])
             if found:
                 previous = {'event': 'launched', 'run_id': found}
                 _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
@@ -234,24 +247,31 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         if previous.get('event') == 'launched':
             run_id = previous['run_id']
         else:
-            if total + run_budget > max_total_usd + 1e-12: break
+            if total + run_budget + reserve_margin_usd > max_total_usd + 1e-12: break
             body = run_body(item, run_budget)
             body['run_config']['label'] = label
             preflight = client.request('POST', '/api/generator/llm/preflight', body)
             if not (preflight.get('ready') is True and _object(preflight.get('cache')).get('ready') is True and _object(preflight.get('provider')).get('configured') is True and _object(preflight.get('provider')).get('model_available') is True): break
-            _append(path, {**identity, 'event': 'launching', 'manifest_sha256': digest})
+            launching_at = datetime.now(timezone.utc).isoformat()
+            _append(path, {**identity, 'event': 'launching', 'launching_at': launching_at, 'manifest_sha256': digest})
             endpoint = '/api/generator/llm/milestones' if item['arm'] == 'milestone' else '/api/generator/llm/runs'
+            found = None
             try:
                 response = client.request('POST', endpoint, body)
-            except HTTPError as exc:
-                # The server answered: no run was created (validation, conflict, server error).
-                _append(path, {**identity, 'event': 'launch_failed', 'reason': f'http_{exc.code}', 'manifest_sha256': digest})
-                break
+            except Exception as exc:
+                found = _find_run_by_label(client, label, launching_at)
+                if not found:
+                    reason = f'http_{exc.code}' if isinstance(exc, HTTPError) else 'transport'
+                    _append(path, {**identity, 'event': 'launch_failed', 'reason': reason, 'manifest_sha256': digest})
+                    break
+                response = {'run_id': found}
+                _append(path, {**identity, 'event': 'launched', 'run_id': found, 'reconciled': True, 'manifest_sha256': digest})
             run_id = response.get('run_id') if isinstance(response, dict) else None
             if not run_id:
                 _append(path, {**identity, 'event': 'launch_failed', 'reason': 'no_run_id', 'manifest_sha256': digest})
                 break
-            _append(path, {**identity, 'event': 'launched', 'run_id': run_id, 'launched_at': datetime.now(timezone.utc).isoformat(), 'manifest_sha256': digest})
+            if not locals().get('found'):
+                _append(path, {**identity, 'event': 'launched', 'run_id': run_id, 'launched_at': datetime.now(timezone.utc).isoformat(), 'manifest_sha256': digest})
         milestone = {}
         try:
             while True:
@@ -295,7 +315,7 @@ def summary(plan, records):
         pairs.append({'brief_id': brief_id, arms[0]: a, arms[1]: b, 'verdict': compare_pair(experiment, a, b)})
     verdict = decide(experiment, pairs, arms)
     signs = {k: sum(p['verdict'] == k for p in pairs) for k in ('better', 'tie', 'worse', 'inconclusive')}
-    return {'experiment': experiment, 'verdict': verdict, 'brief_signs': signs, 'min_usable_briefs': MIN_USABLE_BRIEFS, 'pairs': pairs, 'note': 'V3 is a bundle; individual attribution requires ablations.' if experiment == 'exp2' else 'No defaults are changed.'}
+    return {'experiment': experiment, 'verdict': verdict, 'brief_signs': signs, 'pairs': pairs, 'note': 'V3 is a bundle; individual attribution requires ablations.' if experiment == 'exp2' else 'No defaults are changed.'}
 
 
 def main():
@@ -305,17 +325,18 @@ def main():
     parser.add_argument('--out', required=True)
     parser.add_argument('--max-total-usd', type=float, default=6.)
     parser.add_argument('--max-run-usd', type=float, default=.15)
+    parser.add_argument('--reserve-margin-usd', type=float, default=.10, help='Reserve for last-iteration/repair overage (default: 0.10 USD)')
     parser.add_argument('--dry-plan', action='store_true')
     parser.add_argument('--retry-failed', action='store_true')
     args = parser.parse_args()
-    if not (math.isfinite(args.max_total_usd) and math.isfinite(args.max_run_usd) and args.max_total_usd > 0 and args.max_run_usd > 0):
+    if not (math.isfinite(args.max_total_usd) and math.isfinite(args.max_run_usd) and math.isfinite(args.reserve_margin_usd) and args.max_total_usd > 0 and args.max_run_usd > 0 and args.reserve_margin_usd >= 0):
         parser.error('Budgets must be finite and positive')
     corpus, digest = load_corpus()
     plan = make_plan(args.experiment, corpus)
     if args.dry_plan:
         print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
         return
-    records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed)
+    records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed, reserve_margin_usd=args.reserve_margin_usd)
     result = summary(plan, records)
     out = Path(args.out)
     (out / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')

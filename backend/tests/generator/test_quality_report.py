@@ -15,6 +15,9 @@ def test_prompt_identity_report_and_comparison():
     generation = compare_quality_runs({}, a, report_a, {}, b, report_b)['generation']
     assert generation['fields']['system_prompt_version'] == {'a': 'v1', 'b': 'v2', 'equal': False}
     assert generation['fields']['system_prompt_sha256'] == {'a': 'a' * 64, 'b': 'b' * 64, 'equal': False}
+    assert generation['prompt_template_version'] == 'v1 vs v2'
+    assert generation['system_prompt_identity'] == {'a': 'v1', 'b': 'v2', 'equal': False}
+    assert compare_quality_runs({}, a, {}, {}, a, {})['generation']['prompt_template_version'] == 'v1'
     assert {'system_prompt_version', 'system_prompt_sha256'} <= set(generation['differences'])
     historical = compare_quality_runs({}, {}, {}, {}, {}, {})['generation']
     assert historical['prompt_template_version'] == 'unknown'

@@ -258,6 +258,7 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
 
     Nunca combina ni ordena: corpus distinto ⇒ ``comparable=False``; evidencia faltante ⇒
     ``'unknown'``. Las diferencias de generación (prompt/modelo) son lo que se compara.
+    Runs legacy reanudados pueden registrar el hash actual, no el del inicio original.
     """
     import hashlib
     import hmac
@@ -319,9 +320,10 @@ def compare_quality_runs(run_a: dict, config_a: dict, report_a: dict,
                    'catalog_drift_fraction': drift_fraction, 'catalog_type_changes': type_changes},
         'generation': {'differences': sorted(k for k, v in gen_fields.items() if v['equal'] is False),
                        'fields': gen_fields,
-                       'prompt_template_version': (gen_fields['system_prompt_version']
-                                                   if gen_fields['system_prompt_version']['equal'] is not None
-                                                   else 'unknown')},
+                       'prompt_template_version': ('unknown' if gen_fields['system_prompt_version']['equal'] is None
+                                                   else gen_a['system_prompt_version'] if gen_fields['system_prompt_version']['equal']
+                                                   else f"{gen_a['system_prompt_version']} vs {gen_b['system_prompt_version']}"),
+                       'system_prompt_identity': gen_fields['system_prompt_version']},
     })
 
 
