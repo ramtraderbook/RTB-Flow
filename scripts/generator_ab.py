@@ -33,10 +33,19 @@ EXP3_ARMS = {
     'claude_haiku': ('anthropic', 'claude-haiku-5-5'),
     'claude_opus': ('anthropic', 'claude-opus-5-5'),
 }
+# Extra arms requested 2026-11-23: same corpus/rules as exp3, run as a separate batch.
+EXP3B_ARMS = {
+    'openai_sol62': ('openai', 'gpt-6.2-sol'),
+    'openai_terra': ('openai', 'gpt-6.1-terra'),
+    'zen_glm53': ('opencode_zen', 'glm-5.3'),
+    'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash'),
+}
+MODEL_ARMS = {'exp3': EXP3_ARMS, 'exp3b': EXP3B_ARMS}
+ALL_MODEL_ARMS = {**EXP3_ARMS, **EXP3B_ARMS}
 
 
 def arm_budget(arm):
-    provider, model = EXP3_ARMS[arm]
+    provider, model = ALL_MODEL_ARMS[arm]
     catalog = yaml.safe_load((ROOT / 'backend/llm/catalog.yaml').read_text(encoding='utf-8'))
     entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
     inp = Decimal(str(entry['input_price_per_1m']))
@@ -51,12 +60,12 @@ def load_corpus():
 
 
 def make_plan(experiment, corpus):
-    arms = ('v1', 'v2') if experiment == 'exp1' else tuple(EXP3_ARMS) if experiment == 'exp3' else ('milestone', 'classic_v3')
+    arms = ('v1', 'v2') if experiment == 'exp1' else tuple(MODEL_ARMS[experiment]) if experiment in MODEL_ARMS else ('milestone', 'classic_v3')
     reps = 2 if experiment == 'exp1' else 1
     result = []
     for i, brief in enumerate(corpus):
         for rep in range(1, reps + 1):
-            order = arms[i % len(arms):] + arms[:i % len(arms)] if experiment == 'exp3' else arms if (i + rep - 1) % 2 == 0 else arms[::-1]
+            order = arms[i % len(arms):] + arms[:i % len(arms)] if experiment in MODEL_ARMS else arms if (i + rep - 1) % 2 == 0 else arms[::-1]
             for arm in order:
                 result.append({'experiment': experiment, 'brief_id': brief['id'], 'arm': arm, 'rep': rep, 'brief': brief})
     return result
@@ -78,8 +87,8 @@ def run_body(item, budget):
         'use_memory': False, 'memory_top_n': 5, 'memory_mode': 'off', 'enabled_archetypes': [brief['archetype']] if brief['archetype'] else None},
         'designer': {'provider': 'opencode_zen', 'model': 'deepseek-v4.1-flash', 'temperature': .7, 'temperature_override': True, 'max_tokens': DESIGNER_MAX_TOKENS, 'response_format': 'yaml_strategy', 'target_passed': 3 if item['experiment'] == 'exp2' else max_iter_target, 'max_budget_usd': budget, 'max_consecutive_failures': 12, 'no_improvement_patience': 15, 'dry_run': False}}
     body['designer']['provider_fallback'] = 'none'
-    if arm in EXP3_ARMS:
-        body['designer']['provider'], body['designer']['model'] = EXP3_ARMS[arm]
+    if arm in ALL_MODEL_ARMS:
+        body['designer']['provider'], body['designer']['model'] = ALL_MODEL_ARMS[arm]
     if arm == 'v2': body['generator_features'] = {'system_prompt_v2_v1': True}
     if arm == 'classic_v3':
         body['generator_features'] = dict.fromkeys(V3, True)
@@ -320,7 +329,7 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         if previous.get('event') == 'launched':
             run_id = previous['run_id']
         else:
-            budget = arm_budget(item['arm']) if item['experiment'] == 'exp3' else run_budget
+            budget = arm_budget(item['arm']) if item['experiment'] in MODEL_ARMS else run_budget
             if total + budget + reserve_margin_usd > max_total_usd + 1e-12: break
             body = run_body(item, budget)
             body['run_config']['label'] = label
@@ -388,9 +397,10 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
 
 
 def _exp3_summary(plan, done):
+    experiment = plan[0]['experiment']
     arms = {}
     keys = ('candidates', 'diversity', 'valid_final', 'exit_bounds', 'cost_usd', 'usd_per_valid', 'usd_per_candidate')
-    for arm in EXP3_ARMS:
+    for arm in MODEL_ARMS[experiment]:
         rows = [done.get(_key(item)) for item in plan if item['arm'] == arm]
         def values(key):
             return [r['metrics'].get(key) if r and not r.get('provider_failure') else UNKNOWN for r in rows]
@@ -407,14 +417,14 @@ def _exp3_summary(plan, done):
         scores = {item['arm']: (done[_key(item)]['metrics'].get('candidates', UNKNOWN) if _key(item) in done and not done[_key(item)].get('provider_failure') else UNKNOWN) for item in plan if item['brief_id'] == brief_id}
         ranking = sorted((arm for arm in scores if isinstance(scores[arm], (int, float))), key=lambda arm: -scores[arm])
         ranks.append({'brief_id': brief_id, 'candidates': scores, 'ranking': ranking})
-    return {'experiment': 'exp3', 'verdict': 'descriptive', 'arms': arms, 'brief_ranks': ranks, 'note': 'Descriptive only; no defaults are changed.'}
+    return {'experiment': experiment, 'verdict': 'descriptive', 'arms': arms, 'brief_ranks': ranks, 'note': 'Descriptive only; no defaults are changed.'}
 
 
 def summary(plan, records):
     done = {_key(r): r for r in records}
     pairs = []
     experiment = plan[0]['experiment']
-    if experiment == 'exp3': return _exp3_summary(plan, done)
+    if experiment in MODEL_ARMS: return _exp3_summary(plan, done)
     arms = ('v1', 'v2') if experiment == 'exp1' else ('milestone', 'classic_v3')
     for brief_id in dict.fromkeys(p['brief_id'] for p in plan):
         arm_rows = [[r['metrics'] for k, r in done.items() if k[0] == experiment and k[1] == brief_id and k[2] == arm] for arm in arms]
@@ -431,7 +441,7 @@ def summary(plan, records):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--experiment', choices=('exp1', 'exp2', 'exp3'), required=True)
+    parser.add_argument('--experiment', choices=('exp1', 'exp2', 'exp3', 'exp3b'), required=True)
     parser.add_argument('--base-url', default='http://127.0.0.1:8001')
     parser.add_argument('--out', required=True)
     parser.add_argument('--max-total-usd', type=float, default=6.)
@@ -445,7 +455,7 @@ def main():
     corpus, digest = load_corpus()
     plan = make_plan(args.experiment, corpus)
     if args.dry_plan:
-        budgets = {arm: arm_budget(arm) for arm in EXP3_ARMS} if args.experiment == 'exp3' else {arm: args.max_run_usd for arm in dict.fromkeys(p['arm'] for p in plan)}
+        budgets = {arm: arm_budget(arm) for arm in MODEL_ARMS[args.experiment]} if args.experiment in MODEL_ARMS else {arm: args.max_run_usd for arm in dict.fromkeys(p['arm'] for p in plan)}
         print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'arms': list(budgets), 'per_arm_budget_usd': budgets, 'total_reserved_estimate_usd': round(sum(budgets[p['arm']] + args.reserve_margin_usd for p in plan), 2), 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
         return
     records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed, reserve_margin_usd=args.reserve_margin_usd)

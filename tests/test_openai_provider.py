@@ -95,6 +95,7 @@ def test_catalog_declares_openai_provider_with_confirmed_models_and_prices():
     } == {
         "gpt-6-astra": (10.00, 50.00, 1050000, "gpt"),
         "gpt-6.1-sol": (2.00, 10.00, 1050000, "gpt"),
+        "gpt-6.2-sol": (2.00, 10.00, 1050000, "gpt"),
         "gpt-6.1-terra": (1.00, 5.00, 1050000, "gpt"),
         "gpt-6-luna": (0.10, 0.50, 1050000, "gpt"),
         "gpt-6-sol": (2.00, 10.00, 1050000, "gpt"),
@@ -190,7 +191,7 @@ def test_provider_listing_reports_each_provider_from_its_own_key(keys, expected)
     openai_entry = next(entry for entry in listing if entry["provider"] == "openai")
     assert openai_entry["default_model"] == "gpt-6.1-sol"
     assert openai_entry["models"] == [
-        "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+        "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
     ]
 
 

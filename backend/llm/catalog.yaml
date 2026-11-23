@@ -541,6 +541,14 @@ providers:
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
         notes: "Default del provider openai. Max output 128K."
+      - id: "gpt-6.2-sol"
+        family: "gpt"
+        context_window: 1050000
+        input_price_per_1m: 2.00
+        output_price_per_1m: 10.00
+        capabilities: ["chat", "json_mode"]
+        supports_temperature: false
+        notes: "Launched 2026-11-17 (developers.openai.com/api/docs/models/gpt-6.2-sol). Max output 128K. The API rejects reasoning effort none (this app does not send it). Temperature support not documented; omitted like gpt-6.1-sol."
       - id: "gpt-6-astra"
         family: "gpt"
         context_window: 1050000

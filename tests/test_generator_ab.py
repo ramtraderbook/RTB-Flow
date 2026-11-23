@@ -574,3 +574,31 @@ def test_milestone_terminal_poll_cannot_miss_provider_stop(tmp_path):
     assert result[0]["provider_failure"] is True
     ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
     assert api.launches == 1
+
+
+def test_exp3b_plan_budgets_and_bodies():
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)
+    arms = ['openai_sol62', 'openai_terra', 'zen_glm53', 'zen_glm53_flash']
+    assert len(plan) == 48
+    assert [p['arm'] for p in plan[:4]] == arms
+    assert [p['arm'] for p in plan[4:8]] == arms[1:] + arms[:1]
+    expected = {'openai_sol62': ('openai', 'gpt-6.2-sol', 2.28), 'openai_terra': ('openai', 'gpt-6.1-terra', 1.14), 'zen_glm53': ('opencode_zen', 'glm-5.3', 1.17), 'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash', .13)}
+    for item in plan[:4]:
+        provider, model, budget = expected[item['arm']]
+        assert ab.arm_budget(item['arm']) == budget
+        body = ab.run_body(item, budget)
+        assert (body['designer']['provider'], body['designer']['model'], body['designer']['provider_fallback']) == (provider, model, 'none')
+        assert body['designer']['target_passed'] == 8
+    # exp3 itself is unchanged by the extra arms
+    assert [p['arm'] for p in ab.make_plan('exp3', corpus)[:5]] == ['zen_deepseek', 'openai_sol', 'claude_sonnet', 'claude_haiku', 'claude_opus']
+
+
+def test_exp3b_descriptive_summary_uses_its_own_arms():
+    corpus, _ = ab.load_corpus(); plan = ab.make_plan('exp3b', corpus)
+    metrics = ab.compute_metrics(fixture('iterations_classic.json'))
+    records = [{**{k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}, 'metrics': metrics} for item in plan]
+    result = ab.summary(plan, records)
+    assert result['experiment'] == 'exp3b' and result['verdict'] == 'descriptive'
+    assert sorted(result['arms']) == sorted(['openai_sol62', 'openai_terra', 'zen_glm53', 'zen_glm53_flash'])
+    assert result['arms']['zen_glm53']['sums']['candidates'] == 12
