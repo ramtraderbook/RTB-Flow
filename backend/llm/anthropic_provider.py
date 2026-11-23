@@ -242,7 +242,16 @@ class AnthropicProvider(LLMProvider):
             raise LLMInvalidResponseError(
                 "Anthropic retorno una respuesta sin contenido."
             )
-        content = response.content[0].text
+        # Claude 5.5 can return thinking blocks before the answer: keep only text blocks.
+        text_parts = [
+            block.text for block in response.content
+            if getattr(block, "type", "text") == "text" and getattr(block, "text", None) is not None
+        ]
+        if not text_parts:
+            raise LLMInvalidResponseError(
+                "Anthropic retorno una respuesta sin bloques de texto."
+            )
+        content = "".join(text_parts)
 
         # Prefill YAML: el contenido ya empieza con "---\n" por el prefill
         # No necesitamos agregar nada extra.
