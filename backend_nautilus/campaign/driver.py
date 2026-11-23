@@ -394,6 +394,9 @@ class StageInputs:
     latency_results_root: str = "results/latency_stress"
     accept_wfo_warning: bool = False
     wfo_max_fold_profit_share: Optional[float] = None
+    # Timeout tuning only (never a verdict input); None keeps run_wfo_nautilus defaults.
+    wfo_seconds_per_day: Optional[float] = None
+    wfo_fixed_overhead_s: Optional[float] = None
     accept_scenarios_caution: bool = False
     candidate_evidence_path: Optional[str] = None
     sessions_root: Optional[str] = None
@@ -1181,6 +1184,8 @@ class CampaignDriver:
             is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
             wfo_json_path, spawn_error = await self._spawn_wfo(
                 date_from=is_from, date_to=is_to, poll_interval_s=poll_interval_s,
+                seconds_per_day=stage_inputs.wfo_seconds_per_day,
+                fixed_overhead_s=stage_inputs.wfo_fixed_overhead_s,
             )
             if wfo_json_path is None:
                 return engine_error_result(
@@ -1633,7 +1638,9 @@ class CampaignDriver:
             return None, (job.error or f"job status={job.status!r}")
         return self._job_output(job), None
 
-    async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float):
+    async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float,
+                         seconds_per_day: Optional[float] = None,
+                         fixed_overhead_s: Optional[float] = None):
         """Spawnea `run_wfo_nautilus.py` sobre `[date_from, date_to]`
         (NUNCA un flag de cache -- `run_wfo_nautilus.py` no expone ninguno,
         ver `wfo_routes.py`'s propia nota de fidelidad), espera su
@@ -1645,6 +1652,10 @@ class CampaignDriver:
             "--from", date_from,
             "--to", date_to,
         ]
+        if seconds_per_day is not None:
+            cmd_args += ["--seconds-per-day", repr(float(seconds_per_day))]
+        if fixed_overhead_s is not None:
+            cmd_args += ["--fixed-overhead-s", repr(float(fixed_overhead_s))]
         _assert_no_cache_flag_for_stage("wfo", cmd_args)
         try:
             job = await self._jobs.spawn(
