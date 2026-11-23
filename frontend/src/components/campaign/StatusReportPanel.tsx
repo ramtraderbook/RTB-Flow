@@ -13,7 +13,7 @@
  * `ApiErrorBanner` already renders that distinctly; this component only
  * ever receives a `report` once that refusal did NOT happen.
  */
-import type { CandidateStatusReport, StagePanel } from './campaignApi'
+import type { CandidateStatusReport, StagePanel, OatSummary } from './campaignApi'
 import ApiErrorBanner from './ApiErrorBanner'
 import DetailsBlock from './DetailsBlock'
 import { gateLabel } from './gateLabels'
@@ -175,6 +175,7 @@ function SensitivitySummary({ stage }: { stage: StagePanel }) {
   const dsr = criteria?.dsr
   const pbo = criteria?.pbo
   const stress = stage.present ? stage.mc_stress : null
+  const oat = details?.oat as OatSummary | undefined
   const number = (v: unknown, decimals = 2) => typeof v === 'number' && Number.isFinite(v) ? formatNumber(v, decimals) : 'no disponible'
   const percent = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? `${formatNumber(v * 100)}%` : 'no disponible'
   return <div style={{ color: TEXT_SECONDARY, fontSize: 11, fontFamily: MONO, lineHeight: 1.6 }}>
@@ -186,7 +187,16 @@ function SensitivitySummary({ stage }: { stage: StagePanel }) {
       <div>PnL final P10 / P50 / P90: {number(stress.final_profit_p10)} / {number(stress.final_profit_p50)} / {number(stress.final_profit_p90)}</div>
       <div>Parámetros de estrés: no disponible en el artefacto.</div>
     </> : <div>Monte Carlo estrés: no disponible</div>}
-    <div>OAT: no disponible — herramienta offline no vinculada a candidatos de campaña.</div>
+    {oat && (oat as { status?: string }).status === 'skipped' ? <div>OAT: omitido (DSR no pasó)</div> : oat ? <>
+      <div>OAT: {oat.verdict ?? 'no disponible'} · robustos {number(oat.n_robust, 0)}/{number(oat.n_neighbours, 0)} (umbral {number(oat.threshold)})</div>
+      <div style={{ overflowX: 'auto' }}><table aria-label="OAT" style={{ textAlign: 'left', borderSpacing: '8px 2px' }}>
+        <thead><tr><th>Parámetro</th><th>Valor</th><th>Trades</th><th>PnL</th><th>Robusto</th></tr></thead>
+        <tbody>{(oat.points ?? []).map((point, index) => <tr key={point.point_id ?? index}>
+          <td>{point.parameter ?? 'no disponible'}</td><td>{typeof point.value === 'string' ? point.value : number(point.value)}</td>
+          <td>{number(point.trades, 0)}</td><td>{number(point.pnl)}</td><td>{point.robust == null ? 'no disponible' : point.robust ? 'sí' : 'no'}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </> : <div>OAT: no declarado en los parámetros aprobados</div>}
     <div>Diagnósticos de solo lectura; no constituyen aprobación.</div>
   </div>
 }

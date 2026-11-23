@@ -79,6 +79,15 @@ export interface Transition {
   gate_result_id: number | null
 }
 
+export interface OatPoint {
+  point_id?: string; parameter?: string; value?: number | string; offset?: number
+  trades?: number; pnl?: number; robust?: boolean; status?: string
+}
+export interface OatSummary {
+  verdict?: string; threshold?: number; robust_fraction?: number
+  n_neighbours?: number; n_robust?: number; n_invalid?: number; points: OatPoint[]
+}
+
 export interface StagePanel {
   gate_id: string
   present: boolean

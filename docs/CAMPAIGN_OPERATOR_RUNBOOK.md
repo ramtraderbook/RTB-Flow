@@ -69,7 +69,13 @@ Exit 0 significa invocación terminada, no PASS; 2 error; 3 BUSY; 4 PREFLIGHT_BL
 
 Solo libere tras comprobar independientemente que ningún hijo queda activo; la expiración del lease no prueba limpieza. Ante `cleanup_unconfirmed`, no relance a ciegas. La UI pierde el historial de jobs al reiniciar; los stage runs durables son la autoridad.
 
-Diagnósticos opcionales: los reportes de robustez incluyen caminos MC de estrés y procedencia DSR; OAT se ejecuta aparte mediante `scripts/run_oat_sensitivity.py --help`. Son diagnósticos, no aprobación automática; consulte [pipeline](CAMPAIGN_PIPELINE.md).
+Para activar OAT, incluya en el `params.json` usado por `approve-parameters`:
+
+```json
+{"oat": {"parameters": {"required_conditions.0.value": {"step": 3, "n_steps": 1}}, "max_points": 50}}
+```
+
+Después de pasar DSR, cada punto requiere un Replay IS fresco, secuencial y reanudable; OOS nunca se usa. La baseline debe ser rentable y tener al menos 10 trades; los puntos inválidos o problemas de evidencia son no terminales y permiten reintento. Baseline no rentable falla; sin puntos inválidos se exige `robust_fraction >= --oat-min-robust-fraction` (opción de `run_campaign.py run`, default 0.5). Consulte [pipeline](CAMPAIGN_PIPELINE.md); ningún resultado arma trading.
 
 ## Consola web
 

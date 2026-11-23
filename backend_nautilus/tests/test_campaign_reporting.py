@@ -70,6 +70,80 @@ def test_paper_count_mismatch_is_a_failure():
                                         "replay_trade_count": 0}, candidate_id="cand1") == Verdict.FAIL
 
 
+@pytest.mark.parametrize('verdict,fraction', [('PASS', 1.0), ('FAIL', 0.0)])
+def test_oat_report_verified_and_sanitized(tmp_path, verdict, fraction):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    from backend_nautilus.campaign.oat_policy import oat_summary
+    evaluation = {'baseline': {'status': 'VALID', 'pnl': 20, 'trades': 10},
+                  'n_invalid': 0, 'n_neighbours': 2, 'n_robust': int(2 * fraction), 'robust_fraction': fraction,
+                  'per_point': [{'point_id': 'p', 'parameter': 'x', 'value': 1234.56, 'offset': 1,
+                                 'trades': 10, 'pnl': 20, 'robust': True, 'status': 'VALID',
+                                 'secret': 'discard'}]}
+    artifact = tmp_path / 'oat.json'
+    artifact.write_text(json.dumps({'evaluation': evaluation, 'threshold': 0.5}), encoding='utf-8')
+    oat = {**oat_summary(evaluation, 0.5, Verdict(verdict)),
+           'artifact_path': str(artifact), 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    details = {'criteria': {'dsr': {'status': 'PASS'}}, 'oat': oat}
+    if verdict == 'FAIL':
+        details['reason'] = 'oat_not_robust'
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='sensitivity', verdict=verdict, details=details)
+    panel = next(s for s in build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1').stages if s.gate_id == 'sensitivity')
+    assert panel.verdict == verdict and panel.integrity_checked
+    assert 'artifact_path' not in panel.details['oat'] and 'artifact_sha256' not in panel.details['oat']
+    assert 'secret' not in panel.details['oat']['points'][0]
+    artifact.write_text('{}', encoding='utf-8')
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+
+
+def test_oat_summary_edited_after_the_fact_is_refused(tmp_path):
+    from backend_nautilus.campaign.oat_policy import oat_summary
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    evaluation = {'baseline': {'status': 'VALID', 'pnl': 20, 'trades': 10}, 'n_invalid': 0,
+                  'n_neighbours': 2, 'n_robust': 2, 'robust_fraction': 1.0, 'per_point': []}
+    artifact = tmp_path / 'oat.json'
+    artifact.write_text(json.dumps({'evaluation': evaluation, 'threshold': 0.5}), encoding='utf-8')
+    oat = {**oat_summary(evaluation, 0.5, Verdict.PASS), 'n_robust': 99,
+           'artifact_path': str(artifact), 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='sensitivity', verdict='PASS',
+                        details={'criteria': {'dsr': {'status': 'PASS'}}, 'oat': oat})
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+
+
+def test_oat_skipped_after_dsr_failure_renders_and_is_refused_on_dsr_pass(tmp_path):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    skipped = {'status': 'skipped', 'reason': 'dsr_failed'}
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='sensitivity', verdict='FAIL',
+                        details={'criteria': {'dsr': {'status': 'FAIL'}}, 'oat': skipped})
+    panel = next(s for s in build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1').stages if s.gate_id == 'sensitivity')
+    assert panel.verdict == 'FAIL' and panel.details['oat'] == skipped
+    (tmp_path / 'b').mkdir()
+    db2, store2 = _make_store(tmp_path / 'b')
+    _seed_campaign(db2, 'camp1')
+    _seed_candidate_at(db2, 'camp1', 'cand1', CampaignState.MINTED.value)
+    _insert_gate_result(db2, campaign_id='camp1', candidate_id='cand1', gate_id='sensitivity', verdict='PASS',
+                        details={'criteria': {'dsr': {'status': 'PASS'}}, 'oat': skipped})
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store2, campaign_id='camp1', candidate_id='cand1')
+
+
+def test_sensitivity_without_oat_preserves_details(tmp_path):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    details = {'criteria': {'dsr': {'status': 'PASS'}}}
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='sensitivity', verdict='PASS', details=details)
+    panel = next(s for s in build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1').stages if s.gate_id == 'sensitivity')
+    assert panel.details == details and 'oat' not in panel.details
+
+
 _IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
 _OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
 

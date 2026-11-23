@@ -83,6 +83,16 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_verdict
 from backend_nautilus.campaign.gates.base import assert_content_bound
 from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
+from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_summary, oat_verdict
+
+
+def _plain(value):
+    """Unfreeze MappingProxyType/tuple payloads back to dict/list for comparison."""
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
 
 # Literales del estado OOS expuesto por el reporte de run -- NUNCA las
 # fechas `oos_from`/`oos_to` en si (Finding A, judgment day round de fix --
@@ -455,7 +465,34 @@ def _recompute_verdict(
                     f"que este criterio gatee desde Phase 7"
                 )
         dsr_status = dsr_entry.get("status")
+        if dsr_status != "PASS" and "oat" in details and dict(details["oat"]) != OAT_SKIPPED_DSR:
+            raise ReportIntegrityError("OAT evidence present although DSR did not pass")
         if dsr_status == "PASS":
+            if "oat" in details:
+                oat = details["oat"]
+                if not isinstance(oat, Mapping) or dict(oat) == OAT_SKIPPED_DSR:
+                    raise ReportIntegrityError("malformed OAT details")
+                data = _verify_artifact_hash(candidate_id=candidate_id, gate_id="sensitivity:oat", row= {
+                    "artifact_path": oat.get("artifact_path"), "artifact_sha256": oat.get("artifact_sha256")})
+                try:
+                    artifact = json.loads(data)
+                    if not isinstance(artifact, Mapping):
+                        raise ValueError("not an object")
+                    verdict = oat_verdict(artifact.get("evaluation"), artifact.get("threshold"))
+                    if (verdict not in (Verdict.PASS, Verdict.FAIL)
+                            or oat.get("verdict") != verdict.value
+                            or oat.get("threshold") != artifact.get("threshold")
+                            or (details.get("reason") == "oat_not_robust") != (verdict == Verdict.FAIL)):
+                        raise ValueError("OAT verdict or threshold disagrees")
+                    stored = {key: value for key, value in _plain(oat).items()
+                              if key not in ("artifact_path", "artifact_sha256")}
+                    if stored != oat_summary(artifact.get("evaluation"), artifact.get("threshold"), verdict):
+                        raise ValueError("OAT summary differs from the hashed evaluation")
+                    return verdict
+                except (ValueError, UnicodeError, TypeError) as exc:
+                    raise ReportIntegrityError("invalid OAT artifact or inconsistent verdict") from exc
+            if details.get("reason") == "oat_not_robust":
+                raise ReportIntegrityError("OAT failure missing evidence")
             return Verdict.PASS
         if dsr_status == "FAIL":
             return Verdict.FAIL
@@ -965,6 +1002,24 @@ def build_candidate_status_report(
                     mc_stress = {key: stress[key] for key in keys if isinstance(stress.get(key), (int, float)) and not isinstance(stress[key], bool) and math.isfinite(stress[key])}
             except (ValueError, UnicodeError, ContentMismatchError) as exc:
                 raise ReportIntegrityError("invalid sensitivity artifact or candidate binding") from exc
+
+        if gate_id == "sensitivity" and "oat" in details and isinstance(details["oat"], Mapping) \
+                and dict(details["oat"]) == OAT_SKIPPED_DSR:
+            details = {**details, "oat": dict(OAT_SKIPPED_DSR)}
+        elif gate_id == "sensitivity" and "oat" in details:
+            oat = details["oat"]
+            if not isinstance(oat, Mapping) or not isinstance(oat.get("points"), (list, tuple)):
+                raise ReportIntegrityError("malformed OAT summary")
+            def scalar(value: Any) -> bool:
+                return isinstance(value, (str, bool)) or (type(value) in (int, float) and math.isfinite(value))
+            def project(source: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+                return {key: source[key] for key in keys if key in source and scalar(source[key])}
+            points = oat["points"]
+            if not all(isinstance(point, Mapping) for point in points):
+                raise ReportIntegrityError("malformed OAT points")
+            clean = project(oat, ("verdict", "threshold", "robust_fraction", "n_neighbours", "n_robust", "n_invalid"))
+            clean["points"] = [project(point, ("point_id", "parameter", "value", "offset", "trades", "pnl", "robust", "status")) for point in points]
+            details = {**details, "oat": clean}
 
         stages.append(
             StagePanel(

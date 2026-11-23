@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
@@ -454,6 +455,26 @@ def _canonicalize_params_json(params_json: str) -> str:
             f"params_json debe serializar un objeto JSON (dict); recibido "
             f"{type(parsed).__name__}"
         )
+    if "oat" in parsed:
+        oat = parsed["oat"]
+        def finite_number(value):
+            return type(value) in (int, float) and math.isfinite(value)
+        valid = (isinstance(oat, dict) and set(oat) <= {"parameters", "max_points"}
+                 and isinstance(oat.get("parameters"), dict) and bool(oat["parameters"])
+                 and type(oat.get("max_points", 50)) is int and oat.get("max_points", 50) > 0)
+        if valid:
+            for name, spec in oat["parameters"].items():
+                if (not isinstance(name, str) or not name or any(not part for part in name.split('.'))
+                        or not isinstance(spec, dict) or not {"step", "n_steps"} <= set(spec)
+                        or not set(spec) <= {"step", "n_steps", "min", "max"}
+                        or not finite_number(spec["step"]) or spec["step"] <= 0
+                        or type(spec["n_steps"]) is not int or spec["n_steps"] < 1
+                        or any(key in spec and not finite_number(spec[key]) for key in ("min", "max"))
+                        or ("min" in spec and "max" in spec and spec["min"] > spec["max"])):
+                    valid = False
+                    break
+        if not valid:
+            raise InvalidApprovedParametersError("invalid oat declaration")
     return json.dumps(parsed, sort_keys=True)
 
 

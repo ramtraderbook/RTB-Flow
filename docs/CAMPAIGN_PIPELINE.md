@@ -24,7 +24,15 @@ WFO reports the share of positive OOS fold profit from the largest profitable fo
 
 ## Diagnósticos de sensibilidad en el informe
 
-El informe muestra DSR, umbral, PBO diagnóstico y ensayos registrados, más Monte Carlo estrés leído del artefacto de sensibilidad verificado por hash y ligado al YAML. Los parámetros de estrés no se guardan en el artefacto actual y se muestran como no disponibles; OAT es una herramienta offline sin vínculo con candidatos de campaña. Ninguno de estos diagnósticos concede aprobación ni cambia el veredicto.
+El informe muestra DSR, umbral, PBO diagnóstico y ensayos registrados, más Monte Carlo estrés leído del artefacto de sensibilidad verificado por hash y ligado al YAML. Los parámetros de estrés no se guardan en el artefacto actual. OAT es opt-in y gatea sensibilidad después de pasar DSR; sin declaración se conserva el comportamiento anterior.
+
+Declare en el `params.json` entregado a `approve-parameters`, junto a otros parámetros si corresponde:
+
+```json
+{"oat": {"parameters": {"required_conditions.0.value": {"step": 3, "n_steps": 1}}, "max_points": 50}}
+```
+
+Cada punto cuesta un Replay IS fresco; los puntos se ejecutan secuencialmente y son reanudables si sus artefactos verifican. Nunca se usa OOS. La baseline debe ser rentable y tener al menos 10 trades; puntos inválidos o evidencia ambiental faltante producen resultado no terminal y reintento. Baseline no rentable falla; con baseline suficiente y sin puntos inválidos, PASS requiere `robust_fraction >= --oat-min-robust-fraction` en `run_campaign.py run` (default 0.5); de lo contrario FAIL. Cada punto usa mínimo 10 trades y retención 0.5. El reporte re-hashea el artefacto y re-deriva el veredicto sin ejecutar Replay; discrepancias rehúsan el reporte. Esto no concede aprobación de trading.
 
 ## Search cost and DSR
 

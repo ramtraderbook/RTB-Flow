@@ -201,6 +201,12 @@ from backend_nautilus.campaign.gates.live_gates import (
     TestnetEvidenceGate,
 )
 from backend_nautilus.campaign.machine import apply_gate_result, mint
+from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_binding, verify_oat_artifact
+
+
+def _load_strategy_dict(data):
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    return parse_strategy_dict(data)
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
@@ -233,6 +239,7 @@ class StageRunBusy(RuntimeError):
 _BACKTEST_CLI = PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 _WFO_CLI = PROJECT_ROOT / "scripts" / "run_wfo_nautilus.py"
 _ROBUSTNESS_CLI = PROJECT_ROOT / "scripts" / "run_robustness.py"
+_SENSITIVITY_WRAPPER_CLI = PROJECT_ROOT / "scripts" / "run_campaign_sensitivity.py"
 
 # gate_id del UNICO stage estructuralmente autorizado a pedir
 # `--use-nautilus-cache` (CLAUDE.md "Cribado NUNCA para PnL/WR").
@@ -382,6 +389,7 @@ class StageInputs:
     robustness_json_path: Optional[str] = None
     sensitivity_n_trials: Optional[int] = None
     sensitivity_thresholds: Optional[SensitivityThresholds] = None
+    oat_min_robust_fraction: float = 0.5
     results_root: str = "results"
     latency_results_root: str = "results/latency_stress"
     accept_wfo_warning: bool = False
@@ -715,6 +723,15 @@ class CampaignDriver:
                     raise SensitivityTrialCountTooLow(f'override={override!r} ledger={ledger_count} (minimum={max(2, ledger_count)})')
                 plan['resolved_n_trials'] = override if override is not None else max(2, ledger_count)
                 self._resolved_sensitivity_trials = plan['resolved_n_trials']
+                # L9(8): OAT inputs enter the digest only when OAT is declared, so an
+                # undeclared plan digest stays identical to pre-OAT runs (recoverable).
+                try:
+                    declared = self._approved_oat_declaration()
+                except (ValueError, TypeError):
+                    declared = None
+                if declared is not None:
+                    plan['oat'] = {'declaration': declared,
+                                   'oat_min_robust_fraction': stage_inputs.oat_min_robust_fraction}
             digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"), default=repr).encode()).hexdigest()
             claim = self._stage_runs.claim(self._campaign_id, self._candidate_id, gate_id, digest,
                                            candidate_row["yaml_sha256"], self._owner_id,
@@ -1184,6 +1201,18 @@ class CampaignDriver:
         sigue evitando el spawn por completo (comportamiento sin cambio)."""
         gate = SensitivityGate(self._store, stage_inputs.sensitivity_thresholds)
         robustness_json_path = stage_inputs.robustness_json_path
+        try:
+            oat_declaration = self._approved_oat_declaration()
+        except (ValueError, TypeError) as exc:
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None,
+                                       reason=f'sensitivity cannot pass without verified OAT: {exc}')
+        if (oat_declaration is not None and robustness_json_path is not None
+                and not self._sensitivity_recovered):
+            return engine_error_result(
+                gate_id=gate.gate_id, ctx=ctx, artifact_path=None, artifact_sha256=None,
+                reason=('sensitivity cannot pass without verified OAT: OAT is declared, so the '
+                        'robustness artifact must come from the campaign sensitivity child'))
         if robustness_json_path is None:
             # Ambos refusals de USO se evaluan ANTES de tocar el store para
             # resolver el directorio de resultados o de spawnear nada --
@@ -1201,6 +1230,8 @@ class CampaignDriver:
                 trial_definition=('campaign search-cost ledger' if override is None
                                   else 'operator override (>= campaign search-cost ledger)'),
                 poll_interval_s=poll_interval_s,
+                oat_declaration=oat_declaration,
+                stage_inputs=stage_inputs,
             )
             if robustness_json_path is None:
                 return engine_error_result(
@@ -1211,6 +1242,7 @@ class CampaignDriver:
                         f"{spawn_error}"
                     ),
                 )
+        produced_robustness_path = robustness_json_path
         try:
             robustness_json_path, artifact = self._snapshot_artifact(robustness_json_path)
         except (OSError, ValueError) as exc:
@@ -1236,13 +1268,87 @@ class CampaignDriver:
                 'n_trials_source': source, 'ledger_n_trials': ledger_count,
                 'resolved_n_trials': resolved, 'resolved_n_trials_source': resolved_source})
         result = gate.evaluate(ctx, robustness_json_path=robustness_json_path, artifact_bytes=artifact)
+        oat_details = None
+        if oat_declaration is not None and result.verdict != Verdict.PASS:
+            # L9(7): declared but never run because DSR did not pass.
+            oat_details = dict(OAT_SKIPPED_DSR)
+        if result.verdict == Verdict.PASS and oat_declaration is not None:
+            def oat_error(reason):
+                return engine_error_result(gate_id=gate.gate_id, ctx=ctx,
+                    artifact_path=str(robustness_json_path), artifact_sha256=None,
+                    reason=f'OAT evidence inconclusive: {reason}')
+            try:
+                yaml_bytes = self._candidate_yaml_path().read_bytes()
+                work_dir = self._oat_work_dir(oat_declaration, stage_inputs.oat_min_robust_fraction,
+                                              yaml_bytes)
+            except (OSError, ValueError, TypeError) as exc:
+                return oat_error(f'candidate YAML/plan unavailable: {exc}')
+            if hashlib.sha256(yaml_bytes).hexdigest() != ctx.minted_yaml_sha256:
+                return oat_error('candidate YAML differs from the minted YAML')
+            oat_path = work_dir / 'oat.json'
+            try:
+                oat_bytes = oat_path.read_bytes()
+                is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
+                oat_verdict_value, oat_summary, oat_reason = verify_oat_artifact(
+                    oat_path, yaml_bytes, oat_declaration,
+                    stage_inputs.oat_min_robust_fraction, _load_strategy_dict,
+                    is_window=(is_from, is_to))
+                reread = oat_path.read_bytes()
+            except (OSError, ValueError, TypeError) as exc:
+                return oat_error(f'oat artifact unreadable: {exc}')
+            if oat_summary is not None:
+                if hashlib.sha256(reread).hexdigest() != hashlib.sha256(oat_bytes).hexdigest():
+                    oat_verdict_value, oat_reason = Verdict.INCONCLUSIVE, 'oat artifact changed during evaluation'
+                oat_summary = {**oat_summary, 'artifact_path': str(oat_path),
+                               'artifact_sha256': hashlib.sha256(oat_bytes).hexdigest()}
+            if oat_verdict_value == Verdict.INCONCLUSIVE:
+                return oat_error(oat_reason)
+            oat_details = oat_summary
+            if oat_verdict_value == Verdict.FAIL:
+                result = replace(result, verdict=Verdict.FAIL,
+                                 details={**result.to_plain_dict(), 'reason': 'oat_not_robust'})
         if result.artifact_sha256 != hashlib.sha256(artifact).hexdigest():
             return engine_error_result(gate_id=gate.gate_id, ctx=ctx,
                 artifact_path=str(robustness_json_path), artifact_sha256=None,
                 reason='robustness artifact changed during evaluation')
-        return replace(result, details={**result.to_plain_dict(), 'n_trials': echoed,
+        details = {**result.to_plain_dict(), 'n_trials': echoed,
             'n_trials_source': source, 'ledger_n_trials': ledger_count,
-            'resolved_n_trials': resolved, 'resolved_n_trials_source': resolved_source})
+            'resolved_n_trials': resolved, 'resolved_n_trials_source': resolved_source}
+        if oat_details is not None:
+            details['oat'] = oat_details
+        return replace(result, details=details)
+
+    def _approved_oat_declaration(self) -> Optional[dict]:
+        """Return the owner-approved OAT declaration, or None when OAT is not declared.
+
+        Raises ValueError when OAT is declared but the approval binding is broken."""
+        candidate = self._store.get_candidate_full(self._candidate_id)
+        raw_params = candidate['params_json'] if candidate else None
+        params = json.loads(raw_params) if raw_params is not None else {}
+        if not isinstance(params, dict):
+            raise ValueError('parameters are not an object')
+        if 'oat' not in params:
+            return None
+        if (candidate['owner_approval_ts_ms'] is None or
+                authoring.compute_params_sha256(raw_params) != candidate['approved_params_sha256']):
+            raise ValueError('OAT approval binding invalid')
+        declaration = params['oat']
+        if not isinstance(declaration, dict) or not isinstance(declaration.get('parameters'), dict):
+            raise ValueError('OAT declaration malformed')
+        return declaration
+
+    def _candidate_yaml_path(self) -> Path:
+        return Path(self._strategies_dir) / f'{self._strategy_name}.yaml'
+
+    def _oat_work_dir(self, declaration: dict, threshold: float, yaml_bytes: Optional[bytes] = None) -> Path:
+        """L9(2): deterministic OAT work dir, independent of the job output name, so
+        retries and recovered runs resume the same per-point progress."""
+        if yaml_bytes is None:
+            yaml_bytes = self._candidate_yaml_path().read_bytes()
+        is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
+        binding = oat_binding(yaml_bytes, declaration, is_from, is_to, threshold, _load_strategy_dict)
+        return (Path(self._results_root) / '_campaign_oat' / self._campaign_id /
+                self._candidate_id / binding[:16])
 
     def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
         """Resuelve el directorio de resultados que `_spawn_robustness`
@@ -1563,7 +1669,9 @@ class CampaignDriver:
         return self._job_output(job), None
 
     async def _spawn_robustness(self, *, results_dir: str, n_trials: int, poll_interval_s: float,
-                                trial_definition: str = 'campaign search-cost ledger'):
+                                trial_definition: str = 'campaign search-cost ledger',
+                                oat_declaration: Optional[dict] = None,
+                                stage_inputs: Optional[StageInputs] = None):
         """Phase 8 (`campaign-governance-layer`): spawnea `scripts/
         run_robustness.py --input <results_dir> --n-trials <n_trials>`
         (NUNCA un flag de cache -- ese CLI no expone ninguno, y de todas
@@ -1590,10 +1698,31 @@ class CampaignDriver:
         # `--n-trials` queda ultimo: los consumidores existentes leen su valor al final del argv.
         cmd_args = ["--input", results_dir, "--trial-definition", trial_definition,
                     "--n-trials", str(n_trials)]
+        cli_script = _ROBUSTNESS_CLI
+        if oat_declaration is not None:
+            # L7: one sensitivity child. The wrapper runs this exact robustness argv,
+            # then the OAT replays over the frozen IS window (never OOS).
+            is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
+            thresholds = stage_inputs.sensitivity_thresholds if stage_inputs else None
+            dsr_min = getattr(thresholds, 'dsr_min', None)
+            if dsr_min is None:
+                return None, 'OAT declared but sensitivity dsr_min is not configured'
+            cli_script = _SENSITIVITY_WRAPPER_CLI
+            try:
+                work_dir = self._oat_work_dir(oat_declaration, stage_inputs.oat_min_robust_fraction)
+            except (OSError, ValueError, TypeError) as exc:
+                return None, f'OAT plan cannot be built: {exc}'
+            cmd_args = ["--candidate-yaml", str(self._candidate_yaml_path()),
+                        "--oat-json", json.dumps(oat_declaration, sort_keys=True, separators=(',', ':')),
+                        "--out-dir", str(work_dir),
+                        "--is-from", is_from, "--is-to", is_to,
+                        "--dsr-min", repr(float(dsr_min)),
+                        "--oat-min-robust-fraction", repr(float(stage_inputs.oat_min_robust_fraction)),
+                        *cmd_args]
         _assert_no_cache_flag_for_stage("sensitivity", cmd_args)
         try:
             job = await self._jobs.spawn(
-                cli_script=_ROBUSTNESS_CLI,
+                cli_script=cli_script,
                 cmd_args=cmd_args,
                 output_filename_prefix="robustness",
                 log_label="campaign-sensitivity",

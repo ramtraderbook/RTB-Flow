@@ -40,14 +40,32 @@ describe('StatusReportPanel', () => {
     expect(card.getByText(/1\.234,56/)).toBeInTheDocument()
     expect(card.getByText(/Probabilidad de ruina: 10,00%/)).toBeInTheDocument()
     expect(card.getByText(/DSR: 0,72/)).toBeInTheDocument()
-    expect(card.getByText(/OAT: no disponible/)).toBeInTheDocument()
+    expect(card.getByText('OAT: no declarado en los parámetros aprobados')).toBeInTheDocument()
     expect(card.getByText(/parámetros.*no disponible/i)).toBeInTheDocument()
   })
 
   it('shows absent stress without inventing values', () => {
     render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', present: false })] }), loading: false, error: null }} />)
     expect(screen.getByText(/Monte Carlo.*no disponible/i)).toBeInTheDocument()
-    expect(screen.getByText(/OAT: no disponible/)).toBeInTheDocument()
+    expect(screen.getByText('OAT: no declarado en los parámetros aprobados')).toBeInTheDocument()
+  })
+  it('shows declared OAT summary and points in European format', () => {
+    const oat = { verdict: 'PASS', threshold: 0.5, n_robust: 1, n_neighbours: 2,
+      points: [{ point_id: 'p', parameter: 'required_conditions.0.value', value: 1234.56, trades: 10, pnl: 1234.56, robust: true }] }
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', details: { oat } })] }), loading: false, error: null }} />)
+    const card = within(screen.getByTestId('stage-sensitivity'))
+    expect(card.getByText('OAT: PASS · robustos 1/2 (umbral 0,50)')).toBeInTheDocument()
+    const table = within(card.getByRole('table', { name: 'OAT' }))
+    expect(table.getByText('required_conditions.0.value')).toBeInTheDocument()
+    expect(table.getAllByText('1.234,56')).toHaveLength(2)
+    expect(table.getByText('sí')).toBeInTheDocument()
+  })
+  it('shows declared OAT skipped because DSR did not pass', () => {
+    const oat = { status: 'skipped', reason: 'dsr_failed' }
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', details: { oat } })] }), loading: false, error: null }} />)
+    const card = within(screen.getByTestId('stage-sensitivity'))
+    expect(card.getByText('OAT: omitido (DSR no pasó)')).toBeInTheDocument()
+    expect(card.queryByRole('table', { name: 'OAT' })).toBeNull()
   })
   it('renders a loading state', () => {
     render(<StatusReportPanel state={{ data: null, loading: true, error: null }} />)
