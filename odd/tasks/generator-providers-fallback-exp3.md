@@ -16,13 +16,16 @@ Generator-only: never edit `backend_nautilus/**`, the cache/code_hash surface or
 - T2 — S2 — backend fallback — 3470cc5b, 1ec0c5ae, 8b8d0660, b6bd03d8, 22af86db, HEAD ✅
 - T3 — S3, S4 — harness — 4f999ff1 + the same fix commits ✅
 - T4 — judgment day APPROVED (round 1 fixed JD-A-001/JD-B-001, re-judged verified) + 4 independent verify rounds ✅
-- T5 — (Desktop free) real smoke per provider (Zen, OpenAI, 3 Claude), then Exp1, Exp2, Exp3 — pending
+- T5 — Zen/OpenAI smokes and Exp1 complete; reference `docs/generator_evals/AB_RESULTS_EXP1.md`. Claude smoke, Exp3 and Exp2 pending.
+- T6 — S1, S4 — omit unsupported `temperature` on direct Claude 5.5 requests; focused RED/GREEN, independent offline verification and regression suite passed; live confirmation pending (Risk: item 3, shared adapter; implementation commit before rebase: 163856c5).
 
 ## Log
 
 - L1 (user, verbatim): "si open code se quda sin creditos, pasas a OpenIA y tambien quisera retomar Antrophic (ya tenemos creditos API) (configura OPUS 5.5, Sonet 5.5, Haiku 5.5)"
 - L2 (user, verbatim): "o alguna prueba haces con opencode, otra prueba con openIA y otra prueba con antropic asi probamos diferentes modelos"
 - L3 (decisions): fallback model gpt-6.1-sol; A/B stops on Zen credit exhaustion; Exp3 models: DeepSeek V4.1 Flash (Zen), gpt-6.1-sol, Claude Sonnet 5.5, Claude Haiku 5.5, Claude Opus 5.5.
+- L8 (evidence, real smoke 2026-11-23, 2 iterations each, classic, fallback none): zen_deepseek llm_0caa8a422b3b OK (fire_rate reject, then fail_fitness reaching Cribado; 1 candidate; $0.0134). openai_sol llm_723921d82188 OK (same pattern; 1 candidate; $0.0646). claude_sonnet llm_e87028115712, claude_haiku llm_7e4968fdf0b0, claude_opus llm_4f7b421a68e7 failed on the first call: Anthropic 400 invalid_request_error "Your credit balance is too low to access the Anthropic API". The quota protection stopped each run at once with stop_reason provider_unavailable (no retries, no spend). At the time of the first smoke the account reported insufficient API credit. Exp1 launched with --max-total-usd 6.
+- L9 (evidence): after credits were added, all three Claude runs still returned provider failures; direct Sonnet (`llm_94ba16415600`) and Haiku (`llm_64fb773f7279`) returned HTTP 400: "`temperature` is deprecated for this model." The fix uses the existing per-model catalog capability. Focused checks: RED 4 failed/1 passed, GREEN 5 passed; independent check `mwtjmpwu-1p-h3qr` verified the serialized SDK request offline (no live call), including unchanged requests for older models. Baseline differential matched stdout/stderr/exit for six unaffected cases; regression suite `backend/tests/test_anthropic_temperature.py backend/tests/generator tests`: 2336 passed, 1 skipped, 1 warning.
 - L7 (user, verbatim): "vas a gastar 125$ en el experimento?" — clarified: $120 was the sum of worst-case per-run reservations; the harness checks spent + the NEXT run's reservation against the cap. Expected real spend for exp3 is about $25 ($15-35). Owner decision: "Los 5 modelos, tope US$ 40" → run exp3 with `--max-total-usd 40`.
 - L6 (evidence/decisions): the verify rounds found these issues, all fixed with tests:
   - classifier false positives on "billing" and "credit card";
