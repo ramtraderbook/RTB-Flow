@@ -37,6 +37,7 @@ a Python interpreter with ``nautilus_trader`` importable (``.venv-nautilus``).
 from __future__ import annotations
 
 import gzip
+import os
 import pickle
 import subprocess
 import sys
@@ -138,8 +139,12 @@ def _run_build(
     ]
     # Generous timeout: a real tick-by-tick day replay is slow single-threaded
     # (the very reason --workers exists). 600s was too tight for the seq build.
+    # Measured 2026-11-23 on the production host: ~21.5 min per replayed day, so the
+    # warmup case (2 days x 1 warmup day per 1-day chunk = 4 day-replays) needs more
+    # than 2400 s. Override with RTB_CACHE_FIDELITY_BUILD_TIMEOUT_S on slow hosts.
+    timeout_s = float(os.environ.get("RTB_CACHE_FIDELITY_BUILD_TIMEOUT_S", "2400"))
     result = subprocess.run(
-        cmd, capture_output=True, text=True, timeout=2400, encoding="utf-8"
+        cmd, capture_output=True, text=True, timeout=timeout_s, encoding="utf-8"
     )
     if result.returncode != 0:
         pytest.fail(
