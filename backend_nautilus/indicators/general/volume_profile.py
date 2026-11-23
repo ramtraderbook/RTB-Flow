@@ -13,6 +13,7 @@ import logging
 import math
 from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
+import functools
 
 from backend_nautilus.indicators.errors import MissingSimTimeError
 from typing import Literal
@@ -275,6 +276,16 @@ def _classify_shape(
 
 
 # ─── _TapTracker ──────────────────────────────────────────────────────────────
+
+@functools.lru_cache(maxsize=4096)
+def _parse_date_formed(date_formed: str) -> datetime:
+    """`datetime.fromisoformat` de la fecha de un naked VPOC, cacheado.
+
+    Función pura del string: la misma fecha se re-parseaba en cada publicación
+    (~58 veces por publicación). Los errores no se cachean y se propagan igual.
+    """
+    return datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
+
 
 class _TapTracker:
     """Rastrea eventos de tap por nivel con cooldown por timeframe.
@@ -860,6 +871,9 @@ class VolumeProfileCalculator:
         # --- Estado interno ---
         self._current_price: float = 0.0
         self._current_ts_ms: int = 0
+        # _calc_age_days: datetime de _current_ts_ms, recalculado solo si cambia.
+        self._age_now_ts_ms: int | None = None
+        self._age_now_dt: datetime | None = None
         self._bar_starts: dict[str, int] = {tf: 0 for tf in ("4h", "1D", "1W")}
         self._week_start_ms: int = 0
         self._month_start_ms: int = 0
@@ -1280,8 +1294,14 @@ class VolumeProfileCalculator:
                 "llamar este método — recibir <=0 indica un wiring bug."
             )
         try:
-            formed = datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
-            now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
+            if type(date_formed) is str:
+                formed = _parse_date_formed(date_formed)
+            else:
+                formed = datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
+            if self._age_now_ts_ms != self._current_ts_ms:
+                self._age_now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
+                self._age_now_ts_ms = self._current_ts_ms
+            now_dt = self._age_now_dt
             return (now_dt - formed).days
         except (ValueError, TypeError):
             return 0
