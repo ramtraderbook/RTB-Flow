@@ -129,9 +129,14 @@ class AnthropicProvider(LLMProvider):
         kwargs: dict[str, Any] = {
             "model": target_model,
             "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
             "messages": chat_messages,
         }
+        # Claude 5.5 rejects `temperature` ("deprecated for this model"): the catalog decides.
+        model_info = self._catalog_info.models.get(target_model)
+        if model_info is None or model_info.supports_temperature:
+            kwargs["temperature"] = request.temperature
+        else:
+            logger.debug("anthropic: temperature no soportada por %s; se omite.", target_model)
 
         if system_text:
             kwargs["system"] = system_text
