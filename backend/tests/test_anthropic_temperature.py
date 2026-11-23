@@ -44,11 +44,13 @@ def _response(blocks, model="claude-haiku-5-5"):
     )
 
 
-def _generate_with(blocks, model="claude-haiku-5-5"):
+def _generate_with(blocks, model="claude-haiku-5-5", stop_reason="end_turn"):
     provider = _provider()
 
     async def create(**kwargs):
-        return _response(blocks, model)
+        response = _response(blocks, model)
+        response.stop_reason = stop_reason
+        return response
 
     provider._client = SimpleNamespace(messages=SimpleNamespace(create=create))
     req = LLMRequest(messages=[LLMMessage(role=LLMRole.USER, content="hola")], model=model)
@@ -70,11 +72,28 @@ def test_multiple_text_blocks_are_joined_in_order():
     assert _generate_with(blocks).content == "a: 1\nb: 2\n"
 
 
-def test_response_without_text_block_is_invalid():
-    from backend.llm.exceptions import LLMInvalidResponseError
-    thinking = SimpleNamespace(type="thinking", thinking="solo pienso", signature="sig")
-    with pytest.raises(LLMInvalidResponseError):
-        _generate_with([thinking])
+@pytest.mark.parametrize("blocks,stop_reason,reason", [
+    ([SimpleNamespace(type="thinking", thinking="solo pienso", signature="sig")], "end_turn", "empty_output"),
+    ([SimpleNamespace(type="thinking", thinking="solo pienso", signature="sig")], "max_tokens", "incomplete"),
+    ([], "end_turn", "empty_output"),
+])
+def test_response_without_text_block_is_invalid(monkeypatch, blocks, stop_reason, reason):
+    from backend.llm.anthropic_provider import cost_tracker
+    from backend.llm.exceptions import LLMResponseError
+    recorded = []
+    monkeypatch.setattr(cost_tracker, "record", lambda *args, **kwargs: recorded.append((args, kwargs)))
+    with pytest.raises(LLMResponseError) as raised:
+        _generate_with(blocks, stop_reason=stop_reason)
+    exc = raised.value
+    assert exc.reason == reason
+    assert exc.provider == "anthropic"
+    assert f"stop_reason={stop_reason}" in str(exc)
+    assert exc.usage.prompt_tokens == 1000
+    assert exc.usage.completion_tokens == 500
+    assert exc.usage.estimated_cost_usd > 0
+    assert len(recorded) == 1
+    assert recorded[0][0][0] is exc.usage
+    assert recorded[0][1]["provider"] == "anthropic"
 
 
 def test_plain_text_response_unchanged():

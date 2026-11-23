@@ -13,7 +13,7 @@ from backend.llm.exceptions import (
     LLMConfigError,
     LLMConnectionError,
     LLMContentFilterError,
-    LLMInvalidResponseError,
+    LLMResponseError,
     LLMRateLimitError,
     LLMTimeoutError,
     LLMTokenLimitError,
@@ -237,25 +237,6 @@ class AnthropicProvider(LLMProvider):
                 request.max_tokens, target_model,
             )
 
-        # Extraer texto — puede ser vacio si fue bloqueado internamente
-        if not response.content:
-            raise LLMInvalidResponseError(
-                "Anthropic retorno una respuesta sin contenido."
-            )
-        # Claude 5.5 can return thinking blocks before the answer: keep only text blocks.
-        text_parts = [
-            block.text for block in response.content
-            if getattr(block, "type", "text") == "text" and getattr(block, "text", None) is not None
-        ]
-        if not text_parts:
-            raise LLMInvalidResponseError(
-                "Anthropic retorno una respuesta sin bloques de texto."
-            )
-        content = "".join(text_parts)
-
-        # Prefill YAML: el contenido ya empieza con "---\n" por el prefill
-        # No necesitamos agregar nada extra.
-
         usage = LLMUsage.from_counts(
             prompt=response.usage.input_tokens if response.usage else None,
             completion=response.usage.output_tokens if response.usage else None,
@@ -273,6 +254,20 @@ class AnthropicProvider(LLMProvider):
             caller=str(request.metadata.get("caller", "llm")),
             latency_ms=latency,
         )
+
+        # Claude 5.5 can return thinking blocks before the answer: keep only text blocks.
+        text_parts = [
+            block.text for block in (response.content or [])
+            if getattr(block, "type", "text") == "text" and getattr(block, "text", None) is not None
+        ]
+        if not text_parts:
+            raise LLMResponseError(
+                f"Anthropic retorno una respuesta sin bloques de texto (stop_reason={finish_reason}).",
+                usage=usage,
+                reason="incomplete" if finish_reason == "max_tokens" else "empty_output",
+                provider=self.provider_name,
+            )
+        content = "".join(text_parts)
 
         logger.info(
             "LLM request provider=%s model=%s input_tokens=%d output_tokens=%d latency_ms=%.1f cost_usd=%.6f",
