@@ -186,6 +186,20 @@ def test_nautilus_cache_storage_save_raises_on_dead_day(tmp_path: Path) -> None:
         storage.save(day)
 
 
+@pytest.mark.parametrize('snapshots,expected', [
+    ([{'ts_event_ms': 1000, 'values': {}}], CacheDeadDayError),
+    ([{'ts_event_ms': 1000, 'values': {'x': 1}}], ValueError),
+])
+def test_facade_dead_day_precedes_stale_hash(tmp_path: Path, snapshots, expected) -> None:
+    from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage, NautilusDayCache
+
+    storage = NautilusCacheStorage(cache_dir=tmp_path)
+    day = NautilusDayCache(date='2026-03-10', snapshots=snapshots, code_hash='stale')
+    with pytest.raises(expected):
+        storage.save(day)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_nautilus_cache_storage_save_persists_legit_empty_day(tmp_path: Path) -> None:
     from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage, NautilusDayCache
 

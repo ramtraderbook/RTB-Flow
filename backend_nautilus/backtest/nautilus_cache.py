@@ -92,10 +92,6 @@ class NautilusCacheStorage:
         return self._storage.exists(self._key_for(date))
 
     def save(self, day: NautilusDayCache) -> None:
-        current_hash = _code_hash()
-        if day.code_hash and day.code_hash != current_hash:
-            raise ValueError("Cannot save a cache day under a different code hash")
-        key = self._key_for(day.date, code_hash=current_hash)
         snapshots = [
             RegistrySnapshot(
                 timestamp_ms=int(snap.get("ts_event_ms") or snap.get("timestamp_ms") or snap.get("ts_capture_ms") or 0),
@@ -114,6 +110,10 @@ class NautilusCacheStorage:
                 f"Refusing to save dead day {day.date}: bars closed but every "
                 f"published value is empty/None (code_hash={day.code_hash!r})."
             )
+        current_hash = _code_hash()
+        if day.code_hash and day.code_hash != current_hash:
+            raise ValueError("Cannot save a cache day under a different code hash")
+        key = self._key_for(day.date, code_hash=current_hash)
         self._storage.save(DayCache(
             key=key,
             snapshots=snapshots,
