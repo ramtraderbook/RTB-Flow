@@ -1292,7 +1292,8 @@ class CampaignDriver:
                 oat_verdict_value, oat_summary, oat_reason = verify_oat_artifact(
                     oat_path, yaml_bytes, oat_declaration,
                     stage_inputs.oat_min_robust_fraction, _load_strategy_dict,
-                    is_window=(is_from, is_to))
+                    is_window=(is_from, is_to),
+                    robustness_sha256=hashlib.sha256(artifact).hexdigest())
                 reread = oat_path.read_bytes()
             except (OSError, ValueError, TypeError) as exc:
                 return oat_error(f'oat artifact unreadable: {exc}')
@@ -1346,9 +1347,9 @@ class CampaignDriver:
         if yaml_bytes is None:
             yaml_bytes = self._candidate_yaml_path().read_bytes()
         is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
-        binding = oat_binding(yaml_bytes, declaration, is_from, is_to, threshold, _load_strategy_dict)
+        binding = oat_binding(yaml_bytes, declaration, is_from, is_to, _load_strategy_dict)
         return (Path(self._results_root) / '_campaign_oat' / self._campaign_id /
-                self._candidate_id / binding[:16])
+                self._candidate_id / binding[:32])
 
     def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
         """Resuelve el directorio de resultados que `_spawn_robustness`

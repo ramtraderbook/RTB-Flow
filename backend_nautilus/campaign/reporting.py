@@ -465,8 +465,11 @@ def _recompute_verdict(
                     f"que este criterio gatee desde Phase 7"
                 )
         dsr_status = dsr_entry.get("status")
-        if dsr_status != "PASS" and "oat" in details and dict(details["oat"]) != OAT_SKIPPED_DSR:
+        if dsr_status != "PASS" and "oat" in details and (
+                not isinstance(details["oat"], Mapping) or dict(details["oat"]) != OAT_SKIPPED_DSR):
             raise ReportIntegrityError("OAT evidence present although DSR did not pass")
+        if dsr_status != "PASS" and details.get("reason") == "oat_not_robust":
+            raise ReportIntegrityError("oat_not_robust without a passing DSR")
         if dsr_status == "PASS":
             if "oat" in details:
                 oat = details["oat"]

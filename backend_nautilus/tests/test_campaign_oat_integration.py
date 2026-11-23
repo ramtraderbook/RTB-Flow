@@ -58,8 +58,8 @@ def _write_point_metrics(directory, yaml_sha, trades, pnl, dates=(_IS_FROM, _IS_
 
 
 def _work_dir(tmp_path, threshold=0.5):
-    binding = oat_binding(YAML, DECLARATION, _IS_FROM, _IS_TO, threshold, parse_strategy_dict)
-    return tmp_path / 'results' / '_campaign_oat' / 'camp1' / 'cand1' / binding[:16]
+    binding = oat_binding(YAML, DECLARATION, _IS_FROM, _IS_TO, parse_strategy_dict)
+    return tmp_path / 'results' / '_campaign_oat' / 'camp1' / 'cand1' / binding[:32]
 
 
 def _child(robustness_path, pnls, *, threshold=0.5, mutate=None, dates=(_IS_FROM, _IS_TO)):
@@ -77,6 +77,7 @@ def _child(robustness_path, pnls, *, threshold=0.5, mutate=None, dates=(_IS_FROM
                            'result_dir': str(directory), 'metrics_sha256': sha})
         evaluation = evaluate_oat(plan, dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
         artifact = {'status': 'complete', 'candidate_yaml_sha256': YAML_SHA, 'plan_sha256': plan['plan_sha256'],
+                    'robustness_sha256': hashlib.sha256(robustness_path.read_bytes()).hexdigest(),
                     'points': points, 'evaluation': evaluation, 'threshold': threshold,
                     'verdict': oat_verdict(evaluation, threshold).value}
         if mutate:
@@ -215,3 +216,18 @@ def test_undeclared_plan_digest_has_no_oat_inputs():
     from backend_nautilus.campaign.driver import _STAGE_INPUT_FIELDS
     assert _STAGE_INPUT_FIELDS['sensitivity'] == (
         'robustness_json_path', 'replay_results_dir', 'sensitivity_n_trials', 'sensitivity_thresholds')
+
+
+def test_oat_from_another_sensitivity_run_is_refused(tmp_path):
+    db, store = _setup(tmp_path)
+    path = tmp_path / 'job' / 'robustness_1.json'
+    path.parent.mkdir()
+    jobs = _FakeJobManager([_child(path, [10.0, 9.0, 8.0],
+                                   mutate=lambda a, out: a.update(robustness_sha256='0' * 64))])
+    result = _advance(_make_driver(store, tmp_path, job_manager=jobs), tmp_path)
+    assert result.verdict == Verdict.ENGINE_ERROR
+    assert 'another sensitivity run' in result.details['reason']
+
+
+def test_threshold_change_keeps_the_same_work_dir(tmp_path):
+    assert _work_dir(tmp_path, 0.5) == _work_dir(tmp_path, 0.9)

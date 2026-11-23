@@ -84,19 +84,67 @@ def test_job_output_receives_the_robustness_artifact():
     assert rest == ['--input', 'x', '--n-trials', '2'] and output == 'job.json'
 
 
-def test_child_binding_kills_children_when_the_wrapper_handle_closes():
-    import os, subprocess, sys
+def test_killing_the_wrapper_kills_its_replay_child(tmp_path):
+    import os, subprocess, sys, time
     import pytest
     if os.name != 'nt':
         pytest.skip('Job Object binding is Windows-only')
-    from scripts.run_campaign_sensitivity import _assign_to_job, _create_kill_on_close_job
-    import ctypes
-    job = _create_kill_on_close_job()
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    marker = tmp_path / 'child.pid'
+    script = tmp_path / 'wrapper.py'
+    root = str(__import__('pathlib').Path(__file__).resolve().parents[2])
+    child_code = f"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(120)"
+    script.write_text('\n'.join([
+        'import sys, subprocess',
+        f'sys.path.insert(0, {root!r})',
+        'from scripts.run_campaign_sensitivity import ChildBinding',
+        'binding = ChildBinding()',
+        f'child = subprocess.Popen([sys.executable, "-c", {child_code!r}])',
+        'child.wait()',
+    ]) + '\n', encoding='utf-8')
+    wrapper = subprocess.Popen([sys.executable, str(script)])
     try:
-        _assign_to_job(job, child)
-        ctypes.WinDLL('kernel32').CloseHandle(ctypes.c_void_p(job))
-        assert child.wait(timeout=20) is not None
+        for _ in range(200):
+            if marker.exists() and marker.read_text():
+                break
+            time.sleep(0.1)
+        child_pid = int(marker.read_text())
+        wrapper.kill()
+        wrapper.wait(timeout=20)
+        import ctypes
+        kernel32 = ctypes.WinDLL('kernel32')
+        for _ in range(100):
+            handle = kernel32.OpenProcess(0x1000 | 0x00100000, False, child_pid)
+            if not handle:
+                break
+            alive = kernel32.WaitForSingleObject(handle, 0) != 0
+            kernel32.CloseHandle(handle)
+            if not alive:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError('replay child survived the wrapper')
     finally:
-        if child.poll() is None:
-            child.kill()
+        if wrapper.poll() is None:
+            wrapper.kill()
+
+
+def test_wrapper_refuses_duplicate_input_arguments(tmp_path):
+    from scripts.run_campaign_sensitivity import ISWindow, _input_window_ok
+    (tmp_path / 'is').mkdir()
+    (tmp_path / 'is' / 'metrics.json').write_text(json.dumps({'date_from': '2026-02-01', 'date_to': '2026-02-28'}), encoding='utf-8')
+    window = ISWindow('2026-02-01', '2026-02-28')
+    assert _input_window_ok(['--input', str(tmp_path / 'is')], window)
+    assert not _input_window_ok(['--input', str(tmp_path / 'is'), '--input', str(tmp_path / 'oos')], window)
+    assert not _input_window_ok([f'--input={tmp_path / "is"}'], window)
+    assert not _input_window_ok(['--input', str(tmp_path / 'is'), '--inp', str(tmp_path / 'oos')], window)
+    assert _input_window_ok(['--input', str(tmp_path / 'is'), '--trial-definition', 'x y', '--n-trials', '2'], window)
+
+
+def test_failed_rerun_never_leaves_a_previous_verdict(tmp_path):
+    (tmp_path / 'replay').mkdir()
+    (tmp_path / 'replay' / 'metrics.json').write_text(json.dumps({'date_from': '2026-02-01', 'date_to': '2026-02-28'}), encoding='utf-8')
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / 'oat.json').write_text('{"status": "complete", "verdict": "PASS"}', encoding='utf-8')
+    rc = execute(_args(tmp_path), lambda argv, **k: SimpleNamespace(returncode=1))
+    assert rc == 1 and not (out / 'oat.json').exists()

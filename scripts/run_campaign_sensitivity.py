@@ -42,7 +42,12 @@ class ISWindow:
 
 def _input_window_ok(passthrough, window):
     """L9(3): the replay results analysed by robustness must lie inside the frozen IS."""
-    if '--input' not in passthrough:
+    # Only the exact flags the campaign driver passes are admissible: argparse prefix
+    # abbreviations (e.g. `--inp`) or `=` forms could smuggle a second input.
+    allowed = {'--input', '--trial-definition', '--n-trials'}
+    flags = [arg for index, arg in enumerate(passthrough) if index % 2 == 0]
+    if (len(passthrough) % 2 or any(flag not in allowed for flag in flags)
+            or len(set(flags)) != len(flags) or '--input' not in flags):
         return False
     index = passthrough.index('--input')
     if index + 1 >= len(passthrough):
@@ -57,32 +62,25 @@ def _input_window_ok(passthrough, window):
 class ChildBinding:
     """L9(9): bind Replay children to this wrapper's lifetime.
 
-    Windows: a Job Object with KILL_ON_JOB_CLOSE; when the wrapper dies (even via
-    TerminateProcess) the handle closes and every assigned child is killed. POSIX:
-    children are killed from a SIGTERM handler."""
+    Windows: the wrapper puts ITSELF in a Job Object with KILL_ON_JOB_CLOSE before
+    spawning anything, so every child is born inside the job (no spawn/assign race);
+    when the wrapper dies, even via TerminateProcess, its only handle closes and the
+    whole job is killed. POSIX: the wrapper leads its own process group and SIGTERM
+    kills the group."""
 
     def __init__(self):
         self._job = None
-        self._children = []
         if os.name == 'nt':
             self._job = _create_kill_on_close_job()
+            _assign_current_process(self._job)
         else:
             import signal
-            signal.signal(signal.SIGTERM, self._terminate)
-
-    def _terminate(self, *_args):
-        for child in self._children:
-            if child.poll() is None:
-                child.kill()
-        sys.exit(143)
+            os.setpgrp()
+            signal.signal(signal.SIGTERM, lambda *_args: os.killpg(0, signal.SIGKILL))
 
     def run(self, command):
         child = subprocess.Popen(command)
-        self._children.append(child)
-        if self._job is not None:
-            _assign_to_job(self._job, child)
-        returncode = child.wait()
-        return subprocess.CompletedProcess(command, returncode)
+        return subprocess.CompletedProcess(command, child.wait())
 
 
 def _create_kill_on_close_job():
@@ -118,6 +116,17 @@ def _create_kill_on_close_job():
     return job
 
 
+def _assign_current_process(job):
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        raise OSError(ctypes.get_last_error(), 'AssignProcessToJobObject(self) failed')
+
+
 def _assign_to_job(job, child):
     import ctypes
     from ctypes import wintypes
@@ -149,6 +158,12 @@ def execute(args, runner=None):
     window = ISWindow(args.is_from, args.is_to)
     if not _input_window_ok(passthrough, window):
         return 2
+    if args.out_dir:
+        # A failed run must never leave a previous run's verdict behind.
+        try:
+            (Path(args.out_dir) / 'oat.json').unlink()
+        except FileNotFoundError:
+            pass
     robustness = Path(job_output).resolve() if job_output else Path(args.out_dir).resolve() / 'robustness.json'
     out = Path(args.out_dir).resolve() if args.out_dir else oat_artifact_path(robustness).parent
     out.mkdir(parents=True, exist_ok=True)
@@ -226,7 +241,8 @@ def execute(args, runner=None):
         result_dirs[point_id] = str(directory)
         points.append({'point_id': point_id, 'yaml_sha256': point['yaml_sha256'], 'result_dir': str(directory), 'metrics_sha256': previous['metrics_sha256']})
     evaluation = evaluate_oat(plan, result_dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
-    artifact = {'status': 'complete', 'candidate_yaml_sha256': yaml_hash, 'plan_sha256': plan['plan_sha256'], 'points': points, 'evaluation': evaluation, 'threshold': args.oat_min_robust_fraction, 'verdict': oat_verdict(evaluation, args.oat_min_robust_fraction).value}
+    artifact = {'status': 'complete', 'candidate_yaml_sha256': yaml_hash,
+                'robustness_sha256': digest(robustness.read_bytes()), 'plan_sha256': plan['plan_sha256'], 'points': points, 'evaluation': evaluation, 'threshold': args.oat_min_robust_fraction, 'verdict': oat_verdict(evaluation, args.oat_min_robust_fraction).value}
     (out / 'oat.json').write_text(json.dumps(artifact, sort_keys=True, allow_nan=False), encoding='utf-8')
     return 0
 

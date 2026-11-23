@@ -49,10 +49,12 @@ def build_plan(yaml_bytes, declaration, load_strategy):
                           load_strategy=load_strategy)
 
 
-def oat_binding(yaml_bytes, declaration, is_from, is_to, threshold, load_strategy):
-    """Stable identity of one OAT run: plan + frozen IS window + threshold."""
+def oat_binding(yaml_bytes, declaration, is_from, is_to, load_strategy):
+    """Stable identity of the OAT point Replays: plan + frozen IS window + replay
+    capital/leverage (campaign Replays use the CLI defaults, recorded as None).
+    The threshold is deliberately excluded: changing it re-evaluates, never re-runs."""
     plan, _files = build_plan(yaml_bytes, declaration, load_strategy)
-    payload = json.dumps([plan['plan_sha256'], is_from, is_to, threshold], separators=(',', ':'))
+    payload = json.dumps([plan['plan_sha256'], is_from, is_to, None, None], separators=(',', ':'))
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
@@ -69,7 +71,8 @@ def oat_summary(evaluation, threshold, verdict):
             'points': points}
 
 
-def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strategy, is_window=None):
+def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strategy, is_window=None,
+                        robustness_sha256=None):
     """Re-derive the OAT verdict from bound evidence; never trust the stored verdict.
 
     Returns ``(verdict, summary, reason)``. Any binding, hash or shape problem is
@@ -88,6 +91,8 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
         return fail(f'oat artifact not complete: status={status!r}')
     if artifact.get('candidate_yaml_sha256') != hashlib.sha256(yaml_bytes).hexdigest():
         return fail('oat artifact bound to another candidate YAML')
+    if robustness_sha256 is not None and artifact.get('robustness_sha256') != robustness_sha256:
+        return fail('oat artifact belongs to another sensitivity run')
     if artifact.get('threshold') != threshold:
         return fail('oat artifact threshold differs from the configured threshold')
     try:
@@ -115,6 +120,8 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
                 try:
                     metrics = json.loads(data)
                 except ValueError:
+                    return f'oat point {point["point_id"]} metrics malformed'
+                if not isinstance(metrics, dict):
                     return f'oat point {point["point_id"]} metrics malformed'
                 if (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window):
                     return f'oat point {point["point_id"]} is not on the frozen IS window'
