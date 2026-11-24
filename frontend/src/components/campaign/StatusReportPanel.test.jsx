@@ -60,6 +60,14 @@ describe('StatusReportPanel', () => {
     expect(table.getAllByText('1.234,56')).toHaveLength(2)
     expect(table.getByText('sí')).toBeInTheDocument()
   })
+  it('shows distribution criterion and measured values', () => {
+    const oat = { verdict: 'PASS', criterion: 'distribution-v1', profitable_fraction: 0.8,
+      median_pnl: 50, p25_pnl: 20, min_profitable_fraction: 0.8, min_median_retention: 0.5, points: [] }
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', details: { oat } })] }), loading: false, error: null }} />)
+    const card = within(screen.getByTestId('stage-sensitivity'))
+    expect(card.getByText('Criterio: distribution-v1')).toBeInTheDocument()
+    expect(card.getByText(/Fracción rentable: 80,00% · Mediana PnL: 50,00 · P25 PnL: 20,00/)).toBeInTheDocument()
+  })
   it('shows declared OAT skipped because DSR did not pass', () => {
     const oat = { status: 'skipped', reason: 'dsr_failed' }
     render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', details: { oat } })] }), loading: false, error: null }} />)

@@ -189,6 +189,8 @@ function SensitivitySummary({ stage }: { stage: StagePanel }) {
     </> : <div>Monte Carlo estrés: no disponible</div>}
     {oat && (oat as { status?: string }).status === 'skipped' ? <div>OAT: omitido (DSR no pasó)</div> : oat ? <>
       <div>OAT: {oat.verdict ?? 'no disponible'} · robustos {number(oat.n_robust, 0)}/{number(oat.n_neighbours, 0)} (umbral {number(oat.threshold)})</div>
+      <div>Criterio: {oat.criterion ?? 'retention-v1'}</div>
+      {oat.criterion === 'distribution-v1' && <div>Fracción rentable: {percent(oat.profitable_fraction)} · Mediana PnL: {number(oat.median_pnl)} · P25 PnL: {number(oat.p25_pnl)} · Umbrales: {number(oat.min_profitable_fraction)} / {number(oat.min_median_retention)}</div>}
       <div style={{ overflowX: 'auto' }}><table aria-label="OAT" style={{ textAlign: 'left', borderSpacing: '8px 2px' }}>
         <thead><tr><th>Parámetro</th><th>Valor</th><th>Trades</th><th>PnL</th><th>Robusto</th></tr></thead>
         <tbody>{(oat.points ?? []).map((point, index) => <tr key={point.point_id ?? index}>

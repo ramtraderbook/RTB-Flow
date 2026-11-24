@@ -77,6 +77,8 @@ Para activar OAT, incluya en el `params.json` usado por `approve-parameters`:
 
 Después de pasar DSR, cada punto requiere un Replay IS fresco, secuencial y reanudable; OOS nunca se usa. La baseline debe ser rentable y tener al menos 10 trades; los puntos inválidos o problemas de evidencia son no terminales y permiten reintento. Baseline no rentable falla; sin puntos inválidos se exige `robust_fraction >= --oat-min-robust-fraction` (opción de `run_campaign.py run`, default 0.5). Consulte [pipeline](CAMPAIGN_PIPELINE.md); ningún resultado arma trading.
 
+Opcionalmente agregue `"criterion": "distribution-v1"` dentro de `oat`, con `"min_profitable_fraction": 0.8` y `"min_median_retention": 0.5` opcionales. Exige fracción rentable y mediana sobre esos umbrales, y P25 de PnL estrictamente positivo (cuantiles empíricos tipo 7). La omisión conserva `retention-v1`; evidencia inválida sigue siendo inconclusa. Es OAT, no una grilla completa.
+
 ## Consola web
 
 En `/campaigns`, use las acciones protegidas para crear/agregar variantes, aprobar parámetros, preflight, run/resume, gestionar funnel e ingerir o reemplazar evidencia; el job se consulta por polling. Las lecturas son GET públicas. Las mutaciones requieren token `RTB_LIVE_API_TOKEN` por header o Bearer si está configurado; si no, peer y Host loopback. Siempre exigen `X-RTB-Campaign-Action: 1`, JSON y Origin permitido si se envía. Rutas de ejecución deben quedar bajo results; evidencia bajo results o `logs/sessions`. El CLI sigue siendo necesario para `release-run`.

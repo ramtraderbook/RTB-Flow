@@ -85,6 +85,8 @@ export interface OatPoint {
 }
 export interface OatSummary {
   verdict?: string; threshold?: number; robust_fraction?: number
+  criterion?: string; profitable_fraction?: number; median_pnl?: number; p25_pnl?: number
+  min_profitable_fraction?: number; min_median_retention?: number
   n_neighbours?: number; n_robust?: number; n_invalid?: number; points: OatPoint[]
 }
 

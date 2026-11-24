@@ -459,9 +459,15 @@ def _canonicalize_params_json(params_json: str) -> str:
         oat = parsed["oat"]
         def finite_number(value):
             return type(value) in (int, float) and math.isfinite(value)
-        valid = (isinstance(oat, dict) and set(oat) <= {"parameters", "max_points"}
+        valid = (isinstance(oat, dict) and set(oat) <= {"parameters", "max_points", "criterion", "min_profitable_fraction", "min_median_retention"}
                  and isinstance(oat.get("parameters"), dict) and bool(oat["parameters"])
                  and type(oat.get("max_points", 50)) is int and oat.get("max_points", 50) > 0)
+        if valid:
+            criterion = oat.get('criterion', 'retention-v1')
+            valid = (criterion in ('retention-v1', 'distribution-v1')
+                     and (criterion == 'distribution-v1' or not ({'min_profitable_fraction', 'min_median_retention'} & set(oat)))
+                     and all(finite_number(oat[key]) and 0 <= oat[key] <= 1
+                             for key in ('min_profitable_fraction', 'min_median_retention') if key in oat))
         if valid:
             for name, spec in oat["parameters"].items():
                 if (not isinstance(name, str) or not name or any(not part for part in name.split('.'))

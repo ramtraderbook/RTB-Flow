@@ -481,7 +481,10 @@ def _recompute_verdict(
                     artifact = json.loads(data)
                     if not isinstance(artifact, Mapping):
                         raise ValueError("not an object")
-                    verdict = oat_verdict(artifact.get("evaluation"), artifact.get("threshold"))
+                    declaration = artifact.get("declaration")
+                    if declaration is not None and not isinstance(declaration, dict):
+                        raise ValueError("malformed OAT declaration")
+                    verdict = oat_verdict(artifact.get("evaluation"), artifact.get("threshold"), declaration)
                     if (verdict not in (Verdict.PASS, Verdict.FAIL)
                             or oat.get("verdict") != verdict.value
                             or oat.get("threshold") != artifact.get("threshold")
@@ -489,7 +492,7 @@ def _recompute_verdict(
                         raise ValueError("OAT verdict or threshold disagrees")
                     stored = {key: value for key, value in _plain(oat).items()
                               if key not in ("artifact_path", "artifact_sha256")}
-                    if stored != oat_summary(artifact.get("evaluation"), artifact.get("threshold"), verdict):
+                    if stored != oat_summary(artifact.get("evaluation"), artifact.get("threshold"), verdict, declaration):
                         raise ValueError("OAT summary differs from the hashed evaluation")
                     return verdict
                 except (ValueError, UnicodeError, TypeError) as exc:

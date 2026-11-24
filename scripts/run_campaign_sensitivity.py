@@ -249,7 +249,9 @@ def execute(args, runner=None):
     if replay_identity(args.is_from, args.is_to) != identity:
         return 1  # engine or IS data changed while points were replaying
     artifact = {'status': 'complete', 'candidate_yaml_sha256': yaml_hash, 'replay_identity': identity,
-                'robustness_sha256': digest(robustness.read_bytes()), 'plan_sha256': plan['plan_sha256'], 'points': points, 'evaluation': evaluation, 'threshold': args.oat_min_robust_fraction, 'verdict': oat_verdict(evaluation, args.oat_min_robust_fraction).value}
+                'robustness_sha256': digest(robustness.read_bytes()), 'plan_sha256': plan['plan_sha256'], 'points': points, 'evaluation': evaluation, 'threshold': args.oat_min_robust_fraction, 'verdict': oat_verdict(evaluation, args.oat_min_robust_fraction, declaration).value}
+    if 'criterion' in declaration:
+        artifact['declaration'] = declaration
     (out / 'oat.json').write_text(json.dumps(artifact, sort_keys=True, allow_nan=False), encoding='utf-8')
     return 0
 

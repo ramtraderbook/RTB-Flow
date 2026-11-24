@@ -16,5 +16,22 @@ def test_malformed_oat_rejected(oat):
         compute_params_sha256(json.dumps({'oat': oat}))
 
 
+@pytest.mark.parametrize('criterion,extra,valid', [
+    ('distribution-v1', {}, True),
+    ('distribution-v1', {'min_profitable_fraction': 0.8, 'min_median_retention': 0.5}, True),
+    ('distribution-v1', {'min_profitable_fraction': True}, False),
+    ('distribution-v1', {'min_median_retention': 1.1}, False),
+    ('retention-v1', {'min_median_retention': 0.5}, False),
+    ('unknown', {}, False),
+])
+def test_distribution_declaration(criterion, extra, valid):
+    declaration = {'parameters': {'x': {'step': 1, 'n_steps': 1}}, 'criterion': criterion, **extra}
+    if valid:
+        assert compute_params_sha256(json.dumps({'oat': declaration}))
+    else:
+        with pytest.raises(InvalidApprovedParametersError):
+            compute_params_sha256(json.dumps({'oat': declaration}))
+
+
 def test_existing_parameters_still_hash():
     assert compute_params_sha256('{"existing": 1}') == compute_params_sha256('{ "existing": 1 }')

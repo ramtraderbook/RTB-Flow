@@ -34,6 +34,8 @@ Declare en el `params.json` entregado a `approve-parameters`, junto a otros par�
 
 Cada punto cuesta un Replay IS fresco; los puntos se ejecutan secuencialmente y son reanudables si sus artefactos verifican. Nunca se usa OOS. La baseline debe ser rentable y tener al menos 10 trades; puntos inválidos o evidencia ambiental faltante producen resultado no terminal y reintento. Baseline no rentable falla; con baseline suficiente y sin puntos inválidos, PASS requiere `robust_fraction >= --oat-min-robust-fraction` en `run_campaign.py run` (default 0.5); de lo contrario FAIL. Cada punto usa mínimo 10 trades y retención 0.5. El reporte re-hashea el artefacto y re-deriva el veredicto sin ejecutar Replay; discrepancias rehúsan el reporte. Esto no concede aprobación de trading.
 
+El `oat.criterion` opcional admite `retention-v1` (default) o `distribution-v1`. Este último exige fracción de vecinos con PnL positivo ≥ `min_profitable_fraction` (default 0.8), mediana PnL ≥ `min_median_retention` (default 0.5) por PnL baseline, y P25 > 0; cuantiles empíricos tipo 7. Ambos umbrales están en [0,1]. El reporte muestra los valores re-derivados. Es sensibilidad OAT, no grilla completa.
+
 ## Search cost and DSR
 
 Committed Cribado and Replay PASS, FAIL and INCONCLUSIVE gate evidence is the source of truth for search cost; ENGINE_ERROR, smoke and OOS are excluded. The count spans all campaigns in the database with the same symbol and overlapping campaign IS windows. All eligible attempts in each such campaign count, even when an individual attempt's evaluated window does not overlap the target campaign's IS window. This accounts for reuse of the same market data across campaigns. Execution projections use the same calculation.
