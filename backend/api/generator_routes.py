@@ -231,14 +231,18 @@ def clear_generator_components() -> None:
 async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[str, Any]]:
     if _milestone_coordinator is None or _storage is None:
         return []
-    from backend.generator.milestone_runtime import advance_owned_milestone
+    from backend.generator import milestone_runtime
 
     recovered = []
     for run_id in await _storage.list_nonterminal_milestones():
         try:
-            recovered.append(await advance_owned_milestone(
+            recovered.append(await milestone_runtime.advance_owned_milestone(
                 _milestone_coordinator, _storage, run_id, owner
             ))
+        except milestone_runtime.MissingSignalLedgerError as exc:
+            # Deterministic: retrying every second would leave the run stuck forever.
+            logger.error("Milestone %s closed without a validated candidate: %s", run_id, exc)
+            await _storage.mark_milestone_exhausted(run_id, "missing_signal_ledger")
         except Exception as exc:
             logger.error("Milestone recovery failed for %s: %s", run_id, exc)
     return recovered

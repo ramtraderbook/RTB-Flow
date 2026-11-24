@@ -109,11 +109,16 @@ def build_screening_evidence(
     ledger = metrics.get("entry_signal_observations")
     if isinstance(ledger, dict):
         observations = ledger.get("observations")
+        yaml_sha = ledger.get("strategy_yaml_sha256")
+        explicit_hash = ledger.get("ledger_sha256")
+        # The worker receipt (signal_observations.serialize_entry_signals) carries no
+        # ledger_sha256; fresh_window hashes the ledger itself when it is absent.
         if (
             ledger.get("count") == signal_count
             and isinstance(observations, list)
             and len(observations) == signal_count
-            and isinstance(ledger.get("ledger_sha256"), str)
+            and isinstance(yaml_sha, str) and len(yaml_sha) == 64
+            and (explicit_hash is None or isinstance(explicit_hash, str))
         ):
             result["signal_ledger"] = ledger
     return result

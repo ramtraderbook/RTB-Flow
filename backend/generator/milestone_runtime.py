@@ -70,6 +70,10 @@ def recover_fresh_attempt(attempt: dict[str, Any]) -> dict[str, Any] | None:
     return recovered
 
 
+class MissingSignalLedgerError(TypeError):
+    """Persisted shortlist evidence can never pass the bounded preflight: not transient."""
+
+
 def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneCoordinator:
     def bounded_preflight(row: dict[str, Any], intent: Any) -> dict[str, Any]:
         import yaml
@@ -90,7 +94,7 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
 
         ledger = (row.get("evidence") or {}).get("signal_ledger")
         if not isinstance(ledger, dict):
-            raise TypeError("shortlisted candidate lacks a content-bound signal ledger")
+            raise MissingSignalLedgerError("shortlisted candidate lacks a content-bound signal ledger")
         exclusive_is_end = intent.date_window.date_to + timedelta(days=1)
         proposed_window = select_bounded_fresh_window(
             ledger=ledger, is_start=intent.date_window.date_from,
