@@ -18,6 +18,7 @@ Schema version: PRAGMA user_version
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -407,6 +408,24 @@ STRATEGY_COLUMNS_V2: list[tuple[str, str]] = [
 ]
 
 
+def shared_write(method):
+    """Run a GeneratorStorage write on the Lab's shared connection as one serialized unit.
+
+    The shared aiosqlite connection is used by every coroutine of the Lab. Holding
+    Database.write_transaction for the whole method stops two writers from interleaving
+    inside one implicit transaction, and rolls back only this method's uncommitted work if
+    it fails or is cancelled. Nested decorated calls in the same task join the outer unit.
+    """
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        transaction = getattr(self._db, "write_transaction", None)
+        if transaction is None:  # lightweight test doubles without a real Database
+            return await method(self, *args, **kwargs)
+        async with transaction():
+            return await method(self, *args, **kwargs)
+    return wrapper
+
+
 # Same contention tolerance as the shared connection (backend/storage/database.py, busy_timeout 10000 ms).
 DEDICATED_BUSY_TIMEOUT_S = 10.0
 
@@ -733,6 +752,7 @@ class GeneratorStorage:
                 await conn.execute(f'ALTER TABLE generator_runs ADD COLUMN {name} TEXT')
         await conn.execute('PRAGMA user_version = 19')
 
+    @shared_write
     async def record_batch_launch_lease(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET launch_nonce=?, launch_started_at=? WHERE run_id=? AND status='pending'", (nonce, datetime.now(timezone.utc).isoformat(), run_id))
@@ -751,6 +771,7 @@ class GeneratorStorage:
             row = await cur.fetchone()
         return dict(zip(('worker_pid', 'worker_created', 'worker_heartbeat_at'), row)) if row else None
 
+    @shared_write
     async def record_batch_launch_identity(self, run_id: str, pid: int, created: int | None) -> None:
         """Publish launcher telemetry without overwriting the worker's identity."""
         conn = self._db._conn
@@ -764,6 +785,7 @@ class GeneratorStorage:
             if (current['worker_pid'], current['worker_created']) != (pid, created):
                 logger.warning('Batch identity disagreement for %s: launcher=%s/%s worker=%s/%s', run_id, pid, created, current['worker_pid'], current['worker_created'])
 
+    @shared_write
     async def force_stop_legacy_batch(self, run_id: str, heartbeat: str | None = None) -> bool:
         """Clear only the observed unidentified batch, without a launch lease."""
         conn = self._db._conn
@@ -775,6 +797,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def record_worker_launch(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET worker_nonce=?, worker_handshake=0 WHERE run_id=? AND status='in_progress'", (nonce, run_id))
@@ -782,6 +805,7 @@ class GeneratorStorage:
         if cur.rowcount != 1:
             raise ValueError('worker launch reservation unavailable')
 
+    @shared_write
     async def record_worker_handshake(self, run_id: str, nonce: str) -> bool:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET worker_handshake=1 WHERE run_id=? AND worker_nonce=? AND worker_handshake=0 AND status='in_progress'", (run_id, nonce))
@@ -798,6 +822,7 @@ class GeneratorStorage:
             rows = await cur.fetchall()
         return [dict(zip(('run_id', 'worker_nonce', 'worker_handshake', 'status'), row)) for row in rows]
 
+    @shared_write
     async def clear_terminal_worker_lease(self, run_id: str, nonce: str) -> bool:
         """Forget only the same terminal reservation after verified lease cleanup."""
         conn = self._db._conn
@@ -807,6 +832,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def claim_classic_resume(self, run_id: str, nonce: str, snapshot: dict | None = None) -> bool:
         """Compare-and-set terminal → in_progress para `auto-run --resume` (exclusivo).
 
@@ -828,6 +854,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def record_classic_resume_stop(self, run_id: str, nonce: str, stop_reason: str) -> bool:
         """Registra el stop_reason del resume (como el worker), sólo para el owner indicado."""
         conn = self._db._conn
@@ -841,6 +868,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def release_classic_resume(self, run_id: str, nonce: str, snapshot: dict | None = None) -> bool:
         """Liberar solamente el owner indicado; restaurar snapshot si no arrancó."""
         conn = self._db._conn
@@ -860,6 +888,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def discard_unfinished_iterations(self, run_id: str, nonce: str, iterations: list[int], estimate: float, operator_value: float, cost_source: str) -> list[dict]:
         """Descarta únicamente filas planificadas bajo la propiedad del resume."""
         conn = self._db._conn
@@ -892,6 +921,7 @@ class GeneratorStorage:
             raise
         return originals
 
+    @shared_write
     async def restore_discarded_iterations(self, run_id: str, nonce: str, originals: list[dict]) -> None:
         """Restaura los valores originales sólo mientras el nonce conserve ownership."""
         conn = self._db._conn
@@ -910,6 +940,7 @@ class GeneratorStorage:
             await conn.rollback()
             raise
 
+    @shared_write
     async def resolve_worker_interrupted(self, run_id: str, nonce: str | None, handshake: int | None) -> bool:
         conn = self._db._conn
         now = datetime.now(timezone.utc).isoformat()
@@ -922,6 +953,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def mark_worker_interrupted(self, run_id: str, nonce: str) -> bool:
         conn = self._db._conn
         now = datetime.now(timezone.utc).isoformat()
@@ -932,6 +964,7 @@ class GeneratorStorage:
         await conn.commit()
         return cur.rowcount == 1
 
+    @shared_write
     async def save_stopped_llm_iteration(
         self, *, run_id: str, iteration: int, strategy_name: str,
         yaml_content: str, cost_usd: float, latency_ms: float,
@@ -955,6 +988,7 @@ class GeneratorStorage:
         # Fail-closed: si no se pudo persistir, el loop no informa STOPPED exitoso.
         await conn.commit()
 
+    @shared_write
     async def save_rejected_strategy(
         self,
         run_id: str,
@@ -1145,6 +1179,7 @@ class GeneratorStorage:
         )
         return len(rows)
 
+    @shared_write
     async def save_run(self, result: "GeneratorResult") -> int:
         """Guarda un run completo (run + todas las estrategias evaluadas).
 
@@ -1251,6 +1286,7 @@ class GeneratorStorage:
 
     # ── Métodos LLM ───────────────────────────────────────────────────────────
 
+    @shared_write
     async def save_llm_run(self, run_config: "LLMRunConfig") -> str:
         """Persiste un nuevo run LLM en generator_runs. Retorna run_id."""
         errors = run_config.validate()
@@ -2089,6 +2125,7 @@ class GeneratorStorage:
             lease_seconds=lease_seconds,
         )
 
+    @shared_write
     async def record_attempt_dispatch(
         self, attempt_id: str, nautilus_run_id: str, artifact_dir: str
     ) -> bool:
@@ -2161,6 +2198,7 @@ class GeneratorStorage:
         finally:
             await tx.close()
 
+    @shared_write
     async def reject_validation_attempt(
         self, attempt: dict[str, Any], receipt: dict[str, Any]
     ) -> None:
@@ -2192,6 +2230,7 @@ class GeneratorStorage:
             )
         await conn.commit()
 
+    @shared_write
     async def interrupt_validation_attempt(
         self, attempt: dict[str, Any], receipt: dict[str, Any]
     ) -> None:
@@ -2340,6 +2379,7 @@ class GeneratorStorage:
             (reason, datetime.now(timezone.utc).isoformat(), run_id),
         )
 
+    @shared_write
     async def fail_milestone_admission(self, run_id: str, reason: str) -> None:
         """Fail a bundle after durable admission but before SCREENING dispatch."""
         conn = self._db._conn
@@ -2358,6 +2398,7 @@ class GeneratorStorage:
         )
         await conn.commit()
 
+    @shared_write
     async def append_milestone_audit(
         self, run_id: str, event: str, details: dict[str, Any]
     ) -> None:
@@ -2385,6 +2426,7 @@ class GeneratorStorage:
             for row in rows
         ]
 
+    @shared_write
     async def prepare_request_run_retry(self, run_id: str) -> bool:
         """Atomically move a staged/launch-error reservation back to runnable."""
         conn = self._db._conn
@@ -2486,6 +2528,7 @@ class GeneratorStorage:
         except Exception:
             return {}
 
+    @shared_write
     async def merge_run_config_json(self, run_id: str, patch: dict[str, Any]) -> None:
         """Fusiona campos en config_json de un run existente."""
         conn = self._db._conn
@@ -2508,6 +2551,7 @@ class GeneratorStorage:
         )
         await conn.commit()
 
+    @shared_write
     async def request_llm_stop(self, run_id: str) -> bool:
         """Escribe stop_requested=1 para el run. El worker subprocess lo detecta.
 
@@ -2526,6 +2570,7 @@ class GeneratorStorage:
             logger.info("GeneratorStorage: stop_requested=1 para run %s", run_id)
         return updated
 
+    @shared_write
     async def request_llm_pause(self, run_id: str) -> bool:
         """Escribe pause_requested=1 para el run. El worker subprocess lo detecta.
 
@@ -2544,6 +2589,7 @@ class GeneratorStorage:
             logger.info("GeneratorStorage: pause_requested=1 para run %s", run_id)
         return updated
 
+    @shared_write
     async def request_llm_resume(self, run_id: str) -> bool:
         """Escribe pause_requested=0 para el run (reanuda). El worker lo detecta.
 
@@ -2599,6 +2645,7 @@ class GeneratorStorage:
             cols = [d[0] for d in cursor.description]
         return LLMRunConfig.from_db_row(dict(zip(cols, row)))
 
+    @shared_write
     async def upsert_llm_iteration_early(
         self,
         run_id: str,
@@ -2647,6 +2694,7 @@ class GeneratorStorage:
                 "run=%s iter=%d: %s", run_id, iteration_number, exc
             )
 
+    @shared_write
     async def save_llm_iteration(
         self,
         run_id: str,
@@ -2803,6 +2851,7 @@ class GeneratorStorage:
 
         return int(strategy_id)
 
+    @shared_write
     async def update_run_stats(
         self,
         run_id: str,
@@ -2967,6 +3016,7 @@ class GeneratorStorage:
         if commit:
             await conn.commit()
 
+    @shared_write
     async def save_exploration_checkpoint(self, run_id: str, iteration: int, checkpoint: dict) -> bool:
         """Agrega evidencia ligada a una fila final sin reemplazar el resto de su audit.
 
@@ -3131,6 +3181,7 @@ class GeneratorStorage:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, row)) for row in rows]
 
+    @shared_write
     async def mark_run_completed(
         self,
         run_id: str,
@@ -3185,6 +3236,7 @@ class GeneratorStorage:
 
         await conn.commit()
 
+    @shared_write
     async def mark_run_error(self, run_id: str, error: str) -> None:
         """Marca el run como 'error' (terminal — ver TERMINAL_RUN_STATUSES).
 
@@ -3214,6 +3266,7 @@ class GeneratorStorage:
         )
         await conn.commit()
 
+    @shared_write
     async def mark_run_failed(self, run_id: str, error: str) -> None:
         """Marca el run como fallido y guarda el mensaje de error en config_json."""
         conn = self._db._conn
@@ -3404,6 +3457,7 @@ class GeneratorStorage:
 
         return result
 
+    @shared_write
     async def start_fresh_generation(
         self, operation_id: str, sealed_binding_sha256: str,
         *, supersedes_id: str | None = None,
@@ -3436,6 +3490,7 @@ class GeneratorStorage:
             "status": "RUNNING", "supersedes_id": supersedes_id,
         }
 
+    @shared_write
     async def append_fresh_checkpoint(
         self, generation_id: str, day_index: int, interval_from: str,
         interval_to: str, progress: dict[str, Any], previous_sha256: str | None,
@@ -3480,6 +3535,7 @@ class GeneratorStorage:
         await conn.commit()
         return canonical | {"checkpoint_sha256": checkpoint_sha256}
 
+    @shared_write
     async def complete_fresh_generation(
         self, generation_id: str, *, expected_days: int,
     ) -> dict[str, Any]:
@@ -3503,6 +3559,7 @@ class GeneratorStorage:
         await conn.commit()
         return {"generation_id": generation_id, "status": "COMPLETE", "expected_days": expected_days}
 
+    @shared_write
     async def recover_fresh_generation(
         self, operation_id: str, *, sealed_binding_sha256: str,
     ) -> dict[str, Any]:
@@ -3541,6 +3598,7 @@ class GeneratorStorage:
             row = await cursor.fetchone()
             return row[0] if row else None
 
+    @shared_write
     async def record_strategy_promotion(
         self, strategy_id: int, nautilus_run_id: str, replay_approval: dict | None = None
     ) -> None:
@@ -3601,6 +3659,7 @@ class GeneratorStorage:
             cols = [d[0] for d in cursor.description] if cursor.description else []
             return dict(zip(cols, row))
 
+    @shared_write
     async def delete_run(self, run_id: str) -> bool:
         """Elimina un run y todas sus estrategias."""
         conn = self._db._conn
@@ -3697,6 +3756,7 @@ class GeneratorStorage:
 
     # ── Métodos manual runs (manual-run config persistence, Nautilus manual path) ──
 
+    @shared_write
     async def save_manual_run_config(
         self,
         run_id: str,
@@ -4070,6 +4130,7 @@ class GeneratorStorage:
             row = await cur.fetchone()
         return dict(zip(('run_id', 'status', 'run_type', 'worker_pid', 'worker_created', 'worker_heartbeat_at', 'launch_nonce', 'launch_started_at'), row)) if row else None
 
+    @shared_write
     async def stop_verified_batch(self, row: dict) -> bool:
         """Close the same identity only, preserving concurrent terminal results."""
         conn = self._db._conn
@@ -4091,6 +4152,7 @@ class GeneratorStorage:
             rows = await cur.fetchall()
         return [detail for row in rows if (detail := await self.get_run_detail(row[0])) is not None]
 
+    @shared_write
     async def interrupt_batch_if_unchanged(self, row: dict) -> bool:
         """Do not overwrite a concurrent heartbeat or terminal update."""
         conn = self._db._conn
@@ -4118,6 +4180,7 @@ class GeneratorStorage:
             row = await cur.fetchone()
         return await self.get_run_detail(row[0]) if row else None
 
+    @shared_write
     async def mark_run_stopped(self, run_id: str) -> None:
         """Marca el run como stopped (usado cuando el subprocess es terminado externamente via SIGTERM).
 

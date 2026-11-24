@@ -18,6 +18,8 @@ Fix the Lab defect where milestone recovery failed with `database is locked` eve
 
 ## Log
 
+- L9 (T4 unit 3, inline): the worker stalled three times on backend/generator/storage.py (~4,100 lines) without making progress, so I changed the approach instead of retrying. A module-level `@shared_write` decorator wraps a whole GeneratorStorage method in `Database.write_transaction()`. The methods' existing commits stay valid (the helper's final commit is a no-op), the helper rolls back only that method's uncommitted work if it fails or is cancelled, and nested decorated calls in the same task join the outer unit. Applied by AST to the 44 methods that commit or roll back the shared connection (excluded: `initialize`, which runs at startup, and `tx` dedicated connections). Test doubles without a real Database fall back to a direct call. RED (backend/tests/generator/test_shared_write_path.py): request_llm_stop joined another coroutine's open transaction instead of waiting; a cancelled stop did not raise CancelledError; the AST guard listed 45 undecorated writers. GREEN: 19 focused tests passed.
+
 - L8: T4 unit 2: 19 Database methods + GeneralModule migrated.
 
 - L7: T4 unit 1: write_transaction helper + tests.
