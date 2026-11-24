@@ -33,5 +33,18 @@ def test_distribution_declaration(criterion, extra, valid):
             compute_params_sha256(json.dumps({'oat': declaration}))
 
 
+@pytest.mark.parametrize('axis', ['parameters', 'parameters.x', 'parameters.0.value'])
+def test_optimization_must_not_change_approved_parameters(axis):
+    declaration = {'parameters': {axis: {'step': 1, 'n_steps': 1}}}
+    with pytest.raises(InvalidApprovedParametersError):
+        compute_params_sha256(json.dumps({'optimization': declaration}))
+
+
+def test_optimization_declaration_validated():
+    with pytest.raises(InvalidApprovedParametersError):
+        compute_params_sha256(json.dumps({'optimization': {'parameters': {'stop_loss.value': {'step': 0, 'n_steps': 1}}}}))
+    assert compute_params_sha256(json.dumps({'optimization': {'parameters': {'stop_loss.value': {'step': 1, 'n_steps': 1}}}}))
+
+
 def test_existing_parameters_still_hash():
     assert compute_params_sha256('{"existing": 1}') == compute_params_sha256('{ "existing": 1 }')

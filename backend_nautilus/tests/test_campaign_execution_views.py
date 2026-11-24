@@ -96,6 +96,26 @@ def test_results_distinguish_candidate_states_from_all_historical_attempts(store
     assert 'private/path' not in json.dumps(rows) and '2026-02-01' not in json.dumps(rows)
 
 
+def test_optimization_gate_is_visible_in_both_indexes(tmp_path):
+    from backend_nautilus.campaign.execution_views import list_executions, list_results
+    from backend_nautilus.campaign.paged_views import page_index
+    db = str(tmp_path / 'optimization.db')
+    with CampaignStore(db) as store:
+        store.ensure_schema()
+        store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=0,
+            symbol='BTCUSDT', brief_json='{}', is_from='2026-01-01', is_to='2026-01-31',
+            oos_from='2026-02-01', oos_to='2026-02-28')
+        store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='optimization',
+            verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps({'dispatches': []}), produced_at_ms=1)
+    with CampaignStore(db, read_only=True) as store, store.read_snapshot():
+        execution = list_executions(store)
+        assert execution[0]['latest_gate']['gate_id'] == 'optimization'
+        assert page_index(store, results=False, page=1, page_size=10, q=None, state=None, sort='newest')['items'] == execution
+        assert list_results(store)[0]['gate_id'] == 'optimization'
+        assert page_index(store, results=True, page=1, page_size=10, q=None, state=None, sort='newest')['items'][0]['gate_id'] == 'optimization'
+
+
 def test_no_evidence_never_creates_result(store):
     from backend_nautilus.campaign.execution_views import list_results
     assert not any(r['candidate_id'] == 'pending-c' and r['kind'] == 'candidate_result'

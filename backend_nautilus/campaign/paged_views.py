@@ -1,6 +1,6 @@
 """SQL-paged state projections in an owned read-only snapshot."""
 from backend_nautilus.campaign.contracts import GATE_TARGETS, Verdict
-from backend_nautilus.campaign.execution_views import _configurations, _gate, _latest_stage_run, refuse_hidden_candidates
+from backend_nautilus.campaign.execution_views import KNOWN_GATE_IDS, _configurations, _gate, _latest_stage_run, refuse_hidden_candidates
 from backend_nautilus.campaign.errors import ReportIntegrityError
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.search_cost import projection
@@ -11,7 +11,7 @@ def page_index(store, *, results, page, page_size, q, state, sort):
     refuse_hidden_candidates(store)
     configurations = _configurations(store)
     invalid = store.first_invalid_index_metadata(
-        gate_ids=tuple(GATE_TARGETS), verdicts=tuple(v.value for v in Verdict),
+        gate_ids=tuple(sorted(KNOWN_GATE_IDS)), verdicts=tuple(v.value for v in Verdict),
         states=tuple(s.value for s in CampaignState), results=results)
     if invalid is not None:
         try:

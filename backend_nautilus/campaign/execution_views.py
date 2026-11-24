@@ -6,6 +6,8 @@ from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.library_views import list_library
 from backend_nautilus.campaign.search_cost import projection
 
+KNOWN_GATE_IDS = frozenset(GATE_TARGETS) | {'optimization'}
+
 
 def refuse_hidden_candidates(store):
     """A candidate whose campaign row is gone must refuse the index, not vanish from it."""
@@ -25,7 +27,7 @@ def _candidates(store):
 
 def _gate(row):
     """Keep only typed, known gate metadata; never expose evidence payloads."""
-    if row['gate_id'] not in GATE_TARGETS:
+    if row['gate_id'] not in KNOWN_GATE_IDS:
         raise ReportIntegrityError('invalid gate identifier')
     try:
         verdict = Verdict(row['verdict']).value
