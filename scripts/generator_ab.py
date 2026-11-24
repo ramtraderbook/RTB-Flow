@@ -393,6 +393,7 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         if provider_failure: record['provider_failure'] = True
         _append(path, record)
         done[key] = record
+        latest[key] = record  # the closed run must not block the next launch in this same pass
         if provider_failure:
             print('Provider failure; credits may be exhausted. No further runs will be launched.', file=sys.stderr)
             break

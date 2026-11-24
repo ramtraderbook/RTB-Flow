@@ -606,3 +606,15 @@ def test_exp3b_descriptive_summary_uses_its_own_arms():
     assert result['experiment'] == 'exp3b' and result['verdict'] == 'descriptive'
     assert sorted(result['arms']) == sorted(['openai_sol62', 'openai_terra', 'zen_glm53', 'zen_glm53_flash'])
     assert result['arms']['zen_glm53']['sums']['candidates'] == 12
+
+
+def test_resume_finishes_pending_run_then_keeps_launching(tmp_path):
+    # Live exp3b 2026-11-24: after the Lab restart, the resumed harness closed the pending run and
+    # then stopped silently because its in-memory journal still saw that run as 'launched'.
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:2]
+    client = FakeAPI(interrupt=True)
+    with pytest.raises(ConnectionError): ab.execute(plan, client, tmp_path, max_total_usd=1, poll_seconds=0, reserve_margin_usd=0)
+    client.interrupt = False
+    records = ab.execute(plan, client, tmp_path, max_total_usd=1, poll_seconds=0, reserve_margin_usd=0)
+    assert client.launches == 2 and len(records) == 2
