@@ -75,6 +75,8 @@ def test_bad_signature_ingest_preserves_database_bytes(evidence, monkeypatch, tm
         (session / 'snapshot.json').write_text('{}')
     else:
         monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(tmp_path / 'other-key'))
+        from backend_nautilus.campaign.evidence_signing import load_or_create_key
+        load_or_create_key()
     before = db.read_bytes()
     with pytest.raises(EvidenceRejected, match=reason):
         EvidenceIngestStore(str(db)).ingest('paper', 'c', 'd', session, 1704067400000, replay_dir=replay, evidence_root=root)
@@ -109,6 +111,36 @@ def test_paper_ok_and_idempotent(evidence):
     assert len(rows) == 1 and rows[0]['session_id'] == 's1'
     assert Path(rows[0]['snapshot_copy_path']).read_bytes() == (evidence[1] / 'snapshot.json').read_bytes()
     assert (Path(rows[0]['replay_copy_dir']) / 'metrics.json').is_file()
+
+
+def test_testnet_excludes_unsigned_legacy(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+    db, session, _, snapshot, root = evidence
+    snapshot['mode'] = 'testnet'
+    (session / 'snapshot.json').write_text(json.dumps(snapshot))
+    row = ingest(evidence, 'testnet', False)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO campaign_ingested_evidence (evidence_id,campaign_id,candidate_id,kind,session_id,snapshot_sha256,snapshot_copy_path,session_started_ms,session_ended_ms,mode,ingested_at_ms) VALUES ('legacy','c','d','testnet','old','x','missing',1,1,'testnet',1)")
+    before = db.read_bytes()
+    path, _ = EvidenceIngestStore(str(db)).testnet_evidence_file('c', 'd', root)
+    result = json.loads(Path(path).read_text())
+    assert [r['session_id'] for r in result['sessions']] == [row['session_id']]
+    assert result['excluded'] == [{'evidence_id': 'legacy', 'session_id': 'old', 'reason': 'unsigned_legacy'}]
+    assert db.read_bytes() == before
+
+
+def test_missing_key_ingest_preserves_database(evidence, monkeypatch, tmp_path):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot
+    db, session, replay, _, root = evidence
+    sign_snapshot(session / 'snapshot.json')
+    missing = tmp_path / 'missing-key'
+    monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(missing))
+    before = db.read_bytes()
+    with pytest.raises(EvidenceRejected, match='key_missing'):
+        EvidenceIngestStore(str(db)).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
+    assert db.read_bytes() == before
+    assert not missing.exists()
 
 
 def test_testnet_ok_and_evidence_file(evidence):

@@ -8,7 +8,7 @@ Antes de Replay, OOS o WFO, el checkout que ejecuta Campaign necesita un resumen
 
 Incluya en el JSON de `approve-parameters` por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes no pueden modificar el mapping `parameters` superior del YAML; si existe, debe coincidir con los parámetros aprobados. Cribado descarta y ordena solo para elegir la lista corta (base siempre incluida + los `shortlist_k - 1` mejores supervivientes por PnL de Cribado); Replay fresco elige por `total_pnl_haircut / max_drawdown_abs`. Cada punto ejecutado cuenta como trial DSR. El ganador reemplaza el YAML antes del mint; los ejemplos ligados a la base se aceptan mediante linaje auditado. No es aprobación financiera.
 
-Presupueste el costo de todos los puntos y hasta tres Replays: `--run-timeout-s` limita el wrapper completo, un proceso que ejecuta muchos replays. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
+El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortlist_k + 1 + ceil(puntos de grilla / 10))`. Con OAT, el wrapper de sensibilidad recibe `--run-timeout-s × (puntos OAT + 1)` (puntos OAT excluye la baseline). Para ajustar estos presupuestos sin cambiar los demás procesos, use respectivamente `--optimization-timeout-s` y `--sensitivity-timeout-s`, positivos y en segundos. Sin la declaración correspondiente se mantiene el presupuesto original. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
 
 ## Un candidato
 

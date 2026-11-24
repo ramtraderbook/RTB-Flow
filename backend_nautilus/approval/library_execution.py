@@ -36,10 +36,29 @@ from backend_nautilus.campaign.preflight import run_preflight
 from backend_nautilus.approval import optimization_checkpoint
 
 
+def compute_stage_budgets(run_timeout_s, approved_params_json, sensitivity_override=None, optimization_override=None):
+    """Budgets for declared long wrappers; absent declarations preserve old behavior."""
+    params = json.loads(approved_params_json) if approved_params_json else {}
+    sensitivity = optimization = run_timeout_s
+    oat = params.get('oat')
+    if isinstance(oat, dict) and isinstance(oat.get('parameters'), dict):
+        points = sum(2 * spec.get('n_steps', 2) for spec in oat['parameters'].values())
+        sensitivity = sensitivity_override if sensitivity_override is not None else run_timeout_s * (points + 1)
+    opt = params.get('optimization')
+    if isinstance(opt, dict) and isinstance(opt.get('parameters'), dict):
+        points = 1
+        for spec in opt['parameters'].values():
+            points *= 2 * spec.get('n_steps', 2) + 1
+        optimization = (optimization_override if optimization_override is not None else
+                        run_timeout_s * (opt.get('shortlist_k', 3) + 1 + (points + 9) // 10))
+    return sensitivity, optimization
+
+
 async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
                           results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
                           cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None,
-                          preflight_providers=None, allow_real_approval_evidence=False):
+                          preflight_providers=None, allow_real_approval_evidence=False,
+                          sensitivity_timeout_s=None, optimization_timeout_s=None):
     """Advance at most max_steps, evaluating post-paper evidence only.
 
     Time is supplied by the caller; budgets apply per process, not globally.
@@ -47,19 +66,25 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise ValueError('max_steps must be a positive integer')
     factory = BoundedJobProcessFactory(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
+    for override in (sensitivity_timeout_s, optimization_timeout_s):
+        if override is not None:
+            BoundedJobProcessFactory(run_timeout_s=override, cleanup_timeout_s=cleanup_timeout_s)
     bounded_runner = BoundedSubprocessRunner(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
     cleanup_proven = [True]
 
-    def runner(*args, **kwargs):
+    def run_bounded(selected_runner, *args, **kwargs):
         cleanup_proven[0] = False
         try:
-            result = bounded_runner(*args, **kwargs)
+            result = selected_runner(*args, **kwargs)
         except subprocess.TimeoutExpired:
             # The bounded runner raises this only after confirming tree cleanup.
             cleanup_proven[0] = True
             raise
         cleanup_proven[0] = True
         return result
+
+    def runner(*args, **kwargs):
+        return run_bounded(bounded_runner, *args, **kwargs)
 
     for value in (smoke_from, smoke_to):
         if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
@@ -169,6 +194,12 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
             while steps < max_steps:
                 row = store.get_candidate_full(candidate_id)
                 state = CampaignState(row['state'])
+                try:
+                    sensitivity_budget, optimization_budget = compute_stage_budgets(
+                        run_timeout_s, row['params_json'], sensitivity_timeout_s, optimization_timeout_s)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    # Existing declaration validation remains the authority for malformed plans.
+                    sensitivity_budget = optimization_budget = run_timeout_s
                 if state in {CampaignState.APPROVED_FOR_REAL, CampaignState.CANDIDATE_REJECTED}:
                     return {'status': 'STOPPED', 'state': state.value, 'steps': steps}
                 if state == CampaignState.TESTNET_PASSED and not initial_real_opt_in:
@@ -225,7 +256,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         opt_runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
                         attempt = opt_runs.claim(campaign_id, candidate_id, 'optimization', digest,
                             config['version_id'], owner_id, 60_000,
-                            stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
+                            stage_clock() + int((optimization_budget + cleanup_timeout_s) * 1000),
                             expected_state=state.value)
                         if not attempt.acquired:
                             return {'status': 'BUSY', 'reason': attempt.reason,
@@ -241,11 +272,14 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         return attempt, release
 
                     cleanup_proven[0] = True
+                    optimization_runner = BoundedSubprocessRunner(run_timeout_s=optimization_budget, cleanup_timeout_s=cleanup_timeout_s)
+                    def run_optimization(*args, **kwargs):
+                        return run_bounded(optimization_runner, *args, **kwargs)
                     try:
                         optimized = optimization_checkpoint.run_checkpoint(
                             store=store, db_path=db_path, campaign_id=campaign_id, candidate_id=candidate_id,
                             config_id=config_id, config=config, base_yaml=data, staging_root=staging_root,
-                            results_root=results_root, staged_name=name, runner=runner, timestamp=timestamp,
+                            results_root=results_root, staged_name=name, runner=run_optimization, timestamp=timestamp,
                             actor=actor, preflight=opt_preflight, claim_run=opt_claim)
                     except subprocess.TimeoutExpired:
                         return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
@@ -267,7 +301,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s, max_steps=remaining,
                             now_ms=now_ms, actor=actor, stage_inputs=stage_inputs, clock=clock,
                             preflight_providers=preflight_providers,
-                            allow_real_approval_evidence=allow_real_approval_evidence)
+                            allow_real_approval_evidence=allow_real_approval_evidence,
+                            sensitivity_timeout_s=sensitivity_timeout_s, optimization_timeout_s=optimization_timeout_s)
                 if state in {CampaignState.IDEA, CampaignState.GENERATED, CampaignState.STATIC_VALIDATED,
                              CampaignState.SMOKE_PASSED, CampaignState.SEMANTIC_VERIFIED}:
                     claim = None
@@ -384,12 +419,15 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             return {'status': 'BUSY', 'reason': paper_claim.reason,
                                     'run_id': (paper_claim.run or {}).get('run_id'), 'stage': 'paper'}
 
+                    stage_budget = sensitivity_budget if state == CampaignState.WFO_PASSED else run_timeout_s
+                    factory.run_timeout_s = BoundedJobProcessFactory(
+                        run_timeout_s=stage_budget, cleanup_timeout_s=cleanup_timeout_s).run_timeout_s
                     driver = CheckedDriver(store, campaign_id=campaign_id, candidate_id=candidate_id,
                         strategy_name=name, strategies_dir=str(staging_root), results_root=str(results_root),
                         logs_dir=str(results_root / 'logs'), job_manager=jobs,
                         owner_id=owner_id, clock=stage_clock,
                         stage_runs=CheckedStageRuns(db_path, stage_clock, SystemProcessProbe()),
-                        stage_deadline_ms=stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
+                        stage_deadline_ms=stage_clock() + int((stage_budget + cleanup_timeout_s) * 1000),
                         defer_job_cleanup=True)
                     paper_finished = False
                     try:

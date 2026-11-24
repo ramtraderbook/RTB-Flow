@@ -154,7 +154,11 @@ def run_candidate(args):
         cleanup_timeout_s=args.cleanup_timeout_s, max_steps=args.max_steps,
         now_ms=lambda: args.ts_ms if args.ts_ms is not None else int(time.time() * 1000),
         actor=args.actor, stage_inputs=stage,
-        allow_real_approval_evidence=getattr(args, 'allow_real_approval_evidence', False)))
+        allow_real_approval_evidence=getattr(args, 'allow_real_approval_evidence', False),
+        # Only forwarded when set, so an unchanged command keeps the exact previous call.
+        **{key: value for key, value in (('sensitivity_timeout_s', getattr(args, 'sensitivity_timeout_s', None)),
+                                         ('optimization_timeout_s', getattr(args, 'optimization_timeout_s', None)))
+           if value is not None}))
 
 
 def main():
@@ -197,6 +201,8 @@ def main():
     run.add_argument('--ts-ms', type=int, help='Fixed metadata timestamp for testing only; requires --max-steps 1. Otherwise read wall clock per step (not exchange sim-time).')
     run.add_argument('--run-timeout-s', type=float, required=True, help='Finite positive per-process run budget; not a global deadline.')
     run.add_argument('--cleanup-timeout-s', type=float, required=True, help='Finite positive per-process cleanup budget.')
+    run.add_argument('--sensitivity-timeout-s', type=_positive_float, help='Override the OAT sensitivity wrapper budget in seconds.')
+    run.add_argument('--optimization-timeout-s', type=_positive_float, help='Override the optimization wrapper budget in seconds.')
     run.add_argument('--max-steps', type=int, required=True, help='Positive maximum number of persisted advancement attempts.')
     for option in ('cribado-results-dir', 'replay-results-dir', 'oos-results-dir', 'wfo-json-path',
                    'robustness-json-path', 'scenarios-results-root', 'latency-results-root'):

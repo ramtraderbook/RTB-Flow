@@ -150,6 +150,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import uuid
 from dataclasses import asdict, dataclass, replace
@@ -1445,7 +1446,7 @@ class CampaignDriver:
                 raise ValueError(f'artifact hash mismatch: {path}')
 
         try:
-            from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
+            from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
             evidence_store = EvidenceIngestStore(self._store._db_path)
             rows = self._store.list_gate_results(self._candidate_id)
             for gate in ('replay', 'paper', 'testnet'):
@@ -1459,19 +1460,53 @@ class CampaignDriver:
                     evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'paper', refs['snapshot']['path'], expected_sha256=refs['snapshot']['sha256'])
                 if gate == 'testnet':
                     sessions = details['accepted_sessions']
-                    if not isinstance(sessions, list) or not sessions:
+                    policy = details.get('policy')
+                    minimum, age = details.get('min_sessions'), details.get('max_age_days')
+                    if (not isinstance(policy, dict) or type(minimum) is not int or minimum < 1
+                            or type(age) is not int or age < 0 or type(policy.get('now_ms')) is not int
+                            or policy.get('min_sessions') != minimum or policy.get('max_age_days') != age):
+                        raise ValueError('invalid testnet policy')
+                    if not isinstance(sessions, list):
                         raise ValueError('missing accepted testnet sessions')
-                    for session in sessions:
-                        verify(session['snapshot_path'], session['snapshot_sha256'])
-                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', session['snapshot_path'], expected_sha256=session['snapshot_sha256'])
-                    evidence = json.loads(Path(row['artifact_path']).read_bytes())
                     root = Path(details['sessions_root']).resolve()
+                    def signed(path, digest):
+                        try:
+                            evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path, expected_sha256=digest)
+                        except EvidenceRejected as exc:
+                            if exc.reason != 'unsigned_legacy':
+                                raise
+                            logging.getLogger(__name__).warning('Excluded testnet session %s: unsigned_legacy', path)
+                            return False
+                        verify(str(path), digest)
+                        return True
+                    accepted, paths, hashes = set(), set(), set()
+                    for session in sessions:
+                        path = Path(session['snapshot_path']).resolve()
+                        if root not in path.parents:
+                            raise ValueError('testnet snapshot escapes sessions root')
+                        if not signed(path, session['snapshot_sha256']):
+                            continue
+                        snapshot = json.loads(path.read_bytes())
+                        session_id = session['session_id']
+                        if (not isinstance(session_id, str) or snapshot.get('session_id') != session_id
+                                or session_id in accepted or str(path) in paths or session['snapshot_sha256'] in hashes):
+                            raise ValueError('invalid or duplicate testnet session')
+                        paths.add(str(path))
+                        hashes.add(session['snapshot_sha256'])
+                        try:
+                            recent = 0 <= policy['now_ms'] - int(snapshot['heartbeat_ts']) <= age * 86400000
+                        except (KeyError, TypeError, ValueError):
+                            recent = False
+                        if recent:
+                            accepted.add(session_id)
+                    if len(accepted) < minimum:
+                        raise ValueError('testnet signed session threshold not met')
+                    evidence = json.loads(Path(row['artifact_path']).read_bytes())
                     for session in evidence['sessions']:
                         path = (root / session['snapshot_path']).resolve()
                         if root not in path.parents:
                             raise ValueError('testnet snapshot escapes sessions root')
-                        verify(str(path), session['snapshot_sha256'])
-                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path, expected_sha256=session['snapshot_sha256'])
+                        signed(path, session['snapshot_sha256'])
         except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
             return f'approval evidence unavailable or invalid: {exc}'
         return None

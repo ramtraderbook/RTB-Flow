@@ -31,14 +31,14 @@ function report(overrides = {}) {
 describe('StatusReportPanel', () => {
   it('shows verified optimization details in European format', () => {
     const details = { verdict: 'PASS', winner: { point_id: 'p0002', objective: 1234.56 },
-      shortlist: ['p0001', 'p0002'], discarded: 1234, dispatch_count: 1236,
+      shortlist: ['p0001', 'p0002'], discarded_by_prefilter: 1234, not_shortlisted: 5678, dispatch_count: 1236,
       base_config_id: 'base', promoted_config_id: 'winner' }
     render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'optimization', details })] }), loading: false, error: null }} />)
     const card = within(screen.getByTestId('stage-optimization'))
     expect(card.getByText('Optimización')).toBeInTheDocument()
     expect(card.getByText(/Ganador: p0002 · Objetivo: 1\.234,56/)).toBeInTheDocument()
     expect(card.getByText(/Lista corta: p0001, p0002/)).toBeInTheDocument()
-    expect(card.getByText(/Descartados por Cribado: 1\.234 · Ejecuciones: 1\.236/)).toBeInTheDocument()
+    expect(card.getByText(/Descartados por Cribado: 1\.234 · Fuera de la lista corta: 5\.678 · Ejecuciones: 1\.236/)).toBeInTheDocument()
     expect(card.getByText(/Configuración: base → winner/)).toBeInTheDocument()
   })
   it('shows sensitivity diagnostics and verified stress without inventing OAT', () => {
@@ -59,6 +59,14 @@ describe('StatusReportPanel', () => {
   it('shows absent stress without inventing values', () => {
     render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', present: false })] }), loading: false, error: null }} />)
     expect(screen.getByText(/Monte Carlo.*no disponible/i)).toBeInTheDocument()
+    expect(screen.getByText('OAT: pendiente (la sensibilidad todavía no corrió)')).toBeInTheDocument()
+  })
+  it.each(['ENGINE_ERROR', 'INCONCLUSIVE', null])('shows unverifiable OAT for %s', (verdict) => {
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', verdict, details: {} })] }), loading: false, error: null }} />)
+    expect(screen.getByText('OAT: no verificable (la etapa no terminó)')).toBeInTheDocument()
+  })
+  it('shows no declaration for completed FAIL', () => {
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'sensitivity', verdict: 'FAIL', details: {} })] }), loading: false, error: null }} />)
     expect(screen.getByText('OAT: no declarado en los parámetros aprobados')).toBeInTheDocument()
   })
   it('shows declared OAT summary and points in European format', () => {

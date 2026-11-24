@@ -144,7 +144,10 @@ def test_sensitivity_without_oat_preserves_details(tmp_path):
     assert panel.details == details and 'oat' not in panel.details
 
 
-def test_optimization_real_checkpoint_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize('steps,k,rejected,discarded,not_shortlisted,dispatches', [
+    (1, 3, None, 0, 0, 6), (2, 2, 'p0001', 1, 2, 7),
+])
+def test_optimization_real_checkpoint_report(tmp_path, monkeypatch, steps, k, rejected, discarded, not_shortlisted, dispatches):
     from backend_nautilus.tests.test_campaign_optimization_integration import _opt_store, _run, _Child
     from backend_nautilus.approval import optimization_checkpoint as checkpoint
     from scripts import run_campaign_optimization as wrapper
@@ -161,10 +164,30 @@ def test_optimization_real_checkpoint_report(tmp_path, monkeypatch):
     monkeypatch.setattr(checkpoint, 'stage_validated_yaml', stage)
     monkeypatch.setattr(checkpoint, 'read_verified_staged_yaml', lambda *_: None)
     _, store, config, _ = _opt_store(tmp_path)
+    params = json.dumps({'optimization': {'parameters': {'stop_loss': {'step': 1, 'n_steps': steps}}, 'shortlist_k': k}})
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=? WHERE candidate_id=?',
+                        (params, authoring.compute_params_sha256(params), 'd'))
+    store._conn.commit()
+    original_execute = wrapper.execute
+    def execute(args, runner):
+        def filtered(command):
+            result = runner(command)
+            directory = Path(command[command.index('--output') + 1])
+            if rejected and '--use-nautilus-cache' in command and directory.name == rejected:
+                metrics = directory / 'metrics.json'
+                data = json.loads(metrics.read_text())
+                data['total_trades'] = 0
+                metrics.write_text(json.dumps(data))
+            return result
+        return original_execute(args, filtered)
+    monkeypatch.setattr(wrapper, 'execute', execute)
     outcome = _run(tmp_path, store, config, _Child(lambda data: 30 if b'stop_loss: 3' in data else 10), [])
     panel = build_candidate_status_report(store, campaign_id='c', candidate_id='d').stages[0]
     assert panel.gate_id == 'optimization' and panel.integrity_checked
-    assert panel.details['winner']['point_id'] and panel.details['dispatch_count'] == 6
+    assert panel.details['winner']['point_id'] and panel.details['dispatch_count'] == dispatches
+    assert panel.details['discarded_by_prefilter'] == discarded
+    assert panel.details['not_shortlisted'] == not_shortlisted
+    assert 'discarded' not in panel.details
     assert panel.details['base_config_id'] == config and panel.details['promoted_config_id'] == outcome['config_id']
 
 

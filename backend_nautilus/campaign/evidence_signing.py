@@ -58,6 +58,14 @@ def _read_key(path: Path) -> bytes:
         return stream.read()
 
 
+def load_key() -> tuple[str, bytes]:
+    stored = _read_key(_key_path())
+    key = _dpapi(stored, False) if os.name == 'nt' else stored
+    if len(key) != 32:
+        raise ValueError('invalid evidence key')
+    return hashlib.sha256(key).hexdigest()[:16], key
+
+
 def load_or_create_key() -> tuple[str, bytes]:
     path = _key_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,6 +83,7 @@ def load_or_create_key() -> tuple[str, bytes]:
             os.fsync(temp.fileno())
             try:
                 os.link(temp.name, path)
+                logging.getLogger(__name__).warning('Created evidence signing key %s', hashlib.sha256(key).hexdigest()[:16])
             except FileExistsError:
                 pass
         stored = _read_key(path)
@@ -125,7 +134,10 @@ def _verify_bytes(payload: bytes, signature: bytes, expected_key_id: str | None 
                 raise ValueError()
     except (ValueError, TypeError, UnicodeError):
         return False, 'malformed_signature'
-    key_id, key = load_or_create_key()
+    try:
+        key_id, key = load_key()
+    except FileNotFoundError:
+        return False, 'key_missing'
     if (expected_key_id is not None and not hmac.compare_digest(sig['key_id'], expected_key_id)) or not hmac.compare_digest(sig['key_id'], key_id):
         return False, 'key_mismatch'
     if not hmac.compare_digest(sig['payload_sha256'], hashlib.sha256(payload).hexdigest()):

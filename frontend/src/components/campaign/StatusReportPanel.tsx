@@ -198,7 +198,7 @@ function SensitivitySummary({ stage }: { stage: StagePanel }) {
           <td>{number(point.trades, 0)}</td><td>{number(point.pnl)}</td><td>{point.robust == null ? 'no disponible' : point.robust ? 'sí' : 'no'}</td>
         </tr>)}</tbody>
       </table></div>
-    </> : <div>OAT: no declarado en los parámetros aprobados</div>}
+    </> : <div>{!stage.present ? 'OAT: pendiente (la sensibilidad todavía no corrió)' : stage.verdict === 'PASS' || stage.verdict === 'FAIL' ? 'OAT: no declarado en los parámetros aprobados' : 'OAT: no verificable (la etapa no terminó)'}</div>}
     <div>Diagnósticos de solo lectura; no constituyen aprobación.</div>
   </div>
 }
@@ -211,7 +211,7 @@ function OptimizationSummary({ stage }: { stage: StagePanel }) {
   return <div style={{ color: TEXT_SECONDARY, fontSize: 11, lineHeight: 1.6 }}>
     <div>Veredicto: {String(d.verdict ?? 'no disponible')} · Ganador: {winner?.point_id ?? 'ninguno'} · Objetivo: {number(winner?.objective, 2)}</div>
     <div>Lista corta: {Array.isArray(d.shortlist) ? d.shortlist.join(', ') : 'no disponible'}</div>
-    <div>Descartados por Cribado: {number(d.discarded)} · Ejecuciones: {number(d.dispatch_count)}</div>
+    <div>Descartados por Cribado: {number(d.discarded_by_prefilter)} · Fuera de la lista corta: {number(d.not_shortlisted)} · Ejecuciones: {number(d.dispatch_count)}</div>
     <div>Configuración: {String(d.base_config_id ?? 'no disponible')} → {String(d.promoted_config_id ?? 'no disponible')}</div>
   </div>
 }

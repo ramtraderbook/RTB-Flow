@@ -2525,6 +2525,7 @@ def _handle_mainnet_reconciliation(
                 "strategy": getattr(args, "strategy", None),
                 "symbol": "BTCUSDT-PERP",
                 "mode": "mainnet",
+                "evidence_signing": {"enabled": False, "key_id": None, "last_error": None},
                 "reason": str(exc),
                 "position": paper_state.get("position"),
                 "persisted_position": paper_state.get("position"),
@@ -2739,7 +2740,7 @@ def _handle_testnet_reconciliation(
                 "session_id": getattr(args, "session_id", None),
             })
             os.makedirs(os.path.dirname(snapshot_file), exist_ok=True)
-            _atomic_write_json(snapshot_file, diagnostic, indent=None)
+            _write_signed_session_snapshot(snapshot_file, diagnostic, log, _init_snapshot_signing(args, log))
         except Exception as snap_exc:
             log.warning(
                 "Could not persist reconciliation-refused diagnostic snapshot: %s",
@@ -2767,19 +2768,31 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
         logging.getLogger(__name__).warning("Could not save state to %s: %s", state_file, exc)
 
 
+class _SnapshotSigningState(tuple):
+    """Cached key and sticky signing errors for one publisher session."""
+    def __new__(cls, key, error=None):
+        state = super().__new__(cls, key or (None, None))
+        state.last_error = error
+        state.logged_errors = set()
+        return state
+
+
 def _init_snapshot_signing(args, log):
     if getattr(args, 'mainnet_exec', False):
         return None
     try:
         from backend_nautilus.campaign.evidence_signing import load_or_create_key
-        return load_or_create_key()
+        return _SnapshotSigningState(load_or_create_key())
     except Exception as exc:
         log.error('Could not initialize session snapshot signing: %s', exc)
-        return None
+        state = _SnapshotSigningState(None, str(exc))
+        state.logged_errors.add((type(exc), str(exc)))
+        return state
 
 
 _snapshot_locks_guard = threading.Lock()
 _snapshot_locks: dict[str, threading.Lock] = {}
+_snapshot_legacy_states = {}
 
 
 def _write_signed_session_snapshot(path, snapshot, log, signing_key):
@@ -2788,14 +2801,26 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
     with _snapshot_locks_guard:
         lock = _snapshot_locks.setdefault(identity, threading.Lock())
     with lock:
+        state = signing_key
+        if state is not None and not isinstance(state, _SnapshotSigningState):
+            state = _snapshot_legacy_states.setdefault(identity, _SnapshotSigningState(state))
+        snapshot['evidence_signing'] = {
+            'enabled': state is not None,
+            'key_id': state[0] if state is not None else None,
+            'last_error': state.last_error if state is not None else None,
+        }
         payload = _atomic_write_json(path, snapshot, indent=None)
-        if signing_key is None:
+        if state is None or state[0] is None:
             return
         try:
             from backend_nautilus.campaign.evidence_signing import sign_bytes
-            sign_bytes(path, payload, signing_key)
+            sign_bytes(path, payload, state)
         except Exception as exc:
-            log.error("Could not sign session snapshot %s: %s", path, exc)
+            state.last_error = str(exc)
+            error = (type(exc), str(exc))
+            if error not in state.logged_errors:
+                state.logged_errors.add(error)
+                log.error("Could not sign session snapshot %s: %s", path, exc)
 
 
 # ── Publisher thread (live snapshot for FastAPI/frontend) ─────────────────────

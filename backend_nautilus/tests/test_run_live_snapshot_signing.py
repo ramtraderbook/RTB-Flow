@@ -1,3 +1,4 @@
+import json
 import logging
 import threading
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ def test_final_snapshot_signed(tmp_path, monkeypatch):
             return {'trade_history': []}
     _PublisherThread.write_final_snapshot(Fake())
     assert verify_snapshot(tmp_path / 'snapshot.json') == (True, None)
+    block = json.loads((tmp_path / 'snapshot.json').read_text())['evidence_signing']
+    assert block == {'enabled': True, 'key_id': Fake._signing_key[0], 'last_error': None}
 
 
 def test_signing_error_does_not_interrupt_final_snapshot(tmp_path, monkeypatch, caplog):
@@ -32,6 +35,8 @@ def test_signing_error_does_not_interrupt_final_snapshot(tmp_path, monkeypatch, 
     _PublisherThread.write_final_snapshot(Fake())
     assert (tmp_path / 'snapshot.json').is_file()
     assert 'sign failed' in caplog.text
+    assert json.loads((tmp_path / 'snapshot.json').read_text())['evidence_signing'] == {
+        'enabled': True, 'key_id': None, 'last_error': 'sign failed'}
 
 
 def test_mainnet_does_not_load_key(monkeypatch):
@@ -74,6 +79,8 @@ def test_snapshot_fsync_on_mainnet_and_shutdown(tmp_path, monkeypatch):
     log = logging.getLogger('test')
     live._write_signed_session_snapshot(str(tmp_path / 'mainnet.json'), {}, log, None)
     assert len(syncs) == 1
+    assert json.loads((tmp_path / 'mainnet.json').read_text())['evidence_signing'] == {
+        'enabled': False, 'key_id': None, 'last_error': None}
     class Fake:
         _SNAPSHOT_FILE = str(tmp_path / 'snapshot.json')
         _log = log
@@ -82,6 +89,26 @@ def test_snapshot_fsync_on_mainnet_and_shutdown(tmp_path, monkeypatch):
             return {'trade_history': []}
     live._PublisherThread.write_final_snapshot(Fake())
     assert len(syncs) == 2  # snapshot fsync only, not the sidecar
+
+
+def test_signing_failure_is_reported_in_next_signed_snapshot(tmp_path, monkeypatch, caplog):
+    from scripts import run_live_nautilus as live
+    from backend_nautilus.campaign import evidence_signing
+    monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(tmp_path / 'key'))
+    key = live._init_snapshot_signing(SimpleNamespace(mainnet_exec=False), logging.getLogger('test'))
+    original = evidence_signing.sign_bytes
+    def fail(*args):
+        raise OSError('sidecar failed')
+    monkeypatch.setattr(evidence_signing, 'sign_bytes', fail)
+    path = tmp_path / 'snapshot.json'
+    for _ in range(2):
+        live._write_signed_session_snapshot(str(path), {}, logging.getLogger('test'), key)
+    assert caplog.text.count('sidecar failed') == 1
+    monkeypatch.setattr(evidence_signing, 'sign_bytes', original)
+    live._write_signed_session_snapshot(str(path), {}, logging.getLogger('test'), key)
+    assert evidence_signing.verify_snapshot(path) == (True, None)
+    assert json.loads(path.read_text())['evidence_signing'] == {
+        'enabled': True, 'key_id': key[0], 'last_error': 'sidecar failed'}
 
 
 def test_concurrent_writers_publish_matching_pair(tmp_path, monkeypatch):

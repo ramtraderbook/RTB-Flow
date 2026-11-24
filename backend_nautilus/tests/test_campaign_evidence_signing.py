@@ -28,6 +28,24 @@ def test_roundtrip_and_tampering(snapshot, monkeypatch, tmp_path):
     assert verify_snapshot(snapshot) == (False, 'payload_hash_mismatch')
 
 
+def test_missing_key_verification_does_not_create(snapshot, monkeypatch, tmp_path):
+    from backend_nautilus.campaign.evidence_signing import sign_snapshot, verify_snapshot
+    sign_snapshot(snapshot)
+    missing = tmp_path / 'absent' / 'key'
+    monkeypatch.setenv('RTB_EVIDENCE_KEY_PATH', str(missing))
+    assert verify_snapshot(snapshot) == (False, 'key_missing')
+    assert not missing.parent.exists()
+
+
+def test_creation_logs_key_id(snapshot, caplog):
+    from backend_nautilus.campaign.evidence_signing import load_or_create_key
+    key_id, _ = load_or_create_key()
+    assert any(record.levelname == 'WARNING' and key_id in record.message for record in caplog.records)
+    caplog.clear()
+    load_or_create_key()
+    assert not any(key_id in record.message for record in caplog.records)
+
+
 def test_key_roundtrip(snapshot):
     from backend_nautilus.campaign.evidence_signing import load_or_create_key
     first = load_or_create_key()

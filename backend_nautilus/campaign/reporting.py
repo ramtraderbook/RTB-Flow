@@ -1019,7 +1019,8 @@ def build_candidate_status_report(
                         if get_config_candidate_link(store, promoted, candidate_id) is None:
                             raise ValueError('candidate is not linked to the optimization winner')
                 details = {'verdict': verdict.value, 'shortlist': summary['shortlist'], 'winner': summary['winner'],
-                           'discarded': sum(not p['cribado']['kept'] for p in artifact['points']),
+                           'discarded_by_prefilter': sum(p['cribado']['kept'] is False for p in artifact['points']),
+                           'not_shortlisted': sum(p['cribado']['kept'] is True and p['point_id'] not in summary['shortlist'] for p in artifact['points']),
                            'dispatch_count': len(dispatches), 'base_config_id': details['base_config_id'], 'promoted_config_id': promoted}
                 integrity_checked = True
             except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:

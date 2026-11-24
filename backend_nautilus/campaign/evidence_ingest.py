@@ -361,8 +361,10 @@ class EvidenceIngestStore:
         path = _safe_path(path)
         rows = [row for row in self.records(campaign_id, candidate_id, kind)
                 if row.get('superseded_by') is None and _safe_path(row['snapshot_copy_path']) == path]
-        if len(rows) != 1 or not rows[0].get('signing_key_id'):
+        if len(rows) != 1:
             raise EvidenceRejected('stored signature binding unavailable')
+        if not rows[0].get('signing_key_id'):
+            raise EvidenceRejected('unsigned_legacy' if kind == 'testnet' else 'stored signature binding unavailable')
         raw = _read_file(path)
         digest = _digest(raw)
         if digest != rows[0]['snapshot_sha256'] or (expected_sha256 is not None and digest != expected_sha256):
@@ -397,21 +399,22 @@ class EvidenceIngestStore:
 
     def testnet_evidence_file(self, campaign_id, candidate_id, evidence_root):
         root = _safe_path(evidence_root)
-        refs = []
+        refs, excluded = [], []
         for row in self.records(campaign_id, candidate_id, 'testnet'):
+            if not row.get('signing_key_id'):
+                excluded.append({'evidence_id': row['evidence_id'], 'session_id': row['session_id'], 'reason': 'unsigned_legacy'})
+                continue
             path = _safe_path(row['snapshot_copy_path'])
             try:
                 relative = path.relative_to(root)
                 raw, snapshot = _json_file(path, dict)
             except ValueError as exc:
                 raise EvidenceRejected('snapshot outside evidence root') from exc
-            if not row.get('signing_key_id'):
-                raise EvidenceRejected('stored signature binding unavailable')
             _verified_signature(path, raw, row['signing_key_id'])
             if _digest(raw) != row['snapshot_sha256'] or snapshot.get('session_id') != row['session_id'] or snapshot.get('campaign_id') != campaign_id or snapshot.get('candidate_id') != candidate_id:
                 raise EvidenceRejected('stored snapshot mismatch')
             refs.append({'campaign_id': campaign_id, 'candidate_id': candidate_id,
                          'strategy': snapshot.get('strategy'), 'strategy_yaml_sha256': snapshot.get('strategy_yaml_sha256'),
                          'session_id': row['session_id'], 'snapshot_path': relative.as_posix(), 'snapshot_sha256': row['snapshot_sha256']})
-        raw = json.dumps({'sessions': refs}, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        raw = json.dumps({'sessions': refs, 'excluded': excluded}, sort_keys=True, separators=(',', ':')).encode('utf-8')
         return str(_publish(root, _digest(raw), 'testnet_evidence.json', raw)), str(root)
