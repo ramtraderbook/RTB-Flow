@@ -13,7 +13,7 @@ if str(ROOT) not in sys.path:
 from backend_nautilus.analysis.optimization_grid import build_grid_plan
 from backend_nautilus.campaign.oat_policy import replay_identity
 from backend_nautilus.campaign.optimization_policy import (
-    _number, _trades_pnl, objective, prefilter, select_winner, shortlist,
+    SHORTLIST_POLICY, _number, _trades_pnl, objective, prefilter, select_winner, shortlist,
     validate_declaration, verdict,
 )
 from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -126,7 +126,7 @@ def execute(args, runner=None):
             return 1
         if winner is not None:
             (out / 'winner.yaml').write_bytes(files[winner['point_id']])
-        artifact = {'status': 'complete', 'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': _digest(source), 'replay_identity': identity, 'thresholds': config, 'points': points, 'shortlist': chosen, 'winner': winner, 'verdict': result.value}
+        artifact = {'status': 'complete', 'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': _digest(source), 'replay_identity': identity, 'thresholds': config, 'points': points, 'shortlist': chosen, 'shortlist_policy': SHORTLIST_POLICY, 'winner': winner, 'verdict': result.value}
         artifact_path.write_text(json.dumps(artifact, sort_keys=True, allow_nan=False), encoding='utf-8')
         return 0
     except (OSError, ValueError, TypeError, KeyError, OverflowError):

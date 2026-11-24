@@ -42,7 +42,7 @@ def test_selection_and_verdict():
     assert verdict(points[:2], {'p0000': replay(), 'p0001': replay()}, 10) == Verdict.PASS
     assert verdict(points[:2], {'p0000': replay(-1), 'p0001': replay(0)}, 10) == Verdict.FAIL
     assert verdict(points[:2], {'p0000': replay(-1)}, 10) == Verdict.INCONCLUSIVE
-    assert verdict(points[:2], {'p0000': replay(-1), 'p0001': replay(-1, trades=9)}, 10) == Verdict.INCONCLUSIVE
+    assert verdict(points[:2], {'p0000': replay(-1), 'p0001': replay(-1, trades=9)}, 10) == Verdict.FAIL  # fully measured: losing or too little activity (JD-B-203 follow-up)
     assert verdict(points[:2], {'p0000': replay(-1), 'p0001': dict(replay(-1), result_class='INVALID')}, 10) == Verdict.INCONCLUSIVE
     assert not prefilter({'total_trades': True, 'total_pnl_haircut': 1}, 10)
     assert objective(replay(pnl=float('nan')), 10) is None
@@ -105,3 +105,24 @@ def test_artifact_rederivation_and_tampering(tmp_path):
     artifact['points'][0]['cribado']['kept'] = True
     (tmp_path / 'p0000' / 'cribado' / 'metrics.json').write_text('{}')
     assert check()[0] == Verdict.INCONCLUSIVE
+
+
+def test_legacy_artifact_without_policy_uses_grid_order_rule():
+    from backend_nautilus.campaign.optimization_policy import shortlist_grid_order_v1, SHORTLIST_POLICY
+    points = [{'point_id': f'p000{i}'} for i in range(3)]
+    assert shortlist_grid_order_v1(points, {'p0001', 'p0002'}, 2) == ['p0001', 'p0002']
+    assert SHORTLIST_POLICY == 'cribado-rank-v2'
+
+
+def test_fully_measured_low_activity_base_and_losing_neighbours_fail():
+    points = [{'point_id': 'p0000'}, {'point_id': 'p0001'}]
+    assert verdict(points, {'p0000': replay(5, trades=3), 'p0001': replay(-1)}, 10) == Verdict.FAIL
+    assert verdict(points, {'p0000': replay(5, trades=3)}, 10) == Verdict.INCONCLUSIVE
+
+
+def test_shortlist_k_must_allow_a_neighbour():
+    import pytest
+    with pytest.raises(ValueError):
+        validate_declaration({'parameters': {'a': {'step': 1, 'n_steps': 1}}, 'shortlist_k': 1}, for_approval=True)
+    # Recorded evidence approved with k=1 stays verifiable (JD-A-201 round 2).
+    assert validate_declaration({'parameters': {'a': {'step': 1, 'n_steps': 1}}, 'shortlist_k': 1})['shortlist_k'] == 1

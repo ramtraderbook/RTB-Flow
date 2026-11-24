@@ -458,7 +458,7 @@ def _canonicalize_params_json(params_json: str) -> str:
     if "optimization" in parsed:
         from backend_nautilus.campaign.optimization_policy import validate_declaration
         try:
-            declaration = validate_declaration(parsed['optimization'])
+            declaration = validate_declaration(parsed['optimization'], for_approval=True)
             if any(name.split('.')[0] == 'parameters' for name in declaration['parameters']):
                 raise ValueError('optimization cannot change top-level parameters')
         except (ValueError, TypeError) as exc:

@@ -17,7 +17,10 @@ def _number(value):
         return False
 
 
-def validate_declaration(declaration):
+def validate_declaration(declaration, *, for_approval=False):
+    """`for_approval` applies rules for NEW approvals only (shortlist_k >= 2 so a
+    neighbour can be replayed); verification of recorded evidence accepts every
+    declaration that was valid when it was approved (JD-A-201 round 2)."""
     if not isinstance(declaration, dict) or set(declaration) - {'parameters', 'max_points', 'shortlist_k', 'min_trades'}:
         raise ValueError('invalid optimization declaration')
     parameters = declaration.get('parameters')
@@ -34,7 +37,7 @@ def validate_declaration(declaration):
     maximum = declaration.get('max_points', 100)
     k = declaration.get('shortlist_k', 3)
     minimum = declaration.get('min_trades', 10)
-    if type(maximum) is not int or not 1 <= maximum <= 2000 or type(k) is not int or not 1 <= k <= 3 or type(minimum) is not int or minimum < 0:
+    if type(maximum) is not int or not 1 <= maximum <= 2000 or type(k) is not int or not (2 if for_approval else 1) <= k <= 3 or type(minimum) is not int or minimum < 0:
         raise ValueError('invalid optimization thresholds')
     return {'parameters': parameters, 'max_points': maximum, 'shortlist_k': k, 'min_trades': minimum}
 
@@ -52,6 +55,15 @@ def _trades_pnl(metrics, *, cribado=False):
 def prefilter(cribado_metrics, min_trades):
     values = _trades_pnl(cribado_metrics, cribado=True)
     return bool(values is not None and values[0] >= min_trades and values[1] > 0)
+
+
+SHORTLIST_POLICY = 'cribado-rank-v2'
+
+
+def shortlist_grid_order_v1(plan_points, kept_ids, k):
+    """Legacy rule (artifacts without `shortlist_policy`): first k survivors in grid order."""
+    chosen = [point['point_id'] for point in plan_points if point['point_id'] in kept_ids][:k]
+    return chosen or ['p0000']
 
 
 def shortlist(plan_points, kept_pnl, k):
@@ -100,7 +112,10 @@ def select_winner(plan_points, metrics_by_id, min_trades=10):
 def verdict(shortlisted_points, metrics_by_id, min_trades=10):
     if select_winner(shortlisted_points, metrics_by_id, min_trades) is not None:
         return Verdict.PASS
-    if shortlisted_points and all(_validated(metrics_by_id.get(p['point_id'])) and (values := _trades_pnl(metrics_by_id.get(p['point_id']))) is not None and values[0] >= min_trades and values[1] <= 0 for p in shortlisted_points):
+    # Deterministic, fully measured non-results are a FAIL: every shortlisted Replay is
+    # VALIDATED and none is selectable (losing, or too little activity). Only missing or
+    # unvalidated evidence is INCONCLUSIVE (JD-B-203 follow-up).
+    if shortlisted_points and all(_validated(metrics_by_id.get(p['point_id'])) and (values := _trades_pnl(metrics_by_id.get(p['point_id']))) is not None and (values[0] < min_trades or values[1] <= 0) for p in shortlisted_points):
         return Verdict.FAIL
     return Verdict.INCONCLUSIVE
 
@@ -162,7 +177,15 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
                 raise ValueError('cribado evaluation mismatch')
             if keep:
                 kept[point['point_id']] = values[1]
-        chosen = shortlist(plan['points'], kept, config['shortlist_k'])
+        # JD-A-201: artifacts carry the shortlist policy that produced them; legacy
+        # artifacts (no field) are re-derived with the rule they were written under.
+        policy = artifact.get('shortlist_policy')
+        if policy == SHORTLIST_POLICY:
+            chosen = shortlist(plan['points'], kept, config['shortlist_k'])
+        elif policy is None:
+            chosen = shortlist_grid_order_v1(plan['points'], set(kept), config['shortlist_k'])
+        else:
+            raise ValueError('unknown shortlist policy')
         if artifact.get('shortlist') != chosen:
             raise ValueError('shortlist mismatch')
         results = {}
