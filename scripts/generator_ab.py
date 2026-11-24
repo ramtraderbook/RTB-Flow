@@ -481,7 +481,7 @@ def _exp3_summary(plan, done):
     experiment = plan[0]['experiment']
     arms = {}
     keys = ('candidates', 'diversity', 'valid_final', 'exit_bounds', 'cost_usd', 'usd_per_valid', 'usd_per_candidate')
-    for arm in MODEL_ARMS[experiment]:
+    for arm in dict.fromkeys(item['arm'] for item in plan):
         rows = [done.get(_key(item)) for item in plan if item['arm'] == arm]
         def values(key):
             return [r['metrics'].get(key) if r and not r.get('provider_failure') else UNKNOWN for r in rows]

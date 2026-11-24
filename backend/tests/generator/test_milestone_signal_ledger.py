@@ -59,7 +59,7 @@ def test_receipt_count_must_match_the_signal_count():
     assert "signal_ledger" not in _evidence(_metrics(entry_signal_count=4, entry_signal_observations=_receipt(3)))
 
 
-def test_recovery_closes_a_milestone_whose_shortlist_lacks_a_ledger(monkeypatch):
+def test_recovery_does_not_write_after_guard_has_released(monkeypatch):
     from backend.api import generator_routes
     from backend.generator import milestone_runtime
 
@@ -81,7 +81,7 @@ def test_recovery_closes_a_milestone_whose_shortlist_lacks_a_ledger(monkeypatch)
     monkeypatch.setattr(generator_routes, "_milestone_coordinator", types.SimpleNamespace())
     monkeypatch.setattr(milestone_runtime, "advance_owned_milestone", advance)
     recovered = asyncio.run(generator_routes.run_milestone_recovery_pass())
-    assert calls == [("stuck_run", "missing_signal_ledger")]
+    assert calls == []
     assert recovered == [{"run_id": "healthy_run"}]
 
 

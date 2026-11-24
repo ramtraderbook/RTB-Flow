@@ -74,6 +74,10 @@ class MissingSignalLedgerError(TypeError):
     """Persisted shortlist evidence can never pass the bounded preflight: not transient."""
 
 
+class TransientPriceEvidenceError(RuntimeError):
+    """Freshly built price evidence could not be reproduced; retry the same rank."""
+
+
 def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneCoordinator:
     def bounded_preflight(row: dict[str, Any], intent: Any) -> dict[str, Any]:
         import yaml
@@ -93,7 +97,7 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
         )
 
         ledger = (row.get("evidence") or {}).get("signal_ledger")
-        if not isinstance(ledger, dict):
+        if not isinstance(ledger, dict) or ledger.get("strategy_yaml_sha256") != row.get("yaml_sha256"):
             raise MissingSignalLedgerError("shortlisted candidate lacks a content-bound signal ledger")
         exclusive_is_end = intent.date_window.date_to + timedelta(days=1)
         proposed_window = select_bounded_fresh_window(
@@ -110,12 +114,17 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
             expected_yaml_sha256=row["yaml_sha256"],
             required_days=7,
         )
-        verify_price_evidence(
-            evidence,
-            raw_root,
-            expected_yaml_sha256=row["yaml_sha256"],
-            required_days=7,
-        )
+        try:
+            verify_price_evidence(
+                evidence,
+                raw_root,
+                expected_yaml_sha256=row["yaml_sha256"],
+                required_days=7,
+            )
+        except ValueError as exc:
+            # Evidence was just built with the same binding. A verification failure
+            # can reflect raw files changing between reads, not a bad candidate.
+            raise TransientPriceEvidenceError(str(exc)) from exc
         coverage_start = intent.date_window.date_from.__class__.fromisoformat(
             evidence["date_from"]
         )

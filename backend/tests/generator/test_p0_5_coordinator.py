@@ -101,6 +101,91 @@ async def prepared_storage(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_missing_ledger_advances_each_rank_under_recovery_guard(prepared_storage, monkeypatch):
+    from backend.generator import milestone_runtime
+    storage, _, root = prepared_storage
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    coordinator = milestone_runtime.build_productive_coordinator(storage, root)
+    state = await milestone_runtime.advance_owned_milestone(coordinator, storage, 'milestone_run', 'test')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 3
+    state = await milestone_runtime.advance_owned_milestone(coordinator, storage, 'milestone_run', 'test')
+    assert state['state'] == 'COMPLETED_NO_VALIDATED_CANDIDATE'
+    assert state['terminal_reason'] == 'shortlist_exhausted'
+    assert len(await storage.get_validation_attempts('milestone_run')) == 2
+
+
+@pytest.mark.asyncio
+async def test_changed_price_evidence_retries_without_burning_rank(prepared_storage, monkeypatch):
+    from backend.generator import fresh_window, milestone_runtime
+    from backend_nautilus.data import price_evidence
+
+    storage, _, root = prepared_storage
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    monkeypatch.setattr(fresh_window, 'select_bounded_fresh_window', lambda **_: {
+        'date_from': '2026-01-01', 'date_to': '2026-01-08',
+    })
+    monkeypatch.setattr(price_evidence, 'build_price_evidence', lambda *args, **kwargs: {})
+    def changed(*args, **kwargs):
+        raise ValueError('price evidence file hash mismatch')
+    monkeypatch.setattr(price_evidence, 'verify_price_evidence', changed)
+    coordinator = milestone_runtime.build_productive_coordinator(storage, root)
+    preflight = coordinator._bounded_preflight
+    def with_ledger(row, intent):
+        row['evidence']['signal_ledger'] = {'strategy_yaml_sha256': row['yaml_sha256']}
+        return preflight(row, intent)
+    coordinator._bounded_preflight = with_ledger
+    await coordinator.tick('milestone_run')
+    with pytest.raises(milestone_runtime.TransientPriceEvidenceError):
+        await coordinator.tick('milestone_run')
+    state = await storage.get_milestone('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 1
+    assert await storage.get_validation_attempts('milestone_run') == []
+
+
+@pytest.mark.asyncio
+async def test_preflight_io_failure_does_not_advance(prepared_storage):
+    storage, _, _ = prepared_storage
+    def fail(row, intent):
+        raise OSError('temporary IO error')
+    coordinator = MilestoneCoordinator(storage, launcher=None, verifier=None,
+        bounded_profile=True, bounded_preflight=fail)
+    await coordinator.tick('milestone_run')
+    with pytest.raises(OSError):
+        await coordinator.tick('milestone_run')
+    assert (await storage.get_milestone('milestone_run'))['next_rank'] == 1
+    assert await storage.get_validation_attempts('milestone_run') == []
+
+
+@pytest.mark.asyncio
+async def test_productive_preflight_rejects_mismatched_ledger(prepared_storage, monkeypatch):
+    from backend.generator import milestone_runtime
+    storage, _, root = prepared_storage
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    coordinator = milestone_runtime.build_productive_coordinator(storage, root)
+    await coordinator.tick('milestone_run')
+    rows = await storage.get_shortlist('milestone_run')
+    row = rows[0]
+    row['evidence']['signal_ledger'] = {'strategy_yaml_sha256': 'b' * 64, 'observations': []}
+    with pytest.raises(milestone_runtime.MissingSignalLedgerError):
+        coordinator._bounded_preflight(row, await storage.get_strategy_intent('milestone_run'))
+
+
+@pytest.mark.asyncio
+async def test_bounded_preflight_rejection_advances_one_rank(prepared_storage):
+    storage, _, _ = prepared_storage
+    def reject(row, intent):
+        raise ValueError('selected Fresh interval must contain exactly seven IS days')
+    coordinator = MilestoneCoordinator(storage, launcher=None, verifier=None,
+        bounded_profile=True, bounded_preflight=reject)
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+    attempts = await storage.get_validation_attempts('milestone_run')
+    assert attempts[0]['status'] == 'REJECTED'
+    assert attempts[0]['receipt']['reason'] == 'bounded_preflight_rejected'
+
+
+@pytest.mark.asyncio
 async def test_shortlist_is_durable_and_restart_does_not_duplicate_dispatch(prepared_storage):
     storage, _, tmp_path = prepared_storage
     launches: list[int] = []

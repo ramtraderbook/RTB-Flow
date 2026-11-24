@@ -73,6 +73,14 @@ def test_sol_reservation_covers_eight_design_repair_pairs():
     assert ab.arm_budget('openai_sol') >= 8 * 2 * (16000 * 2 + 7500 * 10) / 1_000_000
 
 
+@pytest.mark.parametrize('experiment', ['exp3', 'exp3b'])
+def test_single_arm_summary(experiment):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan(experiment, corpus)[:1]
+    result = ab.summary(plan, [])
+    assert list(result['arms']) == [plan[0]['arm']]
+
+
 def test_exp3_descriptive_summary():
     corpus, _ = ab.load_corpus(); plan = ab.make_plan('exp3', corpus)
     metrics = ab.compute_metrics(fixture('iterations_classic.json'))

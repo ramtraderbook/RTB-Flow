@@ -135,7 +135,15 @@ class MilestoneCoordinator:
             if self._bounded_profile:
                 if self._bounded_preflight is None:
                     raise RuntimeError("bounded Fresh preflight is unavailable")
-                bounded = await _resolve(self._bounded_preflight(row, intent))
+                try:
+                    bounded = await _resolve(self._bounded_preflight(row, intent))
+                except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                    await self._storage.reject_bounded_preflight(
+                        run_id, row, binding,
+                        {"accepted": False, "reason": "bounded_preflight_rejected",
+                         "error": type(exc).__name__, "message": str(exc)},
+                    )
+                    return (await self._storage.get_milestone(run_id)) or {}
                 window = bounded["sealed_window"]
                 binding.update({
                     "date_from": window["date_from"], "date_to": window["date_to"],

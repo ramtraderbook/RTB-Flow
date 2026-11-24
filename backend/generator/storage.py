@@ -2103,6 +2103,35 @@ class GeneratorStorage:
             result.append(self._decode_validation_attempt(columns, row))
         return result
 
+    async def reject_bounded_preflight(self, run_id: str, row: dict[str, Any], binding: dict[str, Any], receipt: dict[str, Any]) -> None:
+        """Atomically record a pre-dispatch rejection and advance the shortlist."""
+        import aiosqlite
+        from uuid import uuid4
+
+        now = datetime.now(timezone.utc).isoformat()
+        tx = await aiosqlite.connect(self._db._path)
+        try:
+            await tx.execute('BEGIN IMMEDIATE')
+            cursor = await tx.execute(
+                "UPDATE generator_milestones SET next_rank=?, state_version=state_version+1, updated_at=? "
+                "WHERE run_id=? AND state='SHORTLISTED' AND next_rank=?",
+                (int(row['rank']) + 1, now, run_id, int(row['rank'])),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError('bounded preflight milestone CAS failed')
+            await tx.execute(
+                "INSERT INTO fresh_validation_attempts (attempt_id,run_id,rank,attempt_no,strategy_id,status,expected_binding_json,receipt_json,created_at,completed_at) "
+                "VALUES (?,?,?,(SELECT COALESCE(MAX(attempt_no),0)+1 FROM fresh_validation_attempts WHERE run_id=? AND rank=?),?,'REJECTED',?,?,?,?)",
+                (f'attempt_{uuid4().hex}', run_id, row['rank'], run_id, row['rank'], row['strategy_id'],
+                 json.dumps(binding, sort_keys=True), json.dumps(receipt, sort_keys=True), now, now),
+            )
+            await tx.commit()
+        except BaseException:
+            await tx.rollback()
+            raise
+        finally:
+            await tx.close()
+
     async def reject_validation_attempt(
         self, attempt: dict[str, Any], receipt: dict[str, Any]
     ) -> None:
