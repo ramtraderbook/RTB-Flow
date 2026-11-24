@@ -281,6 +281,28 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         lock.unlink(missing_ok=True)
 
 
+def _timeout_charge(rows, arm, run_budget):
+    """Cap charge for a run whose only costless rows are provider errors (e.g. timeouts).
+
+    A timed-out call may or may not have been billed. The iterator stops a run once its known
+    cost reaches the reservation, so 2x the reservation is a conservative upper bound. Any other
+    missing or invalid cost keeps the fail-closed stop.
+    """
+    if not rows: return None
+    for row in rows:
+        cost = row.get('cost_usd')
+        known = isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
+        if not known and row.get('outcome') != 'fail_provider': return None
+    if arm in ALL_MODEL_ARMS: return 2 * arm_budget(arm)
+    return 2 * run_budget
+
+
+def _charged_cost(record):
+    cost = record['metrics'].get('cost_usd')
+    if isinstance(cost, (int, float)): return cost
+    return record.get('charged_cost_usd')
+
+
 def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd):
     path = out / 'results.jsonl'
     session_path = out / 'session.json'
@@ -295,7 +317,15 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
     if any(r.get('manifest_sha256') != digest for r in records): raise RuntimeError('Corpus manifest changed; refusing resume.')
     latest = {_key(r): r for r in records}
     done = {k: r for k, r in latest.items() if r.get('event') == 'done'}
-    costs = [r['metrics']['cost_usd'] for r in records if r.get('event') == 'done']
+    for k, r in list(latest.items()):
+        if r.get('event') == 'done' and _charged_cost(r) is None and r.get('run_id'):
+            # Journal written before charges existed: re-derive the charge from the run's rows.
+            charge = _timeout_charge(client.request('GET', f"/api/generator/llm/runs/{r['run_id']}/iterations"), r.get('arm'), run_budget)
+            if charge is not None:
+                r = {**r, 'charged_cost_usd': charge, 'reconciled_charge': True}
+                _append(path, r)
+                latest[k] = r
+    costs = [_charged_cost(r) for k, r in latest.items() if r.get('event') == 'done']
     if any(not isinstance(c, (int, float)) for c in costs): raise RuntimeError('Unknown historical cost; refusing another launch.')
     total = sum(costs)
     if any(r.get('provider_failure') for r in latest.values()):
@@ -395,14 +425,17 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             for name in ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share'): metrics[name] = UNKNOWN
         record = {**identity, 'event': 'done', 'run_id': run_id, 'status': status.get('status'), 'milestone_state': milestone.get('state'), 'manifest_sha256': digest, 'metrics': metrics, 'system_prompt_version': config.get('system_prompt_version', UNKNOWN), 'system_prompt_sha256': config.get('system_prompt_sha256', UNKNOWN)}
         if provider_failure: record['provider_failure'] = True
+        if not isinstance(metrics['cost_usd'], (int, float)) and _timeout_charge(rows, item['arm'], run_budget) is not None:
+            record['charged_cost_usd'] = _timeout_charge(rows, item['arm'], run_budget)
+            print(f"{item['brief_id']}/{item['arm']}: cost unknown (e.g. a provider timeout); charging {record['charged_cost_usd']:.2f} against the cap.", file=sys.stderr)
         _append(path, record)
         done[key] = record
         latest[key] = record  # the closed run must not block the next launch in this same pass
         if provider_failure:
             print('Provider failure; credits may be exhausted. No further runs will be launched.', file=sys.stderr)
             break
-        if not isinstance(metrics['cost_usd'], (int, float)): break
-        total += metrics['cost_usd']
+        if _charged_cost(record) is None: break
+        total += _charged_cost(record)
     return list(done.values())
 
 

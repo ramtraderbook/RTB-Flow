@@ -627,3 +627,62 @@ def test_preflight_and_cap_stops_say_why(tmp_path, capsys):
     assert 'preflight not ready' in capsys.readouterr().err
     ab.execute(plan, FakeAPI(), tmp_path / 'b', max_total_usd=.01, poll_seconds=0)
     assert 'spending cap' in capsys.readouterr().err
+
+
+def _timeout_rows():
+    rows = fixture('iterations_classic.json')
+    rows[0] = {**rows[0], 'cost_usd': None, 'outcome': 'fail_provider'}
+    return rows
+
+
+class TimeoutOnce(FakeAPI):
+    """First run has one costless provider-error row (a timeout); later runs are normal."""
+    def request(self, method, path, body=None):
+        if path.endswith('/iterations') and self.launches == 1: return _timeout_rows()
+        return super().request(method, path, body)
+
+
+def test_unknown_cost_run_is_charged_twice_its_reservation_and_does_not_block(tmp_path, capsys):
+    # Live exp3b 2026-11-24: a GLM run hit a provider timeout, so one iteration has no cost and the
+    # run's cost_usd is 'unknown'. Fail-safe: charge 2x the run reservation and keep going.
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    client = TimeoutOnce()
+    records = ab.execute(plan, client, tmp_path, max_total_usd=10, poll_seconds=0, reserve_margin_usd=0)
+    assert client.launches == 2 and len(records) == 2
+    first = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines() if '"done"' in x][0]
+    assert first['metrics']['cost_usd'] == 'unknown'
+    assert first['charged_cost_usd'] == pytest.approx(2 * ab.arm_budget(plan[0]['arm']))
+    assert 'charging' in capsys.readouterr().err
+    # Resume accepts the charged record instead of refusing.
+    ab.execute(plan, client, tmp_path, max_total_usd=10, poll_seconds=0, reserve_margin_usd=0)
+    assert client.launches == 2
+
+
+def test_unknown_cost_charge_counts_against_the_cap(tmp_path, capsys):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    client = TimeoutOnce()
+    # Reservation of arm 1 is 2.28: charged 4.56, so a 5.00 cap cannot fit arm 2 (1.14).
+    ab.execute(plan, client, tmp_path, max_total_usd=5, poll_seconds=0, reserve_margin_usd=0)
+    assert client.launches == 1
+    assert 'spending cap' in capsys.readouterr().err
+
+
+def test_legacy_unknown_cost_record_is_reconciled_from_its_rows(tmp_path):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    class AlwaysTimeoutRows(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/iterations'): return _timeout_rows()
+            return super().request(method, path, body)
+    client = AlwaysTimeoutRows()
+    item = plan[0]
+    (tmp_path / 'session.json').write_text(json.dumps({'nonce': 'n'}))
+    _, digest = ab.load_corpus()
+    legacy = {**{k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}, 'event': 'done', 'run_id': 'llm_acaffc755c6a', 'status': 'completed', 'manifest_sha256': digest, 'metrics': {'cost_usd': 'unknown'}}
+    (tmp_path / 'results.jsonl').write_text(json.dumps(legacy) + chr(10))
+    ab.execute(plan, client, tmp_path, max_total_usd=10, poll_seconds=0, reserve_margin_usd=0)
+    assert client.launches == 1
+    events = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines()]
+    assert events[1]['reconciled_charge'] is True and events[1]['charged_cost_usd'] == pytest.approx(2 * ab.arm_budget(item['arm']))
