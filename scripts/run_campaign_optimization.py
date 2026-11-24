@@ -138,6 +138,10 @@ def main():
     parser.add_argument('--out-dir', required=True)
     parser.add_argument('--capital', type=float, default=None)
     parser.add_argument('--leverage', type=int, default=None)
+    # JobManager appends these arguments to every spawned CLI. The evidence is
+    # written under --out-dir; its generic output path is deliberately unused.
+    parser.add_argument('--output', help=argparse.SUPPRESS)
+    parser.add_argument('--yes', action='store_true', help=argparse.SUPPRESS)
     return execute(parser.parse_args())
 
 

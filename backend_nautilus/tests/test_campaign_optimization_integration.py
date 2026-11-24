@@ -10,6 +10,18 @@ from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
 from backend_nautilus.campaign.store import CampaignStore
 
 
+def test_optimization_wrapper_accepts_job_manager_suffix(monkeypatch):
+    import sys
+    from scripts import run_campaign_optimization as wrapper
+    seen = []
+    monkeypatch.setattr(wrapper, 'execute', lambda args: seen.append(args) or 0)
+    monkeypatch.setattr(sys, 'argv', ['run_campaign_optimization.py', '--yaml', 'base.yaml',
+        '--opt-json', '{}', '--is-from', '2024-01-01', '--is-to', '2024-02-01',
+        '--out-dir', 'out', '--output', 'scratch.json', '--yes'])
+    assert wrapper.main() == 0
+    assert seen[0].out_dir == 'out'
+
+
 def test_promoted_candidate_accepts_only_audited_base_examples(tmp_path):
     db = str(tmp_path / 'campaign.db')
     base = b'name: example\nparameters: {}\nstop_loss: 1\n'
