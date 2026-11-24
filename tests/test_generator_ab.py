@@ -810,3 +810,12 @@ def test_resume_keeps_an_older_larger_charge(tmp_path):
     ab.execute(plan, HistoricalRows(), tmp_path, max_total_usd=3.5, reserve_margin_usd=0, poll_seconds=0)
     assert journal.read_bytes().startswith(before)
     assert '"reconciled_charge"' not in journal.read_text()
+
+
+def test_filter_plan_keeps_only_named_items():
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp2', corpus)
+    assert ab.filter_plan(plan, []) == plan
+    picked = ab.filter_plan(plan, ['S05:milestone'])
+    assert [(p['brief_id'], p['arm']) for p in picked] == [('S05', 'milestone')]
+    assert ab.filter_plan(plan, ['S05:nope']) == []

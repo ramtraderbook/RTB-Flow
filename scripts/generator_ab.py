@@ -57,6 +57,13 @@ def arm_budget(arm):
     return float((Decimal(16) * (16000 * inp + max_tokens * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
 
 
+def filter_plan(plan, only):
+    """Keep the plan items named BRIEF:ARM (all items when ``only`` is empty)."""
+    if not only: return plan
+    wanted = {tuple(item.split(':', 1)) for item in only}
+    return [p for p in plan if (p['brief_id'], p['arm']) in wanted]
+
+
 def load_corpus():
     data = json.loads(CORPUS.read_text(encoding='utf-8'))
     canonical = json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
@@ -523,11 +530,14 @@ def main():
     parser.add_argument('--reserve-margin-usd', type=float, default=.10, help='Reserve for last-iteration/repair overage (default: 0.10 USD)')
     parser.add_argument('--dry-plan', action='store_true')
     parser.add_argument('--retry-failed', action='store_true')
+    parser.add_argument('--only', action='append', default=[], metavar='BRIEF:ARM',
+                        help='Run only these plan items (repeatable), e.g. a re-run in a separate --out journal')
     args = parser.parse_args()
     if not (math.isfinite(args.max_total_usd) and math.isfinite(args.max_run_usd) and math.isfinite(args.reserve_margin_usd) and args.max_total_usd > 0 and args.max_run_usd > 0 and args.reserve_margin_usd >= 0):
         parser.error('Budgets must be finite and positive')
     corpus, digest = load_corpus()
-    plan = make_plan(args.experiment, corpus)
+    plan = filter_plan(make_plan(args.experiment, corpus), args.only)
+    if not plan: parser.error('--only matches no plan item')
     if args.dry_plan:
         budgets = {arm: arm_budget(arm) for arm in MODEL_ARMS[args.experiment]} if args.experiment in MODEL_ARMS else {arm: args.max_run_usd for arm in dict.fromkeys(p['arm'] for p in plan)}
         print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'arms': list(budgets), 'per_arm_budget_usd': budgets, 'total_reserved_estimate_usd': round(sum(budgets[p['arm']] + args.reserve_margin_usd for p in plan), 2), 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
