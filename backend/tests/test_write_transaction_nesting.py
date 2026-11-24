@@ -1,5 +1,6 @@
 """T5 (S4): nested units, child tasks, shared lock per connection, Data-style load."""
 import asyncio
+import sqlite3
 import time
 
 import aiosqlite
@@ -84,11 +85,45 @@ async def test_a_failed_nested_write_rolls_back_only_itself(env):
 
 
 @pytest.mark.asyncio
-async def test_child_task_joins_the_open_unit_instead_of_deadlocking(env):
+async def test_sqlite_transaction_rollback_aborts_outer_unit(env):
+    path, db, _storage = env
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            with pytest.raises(sqlite3.IntegrityError):
+                async with db.write_transaction() as nested:
+                    await nested.execute("INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)")
+            await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 3)")
+    assert await _count(path) == 0
+    assert db._conn.in_transaction is False
+
+
+@pytest.mark.asyncio
+async def test_aborted_unit_rejects_later_nested_entry(env):
+    path, db, _storage = env
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            with pytest.raises(sqlite3.IntegrityError):
+                async with db.write_transaction() as nested:
+                    await nested.execute("INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)")
+            with pytest.raises(RuntimeError, match="write unit aborted"):
+                async with db.write_transaction():
+                    pytest.fail("aborted unit accepted a nested write")
+    assert await _count(path) == 0
+
+
+@pytest.mark.asyncio
+async def test_child_write_is_rejected_without_affecting_parent(env):
     path, db, _storage = env
     async with db.write_transaction():
-        await asyncio.wait_for(asyncio.create_task(db.insert_metrics("5m", _metric(4))), timeout=2)
-    assert await _count(path, 4) == 1
+        await db.insert_metrics("5m", _metric(1))
+        with pytest.raises(RuntimeError, match="write from a child task"):
+            await asyncio.wait_for(asyncio.create_task(db.insert_metrics("5m", _metric(4))), timeout=2)
+        await db.insert_metrics("5m", _metric(3))
+    assert await _count(path, 1) == 1
+    assert await _count(path, 3) == 1
+    assert await _count(path, 4) == 0
 
 
 @pytest.mark.asyncio

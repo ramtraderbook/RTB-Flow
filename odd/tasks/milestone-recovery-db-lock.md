@@ -22,6 +22,20 @@ Fix the Lab defect where milestone recovery failed with `database is locked` eve
 
 ## Log
 
+- L14 (Judgment Day on bc001df9): 4 CRITICAL rows frozen.
+  - JD-A-001 = JD-B-001: the explicit deferred BEGIN let a read pin a stale WAL snapshot, so a write failed at once with 'database is locked' when another connection had committed. This is the mechanism first suspected for the incident, now reproduced.
+  - JD-A-002 / JD-A-003: a child task joining a unit corrupted or escaped the parent's transaction.
+  - Round 1: `BEGIN IMMEDIATE`; a write from a non-owner task while the unit is active fails fast with a clear RuntimeError (the child-joins contract from L11 is dropped); `unit.active` flips before COMMIT. Both judges verified all 4; judge A first mislabeled the pre-existing reader-first case.
+  - Judge A then found a round-1 regression: a nested statement that makes SQLite roll back the whole transaction (INSERT OR ROLLBACK, SQLITE_FULL) was swallowed as 'no such savepoint', and a parent that kept writing committed partial work.
+  - Round 2: such a unit is marked aborted, later nested entries fail, and the outer exit rolls back and raises 'write unit aborted'. Judge B verified.
+  - JUDGMENT: ESCALATED. Two round-2 survivors, unreachable in production today (no INSERT OR ROLLBACK and no CTE-prefixed writes in backend/, checked by rg and AST): (a) judge A: after an abort, a `WITH ... INSERT` autocommits, because Python's legacy transaction mode opens no implicit transaction for CTE-prefixed statements; (b) judge B: a nested body that swallows the OR ROLLBACK error and exits normally gets 'no such savepoint' on RELEASE without marking the unit aborted.
+  - Pre-existing, unchanged: a reader statement queued first on the same connection makes the next write fail at once (identical on HEAD~1).
+  - Informational warnings: a nested multi-connection unit hides the outer one (deadlock with A->B->A); guard bypass via SQL in variables; `update_run_stats(commit=False)` is a no-op.
+
+- L13 (T5, Judgment Day round 2, JD-A-002): if SQLite rolls back the whole transaction during a nested failure, mark the outer unit aborted, reject subsequent nested entries, and roll back rather than commit at outer exit. Regression covers `INSERT OR ROLLBACK` followed by a caught error and another direct write; no rows may persist.
+
+- L12 (T5, Judgment Day round 1): use BEGIN IMMEDIATE to wait for foreign writers before reads; reject child writes during an active parent unit, retaining same-task savepoints and serializing late children.
+
 - L11 (T5, inline): `Database.write_transaction` rewritten.
   - One lock per aiosqlite connection (`conn._rtb_write_state`), shared by every Database wrapper of that connection.
   - The outer unit opens with an explicit `BEGIN` and ends with `COMMIT`; on any failure it queues a shielded ROLLBACK.

@@ -17,13 +17,12 @@ def test_database_method_serializes_and_rolls_back_failure(tmp_path):
         try:
             async with db.write_transaction() as conn:
                 await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 1)")
-                # S4: a child task created inside an open unit joins it (no deadlock) and
-                # commits with it; before S4 it waited for the parent's unit to end.
                 task = asyncio.create_task(db.insert_metrics('5m', {'timestamp': 2}))
-                await asyncio.wait_for(task, timeout=2)
+                with pytest.raises(RuntimeError, match='write from a child task'):
+                    await asyncio.wait_for(task, timeout=2)
             async with aiosqlite.connect(path) as other:
                 async with other.execute('SELECT timestamp FROM metrics_history ORDER BY timestamp') as cur:
-                    assert await cur.fetchall() == [(1,), (2,)]
+                    assert await cur.fetchall() == [(1,)]
             with pytest.raises(sqlite3.IntegrityError):
                 await db.insert_aggressive_orders([
                     {'timestamp': 1, 'price': 1, 'quantity': 1, 'side': 'buy', 'category': 'a'},
@@ -33,6 +32,36 @@ def test_database_method_serializes_and_rolls_back_failure(tmp_path):
             async with aiosqlite.connect(path) as other:
                 async with other.execute('SELECT count(*) FROM aggressive_orders') as cur:
                     assert await cur.fetchone() == (0,)
+        finally:
+            await db.close()
+    asyncio.run(scenario())
+
+
+def test_read_then_write_waits_for_foreign_writer(tmp_path):
+    async def scenario():
+        path = str(tmp_path / 'contention.db')
+        db = Database(path)
+        await db.connect()
+        try:
+            async with aiosqlite.connect(path) as other:
+                await other.execute('BEGIN IMMEDIATE')
+                await other.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 1)")
+
+                async def write():
+                    async with db.write_transaction() as conn:
+                        async with conn.execute('SELECT count(*) FROM metrics_history') as cur:
+                            await cur.fetchone()
+                        await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 2)")
+
+                task = asyncio.create_task(write())
+                await asyncio.sleep(0.5)
+                try:
+                    assert not task.done()
+                finally:
+                    await other.commit()
+                await task
+                async with other.execute('SELECT timestamp FROM metrics_history ORDER BY timestamp') as cur:
+                    assert await cur.fetchall() == [(1,), (2,)]
         finally:
             await db.close()
     asyncio.run(scenario())

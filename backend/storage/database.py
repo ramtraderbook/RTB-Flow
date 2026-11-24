@@ -269,6 +269,7 @@ class _WriteState:
 
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
+        self.warned_adoption = False
 
 
 class _WriteUnit:
@@ -277,9 +278,8 @@ class _WriteUnit:
     def __init__(self, state: _WriteState) -> None:
         self.state = state
         self.active = True
+        self.aborted = False
         self.owner_task = asyncio.current_task()
-        self.nested_lock = asyncio.Lock()
-        self.nested_owner: asyncio.Task | None = None
 
 
 _WRITE_UNIT: contextvars.ContextVar = contextvars.ContextVar("rtb_write_unit", default=None)
@@ -292,25 +292,6 @@ def _write_state(conn) -> _WriteState:
         state = _WriteState()
         setattr(conn, "_rtb_write_state", state)
     return state
-
-
-@asynccontextmanager
-async def _nested_section(unit: _WriteUnit):
-    """Serializa savepoints de tareas distintas dentro de una misma unidad.
-
-    La tarea que abrió la unidad y la que ya tiene la sección anidan sin esperar
-    (pila LIFO de savepoints); otra tarea hija espera su turno dentro de la unidad.
-    """
-    task = asyncio.current_task()
-    if task is unit.owner_task or task is unit.nested_owner:
-        yield
-        return
-    async with unit.nested_lock:
-        previous, unit.nested_owner = unit.nested_owner, task
-        try:
-            yield
-        finally:
-            unit.nested_owner = previous
 
 
 async def _rollback_to(conn, name: str) -> None:
@@ -349,15 +330,25 @@ async def shared_write_transaction(conn):
     state = _write_state(conn)
     unit = _WRITE_UNIT.get()
     if unit is not None and unit.state is state and unit.active:
-        async with _nested_section(unit):
-            name = f"rtb_sp_{next(_SAVEPOINT_IDS)}"
-            await conn.execute(f"SAVEPOINT {name}")
+        if unit.aborted:
+            raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
+        if asyncio.current_task() is not unit.owner_task:
+            raise RuntimeError("write from a child task while its parent holds the write unit; await it outside the unit")
+        name = f"rtb_sp_{next(_SAVEPOINT_IDS)}"
+        await conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield conn
+        except BaseException:
+            if not conn.in_transaction:
+                unit.aborted = True
             try:
-                yield conn
-            except BaseException:
                 await _finish(lambda: _rollback_to(conn, name), closed_ok=True)
-                raise
-            await _finish(lambda: conn.execute(f"RELEASE {name}"))
+            except sqlite3.OperationalError as exc:
+                if "no such savepoint" not in str(exc).lower():
+                    raise
+                unit.aborted = True
+            raise
+        await _finish(lambda: conn.execute(f"RELEASE {name}"))
         return
     async with state.lock:
         unit = _WriteUnit(state)
@@ -365,10 +356,19 @@ async def shared_write_transaction(conn):
         try:
             try:
                 if not conn.in_transaction:
-                    await conn.execute("BEGIN")
-                yield conn
+                    await conn.execute("BEGIN IMMEDIATE")
+                elif not state.warned_adoption:
+                    logger.warning("Adopting an already open shared-connection write transaction")
+                    state.warned_adoption = True
+                try:
+                    yield conn
+                finally:
+                    unit.active = False
+                if unit.aborted:
+                    raise RuntimeError("write unit aborted: SQLite rolled back the transaction") from None
                 await _finish(conn.commit)
             except BaseException:
+                unit.active = False
                 # FIFO on the worker: even a cancelled queued statement runs
                 # before this rollback, regardless of in_transaction now.
                 await _finish(conn.rollback, closed_ok=True)
@@ -399,11 +399,10 @@ class Database:
 
         - Un candado por conexión: todos los Database que envuelven la misma conexión
           (p. ej. el worker del Generator) comparten turno.
-        - La unidad externa abre con BEGIN explícito y hace COMMIT al final; si falla o
+        - La unidad externa abre con BEGIN IMMEDIATE y hace COMMIT al final; si falla o
           se cancela, encola un ROLLBACK (FIFO detrás de cualquier sentencia en cola).
-        - Una escritura anidada (misma tarea o tarea hija mientras la unidad sigue
-          abierta) usa un SAVEPOINT: si falla, deshace solo lo suyo y nunca confirma la
-          unidad externa. Una tarea hija que sobrevive a su unidad espera su turno.
+        - Una escritura anidada en la misma tarea usa SAVEPOINT. Una tarea hija que
+          escribe mientras la unidad está abierta falla; después espera su turno.
         """
         if self._conn is None:
             raise RuntimeError("Database no conectada")
