@@ -1,6 +1,7 @@
 """Shared SQLite write transactions preserve independent coroutine work."""
 import asyncio
 import sqlite3
+import threading
 
 import aiosqlite
 import pytest
@@ -96,6 +97,109 @@ def test_serialization_and_nested_transactions(tmp_path):
                 assert await cur.fetchall() == [('a1',), ('a2',), ('b1',), ('b2',)]
         finally:
             await db.close()
+    asyncio.run(scenario())
+
+
+def test_cancelled_queued_insert_is_rolled_back(tmp_path):
+    async def scenario():
+        path = str(tmp_path / 'queued-cancel.db')
+        db = Database(path)
+        await db.connect()
+        started = threading.Event()
+        release = threading.Event()
+
+        def block_worker():
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError('worker was not released')
+            return 1
+
+        try:
+            await db._conn.create_function('block_worker', 0, block_worker)
+            blocker = asyncio.create_task(db._conn.execute('SELECT block_worker()'))
+            assert await asyncio.to_thread(started.wait, 5)
+            writer = asyncio.create_task(db.insert_metrics('5m', {'timestamp': 123}))
+            await asyncio.sleep(0)  # INSERT is queued behind the SELECT.
+            assert db._write_lock.locked()
+            writer.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await writer
+            await blocker
+            assert not db._write_lock.locked()
+            # Drain the worker even if the writer released its lock too early.
+            await db._conn.execute('SELECT 1')
+            assert not db._conn.in_transaction
+            async with aiosqlite.connect(path) as other:
+                await other.execute('BEGIN IMMEDIATE')
+                await other.rollback()
+            await db.insert_metrics('5m', {'timestamp': 456})
+            async with aiosqlite.connect(path) as other:
+                async with other.execute('SELECT timestamp FROM metrics_history') as cur:
+                    assert await cur.fetchall() == [(456,)]
+        finally:
+            release.set()
+            await db.close()
+    asyncio.run(scenario())
+
+
+def test_cancellation_with_queued_close_preserves_original(tmp_path):
+    async def scenario():
+        path = str(tmp_path / 'queued-close.db')
+        db = Database(path)
+        await db.connect()
+        started = threading.Event()
+        release = threading.Event()
+
+        def block_worker():
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError('worker was not released')
+            return 1
+
+        try:
+            await db._conn.create_function('block_worker', 0, block_worker)
+            blocker = asyncio.create_task(db._conn.execute('SELECT block_worker()'))
+            assert await asyncio.to_thread(started.wait, 5)
+            writer = asyncio.create_task(db.insert_metrics('5m', {'timestamp': 123}))
+            await asyncio.sleep(0)  # Queue INSERT.
+            assert db._write_lock.locked()
+            closer = asyncio.create_task(db.close())
+            await asyncio.sleep(0)  # Queue close after INSERT.
+            writer.cancel('original cancellation')
+            await asyncio.sleep(0)  # Begin rollback cleanup after close.
+            await asyncio.sleep(0)  # Queue rollback on the worker.
+            release.set()
+            with pytest.raises(asyncio.CancelledError, match='original cancellation'):
+                await writer
+            await closer
+            await blocker
+            assert not db._write_lock.locked()
+        finally:
+            release.set()
+            await db.close()
+    asyncio.run(scenario())
+
+
+def test_cancellation_during_closed_connection_preserves_original(tmp_path):
+    async def scenario():
+        db = Database(str(tmp_path / 'closed.db'))
+        await db.connect()
+        entered = asyncio.Event()
+
+        async def writer():
+            async with db.write_transaction():
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(writer())
+        await entered.wait()
+        await db.close()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not db._write_lock.locked()
     asyncio.run(scenario())
 
 

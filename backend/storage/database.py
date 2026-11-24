@@ -306,8 +306,16 @@ class Database:
                     yield conn
                     await finish(conn.commit)
                 except BaseException:
-                    if conn.in_transaction:
+                    try:
+                        # FIFO on the worker: even a cancelled queued INSERT runs
+                        # before this rollback, regardless of in_transaction now.
                         await finish(conn.rollback)
+                    except ValueError as exc:
+                        if str(exc) != "no active connection":
+                            raise
+                    except sqlite3.ProgrammingError as exc:
+                        if str(exc) != "Cannot operate on a closed database.":
+                            raise
                     raise
             finally:
                 self._write_owner.reset(token)
