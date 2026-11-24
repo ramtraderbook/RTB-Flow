@@ -4,6 +4,9 @@ from __future__ import annotations
 
 
 
+import asyncio
+import contextvars
+from contextlib import asynccontextmanager
 import json
 import sqlite3
 import time
@@ -266,6 +269,48 @@ class Database:
     def __init__(self, db_path: str = DB_PATH) -> None:
         self._path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock: asyncio.Lock | None = None
+        self._write_owner: contextvars.ContextVar = contextvars.ContextVar(
+            f"database_write_owner_{id(self)}", default=None
+        )
+
+    @asynccontextmanager
+    async def write_transaction(self):
+        """Serializa escrituras y garantiza que termine el commit o rollback."""
+        if self._conn is None:
+            raise RuntimeError("Database no conectada")
+        conn = self._conn
+        task = asyncio.current_task()
+        if self._write_owner.get() is task:
+            yield conn
+            return
+        if self._write_lock is None:
+            self._write_lock = asyncio.Lock()
+        async with self._write_lock:
+            token = self._write_owner.set(task)
+
+            async def finish(operation):
+                cleanup = asyncio.create_task(operation())
+                cancelled = False
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                cleanup.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+
+            try:
+                try:
+                    yield conn
+                    await finish(conn.commit)
+                except BaseException:
+                    if conn.in_transaction:
+                        await finish(conn.rollback)
+                    raise
+            finally:
+                self._write_owner.reset(token)
 
     async def connect(self) -> None:
         """Abre la conexión y crea las tablas si no existen."""
@@ -338,6 +383,7 @@ class Database:
     async def _create_tables(self) -> None:
         """Crea tablas e índices si no existen."""
         assert self._conn is not None
+        # Startup schema reconciliation runs before this connection is shared.
         for stmt in [
             CREATE_METRICS, CREATE_AGGRESSIVE_ORDERS, CREATE_LIQUIDATIONS,
             CREATE_SIGNAL_HISTORY, CREATE_BACKTEST_RUNS, CREATE_BACKTEST_TRADES,
@@ -396,26 +442,26 @@ class Database:
             data: Diccionario con los campos del periodo.
         """
         assert self._conn is not None
-        await self._conn.execute(
-            """
-            INSERT INTO metrics_history
-                (timeframe, timestamp, delta, delta_cumulative, vwap,
-                 buy_volume, sell_volume, oi, oi_change)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                timeframe,
-                data.get("timestamp", 0),
-                data.get("delta"),
-                data.get("delta_cumulative"),
-                data.get("vwap"),
-                data.get("buy_volume"),
-                data.get("sell_volume"),
-                data.get("oi"),
-                data.get("oi_change"),
-            ),
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO metrics_history
+                    (timeframe, timestamp, delta, delta_cumulative, vwap,
+                     buy_volume, sell_volume, oi, oi_change)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    timeframe,
+                    data.get("timestamp", 0),
+                    data.get("delta"),
+                    data.get("delta_cumulative"),
+                    data.get("vwap"),
+                    data.get("buy_volume"),
+                    data.get("sell_volume"),
+                    data.get("oi"),
+                    data.get("oi_change"),
+                ),
+            )
 
     async def insert_aggressive_orders(self, orders: list[dict]) -> None:
         """Inserta lote de órdenes agresivas.
@@ -426,14 +472,14 @@ class Database:
         if not orders:
             return
         assert self._conn is not None
-        await self._conn.executemany(
-            "INSERT INTO aggressive_orders (timestamp, price, quantity, side, category) VALUES (?, ?, ?, ?, ?)",
-            [
-                (o["timestamp"], o["price"], o["quantity"], o["side"], o["category"])
-                for o in orders
-            ],
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.executemany(
+                "INSERT INTO aggressive_orders (timestamp, price, quantity, side, category) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (o["timestamp"], o["price"], o["quantity"], o["side"], o["category"])
+                    for o in orders
+                ],
+            )
 
     async def insert_liquidations(self, liqs: list[dict]) -> None:
         """Inserta lote de liquidaciones.
@@ -444,14 +490,14 @@ class Database:
         if not liqs:
             return
         assert self._conn is not None
-        await self._conn.executemany(
-            "INSERT INTO liquidations (timestamp, price, quantity, side, value_usd) VALUES (?, ?, ?, ?, ?)",
-            [
-                (l["timestamp"], l["price"], l["quantity"], l["side"], l["value_usd"])
-                for l in liqs
-            ],
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.executemany(
+                "INSERT INTO liquidations (timestamp, price, quantity, side, value_usd) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (l["timestamp"], l["price"], l["quantity"], l["side"], l["value_usd"])
+                    for l in liqs
+                ],
+            )
 
     async def insert_signal(self, signal) -> None:
         """Guarda una señal de trading en la base de datos."""
@@ -462,30 +508,30 @@ class Database:
                 "required_met": signal.evaluation.required_met,
                 "optional_met": signal.evaluation.optional_met,
             }
-        await self._conn.execute(
-            """
-            INSERT INTO signal_history (
-                timestamp, strategy_name, signal_type, convergence_score,
-                market_mode, entry_price, stop_loss_price, take_profit_price,
-                position_size_pct, risk_reward, reason, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                int(signal.timestamp),
-                signal.strategy_name,
-                signal.type.value,
-                signal.convergence_score,
-                signal.market_mode,
-                signal.entry_price,
-                signal.stop_loss,
-                signal.take_profit,
-                signal.position_size_pct,
-                signal.risk_reward,
-                signal.evaluation.reason if signal.evaluation else None,
-                json.dumps(raw, default=str),
-            ),
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO signal_history (
+                    timestamp, strategy_name, signal_type, convergence_score,
+                    market_mode, entry_price, stop_loss_price, take_profit_price,
+                    position_size_pct, risk_reward, reason, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(signal.timestamp),
+                    signal.strategy_name,
+                    signal.type.value,
+                    signal.convergence_score,
+                    signal.market_mode,
+                    signal.entry_price,
+                    signal.stop_loss,
+                    signal.take_profit,
+                    signal.position_size_pct,
+                    signal.risk_reward,
+                    signal.evaluation.reason if signal.evaluation else None,
+                    json.dumps(raw, default=str),
+                ),
+            )
 
     async def get_signal_history(self, limit: int = 50) -> list:
         """Retorna el historial de señales."""
@@ -500,37 +546,37 @@ class Database:
         """Guarda los resultados de un backtest. Retorna el ID del run."""
 
         assert self._conn is not None
-        cursor = await self._conn.execute(
-            """
-            INSERT INTO backtest_runs (
-                timestamp, strategy_name, date_from, date_to, mode,
-                initial_capital, leverage, total_trades, win_rate, profit_factor,
-                total_pnl, total_pnl_pct, max_drawdown_pct, sharpe_ratio,
-                sortino_ratio, sqn, metrics_json, report_path
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                int(time.time() * 1000),
-                config.strategy_name or "unknown",
-                config.date_from,
-                config.date_to,
-                config.mode,
-                config.initial_capital,
-                config.leverage,
-                metrics.get("total_trades", 0),
-                metrics.get("win_rate", 0),
-                metrics.get("profit_factor", 0),
-                metrics.get("total_pnl", 0),
-                metrics.get("total_pnl_pct", 0),
-                metrics.get("max_drawdown_pct", 0),
-                metrics.get("sharpe_ratio", 0),
-                metrics.get("sortino_ratio", 0),
-                metrics.get("sqn", 0),
-                json.dumps(metrics, default=str),
-                report_path,
-            ),
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO backtest_runs (
+                    timestamp, strategy_name, date_from, date_to, mode,
+                    initial_capital, leverage, total_trades, win_rate, profit_factor,
+                    total_pnl, total_pnl_pct, max_drawdown_pct, sharpe_ratio,
+                    sortino_ratio, sqn, metrics_json, report_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(time.time() * 1000),
+                    config.strategy_name or "unknown",
+                    config.date_from,
+                    config.date_to,
+                    config.mode,
+                    config.initial_capital,
+                    config.leverage,
+                    metrics.get("total_trades", 0),
+                    metrics.get("win_rate", 0),
+                    metrics.get("profit_factor", 0),
+                    metrics.get("total_pnl", 0),
+                    metrics.get("total_pnl_pct", 0),
+                    metrics.get("max_drawdown_pct", 0),
+                    metrics.get("sharpe_ratio", 0),
+                    metrics.get("sortino_ratio", 0),
+                    metrics.get("sqn", 0),
+                    json.dumps(metrics, default=str),
+                    report_path,
+                ),
+            )
         return cursor.lastrowid
 
     async def insert_backtest_trades(self, run_id: int, trades: list) -> None:
@@ -556,17 +602,17 @@ class Database:
                 t.market_mode,
                 t.duration_seconds,
             ))
-        await self._conn.executemany(
-            """
-            INSERT INTO backtest_trades (
-                backtest_run_id, trade_num, strategy_name, direction,
-                entry_time, entry_price, exit_time, exit_price, exit_reason,
-                pnl_net, pnl_pct, convergence_score, market_mode, duration_seconds
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows,
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO backtest_trades (
+                    backtest_run_id, trade_num, strategy_name, direction,
+                    entry_time, entry_price, exit_time, exit_price, exit_reason,
+                    pnl_net, pnl_pct, convergence_score, market_mode, duration_seconds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
 
     async def get_backtest_runs(self, limit: int = 20) -> list:
         """Retorna historial de backtest runs."""
@@ -618,18 +664,18 @@ class Database:
         if not klines:
             return
         assert self._conn is not None
-        await self._conn.executemany(
-            """
-            INSERT OR REPLACE INTO vwap_daily_klines
-                (timestamp_ms, open, high, low, close, volume)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (k["timestamp_ms"], k["open"], k["high"], k["low"], k["close"], k["volume"])
-                for k in klines
-            ],
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.executemany(
+                """
+                INSERT OR REPLACE INTO vwap_daily_klines
+                    (timestamp_ms, open, high, low, close, volume)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (k["timestamp_ms"], k["open"], k["high"], k["low"], k["close"], k["volume"])
+                    for k in klines
+                ],
+            )
 
     async def save_vwap_kline(self, kline: dict) -> None:
         """Guarda una sola kline diaria (al cierre de barra 1D)."""
@@ -657,16 +703,16 @@ class Database:
     async def cleanup_vwap_klines(self) -> None:
         """Mantiene solo las últimas 365 klines diarias."""
         assert self._conn is not None
-        await self._conn.execute(
-            """
-            DELETE FROM vwap_daily_klines
-            WHERE timestamp_ms NOT IN (
-                SELECT timestamp_ms FROM vwap_daily_klines
-                ORDER BY timestamp_ms DESC LIMIT 365
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                """
+                DELETE FROM vwap_daily_klines
+                WHERE timestamp_ms NOT IN (
+                    SELECT timestamp_ms FROM vwap_daily_klines
+                    ORDER BY timestamp_ms DESC LIMIT 365
+                )
+                """
             )
-            """
-        )
-        await self._conn.commit()
 
     # ── Volume Profile persistence ──────────────────────────────────────────
 
@@ -674,40 +720,40 @@ class Database:
         """Guarda o actualiza el perfil de una barra cerrada."""
 
         assert self._conn is not None
-        await self._conn.execute(
-            """
-            INSERT OR REPLACE INTO vp_bar_profiles
-                (tf, bar_start_ms, vpoc, vah, val, total_volume, profile_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                bar["tf"],
-                bar["bar_start_ms"],
-                bar["vpoc"],
-                bar["vah"],
-                bar["val"],
-                bar["total_volume"],
-                json.dumps(bar.get("profile", [])),
-                int(time.time() * 1000),
-            ),
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO vp_bar_profiles
+                    (tf, bar_start_ms, vpoc, vah, val, total_volume, profile_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bar["tf"],
+                    bar["bar_start_ms"],
+                    bar["vpoc"],
+                    bar["vah"],
+                    bar["val"],
+                    bar["total_volume"],
+                    json.dumps(bar.get("profile", [])),
+                    int(time.time() * 1000),
+                ),
+            )
 
     async def cleanup_vp_bars(self) -> None:
         """Elimina barras antiguas manteniendo solo los últimos N por timeframe."""
         assert self._conn is not None
-        for tf, limit in VP_BAR_LIMITS.items():
-            await self._conn.execute(
-                """
-                DELETE FROM vp_bar_profiles
-                WHERE tf = ? AND bar_start_ms NOT IN (
-                    SELECT bar_start_ms FROM vp_bar_profiles
-                    WHERE tf = ? ORDER BY bar_start_ms DESC LIMIT ?
+        async with self.write_transaction() as conn:
+            for tf, limit in VP_BAR_LIMITS.items():
+                await conn.execute(
+                    """
+                    DELETE FROM vp_bar_profiles
+                    WHERE tf = ? AND bar_start_ms NOT IN (
+                        SELECT bar_start_ms FROM vp_bar_profiles
+                        WHERE tf = ? ORDER BY bar_start_ms DESC LIMIT ?
+                    )
+                    """,
+                    (tf, tf, limit),
                 )
-                """,
-                (tf, tf, limit),
-            )
-        await self._conn.commit()
 
     async def load_vp_bar_profiles(self) -> list[dict]:
         """Carga los perfiles de barras cerradas para restaurar el estado del VP."""
@@ -740,32 +786,32 @@ class Database:
         """Persiste un nuevo naked VPOC."""
 
         assert self._conn is not None
-        await self._conn.execute(
-            """
-            INSERT OR IGNORE INTO vp_naked_vpocs
-                (price, timeframe, date_formed, volume, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                vpoc["price"],
-                vpoc["timeframe"],
-                vpoc["date_formed"],
-                vpoc["volume"],
-                int(time.time() * 1000),
-            ),
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO vp_naked_vpocs
+                    (price, timeframe, date_formed, volume, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    vpoc["price"],
+                    vpoc["timeframe"],
+                    vpoc["date_formed"],
+                    vpoc["volume"],
+                    int(time.time() * 1000),
+                ),
+            )
 
     async def delete_vp_naked_vpocs(self, entries: list[dict]) -> None:
         """Elimina naked VPOCs que fueron tocados por el precio."""
         if not entries:
             return
         assert self._conn is not None
-        await self._conn.executemany(
-            "DELETE FROM vp_naked_vpocs WHERE price = ? AND timeframe = ?",
-            [(e["price"], e["timeframe"]) for e in entries],
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.executemany(
+                "DELETE FROM vp_naked_vpocs WHERE price = ? AND timeframe = ?",
+                [(e["price"], e["timeframe"]) for e in entries],
+            )
 
     async def load_vp_naked_vpocs(self) -> list[dict]:
         """Carga todos los naked VPOCs activos."""
@@ -802,43 +848,43 @@ class Database:
             except Exception:
                 exit_config_json = None
 
-        await self._conn.execute(
-            """
-            INSERT OR REPLACE INTO open_position (
-                id, strategy_name, direction, entry_price, entry_time_ms,
-                initial_sl, current_sl, tp1_price, tp2_price,
-                position_size_pct, convergence_score,
-                trailing_activated, highest_price, lowest_price,
-                tp1_hit, remaining_pct, exit_config_json, saved_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                position.strategy_name,
-                position.direction,
-                position.entry_price,
-                position.entry_time_ms,
-                position.initial_sl,
-                position.current_sl,
-                position.tp1_price,
-                position.tp2_price,
-                position.position_size_pct,
-                position.convergence_score,
-                int(position.trailing_activated),
-                position.highest_price,
-                position.lowest_price,
-                int(position.tp1_hit),
-                position.remaining_pct,
-                exit_config_json,
-                int(time.time() * 1000),
-            ),
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO open_position (
+                    id, strategy_name, direction, entry_price, entry_time_ms,
+                    initial_sl, current_sl, tp1_price, tp2_price,
+                    position_size_pct, convergence_score,
+                    trailing_activated, highest_price, lowest_price,
+                    tp1_hit, remaining_pct, exit_config_json, saved_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    position.strategy_name,
+                    position.direction,
+                    position.entry_price,
+                    position.entry_time_ms,
+                    position.initial_sl,
+                    position.current_sl,
+                    position.tp1_price,
+                    position.tp2_price,
+                    position.position_size_pct,
+                    position.convergence_score,
+                    int(position.trailing_activated),
+                    position.highest_price,
+                    position.lowest_price,
+                    int(position.tp1_hit),
+                    position.remaining_pct,
+                    exit_config_json,
+                    int(time.time() * 1000),
+                ),
+            )
 
     async def clear_open_position(self) -> None:
         """Elimina la posición persistida (llamar al cerrarla)."""
         assert self._conn is not None
-        await self._conn.execute("DELETE FROM open_position WHERE id = 1")
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute("DELETE FROM open_position WHERE id = 1")
 
     async def load_open_position(self) -> dict | None:
         """Carga la posición persistida al arrancar el backend.
@@ -947,30 +993,30 @@ class Database:
                 "used_indicators", "omitted_indicators",
             )
         }
-        cursor = await self._conn.execute(
-            """
-            INSERT INTO ai_analysis_history (
-                generated_at, model, provider, direction, confidence_overall,
-                input_tokens, output_tokens, estimated_cost_usd, latency_ms,
-                temperature, analysis_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                analysis.get("generated_at", ""),
-                usage.get("model", ""),
-                usage.get("provider", ""),
-                executive.get("direction"),
-                confidence_metadata.get("overall"),
-                usage.get("input_tokens"),
-                usage.get("output_tokens"),
-                usage.get("estimated_cost_usd"),
-                usage.get("latency_ms"),
-                usage.get("temperature"),
-                json.dumps(slim, default=str),
-            ),
-        )
-        inserted_id: int = cursor.lastrowid
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO ai_analysis_history (
+                    generated_at, model, provider, direction, confidence_overall,
+                    input_tokens, output_tokens, estimated_cost_usd, latency_ms,
+                    temperature, analysis_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    analysis.get("generated_at", ""),
+                    usage.get("model", ""),
+                    usage.get("provider", ""),
+                    executive.get("direction"),
+                    confidence_metadata.get("overall"),
+                    usage.get("input_tokens"),
+                    usage.get("output_tokens"),
+                    usage.get("estimated_cost_usd"),
+                    usage.get("latency_ms"),
+                    usage.get("temperature"),
+                    json.dumps(slim, default=str),
+                ),
+            )
+            inserted_id: int = cursor.lastrowid
         return inserted_id
 
     async def prune_ai_analysis_history(self, limit: int = 10) -> int:
@@ -988,18 +1034,18 @@ class Database:
         """
         if self._conn is None:
             raise RuntimeError("Database no conectada — llama connect() antes de prune_ai_analysis_history()")
-        cursor = await self._conn.execute(
-            """
-            DELETE FROM ai_analysis_history
-            WHERE id NOT IN (
-                SELECT id FROM ai_analysis_history
-                ORDER BY id DESC LIMIT ?
+        async with self.write_transaction() as conn:
+            cursor = await conn.execute(
+                """
+                DELETE FROM ai_analysis_history
+                WHERE id NOT IN (
+                    SELECT id FROM ai_analysis_history
+                    ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (limit,),
             )
-            """,
-            (limit,),
-        )
-        deleted: int = cursor.rowcount
-        await self._conn.commit()
+            deleted: int = cursor.rowcount
         return deleted
 
     async def delete_ai_analysis_by_id(self, row_id: int) -> None:
@@ -1013,10 +1059,10 @@ class Database:
         """
         if self._conn is None:
             raise RuntimeError("Database no conectada — llama connect() antes de delete_ai_analysis_by_id()")
-        await self._conn.execute(
-            "DELETE FROM ai_analysis_history WHERE id = ?", (row_id,)
-        )
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            await conn.execute(
+                "DELETE FROM ai_analysis_history WHERE id = ?", (row_id,)
+            )
 
     async def load_ai_analysis_history(self) -> list[dict]:
         """Carga los últimos 10 análisis AI ordenados del más reciente al más antiguo."""
@@ -1075,36 +1121,36 @@ class Database:
                 "Database no conectada — llama connect() antes de save_probability_book_index()"
             )
         live_vp = entry.get("live_prior_day_vp") or {}
-        cursor = await self._conn.execute(
-            """
-            INSERT INTO probability_books (
-                book_id, study_id, study_version, symbol, built_at,
-                data_range, code_hash, feature_hash, min_n, book_path,
-                created_at, live_prior_day_vp_vah, live_prior_day_vp_val,
-                live_prior_day_vp_vpoc, live_prior_day_vp_source_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(book_id) DO NOTHING
-            """,
-            (
-                entry["book_id"],
-                entry["study_id"],
-                entry["study_version"],
-                entry["symbol"],
-                entry["built_at"],
-                entry["data_range"],
-                entry["code_hash"],
-                entry["feature_hash"],
-                entry["min_n"],
-                entry["book_path"],
-                int(entry.get("created_at") or int(time.time() * 1000)),
-                live_vp.get("vah"),
-                live_vp.get("val"),
-                live_vp.get("vpoc"),
-                live_vp.get("source_date"),
-            ),
-        )
-        inserted_id: int = cursor.lastrowid
-        await self._conn.commit()
+        async with self.write_transaction() as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO probability_books (
+                    book_id, study_id, study_version, symbol, built_at,
+                    data_range, code_hash, feature_hash, min_n, book_path,
+                    created_at, live_prior_day_vp_vah, live_prior_day_vp_val,
+                    live_prior_day_vp_vpoc, live_prior_day_vp_source_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_id) DO NOTHING
+                """,
+                (
+                    entry["book_id"],
+                    entry["study_id"],
+                    entry["study_version"],
+                    entry["symbol"],
+                    entry["built_at"],
+                    entry["data_range"],
+                    entry["code_hash"],
+                    entry["feature_hash"],
+                    entry["min_n"],
+                    entry["book_path"],
+                    int(entry.get("created_at") or int(time.time() * 1000)),
+                    live_vp.get("vah"),
+                    live_vp.get("val"),
+                    live_vp.get("vpoc"),
+                    live_vp.get("source_date"),
+                ),
+            )
+            inserted_id: int = cursor.lastrowid
         return inserted_id
 
     @staticmethod
@@ -1203,17 +1249,17 @@ class Database:
             raise RuntimeError(
                 "Database no conectada — llama connect() antes de prune_probability_books_index()"
             )
-        cursor = await self._conn.execute(
-            """
-            DELETE FROM probability_books
-            WHERE study_id = ? AND id NOT IN (
-                SELECT id FROM probability_books
-                WHERE study_id = ?
-                ORDER BY id DESC LIMIT ?
+        async with self.write_transaction() as conn:
+            cursor = await conn.execute(
+                """
+                DELETE FROM probability_books
+                WHERE study_id = ? AND id NOT IN (
+                    SELECT id FROM probability_books
+                    WHERE study_id = ?
+                    ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (study_id, study_id, limit),
             )
-            """,
-            (study_id, study_id, limit),
-        )
-        deleted: int = cursor.rowcount
-        await self._conn.commit()
+            deleted: int = cursor.rowcount
         return deleted

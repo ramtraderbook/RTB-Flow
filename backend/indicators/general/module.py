@@ -184,10 +184,10 @@ class GeneralModule(BaseIndicatorModule):
     async def _cleanup_obsolete_naked_vpocs(self) -> None:
         """Elimina naked VPOCs con timeframes obsoletos (1h) de la base de datos."""
         try:
-            await self._db._conn.execute(
-                "DELETE FROM vp_naked_vpocs WHERE timeframe NOT IN ('4h','1D','1W','1M','6M','1Y')"
-            )
-            await self._db._conn.commit()
+            async with self._db.write_transaction() as conn:
+                await conn.execute(
+                    "DELETE FROM vp_naked_vpocs WHERE timeframe NOT IN ('4h','1D','1W','1M','6M','1Y')"
+                )
         except Exception as exc:
             self.logger.warning("Error limpiando naked VPOCs obsoletos: %s", exc)
 
