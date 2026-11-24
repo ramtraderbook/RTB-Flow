@@ -95,7 +95,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
         if candidate['yaml_sha256'] is not None and candidate['yaml_sha256'] != config['version_id']:
             raise ValueError('minted YAML does not match library version')
         check.assert_window_is_in_sample(campaign_id=campaign_id, window_from=smoke_from, window_to=smoke_to)
-        semantic = load_semantic_inputs(check, campaign_id=campaign_id, path=str(examples_path),
+        semantic = load_semantic_inputs(check, campaign_id=campaign_id, candidate_id=candidate_id, path=str(examples_path),
                                         expected_yaml_sha256=config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
     # This is the stable name established by advance_library_step; the stage
     # writer and verifier remain the existing authorities.
@@ -136,7 +136,11 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
             staged = staging_root / (name + '.yaml')
             reproduce = NautilusReproductionRunner(project_root=PROJECT_ROOT, staged_yaml=staged,
                 strategy_name=name, output_root=results_root, run_process=runner, semantic_inputs=semantic)
-            return SemanticVerificationGate(reproduce).evaluate(**kwargs)
+            result = SemanticVerificationGate(reproduce).evaluate(**kwargs)
+            if semantic.examples_bound_to == 'base':
+                result = replace(result, details={**result.to_plain_dict(), 'examples_bound_to': 'base',
+                                                  'promoted_from': semantic.promoted_from})
+            return result
 
     with CampaignStore(str(db_path), create=False) as store:
         # Recheck the actual writable connection before staging or spawning.
@@ -155,7 +159,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                                                     and actual_candidate['yaml_sha256'] != actual_config['version_id']):
             raise ValueError('campaign YAML binding changed')
         store.assert_window_is_in_sample(campaign_id=campaign_id, window_from=smoke_from, window_to=smoke_to)
-        semantic = load_semantic_inputs(store, campaign_id=campaign_id, path=str(examples_path),
+        semantic = load_semantic_inputs(store, campaign_id=campaign_id, candidate_id=candidate_id, path=str(examples_path),
                                         expected_yaml_sha256=actual_config['version_id'], read_bytes=lambda p: Path(p).read_bytes())
         steps = 0
         initial_real_opt_in = (allow_real_approval_evidence and

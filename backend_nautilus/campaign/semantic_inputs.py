@@ -29,6 +29,8 @@ class SemanticInputs:
 
     examples_file: AcceptanceExamplesFile
     day_windows: tuple[ReplayDayWindow, ...]
+    examples_bound_to: str | None = None
+    promoted_from: str | None = None
 
 
 def _previous_day(value: str) -> str:
@@ -70,11 +72,46 @@ def load_semantic_inputs(
     path: str,
     expected_yaml_sha256: str,
     read_bytes: Callable[[str], bytes],
+    candidate_id: str | None = None,
 ) -> SemanticInputs:
-    """Valida días UTC [from, to) completos dentro del IS antes de ejecutar."""
-    authored = load_acceptance_examples(
-        path, expected_yaml_sha256=expected_yaml_sha256, read_bytes=read_bytes,
-    )
+    """Valida días y acepta el YAML base sólo con linaje auditado en snapshot."""
+    from .errors import AcceptanceExamplesContentMismatch
+
+    try:
+        raw = read_bytes(path)
+    except FileNotFoundError:
+        def missing(_path):
+            raise FileNotFoundError(_path)
+        return load_acceptance_examples(path, expected_yaml_sha256=expected_yaml_sha256, read_bytes=missing)
+    binding, promoted_from = None, None
+    try:
+        authored = load_acceptance_examples(path, expected_yaml_sha256=expected_yaml_sha256,
+                                            read_bytes=lambda _: raw)
+    except AcceptanceExamplesContentMismatch:
+        if candidate_id is None:
+            raise
+        def audited_base():
+            from .library import _verified_link, get_strategy_config
+            link = store._promotion_link(campaign_id, candidate_id)
+            history = store._promotion_history(candidate_id)
+            if not link or not history or history[-1]['campaign_id'] != campaign_id or history[-1]['config_id'] != link['config_id']:
+                return None
+            _verified_link(store, link)
+            current = get_strategy_config(store, link['config_id'])
+            base = get_strategy_config(store, history[-1]['previous_config_id'])
+            if not current or not base or current['version_id'] != expected_yaml_sha256 or current['brief'] != base['brief']:
+                return None
+            original = store.get_strategy_version(base['version_id'])
+            promoted = store.get_strategy_version(current['version_id'])
+            if not original or not promoted or original['strategy_id'] != promoted['strategy_id']:
+                return None
+            return base['version_id']
+        promoted_from = store._link_transaction(audited_base, write=False)
+        if promoted_from is None:
+            raise
+        authored = load_acceptance_examples(path, expected_yaml_sha256=promoted_from,
+                                            read_bytes=lambda _: raw)
+        binding = 'base'
     windows = []
     for example in authored.examples:
         window = _replay_day_window(example, path=path)
@@ -82,4 +119,4 @@ def load_semantic_inputs(
             campaign_id=campaign_id, window_from=window.date_from, window_to=window.date_to,
         )
         windows.append(window)
-    return SemanticInputs(authored, tuple(windows))
+    return SemanticInputs(authored, tuple(windows), binding, promoted_from)
