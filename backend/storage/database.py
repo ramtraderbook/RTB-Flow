@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import itertools
 from contextlib import asynccontextmanager
 import json
 import sqlite3
@@ -263,62 +264,152 @@ CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_probability_books_study ON probability_books(study_id, created_at);",
 ]
 
+class _WriteState:
+    """Turno de escritura de una conexión aiosqlite (compartido por sus wrappers)."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+
+
+class _WriteUnit:
+    """Una unidad de escritura abierta; las tareas hijas la heredan por contextvar."""
+
+    def __init__(self, state: _WriteState) -> None:
+        self.state = state
+        self.active = True
+        self.owner_task = asyncio.current_task()
+        self.nested_lock = asyncio.Lock()
+        self.nested_owner: asyncio.Task | None = None
+
+
+_WRITE_UNIT: contextvars.ContextVar = contextvars.ContextVar("rtb_write_unit", default=None)
+_SAVEPOINT_IDS = itertools.count(1)
+
+
+def _write_state(conn) -> _WriteState:
+    state = getattr(conn, "_rtb_write_state", None)
+    if not isinstance(state, _WriteState):  # also ignores test doubles' auto-attributes
+        state = _WriteState()
+        setattr(conn, "_rtb_write_state", state)
+    return state
+
+
+@asynccontextmanager
+async def _nested_section(unit: _WriteUnit):
+    """Serializa savepoints de tareas distintas dentro de una misma unidad.
+
+    La tarea que abrió la unidad y la que ya tiene la sección anidan sin esperar
+    (pila LIFO de savepoints); otra tarea hija espera su turno dentro de la unidad.
+    """
+    task = asyncio.current_task()
+    if task is unit.owner_task or task is unit.nested_owner:
+        yield
+        return
+    async with unit.nested_lock:
+        previous, unit.nested_owner = unit.nested_owner, task
+        try:
+            yield
+        finally:
+            unit.nested_owner = previous
+
+
+async def _rollback_to(conn, name: str) -> None:
+    await conn.execute(f"ROLLBACK TO {name}")
+    await conn.execute(f"RELEASE {name}")
+
+
+def _is_closed_error(exc: BaseException) -> bool:
+    return (isinstance(exc, ValueError) and str(exc) == "no active connection") or (
+        isinstance(exc, sqlite3.ProgrammingError) and str(exc) == "Cannot operate on a closed database."
+    )
+
+
+async def _finish(operation, *, closed_ok: bool = False) -> None:
+    """Termina commit/rollback aunque la tarea se cancele en el medio."""
+    cleanup = asyncio.create_task(operation())
+    cancelled = False
+    while not cleanup.done():
+        try:
+            # wait() never raises the cleanup's own error: it is inspected below.
+            await asyncio.wait({cleanup})
+        except asyncio.CancelledError:
+            cancelled = True
+    try:
+        cleanup.result()
+    except BaseException as exc:
+        if not (closed_ok and _is_closed_error(exc)):
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+@asynccontextmanager
+async def shared_write_transaction(conn):
+    """Camino único de escritura de una conexión aiosqlite (ver Database.write_transaction)."""
+    state = _write_state(conn)
+    unit = _WRITE_UNIT.get()
+    if unit is not None and unit.state is state and unit.active:
+        async with _nested_section(unit):
+            name = f"rtb_sp_{next(_SAVEPOINT_IDS)}"
+            await conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield conn
+            except BaseException:
+                await _finish(lambda: _rollback_to(conn, name), closed_ok=True)
+                raise
+            await _finish(lambda: conn.execute(f"RELEASE {name}"))
+        return
+    async with state.lock:
+        unit = _WriteUnit(state)
+        token = _WRITE_UNIT.set(unit)
+        try:
+            try:
+                if not conn.in_transaction:
+                    await conn.execute("BEGIN")
+                yield conn
+                await _finish(conn.commit)
+            except BaseException:
+                # FIFO on the worker: even a cancelled queued statement runs
+                # before this rollback, regardless of in_transaction now.
+                await _finish(conn.rollback, closed_ok=True)
+                raise
+        finally:
+            unit.active = False
+            _WRITE_UNIT.reset(token)
+
+
 class Database:
     """Gestiona la conexión y operaciones sobre SQLite de forma asíncrona."""
 
     def __init__(self, db_path: str = DB_PATH) -> None:
         self._path = db_path
         self._conn: aiosqlite.Connection | None = None
-        self._write_lock: asyncio.Lock | None = None
-        self._write_owner: contextvars.ContextVar = contextvars.ContextVar(
-            f"database_write_owner_{id(self)}", default=None
-        )
+
+    @property
+    def _write_lock(self) -> asyncio.Lock | None:
+        """Candado de escritura de la conexión actual (compartido por sus wrappers)."""
+        if self._conn is not None:
+            self._last_write_state = _write_state(self._conn)
+        state = getattr(self, "_last_write_state", None)
+        return None if state is None else state.lock
 
     @asynccontextmanager
     async def write_transaction(self):
-        """Serializa escrituras y garantiza que termine el commit o rollback."""
+        """Serializa escrituras de la conexión compartida y garantiza commit o rollback.
+
+        - Un candado por conexión: todos los Database que envuelven la misma conexión
+          (p. ej. el worker del Generator) comparten turno.
+        - La unidad externa abre con BEGIN explícito y hace COMMIT al final; si falla o
+          se cancela, encola un ROLLBACK (FIFO detrás de cualquier sentencia en cola).
+        - Una escritura anidada (misma tarea o tarea hija mientras la unidad sigue
+          abierta) usa un SAVEPOINT: si falla, deshace solo lo suyo y nunca confirma la
+          unidad externa. Una tarea hija que sobrevive a su unidad espera su turno.
+        """
         if self._conn is None:
             raise RuntimeError("Database no conectada")
-        conn = self._conn
-        task = asyncio.current_task()
-        if self._write_owner.get() is task:
+        self._last_write_state = _write_state(self._conn)
+        async with shared_write_transaction(self._conn) as conn:
             yield conn
-            return
-        if self._write_lock is None:
-            self._write_lock = asyncio.Lock()
-        async with self._write_lock:
-            token = self._write_owner.set(task)
-
-            async def finish(operation):
-                cleanup = asyncio.create_task(operation())
-                cancelled = False
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                cleanup.result()
-                if cancelled:
-                    raise asyncio.CancelledError
-
-            try:
-                try:
-                    yield conn
-                    await finish(conn.commit)
-                except BaseException:
-                    try:
-                        # FIFO on the worker: even a cancelled queued INSERT runs
-                        # before this rollback, regardless of in_transaction now.
-                        await finish(conn.rollback)
-                    except ValueError as exc:
-                        if str(exc) != "no active connection":
-                            raise
-                    except sqlite3.ProgrammingError as exc:
-                        if str(exc) != "Cannot operate on a closed database.":
-                            raise
-                    raise
-            finally:
-                self._write_owner.reset(token)
 
     async def connect(self) -> None:
         """Abre la conexión y crea las tablas si no existen."""

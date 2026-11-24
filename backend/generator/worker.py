@@ -117,6 +117,13 @@ async def _check_pause_requested(conn, run_id: str) -> bool:
     return False
 
 
+def _shared(conn):
+    """Single write path of the worker's connection (shared turn with every wrapper of it)."""
+    from backend.storage.database import shared_write_transaction
+
+    return shared_write_transaction(conn)
+
+
 async def _mark_run_failed(conn, run_id: str, error_msg: str, *, worker_nonce: str | None = None) -> None:
     """Marca el run como fallido en la DB."""
     now = datetime.now(timezone.utc).isoformat()
@@ -129,14 +136,14 @@ async def _mark_run_failed(conn, run_id: str, error_msg: str, *, worker_nonce: s
         else:
             condition = "worker_nonce = ? AND status IN (?, ?) AND run_id = ?"
             owner_params = (worker_nonce, 'in_progress', 'running', run_id)
-        await conn.execute(
-            """
-            UPDATE generator_runs
-               SET status = 'error', error_message = ?, completed_at = ?, updated_at = ?
-             WHERE """ + condition,
-            (error_msg[:2000], now, now, *owner_params),
-        )
-        await conn.commit()
+        async with _shared(conn) as shared:
+            await shared.execute(
+                """
+                UPDATE generator_runs
+                   SET status = 'error', error_message = ?, completed_at = ?, updated_at = ?
+                 WHERE """ + condition,
+                (error_msg[:2000], now, now, *owner_params),
+            )
     except Exception as exc:
         logger.error("Error marcando run fallido: %s", exc)
 
@@ -243,11 +250,11 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
 
         # 6. Marcar el run como in_progress (ya debería estarlo, pero reconfirmar)
         now = datetime.now(timezone.utc).isoformat()
-        await conn.execute(
-            "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
-            (now, run_id),
-        )
-        await conn.commit()
+        async with _shared(conn) as shared:
+            await shared.execute(
+                "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
 
         # 7. Construir engine sin ws_manager (subprocess no tiene acceso)
         from backend.generator.engine import GeneratorEngine
@@ -327,25 +334,25 @@ async def _run(run_id: str, db_path: str, data_dir: str, worker_nonce: str | Non
         final_status = "stopped" if stop_reason_val in ("stopped", "error") else "completed"
 
         completed_at = datetime.now(timezone.utc).isoformat()
-        await conn.execute(
-            """
-            UPDATE generator_runs
-               SET status = ?, best_fitness = ?, passed_count = ?,
-                   failed_count = ?, stop_reason = ?, completed_at = ?, updated_at = ?
-             WHERE run_id = ?
-            """,
-            (
-                final_status,
-                summary.best_fitness,
-                summary.passed_count,
-                summary.failed_count,
-                stop_reason_val,
-                completed_at,
-                completed_at,
-                run_id,
-            ),
-        )
-        await conn.commit()
+        async with _shared(conn) as shared:
+            await shared.execute(
+                """
+                UPDATE generator_runs
+                   SET status = ?, best_fitness = ?, passed_count = ?,
+                       failed_count = ?, stop_reason = ?, completed_at = ?, updated_at = ?
+                 WHERE run_id = ?
+                """,
+                (
+                    final_status,
+                    summary.best_fitness,
+                    summary.passed_count,
+                    summary.failed_count,
+                    stop_reason_val,
+                    completed_at,
+                    completed_at,
+                    run_id,
+                ),
+            )
         logger.info(
             "Worker completado — run_id=%s status=%s passed=%d cost=$%.4f",
             run_id, final_status, summary.passed_count, summary.total_cost_usd,

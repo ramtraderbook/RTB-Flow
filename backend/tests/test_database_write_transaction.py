@@ -17,10 +17,10 @@ def test_database_method_serializes_and_rolls_back_failure(tmp_path):
         try:
             async with db.write_transaction() as conn:
                 await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 1)")
+                # S4: a child task created inside an open unit joins it (no deadlock) and
+                # commits with it; before S4 it waited for the parent's unit to end.
                 task = asyncio.create_task(db.insert_metrics('5m', {'timestamp': 2}))
-                await asyncio.sleep(0.05)
-                assert not task.done()
-            await task
+                await asyncio.wait_for(task, timeout=2)
             async with aiosqlite.connect(path) as other:
                 async with other.execute('SELECT timestamp FROM metrics_history ORDER BY timestamp') as cur:
                     assert await cur.fetchall() == [(1,), (2,)]

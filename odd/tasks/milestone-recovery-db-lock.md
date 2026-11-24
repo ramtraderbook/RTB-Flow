@@ -9,6 +9,8 @@ Fix the Lab defect where milestone recovery failed with `database is locked` eve
 
 - S3 (user, verbatim): "es decir el milestonr resulto mejor que el clasico con todas las mejoras implementadas? a que te refieres con:Pendiente: hay unas 40 escrituras más en esa conexión compartida que pueden dejarla dentro de una transacción si fallan o se cancelan. Corregirlas toca mucho código, así que no lo hice sin tu aprobación. ¿Querés que lo haga?.. conexion comartida?" + owner choice: "Sí, corregilo ahora" (one safe write path for the whole Generator, with tests and Judgment Day).
 
+- S4 (user, verbatim): "resuelve: que conviene mirarlo. Lo que queda, informativo y sin urgencia: - Escritura anidada: si una escritura del Generador queda dentro de otra escritura de Database, confirma también el bloque de afuera. - Tarea hija: una tarea hija que escriba mientras su tarea madre tiene el turno se trabaría. Hoy no existe ese caso en el código. - Worker: el worker del Generador sigue escribiendo por su propia conexión, como antes."
+
 ## Tasks
 
 - T1 — S1, S2 — identify the lock holder — partial: mechanism proven (a failed shared write leaves the connection in a transaction), 5-hour holder not proven ✅
@@ -16,7 +18,21 @@ Fix the Lab defect where milestone recovery failed with `database is locked` eve
 - T3 — S1 — Judgment Day APPROVED (round 1, 62a32187; final 2391 passed, 1 skipped); deployed with a Lab restart at 19:23 UTC on 2026-11-24 ✅
 - T4 — S3 — one serialized write path for the shared connection. Slices: 073aab9e (Database.write_transaction + 19 Database methods + GeneralModule), e536f423 (@shared_write on 44 GeneratorStorage methods + AST guard), and the final commit (queued rollback + shutdown handling). Judgment Day APPROVED (L10); final suites: Generator 2383 passed, Legacy 4100 passed. Deployed to the Lab by a restart. Data picks it up only at its next restart ✅
 
+- T5 — S4 — nested units roll back only their own work (outer unit opens with an explicit BEGIN; decorated methods use SAVEPOINTs and drop their own commit/rollback); a child task joins an open unit and waits its turn once the unit has ended; one lock per connection shared by every Database wrapper (the worker wraps one connection twice) and the worker's direct writes go through it; a load test of Data-style writers; the Data restart is the owner's decision — in progress
+
 ## Log
+
+- L11 (T5, inline): `Database.write_transaction` rewritten.
+  - One lock per aiosqlite connection (`conn._rtb_write_state`), shared by every Database wrapper of that connection.
+  - The outer unit opens with an explicit `BEGIN` and ends with `COMMIT`; on any failure it queues a shielded ROLLBACK.
+  - A nested unit (same task, or a child task while the unit is still active, through a module contextvar `_WRITE_UNIT`) uses `SAVEPOINT`/`RELEASE`; a failure there runs `ROLLBACK TO`, so it undoes only its own work and never commits the outer unit. Savepoint sections of different child tasks are serialized inside the unit.
+  - A child task that outlives its unit waits its turn on the lock.
+  - `_finish` waits with `asyncio.wait` (a shield await had propagated the cleanup's own closed-connection error).
+  - The 48 `commit()`/`rollback()` calls inside the 44 `@shared_write` methods were removed by AST; the helper owns them.
+  - Worker: its 3 direct writes go through `_shared(conn).write_transaction()`.
+  - Guards: DML-based (GeneratorStorage, Database, no shared commit/rollback outside the helper, worker); checked by mutation. While editing, the tool turned a regex `\b` into a literal backspace and the guard silently matched nothing; a scan of the 21 touched files found no other control characters.
+  - Changed requirement: `test_database_method_serializes_and_rolls_back_failure` used to expect a child task to wait for its parent's unit; with S4 it joins the unit.
+  - Tests: backend/tests/test_write_transaction_nesting.py (6, including a Data-style load of 20 writers x 100 writes) and test_shared_write_path.py (7).
 
 - L10 (Judgment Day on 073aab9e+e536f423): one severe row frozen. JD-A-001 CRITICAL (judge B rated the same defect WARNING, JD-B-001): a write cancelled while its INSERT was queued behind a read skipped the rollback, because `in_transaction` was still False, and left an orphan transaction that the next write committed. Round 1 always queues a shielded rollback (FIFO after the cancelled statement) while the lock is held. Judge B verified; judge A found a shutdown race: a queued close turned the CancelledError into ProgrammingError. Round 2: a closed or closing connection during cleanup re-raises the original exception. Judge B verified with probes. Judge A first answered regression, then withdrew it: its own unreleased probe cursor caused that result. Informational WARNING/SUGGESTION rows (not fixed):
   - a decorated Generator write nested inside a Database write_transaction commits the outer unit;

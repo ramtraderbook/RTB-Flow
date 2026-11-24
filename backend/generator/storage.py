@@ -418,10 +418,13 @@ def shared_write(method):
     """
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
-        transaction = getattr(self._db, "write_transaction", None)
-        if transaction is None:  # lightweight test doubles without a real Database
-            return await method(self, *args, **kwargs)
-        async with transaction():
+        from backend.storage.database import shared_write_transaction
+
+        conn = self._db._conn
+        assert conn is not None
+        # The write turn belongs to the connection, so this works the same with a real
+        # Database or a lightweight wrapper around the connection (tests, worker).
+        async with shared_write_transaction(conn):
             return await method(self, *args, **kwargs)
     return wrapper
 
@@ -756,7 +759,6 @@ class GeneratorStorage:
     async def record_batch_launch_lease(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET launch_nonce=?, launch_started_at=? WHERE run_id=? AND status='pending'", (nonce, datetime.now(timezone.utc).isoformat(), run_id))
-        await conn.commit()
         if cur.rowcount != 1:
             raise ValueError('batch launch reservation unavailable')
 
@@ -777,7 +779,6 @@ class GeneratorStorage:
         conn = self._db._conn
         assert conn is not None
         cur = await conn.execute('UPDATE generator_runs SET worker_pid=?, worker_created=? WHERE run_id=? AND worker_pid IS NULL', (pid, created, run_id))
-        await conn.commit()
         if cur.rowcount == 0:
             current = await self.get_batch_worker_liveness(run_id)
             if current is None:
@@ -794,14 +795,12 @@ class GeneratorStorage:
             WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
               AND worker_pid IS NULL AND worker_created IS NULL AND worker_heartbeat_at IS ?
               AND launch_nonce IS NULL AND launch_started_at IS NULL""", (now, now, run_id, heartbeat))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
     async def record_worker_launch(self, run_id: str, nonce: str) -> None:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET worker_nonce=?, worker_handshake=0 WHERE run_id=? AND status='in_progress'", (nonce, run_id))
-        await conn.commit()
         if cur.rowcount != 1:
             raise ValueError('worker launch reservation unavailable')
 
@@ -809,7 +808,6 @@ class GeneratorStorage:
     async def record_worker_handshake(self, run_id: str, nonce: str) -> bool:
         conn = self._db._conn
         cur = await conn.execute("UPDATE generator_runs SET worker_handshake=1 WHERE run_id=? AND worker_nonce=? AND worker_handshake=0 AND status='in_progress'", (run_id, nonce))
-        await conn.commit()
         return cur.rowcount == 1
 
     async def get_recoverable_classic_runs(self) -> list[dict]:
@@ -829,7 +827,6 @@ class GeneratorStorage:
         cur = await conn.execute("""UPDATE generator_runs SET worker_nonce=NULL, worker_handshake=0
             WHERE run_id=? AND worker_nonce=?
               AND status IN ('completed','stopped','error','failed','interrupted')""", (run_id, nonce))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
@@ -851,7 +848,6 @@ class GeneratorStorage:
               AND NOT EXISTS (SELECT 1 FROM generator_milestones WHERE run_id=generator_runs.run_id)""",
             (now, nonce, run_id, snapshot and snapshot.get('status'), snapshot and snapshot.get('status'),
              snapshot and snapshot.get('updated_at'), snapshot and snapshot.get('completed_at')))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
@@ -865,7 +861,6 @@ class GeneratorStorage:
             WHERE run_id=? AND run_type='llm' AND worker_nonce=?
               AND status IN ('completed','stopped','error','failed','interrupted')""",
             (status, stop_reason, now, run_id, nonce))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
@@ -885,7 +880,6 @@ class GeneratorStorage:
             cur = await conn.execute("""UPDATE generator_runs SET status='interrupted', updated_at=?,
                 worker_nonce=NULL, worker_handshake=0 WHERE run_id=? AND run_type='llm'
                 AND worker_nonce=? AND status='in_progress'""", (now, run_id, nonce))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
@@ -915,9 +909,7 @@ class GeneratorStorage:
                 if cur.rowcount != 1:
                     raise ValueError('Cannot discard: iteration or ownership changed after preflight')
                 originals.append(original)
-            await conn.commit()
         except BaseException:
-            await conn.rollback()
             raise
         return originals
 
@@ -935,9 +927,7 @@ class GeneratorStorage:
                      run_id, row['iteration'], run_id, nonce))
                 if cur.rowcount != 1:
                     raise RuntimeError('Cannot restore discarded iteration: ownership lost')
-            await conn.commit()
         except BaseException:
-            await conn.rollback()
             raise
 
     @shared_write
@@ -950,7 +940,6 @@ class GeneratorStorage:
               AND run_type='llm' AND status IN ('in_progress','running')
               AND NOT EXISTS (SELECT 1 FROM generator_milestones WHERE run_id=generator_runs.run_id)""",
             (now, now, run_id, nonce, handshake))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
@@ -961,7 +950,6 @@ class GeneratorStorage:
             error_message='LLM worker interrupted after backend restart', completed_at=?, updated_at=?
             WHERE run_id=? AND worker_nonce=? AND worker_handshake=1
               AND status IN ('in_progress','running')""", (now, now, run_id, nonce))
-        await conn.commit()
         return cur.rowcount == 1
 
     @shared_write
@@ -986,7 +974,6 @@ class GeneratorStorage:
              cost_usd, latency_ms, tokens_in, tokens_out, audit_blob),
         )
         # Fail-closed: si no se pudo persistir, el loop no informa STOPPED exitoso.
-        await conn.commit()
 
     @shared_write
     async def save_rejected_strategy(
@@ -1083,7 +1070,6 @@ class GeneratorStorage:
                     iteration_number,
                 ),
             )
-            await conn.commit()
         except Exception as exc:
             # Antes esto era logger.warning — un rechazo perdido por drift de
             # schema (ej: falta la columna llm_audit_json) desaparecía en
@@ -1273,9 +1259,7 @@ class GeneratorStorage:
                     )
                     total_trades_inserted += n
 
-            await conn.commit()
         except Exception:
-            await conn.rollback()
             raise
 
         logger.info(
@@ -1342,7 +1326,6 @@ class GeneratorStorage:
                 now_iso,
             ),
         )
-        await conn.commit()
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
 
@@ -2145,7 +2128,6 @@ class GeneratorStorage:
                       AND state='DISPATCHING'""",
                 (datetime.now(timezone.utc).isoformat(), attempt_id),
             )
-        await conn.commit()
         return cursor.rowcount == 1
 
     async def get_active_validation_attempt(self, run_id: str) -> dict[str, Any] | None:
@@ -2228,7 +2210,6 @@ class GeneratorStorage:
                     WHERE generation_id=? AND status='RUNNING'""",
                 (now, generation_id),
             )
-        await conn.commit()
 
     @shared_write
     async def interrupt_validation_attempt(
@@ -2248,7 +2229,6 @@ class GeneratorStorage:
                       updated_at=? WHERE run_id=? AND state='VALIDATING'""",
             (now, attempt["run_id"]),
         )
-        await conn.commit()
 
     async def commit_validated_candidate(
         self, attempt: dict[str, Any], receipt: dict[str, Any]
@@ -2396,7 +2376,6 @@ class GeneratorStorage:
                       completed_at=? WHERE run_id=? AND status='staged'""",
             (reason, now, now, run_id),
         )
-        await conn.commit()
 
     @shared_write
     async def append_milestone_audit(
@@ -2411,7 +2390,6 @@ class GeneratorStorage:
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-        await conn.commit()
 
     async def get_milestone_audit(self, run_id: str) -> list[dict[str, Any]]:
         conn = self._db._conn
@@ -2437,7 +2415,6 @@ class GeneratorStorage:
                  WHERE run_id=? AND status IN ('staged', 'error')""",
             (datetime.now(timezone.utc).isoformat(), run_id),
         )
-        await conn.commit()
         return cursor.rowcount == 1
 
     async def find_idempotent_request(
@@ -2549,7 +2526,6 @@ class GeneratorStorage:
             "UPDATE generator_runs SET config_json = ? WHERE run_id = ?",
             (json.dumps(existing, default=str), run_id),
         )
-        await conn.commit()
 
     @shared_write
     async def request_llm_stop(self, run_id: str) -> bool:
@@ -2564,7 +2540,6 @@ class GeneratorStorage:
             "UPDATE generator_runs SET stop_requested = 1, updated_at = ? WHERE run_id = ?",
             (now_iso, run_id),
         )
-        await conn.commit()
         updated = cursor.rowcount > 0
         if updated:
             logger.info("GeneratorStorage: stop_requested=1 para run %s", run_id)
@@ -2583,7 +2558,6 @@ class GeneratorStorage:
             "UPDATE generator_runs SET pause_requested = 1, updated_at = ? WHERE run_id = ?",
             (now_iso, run_id),
         )
-        await conn.commit()
         updated = cursor.rowcount > 0
         if updated:
             logger.info("GeneratorStorage: pause_requested=1 para run %s", run_id)
@@ -2602,7 +2576,6 @@ class GeneratorStorage:
             "UPDATE generator_runs SET pause_requested = 0, updated_at = ? WHERE run_id = ?",
             (now_iso, run_id),
         )
-        await conn.commit()
         updated = cursor.rowcount > 0
         if updated:
             logger.info("GeneratorStorage: pause_requested=0 (resume) para run %s", run_id)
@@ -2687,7 +2660,6 @@ class GeneratorStorage:
                     outcome,
                 ),
             )
-            await conn.commit()
         except Exception as exc:
             logger.warning(
                 "upsert_llm_iteration_early: no se pudo persistir fila provisional "
@@ -2844,9 +2816,7 @@ class GeneratorStorage:
                     None,
                 ),
             )
-            await conn.commit()
         except Exception:
-            await conn.rollback()
             raise
 
         return int(strategy_id)
@@ -3014,7 +2984,7 @@ class GeneratorStorage:
             )
 
         if commit:
-            await conn.commit()
+            pass  # commit/rollback owned by @shared_write (Database.write_transaction)
 
     @shared_write
     async def save_exploration_checkpoint(self, run_id: str, iteration: int, checkpoint: dict) -> bool:
@@ -3035,7 +3005,6 @@ class GeneratorStorage:
                WHERE run_id = ? AND iteration = ? AND outcome = ?""",
             (json.dumps(checkpoint, ensure_ascii=False), run_id, iteration, checkpoint['outcome']),
         )
-        await conn.commit()
         return cur.rowcount > 0
 
     async def get_run_iterations(
@@ -3234,7 +3203,6 @@ class GeneratorStorage:
                 ),
             )
 
-        await conn.commit()
 
     @shared_write
     async def mark_run_error(self, run_id: str, error: str) -> None:
@@ -3264,7 +3232,6 @@ class GeneratorStorage:
             """,
             (now_iso, now_iso, error[:2000], run_id),
         )
-        await conn.commit()
 
     @shared_write
     async def mark_run_failed(self, run_id: str, error: str) -> None:
@@ -3295,7 +3262,6 @@ class GeneratorStorage:
             """,
             (now_iso, now_iso, json.dumps(config_data, default=str), error, run_id),
         )
-        await conn.commit()
 
     async def list_runs_by_type(
         self, run_type: str | None = None, limit: int = 50
@@ -3483,7 +3449,6 @@ class GeneratorStorage:
                ) VALUES(?,?,?,?, 'RUNNING',?,?)""",
             (generation_id, operation_id, generation_no, sealed_binding_sha256, now, supersedes_id),
         )
-        await conn.commit()
         return {
             "generation_id": generation_id, "operation_id": operation_id,
             "generation_no": generation_no, "sealed_binding_sha256": sealed_binding_sha256,
@@ -3532,7 +3497,6 @@ class GeneratorStorage:
              json.dumps(progress, sort_keys=True, separators=(",", ":")),
              previous_sha256, checkpoint_sha256, datetime.now(timezone.utc).isoformat()),
         )
-        await conn.commit()
         return canonical | {"checkpoint_sha256": checkpoint_sha256}
 
     @shared_write
@@ -3556,7 +3520,6 @@ class GeneratorStorage:
         )
         if cursor.rowcount != 1:
             raise ValueError("Fresh generation cannot be completed")
-        await conn.commit()
         return {"generation_id": generation_id, "status": "COMPLETE", "expected_days": expected_days}
 
     @shared_write
@@ -3583,7 +3546,6 @@ class GeneratorStorage:
             "UPDATE fresh_replay_generations SET status='SUPERSEDED' WHERE generation_id=? AND status='RUNNING'",
             (prior[0],),
         )
-        await conn.commit()
         return await self.start_fresh_generation(
             operation_id, sealed_binding_sha256, supersedes_id=prior[0]
         )
@@ -3633,7 +3595,6 @@ class GeneratorStorage:
                 "UPDATE generator_strategies SET fitness_json = ? WHERE id = ?",
                 (json.dumps(existing, default=str), strategy_id),
             )
-            await conn.commit()
 
     async def get_run_error_message(self, run_id: str) -> str | None:
         """Retorna el error_message de un run, o None si no existe o está vacío."""
@@ -3694,7 +3655,6 @@ class GeneratorStorage:
         )
         run_deleted = cursor.rowcount
 
-        await conn.commit()
         logger.info(
             "GeneratorStorage: run %s eliminado (%d estrategias)", run_id, strats_deleted
         )
@@ -3813,7 +3773,6 @@ class GeneratorStorage:
                 now_iso,
             ),
         )
-        await conn.commit()
         logger.info("GeneratorStorage: manual run %s creado (pending)", run_id)
 
     # ── Métodos de consulta de trades (Fase 2) ─────────────────────────────────
@@ -4138,7 +4097,6 @@ class GeneratorStorage:
         cur = await conn.execute("""UPDATE generator_runs SET status='stopped', completed_at=?, updated_at=?
             WHERE run_id=? AND run_type IN ('manual','auto') AND status IN ('pending','in_progress','running','paused')
               AND worker_pid IS ? AND worker_created IS ?""", (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created')))
-        await conn.commit()
         return cur.rowcount == 1
 
     async def list_running_batch_runs(self) -> list[dict]:
@@ -4163,7 +4121,6 @@ class GeneratorStorage:
               AND worker_pid IS ? AND worker_created IS ? AND worker_heartbeat_at IS ?
               AND launch_nonce IS ? AND launch_started_at IS ? AND status IS ?""",
             (now, now, row['run_id'], row.get('worker_pid'), row.get('worker_created'), row.get('worker_heartbeat_at'), row.get('launch_nonce'), row.get('launch_started_at'), row.get('status')))
-        await conn.commit()
         return cur.rowcount == 1
 
     async def get_running_batch_run(self) -> dict | None:
@@ -4199,4 +4156,3 @@ class GeneratorStorage:
             """,
             (now_iso, now_iso, run_id),
         )
-        await conn.commit()

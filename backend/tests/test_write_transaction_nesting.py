@@ -1,0 +1,163 @@
+"""T5 (S4): nested units, child tasks, shared lock per connection, Data-style load."""
+import asyncio
+import time
+
+import aiosqlite
+import pytest
+import pytest_asyncio
+
+from backend.generator.storage import GeneratorStorage
+from backend.storage.database import Database
+
+
+def _metric(ts):
+    return {"timestamp": ts, "delta": 1.0}
+
+
+async def _count(path, ts=None):
+    async with aiosqlite.connect(path) as other:
+        if ts is None:
+            q, args = "SELECT COUNT(*) FROM metrics_history", ()
+        else:
+            q, args = "SELECT COUNT(*) FROM metrics_history WHERE timestamp=?", (ts,)
+        async with other.execute(q, args) as cur:
+            return (await cur.fetchone())[0]
+
+
+async def _stop_flag(path, run_id="r1"):
+    async with aiosqlite.connect(path) as other:
+        async with other.execute("SELECT stop_requested FROM generator_runs WHERE run_id=?", (run_id,)) as cur:
+            return (await cur.fetchone())[0]
+
+
+@pytest_asyncio.fixture
+async def env(tmp_path):
+    path = str(tmp_path / "nest.db")
+    db = Database(path)
+    await db.connect()
+    storage = GeneratorStorage(db)
+    await storage.initialize()
+    async with db._conn.execute("PRAGMA table_info(generator_runs)") as cur:
+        columns = await cur.fetchall()
+    values = {"run_id": "r1", "run_type": "llm", "status": "running"}
+    for _, name, kind, notnull, default, _pk in columns:
+        if notnull and default is None and name not in values:
+            values[name] = 0 if any(t in (kind or "").upper() for t in ("INT", "REAL")) else "x"
+    await db._conn.execute(
+        f"INSERT INTO generator_runs ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+        tuple(values.values()))
+    await db._conn.commit()
+    yield path, db, storage
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_outer_unit_rolls_back_a_nested_generator_write(env):
+    path, db, storage = env
+    with pytest.raises(ValueError):
+        async with db.write_transaction():
+            await db.insert_metrics("5m", _metric(1))
+            assert await storage.request_llm_stop("r1") is True
+            raise ValueError("outer fails after the nested write")
+    assert await _count(path, 1) == 0
+    assert await _stop_flag(path) == 0  # the nested write must not have committed the outer unit
+    assert db._conn.in_transaction is False
+
+
+@pytest.mark.asyncio
+async def test_a_failed_nested_write_rolls_back_only_itself(env):
+    path, db, storage = env
+
+    async def bad_nested():
+        async with db.write_transaction() as conn:
+            await conn.execute("UPDATE generator_runs SET stop_requested=1 WHERE run_id='r1'")
+            raise RuntimeError("inner fails")
+
+    async with db.write_transaction():
+        await db.insert_metrics("5m", _metric(2))
+        with pytest.raises(RuntimeError):
+            await bad_nested()
+        await db.insert_metrics("5m", _metric(3))
+    assert await _count(path, 2) == 1 and await _count(path, 3) == 1
+    assert await _stop_flag(path) == 0
+    assert db._conn.in_transaction is False
+
+
+@pytest.mark.asyncio
+async def test_child_task_joins_the_open_unit_instead_of_deadlocking(env):
+    path, db, _storage = env
+    async with db.write_transaction():
+        await asyncio.wait_for(asyncio.create_task(db.insert_metrics("5m", _metric(4))), timeout=2)
+    assert await _count(path, 4) == 1
+
+
+@pytest.mark.asyncio
+async def test_child_task_that_outlives_its_unit_waits_its_turn(env):
+    path, db, _storage = env
+    go = asyncio.Event()
+
+    async def late_writer():
+        await go.wait()
+        await db.insert_metrics("5m", _metric(5))
+
+    async with db.write_transaction():
+        late = asyncio.create_task(late_writer())
+    holder_in = asyncio.Event()
+    holder_out = asyncio.Event()
+
+    async def holder():
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 6)")
+            holder_in.set()
+            await holder_out.wait()
+
+    h = asyncio.create_task(holder())
+    await holder_in.wait()
+    go.set()
+    await asyncio.sleep(0.2)
+    assert not late.done()  # the unit it was born in has ended: it must wait for the lock
+    holder_out.set()
+    await asyncio.gather(h, late)
+    assert await _count(path, 5) == 1 and await _count(path, 6) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_wrappers_of_one_connection_share_the_lock(env):
+    path, db, _storage = env
+    twin = Database(path)
+    twin._conn = db._conn  # backend/generator/worker.py wraps one connection twice
+    inside = asyncio.Event()
+    release = asyncio.Event()
+
+    async def holder():
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 7)")
+            inside.set()
+            await release.wait()
+
+    h = asyncio.create_task(holder())
+    await inside.wait()
+    other = asyncio.create_task(twin.insert_metrics("5m", _metric(8)))
+    await asyncio.sleep(0.2)
+    assert not other.done()
+    release.set()
+    await asyncio.gather(h, other)
+    assert await _count(path, 7) == 1 and await _count(path, 8) == 1
+
+
+@pytest.mark.asyncio
+async def test_data_style_load_completes_without_loss(env):
+    path, db, _storage = env
+    before = await _count(path)
+    started = time.monotonic()
+
+    async def writer(base):
+        for i in range(50):
+            await db.insert_metrics("5m", _metric(10_000 + base * 100 + i))
+            await db.insert_liquidations([{"timestamp": 10_000 + base * 100 + i, "side": "SELL", "price": 1.0, "quantity": 0.1, "value_usd": 0.1}])
+
+    await asyncio.wait_for(asyncio.gather(*(writer(b) for b in range(20))), timeout=60)
+    elapsed = time.monotonic() - started
+    assert await _count(path) - before == 1000
+    assert db._conn.in_transaction is False
+    assert elapsed < 30, f"2,000 serialized writes took {elapsed:.1f}s"
