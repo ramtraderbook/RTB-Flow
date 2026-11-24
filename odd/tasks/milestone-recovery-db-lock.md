@@ -9,9 +9,10 @@ Fix the Lab defect where milestone recovery failed with `database is locked` eve
 
 ## Tasks
 
-- T1 — S1, S2 — identify the lock holder and the code path that leaves a write transaction open; reproduce it in a test — inline/explore — commit: pending
-- T2 — S1 — fix with RED/GREEN tests, regression suite — inline — commit: pending
-- T3 — S1 — Judgment Day plus deploy (Lab restart) — commit: pending
+- T1 — S1, S2 — identify the lock holder — partial: mechanism proven (a failed shared write leaves the connection in a transaction), 5-hour holder not proven ✅
+- T2 — S1 — fix — 634e544d ✅
+- T3 — S1 — Judgment Day APPROVED (round 1, 62a32187; final 2391 passed, 1 skipped); deployed with a Lab restart at 19:23 UTC on 2026-11-24 ✅
+- T4 — open, not authorized yet: harden the ~40 other shared-connection writes (one serialized write path or dedicated connections).
 
 ## Log
 
