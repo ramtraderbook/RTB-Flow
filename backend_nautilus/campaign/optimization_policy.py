@@ -54,9 +54,22 @@ def prefilter(cribado_metrics, min_trades):
     return bool(values is not None and values[0] >= min_trades and values[1] > 0)
 
 
-def shortlist(plan_points, kept_ids, k):
-    chosen = [point['point_id'] for point in plan_points if point['point_id'] in kept_ids][:k]
-    return chosen or ['p0000']
+def shortlist(plan_points, kept_pnl, k):
+    """Which points earn a fresh Replay (owner decision 2026-11-24, L10).
+
+    The base point p0000 is ALWAYS replayed. The remaining k-1 slots go to the
+    surviving neighbours with the highest Cribado PnL (ties: grid order). This
+    ordering only selects what to replay: the Replay objective alone picks the
+    winner, and the Cribado ordering is never stored as performance evidence.
+    The result is returned in grid order for deterministic artifacts."""
+    if not plan_points:
+        return []
+    base = plan_points[0]['point_id']
+    order = {point['point_id']: index for index, point in enumerate(plan_points)}
+    ranked = sorted((pid for pid in kept_pnl if pid != base and pid in order),
+                    key=lambda pid: (-kept_pnl[pid], order[pid]))
+    chosen = {base, *ranked[:max(0, k - 1)]}
+    return [point['point_id'] for point in plan_points if point['point_id'] in chosen]
 
 
 def _validated(metrics):
@@ -139,7 +152,7 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
                 raise ValueError('execution settings differ across points')
             return metrics
 
-        kept = set()
+        kept = {}
         for point in stored:
             entry = point.get('cribado')
             metrics = read_metrics(entry, point, 'compat_fixed_slippage')
@@ -148,7 +161,7 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
             if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('kept') is not keep:
                 raise ValueError('cribado evaluation mismatch')
             if keep:
-                kept.add(point['point_id'])
+                kept[point['point_id']] = values[1]
         chosen = shortlist(plan['points'], kept, config['shortlist_k'])
         if artifact.get('shortlist') != chosen:
             raise ValueError('shortlist mismatch')

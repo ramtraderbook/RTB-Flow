@@ -28,9 +28,13 @@ def test_selection_and_verdict():
     assert not prefilter({'total_trades': 9, 'total_pnl_haircut': 1}, 10)
     assert not prefilter({'total_trades': 10, 'total_pnl_haircut': 0}, 10)
     assert not prefilter({}, 10)
-    points = [{'point_id': 'p0000'}, {'point_id': 'p0001'}, {'point_id': 'p0002'}]
-    assert shortlist(points, {'p0002', 'p0000'}, 2) == ['p0000', 'p0002']
-    assert shortlist(points, set(), 3) == ['p0000']
+    points = [{'point_id': f'p000{i}'} for i in range(5)]
+    # Base always replayed; remaining slots go to the best Cribado survivors (ties: grid order).
+    assert shortlist(points, {'p0000': 1, 'p0001': 5, 'p0002': 50, 'p0003': 20, 'p0004': 20}, 3) == ['p0000', 'p0002', 'p0003']
+    assert shortlist(points, {'p0001': 5, 'p0003': 20, 'p0004': 20}, 3) == ['p0000', 'p0003', 'p0004']
+    assert shortlist(points, {}, 3) == ['p0000']
+    assert shortlist(points, {'p0004': 99}, 1) == ['p0000']
+    assert shortlist(points, {'p0004': 99, 'p0001': 1}, 2) == ['p0000', 'p0004']
     assert objective(replay(), 10) == 5
     for m in (replay(dd=0), replay(pnl=0), replay(trades=9), replay(dd=float('inf')), dict(replay(), execution_mode='compat_fixed_slippage')):
         assert objective(m, 10) is None

@@ -6,7 +6,7 @@ Antes de Replay, OOS o WFO, el checkout que ejecuta Campaign necesita un resumen
 
 ## Optimización opcional antes del mint
 
-Incluya en el JSON de `approve-parameters` por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes no pueden modificar el mapping `parameters` superior del YAML; si existe, debe coincidir con los parámetros aprobados. Cribado solo descarta; la lista corta sigue el orden de grilla y Replay fresco elige por `total_pnl_haircut / max_drawdown_abs`. Cada punto ejecutado cuenta como trial DSR. El ganador reemplaza el YAML antes del mint; los ejemplos ligados a la base se aceptan mediante linaje auditado. No es aprobación financiera.
+Incluya en el JSON de `approve-parameters` por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes no pueden modificar el mapping `parameters` superior del YAML; si existe, debe coincidir con los parámetros aprobados. Cribado descarta y ordena solo para elegir la lista corta (base siempre incluida + los `shortlist_k - 1` mejores supervivientes por PnL de Cribado); Replay fresco elige por `total_pnl_haircut / max_drawdown_abs`. Cada punto ejecutado cuenta como trial DSR. El ganador reemplaza el YAML antes del mint; los ejemplos ligados a la base se aceptan mediante linaje auditado. No es aprobación financiera.
 
 Presupueste el costo de todos los puntos y hasta tres Replays: `--run-timeout-s` limita el wrapper completo, un proceso que ejecuta muchos replays. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
 

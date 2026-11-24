@@ -108,12 +108,12 @@ def execute(args, runner=None):
                 entry.update(max_drawdown_abs=dd if _number(dd) else None, objective=score, selectable=score is not None)
             return entry, item
 
-        points, kept = [], set()
+        points, kept = [], {}
         for point in plan['points']:
             entry, _ = run_point(point, 'cribado')
             points.append({'point_id': point['point_id'], 'yaml_sha256': point['yaml_sha256'], 'cribado': entry})
             if entry['kept']:
-                kept.add(point['point_id'])
+                kept[point['point_id']] = entry['pnl']
         chosen = shortlist(plan['points'], kept, config['shortlist_k'])
         results = {}
         for point, row in zip(plan['points'], points):

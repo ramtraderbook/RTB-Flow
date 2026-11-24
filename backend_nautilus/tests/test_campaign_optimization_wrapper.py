@@ -50,7 +50,7 @@ def test_roundtrip_order_resume_and_tamper(setup):
     runner = Runner({'p0000': -1, 'p0001': 5, 'p0002': 100})
     assert wrapper.execute(args, runner) == 0
     assert verify(args, declaration)[0] == Verdict.PASS
-    assert [Path(c[c.index('--output') + 1]).name for c in runner.calls] == ['p0000', 'p0001', 'p0002', 'p0001', 'p0002']
+    assert [Path(c[c.index('--output') + 1]).name for c in runner.calls] == ['p0000', 'p0001', 'p0002', 'p0000', 'p0002']  # base always replayed + best Cribado survivor
     for command in runner.calls:
         assert command[command.index('--from') + 1] == args.is_from
         assert command[command.index('--to') + 1] == args.is_to
