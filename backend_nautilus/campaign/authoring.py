@@ -637,6 +637,18 @@ def approve_parameters(
             f"ninguna fila mutada"
         )
     canonical_params_json = _canonicalize_params_json(params_json)
+    # JD-A-108: the pre-mint optimization only runs in IDEA/GENERATED, so a new or
+    # changed `optimization` declaration is refused once static validation started.
+    full_row = store.get_candidate_full(candidate_id)
+    previous = full_row["params_json"] if full_row is not None else None
+    previous_opt = json.loads(previous).get("optimization") if previous else None
+    new_opt = json.loads(canonical_params_json).get("optimization")
+    if (new_opt is not None or previous_opt is not None) and new_opt != previous_opt \
+            and current_state.value not in ("IDEA", "GENERATED"):
+        raise ApprovalNotAllowedInState(
+            f"candidate_id={candidate_id!r} esta en state={current_state.value!r}; "
+            "la declaracion 'optimization' solo puede aprobarse o cambiarse en IDEA/GENERATED"
+        )
     approved_params_sha256 = hashlib.sha256(
         canonical_params_json.encode("utf-8")
     ).hexdigest()

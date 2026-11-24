@@ -9,7 +9,7 @@ from backend_nautilus.campaign.optimization_policy import (validate_declaration,
 
 
 def replay(pnl=10, trades=10, dd=2):
-    return {'total_trades': trades, 'total_pnl_haircut': pnl, 'max_drawdown_abs': dd, 'result_class': 'VALIDATED', 'execution_mode': 'nautilus_trade_fill'}
+    return {'total_trades': trades, 'total_pnl_haircut': pnl, 'max_drawdown_abs': dd, 'result_class': 'VALIDATED', 'execution_mode': 'nautilus_trade_fill', 'initial_capital': 500.0, 'leverage': 5, 'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
 
 
 def test_declaration():
@@ -21,6 +21,10 @@ def test_declaration():
 
 def test_selection_and_verdict():
     assert prefilter({'total_trades': 10, 'total_pnl_haircut': 1}, 10)
+    assert prefilter({'total_trades': 10, 'total_pnl': 1}, 10)
+    assert not prefilter({'total_trades': 10, 'total_pnl': -1}, 10)
+    assert not prefilter({'total_trades': 10, 'total_pnl': 1, 'total_pnl_haircut': -1}, 10)
+    assert objective({**replay(), 'total_pnl': 10, 'total_pnl_haircut': None}) is None
     assert not prefilter({'total_trades': 9, 'total_pnl_haircut': 1}, 10)
     assert not prefilter({'total_trades': 10, 'total_pnl_haircut': 0}, 10)
     assert not prefilter({}, 10)
@@ -54,6 +58,7 @@ def test_artifact_rederivation_and_tampering(tmp_path):
             metric = replay() | {'strategy_yaml_sha256': p['yaml_sha256'], 'date_from': '2026-01-01', 'date_to': '2026-01-02'}
             if stage == 'cribado':
                 metric['execution_mode'] = 'compat_fixed_slippage'
+                metric['total_pnl'] = metric.pop('total_pnl_haircut')
             data = json.dumps(metric).encode()
             (directory / 'metrics.json').write_bytes(data)
             point[stage] = {'result_dir': str(directory), 'metrics_sha256': hashlib.sha256(data).hexdigest(), 'trades': 10, 'pnl': 10}

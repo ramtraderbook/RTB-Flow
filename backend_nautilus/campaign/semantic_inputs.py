@@ -31,6 +31,7 @@ class SemanticInputs:
     day_windows: tuple[ReplayDayWindow, ...]
     examples_bound_to: str | None = None
     promoted_from: str | None = None
+    promoted_to: str | None = None
 
 
 def _previous_day(value: str) -> str:
@@ -119,4 +120,5 @@ def load_semantic_inputs(
             campaign_id=campaign_id, window_from=window.date_from, window_to=window.date_to,
         )
         windows.append(window)
-    return SemanticInputs(authored, tuple(windows), binding, promoted_from)
+    return SemanticInputs(authored, tuple(windows), binding, promoted_from,
+                          expected_yaml_sha256 if binding == 'base' else None)

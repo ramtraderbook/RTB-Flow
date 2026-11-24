@@ -39,17 +39,18 @@ def validate_declaration(declaration):
     return {'parameters': parameters, 'max_points': maximum, 'shortlist_k': k, 'min_trades': minimum}
 
 
-def _trades_pnl(metrics):
+def _trades_pnl(metrics, *, cribado=False):
     if not isinstance(metrics, dict):
         return None
-    trades, pnl = metrics.get('total_trades'), metrics.get('total_pnl_haircut')
+    trades = metrics.get('total_trades')
+    pnl = metrics.get('total_pnl_haircut', metrics.get('total_pnl') if cribado else None)
     if type(trades) is not int or trades < 0 or not _number(pnl):
         return None
     return trades, pnl
 
 
 def prefilter(cribado_metrics, min_trades):
-    values = _trades_pnl(cribado_metrics)
+    values = _trades_pnl(cribado_metrics, cribado=True)
     return bool(values is not None and values[0] >= min_trades and values[1] > 0)
 
 
@@ -91,7 +92,8 @@ def verdict(shortlisted_points, metrics_by_id, min_trades=10):
     return Verdict.INCONCLUSIVE
 
 
-def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, is_window, expected_replay_identity):
+def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, is_window, expected_replay_identity,
+                                 artifact_bytes=None):
     """Recompute every decision from hash-bound metrics, read once per entry."""
     def fail(reason):
         return Verdict.INCONCLUSIVE, None, reason
@@ -99,7 +101,8 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
     try:
         config = validate_declaration(declaration)
         plan, _ = build_grid_plan(yaml_bytes, config['parameters'], config['max_points'], load_strategy=load_strategy)
-        artifact = json.loads(Path(path).read_bytes())
+        # JD-A-110/116: callers pass the exact bytes they hash; verify those bytes only.
+        artifact = json.loads(artifact_bytes if artifact_bytes is not None else Path(path).read_bytes())
         if not isinstance(artifact, dict) or artifact.get('status') != 'complete':
             return fail('artifact not complete')
         if not isinstance(expected_replay_identity, str) or not expected_replay_identity or artifact.get('replay_identity') != expected_replay_identity:
@@ -114,6 +117,8 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
         if not isinstance(stored, list) or [(p.get('point_id'), p.get('yaml_sha256')) if isinstance(p, dict) else None for p in stored] != [(p['point_id'], p['yaml_sha256']) for p in plan['points']]:
             return fail('points mismatch')
 
+        settings = {}
+
         def read_metrics(entry, point, mode):
             if not isinstance(entry, dict):
                 raise ValueError('missing metrics entry')
@@ -123,13 +128,22 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
             metrics = json.loads(data)
             if not isinstance(metrics, dict) or (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window) or metrics.get('strategy_yaml_sha256') != point['yaml_sha256'] or metrics.get('execution_mode') != mode:
                 raise ValueError('metrics context mismatch')
+            # JD-A-114: every point of a phase must share the same execution settings.
+            required = ('initial_capital', 'leverage', 'fees_pct', 'slippage_pct') + (
+                ('maker_fees_pct',) if mode == 'nautilus_trade_fill' else ())
+            for key in required:
+                if not _number(metrics.get(key)):
+                    raise ValueError(f'execution setting {key} missing')
+            current = tuple(metrics.get(key) for key in ('initial_capital', 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct'))
+            if settings.setdefault(mode, current) != current:
+                raise ValueError('execution settings differ across points')
             return metrics
 
         kept = set()
         for point in stored:
             entry = point.get('cribado')
             metrics = read_metrics(entry, point, 'compat_fixed_slippage')
-            values = _trades_pnl(metrics)
+            values = _trades_pnl(metrics, cribado=True)
             keep = prefilter(metrics, config['min_trades'])
             if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('kept') is not keep:
                 raise ValueError('cribado evaluation mismatch')

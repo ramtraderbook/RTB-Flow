@@ -52,7 +52,13 @@ def _bind_day_windows(
     """Liga el plan completo a sus ejemplos y YAML, sin conceder autoridad."""
     if not isinstance(inputs, SemanticInputs) or not isinstance(inputs.examples_file, AcceptanceExamplesFile):
         raise UnsafeArtifact("prepared semantic inputs are malformed")
-    if inputs.examples_file.strategy_yaml_sha256 != yaml_sha256:
+    bound_sha = inputs.examples_file.strategy_yaml_sha256
+    # JD-A-107: examples authored for the base version are valid for an optimized
+    # winner only through the lineage proven by load_semantic_inputs (promotion audit).
+    lineage_ok = (getattr(inputs, 'examples_bound_to', None) == 'base'
+                  and getattr(inputs, 'promoted_from', None) == bound_sha
+                  and getattr(inputs, 'promoted_to', None) == yaml_sha256)
+    if bound_sha != yaml_sha256 and not lineage_ok:
         raise UnsafeArtifact("prepared semantic inputs are not bound to YAML")
     examples, windows = inputs.examples_file.examples, inputs.day_windows
     if not isinstance(examples, tuple) or not isinstance(windows, tuple) or not examples or len(examples) != len(windows):

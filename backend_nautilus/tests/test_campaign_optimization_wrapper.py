@@ -35,7 +35,7 @@ class Runner:
         point = directory.name
         crib = '--use-nautilus-cache' in command
         data = (Path(get('--strategies-dir')) / (get('--strategy') + '.yaml')).read_bytes()
-        metrics = {'strategy_yaml_sha256': hashlib.sha256(data).hexdigest(), 'date_from': get('--from'), 'date_to': get('--to'), 'total_trades': 10, 'total_pnl_haircut': self.crib.get(point, 10) if crib else self.replay, 'max_drawdown_abs': 2, 'result_class': 'SCREENING' if crib else 'VALIDATED', 'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill'}
+        metrics = {'strategy_yaml_sha256': hashlib.sha256(data).hexdigest(), 'date_from': get('--from'), 'date_to': get('--to'), 'total_trades': 10, 'total_pnl_haircut': self.crib.get(point, 10) if crib else self.replay, 'max_drawdown_abs': 2, 'initial_capital': 500.0, 'leverage': 5, 'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01, 'result_class': 'SCREENING' if crib else 'VALIDATED', 'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill'}
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'metrics.json').write_text(json.dumps(metrics))
         return SimpleNamespace(returncode=0)

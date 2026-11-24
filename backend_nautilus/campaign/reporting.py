@@ -973,26 +973,51 @@ def build_candidate_status_report(
             _check_smoke_verdict_domain(candidate_id=candidate_id, stored_verdict=stored_verdict)
 
         integrity_checked = False
-        if gate_id == "optimization":
-            from backend_nautilus.campaign.library import get_strategy_config, list_optimization_promotions
+        if gate_id == "optimization" and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):
+            from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, list_optimization_promotions
             from backend_nautilus.campaign.optimization_policy import verify_optimization_artifact
             from backend_nautilus.approval.optimization_checkpoint import _load_strategy, _dispatches, plan_digest
             try:
-                artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))
+                # JD-A-116: verify exactly the bytes whose hash was checked.
+                raw_artifact = _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+                artifact = json.loads(raw_artifact)
                 config = get_strategy_config(store, details['base_config_id'])
                 version = store.get_strategy_version(config['version_id'])
                 params = json.loads(candidate_row['params_json'])
                 window = tuple(store.get_in_sample_window(campaign_id))
-                verdict, summary, reason = verify_optimization_artifact(row['artifact_path'], version['yaml_bytes'], params['optimization'], _load_strategy, window, details['replay_identity'])
+                verdict, summary, reason = verify_optimization_artifact(row['artifact_path'], version['yaml_bytes'], params['optimization'], _load_strategy, window, details['replay_identity'], artifact_bytes=raw_artifact)
                 dispatches = _dispatches(artifact, window)
                 if (reason is not None or verdict.value != stored_verdict or details['verdict'] != stored_verdict
                         or details['summary'] != summary or details['dispatches'] != dispatches
                         or details['plan_sha256'] != artifact['plan_sha256']
-                        or details['plan_digest'] != plan_digest(artifact['plan_sha256'], window, details['replay_identity'])
+                        or details['plan_digest'] not in (plan_digest(artifact['plan_sha256'], window, details['replay_identity']),
+                                                          plan_digest(artifact['plan_sha256'], window, details['replay_identity'],
+                                                                      details.get('approved_params_sha256')))
                         or details['winner_yaml_sha256'] != (summary.get('winner') or {}).get('yaml_sha256')):
                     raise ValueError('optimization evidence disagrees')
                 promotions = list_optimization_promotions(store, candidate_id)
-                promoted = next((p['config_id'] for p in promotions if p['previous_config_id'] == details['base_config_id']), details['base_config_id'])
+                promoted = details['base_config_id']
+                if stored_verdict == Verdict.PASS.value:
+                    # JD-A-115: a non-base winner must have been installed: audited promotion
+                    # base -> winner and the candidate currently linked to the winner config.
+                    # The installed config is DERIVED from the verified winner, never taken
+                    # from the stored details (JD-A-115).
+                    from backend_nautilus.campaign.library import _config_id
+                    base_row = store._get_strategy_config(details['base_config_id'])
+                    verified_winner = summary.get('winner') or {}
+                    base_is_winner = verified_winner.get('yaml_sha256') == config['version_id']
+                    promoted = (details['base_config_id'] if base_is_winner
+                                else _config_id(verified_winner['yaml_sha256'], base_row['brief_json']))
+                    if details.get('winner_config_id') != promoted:
+                        raise ValueError('stored winner configuration disagrees with the verified winner')
+                    if not base_is_winner and get_strategy_config(store, promoted)['version_id'] != verified_winner['yaml_sha256']:
+                        raise ValueError('installed winner version disagrees with the verified winner')
+                    if promoted != details['base_config_id']:
+                        if not any(p['previous_config_id'] == details['base_config_id'] and p['config_id'] == promoted
+                                   for p in promotions):
+                            raise ValueError('optimization winner was never promoted')
+                        if get_config_candidate_link(store, promoted, candidate_id) is None:
+                            raise ValueError('candidate is not linked to the optimization winner')
                 details = {'verdict': verdict.value, 'shortlist': summary['shortlist'], 'winner': summary['winner'],
                            'discarded': sum(not p['cribado']['kept'] for p in artifact['points']),
                            'dispatch_count': len(dispatches), 'base_config_id': details['base_config_id'], 'promoted_config_id': promoted}

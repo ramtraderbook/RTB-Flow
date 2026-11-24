@@ -212,9 +212,14 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     # Pre-mint optimization (L4-L6): runs before static validation and
                     # only when the approved parameters declare it.
                     def opt_preflight():
-                        report = run_preflight(db_path, campaign_id, candidate_id, stage='cribado',
-                                               providers=preflight_providers)
-                        return None if report['ok'] else {'status': 'PREFLIGHT_BLOCKED', 'report': report}
+                        # JD-A-113: the wrapper runs both Cribado and fresh Replay, so both
+                        # preflights (incl. Replay fidelity freshness and IS OI coverage) gate it.
+                        for stage_name in ('cribado', 'replay'):
+                            report = run_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
+                                                   providers=preflight_providers)
+                            if not report['ok']:
+                                return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
+                        return None
 
                     def opt_claim(digest):
                         opt_runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())

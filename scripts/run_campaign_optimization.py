@@ -89,12 +89,16 @@ def execute(args, runner=None):
                 if stage == 'cribado':
                     command += ['--use-nautilus-cache', '--execution-mode', 'compat_fixed_slippage']
                 command += ['--output', str(directory), '--yes']
+                # JD-A-106: mark the dispatch BEFORE running so an interrupted point is
+                # still counted as a DSR trial by the parent.
+                progress.setdefault('dispatched', {})[key] = point['yaml_sha256']
+                progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
                 if runner(command).returncode != 0:
                     raise ValueError('child failed')
                 data, item = read_valid()
                 progress['points'][key] = {'yaml_sha256': point['yaml_sha256'], 'metrics_sha256': _digest(data)}
                 progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
-            values = _trades_pnl(item)
+            values = _trades_pnl(item, cribado=(stage == 'cribado'))
             entry = {'result_dir': str(directory), 'metrics_sha256': _digest(data), 'trades': values[0] if values else None, 'pnl': values[1] if values else None}
             if stage == 'cribado':
                 entry['kept'] = prefilter(item, config['min_trades'])

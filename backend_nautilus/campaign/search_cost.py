@@ -45,7 +45,10 @@ def _optimization_attempts(row):
                     or not row['is_from'] <= start <= end <= row['is_to']
                     or not isinstance(config, dict) or not config):
                 raise ValueError('invalid optimization dispatch identity')
-            identity = {'optimization_gate_result_id': row['id'], 'dispatch_index': index,
+            # Same configuration tested again (an identical retry) is the same trial,
+            # so the identity excludes the gate row and dispatch position (post-JD
+            # follow-up to JD-A-106/B-104).
+            identity = {'optimization_dispatch': True,
                         'point_id': point_id, 'phase': phase, 'yaml_sha256': yaml_sha,
                         'window_from': start, 'window_to': end, 'execution_config': config}
             yield (uuid.uuid4().hex, row['campaign_id'], row['candidate_id'], _digest(identity),

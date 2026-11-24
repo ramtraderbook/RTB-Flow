@@ -636,6 +636,7 @@ class CampaignStore:
         ts_ms: int,
         actor: str,
         reason: str | None = None,
+        expected_approved_params_sha256: str | None = None,
     ) -> int:
         """Entrypoint fusionado de `machine.apply_gate_result` (design.md
         D-3): INSERT de evidencia + CAS del estado + INSERT del log de
@@ -666,11 +667,21 @@ class CampaignStore:
                 ),
             )
             gate_result_id = cursor.lastrowid
-            cas_cursor = self._conn.execute(
-                "UPDATE campaign_candidates SET state = ?, updated_at_ms = ? "
-                "WHERE candidate_id = ? AND campaign_id = ? AND state = ?",
-                (to_state, ts_ms, candidate_id, campaign_id, from_state),
-            )
+            if expected_approved_params_sha256 is None:
+                cas_cursor = self._conn.execute(
+                    "UPDATE campaign_candidates SET state = ?, updated_at_ms = ? "
+                    "WHERE candidate_id = ? AND campaign_id = ? AND state = ?",
+                    (to_state, ts_ms, candidate_id, campaign_id, from_state),
+                )
+            else:
+                # JD-A-112: optional CAS on the approval the evaluated run was bound to.
+                cas_cursor = self._conn.execute(
+                    "UPDATE campaign_candidates SET state = ?, updated_at_ms = ? "
+                    "WHERE candidate_id = ? AND campaign_id = ? AND state = ? "
+                    "AND approved_params_sha256 = ?",
+                    (to_state, ts_ms, candidate_id, campaign_id, from_state,
+                     expected_approved_params_sha256),
+                )
             if cas_cursor.rowcount != 1:
                 raise StaleStateError(
                     f"CAS fallo para candidate_id={candidate_id!r} via gate "

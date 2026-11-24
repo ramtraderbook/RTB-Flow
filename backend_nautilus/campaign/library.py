@@ -132,8 +132,22 @@ def attach_config_to_candidate(store: CampaignStore, config_id: str, campaign_id
 def promote_optimized_version(store: CampaignStore, *, campaign_id: str, candidate_id: str,
                               expected_config_id: str, new_yaml_bytes: bytes,
                               new_yaml_sha256: str, expected_state: str,
-                              expected_approved_params_sha256: str) -> dict:
-    """Relink a pre-mint candidate and retain its immutable base request."""
+                              expected_approved_params_sha256: str,
+                              gate_evidence: dict | None = None) -> dict:
+    """Relink a pre-mint candidate and retain its immutable base request.
+
+    JD-A-103: when `gate_evidence` is given, the optimization PASS row is inserted in
+    the SAME transaction as the relink, so a PASS can never exist without the winner
+    being installed (nor the winner without its evidence)."""
+    def insert_evidence():
+        if gate_evidence is not None:
+            store._conn.execute(
+                "INSERT INTO campaign_gate_results (campaign_id, candidate_id, gate_id, verdict, "
+                "artifact_path, artifact_sha256, details_json, produced_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (gate_evidence['campaign_id'], gate_evidence['candidate_id'], gate_evidence['gate_id'],
+                 gate_evidence['verdict'], gate_evidence['artifact_path'], gate_evidence['artifact_sha256'],
+                 gate_evidence['details_json'], gate_evidence['produced_at_ms']))
+
     def operation():
         candidate = store.get_candidate(candidate_id)
         link = store._promotion_link(campaign_id, candidate_id)
@@ -167,6 +181,7 @@ def promote_optimized_version(store: CampaignStore, *, campaign_id: str, candida
         store._register_strategy_config(new_config, new_yaml_sha256, base['brief_json'])
         store._promote_link(campaign_id, candidate_id, expected_config_id, new_config,
                             expected_state, expected_approved_params_sha256)
+        insert_evidence()
         return result
     return store._link_transaction(operation, write=True)
 
