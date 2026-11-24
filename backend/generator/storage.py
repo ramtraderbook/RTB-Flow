@@ -1595,32 +1595,41 @@ class GeneratorStorage:
     ) -> bool:
         now = datetime.now(timezone.utc)
         lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
-        async def write():
-            return await self._db._conn.execute(
-                """UPDATE generator_milestones
-                      SET lease_owner=?, lease_until=?, updated_at=?
-                    WHERE run_id=?
-                      AND (lease_owner IS NULL OR lease_owner=? OR lease_until < ?)""",
-                (owner, lease_until, now.isoformat(), run_id, owner, now.isoformat()),
-            )
-        cursor = await self._shared_write(write)
-        return cursor.rowcount == 1
+        rowcount = await self._milestone_write(
+            """UPDATE generator_milestones
+                  SET lease_owner=?, lease_until=?, updated_at=?
+                WHERE run_id=?
+                  AND (lease_owner IS NULL OR lease_owner=? OR lease_until < ?)""",
+            (owner, lease_until, now.isoformat(), run_id, owner, now.isoformat()),
+        )
+        return rowcount == 1
 
-    async def _shared_write(self, write):
-        """Run one shared-connection write and commit; roll back if it fails.
+    async def _milestone_write(self, sql: str, params: tuple) -> int:
+        """Isolate milestone writes from concurrent shared-connection transactions."""
+        import aiosqlite
 
-        A failed write must never leave the shared connection inside a transaction:
-        that pins it to an old snapshot and blocks every dedicated BEGIN IMMEDIATE.
-        """
-        conn = self._db._conn
+        async def connect():
+            return await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
+
+        opening = asyncio.create_task(connect())
         try:
-            result = await write()
-            await conn.commit()
-            return result
-        except BaseException:
-            if conn.in_transaction:
-                await conn.rollback()
+            tx = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            tx = await opening
+            await tx.close()
             raise
+        try:
+            await tx.execute("BEGIN IMMEDIATE")
+            cursor = await tx.execute(sql, params)
+            rowcount = cursor.rowcount
+            await tx.commit()
+            return rowcount
+        except Exception:
+            await tx.rollback()
+            raise
+        finally:
+            # Close is queued after any cancelled statement, releasing its lock too.
+            await tx.close()
 
     async def get_latest_milestone(self) -> dict[str, Any] | None:
         """Return the durable newest milestone for passive client rehydration."""
@@ -1644,12 +1653,12 @@ class GeneratorStorage:
             return [str(row[0]) for row in await cursor.fetchall()]
 
     async def release_milestone(self, run_id: str, owner: str) -> None:
-        await self._shared_write(lambda: self._db._conn.execute(
+        await self._milestone_write(
             """UPDATE generator_milestones
                   SET lease_owner=NULL, lease_until=NULL, updated_at=?
                 WHERE run_id=? AND lease_owner=?""",
             (datetime.now(timezone.utc).isoformat(), run_id, owner),
-        ))
+        )
 
     async def list_screening_candidates(self, run_id: str) -> list[dict[str, Any]]:
         conn = self._db._conn
@@ -2324,14 +2333,12 @@ class GeneratorStorage:
         return value
 
     async def mark_milestone_exhausted(self, run_id: str, reason: str) -> None:
-        conn = self._db._conn
-        assert conn is not None
-        await self._shared_write(lambda: conn.execute(
+        await self._milestone_write(
             """UPDATE generator_milestones SET state='COMPLETED_NO_VALIDATED_CANDIDATE',
                       terminal_reason=?, state_version=state_version+1, updated_at=?
                 WHERE run_id=? AND state IN ('GENERATING','SHORTLISTED')""",
             (reason, datetime.now(timezone.utc).isoformat(), run_id),
-        ))
+        )
 
     async def fail_milestone_admission(self, run_id: str, reason: str) -> None:
         """Fail a bundle after durable admission but before SCREENING dispatch."""

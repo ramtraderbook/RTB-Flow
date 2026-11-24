@@ -1,10 +1,8 @@
 """Live 2026-11-24: milestone recovery failed with `database is locked` every second for 5 h.
 
-Mechanism reproduced here: a shared-connection write (claim_milestone's lease UPDATE)
-fails while another connection holds the write lock. Without a rollback the shared
-connection stays inside a transaction pinned to an old WAL snapshot; once anyone else
-commits, every later write on that connection fails at once (SQLITE_BUSY_SNAPSHOT),
-no matter the busy timeout, until the process restarts.
+Milestone writes must not disturb unrelated shared transactions, even under
+contention or cancellation. Persistent lock reporting is diagnostic only; the
+original incident's lock holder remains unproven.
 """
 import asyncio
 import sqlite3
@@ -34,9 +32,8 @@ async def _setup(tmp_path):
     await shared.execute("INSERT INTO generator_milestones (run_id, state) VALUES ('r', 'GENERATING')")
     await shared.commit()
     other = await _open(path, 100)
-    storage = types.SimpleNamespace(_db=types.SimpleNamespace(_conn=shared, _path=path))
-    if hasattr(GeneratorStorage, "_shared_write"):
-        storage._shared_write = lambda write: GeneratorStorage._shared_write(storage, write)
+    storage = object.__new__(GeneratorStorage)
+    storage._db = types.SimpleNamespace(_conn=shared, _path=path)
     return shared, other, storage
 
 
@@ -51,7 +48,8 @@ async def _contend_then_commit_elsewhere(storage, other, call):
 
 
 @pytest.mark.parametrize("name", ["claim", "release", "exhaust"])
-def test_failed_shared_write_does_not_poison_the_connection(tmp_path, name):
+def test_failed_shared_write_does_not_poison_the_connection(tmp_path, name, monkeypatch):
+    monkeypatch.setattr('backend.generator.storage.DEDICATED_BUSY_TIMEOUT_S', 0.1)
     async def scenario():
         shared, other, storage = await _setup(tmp_path)
         calls = {
@@ -71,7 +69,8 @@ def test_failed_shared_write_does_not_poison_the_connection(tmp_path, name):
     asyncio.run(scenario())
 
 
-def test_dedicated_writer_is_not_blocked_after_a_failed_shared_claim(tmp_path):
+def test_dedicated_writer_is_not_blocked_after_a_failed_shared_claim(tmp_path, monkeypatch):
+    monkeypatch.setattr('backend.generator.storage.DEDICATED_BUSY_TIMEOUT_S', 0.1)
     async def scenario():
         shared, other, storage = await _setup(tmp_path)
         try:
@@ -81,6 +80,84 @@ def test_dedicated_writer_is_not_blocked_after_a_failed_shared_claim(tmp_path):
             await other.execute("BEGIN IMMEDIATE")
             await other.execute("UPDATE generator_milestones SET state='SHORTLISTED' WHERE run_id='r'")
             await other.commit()
+        finally:
+            await other.close()
+            await shared.close()
+    asyncio.run(scenario())
+
+
+def test_cancelled_claim_preserves_pending_shared_write(tmp_path, monkeypatch):
+    async def scenario():
+        shared, other, storage = await _setup(tmp_path)
+        monkeypatch.setattr('backend.generator.storage.DEDICATED_BUSY_TIMEOUT_S', 0.1)
+        try:
+            await shared.execute("UPDATE generator_milestones SET terminal_reason='stop' WHERE run_id='r'")
+            task = asyncio.create_task(GeneratorStorage.claim_milestone(storage, 'r', 'owner', lease_seconds=30))
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await shared.commit()
+            async with other.execute("SELECT terminal_reason FROM generator_milestones WHERE run_id='r'") as cursor:
+                assert (await cursor.fetchone())[0] == 'stop'
+        finally:
+            await other.close()
+            await shared.close()
+    asyncio.run(scenario())
+
+
+def test_cancelled_queued_claim_releases_dedicated_lock(tmp_path, monkeypatch):
+    import threading
+    async def scenario():
+        shared, other, storage = await _setup(tmp_path)
+        real_connect = aiosqlite.connect
+        entered, release = threading.Event(), threading.Event()
+        async def blocked_connect(*args, **kwargs):
+            conn = await real_connect(*args, **kwargs)
+            def barrier():
+                entered.set()
+                release.wait(5)
+            asyncio.create_task(conn._execute(barrier))
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            return conn
+        monkeypatch.setattr(aiosqlite, 'connect', blocked_connect)
+        try:
+            task = asyncio.create_task(GeneratorStorage.claim_milestone(storage, 'r', 'owner', lease_seconds=30))
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.001)
+            assert entered.is_set(), 'claim did not open a dedicated connection'
+            await asyncio.sleep(0.01)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await other.execute('BEGIN IMMEDIATE')
+            await other.rollback()
+        finally:
+            release.set()
+            await other.close()
+            await shared.close()
+    asyncio.run(scenario())
+
+
+def test_persistent_lock_diagnostic_preserves_pending_write(tmp_path, monkeypatch):
+    async def scenario():
+        shared, other, storage = await _setup(tmp_path)
+        routes, _, clock = _recovery_env(monkeypatch, sqlite3.OperationalError('database is locked'))
+        routes._storage._db._conn = shared
+        try:
+            await routes.run_milestone_recovery_pass()
+            clock['now'] += routes.MILESTONE_LOCK_HEAL_AFTER_S + 1
+            await shared.execute("UPDATE generator_milestones SET terminal_reason='stop' WHERE run_id='r'")
+            with _Capture(routes.logger) as caught:
+                await routes.run_milestone_recovery_pass()
+            assert any(r.levelname == 'CRITICAL' for r in caught.records)
+            await shared.commit()
+            async with other.execute("SELECT terminal_reason FROM generator_milestones WHERE run_id='r'") as cursor:
+                assert (await cursor.fetchone())[0] == 'stop'
         finally:
             await other.close()
             await shared.close()
@@ -137,7 +214,7 @@ def _recovery_env(monkeypatch, error):
     return generator_routes, conn, clock
 
 
-def test_persistent_lock_releases_a_stuck_shared_transaction(monkeypatch):
+def test_persistent_lock_does_not_release_a_shared_transaction(monkeypatch):
     routes, conn, clock = _recovery_env(monkeypatch, sqlite3.OperationalError("database is locked"))
     asyncio.run(routes.run_milestone_recovery_pass())
     clock["now"] += routes.MILESTONE_LOCK_HEAL_AFTER_S - 1
@@ -146,7 +223,7 @@ def test_persistent_lock_releases_a_stuck_shared_transaction(monkeypatch):
     clock["now"] += 2
     with _Capture(routes.logger) as caught:
         asyncio.run(routes.run_milestone_recovery_pass())
-    assert conn.rollbacks == 1
+    assert conn.rollbacks == 0
     assert any("persistent" in r.getMessage() and "stuck" in r.getMessage() for r in caught.records if r.levelname == "CRITICAL")
 
 
@@ -161,9 +238,18 @@ def test_persistent_lock_without_a_shared_transaction_only_reports(monkeypatch):
     assert [r.levelname for r in caught.records].count("CRITICAL") == 1
 
 
-def test_other_errors_never_touch_the_shared_connection(monkeypatch):
-    routes, conn, clock = _recovery_env(monkeypatch, ValueError("boom"))
+@pytest.mark.parametrize("error", [ValueError("boom"), ValueError("database is locked")])
+def test_other_errors_never_touch_the_shared_connection(monkeypatch, error):
+    routes, conn, clock = _recovery_env(monkeypatch, error)
     asyncio.run(routes.run_milestone_recovery_pass())
     clock["now"] += routes.MILESTONE_LOCK_HEAL_AFTER_S + 1
     asyncio.run(routes.run_milestone_recovery_pass())
     assert conn.rollbacks == 0 and routes._milestone_lock_since == {}
+
+
+def test_non_lock_operational_error_resets_the_lock_timer(monkeypatch):
+    # "no such column: blocked" contains "locked" but is not lock contention.
+    routes, conn, clock = _recovery_env(monkeypatch, sqlite3.OperationalError("no such column: blocked"))
+    routes._milestone_lock_since["stuck"] = clock["now"]
+    asyncio.run(routes.run_milestone_recovery_pass())
+    assert routes._milestone_lock_since == {}

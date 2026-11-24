@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -229,18 +230,14 @@ def clear_generator_components() -> None:
 
 
 # Recovery retries every second. Lock contention with the generation worker is normal for
-# a few seconds; a lock lasting this long means something in this process holds it.
+# a few seconds; prolonged contention warrants diagnosis, not transaction intervention.
 MILESTONE_LOCK_HEAL_AFTER_S = 300.0
 _milestone_lock_since: dict[str, float] = {}
 _recovery_clock = time.monotonic  # infrastructure timing only; never feeds the signal pipeline
 
 
 async def _handle_persistent_lock(run_id: str) -> None:
-    """Report a milestone stuck on 'database is locked' and release a stuck shared transaction.
-
-    Every shared-connection write commits immediately, so an open shared transaction that
-    outlives the threshold can only be a leaked one; rolling it back is what a Lab restart did.
-    """
+    """Report prolonged contention without modifying another coroutine's transaction."""
     first = _milestone_lock_since.setdefault(run_id, _recovery_clock())
     elapsed = _recovery_clock() - first
     if elapsed < MILESTONE_LOCK_HEAL_AFTER_S:
@@ -248,11 +245,9 @@ async def _handle_persistent_lock(run_id: str) -> None:
     conn = getattr(getattr(_storage, "_db", None), "_conn", None)
     in_tx = bool(getattr(conn, "in_transaction", False))
     logger.critical(
-        "Milestone recovery for %s: persistent 'database is locked' for %.0fs; shared connection in_transaction=%s%s",
-        run_id, elapsed, in_tx, " - rolling it back" if in_tx else "",
+        "Milestone recovery for %s: persistent 'database is locked' for %.0fs; shared connection in_transaction=%s",
+        run_id, elapsed, in_tx,
     )
-    if in_tx:
-        await conn.rollback()
     _milestone_lock_since[run_id] = _recovery_clock()
 
 
@@ -270,7 +265,7 @@ async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[
             _milestone_lock_since.pop(run_id, None)
         except Exception as exc:
             logger.error("Milestone recovery failed for %s: %s", run_id, exc)
-            if "database is locked" in str(exc):
+            if isinstance(exc, sqlite3.OperationalError) and "database is locked" in str(exc):
                 try:
                     await _handle_persistent_lock(run_id)
                 except Exception as heal_exc:
