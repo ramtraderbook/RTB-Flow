@@ -18,7 +18,7 @@ from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.gates.analysis_gates import SensitivityGate, SensitivityThresholds
 from backend_nautilus.campaign.gates.base import GateContext
 from backend_nautilus.campaign.oat_policy import (
-    OAT_MIN_TRADES, OAT_RETENTION, build_plan, oat_artifact_path, oat_verdict)
+    OAT_MIN_TRADES, OAT_RETENTION, build_plan, oat_artifact_path, oat_verdict, replay_identity)
 from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
 
@@ -188,7 +188,8 @@ def execute(args, runner=None):
     if not 0 <= args.oat_min_robust_fraction <= 1 or not math.isfinite(args.oat_min_robust_fraction):
         return 1
     plan, files = build_plan(source, declaration, parse_strategy_dict)
-    binding = digest(json.dumps([plan['plan_sha256'], args.is_from, args.is_to, args.capital, args.leverage], separators=(',', ':')).encode())
+    identity = replay_identity(args.is_from, args.is_to)
+    binding = digest(json.dumps([plan['plan_sha256'], args.is_from, args.is_to, args.capital, args.leverage, identity], separators=(',', ':')).encode())
     progress_path = out / 'progress.json'
     try:
         progress = json.loads(progress_path.read_text(encoding='utf-8'))
@@ -215,7 +216,11 @@ def execute(args, runner=None):
         if not verified:
             strategy_dir = out / 'strategies' / point_id
             strategy_dir.mkdir(parents=True, exist_ok=True)
-            strategy_name = yaml.safe_load(files[point_id]).get('name') or Path(args.candidate_yaml).stem
+            # Never use untrusted YAML content as a filesystem path: reuse the driver-owned
+            # staged filename stem, validated as a plain identifier.
+            strategy_name = Path(args.candidate_yaml).stem
+            if not strategy_name.replace('_', '').isalnum():
+                return 2
             (strategy_dir / f'{strategy_name}.yaml').write_bytes(files[point_id])
             command = [sys.executable, str(ROOT / 'scripts/run_backtest_nautilus.py'), '--strategy', strategy_name,
                        '--strategies-dir', str(strategy_dir), '--from', args.is_from, '--to', args.is_to]
@@ -241,7 +246,9 @@ def execute(args, runner=None):
         result_dirs[point_id] = str(directory)
         points.append({'point_id': point_id, 'yaml_sha256': point['yaml_sha256'], 'result_dir': str(directory), 'metrics_sha256': previous['metrics_sha256']})
     evaluation = evaluate_oat(plan, result_dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
-    artifact = {'status': 'complete', 'candidate_yaml_sha256': yaml_hash,
+    if replay_identity(args.is_from, args.is_to) != identity:
+        return 1  # engine or IS data changed while points were replaying
+    artifact = {'status': 'complete', 'candidate_yaml_sha256': yaml_hash, 'replay_identity': identity,
                 'robustness_sha256': digest(robustness.read_bytes()), 'plan_sha256': plan['plan_sha256'], 'points': points, 'evaluation': evaluation, 'threshold': args.oat_min_robust_fraction, 'verdict': oat_verdict(evaluation, args.oat_min_robust_fraction).value}
     (out / 'oat.json').write_text(json.dumps(artifact, sort_keys=True, allow_nan=False), encoding='utf-8')
     return 0

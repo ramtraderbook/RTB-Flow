@@ -10,7 +10,7 @@ from backend_nautilus.campaign import authoring
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.driver import StageInputs
 from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds
-from backend_nautilus.campaign.oat_policy import oat_binding, oat_verdict, OAT_MIN_TRADES, OAT_RETENTION
+from backend_nautilus.campaign.oat_policy import replay_identity, oat_binding, oat_verdict, OAT_MIN_TRADES, OAT_RETENTION
 from backend_nautilus.analysis.sensitivity_oat import evaluate_oat
 from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 from backend_nautilus.tests.test_campaign_driver import (
@@ -34,12 +34,11 @@ def _setup(tmp_path, *, declare=True):
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
     _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED', yaml_sha256=YAML_SHA)
-    if declare:
-        params = json.dumps({'oat': DECLARATION})
-        store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, '
-                            'owner_approval_ts_ms=1 WHERE candidate_id=?',
-                            (params, authoring.compute_params_sha256(params), 'cand1'))
-        store._conn.commit()
+    params = json.dumps({'oat': DECLARATION} if declare else {})
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, '
+                        'owner_approval_ts_ms=1 WHERE candidate_id=?',
+                        (params, authoring.compute_params_sha256(params), 'cand1'))
+    store._conn.commit()
     strategies = tmp_path / 'strategies'
     strategies.mkdir()
     (strategies / f'{_STRATEGY}.yaml').write_bytes(YAML)
@@ -59,7 +58,8 @@ def _write_point_metrics(directory, yaml_sha, trades, pnl, dates=(_IS_FROM, _IS_
 
 def _work_dir(tmp_path, threshold=0.5):
     binding = oat_binding(YAML, DECLARATION, _IS_FROM, _IS_TO, parse_strategy_dict)
-    return tmp_path / 'results' / '_campaign_oat' / 'camp1' / 'cand1' / binding[:32]
+    return (tmp_path / 'results' / '_campaign_oat' / hashlib.sha256(b'camp1').hexdigest() /
+            hashlib.sha256(b'cand1').hexdigest() / binding[:32])
 
 
 def _child(robustness_path, pnls, *, threshold=0.5, mutate=None, dates=(_IS_FROM, _IS_TO)):
@@ -78,6 +78,7 @@ def _child(robustness_path, pnls, *, threshold=0.5, mutate=None, dates=(_IS_FROM
         evaluation = evaluate_oat(plan, dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
         artifact = {'status': 'complete', 'candidate_yaml_sha256': YAML_SHA, 'plan_sha256': plan['plan_sha256'],
                     'robustness_sha256': hashlib.sha256(robustness_path.read_bytes()).hexdigest(),
+                    'replay_identity': replay_identity(_IS_FROM, _IS_TO),
                     'points': points, 'evaluation': evaluation, 'threshold': threshold,
                     'verdict': oat_verdict(evaluation, threshold).value}
         if mutate:
@@ -103,6 +104,14 @@ def test_undeclared_oat_spawns_exact_robustness_argv(tmp_path):
     assert jobs.spawn_calls[0]['cmd_args'] == ['--input', str(tmp_path / 'replay'), '--trial-definition',
                                                'operator override (>= campaign search-cost ledger)', '--n-trials', '25']
     assert 'oat' not in result.details
+
+
+def test_removed_oat_declaration_breaks_approval_binding(tmp_path):
+    db, store = _setup(tmp_path)
+    store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', ('{}', 'cand1'))
+    store._conn.commit()
+    result = _advance(_make_driver(store, tmp_path, job_manager=_FakeJobManager([])), tmp_path)
+    assert result.verdict == Verdict.ENGINE_ERROR
 
 
 def test_declared_oat_spawns_wrapper_on_in_sample_window_only(tmp_path):
@@ -231,3 +240,56 @@ def test_oat_from_another_sensitivity_run_is_refused(tmp_path):
 
 def test_threshold_change_keeps_the_same_work_dir(tmp_path):
     assert _work_dir(tmp_path, 0.5) == _work_dir(tmp_path, 0.9)
+
+
+def test_points_from_another_engine_or_data_revision_are_refused(tmp_path):
+    db, store = _setup(tmp_path)
+    path = tmp_path / 'job' / 'robustness_1.json'
+    path.parent.mkdir()
+    jobs = _FakeJobManager([_child(path, [10.0, 9.0, 8.0],
+                                   mutate=lambda a, out: a.update(replay_identity='0' * 64))])
+    result = _advance(_make_driver(store, tmp_path, job_manager=jobs), tmp_path)
+    assert result.verdict == Verdict.ENGINE_ERROR
+    assert 'another engine or IS data revision' in result.details['reason']
+
+
+def test_replay_identity_changes_with_engine_source(tmp_path):
+    (tmp_path / 'backend_nautilus').mkdir()
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts' / 'run_backtest_nautilus.py').write_text('x = 1')
+    engine = tmp_path / 'backend_nautilus' / 'fills.py'
+    engine.write_text('fee = 1')
+    before = replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path)
+    engine.write_text('fee = 2')
+    assert replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path) != before
+
+
+@pytest.mark.parametrize('sub', ['aggTrades', 'oi_history'])
+def test_replay_identity_changes_with_same_size_data_correction(tmp_path, sub):
+    (tmp_path / 'backend_nautilus').mkdir()
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts' / 'run_backtest_nautilus.py').write_text('x = 1')
+    directory = tmp_path / 'data' / 'btcusdt' / sub
+    directory.mkdir(parents=True)
+    data = directory / '2026-01-15.parquet'
+    data.write_bytes(b'a' * (1024 * 1024) + b'x')
+    before = replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path)
+    data.write_bytes(b'a' * (1024 * 1024) + b'y')
+    assert replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path) != before
+
+
+def test_replay_identity_covers_engine_data_files_and_seed_history(tmp_path):
+    (tmp_path / 'backend_nautilus' / 'backtest' / 'data').mkdir(parents=True)
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts' / 'run_backtest_nautilus.py').write_text('x = 1')
+    table = tmp_path / 'backend_nautilus' / 'backtest' / 'data' / 'mmr.json'
+    table.write_text('{"tier": 1}')
+    liq = tmp_path / 'data' / 'btcusdt' / 'liquidations'
+    liq.mkdir(parents=True)
+    (liq / '2026-01-10.parquet').write_bytes(b'aaaa')
+    first = replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path)
+    table.write_text('{"tier": 2}')
+    second = replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path)
+    (liq / '2026-01-10.parquet').write_bytes(b'bbbb')
+    third = replay_identity('2026-01-01', '2026-01-31', project_root=tmp_path)
+    assert len({first, second, third}) == 3

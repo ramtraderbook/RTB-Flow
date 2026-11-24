@@ -112,6 +112,17 @@ def build_oat_plan(yaml_bytes, parameters, max_points=50, *, load_strategy):
 
 
 def evaluate_oat(plan, results, min_trades=10, retention=0.5):
+    metrics = {}
+    for point_id, directory in results.items():
+        try:
+            metrics[point_id] = json.loads((Path(directory) / 'metrics.json').read_bytes())
+        except (OSError, ValueError):
+            pass
+    return evaluate_oat_metrics(plan, metrics, min_trades=min_trades, retention=retention)
+
+
+def evaluate_oat_metrics(plan, results, min_trades=10, retention=0.5):
+    """Evaluate already-loaded metrics without reopening their paths."""
     if type(min_trades) is not int or min_trades < 0 or not _number(retention) or not 0 <= retention <= 1:
         raise OATError('invalid evaluation thresholds')
     if not isinstance(plan, dict) or plan.get('version') != 'oat-v1' or not isinstance(plan.get('points'), list) or not plan['points']:
@@ -124,7 +135,7 @@ def evaluate_oat(plan, results, min_trades=10, retention=0.5):
     for point in plan['points']:
         row = dict(point)
         try:
-            metrics = json.loads((Path(results[point['point_id']]) / 'metrics.json').read_text(encoding='utf-8'))
+            metrics = results[point['point_id']]
             trades, pnl = metrics['total_trades'], metrics['total_pnl_haircut']
             fields = ('date_from', 'date_to', 'initial_capital', 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct')
             context = tuple(metrics[field] for field in fields)

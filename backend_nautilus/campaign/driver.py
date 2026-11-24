@@ -201,7 +201,7 @@ from backend_nautilus.campaign.gates.live_gates import (
     TestnetEvidenceGate,
 )
 from backend_nautilus.campaign.machine import apply_gate_result, mint
-from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_binding, verify_oat_artifact
+from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_binding, replay_identity, verify_oat_artifact
 
 
 def _load_strategy_dict(data):
@@ -1298,7 +1298,8 @@ class CampaignDriver:
                     oat_path, yaml_bytes, oat_declaration,
                     stage_inputs.oat_min_robust_fraction, _load_strategy_dict,
                     is_window=(is_from, is_to),
-                    robustness_sha256=hashlib.sha256(artifact).hexdigest())
+                    robustness_sha256=hashlib.sha256(artifact).hexdigest(),
+                    expected_replay_identity=replay_identity(is_from, is_to))
                 reread = oat_path.read_bytes()
             except (OSError, ValueError, TypeError) as exc:
                 return oat_error(f'oat artifact unreadable: {exc}')
@@ -1333,11 +1334,17 @@ class CampaignDriver:
         params = json.loads(raw_params) if raw_params is not None else {}
         if not isinstance(params, dict):
             raise ValueError('parameters are not an object')
+        approved_sha = candidate['approved_params_sha256'] if candidate else None
+        if approved_sha is not None:
+            # JD-A-001: whenever an approval exists, the stored parameters must be the
+            # approved ones before "OAT not declared" can be concluded.
+            if (raw_params is None or candidate['owner_approval_ts_ms'] is None or
+                    authoring.compute_params_sha256(raw_params) != approved_sha):
+                raise ValueError('OAT approval binding invalid')
+        elif 'oat' in params:
+            raise ValueError('OAT approval binding invalid')
         if 'oat' not in params:
             return None
-        if (candidate['owner_approval_ts_ms'] is None or
-                authoring.compute_params_sha256(raw_params) != candidate['approved_params_sha256']):
-            raise ValueError('OAT approval binding invalid')
         declaration = params['oat']
         if not isinstance(declaration, dict) or not isinstance(declaration.get('parameters'), dict):
             raise ValueError('OAT declaration malformed')
@@ -1353,8 +1360,14 @@ class CampaignDriver:
             yaml_bytes = self._candidate_yaml_path().read_bytes()
         is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
         binding = oat_binding(yaml_bytes, declaration, is_from, is_to, _load_strategy_dict)
-        return (Path(self._results_root) / '_campaign_oat' / self._campaign_id /
-                self._candidate_id / binding[:32])
+        root = (Path(self._results_root) / '_campaign_oat').resolve()
+        # Hash opaque IDs rather than interpreting them as path components.
+        campaign = hashlib.sha256(self._campaign_id.encode('utf-8')).hexdigest()
+        candidate = hashlib.sha256(self._candidate_id.encode('utf-8')).hexdigest()
+        work = (root / campaign / candidate / binding[:32]).resolve()
+        if not work.is_relative_to(root):
+            raise ValueError('OAT work directory escapes results root')
+        return work
 
     def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
         """Resuelve el directorio de resultados que `_spawn_robustness`
@@ -1443,14 +1456,14 @@ class CampaignDriver:
                     refs = details['artifact_refs']
                     for name in ('metrics', 'trades', 'snapshot'):
                         verify(refs[name]['path'], refs[name]['sha256'])
-                    evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'paper', refs['snapshot']['path'])
+                    evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'paper', refs['snapshot']['path'], expected_sha256=refs['snapshot']['sha256'])
                 if gate == 'testnet':
                     sessions = details['accepted_sessions']
                     if not isinstance(sessions, list) or not sessions:
                         raise ValueError('missing accepted testnet sessions')
                     for session in sessions:
                         verify(session['snapshot_path'], session['snapshot_sha256'])
-                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', session['snapshot_path'])
+                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', session['snapshot_path'], expected_sha256=session['snapshot_sha256'])
                     evidence = json.loads(Path(row['artifact_path']).read_bytes())
                     root = Path(details['sessions_root']).resolve()
                     for session in evidence['sessions']:
@@ -1458,7 +1471,7 @@ class CampaignDriver:
                         if root not in path.parents:
                             raise ValueError('testnet snapshot escapes sessions root')
                         verify(str(path), session['snapshot_sha256'])
-                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path)
+                        evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path, expected_sha256=session['snapshot_sha256'])
         except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
             return f'approval evidence unavailable or invalid: {exc}'
         return None

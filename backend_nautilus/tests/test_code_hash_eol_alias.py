@@ -105,6 +105,18 @@ def test_full_hash_normalizes_all_inputs_and_invalidates_mutations(tmp_path):
     assert cache.accepted_code_hashes(mutated) == {mutated}
 
 
+def test_lone_carriage_return_changes_indicator_hash(tmp_path):
+    root = tmp_path / 'tree'
+    root.mkdir()
+    source = root / 'actor.py'
+    source.write_bytes(b'key = """ab"""\n')
+    original = cache._code_hash([root])
+    source.write_bytes(b'key = """ab"""\r\n')
+    assert cache._code_hash([root]) == original
+    source.write_bytes(b'key = """a\rb"""\n')
+    assert cache._code_hash([root]) != original
+
+
 def test_alias_readers_and_writer(tmp_path):
     assert cache.accepted_code_hashes(PIN) == {PIN, LEGACY}
     assert cache.accepted_code_hashes("other") == {"other"}

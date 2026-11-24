@@ -341,7 +341,7 @@ def _code_hash(indicator_dirs: list[Path]) -> str:
         if not directory.exists():
             continue
         for py_file in sorted(directory.rglob("*.py")):
-            hasher.update(py_file.read_bytes().replace(b"\r", b""))
+            hasher.update(py_file.read_bytes().replace(b"\r\n", b"\n"))
     return hasher.hexdigest()[:16]
 
 
@@ -447,7 +447,7 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
         if not directory.exists():
             continue
         for py_file in sorted(directory.rglob("*.py")):
-            hasher.update(py_file.read_bytes().replace(b"\r", b""))
+            hasher.update(py_file.read_bytes().replace(b"\r\n", b"\n"))
 
     # Hash specific backtest-core files (WS-B.5 expansion + PR1/A catalog_helpers
     # + A1 actor_planner). actor_planner.py SELECTS which value-producing actors
@@ -461,12 +461,12 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
     for relative_path in _HASHED_SPECIFIC_FILES:
         specific_file = project_root / relative_path
         if specific_file.exists():
-            hasher.update(specific_file.read_bytes().replace(b"\r", b""))
+            hasher.update(specific_file.read_bytes().replace(b"\r\n", b"\n"))
 
     # config.py: only the cache-relevant field defs, not the whole file (see
     # _config_cache_relevant_source docstring above _code_hash).
     config_path = project_root / "backend_nautilus" / "backtest" / "config.py"
-    hasher.update(_config_cache_relevant_source(config_path).replace(b"\r", b""))
+    hasher.update(_config_cache_relevant_source(config_path).replace(b"\r\n", b"\n"))
 
     # WU2 (cribado-cache-hardening): fold the human-controlled
     # CACHE_SCHEMA_VERSION lever into the hash (see its docstring above) —

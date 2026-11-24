@@ -5,7 +5,7 @@ import json
 import math
 from pathlib import Path
 
-from backend_nautilus.analysis.sensitivity_oat import build_oat_plan, evaluate_oat
+from backend_nautilus.analysis.sensitivity_oat import build_oat_plan, evaluate_oat_metrics
 from backend_nautilus.campaign.contracts import Verdict
 
 OAT_MIN_TRADES = 10
@@ -35,6 +35,55 @@ def oat_verdict(evaluation, threshold):
     if type(neighbours) is not int or neighbours < 1 or not _number(fraction) or not 0 <= fraction <= 1:
         return Verdict.INCONCLUSIVE
     return Verdict.PASS if fraction >= threshold else Verdict.FAIL
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def replay_identity(is_from, is_to, project_root=None):
+    """JD-A-005: identity of what a point Replay depends on besides its YAML.
+
+    Digest of the Replay engine source (backend_nautilus/**/*.py without tests, plus
+    scripts/run_backtest_nautilus.py; CRLF-normalized) and of the IS data manifest
+    (names, sizes and contents of the per-day parquet files and the funding table). A change in
+    the engine or in the IS data changes the identity, so stale points are never reused
+    and stored evidence produced by another engine/data revision is refused."""
+    root = Path(project_root) if project_root is not None else _PROJECT_ROOT
+    digest = hashlib.sha256()
+    # Every engine input file, not only *.py: e.g. the MMR table under
+    # backend_nautilus/backtest/data sets liquidation prices and therefore PnL.
+    sources = sorted(p for p in (root / 'backend_nautilus').rglob('*')
+                     if p.is_file() and 'tests' not in p.parts and '__pycache__' not in p.parts)
+    sources.append(root / 'scripts' / 'run_backtest_nautilus.py')
+    for path in sources:
+        digest.update(path.relative_to(root).as_posix().encode('utf-8') + b'\0')
+        digest.update(path.read_bytes().replace(b'\r\n', b'\n') + b'\0')
+    data = root / 'data' / 'btcusdt'
+    # In-window days: content hash. Earlier days (warmup/seed history a Replay may
+    # read): name, size and mtime, so a rewrite is detected without hashing years of
+    # data. Later days cannot influence an IS Replay and are ignored.
+    for sub in ('aggTrades', 'oi_history', 'klines_1m', 'liquidations', 'net_positions'):
+        for path in sorted((data / sub).glob('*.parquet')):
+            if path.stem > is_to:
+                continue
+            stat = path.stat()
+            if path.stem >= is_from:
+                tag = f'{sub}/{path.name}:{stat.st_size}:{_file_sha256(path)}'
+            else:
+                tag = f'{sub}/{path.name}:{stat.st_size}:{stat.st_mtime_ns}'
+            digest.update(tag.encode('utf-8') + b'\0')
+    funding = data / 'funding_rate' / 'funding_rates.json'
+    if funding.exists():
+        digest.update(b'funding:' + _file_sha256(funding).encode('ascii'))
+    return digest.hexdigest()
 
 
 def oat_artifact_path(robustness_json_path):
@@ -72,7 +121,7 @@ def oat_summary(evaluation, threshold, verdict):
 
 
 def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strategy, is_window=None,
-                        robustness_sha256=None):
+                        robustness_sha256=None, expected_replay_identity=None):
     """Re-derive the OAT verdict from bound evidence; never trust the stored verdict.
 
     Returns ``(verdict, summary, reason)``. Any binding, hash or shape problem is
@@ -89,6 +138,8 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
     if not isinstance(artifact, dict) or artifact.get('status') != 'complete':
         status = artifact.get('status') if isinstance(artifact, dict) else None
         return fail(f'oat artifact not complete: status={status!r}')
+    if expected_replay_identity is not None and artifact.get('replay_identity') != expected_replay_identity:
+        return fail('oat points were replayed with another engine or IS data revision')
     if artifact.get('candidate_yaml_sha256') != hashlib.sha256(yaml_bytes).hexdigest():
         return fail('oat artifact bound to another candidate YAML')
     if robustness_sha256 is not None and artifact.get('robustness_sha256') != robustness_sha256:
@@ -106,39 +157,27 @@ def verify_oat_artifact(oat_path, yaml_bytes, declaration, threshold, load_strat
     if not isinstance(stored, list) or [(p.get('point_id'), p.get('yaml_sha256')) if isinstance(p, dict) else None
                                         for p in stored] != expected:
         return fail('oat points do not match the plan')
-    result_dirs = {}
-
-    def hashes_match():
-        for point in stored:
-            try:
-                data = (Path(point.get('result_dir')) / 'metrics.json').read_bytes()
-            except (OSError, TypeError):
-                return f'oat point {point["point_id"]} metrics unreadable'
-            if hashlib.sha256(data).hexdigest() != point.get('metrics_sha256'):
-                return f'oat point {point["point_id"]} metrics hash mismatch'
-            if is_window is not None:
-                try:
-                    metrics = json.loads(data)
-                except ValueError:
-                    return f'oat point {point["point_id"]} metrics malformed'
-                if not isinstance(metrics, dict):
-                    return f'oat point {point["point_id"]} metrics malformed'
-                if (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window):
-                    return f'oat point {point["point_id"]} is not on the frozen IS window'
-        return None
-
-    problem = hashes_match()
-    if problem:
-        return fail(problem)
+    metrics_by_point = {}
     for point in stored:
-        result_dirs[point['point_id']] = point['result_dir']
+        try:
+            data = (Path(point.get('result_dir')) / 'metrics.json').read_bytes()
+        except (OSError, TypeError):
+            return fail(f'oat point {point["point_id"]} metrics unreadable')
+        if hashlib.sha256(data).hexdigest() != point.get('metrics_sha256'):
+            return fail(f'oat point {point["point_id"]} metrics hash mismatch')
+        try:
+            metrics = json.loads(data)
+        except ValueError:
+            return fail(f'oat point {point["point_id"]} metrics malformed')
+        if not isinstance(metrics, dict):
+            return fail(f'oat point {point["point_id"]} metrics malformed')
+        if is_window is not None and (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window):
+            return fail(f'oat point {point["point_id"]} is not on the frozen IS window')
+        metrics_by_point[point['point_id']] = metrics
     try:
-        evaluation = evaluate_oat(plan, result_dirs, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
+        evaluation = evaluate_oat_metrics(plan, metrics_by_point, min_trades=OAT_MIN_TRADES, retention=OAT_RETENTION)
     except (KeyError, TypeError, ValueError) as exc:
         return fail(f'oat evaluation failed: {exc}')
-    problem = hashes_match()
-    if problem:
-        return fail(f'{problem} (changed during evaluation)')
     if artifact.get('evaluation') != json.loads(json.dumps(evaluation)):
         return fail('stored oat evaluation differs from the re-derived evaluation')
     verdict = oat_verdict(evaluation, threshold)

@@ -356,7 +356,7 @@ class EvidenceIngestStore:
         finally:
             conn.close()
 
-    def verify_stored_snapshot(self, campaign_id, candidate_id, kind, path):
+    def verify_stored_snapshot(self, campaign_id, candidate_id, kind, path, *, expected_sha256=None):
         """Verify an exact ingested snapshot against its persisted trust root."""
         path = _safe_path(path)
         rows = [row for row in self.records(campaign_id, candidate_id, kind)
@@ -364,7 +364,8 @@ class EvidenceIngestStore:
         if len(rows) != 1 or not rows[0].get('signing_key_id'):
             raise EvidenceRejected('stored signature binding unavailable')
         raw = _read_file(path)
-        if _digest(raw) != rows[0]['snapshot_sha256']:
+        digest = _digest(raw)
+        if digest != rows[0]['snapshot_sha256'] or (expected_sha256 is not None and digest != expected_sha256):
             raise EvidenceRejected('stored snapshot mismatch')
         _verified_signature(path, raw, rows[0]['signing_key_id'])
 
