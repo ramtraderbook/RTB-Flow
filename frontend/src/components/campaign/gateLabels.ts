@@ -4,6 +4,7 @@
  * up — never hides an unknown stage).
  */
 export const GATE_LABELS: Record<string, string> = {
+  optimization: 'Optimización',
   static_validation: 'Validación estática',
   smoke: 'Smoke',
   semantic_verification: 'Verificación semántica',

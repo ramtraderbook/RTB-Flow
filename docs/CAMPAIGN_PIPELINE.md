@@ -1,5 +1,13 @@
 # Campaign pipeline: current intake safety
 
+## Optimización pre-mint
+
+En el JSON de `approve-parameters`, declare por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes nunca pueden tocar el mapping `parameters` de nivel superior. Si el YAML contiene ese mapping, el JSON aprobado debe coincidir con él.
+
+La grilla completa corre Cribado solo para descartar puntos sin trades suficientes o con pérdida; los primeros supervivientes en orden de grilla forman la lista corta (si no hay, se evalúa la baseline). Replay Nautilus fresco decide el ganador por `total_pnl_haircut / max_drawdown_abs`, nunca el PnL de Cribado. Cada punto ejecutado en cada fase cuenta como trial DSR. Antes del mint el ganador reemplaza el YAML del candidato por una versión inmutable; los ejemplos semánticos ligados a la base se aceptan mediante el linaje auditado. La optimización no aprueba trading.
+
+El costo comprende toda la grilla más hasta tres Replays IS. `--run-timeout-s` limita el proceso wrapper completo que ejecuta muchos replays, no cada replay por separado: dimensione el presupuesto para el conjunto. El reporte revalida el artefacto y sus métricas ligadas.
+
 ## Replay and OOS verdicts
 
 Non-validated evidence caused by fidelity gates, missing historical feed coverage or truncated data is INCONCLUSIVE and retryable; unknown causes are also INCONCLUSIVE. Strategy validation WARNING or non-promotable strategies are FAIL. These outcomes do not grant promotion. Preflight checks fidelity freshness for Replay/OOS/WFO and IS OI coverage for Replay/OOS; it never reveals OOS dates.

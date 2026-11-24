@@ -29,6 +29,18 @@ function report(overrides = {}) {
 }
 
 describe('StatusReportPanel', () => {
+  it('shows verified optimization details in European format', () => {
+    const details = { verdict: 'PASS', winner: { point_id: 'p0002', objective: 1234.56 },
+      shortlist: ['p0001', 'p0002'], discarded: 1234, dispatch_count: 1236,
+      base_config_id: 'base', promoted_config_id: 'winner' }
+    render(<StatusReportPanel state={{ data: report({ stages: [stage({ gate_id: 'optimization', details })] }), loading: false, error: null }} />)
+    const card = within(screen.getByTestId('stage-optimization'))
+    expect(card.getByText('Optimización')).toBeInTheDocument()
+    expect(card.getByText(/Ganador: p0002 · Objetivo: 1\.234,56/)).toBeInTheDocument()
+    expect(card.getByText(/Lista corta: p0001, p0002/)).toBeInTheDocument()
+    expect(card.getByText(/Descartados por Cribado: 1\.234 · Ejecuciones: 1\.236/)).toBeInTheDocument()
+    expect(card.getByText(/Configuración: base → winner/)).toBeInTheDocument()
+  })
   it('shows sensitivity diagnostics and verified stress without inventing OAT', () => {
     const s = stage({ gate_id: 'sensitivity', details: { criteria: {
       dsr: { value: 0.72, bound: 0.6, status: 'PASS' }, pbo: { value: 0.2, status: 'DIAGNOSTIC' },

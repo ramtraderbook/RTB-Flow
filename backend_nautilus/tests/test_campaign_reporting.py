@@ -144,6 +144,42 @@ def test_sensitivity_without_oat_preserves_details(tmp_path):
     assert panel.details == details and 'oat' not in panel.details
 
 
+def test_optimization_real_checkpoint_report(tmp_path, monkeypatch):
+    from backend_nautilus.tests.test_campaign_optimization_integration import _opt_store, _run, _Child
+    from backend_nautilus.approval import optimization_checkpoint as checkpoint
+    from scripts import run_campaign_optimization as wrapper
+    from pathlib import Path
+    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(checkpoint, '_load_strategy', lambda x: x)
+    monkeypatch.setattr(wrapper, 'parse_strategy_dict', lambda x: x)
+    def stage(root, name, data, _version):
+        Path(root).mkdir(parents=True, exist_ok=True)
+        path = Path(root) / f'{name}.yaml'
+        path.write_bytes(data)
+        return path
+    monkeypatch.setattr(checkpoint, 'stage_validated_yaml', stage)
+    monkeypatch.setattr(checkpoint, 'read_verified_staged_yaml', lambda *_: None)
+    _, store, config, _ = _opt_store(tmp_path)
+    outcome = _run(tmp_path, store, config, _Child(lambda data: 30 if b'stop_loss: 3' in data else 10), [])
+    panel = build_candidate_status_report(store, campaign_id='c', candidate_id='d').stages[0]
+    assert panel.gate_id == 'optimization' and panel.integrity_checked
+    assert panel.details['winner']['point_id'] and panel.details['dispatch_count'] == 6
+    assert panel.details['base_config_id'] == config and panel.details['promoted_config_id'] == outcome['config_id']
+
+
+def test_optimization_corrupt_artifact_refused(tmp_path):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.IDEA.value)
+    artifact = tmp_path / 'optimization.json'
+    artifact.write_text('{}', encoding='utf-8')
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='optimization',
+                        verdict='PASS', details={}, artifact_path=str(artifact), artifact_sha256='wrong')
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+
+
 _IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
 _OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
 

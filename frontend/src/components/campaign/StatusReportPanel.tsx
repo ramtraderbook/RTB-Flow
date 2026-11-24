@@ -203,6 +203,19 @@ function SensitivitySummary({ stage }: { stage: StagePanel }) {
   </div>
 }
 
+function OptimizationSummary({ stage }: { stage: StagePanel }) {
+  const d = stage.details as Record<string, unknown> | null
+  if (!d) return null
+  const winner = d.winner as { point_id?: string; objective?: number } | null
+  const number = (v: unknown, decimals = 0) => typeof v === 'number' && Number.isFinite(v) ? formatNumber(v, decimals) : 'no disponible'
+  return <div style={{ color: TEXT_SECONDARY, fontSize: 11, lineHeight: 1.6 }}>
+    <div>Veredicto: {String(d.verdict ?? 'no disponible')} · Ganador: {winner?.point_id ?? 'ninguno'} · Objetivo: {number(winner?.objective, 2)}</div>
+    <div>Lista corta: {Array.isArray(d.shortlist) ? d.shortlist.join(', ') : 'no disponible'}</div>
+    <div>Descartados por Cribado: {number(d.discarded)} · Ejecuciones: {number(d.dispatch_count)}</div>
+    <div>Configuración: {String(d.base_config_id ?? 'no disponible')} → {String(d.promoted_config_id ?? 'no disponible')}</div>
+  </div>
+}
+
 function StageCard({ stage, currentState }: { stage: StagePanel; currentState: string }) {
   // `present` and `verdict` are independent fields in the API shape —
   // `present: true, verdict: null` is a valid combination. `verdictChrome`
@@ -249,6 +262,7 @@ function StageCard({ stage, currentState }: { stage: StagePanel; currentState: s
 
       {stage.present && <div style={styles.integrityExplanation}>{explanation}</div>}
       {stage.gate_id === 'sensitivity' && <SensitivitySummary stage={stage} />}
+      {stage.gate_id === 'optimization' && stage.present && <OptimizationSummary stage={stage} />}
 
       {stage.present && (
         <>

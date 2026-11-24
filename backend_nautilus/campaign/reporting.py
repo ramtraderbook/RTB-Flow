@@ -905,7 +905,8 @@ def build_candidate_status_report(
             latest_by_gate_id[gate_id] = row
 
     stages: list[StagePanel] = []
-    for gate_id in _STAGE_ORDER:
+    stage_order = (("optimization",) + _STAGE_ORDER if "optimization" in latest_by_gate_id else _STAGE_ORDER)
+    for gate_id in stage_order:
         row = latest_by_gate_id.get(gate_id)
         if row is None:
             stages.append(
@@ -972,6 +973,32 @@ def build_candidate_status_report(
             _check_smoke_verdict_domain(candidate_id=candidate_id, stored_verdict=stored_verdict)
 
         integrity_checked = False
+        if gate_id == "optimization":
+            from backend_nautilus.campaign.library import get_strategy_config, list_optimization_promotions
+            from backend_nautilus.campaign.optimization_policy import verify_optimization_artifact
+            from backend_nautilus.approval.optimization_checkpoint import _load_strategy, _dispatches, plan_digest
+            try:
+                artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))
+                config = get_strategy_config(store, details['base_config_id'])
+                version = store.get_strategy_version(config['version_id'])
+                params = json.loads(candidate_row['params_json'])
+                window = tuple(store.get_in_sample_window(campaign_id))
+                verdict, summary, reason = verify_optimization_artifact(row['artifact_path'], version['yaml_bytes'], params['optimization'], _load_strategy, window, details['replay_identity'])
+                dispatches = _dispatches(artifact, window)
+                if (reason is not None or verdict.value != stored_verdict or details['verdict'] != stored_verdict
+                        or details['summary'] != summary or details['dispatches'] != dispatches
+                        or details['plan_sha256'] != artifact['plan_sha256']
+                        or details['plan_digest'] != plan_digest(artifact['plan_sha256'], window, details['replay_identity'])
+                        or details['winner_yaml_sha256'] != (summary.get('winner') or {}).get('yaml_sha256')):
+                    raise ValueError('optimization evidence disagrees')
+                promotions = list_optimization_promotions(store, candidate_id)
+                promoted = next((p['config_id'] for p in promotions if p['previous_config_id'] == details['base_config_id']), details['base_config_id'])
+                details = {'verdict': verdict.value, 'shortlist': summary['shortlist'], 'winner': summary['winner'],
+                           'discarded': sum(not p['cribado']['kept'] for p in artifact['points']),
+                           'dispatch_count': len(dispatches), 'base_config_id': details['base_config_id'], 'promoted_config_id': promoted}
+                integrity_checked = True
+            except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+                raise ReportIntegrityError('invalid optimization evidence') from exc
         if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id in {"smoke", "cribado"}:
             _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])
         if gate_id == "paper" and stored_verdict == Verdict.INCONCLUSIVE.value:
@@ -979,7 +1006,7 @@ def build_candidate_status_report(
             if not isinstance(reason, str) or not reason.strip():
                 raise ReportIntegrityError("paper inconclusive reason is malformed")
             # A reason alone cannot independently re-derive the verdict.
-        elif stored_verdict != Verdict.ENGINE_ERROR.value:
+        elif stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization":
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
             if recomputed is not None:
                 integrity_checked = True
