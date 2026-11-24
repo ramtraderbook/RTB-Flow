@@ -33,6 +33,7 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.process_identity import SystemProcessProbe, ProbeError
 from backend_nautilus.campaign.preflight import run_preflight
+from backend_nautilus.approval import optimization_checkpoint
 
 
 async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
@@ -207,6 +208,61 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                     timestamp = now_ms()
                     if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
                         raise ValueError('clock must return nonnegative integer milliseconds')
+                if state in {CampaignState.IDEA, CampaignState.GENERATED}:
+                    # Pre-mint optimization (L4-L6): runs before static validation and
+                    # only when the approved parameters declare it.
+                    def opt_preflight():
+                        report = run_preflight(db_path, campaign_id, candidate_id, stage='cribado',
+                                               providers=preflight_providers)
+                        return None if report['ok'] else {'status': 'PREFLIGHT_BLOCKED', 'report': report}
+
+                    def opt_claim(digest):
+                        opt_runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
+                        attempt = opt_runs.claim(campaign_id, candidate_id, 'optimization', digest,
+                            config['version_id'], owner_id, 60_000,
+                            stage_clock() + int((run_timeout_s + cleanup_timeout_s) * 1000),
+                            expected_state=state.value)
+                        if not attempt.acquired:
+                            return {'status': 'BUSY', 'reason': attempt.reason,
+                                    'run_id': (attempt.run or {}).get('run_id'), 'stage': 'optimization'}
+
+                        def release(ok):
+                            if not cleanup_proven[0]:
+                                return
+                            if ok:
+                                opt_runs.complete(attempt.run['run_id'], owner_id)
+                            else:
+                                opt_runs.fail(attempt.run['run_id'], owner_id)
+                        return attempt, release
+
+                    cleanup_proven[0] = True
+                    try:
+                        optimized = optimization_checkpoint.run_checkpoint(
+                            store=store, db_path=db_path, campaign_id=campaign_id, candidate_id=candidate_id,
+                            config_id=config_id, config=config, base_yaml=data, staging_root=staging_root,
+                            results_root=results_root, staged_name=name, runner=runner, timestamp=timestamp,
+                            actor=actor, preflight=opt_preflight, claim_run=opt_claim)
+                    except subprocess.TimeoutExpired:
+                        return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                'error': 'optimization timed out'}
+                    except (OSError, ValueError, RuntimeError, ApprovalError) as exc:
+                        return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                'error': f'optimization: {exc}'}
+                    if optimized is not None:
+                        optimized = {**optimized, 'steps': steps + 1}
+                        if optimized['status'] != 'OPTIMIZED':
+                            return optimized
+                        remaining = max_steps - steps - 1
+                        if remaining < 1:
+                            return {**optimized, 'next_action': f"rerun with --config-id {optimized['config_id']}"}
+                        return await execute_library(
+                            db_path=db_path, config_id=optimized['config_id'], campaign_id=campaign_id,
+                            candidate_id=candidate_id, staging_root=staging_root, results_root=results_root,
+                            examples_path=examples_path, smoke_from=smoke_from, smoke_to=smoke_to,
+                            run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s, max_steps=remaining,
+                            now_ms=now_ms, actor=actor, stage_inputs=stage_inputs, clock=clock,
+                            preflight_providers=preflight_providers,
+                            allow_real_approval_evidence=allow_real_approval_evidence)
                 if state in {CampaignState.IDEA, CampaignState.GENERATED, CampaignState.STATIC_VALIDATED,
                              CampaignState.SMOKE_PASSED, CampaignState.SEMANTIC_VERIFIED}:
                     claim = None
