@@ -738,3 +738,75 @@ def test_invalid_historical_cost_refuses_resume(tmp_path, cost):
     with pytest.raises(RuntimeError, match='Unknown historical cost'):
         ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
     assert api.launches == 0
+
+
+def test_terminal_provider_stop_also_warns_on_cap_overage(tmp_path, capsys):
+    class ProviderStop(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/status'):
+                return {'status': 'completed', 'stop_reason': 'provider_unavailable'}
+            if path.endswith('/iterations'):
+                return [{'outcome': 'fail_provider', 'cost_usd': .25}]
+            return super().request(method, path, body)
+    corpus, _ = ab.load_corpus()
+    api = ProviderStop()
+    ab.execute(ab.make_plan('exp1', corpus)[:2], api, tmp_path, max_total_usd=.20, run_budget=.10, reserve_margin_usd=.10, poll_seconds=0)
+    assert api.launches == 1
+    assert 'accounted spend 0.2500 exceeds the cap 0.20' in capsys.readouterr().err
+
+
+def _write_timeout_charge_journal(out, item, digest, charge):
+    (out / 'session.json').write_text('{"nonce":"test"}', encoding='utf-8')
+    journal = out / 'results.jsonl'
+    row = {k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}
+    row.update(event='done', run_id='historic', manifest_sha256=digest, metrics={'cost_usd': 'unknown'}, charged_cost_usd=charge)
+    journal.write_text(json.dumps(row) + chr(10), encoding='utf-8')
+    return journal
+
+
+@pytest.mark.parametrize('charge', [-.01, float('nan')])
+def test_invalid_historical_timeout_charge_refuses_resume(tmp_path, charge):
+    class Reconcilable(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/historic/iterations'):
+                return [{'outcome': 'fail_provider', 'cost_usd': None}]
+            return super().request(method, path, body)
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    journal = _write_timeout_charge_journal(tmp_path, plan[0], digest, charge)
+    before = journal.read_bytes()
+    api = Reconcilable()
+    with pytest.raises(RuntimeError, match='Unknown historical cost'):
+        ab.execute(plan, api, tmp_path, max_total_usd=17, poll_seconds=0)
+    assert api.launches == 0
+    assert journal.read_bytes() == before
+
+
+def test_resume_reprices_older_smaller_charge_before_launch(tmp_path):
+    class HistoricalRows(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/historic/iterations'):
+                return [{'outcome': 'fail_provider', 'cost_usd': None}] * 6 + [{'outcome': 'pass', 'cost_usd': .10}] * 2
+            return super().request(method, path, body)
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    _write_timeout_charge_journal(tmp_path, plan[0], digest, 4.56)
+    api = HistoricalRows()
+    records = ab.execute(plan, api, tmp_path, max_total_usd=5.80, reserve_margin_usd=0, poll_seconds=0)
+    assert api.launches == 0
+    assert records[0]['charged_cost_usd'] == pytest.approx(4.9232)
+
+
+def test_resume_keeps_an_older_larger_charge(tmp_path):
+    class HistoricalRows(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/historic/iterations'):
+                return [{'outcome': 'fail_provider', 'cost_usd': None}, {'outcome': 'pass', 'cost_usd': .01}]
+            return super().request(method, path, body)
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    journal = _write_timeout_charge_journal(tmp_path, plan[0], digest, 3.0)
+    before = journal.read_bytes()
+    ab.execute(plan, HistoricalRows(), tmp_path, max_total_usd=3.5, reserve_margin_usd=0, poll_seconds=0)
+    assert journal.read_bytes().startswith(before)
+    assert '"reconciled_charge"' not in journal.read_text()

@@ -343,14 +343,17 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
     latest = {_key(r): r for r in records}
     done = {k: r for k, r in latest.items() if r.get('event') == 'done'}
     for k, r in list(latest.items()):
-        if r.get('event') == 'done' and _charged_cost(r) is None and r.get('run_id'):
-            # Journal written before charges existed: re-derive the charge from the run's rows.
-            charge = _timeout_charge(client.request('GET', f"/api/generator/llm/runs/{r['run_id']}/iterations"), r.get('arm'))
-            if charge is not None:
-                r = {**r, 'charged_cost_usd': charge, 'reconciled_charge': True}
-                _append(path, r)
-                latest[k] = r
-                done[k] = r
+        if r.get('event') != 'done' or r['metrics'].get('cost_usd') != UNKNOWN or not r.get('run_id'): continue
+        old = r.get('charged_cost_usd')
+        if old is not None and not _valid_cost(old):
+            raise RuntimeError('Unknown historical cost; refusing another launch.')  # never repair an invalid charge
+        # Re-derive the charge from the run's rows with the current rule; keep the larger one.
+        charge = _timeout_charge(client.request('GET', f"/api/generator/llm/runs/{r['run_id']}/iterations"), r.get('arm'))
+        if charge is not None and (old is None or charge > old + 1e-12):
+            r = {**r, 'charged_cost_usd': charge, 'reconciled_charge': True}
+            _append(path, r)
+            latest[k] = r
+            done[k] = r
     costs = [_charged_cost(r) for k, r in latest.items() if r.get('event') == 'done']
     if any(not isinstance(c, (int, float)) for c in costs): raise RuntimeError('Unknown historical cost; refusing another launch.')
     total = sum(costs)
@@ -457,14 +460,13 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         _append(path, record)
         done[key] = record
         latest[key] = record  # the closed run must not block the next launch in this same pass
+        if _charged_cost(record) is not None: total += _charged_cost(record)
         if provider_failure:
             print('Provider failure; credits may be exhausted. No further runs will be launched.', file=sys.stderr)
-            break
-        if _charged_cost(record) is None: break
-        total += _charged_cost(record)
-        if total > max_total_usd + 1e-12:
+        if _charged_cost(record) is not None and total > max_total_usd + 1e-12:
             # The cap is checked before each launch; a run can still finish above it.
             print(f"Warning: accounted spend {total:.4f} exceeds the cap {max_total_usd:.2f} after {item['brief_id']}/{item['arm']}; no further launches.", file=sys.stderr)
+        if provider_failure or _charged_cost(record) is None: break
     return list(done.values())
 
 
