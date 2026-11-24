@@ -370,6 +370,8 @@ class EvidenceIngestStore:
         if digest != rows[0]['snapshot_sha256'] or (expected_sha256 is not None and digest != expected_sha256):
             raise EvidenceRejected('stored snapshot mismatch')
         _verified_signature(path, raw, rows[0]['signing_key_id'])
+        # JD-A-302: callers must use these exact verified bytes, never a second read.
+        return raw
 
     def verified_paper_inputs(self, campaign_id, candidate_id):
         rows = [row for row in self.records(campaign_id, candidate_id, 'paper') if row.get('superseded_by') is None]

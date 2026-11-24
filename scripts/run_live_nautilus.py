@@ -2817,7 +2817,9 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
             sign_bytes(path, payload, state)
         except Exception as exc:
             state.last_error = str(exc)
-            error = (type(exc), str(exc))
+            # Dedupe by error KIND (type + errno), not message: Windows messages embed
+            # random temp names and would log every publish (JD-A-306/B-301).
+            error = (type(exc).__name__, getattr(exc, 'errno', None), getattr(exc, 'winerror', None))
             if error not in state.logged_errors:
                 state.logged_errors.add(error)
                 log.error("Could not sign session snapshot %s: %s", path, exc)

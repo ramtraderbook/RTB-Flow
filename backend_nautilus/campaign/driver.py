@@ -1470,24 +1470,40 @@ class CampaignDriver:
                         raise ValueError('missing accepted testnet sessions')
                     root = Path(details['sessions_root']).resolve()
                     def signed(path, digest):
+                        """Verified snapshot bytes, or None for an excluded legacy session."""
                         try:
-                            evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path, expected_sha256=digest)
+                            return evidence_store.verify_stored_snapshot(self._campaign_id, self._candidate_id, 'testnet', path, expected_sha256=digest)
                         except EvidenceRejected as exc:
                             if exc.reason != 'unsigned_legacy':
                                 raise
                             logging.getLogger(__name__).warning('Excluded testnet session %s: unsigned_legacy', path)
-                            return False
-                        verify(str(path), digest)
-                        return True
-                    accepted, paths, hashes = set(), set(), set()
-                    for session in sessions:
-                        path = Path(session['snapshot_path']).resolve()
+                            return None
+                    # JD-A-301: the threshold is counted over the HASH-BOUND evidence manifest;
+                    # the gate details may only name sessions that the manifest contains.
+                    # Single read: the manifest counted is exactly the hash-bound one.
+                    manifest_raw = Path(row['artifact_path']).read_bytes()
+                    if hashlib.sha256(manifest_raw).hexdigest() != row['artifact_sha256']:
+                        raise ValueError('testnet evidence manifest changed')
+                    evidence = json.loads(manifest_raw)
+                    manifest = {}
+                    for entry in evidence['sessions']:
+                        path = (root / entry['snapshot_path']).resolve()
                         if root not in path.parents:
                             raise ValueError('testnet snapshot escapes sessions root')
-                        if not signed(path, session['snapshot_sha256']):
+                        manifest[str(path)] = entry['snapshot_sha256']
+                    for session in sessions:
+                        path = Path(session['snapshot_path']).resolve()
+                        if manifest.get(str(path)) != session['snapshot_sha256']:
+                            raise ValueError('accepted testnet session is not in the evidence manifest')
+                    accepted, paths, hashes = set(), set(), set()
+                    for path_text, digest in manifest.items():
+                        path = Path(path_text)
+                        raw = signed(path, digest)
+                        if raw is None:
                             continue
-                        snapshot = json.loads(path.read_bytes())
-                        session_id = session['session_id']
+                        snapshot = json.loads(raw)
+                        session_id = snapshot.get('session_id')
+                        session = {'snapshot_sha256': digest}
                         if (not isinstance(session_id, str) or snapshot.get('session_id') != session_id
                                 or session_id in accepted or str(path) in paths or session['snapshot_sha256'] in hashes):
                             raise ValueError('invalid or duplicate testnet session')
@@ -1501,12 +1517,6 @@ class CampaignDriver:
                             accepted.add(session_id)
                     if len(accepted) < minimum:
                         raise ValueError('testnet signed session threshold not met')
-                    evidence = json.loads(Path(row['artifact_path']).read_bytes())
-                    for session in evidence['sessions']:
-                        path = (root / session['snapshot_path']).resolve()
-                        if root not in path.parents:
-                            raise ValueError('testnet snapshot escapes sessions root')
-                        signed(path, session['snapshot_sha256'])
         except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
             return f'approval evidence unavailable or invalid: {exc}'
         return None

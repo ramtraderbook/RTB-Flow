@@ -52,7 +52,7 @@ def test_approval_checks_artifacts(tmp_path, damage, evidence):
         path = tmp_path / (gate + '.json')
         paths[gate] = path
         path.write_text(json.dumps({'sessions': [{'snapshot_path': str(testnet_snapshot.relative_to(tmp_path)), 'snapshot_sha256': digest(testnet_snapshot)}]}) if gate == 'testnet' else '{}')
-        details = {'accepted_sessions': [session], 'sessions_root': str(tmp_path)} if gate == 'testnet' else ({'artifact_refs': {name: ref for name in ('metrics', 'trades', 'snapshot')}} if gate == 'paper' else {})
+        details = {'accepted_sessions': [session], 'sessions_root': str(tmp_path), 'min_sessions': 1, 'max_age_days': 30, 'policy': {'min_sessions': 1, 'max_age_days': 30, 'now_ms': int(evidence[3].get('heartbeat_ts', 0)) + 1}} if gate == 'testnet' else ({'artifact_refs': {name: ref for name in ('metrics', 'trades', 'snapshot')}} if gate == 'paper' else {})
         store._conn.execute('INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES (?,?,?,?,?,?,?,?)', ('c','d',gate,'PASS',str(path),digest(path),json.dumps(details),0))
     if damage == 'missing_snapshot':
         snapshot.unlink()
