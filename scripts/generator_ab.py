@@ -281,26 +281,51 @@ def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5.
         lock.unlink(missing_ok=True)
 
 
-def _timeout_charge(rows, arm, run_budget):
+# Upper-bound assumptions for a timed-out call: every retry attempt (backend/llm/retry.py, 3) may
+# be billed without reporting usage, each with a generous input and the arm's full output limit.
+TIMEOUT_ATTEMPTS = 3
+TIMEOUT_INPUT_TOKENS = 64000
+CLASSIC_MODEL = ('opencode_zen', 'deepseek-v4.1-flash')
+
+
+def _valid_cost(cost):
+    return isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
+
+
+def _max_call_cost(arm):
+    provider, model = ALL_MODEL_ARMS.get(arm, CLASSIC_MODEL)
+    catalog = yaml.safe_load((ROOT / 'backend/llm/catalog.yaml').read_text(encoding='utf-8'))
+    entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
+    max_tokens = ARM_MAX_TOKENS.get(arm, DESIGNER_MAX_TOKENS)
+    return (TIMEOUT_INPUT_TOKENS * entry['input_price_per_1m'] + max_tokens * entry['output_price_per_1m']) / 1_000_000
+
+
+def _timeout_charge(rows, arm):
     """Cap charge for a run whose only costless rows are provider errors (e.g. timeouts).
 
-    A timed-out call may or may not have been billed. The iterator stops a run once its known
-    cost reaches the reservation, so 2x the reservation is a conservative upper bound. Any other
-    missing or invalid cost keeps the fail-closed stop.
+    Charge = known cost + every costless provider row billed as TIMEOUT_ATTEMPTS maximum calls,
+    with a 25% margin. These are documented assumptions, not a billing guarantee. Any other
+    missing or invalid cost (empty rows, NaN, negative, a costless non-provider row) returns None
+    so the harness keeps its fail-closed stop.
     """
     if not rows: return None
+    known, unknown = 0.0, 0
     for row in rows:
         cost = row.get('cost_usd')
-        known = isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
-        if not known and row.get('outcome') != 'fail_provider': return None
-    if arm in ALL_MODEL_ARMS: return 2 * arm_budget(arm)
-    return 2 * run_budget
+        if cost is None and row.get('outcome') == 'fail_provider':
+            unknown += 1
+        elif _valid_cost(cost):
+            known += cost
+        else:
+            return None
+    if not unknown: return None
+    return round(known + unknown * TIMEOUT_ATTEMPTS * _max_call_cost(arm) * 1.25, 4)
 
 
 def _charged_cost(record):
     cost = record['metrics'].get('cost_usd')
-    if isinstance(cost, (int, float)): return cost
-    return record.get('charged_cost_usd')
+    if cost == UNKNOWN: cost = record.get('charged_cost_usd')
+    return cost if _valid_cost(cost) else None
 
 
 def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd):
@@ -320,11 +345,12 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
     for k, r in list(latest.items()):
         if r.get('event') == 'done' and _charged_cost(r) is None and r.get('run_id'):
             # Journal written before charges existed: re-derive the charge from the run's rows.
-            charge = _timeout_charge(client.request('GET', f"/api/generator/llm/runs/{r['run_id']}/iterations"), r.get('arm'), run_budget)
+            charge = _timeout_charge(client.request('GET', f"/api/generator/llm/runs/{r['run_id']}/iterations"), r.get('arm'))
             if charge is not None:
                 r = {**r, 'charged_cost_usd': charge, 'reconciled_charge': True}
                 _append(path, r)
                 latest[k] = r
+                done[k] = r
     costs = [_charged_cost(r) for k, r in latest.items() if r.get('event') == 'done']
     if any(not isinstance(c, (int, float)) for c in costs): raise RuntimeError('Unknown historical cost; refusing another launch.')
     total = sum(costs)
@@ -425,8 +451,8 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             for name in ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share'): metrics[name] = UNKNOWN
         record = {**identity, 'event': 'done', 'run_id': run_id, 'status': status.get('status'), 'milestone_state': milestone.get('state'), 'manifest_sha256': digest, 'metrics': metrics, 'system_prompt_version': config.get('system_prompt_version', UNKNOWN), 'system_prompt_sha256': config.get('system_prompt_sha256', UNKNOWN)}
         if provider_failure: record['provider_failure'] = True
-        if not isinstance(metrics['cost_usd'], (int, float)) and _timeout_charge(rows, item['arm'], run_budget) is not None:
-            record['charged_cost_usd'] = _timeout_charge(rows, item['arm'], run_budget)
+        if metrics['cost_usd'] == UNKNOWN and _timeout_charge(rows, item['arm']) is not None:
+            record['charged_cost_usd'] = _timeout_charge(rows, item['arm'])
             print(f"{item['brief_id']}/{item['arm']}: cost unknown (e.g. a provider timeout); charging {record['charged_cost_usd']:.2f} against the cap.", file=sys.stderr)
         _append(path, record)
         done[key] = record
@@ -436,6 +462,9 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             break
         if _charged_cost(record) is None: break
         total += _charged_cost(record)
+        if total > max_total_usd + 1e-12:
+            # The cap is checked before each launch; a run can still finish above it.
+            print(f"Warning: accounted spend {total:.4f} exceeds the cap {max_total_usd:.2f} after {item['brief_id']}/{item['arm']}; no further launches.", file=sys.stderr)
     return list(done.values())
 
 

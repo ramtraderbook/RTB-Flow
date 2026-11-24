@@ -644,7 +644,7 @@ class TimeoutOnce(FakeAPI):
 
 def test_unknown_cost_run_is_charged_twice_its_reservation_and_does_not_block(tmp_path, capsys):
     # Live exp3b 2026-11-24: a GLM run hit a provider timeout, so one iteration has no cost and the
-    # run's cost_usd is 'unknown'. Fail-safe: charge 2x the run reservation and keep going.
+    # run's cost_usd is 'unknown'. Charge known cost + 3 maximum calls (25% margin) and keep going.
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp3b', corpus)[:2]
     client = TimeoutOnce()
@@ -652,7 +652,10 @@ def test_unknown_cost_run_is_charged_twice_its_reservation_and_does_not_block(tm
     assert client.launches == 2 and len(records) == 2
     first = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines() if '"done"' in x][0]
     assert first['metrics']['cost_usd'] == 'unknown'
-    assert first['charged_cost_usd'] == pytest.approx(2 * ab.arm_budget(plan[0]['arm']))
+    known = 0.005958300000000001
+    expected = round(known + 3 * ab._max_call_cost(plan[0]['arm']) * 1.25, 4)
+    assert first['charged_cost_usd'] == pytest.approx(expected)
+    assert expected > ab.arm_budget(plan[0]['arm']) / 4  # several retried max calls, not a token amount
     assert 'charging' in capsys.readouterr().err
     # Resume accepts the charged record instead of refusing.
     ab.execute(plan, client, tmp_path, max_total_usd=10, poll_seconds=0, reserve_margin_usd=0)
@@ -662,9 +665,15 @@ def test_unknown_cost_run_is_charged_twice_its_reservation_and_does_not_block(tm
 def test_unknown_cost_charge_counts_against_the_cap(tmp_path, capsys):
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp3b', corpus)[:2]
-    client = TimeoutOnce()
-    # Reservation of arm 1 is 2.28: charged 4.56, so a 5.00 cap cannot fit arm 2 (1.14).
-    ab.execute(plan, client, tmp_path, max_total_usd=5, poll_seconds=0, reserve_margin_usd=0)
+    class AllTimeouts(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/iterations'):
+                return [{**row, 'cost_usd': None, 'outcome': 'fail_provider'} for row in fixture('iterations_classic.json')]
+            return super().request(method, path, body)
+    client = AllTimeouts()
+    # Arm 1 (reservation 2.28) fits a 2.28 cap; its charge of 2 retried max calls (~1.57) leaves
+    # no room for arm 2 (1.14).
+    ab.execute(plan, client, tmp_path, max_total_usd=2.28, poll_seconds=0, reserve_margin_usd=0)
     assert client.launches == 1
     assert 'spending cap' in capsys.readouterr().err
 
@@ -685,4 +694,47 @@ def test_legacy_unknown_cost_record_is_reconciled_from_its_rows(tmp_path):
     ab.execute(plan, client, tmp_path, max_total_usd=10, poll_seconds=0, reserve_margin_usd=0)
     assert client.launches == 1
     events = [json.loads(x) for x in (tmp_path / 'results.jsonl').read_text().splitlines()]
-    assert events[1]['reconciled_charge'] is True and events[1]['charged_cost_usd'] == pytest.approx(2 * ab.arm_budget(item['arm']))
+    expected = round(0.005958300000000001 + 3 * ab._max_call_cost(item['arm']) * 1.25, 4)
+    assert events[1]['reconciled_charge'] is True and events[1]['charged_cost_usd'] == pytest.approx(expected)
+
+
+def test_timeout_charge_over_the_cap_is_reported(tmp_path, capsys):
+    # The cap is a launch check: a run can finish above it. That must be visible, never silent.
+    corpus, _ = ab.load_corpus()
+    class AllTimeouts(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/iterations'):
+                return [{**row, 'cost_usd': None, 'outcome': 'fail_provider'} for row in fixture('iterations_classic.json')]
+            return super().request(method, path, body)
+    records = ab.execute(ab.make_plan('exp1', corpus)[:2], AllTimeouts(), tmp_path, max_total_usd=.20, run_budget=.10, reserve_margin_usd=.10, poll_seconds=0)
+    assert len(records) == 1 and records[0]['charged_cost_usd'] > .20
+    assert 'exceeds the cap' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('cost', [float('nan'), -.01, True, 'x'])
+def test_invalid_provider_cost_is_not_a_timeout_charge(tmp_path, cost):
+    class InvalidCost(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/iterations'):
+                return [{'outcome': 'fail_provider', 'cost_usd': cost}]
+            return super().request(method, path, body)
+    corpus, _ = ab.load_corpus()
+    api = InvalidCost()
+    records = ab.execute(ab.make_plan('exp1', corpus)[:2], api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 1
+    assert 'charged_cost_usd' not in records[0]
+
+
+@pytest.mark.parametrize('cost', [float('nan'), -1.0])
+def test_invalid_historical_cost_refuses_resume(tmp_path, cost):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:2]
+    item = plan[0]
+    _, digest = ab.load_corpus()
+    (tmp_path / 'session.json').write_text(json.dumps({'nonce': 'n'}))
+    bad = {**{k: item[k] for k in ('experiment', 'brief_id', 'arm', 'rep')}, 'event': 'done', 'run_id': 'r', 'status': 'completed', 'manifest_sha256': digest, 'metrics': {'cost_usd': cost}}
+    (tmp_path / 'results.jsonl').write_text(json.dumps(bad) + chr(10))
+    api = FakeAPI()
+    with pytest.raises(RuntimeError, match='Unknown historical cost'):
+        ab.execute(plan, api, tmp_path, max_total_usd=10, poll_seconds=0)
+    assert api.launches == 0
