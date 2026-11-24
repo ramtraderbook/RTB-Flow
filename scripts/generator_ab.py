@@ -335,11 +335,15 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             run_id = previous['run_id']
         else:
             budget = arm_budget(item['arm']) if item['experiment'] in MODEL_ARMS else run_budget
-            if total + budget + reserve_margin_usd > max_total_usd + 1e-12: break
+            if total + budget + reserve_margin_usd > max_total_usd + 1e-12:
+                print(f"Stopping before {item['brief_id']}/{item['arm']}: spent {total:.4f} + reservation {budget + reserve_margin_usd:.2f} exceeds the spending cap {max_total_usd:.2f}.", file=sys.stderr)
+                break
             body = run_body(item, budget)
             body['run_config']['label'] = label
             preflight = client.request('POST', '/api/generator/llm/preflight', body)
-            if not (preflight.get('ready') is True and _object(preflight.get('cache')).get('ready') is True and _object(preflight.get('provider')).get('configured') is True and _object(preflight.get('provider')).get('model_available') is True): break
+            if not (preflight.get('ready') is True and _object(preflight.get('cache')).get('ready') is True and _object(preflight.get('provider')).get('configured') is True and _object(preflight.get('provider')).get('model_available') is True):
+                print(f"Stopping before {item['brief_id']}/{item['arm']}: preflight not ready: {json.dumps({k: preflight.get(k) for k in ('ready', 'cache', 'provider', 'launch')}, default=str)[:800]}", file=sys.stderr)
+                break
             launching_at = datetime.now(timezone.utc).isoformat()
             _append(path, {**identity, 'event': 'launching', 'launching_at': launching_at, 'manifest_sha256': digest})
             endpoint = '/api/generator/llm/milestones' if item['arm'] == 'milestone' else '/api/generator/llm/runs'

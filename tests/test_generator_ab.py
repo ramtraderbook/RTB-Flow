@@ -618,3 +618,12 @@ def test_resume_finishes_pending_run_then_keeps_launching(tmp_path):
     client.interrupt = False
     records = ab.execute(plan, client, tmp_path, max_total_usd=1, poll_seconds=0, reserve_margin_usd=0)
     assert client.launches == 2 and len(records) == 2
+
+
+def test_preflight_and_cap_stops_say_why(tmp_path, capsys):
+    corpus, _ = ab.load_corpus()
+    plan = ab.make_plan('exp1', corpus)[:1]
+    ab.execute(plan, FakeAPI(ready=False), tmp_path / 'a', poll_seconds=0)
+    assert 'preflight not ready' in capsys.readouterr().err
+    ab.execute(plan, FakeAPI(), tmp_path / 'b', max_total_usd=.01, poll_seconds=0)
+    assert 'spending cap' in capsys.readouterr().err
