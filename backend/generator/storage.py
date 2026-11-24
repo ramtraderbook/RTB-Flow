@@ -407,6 +407,10 @@ STRATEGY_COLUMNS_V2: list[tuple[str, str]] = [
 ]
 
 
+# Same contention tolerance as the shared connection (backend/storage/database.py, busy_timeout 10000 ms).
+DEDICATED_BUSY_TIMEOUT_S = 10.0
+
+
 class GeneratorStorage:
     """Persistencia SQLite para runs y estrategias del generador."""
 
@@ -1400,7 +1404,7 @@ class GeneratorStorage:
         # A dedicated connection prevents unrelated commits on Database's shared
         # connection from committing only one half of this two-row transaction.
         import aiosqlite
-        tx = await aiosqlite.connect(self._db._path)
+        tx = await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
         try:
             await tx.execute("PRAGMA foreign_keys=ON")
             await tx.execute("BEGIN IMMEDIATE")
@@ -1549,7 +1553,7 @@ class GeneratorStorage:
         names = list(row)
         placeholders = ",".join("?" for _ in names)
         import aiosqlite
-        tx = await aiosqlite.connect(self._db._path)
+        tx = await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
         try:
             await tx.execute("BEGIN IMMEDIATE")
             await tx.execute(
@@ -1591,15 +1595,32 @@ class GeneratorStorage:
     ) -> bool:
         now = datetime.now(timezone.utc)
         lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
-        cursor = await self._db._conn.execute(
-            """UPDATE generator_milestones
-                  SET lease_owner=?, lease_until=?, updated_at=?
-                WHERE run_id=?
-                  AND (lease_owner IS NULL OR lease_owner=? OR lease_until < ?)""",
-            (owner, lease_until, now.isoformat(), run_id, owner, now.isoformat()),
-        )
-        await self._db._conn.commit()
+        async def write():
+            return await self._db._conn.execute(
+                """UPDATE generator_milestones
+                      SET lease_owner=?, lease_until=?, updated_at=?
+                    WHERE run_id=?
+                      AND (lease_owner IS NULL OR lease_owner=? OR lease_until < ?)""",
+                (owner, lease_until, now.isoformat(), run_id, owner, now.isoformat()),
+            )
+        cursor = await self._shared_write(write)
         return cursor.rowcount == 1
+
+    async def _shared_write(self, write):
+        """Run one shared-connection write and commit; roll back if it fails.
+
+        A failed write must never leave the shared connection inside a transaction:
+        that pins it to an old snapshot and blocks every dedicated BEGIN IMMEDIATE.
+        """
+        conn = self._db._conn
+        try:
+            result = await write()
+            await conn.commit()
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                await conn.rollback()
+            raise
 
     async def get_latest_milestone(self) -> dict[str, Any] | None:
         """Return the durable newest milestone for passive client rehydration."""
@@ -1623,13 +1644,12 @@ class GeneratorStorage:
             return [str(row[0]) for row in await cursor.fetchall()]
 
     async def release_milestone(self, run_id: str, owner: str) -> None:
-        await self._db._conn.execute(
+        await self._shared_write(lambda: self._db._conn.execute(
             """UPDATE generator_milestones
                   SET lease_owner=NULL, lease_until=NULL, updated_at=?
                 WHERE run_id=? AND lease_owner=?""",
             (datetime.now(timezone.utc).isoformat(), run_id, owner),
-        )
-        await self._db._conn.commit()
+        ))
 
     async def list_screening_candidates(self, run_id: str) -> list[dict[str, Any]]:
         conn = self._db._conn
@@ -1789,7 +1809,7 @@ class GeneratorStorage:
             json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
         ).hexdigest()
         now = datetime.now(timezone.utc).isoformat()
-        tx = await aiosqlite.connect(self._db._path)
+        tx = await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
         try:
             await tx.execute("PRAGMA foreign_keys=ON")
             await tx.execute("BEGIN IMMEDIATE")
@@ -1893,7 +1913,7 @@ class GeneratorStorage:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         lease_until = (now_dt + timedelta(seconds=max(0, lease_seconds))).isoformat()
-        tx = await aiosqlite.connect(self._db._path)
+        tx = await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
         try:
             await tx.execute("PRAGMA foreign_keys=ON")
             await tx.execute("BEGIN IMMEDIATE")
@@ -2109,7 +2129,7 @@ class GeneratorStorage:
         from uuid import uuid4
 
         now = datetime.now(timezone.utc).isoformat()
-        tx = await aiosqlite.connect(self._db._path)
+        tx = await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
         try:
             await tx.execute('BEGIN IMMEDIATE')
             cursor = await tx.execute(
@@ -2189,7 +2209,7 @@ class GeneratorStorage:
         import aiosqlite
         now = datetime.now(timezone.utc).isoformat()
         candidate_id = f"candidate_{uuid4().hex}"
-        tx = await aiosqlite.connect(self._db._path)
+        tx = await aiosqlite.connect(self._db._path, timeout=DEDICATED_BUSY_TIMEOUT_S)
         try:
             await tx.execute("PRAGMA foreign_keys=ON")
             await tx.execute("BEGIN IMMEDIATE")
@@ -2306,13 +2326,12 @@ class GeneratorStorage:
     async def mark_milestone_exhausted(self, run_id: str, reason: str) -> None:
         conn = self._db._conn
         assert conn is not None
-        await conn.execute(
+        await self._shared_write(lambda: conn.execute(
             """UPDATE generator_milestones SET state='COMPLETED_NO_VALIDATED_CANDIDATE',
                       terminal_reason=?, state_version=state_version+1, updated_at=?
                 WHERE run_id=? AND state IN ('GENERATING','SHORTLISTED')""",
             (reason, datetime.now(timezone.utc).isoformat(), run_id),
-        )
-        await conn.commit()
+        ))
 
     async def fail_milestone_admission(self, run_id: str, reason: str) -> None:
         """Fail a bundle after durable admission but before SCREENING dispatch."""

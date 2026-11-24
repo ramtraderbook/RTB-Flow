@@ -228,6 +228,34 @@ def clear_generator_components() -> None:
     _engine = _storage = _ws_manager = _milestone_coordinator = None
 
 
+# Recovery retries every second. Lock contention with the generation worker is normal for
+# a few seconds; a lock lasting this long means something in this process holds it.
+MILESTONE_LOCK_HEAL_AFTER_S = 300.0
+_milestone_lock_since: dict[str, float] = {}
+_recovery_clock = time.monotonic  # infrastructure timing only; never feeds the signal pipeline
+
+
+async def _handle_persistent_lock(run_id: str) -> None:
+    """Report a milestone stuck on 'database is locked' and release a stuck shared transaction.
+
+    Every shared-connection write commits immediately, so an open shared transaction that
+    outlives the threshold can only be a leaked one; rolling it back is what a Lab restart did.
+    """
+    first = _milestone_lock_since.setdefault(run_id, _recovery_clock())
+    elapsed = _recovery_clock() - first
+    if elapsed < MILESTONE_LOCK_HEAL_AFTER_S:
+        return
+    conn = getattr(getattr(_storage, "_db", None), "_conn", None)
+    in_tx = bool(getattr(conn, "in_transaction", False))
+    logger.critical(
+        "Milestone recovery for %s: persistent 'database is locked' for %.0fs; shared connection in_transaction=%s%s",
+        run_id, elapsed, in_tx, " - rolling it back" if in_tx else "",
+    )
+    if in_tx:
+        await conn.rollback()
+    _milestone_lock_since[run_id] = _recovery_clock()
+
+
 async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[str, Any]]:
     if _milestone_coordinator is None or _storage is None:
         return []
@@ -239,8 +267,16 @@ async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[
             recovered.append(await milestone_runtime.advance_owned_milestone(
                 _milestone_coordinator, _storage, run_id, owner
             ))
+            _milestone_lock_since.pop(run_id, None)
         except Exception as exc:
             logger.error("Milestone recovery failed for %s: %s", run_id, exc)
+            if "database is locked" in str(exc):
+                try:
+                    await _handle_persistent_lock(run_id)
+                except Exception as heal_exc:
+                    logger.error("Milestone lock diagnosis failed for %s: %s", run_id, heal_exc)
+            else:
+                _milestone_lock_since.pop(run_id, None)
     return recovered
 
 
