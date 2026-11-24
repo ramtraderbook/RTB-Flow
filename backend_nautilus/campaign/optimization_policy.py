@@ -1,0 +1,163 @@
+"""Engine-free, fail-closed campaign grid optimization policy."""
+import hashlib
+import json
+import math
+from pathlib import Path
+
+from backend_nautilus.analysis.optimization_grid import build_grid_plan
+from backend_nautilus.campaign.contracts import Verdict
+
+
+def _number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_declaration(declaration):
+    if not isinstance(declaration, dict) or set(declaration) - {'parameters', 'max_points', 'shortlist_k', 'min_trades'}:
+        raise ValueError('invalid optimization declaration')
+    parameters = declaration.get('parameters')
+    if not isinstance(parameters, dict):
+        raise ValueError('parameters mapping required')
+    for name, spec in parameters.items():
+        if not isinstance(name, str) or not name or not isinstance(spec, dict) or set(spec) - {'step', 'n_steps', 'min', 'max'}:
+            raise ValueError('invalid parameter declaration')
+        if not _number(spec.get('step')) or spec['step'] <= 0 or type(spec.get('n_steps')) is not int or spec['n_steps'] < 1:
+            raise ValueError('invalid step or n_steps')
+        low, high = spec.get('min'), spec.get('max')
+        if (low is not None and not _number(low)) or (high is not None and not _number(high)) or (low is not None and high is not None and low > high):
+            raise ValueError('invalid bounds')
+    maximum = declaration.get('max_points', 100)
+    k = declaration.get('shortlist_k', 3)
+    minimum = declaration.get('min_trades', 10)
+    if type(maximum) is not int or not 1 <= maximum <= 2000 or type(k) is not int or not 1 <= k <= 3 or type(minimum) is not int or minimum < 0:
+        raise ValueError('invalid optimization thresholds')
+    return {'parameters': parameters, 'max_points': maximum, 'shortlist_k': k, 'min_trades': minimum}
+
+
+def _trades_pnl(metrics):
+    if not isinstance(metrics, dict):
+        return None
+    trades, pnl = metrics.get('total_trades'), metrics.get('total_pnl_haircut')
+    if type(trades) is not int or trades < 0 or not _number(pnl):
+        return None
+    return trades, pnl
+
+
+def prefilter(cribado_metrics, min_trades):
+    values = _trades_pnl(cribado_metrics)
+    return bool(values is not None and values[0] >= min_trades and values[1] > 0)
+
+
+def shortlist(plan_points, kept_ids, k):
+    chosen = [point['point_id'] for point in plan_points if point['point_id'] in kept_ids][:k]
+    return chosen or ['p0000']
+
+
+def _validated(metrics):
+    return isinstance(metrics, dict) and metrics.get('result_class') == 'VALIDATED' and metrics.get('execution_mode') == 'nautilus_trade_fill'
+
+
+def objective(metrics, min_trades=10):
+    values = _trades_pnl(metrics)
+    dd = metrics.get('max_drawdown_abs') if isinstance(metrics, dict) else None
+    if not _validated(metrics) or values is None or values[0] < min_trades or values[1] <= 0 or not _number(dd) or dd <= 0:
+        return None
+    try:
+        score = values[1] / dd
+    except OverflowError:
+        return None
+    return score if math.isfinite(score) else None
+
+
+def select_winner(plan_points, metrics_by_id, min_trades=10):
+    winner = None
+    for point in plan_points:
+        score = objective(metrics_by_id.get(point['point_id']), min_trades)
+        if score is not None and (winner is None or score > winner['objective']):
+            winner = {'point_id': point['point_id'], 'yaml_sha256': point.get('yaml_sha256'), 'objective': score}
+    return winner
+
+
+def verdict(shortlisted_points, metrics_by_id, min_trades=10):
+    if select_winner(shortlisted_points, metrics_by_id, min_trades) is not None:
+        return Verdict.PASS
+    if shortlisted_points and all(_validated(metrics_by_id.get(p['point_id'])) and (values := _trades_pnl(metrics_by_id.get(p['point_id']))) is not None and values[0] >= min_trades and values[1] <= 0 for p in shortlisted_points):
+        return Verdict.FAIL
+    return Verdict.INCONCLUSIVE
+
+
+def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, is_window, expected_replay_identity):
+    """Recompute every decision from hash-bound metrics, read once per entry."""
+    def fail(reason):
+        return Verdict.INCONCLUSIVE, None, reason
+
+    try:
+        config = validate_declaration(declaration)
+        plan, _ = build_grid_plan(yaml_bytes, config['parameters'], config['max_points'], load_strategy=load_strategy)
+        artifact = json.loads(Path(path).read_bytes())
+        if not isinstance(artifact, dict) or artifact.get('status') != 'complete':
+            return fail('artifact not complete')
+        if not isinstance(expected_replay_identity, str) or not expected_replay_identity or artifact.get('replay_identity') != expected_replay_identity:
+            return fail('replay identity mismatch')
+        if artifact.get('plan_sha256') != plan['plan_sha256'] or artifact.get('base_yaml_sha256') != hashlib.sha256(yaml_bytes).hexdigest():
+            return fail('plan or base YAML mismatch')
+        if artifact.get('thresholds') != config:
+            return fail('threshold mismatch')
+        if not isinstance(is_window, (tuple, list)) or len(is_window) != 2 or not all(isinstance(x, str) and x for x in is_window) or is_window[0] > is_window[1]:
+            return fail('invalid IS window')
+        stored = artifact.get('points')
+        if not isinstance(stored, list) or [(p.get('point_id'), p.get('yaml_sha256')) if isinstance(p, dict) else None for p in stored] != [(p['point_id'], p['yaml_sha256']) for p in plan['points']]:
+            return fail('points mismatch')
+
+        def read_metrics(entry, point, mode):
+            if not isinstance(entry, dict):
+                raise ValueError('missing metrics entry')
+            data = (Path(entry['result_dir']) / 'metrics.json').read_bytes()
+            if hashlib.sha256(data).hexdigest() != entry.get('metrics_sha256'):
+                raise ValueError('metrics hash mismatch')
+            metrics = json.loads(data)
+            if not isinstance(metrics, dict) or (metrics.get('date_from'), metrics.get('date_to')) != tuple(is_window) or metrics.get('strategy_yaml_sha256') != point['yaml_sha256'] or metrics.get('execution_mode') != mode:
+                raise ValueError('metrics context mismatch')
+            return metrics
+
+        kept = set()
+        for point in stored:
+            entry = point.get('cribado')
+            metrics = read_metrics(entry, point, 'compat_fixed_slippage')
+            values = _trades_pnl(metrics)
+            keep = prefilter(metrics, config['min_trades'])
+            if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('kept') is not keep:
+                raise ValueError('cribado evaluation mismatch')
+            if keep:
+                kept.add(point['point_id'])
+        chosen = shortlist(plan['points'], kept, config['shortlist_k'])
+        if artifact.get('shortlist') != chosen:
+            raise ValueError('shortlist mismatch')
+        results = {}
+        for point in stored:
+            entry = point.get('replay')
+            if point['point_id'] not in chosen:
+                if entry is not None:
+                    raise ValueError('unexpected replay')
+                continue
+            metrics = read_metrics(entry, point, 'nautilus_trade_fill')
+            values = _trades_pnl(metrics)
+            score = objective(metrics, config['min_trades'])
+            dd = metrics.get('max_drawdown_abs')
+            dd = dd if _number(dd) else None
+            if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('max_drawdown_abs') != dd or entry.get('objective') != score or entry.get('selectable') is not (score is not None):
+                raise ValueError('replay evaluation mismatch')
+            results[point['point_id']] = metrics
+        selected_points = [p for p in plan['points'] if p['point_id'] in chosen]
+        winner = select_winner(selected_points, results, config['min_trades'])
+        result = verdict(selected_points, results, config['min_trades'])
+        if artifact.get('winner') != winner or artifact.get('verdict') != result.value:
+            raise ValueError('winner or verdict mismatch')
+        return result, {'shortlist': chosen, 'winner': winner, 'verdict': result.value}, None
+    except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        return fail(f'optimization evidence invalid: {exc}')
