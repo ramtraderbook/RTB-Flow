@@ -22,14 +22,51 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def _optimization_attempts(row):
+    """One conservative trial per recorded dispatch, including failed runs."""
+    try:
+        details = json.loads(row['details_json'])
+        if not isinstance(details, dict):
+            raise ValueError('optimization details must be an object')
+        if 'dispatches' not in details and isinstance(details.get('details'), dict):
+            details = details['details']
+        dispatches = details['dispatches']
+        if not isinstance(dispatches, list):
+            raise ValueError('optimization dispatches must be a list')
+        for index, point in enumerate(dispatches):
+            if not isinstance(point, dict):
+                raise ValueError('invalid optimization dispatch')
+            phase, point_id = point.get('phase'), point.get('point_id')
+            start, end = point.get('window_from'), point.get('window_to')
+            config, yaml_sha = point.get('execution_config'), point.get('yaml_sha256')
+            if (phase not in ('cribado', 'replay') or not isinstance(point_id, str) or not point_id
+                    or not isinstance(yaml_sha, str) or not yaml_sha
+                    or not isinstance(start, str) or not isinstance(end, str)
+                    or not row['is_from'] <= start <= end <= row['is_to']
+                    or not isinstance(config, dict) or not config):
+                raise ValueError('invalid optimization dispatch identity')
+            identity = {'optimization_gate_result_id': row['id'], 'dispatch_index': index,
+                        'point_id': point_id, 'phase': phase, 'yaml_sha256': yaml_sha,
+                        'window_from': start, 'window_to': end, 'execution_config': config}
+            yield (uuid.uuid4().hex, row['campaign_id'], row['candidate_id'], _digest(identity),
+                   phase, 'IS', _digest([start, end]), row['id'], row['verdict'],
+                   row['produced_at_ms'], 1)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f'invalid optimization search-cost evidence: {exc}') from exc
+
+
 def _attempts(conn, campaign_id):
     rows = conn.execute('''SELECT g.*, c.yaml_sha256, p.is_from, p.is_to, target.is_from AS target_from, target.is_to AS target_to
         FROM campaign_gate_results g JOIN campaign_candidates c ON c.candidate_id=g.candidate_id AND c.campaign_id=g.campaign_id
         JOIN campaigns p ON p.campaign_id=g.campaign_id
         JOIN campaigns target ON target.campaign_id=? AND target.symbol=p.symbol
-        WHERE p.is_from <= target.is_to AND p.is_to >= target.is_from AND g.gate_id IN ('cribado','replay')
-        AND g.verdict IN ('PASS','FAIL','INCONCLUSIVE') ORDER BY g.id''', (campaign_id,))
+        WHERE p.is_from <= target.is_to AND p.is_to >= target.is_from
+        AND ((g.gate_id IN ('cribado','replay') AND g.verdict IN ('PASS','FAIL','INCONCLUSIVE'))
+             OR g.gate_id = 'optimization') ORDER BY g.id''', (campaign_id,))
     for row in rows:
+        if row['gate_id'] == 'optimization':
+            yield from _optimization_attempts(row)
+            continue
         try:
             details = json.loads(row['details_json'])
             data = details.get('search_cost', {})

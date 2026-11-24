@@ -6,6 +6,61 @@ from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
 
 
+def test_optimization_dispatches_count_each_phase_and_point(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'IDEA')
+    point = {'yaml_sha256': 'same', 'window_from': '2026-02-01',
+             'window_to': '2026-02-28', 'execution_config': {'capital': 1000}}
+    dispatches = [{**point, 'point_id': 'p0000', 'phase': 'cribado'},
+                  {**point, 'point_id': 'p0001', 'phase': 'cribado'},
+                  {**point, 'point_id': 'p0000', 'phase': 'replay'}]
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1',
+        gate_id='optimization', verdict='ENGINE_ERROR', artifact_path=None,
+        artifact_sha256=None, details_json=json.dumps({'dispatches': dispatches}), produced_at_ms=1)
+    ledger = SearchCostStore(db)
+    assert ledger.summary('camp1') == {'trials': 3, 'by_stage_family': {'cribado': 2, 'replay': 1}}
+    ledger.record_attempt('camp1')
+    import sqlite3
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT count(*) FROM campaign_search_attempts').fetchone()[0] == 3
+
+
+@pytest.mark.parametrize('dispatches', [[], [{'point_id': 'p0000', 'phase': 'invalid'}]])
+def test_empty_or_invalid_optimization_dispatches(tmp_path, dispatches):
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'IDEA')
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1',
+        gate_id='optimization', verdict='INCONCLUSIVE', artifact_path=None,
+        artifact_sha256=None, details_json=json.dumps({'details': {'dispatches': dispatches}}), produced_at_ms=1)
+    ledger = SearchCostStore(db)
+    if dispatches:
+        with pytest.raises(ValueError, match='invalid optimization search-cost evidence'):
+            ledger.summary('camp1')
+    else:
+        assert ledger.summary('camp1') == {'trials': 0, 'by_stage_family': {'cribado': 0, 'replay': 0}}
+
+
+def test_projection_without_optimization_matches_previous_projection(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    details = json.dumps({'search_cost': {'identity_version': 2, 'yaml_sha256': 'x',
+        'window_from': '2026-02-01', 'window_to': '2026-02-28',
+        'execution_config': {'capital': 1000}, 'config_complete': True}})
+    for stage in ('cribado', 'replay'):
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1',
+            gate_id=stage, verdict='PASS', artifact_path=None, artifact_sha256=None,
+            details_json=details, produced_at_ms=1)
+    # Exact projection of this fixture under the previous implementation.
+    assert json.dumps(SearchCostStore(db).summary('camp1'), separators=(',', ':')) == (
+        '{"trials":1,"by_stage_family":{"cribado":1,"replay":1}}')
+
+
 def test_fill_model_changes_count_as_distinct_trials(tmp_path):
     from backend_nautilus.campaign.driver import StageInputs
     from backend_nautilus.campaign.search_cost import SearchCostStore

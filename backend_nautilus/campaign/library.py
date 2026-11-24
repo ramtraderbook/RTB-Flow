@@ -10,7 +10,7 @@ import yaml
 from backend_nautilus.approval.bridge import project_parameters
 from backend_nautilus.approval.contracts import UnsafeArtifact, sha256_bytes
 from backend_nautilus.campaign.authoring import StrategyBrief, compute_params_sha256
-from backend_nautilus.campaign.errors import CampaignError
+from backend_nautilus.campaign.errors import CampaignError, StaleStateError
 from backend_nautilus.campaign.store import CampaignStore
 
 
@@ -127,6 +127,52 @@ def attach_config_to_candidate(store: CampaignStore, config_id: str, campaign_id
         store._attach_link(config_id, campaign_id, candidate_id)
         return result
     return store._link_transaction(operation, write=True)
+
+
+def promote_optimized_version(store: CampaignStore, *, campaign_id: str, candidate_id: str,
+                              expected_config_id: str, new_yaml_bytes: bytes,
+                              new_yaml_sha256: str, expected_state: str,
+                              expected_approved_params_sha256: str) -> dict:
+    """Relink a pre-mint candidate and retain its immutable base request."""
+    def operation():
+        candidate = store.get_candidate(candidate_id)
+        link = store._promotion_link(campaign_id, candidate_id)
+        if (candidate is None or candidate['campaign_id'] != campaign_id or link is None
+                or expected_state not in ('IDEA', 'GENERATED') or candidate['state'] != expected_state
+                or candidate['yaml_sha256'] is not None or not expected_approved_params_sha256
+                or candidate['approved_params_sha256'] != expected_approved_params_sha256):
+            raise StaleStateError('optimization promotion CAS failed')
+        base = store._get_strategy_config(expected_config_id)
+        if base is None:
+            raise StaleStateError('optimization promotion base missing')
+        _verified_link(store, {'campaign_id': campaign_id, 'candidate_id': candidate_id, 'config_id': expected_config_id})
+        original = store.get_strategy_version(base['version_id'])
+        validate_strategy_version(original['strategy_id'], new_yaml_bytes, new_yaml_sha256)
+        before, after = yaml.safe_load(original['yaml_bytes']), yaml.safe_load(new_yaml_bytes)
+        if (('parameters' in before) != ('parameters' in after)
+                or json.dumps(before.get('parameters'), sort_keys=True, allow_nan=False)
+                != json.dumps(after.get('parameters'), sort_keys=True, allow_nan=False)):
+            raise ValueError('optimization cannot change top-level parameters')
+        new_config = _config_id(new_yaml_sha256, base['brief_json'])
+        result = {'previous_config_id': expected_config_id, 'config_id': new_config}
+        history = store._promotion_history(candidate_id)
+        if (link['config_id'] == new_config and history and history[-1] == {
+            'campaign_id': campaign_id, 'candidate_id': candidate_id,
+            'previous_config_id': expected_config_id, 'config_id': new_config,
+            'expected_state': expected_state, 'approved_params_sha256': expected_approved_params_sha256}):
+            return result
+        if link['config_id'] != expected_config_id:
+            raise StaleStateError('optimization promotion link changed')
+        store._import_strategy_version(original['strategy_id'], new_yaml_bytes, new_yaml_sha256)
+        store._register_strategy_config(new_config, new_yaml_sha256, base['brief_json'])
+        store._promote_link(campaign_id, candidate_id, expected_config_id, new_config,
+                            expected_state, expected_approved_params_sha256)
+        return result
+    return store._link_transaction(operation, write=True)
+
+
+def list_optimization_promotions(store: CampaignStore, candidate_id: str) -> list[dict]:
+    return store._link_transaction(lambda: store._promotion_history(candidate_id), write=False)
 
 
 def get_config_candidate_link(store: CampaignStore, config_id: str, candidate_id: str) -> dict | None:

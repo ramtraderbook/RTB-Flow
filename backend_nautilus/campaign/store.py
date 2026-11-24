@@ -178,8 +178,10 @@ class CampaignStore:
                 or strategy_id != strategy_id.strip() or not isinstance(yaml_bytes, bytes)
                 or hashlib.sha256(yaml_bytes).hexdigest() != version_id):
             raise ValueError("invalid strategy identity or YAML hash")
+        nested = self._conn.in_transaction
         try:
-            self._conn.execute("BEGIN IMMEDIATE;")
+            if not nested:
+                self._conn.execute("BEGIN IMMEDIATE;")
         except sqlite3.OperationalError as exc:
             if _is_busy_error(exc):
                 raise StoreBusyError("timeout importing strategy version") from exc
@@ -197,18 +199,22 @@ class CampaignStore:
                     "INSERT INTO campaign_strategy_versions (version_id, strategy_id, yaml_bytes) VALUES (?, ?, ?)",
                     (version_id, strategy_id, yaml_bytes),
                 )
-            self._conn.execute("COMMIT;")
+            if not nested:
+                self._conn.execute("COMMIT;")
             return version_id
         except BaseException as exc:
-            self._conn.execute("ROLLBACK;")
+            if not nested:
+                self._conn.execute("ROLLBACK;")
             if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
                 raise StoreBusyError("error importing strategy version") from exc
             raise
 
     def _register_strategy_config(self, config_id: str, version_id: str, brief_json: str) -> str:
         """Inserta el request una sola vez bajo lock, o revierte sin cambios."""
+        nested = self._conn.in_transaction
         try:
-            self._conn.execute("BEGIN IMMEDIATE;")
+            if not nested:
+                self._conn.execute("BEGIN IMMEDIATE;")
         except sqlite3.OperationalError as exc:
             if _is_busy_error(exc):
                 raise StoreBusyError("timeout registrando configuracion") from exc
@@ -227,10 +233,12 @@ class CampaignStore:
                 )
             elif row["version_id"] != version_id or row["brief_json"] != brief_json:
                 raise ValueError("corrupt strategy configuration")
-            self._conn.execute("COMMIT;")
+            if not nested:
+                self._conn.execute("COMMIT;")
             return config_id
         except BaseException as exc:
-            self._conn.execute("ROLLBACK;")
+            if not nested:
+                self._conn.execute("ROLLBACK;")
             if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
                 raise StoreBusyError("error registrando configuracion") from exc
             raise
@@ -291,6 +299,26 @@ class CampaignStore:
             (campaign_id, brief['symbol'], brief['is_from'], brief['is_to'],
              brief['oos_from'], brief['oos_to']),
         ).fetchone() is not None
+
+    def _promotion_link(self, campaign_id, candidate_id):
+        row = self._conn.execute('SELECT * FROM campaign_strategy_links WHERE campaign_id=? AND candidate_id=?', (campaign_id, candidate_id)).fetchone()
+        return dict(row) if row else None
+
+    def _promotion_history(self, candidate_id):
+        return [dict(row) for row in self._conn.execute('SELECT campaign_id, candidate_id, previous_config_id, config_id, expected_state, approved_params_sha256 FROM campaign_optimization_promotions WHERE candidate_id=? ORDER BY id', (candidate_id,))]
+
+    def _promote_link(self, campaign_id, candidate_id, previous, new, state, approval):
+        cursor = self._conn.execute('''UPDATE campaign_strategy_links SET config_id=?
+            WHERE campaign_id=? AND candidate_id=? AND config_id=? AND EXISTS
+            (SELECT 1 FROM campaign_candidates WHERE campaign_id=? AND candidate_id=?
+             AND state=? AND state IN ('IDEA','GENERATED') AND yaml_sha256 IS NULL
+             AND approved_params_sha256=?)''', (new, campaign_id, candidate_id, previous,
+             campaign_id, candidate_id, state, approval))
+        if cursor.rowcount != 1:
+            raise StaleStateError('optimization promotion CAS failed')
+        self._conn.execute('''INSERT INTO campaign_optimization_promotions
+            (campaign_id,candidate_id,previous_config_id,config_id,expected_state,approved_params_sha256)
+            VALUES (?,?,?,?,?,?)''', (campaign_id,candidate_id,previous,new,state,approval))
 
     def _attach_link(self, config_id: str, campaign_id: str, candidate_id: str) -> None:
         row = self._conn.execute(

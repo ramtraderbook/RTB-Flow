@@ -112,6 +112,15 @@ CREATE TABLE IF NOT EXISTS campaign_strategy_links (
 );
 """
 
+CREATE_CAMPAIGN_OPTIMIZATION_PROMOTIONS = """
+CREATE TABLE IF NOT EXISTS campaign_optimization_promotions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL, previous_config_id TEXT NOT NULL,
+    config_id TEXT NOT NULL, expected_state TEXT NOT NULL,
+    approved_params_sha256 TEXT NOT NULL
+);
+"""
+
 CREATE_CAMPAIGN_STAGE_RUNS = """
 CREATE TABLE IF NOT EXISTS campaign_stage_runs (
     run_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
@@ -144,6 +153,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_STRATEGY_LINKS,
     CREATE_CAMPAIGN_STAGE_RUNS,
     CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX,
+    CREATE_CAMPAIGN_OPTIMIZATION_PROMOTIONS,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).
