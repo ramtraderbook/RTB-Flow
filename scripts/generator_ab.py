@@ -40,6 +40,9 @@ EXP3B_ARMS = {
     'zen_glm53': ('opencode_zen', 'glm-5.3'),
     'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash'),
 }
+# GLM 5.3 spends more than 8192 output tokens reasoning before the YAML (live smoke
+# 2026-11-23, finish_reason=length): owner approved 32768 for those arms only.
+ARM_MAX_TOKENS = {'zen_glm53': 32768, 'zen_glm53_flash': 32768}
 MODEL_ARMS = {'exp3': EXP3_ARMS, 'exp3b': EXP3B_ARMS}
 ALL_MODEL_ARMS = {**EXP3_ARMS, **EXP3B_ARMS}
 
@@ -50,7 +53,8 @@ def arm_budget(arm):
     entry = next(m for m in catalog['providers'][provider]['models'] if m['id'] == model)
     inp = Decimal(str(entry['input_price_per_1m']))
     out = Decimal(str(entry['output_price_per_1m']))
-    return float((Decimal(16) * (16000 * inp + DESIGNER_MAX_TOKENS * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
+    max_tokens = ARM_MAX_TOKENS.get(arm, DESIGNER_MAX_TOKENS)
+    return float((Decimal(16) * (16000 * inp + max_tokens * out) / 1000000 * Decimal('1.25')).quantize(Decimal('.01'), rounding=ROUND_CEILING))
 
 
 def load_corpus():
@@ -89,6 +93,7 @@ def run_body(item, budget):
     body['designer']['provider_fallback'] = 'none'
     if arm in ALL_MODEL_ARMS:
         body['designer']['provider'], body['designer']['model'] = ALL_MODEL_ARMS[arm]
+        body['designer']['max_tokens'] = ARM_MAX_TOKENS.get(arm, DESIGNER_MAX_TOKENS)
     if arm == 'v2': body['generator_features'] = {'system_prompt_v2_v1': True}
     if arm == 'classic_v3':
         body['generator_features'] = dict.fromkeys(V3, True)

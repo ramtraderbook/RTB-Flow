@@ -583,15 +583,19 @@ def test_exp3b_plan_budgets_and_bodies():
     assert len(plan) == 48
     assert [p['arm'] for p in plan[:4]] == arms
     assert [p['arm'] for p in plan[4:8]] == arms[1:] + arms[:1]
-    expected = {'openai_sol62': ('openai', 'gpt-6.2-sol', 2.28), 'openai_terra': ('openai', 'gpt-6.1-terra', 1.14), 'zen_glm53': ('opencode_zen', 'glm-5.3', 1.17), 'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash', .13)}
+    # GLM 5.3 reasons past 8192 output tokens (live smoke 2026-11-23): those arms get 32768.
+    expected = {'openai_sol62': ('openai', 'gpt-6.2-sol', 2.28, 8192), 'openai_terra': ('openai', 'gpt-6.1-terra', 1.14, 8192), 'zen_glm53': ('opencode_zen', 'glm-5.3', 3.34, 32768), 'zen_glm53_flash': ('opencode_zen', 'glm-5.3-flash', .38, 32768)}
     for item in plan[:4]:
-        provider, model, budget = expected[item['arm']]
+        provider, model, budget, max_tokens = expected[item['arm']]
         assert ab.arm_budget(item['arm']) == budget
         body = ab.run_body(item, budget)
         assert (body['designer']['provider'], body['designer']['model'], body['designer']['provider_fallback']) == (provider, model, 'none')
         assert body['designer']['target_passed'] == 8
+        assert body['designer']['max_tokens'] == max_tokens
     # exp3 itself is unchanged by the extra arms
     assert [p['arm'] for p in ab.make_plan('exp3', corpus)[:5]] == ['zen_deepseek', 'openai_sol', 'claude_sonnet', 'claude_haiku', 'claude_opus']
+    assert {ab.run_body(p, 1.0)['designer']['max_tokens'] for p in ab.make_plan('exp3', corpus)} == {8192}
+    assert {ab.run_body(p, .15)['designer']['max_tokens'] for p in ab.make_plan('exp1', corpus)} == {8192}
 
 
 def test_exp3b_descriptive_summary_uses_its_own_arms():
