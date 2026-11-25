@@ -79,7 +79,7 @@ def test_cache_build_six_feeds(tmp_path, missing_feed):
         folder = root / 'btcusdt' / feed
         folder.mkdir(parents=True)
         if feed == 'funding_rate':
-            (folder / 'funding_rates.json').write_text(json.dumps({'rows': [[1769990400000, 0.01], [1770163200000, 0.01]]}))
+            (folder / 'funding_rates.json').write_text(json.dumps({'symbol': 'BTCUSDT', 'rows': [[1769990400000 + i * 28800000, 0.01] for i in range(6)]}))
             continue
         for day in days:
             start = int(dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
@@ -125,8 +125,9 @@ def test_invalid_inventory_days_fail_integrity(tmp_path, days):
 
 
 def test_funding_requested_range(tmp_path):
-    p = tmp_path / 'funding_rates.json'
-    p.write_text(json.dumps({'rows': [[1769990400000, 0.01], [1770163200000, 0.01]]}))
+    p = tmp_path / 'btcusdt' / 'funding_rate' / 'funding_rates.json'
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({'symbol': 'BTCUSDT', 'rows': [[1769990400000 + i * 28800000, 0.01] for i in range(6)]}))
     kwargs = dict(feed='funding_rate', symbol='BTCUSDT', utc_day=None, data_root=tmp_path, requested_range=('2026-02-02', '2026-02-03'))
     entry = build_source_manifest(p, **kwargs)
     assert entry['completeness'] == 'closed_utc_day_verified'
@@ -151,8 +152,10 @@ def test_funding_json(tmp_path):
 
 def test_aux_changed_and_missing_and_short(tmp_path):
     day = '2026-02-02'
-    agg = tmp_path / 'agg.parquet'
-    aux = tmp_path / 'oi.parquet'
+    agg = tmp_path / 'btcusdt' / 'aggTrades' / (day + '.parquet')
+    aux = tmp_path / 'btcusdt' / 'oi_history' / (day + '.parquet')
+    agg.parent.mkdir(parents=True)
+    aux.parent.mkdir(parents=True)
     pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1]}), agg)
     pq.write_table(pa.table({'timestamp': [1770000000000], 'value': [1]}), aux)
     a = build_source_manifest(agg, feed='aggTrades', symbol='BTCUSDT', utc_day=day, data_root=tmp_path)
@@ -161,7 +164,7 @@ def test_aux_changed_and_missing_and_short(tmp_path):
     pq.write_table(pa.table({'timestamp': [1770000000000], 'value': [2]}), aux)
     result = verify_manifest(build_dataset_manifest([a, b], {'symbol': 'BTCUSDT', 'feeds': ['aggTrades', 'oi_history'], 'days': [day]}), tmp_path)
     assert result['status'] == 'SOURCE_CHANGED'
-    assert any('oi.parquet' in reason for reason in result['reasons'])
+    assert any('oi_history' in reason for reason in result['reasons'])
     missing = build_source_manifest(tmp_path / 'missing', feed='oi_history', symbol='BTCUSDT', utc_day=day, data_root=tmp_path)
     assert verify_manifest(missing, tmp_path)['status'] == 'SOURCE_INCOMPLETE'
     pq.write_table(pa.table({'timestamp': [1770000000]}), aux)
@@ -313,7 +316,8 @@ def test_root_alias_and_dependency_scope(tmp_path):
             alias.symlink_to(root, target_is_directory=True)
     except (OSError, subprocess.CalledProcessError):
         pytest.skip('directory link unavailable')
-    p = alias / 'source.parquet'
+    p = alias / 'btcusdt' / 'klines_1m' / '2026-02-02.parquet'
+    p.parent.mkdir(parents=True)
     start = 1770000000000
     start -= start % 86400000
     pq.write_table(pa.table({'open_time': [start + i * 60000 for i in range(1440)], **{k: [1.0] * 1440 for k in ('open', 'high', 'low', 'close', 'volume')}}), p)
@@ -324,3 +328,41 @@ def test_root_alias_and_dependency_scope(tmp_path):
     assert result['dependency_scope']['complete'] is False
     assert 'aggTrades' in result['dependency_scope']['missing_feeds']
     assert verify_manifest(dataset, alias, profile='cache_build')['status'] == 'SOURCE_INCOMPLETE'
+
+
+def test_funding_grid_and_invalid_rows(tmp_path):
+    p = tmp_path / 'funding.json'
+    base = 1769990400000
+    rows = [[base + i * 28800000, 0.01] for i in range(6)]
+    def inspect(data, symbol='BTCUSDT'):
+        p.write_text(json.dumps({'symbol': symbol, 'rows': data}))
+        return build_source_manifest(p, feed='funding_rate', symbol='BTCUSDT', utc_day=None, data_root=tmp_path, requested_range=('2026-02-02', '2026-02-03'))
+    assert inspect(rows)['completeness'] == 'closed_utc_day_verified'
+    assert inspect([rows[0], rows[-1]])['completeness'] == 'partial'
+    for invalid in (rows[:2] + [[rows[2][0], None]] + rows[3:], rows + [rows[-1]], rows + [[1]], rows + [['bad', 1]]):
+        m = inspect(invalid)
+        assert m['completeness'] == 'partial'
+        assert 'funding_cadence_incomplete' in m['limitations']
+    m = inspect(rows, 'ETHUSDT')
+    assert m['completeness'] == 'partial' and 'symbol_mismatch' in m['limitations']
+
+
+def test_dataset_wrong_symbol_directory(tmp_path):
+    p = tmp_path / 'ethusdt' / 'aggTrades' / '2026-02-02.parquet'
+    p.parent.mkdir(parents=True)
+    pq.write_table(pa.table({'timestamp': [1770000000000]}), p)
+    m = build_source_manifest(p, feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    result = verify_manifest(build_dataset_manifest([m], {'symbol': 'BTCUSDT', 'feeds': ['aggTrades'], 'days': ['2026-02-02']}), tmp_path)
+    assert result['status'] == 'SOURCE_INCOMPLETE'
+    assert 'integrity' in ' '.join(result['reasons'])
+
+
+@pytest.mark.parametrize('feed', ['klines_1m', 'oi_history', 'net_positions'])
+def test_expected_empty_never_overrides_cadence(tmp_path, feed):
+    from backend_nautilus.data.source_manifest import REQUIRED_COLUMNS
+    types = {'int': pa.int64(), 'number': pa.float64(), 'bool': pa.bool_(), 'string': pa.string()}
+    p = tmp_path / 'empty.parquet'
+    pq.write_table(pa.table({k: pa.array([], type=types[v]) for k, v in REQUIRED_COLUMNS[feed].items()}), p)
+    m = build_source_manifest(p, feed=feed, symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path, expected_empty=True)
+    assert m['completeness'] == 'partial'
+    assert 'cadence_slots_incomplete' in m['limitations']
