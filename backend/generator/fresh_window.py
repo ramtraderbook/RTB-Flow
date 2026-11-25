@@ -29,7 +29,10 @@ def select_bounded_fresh_window(
         raise ValueError("accepted signal ledger is empty")
     ordered = sorted(observations, key=lambda row: int(row["timestamp_ms"]))
     anchor_ms = int(ordered[-1]["timestamp_ms"])
-    anchor = datetime.fromtimestamp(anchor_ms / 1000, tz=timezone.utc)
+    try:
+        anchor = datetime.fromtimestamp(anchor_ms / 1000, tz=timezone.utc)
+    except (OSError, OverflowError) as exc:
+        raise ValueError("signal timestamp is outside the supported range") from exc
     anchor_day = anchor.date()
     if not (is_start <= anchor_day < is_exclusive_end):
         raise ValueError("accepted signal is outside IS")
@@ -94,7 +97,10 @@ def verify_sealed_window(
         raise ValueError("sealed Fresh coverage authority mismatch")
     if selected_to - selected_from != timedelta(days=7):
         raise ValueError("sealed Fresh rule requires exactly seven days")
-    anchor_day = datetime.fromtimestamp(anchor_ms / 1000, tz=timezone.utc).date()
+    try:
+        anchor_day = datetime.fromtimestamp(anchor_ms / 1000, tz=timezone.utc).date()
+    except (OSError, OverflowError) as exc:
+        raise ValueError("signal timestamp is outside the supported range") from exc
     if selected_to != anchor_day + timedelta(days=1):
         raise ValueError("sealed Fresh rule does not trail the latest signal")
     if not (is_from <= selected_from < selected_to <= is_to):

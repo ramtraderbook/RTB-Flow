@@ -14,6 +14,7 @@ from fastapi import Response
 from backend.generator.milestone_coordinator import (
     TERMINAL_STATES,
     MilestoneCoordinator,
+    TransientPriceEvidenceError,
 )
 from backend_nautilus.api.backtest_routes import RunBody, run_backtest
 from backend_nautilus.api.fresh_run_artifacts import recover_fresh_dispatch, verify_fresh_artifacts
@@ -72,10 +73,6 @@ def recover_fresh_attempt(attempt: dict[str, Any]) -> dict[str, Any] | None:
 
 class MissingSignalLedgerError(TypeError):
     """Persisted shortlist evidence can never pass the bounded preflight: not transient."""
-
-
-class TransientPriceEvidenceError(RuntimeError):
-    """Freshly built price evidence could not be reproduced; retry the same rank."""
 
 
 def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneCoordinator:

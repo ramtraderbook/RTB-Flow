@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
@@ -12,6 +13,12 @@ from backend.generator.strategy_intent import canonical_economics_binding
 
 TERMINAL_STATES = {"VALIDATED", "COMPLETED_NO_VALIDATED_CANDIDATE", "FAILED"}
 FORBIDDEN_TRANSITIONS = {"SAVE", "CAMPAIGN", "PAPER", "TESTNET", "MAINNET"}
+PREFLIGHT_RETRY_MAX_ATTEMPTS = 50
+PREFLIGHT_RETRY_MAX_SECONDS = 15 * 60
+
+
+class TransientPriceEvidenceError(RuntimeError):
+    """Fresh price evidence could not be reproduced."""
 
 
 class DownstreamTransitionRejected(ValueError):
@@ -53,6 +60,8 @@ class MilestoneCoordinator:
         self._recovery = recovery
         self._dispatch_owner = dispatch_owner or f"coordinator_{uuid4().hex}"
         self._dispatch_lease_seconds = dispatch_lease_seconds
+        # Process-local by design: restarting Lab resets the retry budget.
+        self._preflight_failures: dict[tuple[str, int], tuple[float, int]] = {}
 
     async def _dispatch_attempt(
         self, run_id: str, attempt: dict[str, Any], yaml_content: str
@@ -135,15 +144,33 @@ class MilestoneCoordinator:
             if self._bounded_profile:
                 if self._bounded_preflight is None:
                     raise RuntimeError("bounded Fresh preflight is unavailable")
+                retry_key = (run_id, next_rank)
                 try:
                     bounded = await _resolve(self._bounded_preflight(row, intent))
-                except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
                     await self._storage.reject_bounded_preflight(
                         run_id, row, binding,
                         {"accepted": False, "reason": "bounded_preflight_rejected",
                          "error": type(exc).__name__, "message": str(exc)},
                     )
+                    self._preflight_failures.pop(retry_key, None)
                     return (await self._storage.get_milestone(run_id)) or {}
+                except (OSError, TransientPriceEvidenceError) as exc:
+                    now = time.monotonic()
+                    # Bound the rank even if consecutive failures differ.
+                    started, count = self._preflight_failures.get(retry_key, (now, 0))
+                    count += 1
+                    self._preflight_failures[retry_key] = (started, count)
+                    if count < PREFLIGHT_RETRY_MAX_ATTEMPTS and now - started < PREFLIGHT_RETRY_MAX_SECONDS:
+                        raise
+                    await self._storage.reject_bounded_preflight(
+                        run_id, row, binding,
+                        {"accepted": False, "reason": "bounded_preflight_retry_exhausted",
+                         "error": type(exc).__name__, "message": str(exc)},
+                    )
+                    self._preflight_failures.pop(retry_key, None)
+                    return (await self._storage.get_milestone(run_id)) or {}
+                self._preflight_failures.pop(retry_key, None)
                 window = bounded["sealed_window"]
                 binding.update({
                     "date_from": window["date_from"], "date_to": window["date_to"],

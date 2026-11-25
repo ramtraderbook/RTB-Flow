@@ -157,6 +157,77 @@ async def test_preflight_io_failure_does_not_advance(prepared_storage):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [FileNotFoundError('missing raw root'), OSError('read failed'), RuntimeError('price evidence mismatch')])
+async def test_preflight_transient_budget_advances_one_rank(prepared_storage, monkeypatch, failure):
+    from backend.generator import milestone_coordinator, milestone_runtime
+    if isinstance(failure, RuntimeError):
+        failure = milestone_runtime.TransientPriceEvidenceError(str(failure))
+    monkeypatch.setattr(milestone_coordinator, 'PREFLIGHT_RETRY_MAX_ATTEMPTS', 2, raising=False)
+    storage, _, _ = prepared_storage
+    failures = iter([OSError('different transient failure on first attempt'), failure])
+    def fail(*_):
+        raise next(failures)
+    coordinator = MilestoneCoordinator(storage, launcher=None, verifier=None, bounded_profile=True, bounded_preflight=fail)
+    await coordinator.tick('milestone_run')
+    with pytest.raises(OSError, match='different transient failure'):
+        await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    assert state['next_rank'] == 2
+    attempts = await storage.get_validation_attempts('milestone_run')
+    assert len(attempts) == 1 and attempts[0]['receipt']['reason'] == 'bounded_preflight_retry_exhausted'
+    assert attempts[0]['receipt']['message'] == str(failure)
+
+
+@pytest.mark.asyncio
+async def test_preflight_arithmetic_error_rejects_one_rank(prepared_storage):
+    from decimal import InvalidOperation
+    storage, _, _ = prepared_storage
+    def fail(*_):
+        raise InvalidOperation('invalid sizing')
+    coordinator = MilestoneCoordinator(storage, launcher=None, verifier=None, bounded_profile=True, bounded_preflight=fail)
+    await coordinator.tick('milestone_run')
+    assert (await coordinator.tick('milestone_run'))['next_rank'] == 2
+    attempts = await storage.get_validation_attempts('milestone_run')
+    assert attempts[0]['receipt']['reason'] == 'bounded_preflight_rejected'
+
+
+def test_out_of_range_timestamp_is_deterministic():
+    from datetime import date
+    from backend.generator.fresh_window import select_bounded_fresh_window
+    with pytest.raises(ValueError, match='timestamp'):
+        select_bounded_fresh_window(ledger={'observations': [{'timestamp_ms': 10**20}]},
+            is_start=date(2026, 1, 1), is_exclusive_end=date(2026, 2, 1),
+            coverage_start=date(2026, 1, 1), coverage_exclusive_end=date(2026, 2, 1))
+
+
+@pytest.mark.asyncio
+async def test_preflight_success_resets_budget(prepared_storage, monkeypatch):
+    from backend.generator import milestone_coordinator
+    monkeypatch.setattr(milestone_coordinator, 'PREFLIGHT_RETRY_MAX_ATTEMPTS', 2, raising=False)
+    storage, _, _ = prepared_storage
+    calls = 0
+    async def preflight(*_):
+        nonlocal calls
+        calls += 1
+        if calls != 2:
+            raise FileNotFoundError('missing raw root')
+        return await _bounded_dispatch(*_)
+    async def unavailable_claim(*args, **kwargs):
+        raise RuntimeError('database is locked')
+    coordinator = MilestoneCoordinator(storage, launcher=None, verifier=None, bounded_profile=True, bounded_preflight=preflight)
+    await coordinator.tick('milestone_run')
+    with pytest.raises(FileNotFoundError):
+        await coordinator.tick('milestone_run')
+    monkeypatch.setattr(storage, 'claim_validation_dispatch', unavailable_claim)
+    with pytest.raises(RuntimeError, match='database is locked'):
+        await coordinator.tick('milestone_run')
+    with pytest.raises(FileNotFoundError):
+        await coordinator.tick('milestone_run')
+    assert (await storage.get_milestone('milestone_run'))['next_rank'] == 1
+    assert await storage.get_validation_attempts('milestone_run') == []
+
+
+@pytest.mark.asyncio
 async def test_productive_preflight_rejects_mismatched_ledger(prepared_storage, monkeypatch):
     from backend.generator import milestone_runtime
     storage, _, root = prepared_storage
