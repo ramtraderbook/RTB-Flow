@@ -1,0 +1,212 @@
+import sys
+import pytest
+from types import SimpleNamespace
+from scripts.profile_cache_build import timed
+from scripts import profile_cache_build as profiler
+
+
+def test_timed_preserves_result_arguments_and_exception():
+    measurements = {}
+    result = object()
+    error = ValueError('same instance')
+    calls = []
+
+    def target(*args, **kwargs):
+        calls.append((args, kwargs))
+        if kwargs.get('fail'):
+            raise error
+        return result
+
+    wrapped = timed(target, measurements, 'target')
+    assert wrapped(1, value=2) is result
+    try:
+        wrapped(3, fail=True)
+    except ValueError as caught:
+        assert caught is error
+    else:
+        raise AssertionError('exception was swallowed')
+    assert calls == [((1,), {'value': 2}), ((3,), {'fail': True})]
+    assert measurements['target']['calls'] == 2
+    assert measurements['target']['inclusive_ns'] >= 0
+
+
+def test_directory_guards_reject_data_and_nonempty_build(tmp_path):
+    data = tmp_path / 'data'
+    data.mkdir()
+    with pytest.raises(ValueError):
+        profiler.validate_cache_dir(data / 'cache', data, tmp_path, False)
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    (cache / 'existing').write_text('x')
+    with pytest.raises(ValueError):
+        profiler.validate_cache_dir(cache, data, tmp_path, False)
+    profiler.validate_cache_dir(cache, data, tmp_path, True)
+
+
+@pytest.mark.parametrize('failure', [None, RuntimeError('failure'), SystemExit(7)])
+def test_patch_context_restores_on_all_exits(failure):
+    def original(value):
+        return value
+    module = SimpleNamespace(call=original)
+    measurements = {}
+    def exercise():
+        with profiler.patch_timings([(module, 'call', 'call')], measurements):
+            assert module.call(4) == 4
+            if failure is not None:
+                raise failure
+    if failure is None:
+        exercise()
+    else:
+        with pytest.raises(type(failure)) as caught:
+            exercise()
+        assert caught.value is failure
+    assert module.call is original
+    assert measurements['call']['calls'] == 1
+
+
+def test_load_and_invoke_builder(tmp_path):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (scripts / 'build_cache_nautilus.py').write_text(
+        'import sys\nseen = None\ndef main():\n global seen\n seen = sys.argv[:]\n raise SystemExit(7)\n'
+    )
+    before = sys.argv
+    builder = profiler.load_builder(tmp_path)
+    code = profiler.invoke_builder(builder, '2026-02-02', '2026-02-06', 'data', 'cache')
+    assert code == 7
+    assert builder.seen[1:] == ['--from', '2026-02-02', '--to', '2026-02-06', '--data-dir', 'data', '--cache-dir', 'cache', '--workers', '1']
+    assert sys.argv is before
+
+
+def test_invoke_installs_targets_and_restores():
+    def replay(): return object()
+    builder = SimpleNamespace(replay_one_day=replay)
+    def main():
+        builder.replay_one_day()
+        raise SystemExit(3)
+    builder.main = main
+    measurements = {}
+    code = profiler.invoke_builder(builder, 'a', 'b', 'data', 'cache', targets=[(builder, 'replay_one_day', 'replay_one_day')], measurements=measurements)
+    assert code == 3
+    assert measurements['replay_one_day']['calls'] == 1
+    assert builder.replay_one_day is replay
+
+
+def test_real_target_list_records_and_restores():
+    def call(*args, **kwargs): return 42
+    builder = SimpleNamespace(replay_one_day=call, _chunk_fully_cached_with_matching_warmup=call)
+    catalog = SimpleNamespace(trade_ticks_from_df=call, bars_from_df=call)
+    class Frame:
+        sort_values = staticmethod(call)
+    pandas = SimpleNamespace(read_parquet=call, DataFrame=Frame)
+    class Storage:
+        save = staticmethod(call)
+    checkpoint = SimpleNamespace(write_checkpoint=call, capture_state=call)
+    targets = profiler.profile_targets(builder, catalog, pandas, Storage, checkpoint)
+    originals = [(owner, name, getattr(owner, name)) for owner, name, _ in targets]
+    timings = {}
+    with profiler.patch_timings(targets, timings):
+        for owner, name, _ in targets:
+            assert getattr(owner, name)() == 42
+    assert len(timings) == 9
+    assert all(item['calls'] == 1 and item['inclusive_ns'] >= 0 for item in timings.values())
+    assert all(getattr(owner, name) is original for owner, name, original in originals)
+
+
+def test_process_memory_reports_windows_counters():
+    import os
+    memory = profiler.process_memory()
+    assert set(memory) == {'peak_working_set', 'page_faults'}
+    if os.name == 'nt':
+        assert isinstance(memory['peak_working_set'], int)
+        assert isinstance(memory['page_faults'], int)
+    else:
+        assert memory['peak_working_set'] is None
+        assert memory['page_faults'] is None
+
+
+def test_collect_metadata_reads_window_parquet(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    data = tmp_path / 'data' / 'btcusdt' / 'aggTrades'
+    data.mkdir(parents=True)
+    file = data / '2026-02-02.parquet'
+    pq.write_table(pa.table({'timestamp': [1, 2]}), file)
+    pq.write_table(pa.table({'timestamp': [3]}), data / '2026-02-07.parquet')
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    (cache / 'result').write_bytes(b'abc')
+    args = SimpleNamespace(date_from='2026-02-02', date_to='2026-02-06', data_dir=str(tmp_path / 'data'), source_root=str(tmp_path / 'source'))
+    metadata = profiler.collect_metadata(args, cache)
+    assert metadata['source_ticks'] == 2
+    assert metadata['bytes_read'] == file.stat().st_size
+    assert metadata['bytes_written'] == 3
+    assert 'code_hash' in metadata['hashes']
+    assert 'python' in metadata['environment']
+
+
+def test_run_profile_writes_baseline_with_fake_builder(monkeypatch, tmp_path):
+    import json
+    args = SimpleNamespace(date_from='2026-02-02', date_to='2026-02-06', data_dir=str(tmp_path / 'data'), out_dir=str(tmp_path / 'out'), run_id='run', source_root=str(tmp_path / 'source'), cache_dir=str(tmp_path / 'cache'), skip_pass=False)
+    (tmp_path / 'cache').mkdir()
+    builder = SimpleNamespace(main=lambda: (tmp_path / 'cache' / 'day.pkl.gz').write_bytes(b'x' * 7))
+    monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
+    monkeypatch.setattr(profiler, 'load_builder', lambda root: builder)
+    monkeypatch.setattr(profiler, 'collect_targets', lambda module: [])
+    monkeypatch.setattr(profiler, 'collect_metadata', lambda args, cache: {'hashes': {'code_hash': 'fake'}, 'source_ticks': 0, 'bytes_read': 0, 'bytes_written': 0, 'environment': {}})
+    assert profiler.run_profile(args) == 0
+    report = json.loads((tmp_path / 'out' / 'run' / 'baseline.json').read_text())
+    assert report['builder_exit_code'] == 0
+    assert report['hashes']['code_hash'] == 'fake'
+    # bytes written are measured AFTER the build, not before it
+    assert report['bytes_written'] == 7
+    assert 'builder_import_ns' in report and 'peak_working_set' in report
+
+
+def test_pin_source_root_refuses_a_different_package(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    with pytest.raises(RuntimeError, match='not from source root'):
+        profiler.pin_source_root(tmp_path)
+
+
+def test_cli_dispatches_build_and_skip(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(profiler, 'run_profile', lambda args: calls.append(args) or 0)
+    common = ['--from', '2026-02-02', '--to', '2026-02-06', '--data-dir', str(tmp_path / 'data'), '--out-dir', str(tmp_path / 'out'), '--run-id', 'test']
+    assert profiler.main(common) == 0
+    assert calls[-1].skip_pass is False
+    assert profiler.main(common + ['--skip-pass', '--cache-dir', str(tmp_path / 'cache')]) == 0
+    assert calls[-1].skip_pass is True
+
+
+def test_report_schema_and_json(tmp_path):
+    import json
+    timings = {'replay_one_day': {'calls': 1, 'inclusive_ns': 100}, 'trade_ticks_from_df': {'calls': 1, 'inclusive_ns': 20}, 'bars_from_df': {'calls': 1, 'inclusive_ns': 30}}
+    report = profiler.make_report(timings, 3, ['builder'], {'code_hash': 'abc'}, 1000, 10, 5, 7)
+    output = tmp_path / 'baseline.json'
+    profiler.write_report(output, report)
+    loaded = json.loads(output.read_text())
+    assert loaded['engine_time_derived_ns'] == 50
+    assert loaded['timings']['replay_one_day']['exclusive_ns'] == 50
+    assert loaded['builder_exit_code'] == 3
+    assert loaded['hashes']['code_hash'] == 'abc'
+    assert loaded['source_ticks'] == 10
+    assert loaded['bytes_read'] == 5 and loaded['bytes_written'] == 7
+    assert 'instrumentation_limitations' in loaded
+
+
+def test_residual_schema():
+    timings = {'replay_one_day': {'inclusive_ns': 100}, 'trade_ticks_from_df': {'inclusive_ns': 20}, 'bars_from_df': {'inclusive_ns': 30}}
+    assert profiler.engine_residual(timings) == 50
+
+
+def test_load_builder_supports_module_level_dataclasses(tmp_path):
+    # Regression: the real builder defines @dataclass classes at import time,
+    # which require the module to be registered in sys.modules.
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts' / 'build_cache_nautilus.py').write_text(
+        'from dataclasses import dataclass\n@dataclass(eq=False)\nclass R:\n    x: int = 0\ndef main():\n    return R().x\n',
+        encoding='utf-8')
+    module = profiler.load_builder(tmp_path)
+    assert module.main() == 0

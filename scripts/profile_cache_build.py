@@ -1,0 +1,266 @@
+"""Non-invasive timing helpers for the cache builder profiler."""
+from contextlib import contextmanager
+import argparse
+import ctypes
+import importlib.util
+import json
+import os
+import platform
+import subprocess
+import importlib.metadata
+import sys
+import tempfile
+from pathlib import Path
+from functools import wraps
+from time import perf_counter_ns
+
+
+def timed(function, measurements, name):
+    """Time a call without changing its arguments, return value or exception."""
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        start = perf_counter_ns()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            item = measurements.setdefault(name, {"calls": 0, "inclusive_ns": 0})
+            item["calls"] += 1
+            item["inclusive_ns"] += perf_counter_ns() - start
+    return wrapper
+
+
+def load_builder(source_root):
+    root = str(Path(source_root).resolve())
+    spec = importlib.util.spec_from_file_location('_rtb_profiled_builder', Path(root) / 'scripts' / 'build_cache_nautilus.py')
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolve annotations through sys.modules[cls.__module__]
+    sys.modules[spec.name] = module
+    sys.path.insert(0, root)
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
+    finally:
+        sys.path.pop(0)
+    return module
+
+
+def invoke_builder(builder, date_from, date_to, data_dir, cache_dir, *, targets=None, measurements=None):
+    old_argv = sys.argv
+    sys.argv = ['build_cache_nautilus.py', '--from', str(date_from), '--to', str(date_to), '--data-dir', str(data_dir), '--cache-dir', str(cache_dir), '--workers', '1']
+    try:
+        with patch_timings(targets or [], measurements if measurements is not None else {}):
+            try:
+                builder.main()
+            except SystemExit as exc:
+                return exc.code if exc.code is not None else 0
+            return 0
+    finally:
+        sys.argv = old_argv
+
+
+def profile_targets(builder, catalog, pandas, storage, checkpoint):
+    return [(builder, 'replay_one_day', 'replay_one_day'),
+            (builder, '_chunk_fully_cached_with_matching_warmup', 'skip_guard'),
+            (catalog, 'trade_ticks_from_df', 'trade_ticks_from_df'),
+            (catalog, 'bars_from_df', 'bars_from_df'),
+            (pandas, 'read_parquet', 'read_parquet'),
+            (pandas.DataFrame, 'sort_values', 'sort_values'),
+            (storage, 'save', 'save'),
+            (checkpoint, 'write_checkpoint', 'write_checkpoint'),
+            (checkpoint, 'capture_state', 'capture_state')]
+
+
+@contextmanager
+def patch_timings(targets, measurements):
+    originals = []
+    try:
+        for owner, attribute, name in targets:
+            original = getattr(owner, attribute)
+            raw = vars(owner).get(attribute, original)
+            setattr(owner, attribute, timed(original, measurements, name))
+            originals.append((owner, attribute, raw))
+        yield
+    finally:
+        for owner, attribute, original in reversed(originals):
+            setattr(owner, attribute, original)
+
+
+def validate_cache_dir(cache, data_dir, source_root, skip_pass):
+    cache, data_dir, source_root = map(lambda p: Path(p).resolve(), (cache, data_dir, source_root))
+    if cache.is_relative_to(data_dir) or cache.is_relative_to(source_root / 'data'):
+        raise ValueError('cache directory must not be inside data')
+    if not cache.is_dir():
+        raise ValueError('cache directory must exist')
+    nonempty = any(cache.iterdir())
+    if nonempty != skip_pass:
+        raise ValueError('build requires empty cache; skip requires non-empty cache')
+
+
+def collect_targets(builder):
+    import pandas
+    from backend_nautilus.data import catalog_helpers
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.backtest import state_checkpoint
+    return profile_targets(builder, catalog_helpers, pandas, CacheStorage, state_checkpoint)
+
+
+def process_memory():
+    result = {'peak_working_set': None, 'page_faults': None}
+    if os.name != 'nt':
+        return result
+    from ctypes import wintypes
+    class Counters(ctypes.Structure):
+        _fields_ = [('cb', wintypes.DWORD), ('PageFaultCount', wintypes.DWORD),
+                    ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),
+                    ('QuotaPeakPagedPoolUsage', ctypes.c_size_t), ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t), ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                    ('PagefileUsage', ctypes.c_size_t), ('PeakPagefileUsage', ctypes.c_size_t)]
+    counters = Counters()
+    counters.cb = ctypes.sizeof(counters)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi = ctypes.WinDLL('psapi', use_last_error=True)
+    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        result = {'peak_working_set': counters.PeakWorkingSetSize, 'page_faults': counters.PageFaultCount}
+    return result
+
+
+def collect_metadata(args, cache):
+    import pyarrow.parquet as parquet
+    root = Path(args.data_dir) / 'btcusdt' / 'aggTrades'
+    files = [p for p in root.rglob('*.parquet') if args.date_from <= p.stem[:10] <= args.date_to]
+    ticks = sum(parquet.ParquetFile(p).metadata.num_rows for p in files)
+    versions = {}
+    for name in ('nautilus_trader', 'pandas', 'pyarrow', 'numpy'):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    try:
+        head = subprocess.run(['git', '-C', str(args.source_root), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        head = None
+    environment = {'python': sys.version, 'versions': versions, 'platform': platform.platform(), 'cpu_count': os.cpu_count(), 'git_head': head, 'total_ram': total_ram()}
+    return {'source_ticks': ticks, 'bytes_read': sum(p.stat().st_size for p in files),
+            'bytes_written': sum(p.stat().st_size for p in Path(cache).rglob('*') if p.is_file()),
+            'environment': environment, 'hashes': source_hashes(),
+            'peak_working_set': None, 'page_faults': None}
+
+
+def total_ram():
+    if os.name != 'nt':
+        return None
+    class Status(ctypes.Structure):
+        _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
+                    ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                    ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong),
+                    ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong),
+                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+    status = Status()
+    status.dwLength = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.ullTotalPhys
+    return None
+
+
+def source_hashes():
+    """Hashes of the imported backend_nautilus (must be the source root's copy)."""
+    try:
+        from backend_nautilus.backtest import cache as cache_module
+        return {'code_hash': cache_module._compute_hash_for_backend_nautilus(),
+                'actor_plan_hash': cache_module.default_actor_plan_hash(),
+                'engine_order_hash': cache_module._engine_order_hash(),
+                'package_file': cache_module.__file__, 'error': None}
+    except Exception as exc:  # recorded, never raised: hashes are evidence, not control flow
+        return {'code_hash': None, 'actor_plan_hash': None, 'engine_order_hash': None, 'error': repr(exc)}
+
+
+def pin_source_root(source_root):
+    """Put the source root first on sys.path for the whole run and prove it is what gets imported."""
+    root = Path(source_root).resolve()
+    sys.path.insert(0, str(root))
+    import backend_nautilus
+    package = Path(backend_nautilus.__file__).resolve()
+    if not package.is_relative_to(root):
+        raise RuntimeError(f'backend_nautilus imported from {package}, not from source root {root}')
+    return root
+
+
+def run_profile(args):
+    cache = Path(args.cache_dir) if args.cache_dir else Path(tempfile.mkdtemp(prefix='rtb_pr0_'))
+    validate_cache_dir(cache, args.data_dir, args.source_root, args.skip_pass)
+    pin_source_root(args.source_root)
+    import_start = perf_counter_ns()
+    builder = load_builder(args.source_root)
+    import_ns = perf_counter_ns() - import_start
+    metadata = collect_metadata(args, cache)
+    targets = collect_targets(builder)
+    measurements = {}
+    start = perf_counter_ns()
+    code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, cache, targets=targets, measurements=measurements)
+    elapsed = perf_counter_ns() - start
+    argv = ['build_cache_nautilus.py', '--from', args.date_from, '--to', args.date_to, '--data-dir', str(args.data_dir), '--cache-dir', str(cache), '--workers', '1']
+    report = make_report(measurements, code, argv, metadata['hashes'], elapsed, metadata['source_ticks'], metadata['bytes_read'], metadata['bytes_written'])
+    report['environment'] = metadata['environment']
+    report['builder_import_ns'] = import_ns
+    report['cache_dir'] = str(cache)
+    report['bytes_written'] = sum(p.stat().st_size for p in cache.rglob('*') if p.is_file())
+    report.update(process_memory())
+    report['instrumentation_limitations'].append('peak_working_set/page_faults are whole-process values (includes imports and metadata collection)')
+    directory = Path(args.out_dir) / args.run_id
+    directory.mkdir(parents=True, exist_ok=True)
+    if args.skip_pass:
+        index = 1
+        while (directory / f'skip_pass_{index}.json').exists():
+            index += 1
+        path = directory / f'skip_pass_{index}.json'
+    else:
+        path = directory / 'baseline.json'
+    write_report(path, report)
+    return code
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Profile an isolated cache build')
+    parser.add_argument('--from', dest='date_from', required=True)
+    parser.add_argument('--to', dest='date_to', required=True)
+    parser.add_argument('--data-dir', required=True)
+    parser.add_argument('--out-dir', required=True)
+    parser.add_argument('--run-id', required=True)
+    parser.add_argument('--cache-dir')
+    parser.add_argument('--skip-pass', action='store_true')
+    parser.add_argument('--source-root', default=str(Path(__file__).resolve().parent.parent))
+    args = parser.parse_args(argv)
+    if args.skip_pass and not args.cache_dir:
+        parser.error('--skip-pass requires --cache-dir')
+    return run_profile(args)
+
+
+def make_report(timings, exit_code, argv, hashes, elapsed_ns, source_ticks, bytes_read, bytes_written):
+    stages = {name: dict(values, exclusive_ns=values['inclusive_ns']) for name, values in timings.items()}
+    residual = engine_residual(timings)
+    if 'replay_one_day' in stages:
+        stages['replay_one_day']['exclusive_ns'] = residual
+    return {'timings': stages, 'engine_time_derived_ns': residual,
+            'builder_exit_code': exit_code, 'effective_argv': argv, 'hashes': hashes,
+            'elapsed_ns': elapsed_ns, 'source_ticks': source_ticks,
+            'ticks_per_second': source_ticks * 1e9 / elapsed_ns if elapsed_ns else None,
+            'bytes_read': bytes_read, 'bytes_written': bytes_written,
+            'instrumentation_limitations': ['engine time is a derived residual, not a direct measurement']}
+
+
+def write_report(path, report):
+    Path(path).write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+
+
+def engine_residual(timings):
+    def ns(name):
+        return timings.get(name, {}).get('inclusive_ns', 0)
+    return ns('replay_one_day') - ns('trade_ticks_from_df') - ns('bars_from_df')
+
+
+if __name__ == "__main__":
+    sys.exit(main())
