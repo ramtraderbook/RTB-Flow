@@ -67,6 +67,10 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
         raw_rows = payload['rows']
         malformed = any(not isinstance(r, (list, tuple)) or len(r) != 2 or type(r[0]) is not int or type(r[1]) not in (int, float) or not math.isfinite(r[1]) for r in raw_rows)
         rows = [r for r in raw_rows if isinstance(r, (list, tuple)) and len(r) == 2 and type(r[0]) is int and type(r[1]) in (int, float) and math.isfinite(r[1])]
+        from backend_nautilus.backtest.funding_rates import _RATE_ABS_CAP
+        rate_bad = any(abs(r[1]) > _RATE_ABS_CAP for r in rows)
+        if rate_bad:
+            result['limitations'].append('funding_rate_out_of_range')
         if malformed:
             result['limitations'].append('funding_malformed_rows')
         symbol_bad = not isinstance(payload.get('symbol'), str) or payload['symbol'].lower() != symbol.lower()
@@ -84,6 +88,8 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
         return {'int': pa.types.is_integer, 'number': lambda t: pa.types.is_integer(t) or pa.types.is_floating(t), 'bool': pa.types.is_boolean, 'string': lambda t: pa.types.is_string(t) or pa.types.is_large_string(t)}[kind](typ)
     required = REQUIRED_COLUMNS.get(feed)
     schema_unusable = required is None or any(not usable(name, kind) for name, kind in required.items())
+    if feed in ('klines_1m', 'oi_history', 'net_positions') and table.num_rows and required:
+        schema_unusable = schema_unusable or any(name in table.column_names and table[name].null_count == table.num_rows for name, kind in required.items() if kind == 'number')
     if schema_unusable:
         result['limitations'].append('schema_unusable')
     result['schema_fingerprint'] = hashlib.sha256(_canonical([f'{f.name}:{f.type}' for f in table.schema])).hexdigest()
@@ -115,7 +121,13 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
             end_ms = int(dt.datetime.combine(last + dt.timedelta(days=1), dt.time(), dt.timezone.utc).timestamp() * 1000)
             slots = list(range(start_ms, end_ms, 28800000))
             selected = [r for r in rows if isinstance(r[0], int) and start_ms <= r[0] < end_ms]
-            range_bad = (last < first or [r[0] for r in selected] != slots or any(not isinstance(r[1], (int, float)) or isinstance(r[1], bool) or not math.isfinite(r[1]) for r in selected) or values != sorted(values) or len(values) != len(set(values)) or symbol_bad or malformed)
+            from backend_nautilus.backtest.funding_rates import _validate_rows, FundingTableError
+            try:
+                _validate_rows(selected, str(path))
+                loader_bad = False
+            except FundingTableError:
+                loader_bad = True
+            range_bad = (last < first or [r[0] for r in selected] != slots or loader_bad or values != sorted(values) or len(values) != len(set(values)) or symbol_bad or malformed or rate_bad)
             if range_bad:
                 result['limitations'].append('funding_cadence_incomplete')
     cadence_bad = False
@@ -131,6 +143,7 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
     closed_day = utc_day if utc_day is not None else (requested_range[1] if requested_range else None)
     closed = closed_day is not None and dt.datetime.fromisoformat(closed_day).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1) < now
     if not closed:
+        result['limitations'].append('day_open_at_inspection')
         result['completeness'] = 'partial'
     elif expected_empty and feed in ('aggTrades', 'liquidations') and table.num_rows == 0 and not schema_unusable:
         result['completeness'] = 'expected_empty'
@@ -185,10 +198,12 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['invalid or missing inventory']}
         try:
             days = inventory['days']
-            if any(not isinstance(day, str) or dt.date.fromisoformat(day).isoformat() != day for day in days) or days != sorted(set(days)):
+            if any(not isinstance(day, str) or dt.date.fromisoformat(day).isoformat() != day for day in days) or days != sorted(set(days)) or any((dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days != 1 for a, b in zip(days, days[1:])):
                 raise ValueError('invalid days')
         except (ValueError, TypeError):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['inventory integrity mismatch: invalid days']}
+        if len(set(inventory['feeds'])) != len(inventory['feeds']):
+            return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['inventory integrity mismatch: duplicate feeds']}
         keys = [(e['symbol'], e['feed'], e['utc_day']) for e in entries]
         if len(set(keys)) != len(keys):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['duplicate inventory entry']}
@@ -229,14 +244,16 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
             for flag in ('schema_unusable', 'cadence_slots_incomplete', 'event timestamps unavailable', 'symbol_mismatch', 'funding_cadence_incomplete', 'funding_malformed_rows'):
                 if (flag in entry.get('limitations', [])) != (flag in rebuilt['limitations']):
                     mismatches.append(flag)
-            if mismatches:
+            if mismatches == ['completeness'] and entry['completeness'] == 'partial' and rebuilt['completeness'] != 'partial':
+                incomplete.append(entry['path'] + ': re-inspect: day closed after inspection')
+            elif mismatches:
                 changed.append(entry['path'] + ': changed fields: ' + ', '.join(mismatches))
-            elif entry['feed'] in ('aggTrades', 'liquidations') and entry['completeness'] in ('closed_utc_day_unverified_coverage', 'expected_empty') and profile == 'cache_build':
+            elif entry['feed'] in ('aggTrades', 'liquidations') and entry['completeness'] in ('closed_utc_day_unverified_coverage', 'expected_empty'):
                 unverified_coverage = True
             elif entry['completeness'] not in ('closed_utc_day_verified', 'expected_empty'):
                 incomplete.append(entry['path'] + ': incomplete')
     missing_feeds = sorted(CACHE_BUILD_REQUIRED_FEEDS - {e['feed'] for e in entries})
-    scope = {'profile': 'cache_build', 'missing_feeds': missing_feeds, 'complete': not missing_feeds}
+    scope = {'profile': profile, 'missing_feeds': missing_feeds, 'complete': profile == 'cache_build' and not missing_feeds}
     if profile == 'cache_build' and missing_feeds:
         incomplete.append('cache_build dependency feeds missing: ' + ', '.join(missing_feeds))
     return {'status': 'SOURCE_CHANGED' if changed else 'SOURCE_INCOMPLETE' if incomplete else ('CERTIFIED_SOURCE_UNVERIFIED_COVERAGE' if unverified_coverage else 'CERTIFIED_SOURCE') if profile == 'cache_build' else 'CERTIFIED_INVENTORY_ONLY', 'reasons': changed + incomplete, 'dependency_scope': scope}

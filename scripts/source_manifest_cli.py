@@ -20,7 +20,7 @@ def main(argv=None):
     selection = inspect.add_mutually_exclusive_group(required=True)
     selection.add_argument('--feed')
     selection.add_argument('--profile', choices=['cache_build'])
-    verify = subs.add_parser('verify', help='Rehash and verify a manifest')
+    verify = subs.add_parser('verify', help='Rehash and verify a manifest', description='Invalid or unreadable manifest: JSON INVALID_MANIFEST on stdout, exit 1. Certified: exit 0; incomplete or changed: exit 1; usage/operational errors: exit 2.')
     verify.add_argument('--manifest', required=True)
     verify.add_argument('--data-dir', required=True)
     verify.add_argument('--profile', choices=['cache_build'])
@@ -30,8 +30,8 @@ def main(argv=None):
         if args.command == 'verify':
             try:
                 manifest = json.loads(Path(args.manifest).read_text(encoding='utf-8'))
-            except json.JSONDecodeError:
-                print('manifest integrity failure: invalid JSON', file=sys.stderr)
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                print(json.dumps({'status': 'INVALID_MANIFEST', 'reasons': [str(exc)]}))
                 return 1
             result = verify_manifest(manifest, root, profile=args.profile)
         else:

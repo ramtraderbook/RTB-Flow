@@ -19,6 +19,73 @@ def test_self_rehashed_content_forgery_is_changed(tmp_path, field, value):
     assert any(field in reason for reason in result['reasons'])
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_open_day_then_closed_requires_reinspection(tmp_path, legacy):
+    import datetime as dt
+    p = tmp_path / 'source.parquet'
+    pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1], 'price': [1.0], 'quantity': [1.0], 'is_buyer_maker': [True]}), p)
+    m = build_source_manifest(p, feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path, now=dt.datetime(2026, 2, 2, tzinfo=dt.timezone.utc))
+    if legacy:
+        m['limitations'].remove('day_open_at_inspection')
+        m['self_hash'] = hashlib.sha256(json.dumps({k: v for k, v in m.items() if k != 'self_hash'}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    result = verify_manifest(m, tmp_path, now=dt.datetime(2026, 2, 4, tzinfo=dt.timezone.utc))
+    assert result['status'] == 'SOURCE_INCOMPLETE'
+    assert any('re-inspect: day closed after inspection' in x for x in result['reasons'])
+
+
+@pytest.mark.parametrize('days,feeds', [(['2026-02-02', '2026-02-04'], ['aggTrades']), (['2026-02-02'], ['aggTrades', 'aggTrades'])])
+def test_inventory_integrity_days_and_feeds(tmp_path, days, feeds):
+    p = tmp_path / 'source.parquet'
+    pq.write_table(pa.table({'timestamp': [1770000000000]}), p)
+    m = build_source_manifest(p, feed='aggTrades', symbol='BTCUSDT', utc_day=days[0], data_root=tmp_path)
+    result = verify_manifest(build_dataset_manifest([m], {'symbol': 'BTCUSDT', 'feeds': feeds, 'days': days}), tmp_path)
+    assert result['status'] == 'SOURCE_INCOMPLETE'
+    assert ('invalid days' if len(days) > 1 else 'duplicate feeds') in ' '.join(result['reasons'])
+
+
+@pytest.mark.parametrize('feed,column,n', [( 'klines_1m', c, 1440) for c in ('open', 'high', 'low', 'close', 'volume')] + [('oi_history', 'sum_open_interest', 288)] + [('net_positions', c, 288) for c in ('longAccount', 'shortAccount')])
+def test_all_null_required_values_are_unusable(tmp_path, feed, column, n):
+    from backend_nautilus.data.source_manifest import REQUIRED_COLUMNS
+    start = 1769990400000
+    cols = {name: [1.0] * n for name in REQUIRED_COLUMNS[feed]}
+    cols['open_time' if feed == 'klines_1m' else 'timestamp'] = [start + i * (86400000 // n) for i in range(n)]
+    cols[column] = pa.array([None] * n, type=pa.float64())
+    p = tmp_path / 'data.parquet'
+    pq.write_table(pa.table(cols), p)
+    m = build_source_manifest(p, feed=feed, symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    assert m['completeness'] == 'partial' and 'schema_unusable' in m['limitations']
+
+
+@pytest.mark.parametrize('exists', [True, False])
+def test_cli_invalid_manifest_json_status(tmp_path, capsys, exists):
+    from scripts.source_manifest_cli import main
+    p = tmp_path / 'manifest.json'
+    if exists:
+        p.write_text('{')
+    assert main(['verify', '--manifest', str(p), '--data-dir', str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)['status'] == 'INVALID_MANIFEST'
+    assert captured.err == ''
+
+
+@pytest.mark.parametrize('case', ['cap', 'grid', 'order', 'duplicate', 'symbol', 'type', 'empty'])
+def test_funding_loader_checks(tmp_path, case):
+    base = 1769990400000
+    rows = [[base + i * 28800000, 0.001] for i in range(3)]
+    symbol = 'BTCUSDT'
+    if case == 'cap': rows[1][1] = 0.01
+    if case == 'grid': rows[1][0] += 1
+    if case == 'order': rows.reverse()
+    if case == 'duplicate': rows[1][0] = rows[0][0]
+    if case == 'symbol': symbol = 'ETHUSDT'
+    if case == 'type': rows[1][1] = None
+    if case == 'empty': rows = []
+    p = tmp_path / 'funding.json'
+    p.write_text(json.dumps({'symbol': symbol, 'rows': rows}))
+    result = build_source_manifest(p, feed='funding_rate', symbol='BTCUSDT', utc_day=None, data_root=tmp_path, requested_range=('2026-02-02', '2026-02-02'))
+    assert result['completeness'] == 'partial'
+
+
 def test_dataset_inventory_rejects_missing_and_duplicate(tmp_path):
     p = tmp_path / 'source.parquet'
     pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1]}), p)
@@ -79,7 +146,7 @@ def test_cache_build_six_feeds(tmp_path, missing_feed):
         folder = root / 'btcusdt' / feed
         folder.mkdir(parents=True)
         if feed == 'funding_rate':
-            (folder / 'funding_rates.json').write_text(json.dumps({'symbol': 'BTCUSDT', 'rows': [[1769990400000 + i * 28800000, 0.01] for i in range(6)]}))
+            (folder / 'funding_rates.json').write_text(json.dumps({'symbol': 'BTCUSDT', 'rows': [[1769990400000 + i * 28800000, 0.001] for i in range(6)]}))
             continue
         for day in days:
             start = int(dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
@@ -107,7 +174,7 @@ def test_cache_build_six_feeds(tmp_path, missing_feed):
     omitted_path = root / 'btcusdt' / missing_feed / ('funding_rates.json' if missing_feed == 'funding_rate' else days[0] + '.parquet')
     original_bytes = omitted_path.read_bytes()
     omitted_path.write_bytes(original_bytes + b'changed')
-    assert verify_manifest(reduced, root)['status'] != 'CERTIFIED_SOURCE'
+    assert verify_manifest(reduced, root)['status'] == 'CERTIFIED_INVENTORY_ONLY'
     omitted_path.write_bytes(original_bytes)
     (root / 'btcusdt' / 'funding_rate' / 'funding_rates.json').write_text(json.dumps({'rows': [[1769990400000, 0.01]]}))
     assert main(args) == 1
@@ -127,7 +194,7 @@ def test_invalid_inventory_days_fail_integrity(tmp_path, days):
 def test_funding_requested_range(tmp_path):
     p = tmp_path / 'btcusdt' / 'funding_rate' / 'funding_rates.json'
     p.parent.mkdir(parents=True)
-    p.write_text(json.dumps({'symbol': 'BTCUSDT', 'rows': [[1769990400000 + i * 28800000, 0.01] for i in range(6)]}))
+    p.write_text(json.dumps({'symbol': 'BTCUSDT', 'rows': [[1769990400000 + i * 28800000, 0.001] for i in range(6)]}))
     kwargs = dict(feed='funding_rate', symbol='BTCUSDT', utc_day=None, data_root=tmp_path, requested_range=('2026-02-02', '2026-02-03'))
     entry = build_source_manifest(p, **kwargs)
     assert entry['completeness'] == 'closed_utc_day_verified'
@@ -256,7 +323,7 @@ def test_invalid_manifests_fail_closed(tmp_path):
     assert main(['verify', '--manifest', str(invalid), '--data-dir', str(tmp_path)]) == 1
     invalid.write_text(json.dumps({'manifest_schema': 'wrong'}))
     assert main(['verify', '--manifest', str(invalid), '--data-dir', str(tmp_path)]) == 1
-    assert main(['verify', '--manifest', str(tmp_path / 'absent'), '--data-dir', str(tmp_path)]) == 2
+    assert main(['verify', '--manifest', str(tmp_path / 'absent'), '--data-dir', str(tmp_path)]) == 1
 
 
 def test_producer_is_not_inferred(tmp_path):
@@ -333,11 +400,14 @@ def test_root_alias_and_dependency_scope(tmp_path):
 def test_funding_grid_and_invalid_rows(tmp_path):
     p = tmp_path / 'funding.json'
     base = 1769990400000
-    rows = [[base + i * 28800000, 0.01] for i in range(6)]
+    rows = [[base + i * 28800000, 0.001] for i in range(6)]
     def inspect(data, symbol='BTCUSDT'):
         p.write_text(json.dumps({'symbol': symbol, 'rows': data}))
         return build_source_manifest(p, feed='funding_rate', symbol='BTCUSDT', utc_day=None, data_root=tmp_path, requested_range=('2026-02-02', '2026-02-03'))
     assert inspect(rows)['completeness'] == 'closed_utc_day_verified'
+    bad = inspect(rows[:2] + [[rows[2][0], 0.01]] + rows[3:])
+    assert bad['completeness'] == 'partial'
+    assert 'funding_rate_out_of_range' in bad['limitations']
     assert inspect([rows[0], rows[-1]])['completeness'] == 'partial'
     for invalid in (rows[:2] + [[rows[2][0], None]] + rows[3:], rows + [rows[-1]], rows + [[1]], rows + [['bad', 1]]):
         m = inspect(invalid)
