@@ -85,7 +85,7 @@ async def test_begin_retries_transient_reader_first_lock(tmp_path, monkeypatch):
                     if attempts == 1:
                         await reader.close()
                         error = sqlite3.OperationalError('database is locked')
-                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY_SNAPSHOT
                         raise error
                 return await original(sql, *args)
 
@@ -134,6 +134,138 @@ async def test_begin_retries_real_wal_reader_snapshot(tmp_path, monkeypatch):
             assert errors == [sqlite3.SQLITE_BUSY_SNAPSHOT]
         async with original('SELECT n FROM snapshot_probe ORDER BY n') as rows:
             assert [row[0] for row in await rows.fetchall()] == [1, 2, 3, 4, 5]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_begin_retries_immediate_busy_from_reader_first_conflict(tmp_path, monkeypatch):
+    # An open read on this connection makes SQLite skip the busy handler: plain
+    # SQLITE_BUSY comes back at once while another writer briefly holds the lock.
+    db = Database(str(tmp_path / 'fast-busy.db'))
+    await db.connect()
+    try:
+        conn = db._conn
+        original = conn.execute
+        attempts = 0
+
+        async def execute(sql, *args):
+            nonlocal attempts
+            if sql == 'BEGIN IMMEDIATE':
+                attempts += 1
+                if attempts == 1:
+                    error = sqlite3.OperationalError('database is locked')
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+            return await original(sql, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(conn, 'execute', execute)
+            async with db.write_transaction() as tx:
+                await tx.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 43)")
+        assert attempts == 2
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_begin_retry_is_not_suppressed_by_time_spent_queued(tmp_path, monkeypatch):
+    # The BUSY itself is immediate; the time before it was spent waiting in the
+    # worker queue, which must not count as the busy handler having waited.
+    from backend.storage import database
+    monkeypatch.setattr(database, '_BUSY_HANDLER_WAITED_S', 0.5)
+    db = Database(str(tmp_path / 'queued-busy.db'))
+    await db.connect()
+    try:
+        conn = db._conn
+        original = conn.execute
+        attempts = 0
+
+        async def execute(sql, *args):
+            nonlocal attempts
+            if sql == 'BEGIN IMMEDIATE':
+                attempts += 1
+                if attempts == 1:
+                    await asyncio.sleep(0.2)  # queued behind other work, then BUSY at once
+                    error = sqlite3.OperationalError('database is locked')
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+            return await original(sql, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(conn, 'execute', execute)
+            async with db.write_transaction() as tx:
+                await tx.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 44)")
+        assert attempts == 2
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_immediate_sqlite_busy_after_a_long_queue_still_retries(monkeypatch):
+    from types import SimpleNamespace
+    from backend.storage import database
+
+    now = 0.0
+    attempts = 0
+
+    async def execute(sql):
+        nonlocal now, attempts
+        assert sql == "BEGIN IMMEDIATE"
+        attempts += 1
+        if attempts == 1:
+            now = 10.1  # queued behind other work; SQLite itself answered at once
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            error.rtb_sqlite_seconds = 0.0
+            raise error
+
+    monkeypatch.setattr(database, "time", SimpleNamespace(monotonic=lambda: now))
+    await database._begin_immediate(SimpleNamespace(execute=execute, in_transaction=False))
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_errors_carry_the_time_spent_inside_sqlite(tmp_path):
+    db = Database(str(tmp_path / "timed.db"))
+    await db.connect()
+    try:
+        async with db.write_transaction():  # installs the worker hook, as every write path does
+            pass
+        with pytest.raises(sqlite3.OperationalError) as info:
+            await db._conn.execute("SELECT * FROM no_such_table")
+        assert 0 <= info.value.rtb_sqlite_seconds < 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_begin_does_not_retry_after_busy_timeout_from_another_writer(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / 'foreign.db'))
+    await db.connect()
+    try:
+        conn = db._conn
+        original = conn.execute
+        attempts = 0
+
+        async def execute(sql, *args):
+            nonlocal attempts
+            if sql == 'BEGIN IMMEDIATE':
+                attempts += 1
+                await asyncio.sleep(0.05)  # the busy handler waited for the other writer
+                error = sqlite3.OperationalError('database is locked')
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return await original(sql, *args)
+
+        from backend.storage import database
+        monkeypatch.setattr(database, '_BUSY_HANDLER_WAITED_S', 0.01)
+        with monkeypatch.context() as patch:
+            patch.setattr(conn, 'execute', execute)
+            with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                async with db.write_transaction():
+                    pytest.fail('body must not run')
+        assert attempts == 1
     finally:
         await db.close()
 

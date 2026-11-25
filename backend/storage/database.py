@@ -285,7 +285,39 @@ class _WriteUnit:
         self.owner_task = asyncio.current_task()
 
 
+class _SavepointScope:
+    """A nested write (SAVEPOINT); child tasks created inside it inherit it."""
+
+    def __init__(self, unit: _WriteUnit, parent: "_SavepointScope | None") -> None:
+        self.unit = unit
+        self.parent = parent
+        self.failed = False
+
+    def rolled_back(self, state: "_WriteState") -> bool:
+        # Walk every ancestor: an inner scope may belong to another connection.
+        scope = self
+        while scope is not None:
+            if scope.failed and scope.unit.state is state:
+                return True
+            scope = scope.parent
+        return False
+
+
+# One open unit per connection: a unit on another database must not hide this one.
 _WRITE_UNIT: contextvars.ContextVar = contextvars.ContextVar("rtb_write_unit", default=None)
+
+
+def _unit_for(state: "_WriteState") -> "_WriteUnit | None":
+    units = _WRITE_UNIT.get()
+    return units.get(state) if units else None
+_WRITE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("rtb_write_scope", default=None)
+_SAVEPOINT_CONTROL: contextvars.ContextVar = contextvars.ContextVar("rtb_savepoint_control", default=False)
+# A plain SQLITE_BUSY that spent at least this long inside SQLite already waited
+# in the busy handler for another writer; a faster one is a reader-first conflict
+# (SQLite skips the busy handler when a read is open on this connection).
+_BUSY_HANDLER_WAITED_S = 1.0
+_CURSOR_ONLY_OPERATIONS = ("close", "fetchone", "fetchmany", "fetchall")
+_SAVEPOINT_ROLLED_BACK = "write from a rolled-back savepoint: its child task cannot write"
 _SAVEPOINT_IDS = itertools.count(1)
 
 
@@ -306,24 +338,45 @@ def _guard_worker_operations(conn, state: _WriteState) -> None:
     state.run_on_worker = original
 
     async def execute(fn, *args, **kwargs):
-        unit = _WRITE_UNIT.get()
-        if unit is None or unit.state is not state or not unit.started:
-            return await original(fn, *args, **kwargs)
+        def timed():
+            # Record the time spent inside SQLite (not in the queue) for BEGIN retries.
+            started = time.monotonic()  # I/O pacing only; never reaches indicator output
+            try:
+                return fn(*args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                exc.rtb_sqlite_seconds = time.monotonic() - started
+                raise
+
+        scope = _WRITE_SCOPE.get()
+        # Fail closed: every operation but reading or closing an existing *cursor*
+        # (not the connection) is checked: execute, execute_insert, execute_fetchall, ...
+        cursor_only = (getattr(fn, "__name__", "") in _CURSOR_ONLY_OPERATIONS
+                       and isinstance(getattr(fn, "__self__", None), sqlite3.Cursor))
+        may_write = not cursor_only
+        if may_write and scope is not None and not _SAVEPOINT_CONTROL.get() and scope.rolled_back(state):
+            # Checked at enqueue time: a statement queued before ROLLBACK TO is
+            # undone by it (FIFO); one queued after must not join the outer unit.
+            raise RuntimeError(_SAVEPOINT_ROLLED_BACK)
+        unit = _unit_for(state)
+        if unit is None or not unit.started:
+            return await original(timed)
 
         # Every statement of a task that inherited the unit (owner or child, while
         # the body runs or after it) is decided here, on the worker, in FIFO order
         # with the unit's own statements, commit and rollback. Event-loop flags can
         # lag behind a cancelled statement that is still queued.
         def guarded():
+            if cursor_only:  # reading or closing a cursor cannot write; it must not mask an error
+                return timed()
             if unit.aborted:
                 raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
             if unit.finalized:  # committed: a child that outlives it runs on its own
-                return fn(*args, **kwargs)
+                return timed()
             if not conn.in_transaction:
                 unit.aborted = True
                 raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
             try:
-                return fn(*args, **kwargs)
+                return timed()
             finally:
                 if not conn.in_transaction:
                     unit.aborted = True
@@ -334,14 +387,25 @@ def _guard_worker_operations(conn, state: _WriteState) -> None:
 
 
 async def _begin_immediate(conn) -> None:
-    # Retry only lock errors, before any part of the write body has run.
+    # Retry only conflicts SQLite's busy handler did not wait for, before any part
+    # of the write body has run: a stale WAL read snapshot, a same-connection
+    # table lock, or a BUSY returned at once because a read is open on this
+    # connection (SQLite skips the busy handler then). A BUSY that took the busy
+    # timeout already waited for another writer: fail instead of waiting again.
     for delay in (0.02, 0.05, 0.10, None):
+        started = time.monotonic()  # fallback only: I/O pacing, never indicator output
         try:
             await conn.execute("BEGIN IMMEDIATE")
             return
         except sqlite3.OperationalError as exc:
-            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-            if delay is None or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or conn.in_transaction:
+            code = getattr(exc, "sqlite_errorcode", 0)
+            primary = code & 0xff
+            # Prefer the time measured on the worker: queue time is not busy waiting.
+            in_sqlite = getattr(exc, "rtb_sqlite_seconds", None)
+            waited = (in_sqlite if in_sqlite is not None else time.monotonic() - started) >= _BUSY_HANDLER_WAITED_S
+            retryable = (code == sqlite3.SQLITE_BUSY_SNAPSHOT or primary == sqlite3.SQLITE_LOCKED
+                         or (primary == sqlite3.SQLITE_BUSY and not waited))
+            if delay is None or not retryable or conn.in_transaction:
                 raise
             await asyncio.sleep(delay)
 
@@ -376,8 +440,12 @@ async def _rollback_unguarded(conn, state: _WriteState) -> None:
 
 
 async def _rollback_to(conn, name: str) -> None:
-    await conn.execute(f"ROLLBACK TO {name}")
-    await conn.execute(f"RELEASE {name}")
+    token = _SAVEPOINT_CONTROL.set(True)  # this task only: the scope is already marked failed
+    try:
+        await conn.execute(f"ROLLBACK TO {name}")
+        await conn.execute(f"RELEASE {name}")
+    finally:
+        _SAVEPOINT_CONTROL.reset(token)
 
 
 def _is_closed_error(exc: BaseException) -> bool:
@@ -396,23 +464,30 @@ async def _finish(operation, *, closed_ok: bool = False) -> None:
             await asyncio.wait({cleanup})
         except asyncio.CancelledError:
             cancelled = True
+    if cancelled:
+        # Cancellation wins: the caller's rollback still runs, and a cleanup
+        # error must not turn a cancelled task into a failed one.
+        if not cleanup.cancelled():
+            cleanup.exception()
+        raise asyncio.CancelledError
     try:
         cleanup.result()
     except BaseException as exc:
         if not (closed_ok and _is_closed_error(exc)):
             raise
-    if cancelled:
-        raise asyncio.CancelledError
 
 
 @asynccontextmanager
 async def shared_write_transaction(conn):
     """Camino único de escritura de una conexión aiosqlite (ver Database.write_transaction)."""
     state = _write_state(conn)
-    unit = _WRITE_UNIT.get()
-    inherited = unit if unit is not None and unit.state is state else None
+    unit = _unit_for(state)
+    inherited = unit
     if inherited is not None and inherited.aborted:
         raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
+    inherited_scope = _WRITE_SCOPE.get()
+    if inherited_scope is not None and inherited_scope.rolled_back(state):
+        raise RuntimeError(_SAVEPOINT_ROLLED_BACK)
     if unit is not None and unit.state is state and unit.active:
         if unit.aborted:
             raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
@@ -420,24 +495,42 @@ async def shared_write_transaction(conn):
             raise RuntimeError("write from a child task while its parent holds the write unit; await it outside the unit")
         name = f"rtb_sp_{next(_SAVEPOINT_IDS)}"
         await conn.execute(f"SAVEPOINT {name}")
+        scope = _SavepointScope(unit, _WRITE_SCOPE.get())
+        scope_token = _WRITE_SCOPE.set(scope)
         try:
-            yield conn
-        except BaseException:
-            if not conn.in_transaction:
-                unit.aborted = True
-            if unit.aborted:
-                raise
             try:
-                await _finish(lambda: _rollback_to(conn, name), closed_ok=True)
-            except sqlite3.OperationalError as exc:
-                if "no such savepoint" not in str(exc).lower():
+                yield conn
+            except BaseException:
+                scope.failed = True  # before ROLLBACK TO is queued (see the guard)
+                if not conn.in_transaction:
+                    unit.aborted = True
+                if unit.aborted:
                     raise
+                try:
+                    await _finish(lambda: _rollback_to(conn, name), closed_ok=True)
+                except sqlite3.OperationalError as exc:
+                    if "no such savepoint" not in str(exc).lower():
+                        raise
+                    unit.aborted = True
+                except RuntimeError:
+                    # A statement still queued when the body failed aborted the unit
+                    # first: the outer unit fails anyway, keep the body's original error.
+                    if not unit.aborted:
+                        raise
+                raise
+            if unit.aborted or not conn.in_transaction:
                 unit.aborted = True
-            raise
-        if unit.aborted or not conn.in_transaction:
-            unit.aborted = True
-            raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
-        await _finish(lambda: conn.execute(f"RELEASE {name}"))
+                raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
+            try:
+                await _finish(lambda: conn.execute(f"RELEASE {name}"))
+            except BaseException:
+                # The nested unit reported failure: its writes must not be committed
+                # later by the outer unit. Fail the whole unit closed.
+                scope.failed = True
+                unit.aborted = True
+                raise
+        finally:
+            _WRITE_SCOPE.reset(scope_token)
         return
     async with state.lock:
         # A child that outlived its unit waited for this lock: if that unit
@@ -445,7 +538,7 @@ async def shared_write_transaction(conn):
         if inherited is not None and inherited.aborted:
             raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
         unit = _WriteUnit(state)
-        token = _WRITE_UNIT.set(unit)
+        token = _WRITE_UNIT.set({**(_WRITE_UNIT.get() or {}), state: unit})
         try:
             try:
                 if not conn.in_transaction:
