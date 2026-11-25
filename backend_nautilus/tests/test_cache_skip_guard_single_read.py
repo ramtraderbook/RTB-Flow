@@ -1,3 +1,8 @@
+import importlib.util
+import subprocess
+import sys
+
+import numpy as np
 import gzip
 import pickle
 from unittest.mock import patch
@@ -38,27 +43,17 @@ def test_single_read(tmp_path, case, expected):
     assert spy.call_count <= 1
 
 
-def original(storage, key, *, expected_warmup_days, expected_chunk_start_day):
-    if not storage.exists(key) or storage._is_corrupt(storage._read_path_for(key)):
-        return False
-    metadata = storage.load_metadata_only(key)
-    if metadata is None:
-        return False
-    if metadata.get('warmup_days') != expected_warmup_days:
-        return False
-    if metadata.get('chunk_start_day') != expected_chunk_start_day:
-        return False
-    day_cache = storage.load(key)
-    if day_cache is None:
-        return False
-    if is_dead_day(day_cache.snapshots):
-        return False
-    return True
-
-
-@pytest.mark.parametrize('case', ['absent', 'corrupt', 'malformed', 'warmup', 'chunk', 'key', 'dead', 'empty', 'valid', 'alias', 'bad_hash', 'hash_disagreement', 'actor', 'engine', 'missing_metadata', 'bad_metadata', 'arity', 'nongzip'])
+@pytest.mark.parametrize('case', ['absent', 'corrupt', 'malformed', 'warmup', 'chunk', 'key', 'dead', 'empty', 'valid', 'alias', 'bad_hash', 'hash_disagreement', 'actor', 'engine', 'missing_metadata', 'bad_metadata', 'arity', 'nongzip', 'array_hash'])
 def test_differential(tmp_path, case):
+    source = subprocess.check_output(['git', 'show', '520d3473:backend_nautilus/backtest/cache.py'])
+    module_path = tmp_path / 'original_cache.py'
+    module_path.write_bytes(source)
+    spec = importlib.util.spec_from_file_location('backend_nautilus.backtest._original_cache_test', module_path)
+    original_module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = original_module
+    spec.loader.exec_module(original_module)
     storage = CacheStorage(tmp_path)
+    old_storage = original_module.CacheStorage(tmp_path)
     key = CacheKey('2026-03-10', 'BTCUSDT', 'ed244264f188eb38', 'cafebabe00000000', 'compat_fixed_slippage', engine_order_hash='feedface00000000')
     saved_key = replace(key, code_hash='671fa38ee0a9f268') if case == 'alias' else key
     snapshots = [] if case == 'empty' else [RegistrySnapshot(1, {} if case == 'dead' else {'x': 1.0}, {})]
@@ -75,6 +70,7 @@ def test_differential(tmp_path, case):
             if case == 'chunk': data['metadata']['chunk_start_day'] = 'other'
             if case == 'key': data['key']['date'] = '2026-03-11'
             if case == 'bad_hash': data['key']['code_hash'] = None
+            if case == 'array_hash': data['key']['code_hash'] = np.array(['bad', 'hash'])
             if case == 'hash_disagreement': data['key']['code_hash'] = '671fa38ee0a9f268'
             if case == 'actor': data['key']['actor_plan_hash'] = 'different'
             if case == 'engine': data['key']['engine_order_hash'] = 'different'
@@ -84,7 +80,18 @@ def test_differential(tmp_path, case):
                 pickle.dump(data, f)
     def outcome(fn):
         try:
-            return ('return', fn(storage, key, expected_warmup_days=60, expected_chunk_start_day=key.date))
+            value = fn()
+            return ('return', value if isinstance(value, (bool, type(None), dict)) else 'loaded')
         except Exception as exc:
             return ('exception', type(exc))
-    assert outcome(original) == outcome(day_cached_with_matching_warmup)
+    kwargs = dict(expected_warmup_days=60, expected_chunk_start_day=key.date)
+    assert outcome(lambda: original_module.day_cached_with_matching_warmup(old_storage, key, **kwargs)) == outcome(lambda: day_cached_with_matching_warmup(storage, key, **kwargs))
+    assert outcome(lambda: old_storage.load_metadata_only(key)) == outcome(lambda: storage.load_metadata_only(key))
+    old_load = outcome(lambda: old_storage.load(key))
+    new_load = outcome(lambda: storage.load(key))
+    if case == 'array_hash':
+        # The original load raises on this malformed hash; a cache miss safely rebuilds it.
+        assert old_load == ('exception', ValueError)
+        assert new_load == ('return', None)
+    else:
+        assert old_load == new_load
