@@ -336,3 +336,37 @@ def test_skip_builder_only_mutates_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(profiler, 'invoke_builder', invoke)
     assert profiler.run_profile(args) == 0
     assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in cache.iterdir()}
+
+
+def test_skip_pass_elapsed_excludes_cache_copy(monkeypatch, tmp_path):
+    # JD-A-R2-001 / JD-B-R2-001: the disposable copy is setup, not builder time.
+    import json
+    import tempfile
+    from types import SimpleNamespace as NS
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    cache = tmp_path / 'rtb_pr0_a'
+    cache.mkdir()
+    (cache / '.rtb_profile_cache.json').write_text(json.dumps({'from': 'a', 'to': 'b', 'code_hash': 'f'}))
+    clock = [0]
+    real_copytree = profiler.shutil.copytree
+
+    def slow_copy(*a, **k):
+        clock[0] += 1_000_000
+        return real_copytree(*a, **k)
+
+    def fake_main():
+        clock[0] += 10
+
+    monkeypatch.setattr(profiler, 'perf_counter_ns', lambda: clock[0])
+    monkeypatch.setattr(profiler.shutil, 'copytree', slow_copy)
+    monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {'code_hash': 'f'})
+    monkeypatch.setattr(profiler, 'load_builder', lambda root: NS(main=fake_main))
+    monkeypatch.setattr(profiler, 'collect_targets', lambda builder: [])
+    monkeypatch.setattr(profiler, 'collect_metadata', lambda *a: {'hashes': {}, 'source_ticks': 0, 'bytes_read': 0, 'bytes_written': 0, 'environment': {}})
+    args = NS(run_id='unrelated', source_root=tmp_path, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data',
+              date_from='a', date_to='b', skip_pass=True, cache_dir=cache)
+    profiler.run_profile(args)
+    report = json.loads((tmp_path / 'out' / 'unrelated' / 'skip_pass_1.json').read_text())
+    assert report['elapsed_ns'] == 10
