@@ -41,6 +41,31 @@ def _make_store(tmp_path, name: str, **kwargs) -> tuple[str, CampaignStore]:
     return db_path, store
 
 
+@pytest.mark.parametrize('link', ['changed', 'missing', 'matching'])
+def test_gate_transition_checks_config_link_atomically(tmp_path, link):
+    db_path, store = _make_store(tmp_path, 'link.db')
+    _seed_campaign_and_candidate(db_path, 'camp1', 'cand1', 'IDEA')
+    if link != 'missing':
+        store._attach_link('new' if link == 'changed' else 'old', 'camp1', 'cand1')
+    before = [tuple(row) for table in ('campaign_candidates', 'campaign_gate_results', 'campaign_transitions', 'campaign_strategy_links')
+              for row in store._conn.execute(f'SELECT * FROM {table}')]
+    args = dict(campaign_id='camp1', candidate_id='cand1', gate_id='optimization', verdict='FAIL',
+                artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=1,
+                from_state='IDEA', to_state='CANDIDATE_REJECTED', ts_ms=1, actor='test', expected_config_id='old')
+    if link != 'matching':
+        with pytest.raises(StaleStateError):
+            store.apply_gate_evidence_and_transition(**args)
+        after = [tuple(row) for table in ('campaign_candidates', 'campaign_gate_results', 'campaign_transitions', 'campaign_strategy_links')
+                 for row in store._conn.execute(f'SELECT * FROM {table}')]
+        assert after == before
+    else:
+        store.apply_gate_evidence_and_transition(**args)
+        assert store.get_candidate('cand1')['state'] == 'CANDIDATE_REJECTED'
+        assert len(store.list_gate_results('cand1')) == 1
+        assert store._conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 1
+    store.close()
+
+
 def test_ensure_schema_creates_the_five_tables(tmp_path):
     db_path, store = _make_store(tmp_path, "fresh.db")
     con = sqlite3.connect(db_path)

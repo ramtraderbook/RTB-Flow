@@ -2810,19 +2810,35 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
             'last_error': state.last_error if state is not None else None,
         }
         payload = _atomic_write_json(path, snapshot, indent=None)
-        if state is None or state[0] is None:
+        if state is None:
             return
+        error_path = path + '.signing_error.json'
         try:
+            if state[0] is None:
+                raise RuntimeError(state.last_error or 'signing key unavailable')
             from backend_nautilus.campaign.evidence_signing import sign_bytes
             sign_bytes(path, payload, state)
         except Exception as exc:
             state.last_error = str(exc)
+            try:
+                _atomic_write_json(error_path, {'schema': 'rtb-signing-error-v1',
+                    'snapshot_sha256': hashlib.sha256(payload).hexdigest(),
+                    'error': state.last_error, 'key_id': state[0]}, indent=None)
+            except Exception as record_exc:
+                log.error('Could not record snapshot signing error %s: %s', error_path, record_exc)
             # Dedupe by error KIND (type + errno), not message: Windows messages embed
             # random temp names and would log every publish (JD-A-306/B-301).
             error = (type(exc).__name__, getattr(exc, 'errno', None), getattr(exc, 'winerror', None))
             if error not in state.logged_errors:
                 state.logged_errors.add(error)
                 log.error("Could not sign session snapshot %s: %s", path, exc)
+        else:
+            try:
+                os.unlink(error_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.error('Could not remove snapshot signing error %s: %s', error_path, exc)
 
 
 # ── Publisher thread (live snapshot for FastAPI/frontend) ─────────────────────

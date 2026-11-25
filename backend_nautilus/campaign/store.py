@@ -637,6 +637,7 @@ class CampaignStore:
         actor: str,
         reason: str | None = None,
         expected_approved_params_sha256: str | None = None,
+        expected_config_id: str | None = None,
     ) -> int:
         """Entrypoint fusionado de `machine.apply_gate_result` (design.md
         D-3): INSERT de evidencia + CAS del estado + INSERT del log de
@@ -657,6 +658,10 @@ class CampaignStore:
             ) from exc
 
         try:
+            if expected_config_id is not None:
+                link = self._promotion_link(campaign_id, candidate_id)
+                if link is None or link['config_id'] != expected_config_id:
+                    raise StaleStateError(f"config link CAS failed for candidate_id={candidate_id!r}")
             cursor = self._conn.execute(
                 "INSERT INTO campaign_gate_results (campaign_id, candidate_id, "
                 "gate_id, verdict, artifact_path, artifact_sha256, details_json, "

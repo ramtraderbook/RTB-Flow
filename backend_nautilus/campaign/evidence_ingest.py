@@ -28,9 +28,9 @@ from backend_nautilus.campaign.evidence_signing import _verify_bytes
 class EvidenceRejected(ValueError):
     """The supplied evidence cannot be bound to this candidate."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, message=None):
         self.reason = reason
-        super().__init__(reason)
+        super().__init__(message or reason)
 
 
 _DDL = '''CREATE TABLE IF NOT EXISTS campaign_ingested_evidence (
@@ -221,7 +221,27 @@ class EvidenceIngestStore:
             raise EvidenceRejected('session directory missing')
         _safe_path(session / 'snapshot.json')
         raw, snapshot = _json_file(session / 'snapshot.json', dict)
-        signature = _verified_signature(session / 'snapshot.json', raw)
+        try:
+            signature = _verified_signature(session / 'snapshot.json', raw)
+        except EvidenceRejected as exc:
+            if exc.reason != 'unsigned':
+                raise
+            details = []
+            block = snapshot.get('evidence_signing')
+            if isinstance(block, dict):
+                if block.get('enabled') is False:
+                    details.append('signing disabled')
+                if isinstance(block.get('last_error'), str) and block['last_error']:
+                    details.append('last signing error: ' + block['last_error'])
+            try:
+                _, sidecar = _json_file(session / 'snapshot.json.signing_error.json', dict)
+                if (sidecar.get('schema') == 'rtb-signing-error-v1'
+                        and sidecar.get('snapshot_sha256') == _digest(raw)
+                        and isinstance(sidecar.get('error'), str) and sidecar['error']):
+                    details.append('signing error: ' + sidecar['error'])
+            except (EvidenceRejected, OSError, ValueError):
+                pass
+            raise EvidenceRejected('unsigned', 'unsigned' + (': ' + '; '.join(details) if details else '')) from exc
         signing_key_id = json.loads(signature)['key_id']
         if snapshot.get('status') != 'offline' or snapshot.get('mode') != kind:
             raise EvidenceRejected('session is not offline in requested mode')
@@ -359,8 +379,19 @@ class EvidenceIngestStore:
     def verify_stored_snapshot(self, campaign_id, candidate_id, kind, path, *, expected_sha256=None):
         """Verify an exact ingested snapshot against its persisted trust root."""
         path = _safe_path(path)
-        rows = [row for row in self.records(campaign_id, candidate_id, kind)
-                if row.get('superseded_by') is None and _safe_path(row['snapshot_copy_path']) == path]
+        rows = []
+        for row in self.records(campaign_id, candidate_id, kind):
+            if row.get('superseded_by') is not None:
+                continue
+            try:
+                stored = _safe_path(row['snapshot_copy_path'])
+                _checked_lstat(stored)
+            except (EvidenceRejected, OSError, TypeError, ValueError):
+                if row.get('signing_key_id'):
+                    raise EvidenceRejected('stored signature binding unavailable')
+                continue
+            if stored == path:
+                rows.append(row)
         if len(rows) != 1:
             raise EvidenceRejected('stored signature binding unavailable')
         if not rows[0].get('signing_key_id'):

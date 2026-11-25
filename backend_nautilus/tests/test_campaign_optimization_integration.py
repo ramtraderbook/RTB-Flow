@@ -205,6 +205,28 @@ def test_checkpoint_rejects_when_no_shortlisted_point_profits(opt_env):
     assert store.get_candidate_full('d')['state'] == 'CANDIDATE_REJECTED'
 
 
+def test_checkpoint_fail_rejects_changed_config_link(opt_env):
+    from backend_nautilus.campaign.errors import StaleStateError
+    db, store, config, _ = _opt_store(opt_env)
+    child = _Child(lambda data: -5)
+    winner = b'name: example\nparameters: {}\nstop_loss: 3\n'
+    released = []
+
+    def change_link(*args, **kwargs):
+        result = child(*args, **kwargs)
+        library.promote_optimized_version(store, campaign_id='c', candidate_id='d',
+            expected_config_id=config, new_yaml_bytes=winner, new_yaml_sha256=_sha(winner),
+            expected_state='IDEA', expected_approved_params_sha256=store.get_candidate_full('d')['approved_params_sha256'])
+        return result
+
+    with pytest.raises(StaleStateError):
+        _run(opt_env, store, config, change_link, released)
+    assert released == [False]
+    assert store.get_candidate_full('d')['state'] == 'IDEA'
+    assert store.list_gate_results('d') == []
+    assert store._conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 0
+
+
 def test_checkpoint_tampered_or_missing_artifact_is_nonterminal(opt_env):
     db, store, config, _ = _opt_store(opt_env)
     outcome = _run(opt_env, store, config, lambda *a, **k: SimpleNamespace(returncode=1, stdout='', stderr=''), [])

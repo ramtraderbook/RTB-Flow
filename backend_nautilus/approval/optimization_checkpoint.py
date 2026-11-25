@@ -242,7 +242,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 **evidence, details_json=json.dumps(details, sort_keys=True, separators=(',', ':')),
                 from_state=candidate['state'], to_state=CampaignState.CANDIDATE_REJECTED.value,
                 ts_ms=timestamp, actor=actor, reason='optimization found no profitable shortlisted point',
-                expected_approved_params_sha256=candidate['approved_params_sha256'])
+                expected_approved_params_sha256=candidate['approved_params_sha256'], expected_config_id=config_id)
             ok = True
             return {'status': 'ADVANCED', 'state': CampaignState.CANDIDATE_REJECTED.value, 'gate': GATE_ID}
         winner_bytes = files[winner['point_id']]

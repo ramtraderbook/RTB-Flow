@@ -104,9 +104,13 @@ def test_signing_failure_is_reported_in_next_signed_snapshot(tmp_path, monkeypat
     for _ in range(2):
         live._write_signed_session_snapshot(str(path), {}, logging.getLogger('test'), key)
     assert caplog.text.count('sidecar failed') == 1
+    import hashlib
+    error_path = tmp_path / 'snapshot.json.signing_error.json'
+    assert json.loads(error_path.read_text()) == {'schema': 'rtb-signing-error-v1', 'snapshot_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'error': 'sidecar failed', 'key_id': key[0]}
     monkeypatch.setattr(evidence_signing, 'sign_bytes', original)
     live._write_signed_session_snapshot(str(path), {}, logging.getLogger('test'), key)
     assert evidence_signing.verify_snapshot(path) == (True, None)
+    assert not error_path.exists()
     assert json.loads(path.read_text())['evidence_signing'] == {
         'enabled': True, 'key_id': key[0], 'last_error': 'sidecar failed'}
 

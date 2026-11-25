@@ -65,6 +65,45 @@ def test_unsigned_refused_without_database_changes(evidence):
     assert evidence[0].read_bytes() == before
 
 
+@pytest.mark.parametrize('source', ['disabled', 'last_error', 'sidecar', 'stale'])
+def test_unsigned_explanation(evidence, source):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    db, session, replay, snapshot, root = evidence
+    snapshot['evidence_signing'] = {'enabled': source != 'disabled', 'last_error': 'key unavailable' if source == 'last_error' else None}
+    path = session / 'snapshot.json'
+    path.write_text(json.dumps(snapshot))
+    if source in ('sidecar', 'stale'):
+        (session / 'snapshot.json.signing_error.json').write_text(json.dumps({'schema': 'rtb-signing-error-v1', 'snapshot_sha256': hashlib.sha256(path.read_bytes()).hexdigest() if source == 'sidecar' else 'wrong', 'error': 'sign failure', 'key_id': None}))
+    before = db.read_bytes()
+    with pytest.raises(EvidenceRejected) as exc:
+        EvidenceIngestStore(db).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
+    assert exc.value.reason == 'unsigned'
+    message = str(exc.value)
+    assert ('disabled' in message) == (source == 'disabled')
+    assert ('key unavailable' in message) == (source == 'last_error')
+    assert ('sign failure' in message) == (source == 'sidecar')
+    assert db.read_bytes() == before
+
+
+def test_stored_snapshot_ignores_unusable_legacy_but_not_signed(evidence, monkeypatch):
+    from backend_nautilus.campaign import evidence_ingest as module
+    row = ingest(evidence)
+    store = module.EvidenceIngestStore(evidence[0])
+    original = store.records
+    bad = dict(row, evidence_id='old', snapshot_copy_path='unusable', signing_key_id=None)
+    monkeypatch.setattr(store, 'records', lambda *args: [bad, *original(*args)])
+    safe = module._safe_path
+    def inspect(path, **kwargs):
+        if str(path) == 'unusable':
+            raise module.EvidenceRejected('path cannot be safely inspected')
+        return safe(path, **kwargs)
+    monkeypatch.setattr(module, '_safe_path', inspect)
+    assert store.verify_stored_snapshot('c', 'd', 'paper', row['snapshot_copy_path']) == Path(row['snapshot_copy_path']).read_bytes()
+    bad['signing_key_id'] = 'signed'
+    with pytest.raises(module.EvidenceRejected):
+        store.verify_stored_snapshot('c', 'd', 'paper', row['snapshot_copy_path'])
+
+
 @pytest.mark.parametrize('reason', ['payload_hash_mismatch', 'key_mismatch'])
 def test_bad_signature_ingest_preserves_database_bytes(evidence, monkeypatch, tmp_path, reason):
     from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
