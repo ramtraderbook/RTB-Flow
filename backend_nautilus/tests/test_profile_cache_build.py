@@ -107,7 +107,7 @@ def test_real_target_list_records_and_restores():
     timings = {}
     with profiler.patch_timings(targets, timings):
         for owner, name, _ in targets:
-            assert getattr(owner, name)() == 42
+            assert getattr(owner, name)([]) == 42
     assert len(timings) == 9
     assert all(item['calls'] == 1 and item['inclusive_ns'] >= 0 for item in timings.values())
     assert all(getattr(owner, name) is original for owner, name, original in originals)
@@ -233,6 +233,7 @@ def test_skip_replay_invalidates_report(tmp_path, monkeypatch):
     assert profiler.run_profile(args) != 0
     report = json.loads((tmp_path / 'out' / 'run' / 'skip_pass_1.json').read_text())
     assert report['skip_pass_valid'] is False
+    assert isinstance(report['process_cpu_ns'], int) and report['process_cpu_ns'] >= 0
 
 
 def test_checkout_data_junction_refused(tmp_path):
@@ -278,12 +279,106 @@ def test_report_schema_and_json(tmp_path):
     profiler.write_report(output, report)
     loaded = json.loads(output.read_text())
     assert loaded['engine_time_derived_ns'] == 50
-    assert loaded['timings']['replay_one_day']['exclusive_ns'] == 50
+    assert loaded['timings']['replay_one_day']['inclusive_ns'] == 100
     assert loaded['builder_exit_code'] == 3
     assert loaded['hashes']['code_hash'] == 'abc'
     assert loaded['source_ticks'] == 10
     assert loaded['bytes_read'] == 5 and loaded['bytes_written'] == 7
     assert 'instrumentation_limitations' in loaded
+
+
+def test_patch_timings_preserves_descriptors_and_inheritance():
+    class Base:
+        @staticmethod
+        def static(value):
+            return value
+
+        @classmethod
+        def cls(cls):
+            return cls
+
+    class Child(Base):
+        pass
+
+    timings = {}
+    with profiler.patch_timings([(Child, 'static', 'static'), (Child, 'cls', 'cls')], timings):
+        assert Child().static(3) == 3
+        assert Child.cls() is Child
+    assert 'static' not in vars(Child)
+    assert 'cls' not in vars(Child)
+    assert timings['static']['calls'] == timings['cls']['calls'] == 1
+
+
+def test_replayed_tick_report_and_scopes():
+    measurements = {}
+    class Catalog:
+        @staticmethod
+        def trade(df):
+            return df
+    with profiler.patch_timings([(Catalog, 'trade', 'trade_ticks_from_df')], measurements):
+        Catalog.trade([1, 2, 3])
+        Catalog.trade([4, 5])
+    report = profiler.make_report(measurements, 0, [], {}, 1000000000, 100, 1, 2)
+    assert report['replayed_ticks'] == 5
+    assert report['ticks_per_second'] == 5
+    assert report['bytes_read_scope'] == 'window aggTrades parquet sizes only'
+    assert report['bytes_written_scope'] == 'final cache dir footprint'
+    assert 'exclusive_ns' not in report['timings']['trade_ticks_from_df']
+
+
+def test_load_builder_restores_module_entry(tmp_path, monkeypatch):
+    import sys
+    sentinel = object()
+    monkeypatch.setitem(sys.modules, '_rtb_profiled_builder', sentinel)
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts' / 'build_cache_nautilus.py').write_text('def main(): pass\n')
+    profiler.load_builder(tmp_path)
+    assert sys.modules['_rtb_profiled_builder'] is sentinel
+
+
+def test_metadata_archive_identity_and_exact_files(tmp_path, monkeypatch):
+    import pyarrow.parquet as parquet
+    root = tmp_path / 'btcusdt' / 'aggTrades'
+    root.mkdir(parents=True)
+    (root / '2026-02-02.parquet').write_bytes(b'abc')
+    (root / '2026-02-02-copy.parquet').write_bytes(b'ignore')
+    (root / 'backup').mkdir()
+    (root / 'backup' / '2026-02-02.parquet').write_bytes(b'ignore')
+    monkeypatch.setattr(parquet, 'ParquetFile', lambda p: SimpleNamespace(metadata=SimpleNamespace(num_rows=7)))
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {})
+    args = SimpleNamespace(data_dir=tmp_path, source_root=tmp_path, date_from='2026-02-02', date_to='2026-02-02', source_commit='archive')
+    monkeypatch.setattr(profiler.subprocess, 'run', lambda *a, **k: (_ for _ in ()).throw(AssertionError('must not call git')))
+    result = profiler.collect_metadata(args, tmp_path)
+    assert result['environment']['git_head'] == 'archive'
+    assert result['source_ticks'] == 7 and result['bytes_read'] == 3
+
+
+def test_metadata_rejects_enclosing_git_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {})
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(stdout=str(tmp_path.parent))
+    monkeypatch.setattr(profiler.subprocess, 'run', run)
+    args = SimpleNamespace(data_dir=tmp_path, source_root=tmp_path, date_from='a', date_to='b', source_commit=None)
+    assert profiler.collect_metadata(args, tmp_path)['environment']['git_head'] is None
+    assert len(calls) == 1 and calls[0][-1] == '--show-toplevel'
+
+
+def test_profile_restores_path_on_success_and_failure(monkeypatch):
+    import sys
+    original = sys.path[:]
+    def fake(args):
+        sys.path.insert(0, 'temporary-root')
+        if args:
+            raise ValueError('failed')
+        return 0
+    monkeypatch.setattr(profiler, '_run_profile', fake)
+    assert profiler.run_profile(False) == 0
+    assert sys.path == original
+    with pytest.raises(ValueError):
+        profiler.run_profile(True)
+    assert sys.path == original
 
 
 def test_residual_schema():

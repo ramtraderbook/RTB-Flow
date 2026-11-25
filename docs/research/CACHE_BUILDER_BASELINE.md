@@ -79,9 +79,8 @@ with a cold chunk (warmup-before-from 0). This does not cover the production 60-
 - The window lacks OI, liquidations and net positions, so actors depending on them do less work than
   on a fully covered window.
 - Rebuild-time extrapolation to 299 days from these five heavy days is not established.
-- The scheduled 03:00 full Nautilus suite cannot see a profiled build (its guard matches the
-  `build_cache_nautilus.py` command line). It did not run during these measurements (last suite log
-  is from 2026-09-04), but a future profile run could overlap it.
+- The scheduled 03:00 full Nautilus suite did not run during these measurements (last suite log
+  is from 2026-09-04). Its guard now also recognizes the profiler command line.
 
 ## Reproduce
 
@@ -89,6 +88,8 @@ with a cold chunk (warmup-before-from 0). This does not cover the production 60-
 git archive <commit> | tar -x -C <src>; cp scripts/profile_cache_build.py <src>/scripts/
 cd <src> && <repo>/.venv-nautilus/Scripts/python.exe -B scripts/profile_cache_build.py \
   --from 2026-02-02 --to 2026-02-06 --data-dir <data> \
-  --out-dir <repo>/results/cache_builder_perf/pr0 --run-id <id> --source-root <src>
+  --out-dir <repo>/results/cache_builder_perf/pr0 --run-id <id> --source-root <src> --source-commit <commit>
 ```
+New reports include `replayed_ticks`, throughput based on those rows, `process_cpu_ns`, and explicit byte footprint scopes. Timings are inclusive; engine time remains a derived, non-exclusive residual. `--source-commit` identifies archive sources without Git metadata.
+
 Raw reports: `results/cache_builder_perf/pr0/{baseline,phase5}_20260202_06/baseline.json` (gitignored).
