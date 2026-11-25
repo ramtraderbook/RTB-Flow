@@ -92,16 +92,40 @@ DML = ("INSERT", "UPDATE", "DELETE", "REPLACE")
 
 def _writes_shared(fn):
     """True if the function executes DML on a connection that is not a dedicated `tx`."""
+    assignments = {}
+    for node in ast.walk(fn):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        for target in targets:
+            if isinstance(target, ast.Name) and node.value is not None:
+                assignments.setdefault(target.id, []).append(node.value)
+
+    def fragments(node, seen=frozenset()):
+        if isinstance(node, ast.Name) and node.id in assignments and node.id not in seen:
+            return [text for value in assignments[node.id] for text in fragments(value, seen | {node.id})]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return [left + right for left in fragments(node.left, seen) for right in fragments(node.right, seen)]
+        return [node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ast.unparse(node)]
+
     for node in ast.walk(fn):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("execute", "executemany"):
             owner = ast.unparse(node.func.value)
-            if owner == "tx" or not node.args:
+            if owner == "tx":
                 continue
-            sql = node.args[0]
-            text = sql.value if isinstance(sql, ast.Constant) and isinstance(sql.value, str) else ast.unparse(sql)
-            if any(re.search(r"\b" + k + r"\b", text.upper()) for k in DML):
+            sql = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'sql'), None)
+            if sql is not None and any(re.search(r"\b" + k + r"\b", text.upper()) for text in fragments(sql) for k in DML):
                 return True
     return False
+
+
+@pytest.mark.parametrize(('sql', 'expected'), [
+    ('WITH ids AS (SELECT 1) INSERT INTO items SELECT * FROM ids', True),
+    ('SELECT * FROM items', False),
+])
+@pytest.mark.parametrize('argument', ['query', 'sql=query'])
+def test_shared_writer_guard_resolves_local_sql(sql, expected, argument):
+    source = chr(10).join(['async def save(conn):', f'    query = {sql!r}', f'    await conn.execute({argument})'])
+    fn = ast.parse(source).body[0]
+    assert _writes_shared(fn) is expected
 
 
 def _class(path, name):

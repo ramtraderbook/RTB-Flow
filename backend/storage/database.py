@@ -270,6 +270,7 @@ class _WriteState:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
         self.warned_adoption = False
+        self.run_on_worker = None  # unguarded aiosqlite worker submit, when installed
 
 
 class _WriteUnit:
@@ -279,6 +280,8 @@ class _WriteUnit:
         self.state = state
         self.active = True
         self.aborted = False
+        self.started = False
+        self.finalized = False  # set on the worker once its commit actually ran
         self.owner_task = asyncio.current_task()
 
 
@@ -291,7 +294,85 @@ def _write_state(conn) -> _WriteState:
     if not isinstance(state, _WriteState):  # also ignores test doubles' auto-attributes
         state = _WriteState()
         setattr(conn, "_rtb_write_state", state)
+        if isinstance(conn, aiosqlite.Connection):
+            _guard_worker_operations(conn, state)
     return state
+
+
+def _guard_worker_operations(conn, state: _WriteState) -> None:
+    # Check on the worker, atomically with the queued statement. Cursor and
+    # connection calls share this hook; SQL prefix classification is not needed.
+    original = conn._execute
+    state.run_on_worker = original
+
+    async def execute(fn, *args, **kwargs):
+        unit = _WRITE_UNIT.get()
+        if unit is None or unit.state is not state or not unit.started:
+            return await original(fn, *args, **kwargs)
+
+        # Every statement of a task that inherited the unit (owner or child, while
+        # the body runs or after it) is decided here, on the worker, in FIFO order
+        # with the unit's own statements, commit and rollback. Event-loop flags can
+        # lag behind a cancelled statement that is still queued.
+        def guarded():
+            if unit.aborted:
+                raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
+            if unit.finalized:  # committed: a child that outlives it runs on its own
+                return fn(*args, **kwargs)
+            if not conn.in_transaction:
+                unit.aborted = True
+                raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                if not conn.in_transaction:
+                    unit.aborted = True
+
+        return await original(guarded)
+
+    conn._execute = execute
+
+
+async def _begin_immediate(conn) -> None:
+    # Retry only lock errors, before any part of the write body has run.
+    for delay in (0.02, 0.05, 0.10, None):
+        try:
+            await conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            if delay is None or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or conn.in_transaction:
+                raise
+            await asyncio.sleep(delay)
+
+
+async def _commit_unless_aborted(conn, state: _WriteState, unit: _WriteUnit) -> None:
+    """Commit on the worker after every queued statement, including cancelled ones.
+
+    A cancelled await does not cancel its queued statement: a rollback it causes
+    is only visible once the worker reaches the commit, so check there.
+    """
+    if state.run_on_worker is None:  # test doubles without the aiosqlite worker
+        await conn.commit()
+        unit.finalized = True
+        return
+
+    def commit():
+        if unit.aborted or not conn.in_transaction:
+            unit.aborted = True
+            raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
+        conn._conn.commit()
+        unit.finalized = True
+
+    await state.run_on_worker(commit)
+
+
+async def _rollback_unguarded(conn, state: _WriteState) -> None:
+    # _finish runs this in a task that inherits the failed unit; bypass the child guard.
+    if state.run_on_worker is None:
+        await conn.rollback()
+    else:
+        await state.run_on_worker(conn._conn.rollback)
 
 
 async def _rollback_to(conn, name: str) -> None:
@@ -329,6 +410,9 @@ async def shared_write_transaction(conn):
     """Camino único de escritura de una conexión aiosqlite (ver Database.write_transaction)."""
     state = _write_state(conn)
     unit = _WRITE_UNIT.get()
+    inherited = unit if unit is not None and unit.state is state else None
+    if inherited is not None and inherited.aborted:
+        raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
     if unit is not None and unit.state is state and unit.active:
         if unit.aborted:
             raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
@@ -341,6 +425,8 @@ async def shared_write_transaction(conn):
         except BaseException:
             if not conn.in_transaction:
                 unit.aborted = True
+            if unit.aborted:
+                raise
             try:
                 await _finish(lambda: _rollback_to(conn, name), closed_ok=True)
             except sqlite3.OperationalError as exc:
@@ -348,30 +434,40 @@ async def shared_write_transaction(conn):
                     raise
                 unit.aborted = True
             raise
+        if unit.aborted or not conn.in_transaction:
+            unit.aborted = True
+            raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
         await _finish(lambda: conn.execute(f"RELEASE {name}"))
         return
     async with state.lock:
+        # A child that outlived its unit waited for this lock: if that unit
+        # failed, it must not start a fresh one and commit on its own.
+        if inherited is not None and inherited.aborted:
+            raise RuntimeError("write unit aborted: SQLite rolled back the transaction")
         unit = _WriteUnit(state)
         token = _WRITE_UNIT.set(unit)
         try:
             try:
                 if not conn.in_transaction:
-                    await conn.execute("BEGIN IMMEDIATE")
+                    await _begin_immediate(conn)
                 elif not state.warned_adoption:
                     logger.warning("Adopting an already open shared-connection write transaction")
                     state.warned_adoption = True
+                unit.started = True
                 try:
                     yield conn
                 finally:
                     unit.active = False
                 if unit.aborted:
                     raise RuntimeError("write unit aborted: SQLite rolled back the transaction") from None
-                await _finish(conn.commit)
+                await _finish(lambda: _commit_unless_aborted(conn, state, unit))
             except BaseException:
                 unit.active = False
+                if not unit.finalized:  # cancellation after a real commit is not a failure
+                    unit.aborted = True  # children that outlive a failed unit must not autocommit
                 # FIFO on the worker: even a cancelled queued statement runs
                 # before this rollback, regardless of in_transaction now.
-                await _finish(conn.rollback, closed_ok=True)
+                await _finish(lambda: _rollback_unguarded(conn, state), closed_ok=True)
                 raise
         finally:
             unit.active = False

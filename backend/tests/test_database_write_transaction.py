@@ -67,6 +67,77 @@ def test_read_then_write_waits_for_foreign_writer(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+async def test_begin_retries_transient_reader_first_lock(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / 'reader.db'))
+    await db.connect()
+    try:
+        conn = db._conn
+        original = conn.execute
+        async with original('SELECT 1 UNION ALL SELECT 2') as reader:
+            assert tuple(await reader.fetchone()) == (1,)
+            attempts = 0
+
+            async def execute(sql, *args):
+                nonlocal attempts
+                if sql == 'BEGIN IMMEDIATE':
+                    attempts += 1
+                    if attempts == 1:
+                        await reader.close()
+                        error = sqlite3.OperationalError('database is locked')
+                        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                        raise error
+                return await original(sql, *args)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(conn, 'execute', execute)
+                async with db.write_transaction() as tx:
+                    await tx.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 42)")
+            assert attempts == 2
+        async with conn.execute('SELECT timestamp FROM metrics_history') as cur:
+            assert [tuple(row) for row in await cur.fetchall()] == [(42,)]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_begin_retries_real_wal_reader_snapshot(tmp_path, monkeypatch):
+    path = str(tmp_path / 'snapshot.db')
+    db = Database(path)
+    await db.connect()
+    try:
+        async with db.write_transaction() as tx:
+            await tx.execute('CREATE TABLE snapshot_probe (n INTEGER PRIMARY KEY)')
+            await tx.execute('INSERT INTO snapshot_probe VALUES (1), (2), (3)')
+        conn = db._conn
+        original = conn.execute
+        async with original('SELECT n FROM snapshot_probe ORDER BY n') as reader:
+            assert (await reader.fetchone())[0] == 1
+            async with aiosqlite.connect(path) as other:
+                await other.execute('INSERT INTO snapshot_probe VALUES (4)')
+                await other.commit()
+            errors = []
+
+            async def execute(sql, *args):
+                try:
+                    return await original(sql, *args)
+                except sqlite3.OperationalError as exc:
+                    if sql == 'BEGIN IMMEDIATE':
+                        errors.append(exc.sqlite_errorcode)
+                        await reader.fetchall()
+                    raise
+
+            with monkeypatch.context() as patch:
+                patch.setattr(conn, 'execute', execute)
+                async with db.write_transaction() as tx:
+                    await tx.execute('INSERT INTO snapshot_probe VALUES (5)')
+            assert errors == [sqlite3.SQLITE_BUSY_SNAPSHOT]
+        async with original('SELECT n FROM snapshot_probe ORDER BY n') as rows:
+            assert [row[0] for row in await rows.fetchall()] == [1, 2, 3, 4, 5]
+    finally:
+        await db.close()
+
+
 def test_write_transaction_rolls_back_failed_unit_and_allows_next_writer(tmp_path):
     async def scenario():
         path = str(tmp_path / 'writes.db')

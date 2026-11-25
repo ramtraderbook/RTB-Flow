@@ -114,6 +114,223 @@ async def test_aborted_unit_rejects_later_nested_entry(env):
 
 
 @pytest.mark.asyncio
+async def test_swallowed_abort_cannot_autocommit_cte(env):
+    path, db, _storage = env
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            async with db.write_transaction():
+                with pytest.raises(sqlite3.IntegrityError):
+                    await conn.execute("INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)")
+                await conn.execute("WITH n AS (SELECT 3) INSERT INTO metrics_history (timeframe, timestamp) SELECT '5m', * FROM n")
+    assert await _count(path) == 0
+    async with db.write_transaction():
+        await db.insert_metrics("5m", _metric(4))
+    assert await _count(path, 4) == 1
+
+
+@pytest.mark.asyncio
+async def test_child_task_cannot_write_after_abort(env):
+    path, db, _storage = env
+
+    async def child(conn):
+        await conn.execute("WITH n AS (SELECT 3) INSERT INTO metrics_history (timeframe, timestamp) SELECT '5m', * FROM n")
+
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            with pytest.raises(sqlite3.IntegrityError):
+                await conn.execute("INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)")
+            with pytest.raises(RuntimeError, match="write unit aborted"):
+                await asyncio.gather(child(conn))
+    assert await _count(path) == 0
+    assert db._conn.in_transaction is False
+
+
+@pytest.mark.asyncio
+async def test_child_task_outliving_an_aborted_unit_cannot_write(env):
+    path, db, _storage = env
+    go = asyncio.Event()
+
+    async def late_child(conn):
+        await go.wait()
+        await conn.execute("WITH n AS (SELECT 7) INSERT INTO metrics_history (timeframe, timestamp) SELECT '5m', * FROM n")
+
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            late = asyncio.create_task(late_child(conn))
+            with pytest.raises(sqlite3.IntegrityError):
+                await conn.execute("INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)")
+    go.set()
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        await late
+    assert await _count(path) == 0
+
+
+@pytest.mark.asyncio
+async def test_child_released_while_abort_is_still_queued_cannot_write(env):
+    import threading
+    path, db, _storage = env
+    release = threading.Event()
+    gate = asyncio.Event()
+    await db._conn.create_function("block_worker", 0, lambda: int(release.wait(5)))
+    asyncio.get_running_loop().call_later(0.3, release.set)
+
+    async def child(conn):
+        await gate.wait()
+        await conn.execute("WITH n AS (SELECT 7) INSERT INTO metrics_history (timeframe, timestamp) SELECT '5m', * FROM n")
+
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            blocker = asyncio.ensure_future(conn.execute("SELECT block_worker()"))
+            await asyncio.sleep(0.05)
+            late = asyncio.create_task(child(conn))
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(conn.execute(
+                    "INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)"), timeout=0.05)
+            gate.set()
+    await blocker
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        await late
+    assert await _count(path) == 0
+
+
+@pytest.mark.asyncio
+async def test_child_outliving_a_failed_unit_cannot_write(env):
+    path, db, _storage = env
+    go = asyncio.Event()
+
+    async def late_child(conn):
+        await go.wait()
+        await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 8)")
+
+    with pytest.raises(ValueError, match="body failed"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 1)")
+            late = asyncio.create_task(late_child(conn))
+            raise ValueError("body failed")
+    go.set()
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        await late
+    assert await _count(path) == 0
+
+
+@pytest.mark.asyncio
+async def test_late_child_cannot_open_new_unit_after_sqlite_abort(env):
+    path, db, _ = env
+    go = asyncio.Event()
+
+    async def child():
+        await go.wait()
+        await db.insert_metrics("5m", _metric(8))
+
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            late = asyncio.create_task(child())
+            with pytest.raises(sqlite3.IntegrityError):
+                await conn.execute("INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)")
+    go.set()
+    (result,) = await asyncio.gather(late, return_exceptions=True)
+    assert await _count(path) == 0
+    assert isinstance(result, RuntimeError) and "write unit aborted" in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup", [
+    "INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 8)",
+    "WITH n AS (SELECT 8) INSERT INTO metrics_history (timeframe, timestamp) SELECT '5m', * FROM n",
+], ids=["implicit-transaction", "cte-autocommit"])
+async def test_children_released_at_exit_cannot_hide_or_escape_rollback(env, followup):
+    path, db, _ = env
+    go = asyncio.Event()
+
+    async def submit(conn, sql, ready):
+        ready.set()
+        await go.wait()
+        await conn.execute(sql)
+
+    error = None
+    try:
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            abort_ready, write_ready = asyncio.Event(), asyncio.Event()
+            aborter = asyncio.create_task(submit(
+                conn, "INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)", abort_ready))
+            await abort_ready.wait()
+            writer = asyncio.create_task(submit(conn, followup, write_ready))
+            await write_ready.wait()
+            go.set()
+    except RuntimeError as exc:
+        error = exc
+    await asyncio.gather(aborter, writer, return_exceptions=True)
+    if error is None:
+        assert await _count(path, 1) == 1
+    else:
+        assert "write unit aborted" in str(error)
+        assert await _count(path) == 0
+
+
+@pytest.mark.asyncio
+async def test_late_child_can_write_when_commit_won_cancellation(env, monkeypatch):
+    from backend.storage import database
+
+    path, db, _ = env
+    committed, finish, go = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = database._commit_unless_aborted
+
+    async def pause_after_commit(*args):
+        await original(*args)
+        committed.set()
+        await finish.wait()
+
+    async def late_writer():
+        await go.wait()
+        await db.insert_metrics("5m", _metric(8))
+
+    monkeypatch.setattr(database, "_commit_unless_aborted", pause_after_commit)
+    children = []
+
+    async def owner():
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 1)")
+            children.append(asyncio.create_task(late_writer()))
+
+    task = asyncio.create_task(owner())
+    await asyncio.wait_for(committed.wait(), timeout=5)
+    task.cancel()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await _count(path, 1) == 1
+    go.set()
+    await asyncio.wait_for(children[0], timeout=5)
+    assert await _count(path, 8) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_abort_cannot_report_success(env):
+    import threading
+    path, db, _storage = env
+    release = threading.Event()
+    await db._conn.create_function("block_worker", 0, lambda: int(release.wait(5)))
+    asyncio.get_running_loop().call_later(0.3, release.set)
+    with pytest.raises(RuntimeError, match="write unit aborted"):
+        async with db.write_transaction() as conn:
+            await conn.execute("INSERT INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 1)")
+            blocker = asyncio.ensure_future(conn.execute("SELECT block_worker()"))
+            await asyncio.sleep(0.05)  # the blocker occupies the worker first
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(conn.execute(
+                    "INSERT OR ROLLBACK INTO metrics_history (id, timeframe, timestamp) VALUES (1, '5m', 2)"), timeout=0.05)
+    await blocker
+    assert await _count(path) == 0
+    assert db._conn.in_transaction is False
+
+
+@pytest.mark.asyncio
 async def test_child_write_is_rejected_without_affecting_parent(env):
     path, db, _storage = env
     async with db.write_transaction():
