@@ -258,15 +258,18 @@ def run_profile(args):
     metadata = collect_metadata(args, cache)
     targets = collect_targets(builder)
     measurements = {}
-    start = perf_counter_ns()
     if args.skip_pass:
+        # The copy keeps the marked cache untouched; it is setup, not part of the measured builder call.
         with tempfile.TemporaryDirectory(prefix='rtb_pr0_skip_') as copy_dir:
             copy = Path(copy_dir)
             shutil.copytree(cache, copy, dirs_exist_ok=True)
+            start = perf_counter_ns()
             code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, copy, targets=targets, measurements=measurements)
+            elapsed = perf_counter_ns() - start
     else:
+        start = perf_counter_ns()
         code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, cache, targets=targets, measurements=measurements)
-    elapsed = perf_counter_ns() - start
+        elapsed = perf_counter_ns() - start
     argv = ['build_cache_nautilus.py', '--from', args.date_from, '--to', args.date_to, '--data-dir', str(args.data_dir), '--cache-dir', str(cache), '--workers', '1']
     report = make_report(measurements, code, argv, metadata['hashes'], elapsed, metadata['source_ticks'], metadata['bytes_read'], metadata['bytes_written'])
     report['environment'] = metadata['environment']
