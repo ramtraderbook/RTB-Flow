@@ -2,6 +2,7 @@
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -57,7 +58,20 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
     result['size'] = path.stat().st_size
     if feed == 'funding_rate':
         import pyarrow as pa
-        rows = json.loads(path.read_text(encoding='utf-8'))['rows']
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(payload, dict) or not isinstance(payload.get('rows'), list):
+                raise ValueError('invalid funding payload')
+        except (ValueError, OSError):
+            payload = {'rows': []}
+        raw_rows = payload['rows']
+        malformed = any(not isinstance(r, (list, tuple)) or len(r) != 2 or type(r[0]) is not int or type(r[1]) not in (int, float) or not math.isfinite(r[1]) for r in raw_rows)
+        rows = [r for r in raw_rows if isinstance(r, (list, tuple)) and len(r) == 2 and type(r[0]) is int and type(r[1]) in (int, float) and math.isfinite(r[1])]
+        if malformed:
+            result['limitations'].append('funding_malformed_rows')
+        symbol_bad = not isinstance(payload.get('symbol'), str) or payload['symbol'].lower() != symbol.lower()
+        if symbol_bad:
+            result['limitations'].append('symbol_mismatch')
         table = pa.table({'timestamp': [r[0] for r in rows], 'funding_rate': [r[1] for r in rows]})
     else:
         table = pq.read_table(path)
@@ -99,7 +113,11 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
             first, last = (dt.date.fromisoformat(d) for d in requested_range)
             start_ms = int(dt.datetime.combine(first, dt.time(), dt.timezone.utc).timestamp() * 1000)
             end_ms = int(dt.datetime.combine(last + dt.timedelta(days=1), dt.time(), dt.timezone.utc).timestamp() * 1000)
-            range_bad = last < first or not valid or min(valid) > start_ms or max(valid) < end_ms
+            slots = list(range(start_ms, end_ms, 28800000))
+            selected = [r for r in rows if isinstance(r[0], int) and start_ms <= r[0] < end_ms]
+            range_bad = (last < first or [r[0] for r in selected] != slots or any(not isinstance(r[1], (int, float)) or isinstance(r[1], bool) or not math.isfinite(r[1]) for r in selected) or values != sorted(values) or len(values) != len(set(values)) or symbol_bad or malformed)
+            if range_bad:
+                result['limitations'].append('funding_cadence_incomplete')
     cadence_bad = False
     if expected is not None:
         step = 86400000 // expected
@@ -114,7 +132,7 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
     closed = closed_day is not None and dt.datetime.fromisoformat(closed_day).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1) < now
     if not closed:
         result['completeness'] = 'partial'
-    elif expected_empty and table.num_rows == 0 and not schema_unusable:
+    elif expected_empty and feed in ('aggTrades', 'liquidations') and table.num_rows == 0 and not schema_unusable:
         result['completeness'] = 'expected_empty'
     elif incomplete:
         result['completeness'] = 'partial'
@@ -181,6 +199,11 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
         if entry.get('manifest_schema') != 'rtb-source-manifest/v1':
             incomplete.append('invalid manifest schema')
             continue
+        if 'entries' in manifest:
+            canonical = f"{entry['symbol'].lower()}/{entry['feed']}/" + ('funding_rates.json' if entry['feed'] == 'funding_rate' else f"{entry['utc_day']}.parquet")
+            if entry['path'] != canonical:
+                incomplete.append(entry['path'] + ': inventory integrity mismatch: noncanonical path')
+                continue
         path = data_root / entry['path']
         if not path.resolve().is_relative_to(data_root):
             incomplete.append(entry['path'] + ': path escapes data root')
@@ -203,12 +226,12 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
                 continue
             fields = ('size', 'row_count', 'min_event_ts', 'max_event_ts', 'timestamp_unit', 'timestamp_unit_suspect', 'rows_outside_utc_day', 'schema_fingerprint', 'id_first', 'id_last', 'completeness')
             mismatches = [field for field in fields if field not in entry or entry[field] != rebuilt[field]]
-            for flag in ('schema_unusable', 'cadence_slots_incomplete', 'event timestamps unavailable'):
+            for flag in ('schema_unusable', 'cadence_slots_incomplete', 'event timestamps unavailable', 'symbol_mismatch', 'funding_cadence_incomplete', 'funding_malformed_rows'):
                 if (flag in entry.get('limitations', [])) != (flag in rebuilt['limitations']):
                     mismatches.append(flag)
             if mismatches:
                 changed.append(entry['path'] + ': changed fields: ' + ', '.join(mismatches))
-            elif entry['completeness'] == 'closed_utc_day_unverified_coverage' and profile == 'cache_build':
+            elif entry['feed'] in ('aggTrades', 'liquidations') and entry['completeness'] in ('closed_utc_day_unverified_coverage', 'expected_empty') and profile == 'cache_build':
                 unverified_coverage = True
             elif entry['completeness'] not in ('closed_utc_day_verified', 'expected_empty'):
                 incomplete.append(entry['path'] + ': incomplete')
