@@ -96,11 +96,17 @@ def test_full_hash_normalizes_all_inputs_and_invalidates_mutations(tmp_path):
         path.write_bytes(path.read_bytes().replace(b"\r", b""))
     for path in crlf.rglob("*.py"):
         path.write_bytes(path.read_bytes().replace(b"\r", b"").replace(b"\n", b"\r\n"))
-    assert cache._compute_hash_for_backend_nautilus(lf) == PIN
-    assert cache._compute_hash_for_backend_nautilus(crlf) == PIN
+    # The identity is EOL-neutral for whatever tree is checked out; it equals PIN
+    # only while the hashed surface is the pinned tree, so compare against the
+    # live tree instead of the constant (a legitimate hashed-surface change must
+    # not break this test).
+    live = cache._compute_hash_for_backend_nautilus(root)
+    assert cache._compute_hash_for_backend_nautilus(lf) == live
+    assert cache._compute_hash_for_backend_nautilus(crlf) == live
     path = crlf / cache._HASHED_SPECIFIC_FILES[0]
     path.write_bytes(path.read_bytes() + b"\n# changed\n")
     mutated = cache._compute_hash_for_backend_nautilus(crlf)
+    assert mutated != live
     assert mutated != PIN
     assert cache.accepted_code_hashes(mutated) == {mutated}
 
@@ -150,8 +156,13 @@ def test_canonical_filename_with_legacy_payload_is_stale(tmp_path):
 
 
 def test_legacy_coverage_and_facade_rewrite(tmp_path, monkeypatch):
+    from backend_nautilus.backtest import nautilus_cache
     from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage
+    # Simulate the pinned tree on both hash entry points (the facade resolves
+    # its own code hash), so the alias path is tested independently of the
+    # checked-out hashed surface.
     monkeypatch.setattr(cache, "_compute_hash_for_backend_nautilus", lambda *args: PIN)
+    monkeypatch.setattr(nautilus_cache, "_code_hash", lambda: PIN)
     context = cache.resolve_nautilus_cache_context()
     key = cache.CacheKey.from_context(context, date="2026-01-01")
     storage = cache.CacheStorage(tmp_path)
@@ -164,6 +175,7 @@ def test_legacy_coverage_and_facade_rewrite(tmp_path, monkeypatch):
         facade.save(loaded)
     assert not (tmp_path / key.file_name()).exists()
     monkeypatch.setattr(cache, "_compute_hash_for_backend_nautilus", lambda *args: "changed")
+    monkeypatch.setattr(nautilus_cache, "_code_hash", lambda: "changed")
     assert cache.check_nautilus_cache_coverage(key.date, key.date, cache_dir=tmp_path).uncovered_dates == [key.date]
 
 
