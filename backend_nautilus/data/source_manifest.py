@@ -2,11 +2,22 @@
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+REQUIRED_COLUMNS = {
+    'aggTrades': {'agg_trade_id': 'int', 'price': 'number', 'quantity': 'number', 'timestamp': 'int', 'is_buyer_maker': 'bool'},
+    'oi_history': {'timestamp': 'int', 'sum_open_interest': 'number'},
+    'net_positions': {'timestamp': 'int', 'longAccount': 'number', 'shortAccount': 'number'},
+    'liquidations': {'timestamp': 'int', 'price': 'number', 'quantity': 'number', 'side': 'string'},
+    'klines_1m': {'open_time': 'int', **{k: 'number' for k in ('open', 'high', 'low', 'close', 'volume')}},
+    'funding_rate': {'timestamp': 'int', 'funding_rate': 'number'},
+}
 
 
 def _hash(path):
@@ -21,9 +32,10 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
 
 
-def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_empty=False):
+def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_empty=False, now=None):
     path, root = Path(path), Path(data_root)
-    relative = path.resolve().relative_to(root.resolve()).as_posix()
+    relative = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root))).as_posix()
+    path.resolve().relative_to(root.resolve())
     result = dict(manifest_schema='rtb-source-manifest/v1', path=relative, feed=feed, symbol=symbol, utc_day=utc_day, source_file_sha256=None, size=None, row_count=None, min_event_ts=None, max_event_ts=None, timestamp_unit='ms', timestamp_unit_suspect=False, rows_outside_utc_day=False, schema_fingerprint=None, id_first=None, id_last=None, completeness='missing', ingestion_producer_revision=None, limitations=[])
     result['inspected_by_revision'] = None
     result['limitations'].append('ingestion_producer_revision unavailable from source')
@@ -44,9 +56,19 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
     else:
         table = pq.read_table(path)
     result['row_count'] = table.num_rows
+    import pyarrow as pa
+    def usable(name, kind):
+        if name not in table.column_names:
+            return False
+        typ = table.schema.field(name).type
+        return {'int': pa.types.is_integer, 'number': lambda t: pa.types.is_integer(t) or pa.types.is_floating(t), 'bool': pa.types.is_boolean, 'string': lambda t: pa.types.is_string(t) or pa.types.is_large_string(t)}[kind](typ)
+    required = REQUIRED_COLUMNS.get(feed)
+    schema_unusable = required is None or any(not usable(name, kind) for name, kind in required.items())
+    if schema_unusable:
+        result['limitations'].append('schema_unusable')
     result['schema_fingerprint'] = hashlib.sha256(_canonical([f'{f.name}:{f.type}' for f in table.schema])).hexdigest()
     column = 'open_time' if feed == 'klines_1m' else 'timestamp'
-    values = table[column].to_pylist()
+    values = table[column].to_pylist() if usable(column, 'int') else []
     valid = [v for v in values if v is not None]
     if valid:
         result['min_event_ts'], result['max_event_ts'] = min(valid), max(valid)
@@ -56,7 +78,7 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
             result['rows_outside_utc_day'] = min(valid) < start or max(valid) >= start + 86400000
     else:
         result['limitations'].append('event timestamps unavailable')
-    if feed == 'aggTrades' and table.num_rows:
+    if feed == 'aggTrades' and table.num_rows and usable('agg_trade_id', 'int'):
         ids = table['agg_trade_id'].to_pylist()
         result['id_first'], result['id_last'] = ids[0], ids[-1]
     else:
@@ -64,19 +86,39 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
     expected = {'klines_1m': 1440, 'oi_history': 288, 'net_positions': 288}.get(feed)
     if feed == 'funding_rate':
         result['limitations'].append('expected funding range not supplied')
-    incomplete = feed == 'funding_rate' or not valid or len(valid) != len(values) or result['timestamp_unit_suspect'] or result['rows_outside_utc_day'] or (expected is not None and table.num_rows < expected)
-    result['completeness'] = 'expected_empty' if expected_empty and table.num_rows == 0 and utc_day is not None else 'partial' if incomplete else 'closed_utc_day_verified'
+    cadence_bad = False
+    if expected is not None:
+        step = 86400000 // expected
+        cadence_bad = utc_day is None or len(valid) != expected or len(set(valid)) != expected or any((v - start) % step != 0 for v in valid)
+        if cadence_bad:
+            result['limitations'].append('cadence_slots_incomplete')
+    incomplete = schema_unusable or feed == 'funding_rate' or not valid or len(valid) != len(values) or result['timestamp_unit_suspect'] or result['rows_outside_utc_day'] or cadence_bad
+    now = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError('now must be timezone-aware')
+    closed = utc_day is not None and dt.datetime.fromisoformat(utc_day).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1) < now
+    if not closed:
+        result['completeness'] = 'partial'
+    elif expected_empty and table.num_rows == 0 and not schema_unusable:
+        result['completeness'] = 'expected_empty'
+    elif incomplete:
+        result['completeness'] = 'partial'
+    elif feed in ('aggTrades', 'liquidations'):
+        result['completeness'] = 'closed_utc_day_unverified_coverage'
+    else:
+        result['completeness'] = 'closed_utc_day_verified'
     result['self_hash'] = hashlib.sha256(_canonical(result)).hexdigest()
     return result
 
 
-def build_dataset_manifest(entries):
+def build_dataset_manifest(entries, inventory=None):
     entries = sorted(entries, key=lambda x: _canonical(x))
     hashes = sorted(hashlib.sha256(_canonical(entry)).hexdigest() for entry in entries)
-    return {'entries': entries, 'source_manifest_hash': hashes, 'root': hashlib.sha256(_canonical(hashes)).hexdigest()}
+    binding = {'source_manifest_hash': hashes, 'inventory': inventory}
+    return {'entries': entries, **binding, 'root': hashlib.sha256(_canonical(binding)).hexdigest()}
 
 
-def verify_manifest(manifest, data_root):
+def verify_manifest(manifest, data_root, *, now=None):
     if not isinstance(manifest, dict):
         return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['invalid manifest structure']}
     entries = manifest.get('entries', [manifest])
@@ -98,9 +140,18 @@ def verify_manifest(manifest, data_root):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['manifest integrity mismatch']}
     changed, incomplete = [], []
     if 'entries' in manifest:
-        expected = build_dataset_manifest(entries)
+        inventory = manifest.get('inventory')
+        expected = build_dataset_manifest(entries, inventory)
         if manifest.get('source_manifest_hash') != expected['source_manifest_hash'] or manifest.get('root') != expected['root']:
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['manifest integrity mismatch']}
+        if not isinstance(inventory, dict) or not isinstance(inventory.get('symbol'), str) or not inventory['symbol'] or not isinstance(inventory.get('feeds'), list) or not inventory['feeds'] or not isinstance(inventory.get('days'), list) or not inventory['days'] or any(not isinstance(f, str) or not f for f in inventory['feeds']) or any(d is not None and not isinstance(d, str) for d in inventory['days']):
+            return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['invalid or missing inventory']}
+        keys = [(e['symbol'], e['feed'], e['utc_day']) for e in entries]
+        if len(set(keys)) != len(keys):
+            return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['duplicate inventory entry']}
+        wanted = {(inventory['symbol'], f, d) for f in inventory['feeds'] for d in inventory['days']}
+        if set(keys) != wanted:
+            return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['inventory missing or unexpected entries']}
     for entry in entries:
         if entry.get('manifest_schema') != 'rtb-source-manifest/v1':
             incomplete.append('invalid manifest schema')
@@ -113,8 +164,21 @@ def verify_manifest(manifest, data_root):
             incomplete.append(entry['path'] + ': missing')
         elif _hash(path) != entry['source_file_sha256']:
             changed.append(entry['path'] + ': bytes changed')
-        elif entry['completeness'] not in ('closed_utc_day_verified', 'expected_empty'):
-            incomplete.append(entry['path'] + ': incomplete')
+        else:
+            try:
+                rebuilt = build_source_manifest(path, feed=entry['feed'], symbol=entry['symbol'], utc_day=entry['utc_day'], data_root=data_root, expected_empty=entry['completeness'] == 'expected_empty', now=now)
+            except (ValueError, TypeError, KeyError, OSError, pa.ArrowException) as exc:
+                incomplete.append(entry['path'] + ': cannot inspect source: ' + str(exc))
+                continue
+            fields = ('size', 'row_count', 'min_event_ts', 'max_event_ts', 'timestamp_unit', 'timestamp_unit_suspect', 'rows_outside_utc_day', 'schema_fingerprint', 'id_first', 'id_last', 'completeness')
+            mismatches = [field for field in fields if field not in entry or entry[field] != rebuilt[field]]
+            for flag in ('schema_unusable', 'cadence_slots_incomplete', 'event timestamps unavailable'):
+                if (flag in entry.get('limitations', [])) != (flag in rebuilt['limitations']):
+                    mismatches.append(flag)
+            if mismatches:
+                changed.append(entry['path'] + ': changed fields: ' + ', '.join(mismatches))
+            elif entry['completeness'] not in ('closed_utc_day_verified', 'expected_empty'):
+                incomplete.append(entry['path'] + ': incomplete')
     return {'status': 'SOURCE_CHANGED' if changed else 'SOURCE_INCOMPLETE' if incomplete else 'CERTIFIED_SOURCE', 'reasons': changed + incomplete}
 
 

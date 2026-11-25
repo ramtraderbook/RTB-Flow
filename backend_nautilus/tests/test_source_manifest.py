@@ -7,6 +7,45 @@ import pyarrow.parquet as pq
 from backend_nautilus.data.source_manifest import build_source_manifest, build_dataset_manifest, verify_manifest, classify_legacy_cache_artifact
 
 
+@pytest.mark.parametrize('field,value', [('completeness', 'closed_utc_day_verified'), ('row_count', 42), ('completeness', 'expected_empty')])
+def test_self_rehashed_content_forgery_is_changed(tmp_path, field, value):
+    p = tmp_path / 'source.parquet'
+    pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1]}), p)
+    m = build_source_manifest(p, feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    m[field] = value
+    m['self_hash'] = hashlib.sha256(json.dumps({k: v for k, v in m.items() if k != 'self_hash'}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    result = verify_manifest(m, tmp_path)
+    assert result['status'] == 'SOURCE_CHANGED'
+    assert any(field in reason for reason in result['reasons'])
+
+
+def test_dataset_inventory_rejects_missing_and_duplicate(tmp_path):
+    p = tmp_path / 'source.parquet'
+    pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1]}), p)
+    m = build_source_manifest(p, feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    inventory = {'symbol': 'BTCUSDT', 'feeds': ['aggTrades'], 'days': ['2026-02-02', '2026-02-03']}
+    assert verify_manifest(build_dataset_manifest([m], inventory), tmp_path)['status'] == 'SOURCE_INCOMPLETE'
+    inventory['days'] = ['2026-02-02']
+    result = verify_manifest(build_dataset_manifest([m, m], inventory), tmp_path)
+    assert result['status'] == 'SOURCE_INCOMPLETE'
+    assert any('duplicate' in r for r in result['reasons'])
+
+
+def test_logical_symlink_repoint_is_changed(tmp_path):
+    first, second, link = (tmp_path / name for name in ('first.parquet', 'second.parquet', 'logical.parquet'))
+    for p, value in ((first, 1), (second, 2)):
+        pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [value]}), p)
+    try:
+        link.symlink_to(first)
+    except OSError:
+        pytest.skip('symlink creation unavailable')
+    m = build_source_manifest(link, feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    assert m['path'] == 'logical.parquet'
+    link.unlink()
+    link.symlink_to(second)
+    assert verify_manifest(m, tmp_path)['status'] == 'SOURCE_CHANGED'
+
+
 def test_changed_bytes_same_metadata(tmp_path):
     p = tmp_path / 'aggTrades' / '2026-02-02.parquet'
     p.parent.mkdir()
@@ -50,7 +89,7 @@ def test_aux_changed_and_missing_and_short(tmp_path):
     b = build_source_manifest(aux, feed='oi_history', symbol='BTCUSDT', utc_day=day, data_root=tmp_path)
     assert b['completeness'] == 'partial'
     pq.write_table(pa.table({'timestamp': [1770000000000], 'value': [2]}), aux)
-    result = verify_manifest(build_dataset_manifest([a, b]), tmp_path)
+    result = verify_manifest(build_dataset_manifest([a, b], {'symbol': 'BTCUSDT', 'feeds': ['aggTrades', 'oi_history'], 'days': [day]}), tmp_path)
     assert result['status'] == 'SOURCE_CHANGED'
     assert any('oi.parquet' in reason for reason in result['reasons'])
     missing = build_source_manifest(tmp_path / 'missing', feed='oi_history', symbol='BTCUSDT', utc_day=day, data_root=tmp_path)
@@ -61,11 +100,62 @@ def test_aux_changed_and_missing_and_short(tmp_path):
 
 def test_explicit_expected_empty(tmp_path):
     p = tmp_path / 'empty.parquet'
-    pq.write_table(pa.table({'timestamp': pa.array([], type=pa.int64())}), p)
+    pq.write_table(pa.table({'timestamp': pa.array([], type=pa.int64()), 'price': pa.array([], type=pa.float64()), 'quantity': pa.array([], type=pa.float64()), 'side': pa.array([], type=pa.string())}), p)
     m = build_source_manifest(p, feed='liquidations', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path, expected_empty=True)
     assert m['completeness'] == 'expected_empty'
     assert verify_manifest(m, tmp_path)['status'] == 'CERTIFIED_SOURCE'
     assert build_source_manifest(p, feed='liquidations', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)['completeness'] == 'partial'
+
+
+@pytest.mark.parametrize('feed', ['aggTrades', 'oi_history', 'net_positions', 'liquidations', 'klines_1m'])
+def test_missing_time_schema_is_partial(tmp_path, feed):
+    p = tmp_path / 'bad.parquet'
+    pq.write_table(pa.table({'other': [1]}), p)
+    m = build_source_manifest(p, feed=feed, symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    assert m['completeness'] == 'partial'
+    assert 'schema_unusable' in m['limitations']
+
+
+def test_kline_timestamp_only_schema_is_unusable(tmp_path):
+    p = tmp_path / 'klines.parquet'
+    start = 1769990400000  # 2026-02-02 UTC
+    pq.write_table(pa.table({'open_time': [start + i * 60000 for i in range(1440)]}), p)
+    m = build_source_manifest(p, feed='klines_1m', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    assert m['completeness'] == 'partial'
+    assert 'schema_unusable' in m['limitations']
+
+
+def test_duplicate_cadence_slots_are_partial(tmp_path):
+    p = tmp_path / 'klines.parquet'
+    pq.write_table(pa.table({'open_time': [1770000000000] * 1440}), p)
+    m = build_source_manifest(p, feed='klines_1m', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    assert m['completeness'] == 'partial'
+    assert 'cadence_slots_incomplete' in m['limitations']
+
+
+def test_event_feed_never_certifies_coverage(tmp_path):
+    import datetime as dt
+    p = tmp_path / 'event.parquet'
+    pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1], 'price': [1.0], 'quantity': [1.0], 'is_buyer_maker': [True]}), p)
+    kwargs = dict(feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    past = build_source_manifest(p, **kwargs, now=dt.datetime(2026, 2, 4, tzinfo=dt.timezone.utc))
+    assert past['completeness'] == 'closed_utc_day_unverified_coverage'
+    current = build_source_manifest(p, **kwargs, now=dt.datetime(2026, 2, 2, 12, tzinfo=dt.timezone.utc))
+    assert current['completeness'] == 'partial'
+
+
+def test_cli_refuses_hardlinked_output(tmp_path):
+    from scripts.source_manifest_cli import main
+    data = tmp_path / 'data'
+    p = data / 'btcusdt' / 'aggTrades' / '2026-02-02.parquet'
+    p.parent.mkdir(parents=True)
+    pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1]}), p)
+    original = p.read_bytes()
+    out = tmp_path / 'linked.json'
+    os.link(p, out)
+    args = ['inspect', '--data-dir', str(data), '--symbol', 'BTCUSDT', '--feed', 'aggTrades', '--from', '2026-02-02', '--to', '2026-02-02', '--out', str(out)]
+    assert main(args) == 2
+    assert p.read_bytes() == original
 
 
 def test_cli(tmp_path):
@@ -77,8 +167,8 @@ def test_cli(tmp_path):
     out = tmp_path / 'manifest.json'
     args = ['inspect', '--data-dir', str(data), '--symbol', 'BTCUSDT', '--feed', 'aggTrades', '--from', '2026-02-02', '--to', '2026-02-02', '--out']
     assert main(args + [str(data / 'bad.json')]) == 2
-    assert main(args + [str(out)]) == 0
-    assert main(['verify', '--manifest', str(out), '--data-dir', str(data)]) == 0
+    assert main(args + [str(out)]) == 1
+    assert main(['verify', '--manifest', str(out), '--data-dir', str(data)]) == 1
     pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [2]}), p)
     assert main(['verify', '--manifest', str(out), '--data-dir', str(data)]) == 1
     assert main(['verify']) == 2
