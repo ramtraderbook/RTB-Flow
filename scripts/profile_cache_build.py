@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shutil
 from datetime import datetime, timezone
 import subprocess
 import importlib.metadata
@@ -199,14 +200,27 @@ def pin_source_root(source_root):
     return root
 
 
+def reject_cache_report_path(path):
+    path = Path(path).resolve()
+    for parent in (path, *path.parents):
+        if parent.is_dir() and ((parent / '.rtb_profile_cache.json').exists()
+                                or (parent / '_checkpoints').exists()
+                                or next(parent.glob('*.pkl.gz'), None) is not None):
+            raise ValueError('report directory must not be inside a cache')
+
+
 def run_profile(args):
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+', args.run_id) or args.run_id in ('.', '..'):
+    if (not re.fullmatch(r'[A-Za-z0-9_.-]+', args.run_id)
+            or args.run_id.endswith(('.', ' '))
+            or re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', args.run_id, re.I)):
         raise ValueError('invalid run id')
     if not args.skip_pass and args.cache_dir:
         raise ValueError('build cache must be created by profiler')
     out = Path(args.out_dir).resolve()
     if within(out, args.data_dir) or within(out, Path(args.source_root) / 'data'):
         raise ValueError('report directory must not be inside data')
+    reject_cache_report_path(out)
+    reject_cache_report_path(out / args.run_id)
     cache = Path(args.cache_dir).resolve() if args.cache_dir else Path(tempfile.mkdtemp(prefix='rtb_pr0_')).resolve()
     validate_cache_dir(cache, args.data_dir, args.source_root, args.skip_pass)
     if within(out, cache) or not within(out / args.run_id, out):
@@ -245,7 +259,13 @@ def run_profile(args):
     targets = collect_targets(builder)
     measurements = {}
     start = perf_counter_ns()
-    code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, cache, targets=targets, measurements=measurements)
+    if args.skip_pass:
+        with tempfile.TemporaryDirectory(prefix='rtb_pr0_skip_') as copy_dir:
+            copy = Path(copy_dir)
+            shutil.copytree(cache, copy, dirs_exist_ok=True)
+            code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, copy, targets=targets, measurements=measurements)
+    else:
+        code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, cache, targets=targets, measurements=measurements)
     elapsed = perf_counter_ns() - start
     argv = ['build_cache_nautilus.py', '--from', args.date_from, '--to', args.date_to, '--data-dir', str(args.data_dir), '--cache-dir', str(cache), '--workers', '1']
     report = make_report(measurements, code, argv, metadata['hashes'], elapsed, metadata['source_ticks'], metadata['bytes_read'], metadata['bytes_written'])
@@ -259,6 +279,7 @@ def run_profile(args):
         report['skip_pass_valid'] = measurements.get('replay_one_day', {}).get('calls', 0) == 0
         if not report['skip_pass_valid']:
             code = code or 1
+    reject_cache_report_path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     if not within(path, out) or within(path, cache) or within(path, args.data_dir) or within(path, Path(args.source_root) / 'data'):
         raise ValueError('unsafe report path')
