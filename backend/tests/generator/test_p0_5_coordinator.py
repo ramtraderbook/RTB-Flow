@@ -114,6 +114,101 @@ async def test_missing_ledger_advances_each_rank_under_recovery_guard(prepared_s
     assert len(await storage.get_validation_attempts('milestone_run')) == 2
 
 
+def _productive_preflight(milestone_runtime, storage, root, yaml_content=None):
+    coordinator = milestone_runtime.build_productive_coordinator(storage, root)
+    preflight = coordinator._bounded_preflight
+    def with_ledger(row, intent):
+        row['evidence']['signal_ledger'] = {'strategy_yaml_sha256': row['yaml_sha256']}
+        if yaml_content is not None:
+            row['yaml_content'] = yaml_content
+        return preflight(row, intent)
+    coordinator._bounded_preflight = with_ledger
+    return coordinator
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('yaml_content', ['name: s\nposition_size: unknown\n', '- not\n- a mapping\n',
+                                          'name: s\nposition_size: false\n', 'name: s\nposition_size: 0\n',
+                                          "name: s\nposition_size: ''\n", 'name: s\nposition_sizing: false\n'])
+async def test_non_mapping_sizing_rejects_one_rank(prepared_storage, monkeypatch, yaml_content):
+    from backend.generator import fresh_window, milestone_runtime
+    from backend_nautilus.data import price_evidence
+
+    storage, _, root = prepared_storage
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    monkeypatch.setattr(fresh_window, 'select_bounded_fresh_window', lambda **_: {
+        'date_from': '2026-01-01', 'date_to': '2026-01-08'})
+    monkeypatch.setattr(fresh_window, 'verify_sealed_window', lambda *a, **k: None)
+    monkeypatch.setattr(price_evidence, 'build_price_evidence', lambda *a, **k: {
+        'date_from': '2026-01-01', 'date_to': '2026-01-08'})
+    monkeypatch.setattr(price_evidence, 'verify_price_evidence', lambda *a, **k: None)
+    coordinator = _productive_preflight(milestone_runtime, storage, root, yaml_content)
+    await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    assert state['state'] == 'SHORTLISTED' and state['next_rank'] == 2
+    attempts = await storage.get_validation_attempts('milestone_run')
+    assert len(attempts) == 1
+    assert attempts[0]['receipt']['reason'] == 'bounded_preflight_rejected'
+    assert attempts[0]['receipt']['error'] == 'ValueError'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['build', 'verify'])
+async def test_symlink_loop_in_price_evidence_uses_retry_budget(prepared_storage, monkeypatch, stage):
+    from backend.generator import fresh_window, milestone_coordinator, milestone_runtime
+    from backend_nautilus.data import price_evidence
+
+    storage, _, root = prepared_storage
+    monkeypatch.setattr(milestone_coordinator, 'PREFLIGHT_RETRY_MAX_ATTEMPTS', 2, raising=False)
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    monkeypatch.setattr(fresh_window, 'select_bounded_fresh_window', lambda **_: {
+        'date_from': '2026-01-01', 'date_to': '2026-01-08'})
+    def loop(*a, **k):
+        raise RuntimeError('Symlink loop from data/BTCUSDT/aggTrades/x.parquet')
+    monkeypatch.setattr(price_evidence, 'build_price_evidence', loop if stage == 'build' else (lambda *a, **k: {}))
+    monkeypatch.setattr(price_evidence, 'verify_price_evidence', loop if stage == 'verify' else (lambda *a, **k: None))
+    coordinator = _productive_preflight(milestone_runtime, storage, root)
+    await coordinator.tick('milestone_run')
+    with pytest.raises(milestone_runtime.TransientPriceEvidenceError):
+        await coordinator.tick('milestone_run')
+    state = await coordinator.tick('milestone_run')
+    assert state['next_rank'] == 2
+    attempts = await storage.get_validation_attempts('milestone_run')
+    assert len(attempts) == 1
+    assert attempts[0]['receipt']['reason'] == 'bounded_preflight_retry_exhausted'
+    assert 'Symlink loop' in attempts[0]['receipt']['message']
+
+
+@pytest.mark.asyncio
+async def test_real_symlink_loop_on_a_raw_file_is_transient(prepared_storage, monkeypatch, tmp_path):
+    import os
+    from backend.generator import fresh_window, milestone_coordinator, milestone_runtime
+
+    raw = tmp_path / 'data' / 'BTCUSDT' / 'aggTrades'
+    raw.mkdir(parents=True)
+    loop_a, loop_b = raw / 'BTCUSDT-aggTrades-2026-01-01.parquet', raw / 'loop-b'
+    try:
+        os.symlink(loop_b, loop_a)
+        os.symlink(loop_a, loop_b)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f'symlinks unavailable: {exc}')
+    storage, _, root = prepared_storage
+    monkeypatch.setenv('RTB_NAUTILUS_DATA_ROOT', str(tmp_path / 'data'))
+    monkeypatch.setattr(milestone_coordinator, 'PREFLIGHT_RETRY_MAX_ATTEMPTS', 2, raising=False)
+    monkeypatch.setattr(milestone_runtime, 'fidelity_summary_sha256', lambda _: 'a' * 64)
+    monkeypatch.setattr(fresh_window, 'select_bounded_fresh_window', lambda **_: {
+        'date_from': '2026-01-01', 'date_to': '2026-01-08'})
+    coordinator = _productive_preflight(milestone_runtime, storage, root)
+    await coordinator.tick('milestone_run')
+    with pytest.raises(OSError):
+        await coordinator.tick('milestone_run')
+    assert (await storage.get_milestone('milestone_run'))['next_rank'] == 1
+    state = await coordinator.tick('milestone_run')
+    assert state['next_rank'] == 2
+    attempts = await storage.get_validation_attempts('milestone_run')
+    assert attempts[0]['receipt']['reason'] == 'bounded_preflight_retry_exhausted'
+
+
 @pytest.mark.asyncio
 async def test_changed_price_evidence_retries_without_burning_rank(prepared_storage, monkeypatch):
     from backend.generator import fresh_window, milestone_runtime

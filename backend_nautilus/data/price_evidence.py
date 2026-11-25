@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 from datetime import date, timedelta
 from pathlib import Path
@@ -45,11 +46,19 @@ def build_price_evidence(
     minima: list[float] = []
     maxima: list[float] = []
     for day in _days(date_from, date_to):
-        matches = sorted(
-            path
-            for path in root.rglob(f"*{day.isoformat()}*.parquet")
-            if path.is_file()
-        )
+        matches = []
+        unresolvable = []
+        for path in root.rglob(f"*{day.isoformat()}*.parquet"):
+            if path.is_file():
+                matches.append(path)
+            elif path.is_symlink() and not path.exists():
+                unresolvable.append(path)
+        if not matches and unresolvable:
+            # The day's only candidates are looping or dangling links: a
+            # filesystem condition, not a missing day. Report it as an OSError
+            # so callers can retry it; beside a real file such links are ignored.
+            raise OSError(errno.ELOOP, f"unresolvable symlink in authoritative raw coverage: {unresolvable[0]}")
+        matches.sort()
         if not matches:
             raise ValueError(
                 f"authoritative raw coverage missing day {day.isoformat()}"

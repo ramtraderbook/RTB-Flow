@@ -102,7 +102,8 @@ class AnthropicProvider(LLMProvider):
         if self._client is None:
             try:
                 import anthropic
-                self._client = anthropic.AsyncAnthropic(api_key=self._api_key)
+                # retry_llm owns retries: SDK-internal ones would hide timeouts from its observer.
+                self._client = anthropic.AsyncAnthropic(api_key=self._api_key, max_retries=0)
             except ImportError as exc:
                 raise LLMConfigError(
                     "Libreria 'anthropic' no instalada. "

@@ -105,12 +105,19 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
         )
         data_root = Path(os.environ.get("RTB_NAUTILUS_DATA_ROOT", project_root / "data"))
         raw_root = data_root / "BTCUSDT" / "aggTrades"
-        evidence = build_price_evidence(
-            raw_root, symbol="BTCUSDT", date_from=intent.date_window.date_from.__class__.fromisoformat(proposed_window["date_from"]),
-            date_to=intent.date_window.date_from.__class__.fromisoformat(proposed_window["date_to"]),
-            expected_yaml_sha256=row["yaml_sha256"],
-            required_days=7,
-        )
+        try:
+            evidence = build_price_evidence(
+                raw_root, symbol="BTCUSDT", date_from=intent.date_window.date_from.__class__.fromisoformat(proposed_window["date_from"]),
+                date_to=intent.date_window.date_from.__class__.fromisoformat(proposed_window["date_to"]),
+                expected_yaml_sha256=row["yaml_sha256"],
+                required_days=7,
+            )
+        except TransientPriceEvidenceError:
+            raise
+        except RuntimeError as exc:
+            # Path.resolve(strict=True) raises RuntimeError on a symlink loop
+            # (Python 3.11-3.12): a filesystem condition, retried within budget.
+            raise TransientPriceEvidenceError(str(exc)) from exc
         try:
             verify_price_evidence(
                 evidence,
@@ -118,7 +125,9 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
                 expected_yaml_sha256=row["yaml_sha256"],
                 required_days=7,
             )
-        except ValueError as exc:
+        except TransientPriceEvidenceError:
+            raise
+        except (ValueError, RuntimeError) as exc:
             # Evidence was just built with the same binding. A verification failure
             # can reflect raw files changing between reads, not a bad candidate.
             raise TransientPriceEvidenceError(str(exc)) from exc
@@ -144,7 +153,21 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
             coverage_exclusive_end=coverage_exclusive_end,
         )
         parsed = yaml.safe_load(row["yaml_content"]) or {}
-        sizing = parsed.get("position_size") or parsed.get("position_sizing") or {}
+        if not isinstance(parsed, dict):
+            raise ValueError("strategy YAML must be a mapping")
+        # Key presence, not truthiness: `position_size: false` or `0` must not
+        # silently fall back to the default sizing.
+        if "position_size" in parsed:
+            sizing = parsed["position_size"]
+        elif "position_sizing" in parsed:
+            sizing = parsed["position_sizing"]
+        else:
+            sizing = {}
+        if sizing is None:  # an empty `position_size:` key declares no overrides
+            sizing = {}
+        if not isinstance(sizing, dict):
+            # Deterministic candidate defect: reject this rank instead of retrying it forever.
+            raise ValueError(f"position_size must be a mapping, got {type(sizing).__name__}")
         mode = str(sizing.get("sizing_mode") or sizing.get("mode") or "convergence")
         if mode == "fixed_usd":
             allocation_mode, allocation = "fixed_usd", Decimal(str(sizing.get("fixed_usd_amount") or 100))

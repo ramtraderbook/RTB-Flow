@@ -100,6 +100,44 @@ def test_plain_text_response_unchanged():
     assert _generate_with([SimpleNamespace(type="text", text="ok")], "claude-sonnet-4-6").content == "ok"
 
 
+# --- W3: the SDK must not retry on its own, or our retry observer never sees the timeout ---
+def test_sdk_client_does_not_retry_internally():
+    client = _provider()._get_client()
+    assert client.max_retries == 0
+
+
+def test_sdk_timeout_reaches_the_retry_observer(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import anthropic
+    import httpx
+
+    from backend.llm.retry import retry_timeout_observer
+
+    provider = _provider()
+    ok = SimpleNamespace(model="claude-sonnet-5-5", stop_reason="end_turn",
+                         usage=SimpleNamespace(input_tokens=3, output_tokens=2),
+                         content=[SimpleNamespace(type="text", text="---\nname: s")])
+    create = AsyncMock(side_effect=[
+        anthropic.APITimeoutError(request=httpx.Request("POST", "https://offline.invalid")), ok])
+    provider._client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    monkeypatch.setattr("backend.llm.retry.asyncio.sleep", AsyncMock())
+    seen = []
+
+    async def scenario():
+        token = retry_timeout_observer.set(lambda: seen.append(1))
+        try:
+            return await provider.generate(LLMRequest(messages=[LLMMessage(role=LLMRole.USER, content="x")]))
+        finally:
+            retry_timeout_observer.reset(token)
+
+    response = asyncio.run(scenario())
+    assert create.await_count == 2 and seen == [1]
+    assert response.usage.prompt_tokens == 3
+
+
 # --- S2: direct claude-fable-5-2 (offline only: no paid Fable calls) ---
 def test_direct_fable_omits_temperature():
     req = LLMRequest(messages=[LLMMessage(role=LLMRole.USER, content="hola")], temperature=0.7)
