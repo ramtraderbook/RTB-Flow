@@ -69,6 +69,8 @@ class BarStatsActor(BaseAccumulatorActor):
 
         # Track period_start_ms per TF to detect bar boundary before calling update_trade
         self._last_ps_ms: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
+        # Orden por duración para la inyección de OI: fijo, se ordena una vez.
+        self._tfs_by_duration: list[tuple[str, int]] = sorted(TIMEFRAMES.items(), key=lambda x: x[1])
 
         # Rate-limit the "missing OI data" warning: emit once per contiguous
         # gap, not once per boundary crossing (FIX A/G1 — graceful degradation).
@@ -115,8 +117,10 @@ class BarStatsActor(BaseAccumulatorActor):
         # - The 5m OI granularity matches the 5m bar exactly
         # - For longer TFs, the same OI value is injected (correct per design)
         smallest_crossing_ps_ms: int | None = None
-        for tf, duration in sorted(TIMEFRAMES.items(), key=lambda x: x[1]):
-            ps = _period_start_ms(ts_ms, duration)
+        # Period start de cada TF, calculado una vez por trade y reusado abajo.
+        period_starts = {tf: _period_start_ms(ts_ms, duration) for tf, duration in TIMEFRAMES.items()}
+        for tf, _duration in self._tfs_by_duration:
+            ps = period_starts[tf]
             if ps > self._last_ps_ms[tf]:
                 if smallest_crossing_ps_ms is None:
                     smallest_crossing_ps_ms = ps
@@ -145,8 +149,7 @@ class BarStatsActor(BaseAccumulatorActor):
                     self._warned_missing_oi = True
 
         # Update last_ps_ms tracking BEFORE update_trade (so we don't double-inject)
-        for tf, duration in TIMEFRAMES.items():
-            ps = _period_start_ms(ts_ms, duration)
+        for tf, ps in period_starts.items():
             if ps > self._last_ps_ms[tf]:
                 self._last_ps_ms[tf] = ps
 

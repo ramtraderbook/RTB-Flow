@@ -141,6 +141,13 @@ class BarStatsCalculator:
         self._c_delta_std_rounded: dict[str, Optional[float]] = {tf: None for tf in TIMEFRAMES}
         self._c_last_bar: dict[str, dict] = {tf: {} for tf in TIMEFRAMES}
         self._c_has_min_entries: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
+        # Nombres de las claves publicadas por TF: se arman una vez, no por trade.
+        self._keys: dict[str, tuple[str, ...]] = {
+            tf: tuple(f"bar_stats_{tf}_{name}" for name in (
+                "current", "last", "avg_volume", "avg_delta", "avg_oi_change",
+                "volume_stddev", "delta_stddev", "vol_vs_avg_pct", "delta_vs_avg_pct"))
+            for tf in TIMEFRAMES
+        }
 
     def _recompute_window_stats(self, tf: str) -> None:
         """Recalcula y cachea las stats del window. Solo se llama en cierre de barra."""
@@ -253,16 +260,17 @@ class BarStatsCalculator:
             else:
                 vol_vs_avg_pct = delta_vs_avg_pct = None
 
+            k = self._keys[tf]
             result[tf] = {
-                f"bar_stats_{tf}_current":       acc.to_dict(),
-                f"bar_stats_{tf}_last":          self._c_last_bar[tf],
-                f"bar_stats_{tf}_avg_volume":    self._c_avg_vol_rounded[tf],
-                f"bar_stats_{tf}_avg_delta":     self._c_avg_delta_rounded[tf],
-                f"bar_stats_{tf}_avg_oi_change": self._c_avg_oi_change_rounded[tf],
-                f"bar_stats_{tf}_volume_stddev": self._c_vol_std_rounded[tf],
-                f"bar_stats_{tf}_delta_stddev":  self._c_delta_std_rounded[tf],
-                f"bar_stats_{tf}_vol_vs_avg_pct":   vol_vs_avg_pct,
-                f"bar_stats_{tf}_delta_vs_avg_pct": delta_vs_avg_pct,
+                k[0]: acc.to_dict(),
+                k[1]: self._c_last_bar[tf],
+                k[2]: self._c_avg_vol_rounded[tf],
+                k[3]: self._c_avg_delta_rounded[tf],
+                k[4]: self._c_avg_oi_change_rounded[tf],
+                k[5]: self._c_vol_std_rounded[tf],
+                k[6]: self._c_delta_std_rounded[tf],
+                k[7]: vol_vs_avg_pct,
+                k[8]: delta_vs_avg_pct,
             }
 
         return result
