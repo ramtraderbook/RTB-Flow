@@ -34,13 +34,15 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
 
 
-def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_empty=False, now=None):
+def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_empty=False, now=None, requested_range=None):
     original_root = Path(os.path.abspath(data_root))
     relative = Path(os.path.abspath(path)).relative_to(original_root).as_posix()
     root = Path(data_root).resolve()
     path = root / relative
     path.resolve().relative_to(root)
     result = dict(manifest_schema='rtb-source-manifest/v1', path=relative, feed=feed, symbol=symbol, utc_day=utc_day, source_file_sha256=None, size=None, row_count=None, min_event_ts=None, max_event_ts=None, timestamp_unit='ms', timestamp_unit_suspect=False, rows_outside_utc_day=False, schema_fingerprint=None, id_first=None, id_last=None, completeness='missing', ingestion_producer_revision=None, limitations=[])
+    if requested_range is not None:
+        result['requested_range'] = list(requested_range)
     result['inspected_by_revision'] = None
     result['limitations'].append('ingestion_producer_revision unavailable from source')
     try:
@@ -88,19 +90,28 @@ def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_em
     else:
         result['limitations'].append('id fields not applicable or unavailable')
     expected = {'klines_1m': 1440, 'oi_history': 288, 'net_positions': 288}.get(feed)
+    range_bad = False
     if feed == 'funding_rate':
-        result['limitations'].append('expected funding range not supplied')
+        if requested_range is None:
+            result['limitations'].append('expected funding range not supplied')
+            range_bad = True
+        else:
+            first, last = (dt.date.fromisoformat(d) for d in requested_range)
+            start_ms = int(dt.datetime.combine(first, dt.time(), dt.timezone.utc).timestamp() * 1000)
+            end_ms = int(dt.datetime.combine(last + dt.timedelta(days=1), dt.time(), dt.timezone.utc).timestamp() * 1000)
+            range_bad = last < first or not valid or min(valid) > start_ms or max(valid) < end_ms
     cadence_bad = False
     if expected is not None:
         step = 86400000 // expected
         cadence_bad = utc_day is None or len(valid) != expected or len(set(valid)) != expected or any((v - start) % step != 0 for v in valid)
         if cadence_bad:
             result['limitations'].append('cadence_slots_incomplete')
-    incomplete = schema_unusable or feed == 'funding_rate' or not valid or len(valid) != len(values) or result['timestamp_unit_suspect'] or result['rows_outside_utc_day'] or cadence_bad
+    incomplete = schema_unusable or range_bad or not valid or len(valid) != len(values) or result['timestamp_unit_suspect'] or result['rows_outside_utc_day'] or cadence_bad
     now = now if now is not None else dt.datetime.now(dt.timezone.utc)
     if now.tzinfo is None:
         raise ValueError('now must be timezone-aware')
-    closed = utc_day is not None and dt.datetime.fromisoformat(utc_day).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1) < now
+    closed_day = utc_day if utc_day is not None else (requested_range[1] if requested_range else None)
+    closed = closed_day is not None and dt.datetime.fromisoformat(closed_day).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1) < now
     if not closed:
         result['completeness'] = 'partial'
     elif expected_empty and table.num_rows == 0 and not schema_unusable:
@@ -146,6 +157,7 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
         if entry['self_hash'] != hashlib.sha256(_canonical(content)).hexdigest():
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['manifest integrity mismatch']}
     changed, incomplete = [], []
+    unverified_coverage = False
     if 'entries' in manifest:
         inventory = manifest.get('inventory')
         expected = build_dataset_manifest(entries, inventory)
@@ -153,10 +165,16 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['manifest integrity mismatch']}
         if not isinstance(inventory, dict) or not isinstance(inventory.get('symbol'), str) or not inventory['symbol'] or not isinstance(inventory.get('feeds'), list) or not inventory['feeds'] or not isinstance(inventory.get('days'), list) or not inventory['days'] or any(not isinstance(f, str) or not f for f in inventory['feeds']) or any(d is not None and not isinstance(d, str) for d in inventory['days']):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['invalid or missing inventory']}
+        try:
+            days = inventory['days']
+            if any(not isinstance(day, str) or dt.date.fromisoformat(day).isoformat() != day for day in days) or days != sorted(set(days)):
+                raise ValueError('invalid days')
+        except (ValueError, TypeError):
+            return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['inventory integrity mismatch: invalid days']}
         keys = [(e['symbol'], e['feed'], e['utc_day']) for e in entries]
         if len(set(keys)) != len(keys):
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['duplicate inventory entry']}
-        wanted = {(inventory['symbol'], f, d) for f in inventory['feeds'] for d in inventory['days']}
+        wanted = {(inventory['symbol'], f, d) for f in inventory['feeds'] for d in ([None] if f == 'funding_rate' else inventory['days'])}
         if set(keys) != wanted:
             return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['inventory missing or unexpected entries']}
     for entry in entries:
@@ -173,7 +191,13 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
             changed.append(entry['path'] + ': bytes changed')
         else:
             try:
-                rebuilt = build_source_manifest(path, feed=entry['feed'], symbol=entry['symbol'], utc_day=entry['utc_day'], data_root=data_root, expected_empty=entry['completeness'] == 'expected_empty', now=now)
+                requested_range = entry.get('requested_range')
+                if entry['feed'] == 'funding_rate' and 'entries' in manifest:
+                    days = inventory['days']
+                    if not days or None in days or requested_range != [min(days), max(days)]:
+                        incomplete.append(entry['path'] + ': inventory integrity mismatch: funding range does not match inventory')
+                        continue
+                rebuilt = build_source_manifest(path, feed=entry['feed'], symbol=entry['symbol'], utc_day=entry['utc_day'], data_root=data_root, expected_empty=entry['completeness'] == 'expected_empty', now=now, requested_range=requested_range)
             except (ValueError, TypeError, KeyError, OSError, pa.ArrowException) as exc:
                 incomplete.append(entry['path'] + ': cannot inspect source: ' + str(exc))
                 continue
@@ -184,13 +208,15 @@ def verify_manifest(manifest, data_root, *, now=None, profile=None):
                     mismatches.append(flag)
             if mismatches:
                 changed.append(entry['path'] + ': changed fields: ' + ', '.join(mismatches))
+            elif entry['completeness'] == 'closed_utc_day_unverified_coverage' and profile == 'cache_build':
+                unverified_coverage = True
             elif entry['completeness'] not in ('closed_utc_day_verified', 'expected_empty'):
                 incomplete.append(entry['path'] + ': incomplete')
     missing_feeds = sorted(CACHE_BUILD_REQUIRED_FEEDS - {e['feed'] for e in entries})
     scope = {'profile': 'cache_build', 'missing_feeds': missing_feeds, 'complete': not missing_feeds}
     if profile == 'cache_build' and missing_feeds:
         incomplete.append('cache_build dependency feeds missing: ' + ', '.join(missing_feeds))
-    return {'status': 'SOURCE_CHANGED' if changed else 'SOURCE_INCOMPLETE' if incomplete else 'CERTIFIED_SOURCE', 'reasons': changed + incomplete, 'dependency_scope': scope}
+    return {'status': 'SOURCE_CHANGED' if changed else 'SOURCE_INCOMPLETE' if incomplete else ('CERTIFIED_SOURCE_UNVERIFIED_COVERAGE' if unverified_coverage else 'CERTIFIED_SOURCE') if profile == 'cache_build' else 'CERTIFIED_INVENTORY_ONLY', 'reasons': changed + incomplete, 'dependency_scope': scope}
 
 
 def classify_legacy_cache_artifact(cache_file):

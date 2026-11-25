@@ -68,6 +68,76 @@ def test_manifest_tamper_and_escape(tmp_path):
     assert verify_manifest(m, tmp_path)['reasons']
 
 
+@pytest.mark.parametrize('missing_feed', ['aggTrades', 'klines_1m', 'oi_history', 'liquidations', 'net_positions', 'funding_rate'])
+def test_cache_build_six_feeds(tmp_path, missing_feed):
+    from scripts.source_manifest_cli import main
+    import datetime as dt
+    root = tmp_path / 'data'
+    days = ['2026-02-02', '2026-02-03']
+    feeds = ['aggTrades', 'klines_1m', 'oi_history', 'liquidations', 'net_positions', 'funding_rate']
+    for feed in feeds:
+        folder = root / 'btcusdt' / feed
+        folder.mkdir(parents=True)
+        if feed == 'funding_rate':
+            (folder / 'funding_rates.json').write_text(json.dumps({'rows': [[1769990400000, 0.01], [1770163200000, 0.01]]}))
+            continue
+        for day in days:
+            start = int(dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc).timestamp() * 1000)
+            n = 1440 if feed == 'klines_1m' else 288 if feed in ('oi_history', 'net_positions') else 1
+            times = [start + i * (86400000 // n) for i in range(n)]
+            cols = {'timestamp': times}
+            if feed == 'aggTrades': cols.update(agg_trade_id=[1], price=[1.0], quantity=[1.0], is_buyer_maker=[True])
+            if feed == 'liquidations': cols.update(price=[1.0], quantity=[1.0], side=['BUY'])
+            if feed == 'oi_history': cols['sum_open_interest'] = [1.0] * n
+            if feed == 'net_positions': cols.update(longAccount=[1.0] * n, shortAccount=[1.0] * n)
+            if feed == 'klines_1m': cols = {'open_time': times, **{k: [1.0] * n for k in ('open', 'high', 'low', 'close', 'volume')}}
+            pq.write_table(pa.table(cols), folder / (day + '.parquet'))
+    out = tmp_path / 'manifest.json'
+    args = ['inspect', '--data-dir', str(root), '--symbol', 'BTCUSDT', '--profile', 'cache_build', '--from', days[0], '--to', days[-1], '--out', str(out)]
+    assert main(args) == 0
+    manifest = json.loads(out.read_text())
+    assert verify_manifest(manifest, root, profile='cache_build')['status'] == 'CERTIFIED_SOURCE_UNVERIFIED_COVERAGE'
+    assert main(['verify', '--data-dir', str(root), '--manifest', str(out), '--profile', 'cache_build']) == 0
+    entries = [e for e in manifest['entries'] if e['feed'] != missing_feed]
+    inventory = dict(manifest['inventory'], feeds=[f for f in feeds if f != missing_feed])
+    reduced = build_dataset_manifest(entries, inventory)
+    result = verify_manifest(reduced, root, profile='cache_build')
+    assert result['status'] == 'SOURCE_INCOMPLETE'
+    assert missing_feed in ' '.join(result['reasons'])
+    omitted_path = root / 'btcusdt' / missing_feed / ('funding_rates.json' if missing_feed == 'funding_rate' else days[0] + '.parquet')
+    original_bytes = omitted_path.read_bytes()
+    omitted_path.write_bytes(original_bytes + b'changed')
+    assert verify_manifest(reduced, root)['status'] != 'CERTIFIED_SOURCE'
+    omitted_path.write_bytes(original_bytes)
+    (root / 'btcusdt' / 'funding_rate' / 'funding_rates.json').write_text(json.dumps({'rows': [[1769990400000, 0.01]]}))
+    assert main(args) == 1
+    assert verify_manifest(json.loads(out.read_text()), root, profile='cache_build')['status'] == 'SOURCE_INCOMPLETE'
+
+
+@pytest.mark.parametrize('days', [['bad-date'], ['2026-02-03', '2026-02-02'], ['2026-02-02', '2026-02-02']])
+def test_invalid_inventory_days_fail_integrity(tmp_path, days):
+    p = tmp_path / 'source.parquet'
+    pq.write_table(pa.table({'timestamp': [1770000000000], 'agg_trade_id': [1]}), p)
+    entry = build_source_manifest(p, feed='aggTrades', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)
+    result = verify_manifest(build_dataset_manifest([entry], {'symbol': 'BTCUSDT', 'feeds': ['aggTrades'], 'days': days}), tmp_path)
+    assert result['status'] == 'SOURCE_INCOMPLETE'
+    assert 'integrity' in ' '.join(result['reasons'])
+
+
+def test_funding_requested_range(tmp_path):
+    p = tmp_path / 'funding_rates.json'
+    p.write_text(json.dumps({'rows': [[1769990400000, 0.01], [1770163200000, 0.01]]}))
+    kwargs = dict(feed='funding_rate', symbol='BTCUSDT', utc_day=None, data_root=tmp_path, requested_range=('2026-02-02', '2026-02-03'))
+    entry = build_source_manifest(p, **kwargs)
+    assert entry['completeness'] == 'closed_utc_day_verified'
+    assert verify_manifest(build_dataset_manifest([entry], {'symbol': 'BTCUSDT', 'feeds': ['funding_rate'], 'days': ['2026-02-02', '2026-02-03']}), tmp_path)['status'] == 'CERTIFIED_INVENTORY_ONLY'
+    mismatch = verify_manifest(build_dataset_manifest([entry], {'symbol': 'BTCUSDT', 'feeds': ['funding_rate'], 'days': ['2026-02-02']}), tmp_path)
+    assert mismatch['status'] == 'SOURCE_INCOMPLETE'
+    assert 'integrity' in ' '.join(mismatch['reasons'])
+    p.write_text(json.dumps({'rows': [[1769990400000, 0.01]]}))
+    assert build_source_manifest(p, **kwargs)['completeness'] == 'partial'
+
+
 def test_funding_json(tmp_path):
     p = tmp_path / 'funding_rates.json'
     p.write_text(json.dumps({'rows': [[1770000000000, 0.01]]}))
@@ -103,7 +173,7 @@ def test_explicit_expected_empty(tmp_path):
     pq.write_table(pa.table({'timestamp': pa.array([], type=pa.int64()), 'price': pa.array([], type=pa.float64()), 'quantity': pa.array([], type=pa.float64()), 'side': pa.array([], type=pa.string())}), p)
     m = build_source_manifest(p, feed='liquidations', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path, expected_empty=True)
     assert m['completeness'] == 'expected_empty'
-    assert verify_manifest(m, tmp_path)['status'] == 'CERTIFIED_SOURCE'
+    assert verify_manifest(m, tmp_path)['status'] == 'CERTIFIED_INVENTORY_ONLY'
     assert build_source_manifest(p, feed='liquidations', symbol='BTCUSDT', utc_day='2026-02-02', data_root=tmp_path)['completeness'] == 'partial'
 
 
@@ -250,7 +320,7 @@ def test_root_alias_and_dependency_scope(tmp_path):
     m = build_source_manifest(p, feed='klines_1m', symbol='BTCUSDT', utc_day='2026-02-02', data_root=alias)
     dataset = build_dataset_manifest([m], {'symbol': 'BTCUSDT', 'feeds': ['klines_1m'], 'days': ['2026-02-02']})
     result = verify_manifest(dataset, alias)
-    assert result['status'] == 'CERTIFIED_SOURCE'
+    assert result['status'] == 'CERTIFIED_INVENTORY_ONLY'
     assert result['dependency_scope']['complete'] is False
     assert 'aggTrades' in result['dependency_scope']['missing_feeds']
     assert verify_manifest(dataset, alias, profile='cache_build')['status'] == 'SOURCE_INCOMPLETE'
