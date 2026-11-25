@@ -1004,7 +1004,9 @@ class CacheStorage:
 
     def _artifact_stale_fields(self, requested: CacheKey, found: CacheKey, path: Path) -> list[str]:
         stale = self._stale_fields(requested, found)
-        if found.code_hash != path.name.split("__")[2] and "code_hash" not in stale:
+        if "code_hash" in stale:
+            return stale
+        if not isinstance(found.code_hash, str) or found.code_hash != path.name.split("__")[2]:
             stale.append("code_hash")
         return stale
 
