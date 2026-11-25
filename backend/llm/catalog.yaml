@@ -79,7 +79,8 @@ providers:
         input_price_per_1m: 8.00
         output_price_per_1m: 40.00
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        notes: "Claude Fable 5.2. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+        supports_temperature: false
+        notes: "Claude Fable 5.2. Temperature omitted like the direct 5.5 family (which returned HTTP 400 'temperature is deprecated'); not called live (owner: too expensive to test)."
       - id: "claude-haiku-5-5"
         family: "claude"
         context_window: 1000000

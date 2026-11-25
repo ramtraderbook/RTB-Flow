@@ -21,7 +21,7 @@ LLM_CRITIC_CODES = ('incompatible_conditions', 'invalidation_conflict', 'mechani
 # (precision 0.14), so only the codes shared with the deterministic critic are integrated.
 RUNTIME_CODES = tuple(code for code in LLM_CRITIC_CODES if code != 'thesis_strategy_mismatch')
 # Providers on which the JSON contract and the benchmark were verified.
-SUPPORTED_PROVIDERS = ('openai',)
+SUPPORTED_PROVIDERS = ('openai', 'anthropic')
 _EVIDENCE_CAP = 300
 TEMPLATE_VERSION = '1'
 

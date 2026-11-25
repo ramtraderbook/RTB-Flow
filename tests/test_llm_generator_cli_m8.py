@@ -166,10 +166,16 @@ def test_launch_refuses_invalid_and_posts_valid(tmp_path, monkeypatch, capsys):
     good.write_text(json.dumps(payload), encoding='utf-8')
     assert asyncio.run(cli.cmd_launch(cli.build_parser().parse_args(['launch', '--config', str(good), '--api', 'http://example/']))) == 0
     assert capsys.readouterr().out == 'llm_abc\n'
-    assert posted == [('http://example/api/generator/llm/milestones', payload)]
+    defaulted = {**payload, 'generator_features': {'system_prompt_v2_v1': True}}
+    assert posted == [('http://example/api/generator/llm/milestones', defaulted)]
     assert asyncio.run(cli.cmd_launch(cli.build_parser().parse_args(['launch', '--mode', 'classic', '--config', str(good), '--api', 'http://example']))) == 0
     assert capsys.readouterr().out == 'llm_abc\n'
-    assert posted[-1] == ('http://example/api/generator/llm/runs', payload)
+    assert posted[-1] == ('http://example/api/generator/llm/runs', defaulted)
+    explicit = {**payload, 'generator_features': {'system_prompt_v2_v1': False}}
+    good.write_text(json.dumps(explicit), encoding='utf-8')
+    assert asyncio.run(cli.cmd_launch(cli.build_parser().parse_args(['launch', '--config', str(good), '--api', 'http://example']))) == 0
+    assert capsys.readouterr().out == 'llm_abc\n'
+    assert posted[-1] == ('http://example/api/generator/llm/milestones', explicit)
 
 
 def test_preflight_mode_rejects_classic_features(tmp_path, capsys):

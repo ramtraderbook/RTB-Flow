@@ -117,7 +117,8 @@ def test_resume_claim_is_exclusive(tmp_path):
     assert asyncio.run(_status(db_path)) == 'in_progress'
 
 
-def test_auto_run_without_resume_keeps_cli_designer_arguments(tmp_path, monkeypatch):
+@pytest.mark.parametrize('prompt_args, uses_v2', [([], True), (['--prompt-version', 'v1'], False)])
+def test_auto_run_without_resume_keeps_cli_designer_arguments(tmp_path, monkeypatch, prompt_args, uses_v2):
     db = tmp_path / 'g.db'
     asyncio.run(_seed(db))
     captured = []
@@ -130,9 +131,10 @@ def test_auto_run_without_resume_keeps_cli_designer_arguments(tmp_path, monkeypa
             return LoopSummary(run_id='r', stop_reason=StopReason.MAX_ITERATIONS)
     monkeypatch.setattr('backend.generator.llm_designer.StrategyIterator', Iterator)
     monkeypatch.setattr('backend.registry_bootstrap.build_backtest_registry', lambda: (None, None, None))
-    args = cli.build_parser().parse_args(['auto-run', '--run-id', 'r', '--db', str(db), '-q', '--max-budget', '0.5'])
+    args = cli.build_parser().parse_args(['auto-run', '--run-id', 'r', '--db', str(db), '-q', '--max-budget', '0.5', *prompt_args])
     assert asyncio.run(cli.cmd_auto_run(args)) == 2
     assert captured[0].max_budget_usd == 0.5
+    assert captured[0].features.system_prompt_v2_v1 is uses_v2
     assert (captured[0].provider, captured[0].model) == ('opencode_zen', 'deepseek-v4.1-flash')
     assert not captured[0].features.exploration_progress_v1
     assert asyncio.run(_status(db)) == 'interrupted'

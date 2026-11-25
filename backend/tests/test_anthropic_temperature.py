@@ -98,3 +98,38 @@ def test_response_without_text_block_is_invalid(monkeypatch, blocks, stop_reason
 
 def test_plain_text_response_unchanged():
     assert _generate_with([SimpleNamespace(type="text", text="ok")], "claude-sonnet-4-6").content == "ok"
+
+
+# --- S2: direct claude-fable-5-2 (offline only: no paid Fable calls) ---
+def test_direct_fable_omits_temperature():
+    req = LLMRequest(messages=[LLMMessage(role=LLMRole.USER, content="hola")], temperature=0.7)
+    kwargs = _provider()._build_api_kwargs(req, "claude-fable-5-2")
+    assert "temperature" not in kwargs
+
+
+# --- S3: JSON mode (LLM critic) must not pass the unsupported `betas` kwarg ---
+def _json_request(system="Sos un critico."):
+    from backend.llm.base import ResponseFormat
+    messages = [LLMMessage(role=LLMRole.SYSTEM, content=system)] if system else []
+    messages.append(LLMMessage(role=LLMRole.USER, content="Evalua la hipotesis."))
+    return LLMRequest(messages=messages, response_format=ResponseFormat.JSON)
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-sonnet-4-6"])
+def test_json_mode_uses_an_instruction_not_betas(model):
+    kwargs = _provider()._build_api_kwargs(_json_request(), model)
+    assert "betas" not in kwargs
+    assert "JSON" in kwargs["system"] and kwargs["system"].startswith("Sos un critico.")
+
+
+def test_json_mode_without_system_prompt_still_instructs_json():
+    kwargs = _provider()._build_api_kwargs(_json_request(system=None), "claude-sonnet-5-5")
+    assert "betas" not in kwargs and "JSON" in kwargs["system"]
+
+
+def test_json_mode_request_is_accepted_by_the_installed_sdk_signature():
+    import inspect
+    from anthropic.resources.messages import AsyncMessages
+    kwargs = _provider()._build_api_kwargs(_json_request(), "claude-sonnet-5-5")
+    params = inspect.signature(AsyncMessages.create).parameters
+    assert set(kwargs) <= set(params), sorted(set(kwargs) - set(params))

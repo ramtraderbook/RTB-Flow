@@ -85,7 +85,7 @@ def test_milestone_refuses_classic_feature():
     from pydantic import ValidationError
     with pytest.raises(ValidationError, match='generator_features'):
         MilestoneRunBody.model_validate({'strategy_brief': 'Order-flow scalping',
-                                         'generator_features': {'system_prompt_v2_v1': True}})
+                                         'generator_features': {'structured_strategy_draft_v1': True}})
 
 
 def test_feedback_v2_uses_operator_tp_range_and_off_preserves_old_text():

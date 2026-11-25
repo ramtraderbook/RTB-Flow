@@ -21,14 +21,15 @@ STRATEGY = {'name': 's', 'direction': 'LONG', 'description': 'enter on strength'
             'required_conditions': [{'module': 'orderflow', 'indicator': 'delta', 'operator': '>', 'value': 0}]}
 
 
-def test_config_and_api_admission():
+@pytest.mark.parametrize('provider', ['openai', 'anthropic'])
+def test_config_and_api_admission(provider):
     from backend.api.generator_routes import LLMRunBody, MilestoneRunBody, _build_designer_config
     from backend.generator.designer_config_loader import designer_config_from_payload
     assert DesignerConfig().critic_mode == 'deterministic'
     assert DesignerConfig(critic_mode='llm').critic_mode == 'llm'
     with pytest.raises(ValueError, match='critic_mode'):
         DesignerConfig(critic_mode='oracle')
-    body = LLMRunBody(strategy_brief='scalp', designer={'provider': 'openai', 'critic_mode': 'llm'}, generator_features={'hypothesis_critic_v1': True})
+    body = LLMRunBody(strategy_brief='scalp', designer={'provider': provider, 'critic_mode': 'llm'}, generator_features={'hypothesis_critic_v1': True})
     assert _build_designer_config(body).critic_mode == 'llm'
     with pytest.raises(ValidationError, match='critic_mode'):
         LLMRunBody(strategy_brief='scalp', designer={'critic_mode': 'llm'})
@@ -110,8 +111,8 @@ async def test_llm_critic_failures_degrade_to_a_warning(kwargs, evidence):
 
 def test_api_rejects_llm_critic_on_unverified_providers():
     from backend.api.generator_routes import LLMRunBody
-    with pytest.raises(ValidationError, match="provider='openai'"):
-        LLMRunBody(strategy_brief='scalp', designer={'critic_mode': 'llm', 'provider': 'anthropic'},
+    with pytest.raises(ValidationError, match='requires a direct OpenAI or Anthropic provider'):
+        LLMRunBody(strategy_brief='scalp', designer={'critic_mode': 'llm', 'provider': 'opencode_zen'},
                    generator_features={'hypothesis_critic_v1': True})
 
 
@@ -129,12 +130,41 @@ async def test_record_latency_max_tokens_and_audit_provenance():
 
 
 @pytest.mark.asyncio
+async def test_direct_anthropic_critic_reaches_sdk_and_parses_advisory():
+    from backend.llm.anthropic_provider import AnthropicProvider
+
+    model = 'claude-sonnet-5-5'
+    iterator, _ = make(provider='anthropic')
+    iterator._cfg.model = model
+    provider = AnthropicProvider(api_key='offline-test')
+    create = AsyncMock(return_value=SimpleNamespace(
+        model=model, stop_reason='end_turn',
+        usage=SimpleNamespace(input_tokens=11, output_tokens=7),
+        content=[SimpleNamespace(type='text', text=json.dumps({
+            'issues': [{'code': 'lookahead_wording', 'evidence': 'unfinished bar'}],
+        }))],
+    ))
+    provider._client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    iterator._provider = provider
+    result, strategy = result_for()
+
+    assert await iterator._apply_hypothesis_critic(result, strategy, 1) is False
+    create.assert_awaited_once()
+    kwargs = create.await_args.kwargs
+    assert 'betas' not in kwargs and 'temperature' not in kwargs
+    assert 'single valid JSON object' in kwargs['system']
+    assert result._llm_critic['status'] == 'ok'
+    assert any(i['code'] == 'lookahead_wording' and i['severity'] == 'warning'
+               and i['source'] == 'llm' for i in result._critic_issues)
+
+
+@pytest.mark.asyncio
 async def test_unsupported_provider_and_doomed_strategies_make_no_call(monkeypatch):
-    iterator, provider = make(provider='anthropic')
+    iterator, provider = make(provider='opencode_zen')
     result, strategy = result_for()
     await iterator._apply_hypothesis_critic(result, strategy, 1)
     provider.generate.assert_not_awaited()
-    assert result._critic_issues[-1]['evidence'] == 'llm critic: provider anthropic not supported'
+    assert result._critic_issues[-1]['evidence'] == 'llm critic: provider opencode_zen not supported'
     monkeypatch.setattr('backend.generator.nautilus_indicator_gate.find_unsupported_nautilus_indicators', lambda _y: ['x.y'])
     iterator, provider = make()
     result, strategy = result_for()

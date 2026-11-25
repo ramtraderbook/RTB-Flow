@@ -106,7 +106,8 @@ export const DEFAULT_CONFIG = {
   llm: {
     strategy_brief: '',
     launch_lane: 'milestone',
-    features: {} as Record<string, boolean>,
+    // A/B winner (docs/generator_evals/AB_RESULTS_SUMMARY.md): v2 system prompt by default.
+    features: { system_prompt_v2_v1: true } as Record<string, boolean>,
     direction: 'LONG',
     trigger_timeframes: ['5m', '15m', '1h'],
     context_timeframes: ['4h', '1D'],
@@ -165,6 +166,8 @@ export const DEFAULT_CONFIG = {
 
 export type GeneratorConfig = typeof DEFAULT_CONFIG
 
+export const supportsLLMCritic = (provider: string) => provider === 'openai' || provider === 'anthropic'
+
 export function buildLLMRunBody(config: GeneratorConfig) {
   const llm = config.llm
   const classic = llm.launch_lane === 'classic'
@@ -173,6 +176,8 @@ export function buildLLMRunBody(config: GeneratorConfig) {
   const selected = Object.fromEntries(featureNames.filter((name) => llm.features?.[name] === true).map((name) => [name, true]))
   return {
     ...(classic && Object.keys(selected).length ? { generator_features: selected } : {}),
+    // Milestone accepts only the v2 prompt flag; the other features stay classic-only.
+    ...(!classic && selected.system_prompt_v2_v1 ? { generator_features: { system_prompt_v2_v1: true } } : {}),
     strategy_brief: llm.strategy_brief,
     run_config: {
       direction: llm.direction,
@@ -204,7 +209,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
         ? { planner_mode: llm.planner_mode === 'embedded' && selected.structured_strategy_draft_v1 ? 'embedded' : 'separate' }
         : {}),
       // Crítico LLM consultivo: requiere el crítico causal y OpenAI (único proveedor verificado).
-      ...(classic && selected.hypothesis_critic_v1 && llm.critic_llm === true && llm.provider === 'openai'
+      ...(classic && selected.hypothesis_critic_v1 && llm.critic_llm === true && supportsLLMCritic(llm.provider)
         ? { critic_mode: 'llm' }
         : {}),
       provider: llm.provider,

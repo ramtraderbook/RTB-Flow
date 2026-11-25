@@ -732,9 +732,11 @@ class LLMRunBody(_StrictLLMBody):
         # Crítico LLM consultivo (M6.3): sólo sobre el crítico determinístico activo.
         if self.designer.critic_mode == 'llm' and not features.get('hypothesis_critic_v1', False):
             raise ValueError("critic_mode='llm' requires generator_features.hypothesis_critic_v1=true")
-        if self.designer.critic_mode == 'llm' and self.designer.provider != 'openai':
-            # Contrato JSON y benchmark verificados sólo con OpenAI.
-            raise ValueError("critic_mode='llm' is supported only with provider='openai'")
+        if self.designer.critic_mode == 'llm':
+            from backend.generator.llm_designer.llm_critic import SUPPORTED_PROVIDERS
+
+            if self.designer.provider not in SUPPORTED_PROVIDERS:
+                raise ValueError("critic_mode='llm' requires a direct OpenAI or Anthropic provider")
         request = self.strategy_request
         if request is not None and request.execution_constraints.backtest_mode == "fast":
             self._legacy_request = request
@@ -751,6 +753,9 @@ class LLMRunBody(_StrictLLMBody):
         return normalized
 
 
+MILESTONE_PROMPT_FEATURE = "system_prompt_v2_v1"
+
+
 class MilestoneRunBody(_StrictLLMBody):
     """Server-owned admission body for the bounded screening milestone."""
 
@@ -758,6 +763,23 @@ class MilestoneRunBody(_StrictLLMBody):
     run_config: LLMRunConfigBody = Field(default_factory=LLMRunConfigBody)
     designer: LLMDesignerConfigBody = Field(default_factory=LLMDesignerConfigBody)
     use_nautilus: Literal[True] = True
+    # Only the v2 system prompt (the A/B winner, docs/generator_evals/AB_RESULTS_SUMMARY.md)
+    # applies to the milestone lane; every other generator feature stays classic-only.
+    generator_features: dict[str, bool] | None = None
+
+    @field_validator("generator_features", mode="before")
+    @classmethod
+    def _only_prompt_v2(cls, value: Any) -> Any:
+        if value is None:
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("generator_features must be an object")
+        from backend.generator.features import GeneratorFeatures
+        GeneratorFeatures.from_mapping(value)
+        extra = sorted(set(value) - {MILESTONE_PROMPT_FEATURE})
+        if extra:
+            raise ValueError(f"{', '.join(extra)}: classic flow only (milestone accepts {MILESTONE_PROMPT_FEATURE})")
+        return value
 
     @field_validator("strategy_brief")
     @classmethod
@@ -3864,6 +3886,14 @@ async def llm_run_iterations(
     for iteration in iterations:
         row = dict(iteration)
         audit_json = row.pop('llm_audit_json', '')
+        try:
+            audit = json.loads(audit_json or '{}')
+        except (TypeError, ValueError):
+            audit = {}
+        if isinstance(audit, dict):
+            timeouts = audit.get('unpriced_repair_timeouts')
+            if type(timeouts) is int and timeouts > 0:
+                row['unpriced_repair_timeouts'] = timeouts
         if planner_enabled:
             row['hypothesis_card'] = read_hypothesis_card(audit_json)
         if critic_enabled:

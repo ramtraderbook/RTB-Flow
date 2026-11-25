@@ -97,6 +97,42 @@ it.each(['status', 'iterations?only_passed=false'])(
   },
 )
 
+it.each([
+  ['empty_shortlist', 'sin candidatas en la lista corta'],
+  ['shortlist_exhausted', 'lista corta agotada'],
+  ['missing_signal_ledger', 'sin registro de señales'],
+])('shows the milestone terminal reason %s and last rejection', async (reason, label) => {
+  begin()
+  useGeneratorStore.setState({ runType: 'milestone' })
+  vi.stubGlobal('fetch', vi.fn(async () => ok({
+    state: 'COMPLETED_NO_VALIDATED_CANDIDATE', terminal_reason: reason, shortlist: [],
+    attempts: [
+      { status: 'REJECTED', receipt: { reason: 'old_reason' } },
+      { status: 'REJECTED', receipt: { reason: 'bounded_preflight_rejected' } },
+      { status: 'INTERRUPTED', receipt: { reason: 'interrupted' } },
+    ],
+  })))
+  render(<LLMResultsPanel />)
+  expect(await screen.findByText(new RegExp(label, 'i'))).toBeInTheDocument()
+  expect(screen.getByText(/bounded_preflight_rejected/i)).toBeInTheDocument()
+  expect(screen.queryByText(/old_reason/i)).not.toBeInTheDocument()
+})
+
+it('explains a missing signal ledger from the rejection receipt', async () => {
+  begin()
+  useGeneratorStore.setState({ runType: 'milestone' })
+  vi.stubGlobal('fetch', vi.fn(async () => ok({
+    state: 'COMPLETED_NO_VALIDATED_CANDIDATE', terminal_reason: 'shortlist_exhausted', shortlist: [],
+    attempts: [{ status: 'REJECTED', receipt: {
+      accepted: false, reason: 'bounded_preflight_rejected', error: 'MissingSignalLedgerError',
+    } }],
+  })))
+  render(<LLMResultsPanel />)
+  const reason = await screen.findByTestId('milestone-end-reason')
+  expect(reason).toHaveTextContent(/lista corta agotada/i)
+  expect(reason).toHaveTextContent(/sin registro de señales/i)
+})
+
 it('cleanup prevents an unmounted milestone response mutating the remounted same run', async () => {
   begin()
   useGeneratorStore.setState({ runType: 'milestone' })

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { STRATEGY_BRIEF_MAX_LENGTH, useGeneratorStore } from '../../hooks/useGenerator'
+import { STRATEGY_BRIEF_MAX_LENGTH, supportsLLMCritic, useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 import { clampRangePair } from '../../utils/rangeHelpers'
 import { ScreeningGateControls, LLMLaunchPreflight } from './LaunchReadiness'
@@ -443,6 +443,10 @@ function LLMConfigSection() {
         <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
         <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
         <div style={{ color: '#9ca3af', lineHeight: 1.5 }}>Classic explora sin la identidad ni los gates del milestone; no constituye aprobación financiera. Los finalistas requieren Replay fresco.</div>
+        {llm.launch_lane !== 'classic' && <label style={S.checkRow}>
+          <input type="checkbox" style={S.checkBox} checked={llm.features?.system_prompt_v2_v1 === true}
+            onChange={(e) => setLLMConfig({ features: { ...llm.features, system_prompt_v2_v1: e.target.checked } })} /> Prompt de sistema v2 (sin claims de rentabilidad)
+        </label>}
         {llm.launch_lane === 'classic' && <div style={{ marginTop: 8 }}>
           {([
             ['exploration_progress_v1', 'Progreso exploratorio'],
@@ -473,9 +477,9 @@ function LLMConfigSection() {
             <div>Planificador: {llm.planner_mode === 'embedded' && llm.features?.structured_strategy_draft_v1 ? 'embedded (ficha y estrategia en una sola respuesta)' : 'separate (una llamada adicional, incluida en el presupuesto)'}.</div>
           </div>}
           {llm.features?.hypothesis_critic_v1 && <label style={S.checkRow}>
-            <input type="checkbox" style={S.checkBox} checked={llm.critic_llm === true && llm.provider === 'openai'}
-              disabled={llm.provider !== 'openai'}
-              onChange={(e) => setLLMConfig({ critic_llm: e.target.checked })} /> Crítico LLM consultivo (sólo OpenAI; una llamada más por iteración, nunca bloquea)
+            <input type="checkbox" style={S.checkBox} checked={llm.critic_llm === true && supportsLLMCritic(llm.provider)}
+              disabled={!supportsLLMCritic(llm.provider)}
+              onChange={(e) => setLLMConfig({ critic_llm: e.target.checked })} /> Crítico LLM consultivo (OpenAI o Anthropic directo; una llamada más por iteración, nunca bloquea)
           </label>}
         </div>}
       </fieldset>
@@ -488,8 +492,7 @@ function LLMConfigSection() {
             style={S.select}
             value={llm.provider}
             onChange={(e) => setLLMConfig({ provider: e.target.value, model: null,
-              // El crítico LLM sólo está verificado con OpenAI: cambiar de proveedor lo apaga.
-              ...(e.target.value !== 'openai' ? { critic_llm: false } : {}) })}
+              ...(!supportsLLMCritic(e.target.value) ? { critic_llm: false } : {}) })}
             disabled={llmLoadingProviders}
           >
             {llmLoadingProviders && <option value="">Cargando...</option>}

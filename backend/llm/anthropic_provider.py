@@ -26,6 +26,10 @@ logger = get_logger(__name__)
 # Aproximacion: 1 token ~ 4 caracteres para Claude
 _CHARS_PER_TOKEN = 4
 
+_JSON_ONLY_INSTRUCTION = (
+    "Respond with a single valid JSON object only: no prose, no explanations, no code fences."
+)
+
 # Modelos Anthropic que NO soportan assistant prefill.
 # Error: "This model does not support assistant message prefill.
 # The conversation must end with a user message."
@@ -49,7 +53,7 @@ class AnthropicProvider(LLMProvider):
 
     Soporta:
     - Texto libre (ResponseFormat.TEXT)
-    - JSON mode via beta header (ResponseFormat.JSON)
+    - JSON por instrucción de sistema (ResponseFormat.JSON)
     - YAML prefill para ResponseFormat.YAML_STRATEGY
     - Timeout por request desde request.timeout_seconds
 
@@ -145,9 +149,10 @@ class AnthropicProvider(LLMProvider):
         if request.stop_sequences:
             kwargs["stop_sequences"] = request.stop_sequences
 
-        # JSON mode via beta header
+        # JSON mode: the Messages API has no JSON switch (and messages.create() rejects a
+        # `betas` kwarg), so ask for a bare JSON object; callers extract the object.
         if request.response_format == ResponseFormat.JSON:
-            kwargs["betas"] = ["json-object-2024-12-01"]
+            kwargs["system"] = (kwargs.get("system", "").rstrip() + "\n\n" + _JSON_ONLY_INSTRUCTION).lstrip()
 
         # YAML prefill: fuerza que la respuesta comience con "---".
         # NOTA: claude-sonnet-4-6 y otros modelos recientes rechazan el prefill

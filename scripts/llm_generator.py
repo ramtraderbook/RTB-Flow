@@ -1491,7 +1491,8 @@ Ejemplos:
     p.add_argument('--config', required=True, help='Launch configuration JSON file')
     p.add_argument('--api', help='Generator API base URL')
     p.add_argument('--mode', choices=('milestone', 'classic'), default='milestone')
-    p = sub.add_parser('launch', help='Lanza por la API HTTP (milestone como la UI, o classic)')
+    p = sub.add_parser('launch', help='Lanza por HTTP (milestone por defecto)',
+                       description='Usa prompt v2 cuando no se especifica generator_features y no hay strategy_request.')
     p.add_argument('--config', required=True, help='Launch configuration JSON file')
     p.add_argument('--api', required=True, help='Generator API base URL')
     p.add_argument('--mode', choices=('milestone', 'classic'), default='milestone')
@@ -1549,6 +1550,8 @@ def build_auto_run_parser(sub) -> None:  # type: ignore[no-untyped-def]
         default="yaml_strategy",
         help="Formato de respuesta esperado del LLM (default: yaml_strategy).",
     )
+    p.add_argument("--prompt-version", choices=("v1", "v2"), default="v2",
+                   help="Prompt de sistema de un auto-run nuevo (default: v2; se ignora con --resume).")
     p.add_argument("--target-passed", type=int, default=1, help="Número de estrategias PASS que detienen el loop (default: 1).")
     p.add_argument("--max-budget", type=float, default=1.0, help="Presupuesto máximo en USD (default: 1.0).")
     p.add_argument("--max-failures", type=int, default=5, help="Fallos consecutivos antes de abortar (default: 5).")
@@ -1702,6 +1705,7 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
 
 async def cmd_auto_run(args: argparse.Namespace) -> int:
     """Loop autónomo de generación de estrategias via LLM."""
+    from backend.generator.features import GeneratorFeatures
     from backend.generator.llm_designer import DesignerConfig, StrategyIterator
 
     if getattr(args, 'unrecorded_cost', None) is not None and not getattr(args, 'discard_unfinished', False):
@@ -1745,6 +1749,7 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
             max_failures=args.max_failures,
             patience=args.patience,
             dry_run=args.dry_run,
+            features=GeneratorFeatures(system_prompt_v2_v1=getattr(args, 'prompt_version', 'v2') == 'v2'),
         )
 
         if not args.quiet:
@@ -1900,6 +1905,9 @@ async def cmd_launch(args: argparse.Namespace) -> int:
         if not report['ok']:
             print(json.dumps(report, ensure_ascii=False))
             return 1
+        # Keep request-aware retries and explicit feature maps byte-compatible.
+        if payload.get('strategy_request') is None and 'generator_features' not in payload:
+            payload['generator_features'] = {'system_prompt_v2_v1': True}
         endpoint = '/llm/milestones' if args.mode == 'milestone' else '/llm/runs'
         _require_requests()
         body = _json_object(requests.post(_url(args.api, endpoint), json=payload, timeout=120))

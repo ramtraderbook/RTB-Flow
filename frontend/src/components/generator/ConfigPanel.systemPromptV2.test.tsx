@@ -10,15 +10,18 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
-it('exposes the opt-in only in classic and sends it only when checked', () => {
+// S1 (A/B winner): v2 is on by default in both lanes and can be turned off in either.
+it('offers v2 checked by default in milestone and classic and sends it only while checked', () => {
   render(<ConfigPanel />)
   fireEvent.click(screen.getByText('LLM'))
   const label = 'Prompt de sistema v2 (sin claims de rentabilidad)'
-  expect(screen.queryByLabelText(label)).not.toBeInTheDocument()
-  fireEvent.click(screen.getByLabelText('Exploración clásica experimental'))
-  expect(screen.getByLabelText(label)).not.toBeChecked()
+  expect(screen.getByLabelText(label)).toBeChecked()
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).generator_features).toEqual({ system_prompt_v2_v1: true })
+  fireEvent.click(screen.getByLabelText(label))
   expect(buildLLMRunBody(useGeneratorStore.getState().config)).not.toHaveProperty('generator_features')
   fireEvent.click(screen.getByLabelText(label))
+  fireEvent.click(screen.getByLabelText('Exploración clásica experimental'))
+  expect(screen.getByLabelText(label)).toBeChecked()
   expect(buildLLMRunBody(useGeneratorStore.getState().config).generator_features).toEqual({ system_prompt_v2_v1: true })
   fireEvent.click(screen.getByLabelText(label))
   expect(buildLLMRunBody(useGeneratorStore.getState().config)).not.toHaveProperty('generator_features')

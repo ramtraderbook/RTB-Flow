@@ -8,6 +8,30 @@ import LLMReasoningPanel from './LLMReasoningPanel'
 import LLMFunnel from './LLMFunnel'
 import { QualityPanelGate } from './LLMQualityPanel'
 
+// Why a milestone ended without a validated candidate (GET /llm/milestones/{run_id}).
+const MILESTONE_REASON_LABELS: Record<string, string> = {
+  empty_shortlist: 'sin candidatas en la lista corta',
+  shortlist_exhausted: 'lista corta agotada (ninguna pasó el Replay)',
+  missing_signal_ledger: 'sin registro de señales',
+}
+
+export function milestoneReasonLabel(reason: string): string {
+  return MILESTONE_REASON_LABELS[reason] ?? reason
+}
+
+function milestoneEndOf(data: { terminal_reason?: unknown; attempts?: unknown }): { reason: string | null; lastRejection: string | null } {
+  const attempts: { status?: unknown; receipt?: { reason?: unknown; error?: unknown } }[] = Array.isArray(data.attempts) ? data.attempts : []
+  const rejected = attempts.slice().reverse().find(attempt => attempt?.status === 'REJECTED')
+  const receipt = rejected?.receipt
+  const lastRejection = receipt?.error === 'MissingSignalLedgerError'
+    ? MILESTONE_REASON_LABELS.missing_signal_ledger
+    : receipt?.reason
+  return {
+    reason: typeof data.terminal_reason === 'string' ? data.terminal_reason : null,
+    lastRejection: typeof lastRejection === 'string' ? lastRejection : null,
+  }
+}
+
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
 const S: Record<string, any> = {
@@ -268,6 +292,7 @@ export default function LLMResultsPanel() {
   const [displayIterations, setDisplayIterations] = useState<any[]>([])
   const [selectedIteration, setSelectedIteration] = useState<any>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
+  const [milestoneEnd, setMilestoneEnd] = useState<{ reason: string | null; lastRejection: string | null } | null>(null)
   const [iterationsError, setIterationsError] = useState<string | null>(null)
   const [funnelError, setFunnelError] = useState<string | null>(null)
   const llmIterationsError = useGeneratorStore((s) => s.llmIterationsError)
@@ -307,6 +332,7 @@ export default function LLMResultsPanel() {
         setRunStatus(data)
         if (runType === 'milestone') {
           const terminal = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'].includes(data.state)
+          setMilestoneEnd(terminal && data.state !== 'VALIDATED' ? milestoneEndOf(data) : null)
           const projected = projectMilestoneResults(data.shortlist || [])
           useGeneratorStore.setState({
             llmTopResults: projected,
@@ -404,6 +430,7 @@ export default function LLMResultsPanel() {
     queueMicrotask(() => {
       if (useGeneratorStore.getState().runId !== runId || selectionVersion.current !== version) return
       setRunStatus(null)
+      setMilestoneEnd(null)
       setDisplayIterations([])
       setSelectedIteration(null)
       setOnlyPassed(false)
@@ -504,6 +531,13 @@ export default function LLMResultsPanel() {
         <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 11, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
           <span>{pollError}</span>
           <button type="button" onClick={retryPolling} style={{ background: 'transparent', border: '1px solid #f59e0b', borderRadius: 3, color: '#f59e0b', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>Reintentar</button>
+        </div>
+      )}
+
+      {runType === 'milestone' && milestoneEnd && (
+        <div data-testid="milestone-end-reason" style={{ border: '1px solid #374151', borderRadius: 6, padding: '6px 10px', color: '#d1d5db', fontSize: 11, fontFamily: 'monospace' }}>
+          Motivo de fin: {milestoneEnd.reason ? milestoneReasonLabel(milestoneEnd.reason) : 'sin motivo informado'}
+          {milestoneEnd.lastRejection && <> · último rechazo: {milestoneEnd.lastRejection}</>}
         </div>
       )}
 

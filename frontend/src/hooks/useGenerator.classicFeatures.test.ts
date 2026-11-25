@@ -7,9 +7,10 @@ const flags = ['exploration_progress_v1', 'memory_evidence_tiers_v1', 'hypothesi
 beforeEach(() => useGeneratorStore.setState({ ...initial, config: { ...DEFAULT_CONFIG, llm: { ...DEFAULT_CONFIG.llm, strategy_brief: 'test' } } }, true))
 afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, true) })
 
-it('keeps milestone body unchanged without feature fields', () => {
-  const body = buildLLMRunBody(useGeneratorStore.getState().config)
-  expect(body).not.toHaveProperty('generator_features')
+// S1 changed this: the default milestone body now carries the v2 prompt flag (only it).
+it('keeps milestone body free of classic feature fields', () => {
+  const body = buildLLMRunBody(useGeneratorStore.getState().config) as any
+  expect(body.generator_features).toEqual({ system_prompt_v2_v1: true })
   expect(body.designer).not.toHaveProperty('planner_mode')
 })
 
@@ -59,10 +60,11 @@ it.each([
 
 it.each([
   ['openai', { hypothesis_critic_v1: true }, true, 'llm'],
-  ['anthropic', { hypothesis_critic_v1: true }, true, undefined],
+  ['anthropic', { hypothesis_critic_v1: true }, true, 'llm'],
+  ['opencode_zen', { hypothesis_critic_v1: true }, true, undefined],
   ['openai', {}, true, undefined],
   ['openai', { hypothesis_critic_v1: true }, false, undefined],
-])('sends critic_mode=llm only for openai with the critic on (%s)', (provider, features, critic_llm, expected) => {
+])('sends critic_mode=llm only for supported providers with the critic on (%s)', (provider, features, critic_llm, expected) => {
   useGeneratorStore.getState().setLLMConfig({ launch_lane: 'classic', provider, features, critic_llm })
   expect(buildLLMRunBody(useGeneratorStore.getState().config).designer.critic_mode).toBe(expected)
 })
@@ -90,4 +92,29 @@ it('shows Anthropic and Claude models and hides only retired models', async () =
   expect(useGeneratorStore.getState().llmProviders).toEqual(['anthropic', 'opencode_zen', 'openai'])
   await useGeneratorStore.getState().loadLLMModels('opencode_zen')
   expect(useGeneratorStore.getState().llmModels.opencode_zen).toEqual(['deepseek-v4.1-flash', 'claude-opus-5', 'glm-5.3'])
+})
+
+// S1: A/B winner defaults (milestone lane, v2 prompt, DeepSeek V4.1 Flash on Zen).
+it('defaults to the milestone lane, the v2 prompt and DeepSeek V4.1 Flash', () => {
+  expect(DEFAULT_CONFIG.llm.launch_lane).toBe('milestone')
+  expect(DEFAULT_CONFIG.llm.features.system_prompt_v2_v1).toBe(true)
+  expect(DEFAULT_CONFIG.llm.provider).toBe('opencode_zen')
+  expect(DEFAULT_CONFIG.llm.model).toBe('deepseek-v4.1-flash')
+})
+
+it('a default milestone body sends only the v2 prompt feature', () => {
+  const body = buildLLMRunBody(useGeneratorStore.getState().config) as any
+  expect(body.generator_features).toEqual({ system_prompt_v2_v1: true })
+})
+
+it('a milestone body without v2 sends no generator features', () => {
+  const config = useGeneratorStore.getState().config
+  const body = buildLLMRunBody({ ...config, llm: { ...config.llm, features: { system_prompt_v2_v1: false, hypothesis_planner_v1: true } } }) as any
+  expect(body.generator_features).toBeUndefined()
+})
+
+it('a classic body keeps sending every selected feature, v2 included', () => {
+  const config = useGeneratorStore.getState().config
+  const body = buildLLMRunBody({ ...config, llm: { ...config.llm, launch_lane: 'classic', features: { system_prompt_v2_v1: true, hypothesis_planner_v1: true } } }) as any
+  expect(body.generator_features).toEqual({ system_prompt_v2_v1: true, hypothesis_planner_v1: true })
 })
