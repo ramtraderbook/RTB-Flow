@@ -240,6 +240,106 @@ async def test_worker_errors_carry_the_time_spent_inside_sqlite(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_short_busy_timeout_full_wait_is_not_repeated(tmp_path):
+    path = str(tmp_path / 'short-timeout.db')
+    db = Database(path)
+    await db.connect()
+    try:
+        conn = db._conn
+        await conn.execute('PRAGMA busy_timeout = 100')
+        original = conn.execute
+        attempts = 0
+
+        async def counting(sql, *args):
+            nonlocal attempts
+            if sql == 'BEGIN IMMEDIATE':
+                attempts += 1
+            return await original(sql, *args)
+
+        conn.execute = counting
+        async with aiosqlite.connect(path) as other:
+            await other.execute('BEGIN IMMEDIATE')
+            try:
+                with pytest.raises(sqlite3.OperationalError, match='database is locked'):
+                    async with db.write_transaction():
+                        pytest.fail('body must not run')
+            finally:
+                await other.rollback()
+        assert attempts == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_busy_timeout_still_retries_an_immediate_busy(tmp_path, monkeypatch):
+    db = Database(str(tmp_path / 'zero-timeout.db'))
+    await db.connect()
+    try:
+        conn = db._conn
+        await conn.execute('PRAGMA busy_timeout = 0')
+        original = conn.execute
+        attempts = 0
+
+        async def execute(sql, *args):
+            nonlocal attempts
+            if sql == 'BEGIN IMMEDIATE':
+                attempts += 1
+                if attempts == 1:
+                    error = sqlite3.OperationalError('database is locked')
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    error.rtb_sqlite_seconds = 0.0
+                    raise error
+            return await original(sql, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(conn, 'execute', execute)
+            async with db.write_transaction() as tx:
+                await tx.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 45)")
+        assert attempts == 2
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, dict_rows, expected_reads", [
+    (sqlite3.SQLITE_BUSY_SNAPSHOT, False, 0),
+    (sqlite3.SQLITE_BUSY, True, 1),
+])
+async def test_busy_timeout_lookup_does_not_block_retry(tmp_path, monkeypatch, code, dict_rows, expected_reads):
+    db = Database(str(tmp_path / "busy-lookup.db"))
+    await db.connect()
+    try:
+        conn = db._conn
+        if dict_rows:
+            conn.row_factory = lambda cur, row: dict(zip((col[0] for col in cur.description), row))
+        original = conn.execute
+        attempts = reads = 0
+
+        async def execute(sql, *args):
+            nonlocal attempts, reads
+            if sql == "BEGIN IMMEDIATE":
+                attempts += 1
+                if attempts == 1:
+                    exc = sqlite3.OperationalError("database is locked")
+                    exc.sqlite_errorcode = code
+                    exc.rtb_sqlite_seconds = 0.0
+                    raise exc
+            elif sql == "PRAGMA busy_timeout":
+                reads += 1
+            return await original(sql, *args)
+
+        monkeypatch.setattr(conn, "execute", execute)
+        async with db.write_transaction() as tx:
+            await tx.execute("INSERT INTO metrics_history (timeframe, timestamp) VALUES ('5m', 46)")
+        assert (attempts, reads) == (2, expected_reads)
+        async with original("SELECT COUNT(*) AS n FROM metrics_history") as cur:
+            row = await cur.fetchone()
+        assert (row["n"] if dict_rows else row[0]) == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_begin_does_not_retry_after_busy_timeout_from_another_writer(tmp_path, monkeypatch):
     db = Database(str(tmp_path / 'foreign.db'))
     await db.connect()

@@ -386,12 +386,46 @@ def _guard_worker_operations(conn, state: _WriteState) -> None:
     conn._execute = execute
 
 
+async def _busy_timeout_s(conn) -> float | None:
+    """The connection's configured busy timeout in seconds (None for test doubles)."""
+    if not isinstance(conn, aiosqlite.Connection):
+        return None
+    try:
+        cursor = await conn.execute("PRAGMA busy_timeout")
+        try:
+            row = await cursor.fetchone()
+        finally:
+            await cursor.close()
+        value = next(iter(row.values())) if isinstance(row, dict) else row[0]
+        return float(value) / 1000.0
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # any row factory or lookup failure: keep the fixed threshold
+        return None
+
+
+def _busy_handler_waited(spent_s: float, timeout_s: float | None) -> bool:
+    """Whether a plain SQLITE_BUSY already spent the connection's busy wait.
+
+    With no busy handler (timeout 0) nothing was waited, so a retry only costs
+    the short backoff. Otherwise half the configured timeout (capped at
+    _BUSY_HANDLER_WAITED_S) separates a full wait from an immediate reader-first BUSY.
+    """
+    if timeout_s is None:
+        return spent_s >= _BUSY_HANDLER_WAITED_S
+    if timeout_s <= 0:
+        return False
+    return spent_s >= min(_BUSY_HANDLER_WAITED_S, timeout_s / 2)
+
+
 async def _begin_immediate(conn) -> None:
     # Retry only conflicts SQLite's busy handler did not wait for, before any part
     # of the write body has run: a stale WAL read snapshot, a same-connection
     # table lock, or a BUSY returned at once because a read is open on this
     # connection (SQLite skips the busy handler then). A BUSY that took the busy
     # timeout already waited for another writer: fail instead of waiting again.
+    timeout_s: float | None = None
+    timeout_read = False
     for delay in (0.02, 0.05, 0.10, None):
         started = time.monotonic()  # fallback only: I/O pacing, never indicator output
         try:
@@ -402,7 +436,10 @@ async def _begin_immediate(conn) -> None:
             primary = code & 0xff
             # Prefer the time measured on the worker: queue time is not busy waiting.
             in_sqlite = getattr(exc, "rtb_sqlite_seconds", None)
-            waited = (in_sqlite if in_sqlite is not None else time.monotonic() - started) >= _BUSY_HANDLER_WAITED_S
+            spent = in_sqlite if in_sqlite is not None else time.monotonic() - started
+            if primary == sqlite3.SQLITE_BUSY and code != sqlite3.SQLITE_BUSY_SNAPSHOT and not timeout_read:
+                timeout_s, timeout_read = await _busy_timeout_s(conn), True
+            waited = _busy_handler_waited(spent, timeout_s)
             retryable = (code == sqlite3.SQLITE_BUSY_SNAPSHOT or primary == sqlite3.SQLITE_LOCKED
                          or (primary == sqlite3.SQLITE_BUSY and not waited))
             if delay is None or not retryable or conn.in_transaction:
