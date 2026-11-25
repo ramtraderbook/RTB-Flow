@@ -805,6 +805,24 @@ def test_resume_reprices_older_smaller_charge_before_launch(tmp_path):
     assert records[0]['charged_cost_usd'] == pytest.approx(4.9232)
 
 
+def test_sibling_journal_reprices_older_smaller_charge_before_launch(tmp_path):
+    class HistoricalRows(FakeAPI):
+        def request(self, method, path, body=None):
+            if path.endswith('/historic/iterations'):
+                return [{'outcome': 'fail_provider', 'cost_usd': None}] * 6 + [{'outcome': 'pass', 'cost_usd': .10}] * 2
+            return super().request(method, path, body)
+    corpus, digest = ab.load_corpus()
+    plan = ab.make_plan('exp3b', corpus)[:2]
+    sibling = tmp_path / 'original'
+    sibling.mkdir()
+    _write_timeout_charge_journal(sibling, plan[0], digest, 4.56)
+    before = (sibling / 'results.jsonl').read_bytes()
+    api = HistoricalRows()
+    ab.execute(plan[1:], api, tmp_path / 'retry', max_total_usd=5.80, reserve_margin_usd=0, poll_seconds=0, shared_budget=True)
+    assert api.launches == 0
+    assert (sibling / 'results.jsonl').read_bytes() == before
+
+
 def test_resume_keeps_an_older_larger_charge(tmp_path):
     class HistoricalRows(FakeAPI):
         def request(self, method, path, body=None):
@@ -820,10 +838,89 @@ def test_resume_keeps_an_older_larger_charge(tmp_path):
     assert '"reconciled_charge"' not in journal.read_text()
 
 
+def test_semantic_repair_timeout_adds_estimate_to_known_cost(monkeypatch):
+    monkeypatch.setattr(ab, '_max_call_cost', lambda _: 0.04)
+    rows = [{'outcome': 'fail_validate', 'cost_usd': 0.02, 'unpriced_repair_timeouts': 1}]
+    assert ab.compute_metrics(rows)['cost_usd'] == ab.UNKNOWN
+    assert ab._timeout_charge(rows, 'milestone') == pytest.approx(0.17)
+    assert ab._timeout_charge([{**rows[0], 'unpriced_repair_timeouts': True}], 'milestone') is None
+
+
 def test_filter_plan_keeps_only_named_items():
     corpus, _ = ab.load_corpus()
     plan = ab.make_plan('exp2', corpus)
     assert ab.filter_plan(plan, []) == plan
     picked = ab.filter_plan(plan, ['S05:milestone'])
     assert [(p['brief_id'], p['arm']) for p in picked] == [('S05', 'milestone')]
-    assert ab.filter_plan(plan, ['S05:nope']) == []
+
+
+@pytest.mark.parametrize(('selector', 'error'), [('S05:nope', 'matches no plan item'), ('S05:milestone:1', 'expected BRIEF:ARM'), ('S05', 'expected BRIEF:ARM'), ('S05:', 'expected BRIEF:ARM')])
+def test_cli_rejects_each_invalid_selector_even_with_a_valid_one(monkeypatch, tmp_path, capsys, selector, error):
+    out = tmp_path / 'out'
+    monkeypatch.setattr('sys.argv', ['generator_ab', '--experiment', 'exp2', '--out', str(out), '--dry-plan', '--only', 'S05:milestone', '--only', selector])
+    with pytest.raises(SystemExit) as exc:
+        ab.main()
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert f"--only {selector!r}: {error}" in captured.err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize('event', ['done', 'launched'])
+def test_sibling_journal_blocks_launch_over_shared_cap_or_unresolved(monkeypatch, tmp_path, capsys, event):
+    corpus, digest = ab.load_corpus()
+    plan = ab.filter_plan(ab.make_plan('exp2', corpus), ['S05:milestone'])
+    peer = tmp_path / 'main'
+    peer.mkdir()
+    record = dict(experiment='exp2', brief_id='S01', arm='milestone', rep=1,
+                  event=event, manifest_sha256=digest, run_id='old', metrics={'cost_usd': 0.90})
+    journal = peer / 'results.jsonl'
+    journal.write_text(json.dumps(record) + chr(10), encoding='utf-8')
+    before = journal.read_bytes()
+
+    class NoHTTP:
+        def request(self, *args):
+            pytest.fail(f'Unexpected HTTP: {args}')
+
+    monkeypatch.setattr(ab, 'Client', lambda _: NoHTTP())
+    out = tmp_path / 'retry'
+    monkeypatch.setattr('sys.argv', ['generator_ab', '--experiment', 'exp2', '--out', str(out), '--only', 'S05:milestone', '--max-total-usd', '1'])
+    ab.main()
+    captured = capsys.readouterr()
+    assert captured.out == 'Verdict: inconclusive' + chr(10)
+    expected = 'spent 0.9000 + reservation 0.25 exceeds the spending cap 1.00.' if event == 'done' else 'unresolved run in sibling journal'
+    assert expected in captured.err
+    assert journal.read_bytes() == before
+    assert not (out / 'results.jsonl').exists()
+
+
+def test_unresolved_sibling_does_not_prevent_polling_existing_run(tmp_path):
+    corpus, digest = ab.load_corpus()
+    plan = ab.filter_plan(ab.make_plan('exp2', corpus), ['S05:classic_v3'])
+    dirs = [tmp_path / 'main', tmp_path / 'retry']
+    for out in dirs:
+        out.mkdir()
+        (out / 'session.json').write_text(json.dumps({'nonce': out.name}), encoding='utf-8')
+        record = dict(experiment='exp2', brief_id='S05', arm='classic_v3', rep=1,
+                      event='launched', manifest_sha256=digest, run_id=out.name)
+        (out / 'results.jsonl').write_text(json.dumps(record) + chr(10), encoding='utf-8')
+    api = FakeAPI()
+    for out in dirs:
+        done = ab.execute(plan, api, out, poll_seconds=0, shared_budget=True)
+        assert [(r['event'], r['run_id']) for r in done] == [('done', out.name)]
+    assert (api.polls, api.launches) == (2, 0)
+
+
+def test_filtered_cli_keeps_full_summary(monkeypatch, tmp_path, capsys):
+    for suffix in ('json', 'md'):
+        (tmp_path / f'summary.{suffix}').write_bytes(b'full summary')
+    monkeypatch.setattr(ab, 'execute', lambda *args, **kwargs: [])
+    monkeypatch.setattr('sys.argv', ['generator_ab', '--experiment', 'exp2', '--out', str(tmp_path), '--only', 'S05:milestone'])
+    ab.main()
+    for suffix in ('json', 'md'):
+        assert (tmp_path / f'summary.{suffix}').read_bytes() == b'full summary'
+        assert (tmp_path / f'summary.only.{suffix}').stat().st_size > 0
+    captured = capsys.readouterr()
+    assert captured.out.startswith('Verdict: ')
+    assert captured.err == ''

@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from uuid import uuid4
@@ -60,7 +61,15 @@ def arm_budget(arm):
 def filter_plan(plan, only):
     """Keep the plan items named BRIEF:ARM (all items when ``only`` is empty)."""
     if not only: return plan
-    wanted = {tuple(item.split(':', 1)) for item in only}
+    available = {(p['brief_id'], p['arm']) for p in plan}
+    wanted = set()
+    for selector in only:
+        pair = tuple(selector.split(':'))
+        if len(pair) != 2 or not all(part and part == part.strip() for part in pair):
+            raise ValueError(f'--only {selector!r}: expected BRIEF:ARM')
+        if pair not in available:
+            raise ValueError(f'--only {selector!r}: matches no plan item')
+        wanted.add(pair)
     return [p for p in plan if (p['brief_id'], p['arm']) in wanted]
 
 
@@ -179,9 +188,10 @@ def compute_metrics(rows, status=None, run=None):
         if fp and fp != 'UNKNOWN': fingerprints.add(fp)
         if 'first_pass_valid' in row and isinstance(row['first_pass_valid'], bool): first.append(row['first_pass_valid'])
     costs = [r.get('cost_usd') for r in rows]
-    cost = sum(costs) if costs and all(isinstance(c, (float, int)) and not isinstance(c, bool) and math.isfinite(c) and c >= 0 for c in costs) else UNKNOWN
+    usage_complete = all(type(n) is int and n == 0 for n in (r.get('unpriced_repair_timeouts', 0) for r in rows))
+    cost = sum(costs) if usage_complete and costs and all(_valid_cost(c) for c in costs) else UNKNOWN
     token_values = [(r.get('tokens_in'), r.get('tokens_out')) for r in rows]
-    tokens = sum(a+b for a,b in token_values) if all(isinstance(a, int) and isinstance(b, int) and a >= 0 and b >= 0 for a,b in token_values) else UNKNOWN
+    tokens = sum(a+b for a,b in token_values) if usage_complete and all(isinstance(a, int) and isinstance(b, int) and a >= 0 and b >= 0 for a,b in token_values) else UNKNOWN
     cand = candidates if candidates_known else UNKNOWN
     share = sum(copied)/len(copied) if copied and None not in copied else UNKNOWN
     return {'iterations': len(rows), 'valid_final': valid, 'first_pass_valid': sum(first) if len(first) == len(rows) and rows else UNKNOWN,
@@ -274,18 +284,28 @@ def _retryable(record):
             and not record.get('run_id') and bool(record.get('launching_at')))  # legacy records without a timestamp: manual
 
 
-def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False, reserve_margin_usd=.10):
-    out.mkdir(parents=True, exist_ok=True)
-    lock = out / '.lock'
+@contextmanager
+def _exclusive_lock(lock):
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         raise RuntimeError(f'Another harness invocation holds {lock}; remove it only if no invocation is running.')
     os.close(fd)
     try:
-        return _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd)
+        yield
     finally:
         lock.unlink(missing_ok=True)
+
+
+def execute(plan, client, out, max_total_usd=6., run_budget=.15, poll_seconds=5., retry_failed=False, reserve_margin_usd=.10, *, shared_budget=False):
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        if shared_budget:
+            locks.enter_context(_exclusive_lock(out.parent / '.generator-ab-budget.lock'))
+        locks.enter_context(_exclusive_lock(out / '.lock'))
+        peers = sorted(p for p in out.parent.iterdir() if p != out and not p.is_symlink() and p.is_dir()) if shared_budget else []
+        return _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd, peers)
 
 
 # Upper-bound assumptions for a timed-out call: every retry attempt (backend/llm/retry.py, 3) may
@@ -308,16 +328,18 @@ def _max_call_cost(arm):
 
 
 def _timeout_charge(rows, arm):
-    """Cap charge for a run whose only costless rows are provider errors (e.g. timeouts).
+    """Estimate known cost plus unpriced provider rows and semantic repair timeouts.
 
-    Charge = known cost + every costless provider row billed as TIMEOUT_ATTEMPTS maximum calls,
-    with a 25% margin. These are documented assumptions, not a billing guarantee. Any other
-    missing or invalid cost (empty rows, NaN, negative, a costless non-provider row) returns None
-    so the harness keeps its fail-closed stop.
+    Assume TIMEOUT_ATTEMPTS calls with the token assumptions above and a 25% margin.
+    This is not a billing guarantee. Unexplained missing or invalid data fails closed.
     """
     if not rows: return None
     known, unknown = 0.0, 0
     for row in rows:
+        repair_timeouts = row.get('unpriced_repair_timeouts', 0)
+        if type(repair_timeouts) is not int or repair_timeouts < 0:
+            return None
+        unknown += repair_timeouts
         cost = row.get('cost_usd')
         if cost is None and row.get('outcome') == 'fail_provider':
             unknown += 1
@@ -335,7 +357,41 @@ def _charged_cost(record):
     return cost if _valid_cost(cost) else None
 
 
-def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd):
+def _read_journal(path, digest):
+    records = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
+    if any(r.get('manifest_sha256') != digest for r in records):
+        raise RuntimeError(f'Corpus manifest changed; refusing resume: {path}')
+    return records
+
+
+def _peer_costs(peers, digest, client):
+    costs = []
+    for peer in peers:
+        if (peer / '.lock').exists() and ((peer / 'session.json').exists() or (peer / 'results.jsonl').exists()):
+            raise RuntimeError(f'Journal locked by another invocation: {peer}')
+        latest = {_key(r): r for r in _read_journal(peer / 'results.jsonl', digest)}
+        for record in latest.values():
+            event = record.get('event')
+            if record.get('provider_failure') or (event != 'done' and not _retryable(record)):
+                print(f'Stopping: unresolved run in sibling journal {peer}.', file=sys.stderr)
+                return None
+            if event == 'done':
+                cost = _charged_cost(record)
+                if record['metrics'].get('cost_usd') == UNKNOWN and record.get('run_id'):
+                    # Same repricing as the active journal; the sibling file is never rewritten.
+                    old = record.get('charged_cost_usd')
+                    if old is not None and not _valid_cost(old):
+                        raise RuntimeError(f'Unknown historical cost; refusing another launch: {peer}')
+                    charge = _timeout_charge(client.request('GET', f"/api/generator/llm/runs/{record['run_id']}/iterations"), record.get('arm'))
+                    if charge is not None and (cost is None or charge > cost):
+                        cost = charge
+                if cost is None:
+                    raise RuntimeError(f'Unknown historical cost; refusing another launch: {peer}')
+                costs.append(cost)
+    return costs
+
+
+def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, retry_failed, reserve_margin_usd, peers):
     path = out / 'results.jsonl'
     session_path = out / 'session.json'
     if not session_path.exists():
@@ -344,11 +400,10 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             json.dump({'nonce': uuid4().hex}, f)
     session = json.loads(session_path.read_text(encoding='utf-8'))
     nonce = session['nonce']
-    records = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
     _, digest = load_corpus()
-    if any(r.get('manifest_sha256') != digest for r in records): raise RuntimeError('Corpus manifest changed; refusing resume.')
-    latest = {_key(r): r for r in records}
+    latest = {_key(r): r for r in _read_journal(path, digest)}
     done = {k: r for k, r in latest.items() if r.get('event') == 'done'}
+    peer_costs = _peer_costs(peers, digest, client)
     for k, r in list(latest.items()):
         if r.get('event') != 'done' or r['metrics'].get('cost_usd') != UNKNOWN or not r.get('run_id'): continue
         old = r.get('charged_cost_usd')
@@ -363,7 +418,7 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             done[k] = r
     costs = [_charged_cost(r) for k, r in latest.items() if r.get('event') == 'done']
     if any(not isinstance(c, (int, float)) for c in costs): raise RuntimeError('Unknown historical cost; refusing another launch.')
-    total = sum(costs)
+    total = math.fsum(costs + (peer_costs or []))
     if any(r.get('provider_failure') for r in latest.values()):
         print('Provider failure; credits may be exhausted. No further runs will be launched.', file=sys.stderr)
         return list(done.values())
@@ -400,6 +455,8 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
         if previous.get('event') == 'launched':
             run_id = previous['run_id']
         else:
+            if peer_costs is None:
+                break  # an existing run can be polled; only new launches are blocked
             budget = arm_budget(item['arm']) if item['experiment'] in MODEL_ARMS else run_budget
             if total + budget + reserve_margin_usd > max_total_usd + 1e-12:
                 print(f"Stopping before {item['brief_id']}/{item['arm']}: spent {total:.4f} + reservation {budget + reserve_margin_usd:.2f} exceeds the spending cap {max_total_usd:.2f}.", file=sys.stderr)
@@ -461,8 +518,9 @@ def _execute_locked(plan, client, out, max_total_usd, run_budget, poll_seconds, 
             for name in ('candidates', 'diversity', 'exit_bounds', 'copied_exit_share'): metrics[name] = UNKNOWN
         record = {**identity, 'event': 'done', 'run_id': run_id, 'status': status.get('status'), 'milestone_state': milestone.get('state'), 'manifest_sha256': digest, 'metrics': metrics, 'system_prompt_version': config.get('system_prompt_version', UNKNOWN), 'system_prompt_sha256': config.get('system_prompt_sha256', UNKNOWN)}
         if provider_failure: record['provider_failure'] = True
-        if metrics['cost_usd'] == UNKNOWN and _timeout_charge(rows, item['arm']) is not None:
-            record['charged_cost_usd'] = _timeout_charge(rows, item['arm'])
+        charge = _timeout_charge(rows, item['arm']) if metrics['cost_usd'] == UNKNOWN else None
+        if charge is not None:
+            record['charged_cost_usd'] = charge
             print(f"{item['brief_id']}/{item['arm']}: cost unknown (e.g. a provider timeout); charging {record['charged_cost_usd']:.2f} against the cap.", file=sys.stderr)
         _append(path, record)
         done[key] = record
@@ -525,28 +583,31 @@ def main():
     parser.add_argument('--experiment', choices=('exp1', 'exp2', 'exp3', 'exp3b'), required=True)
     parser.add_argument('--base-url', default='http://127.0.0.1:8001')
     parser.add_argument('--out', required=True)
-    parser.add_argument('--max-total-usd', type=float, default=6.)
+    parser.add_argument('--max-total-usd', type=float, default=6., help='Launch cap shared by journals with sibling --out directories')
     parser.add_argument('--max-run-usd', type=float, default=.15)
     parser.add_argument('--reserve-margin-usd', type=float, default=.10, help='Reserve for last-iteration/repair overage (default: 0.10 USD)')
     parser.add_argument('--dry-plan', action='store_true')
     parser.add_argument('--retry-failed', action='store_true')
     parser.add_argument('--only', action='append', default=[], metavar='BRIEF:ARM',
-                        help='Run only these plan items (repeatable), e.g. a re-run in a separate --out journal')
+                        help='Run only named plan items (repeatable; every selector must match). Writes summary.only.json and summary.only.md.')
     args = parser.parse_args()
     if not (math.isfinite(args.max_total_usd) and math.isfinite(args.max_run_usd) and math.isfinite(args.reserve_margin_usd) and args.max_total_usd > 0 and args.max_run_usd > 0 and args.reserve_margin_usd >= 0):
         parser.error('Budgets must be finite and positive')
     corpus, digest = load_corpus()
-    plan = filter_plan(make_plan(args.experiment, corpus), args.only)
-    if not plan: parser.error('--only matches no plan item')
+    try:
+        plan = filter_plan(make_plan(args.experiment, corpus), args.only)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.dry_plan:
         budgets = {arm: arm_budget(arm) for arm in MODEL_ARMS[args.experiment]} if args.experiment in MODEL_ARMS else {arm: args.max_run_usd for arm in dict.fromkeys(p['arm'] for p in plan)}
         print(json.dumps({'manifest_sha256': digest, 'runs': len(plan), 'estimated_iterations': len(plan)*8, 'arms': list(budgets), 'per_arm_budget_usd': budgets, 'total_reserved_estimate_usd': round(sum(budgets[p['arm']] + args.reserve_margin_usd for p in plan), 2), 'plan': [{k: p[k] for k in ('brief_id', 'arm', 'rep')} for p in plan]}, indent=2))
         return
-    records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed, reserve_margin_usd=args.reserve_margin_usd)
+    records = execute(plan, Client(args.base_url), Path(args.out), args.max_total_usd, args.max_run_usd, retry_failed=args.retry_failed, reserve_margin_usd=args.reserve_margin_usd, shared_budget=True)
     result = summary(plan, records)
     out = Path(args.out)
-    (out / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-    (out / 'summary.md').write_text('# Comparación A/B\n\n```json\n' + json.dumps(result, indent=2, ensure_ascii=False) + '\n```\n', encoding='utf-8')
+    stem = 'summary.only' if args.only else 'summary'
+    (out / f'{stem}.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    (out / f'{stem}.md').write_text('# Comparación A/B\n\n```json\n' + json.dumps(result, indent=2, ensure_ascii=False) + '\n```\n', encoding='utf-8')
     print('Verdict:', result['verdict'])
 
 

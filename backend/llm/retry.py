@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import TypeVar
 
-from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError
+from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError, LLMTimeoutError
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 T = TypeVar("T")
+
+# Opt-in observer for the current call chain; never changes retry behavior.
+retry_timeout_observer: ContextVar[Callable[[], None] | None] = ContextVar("retry_timeout_observer", default=None)
 
 
 def _is_retryable_api_error(exc: LLMAPIError) -> bool:
@@ -68,6 +72,9 @@ async def with_retry(
             raise
 
         except RETRYABLE_ERRORS as exc:
+            observer = retry_timeout_observer.get()
+            if observer is not None and isinstance(exc, LLMTimeoutError) and getattr(exc, 'usage', None) is None:
+                observer()
             last_exc = exc
 
             if attempt >= max_retries:

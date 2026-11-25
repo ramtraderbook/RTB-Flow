@@ -2804,10 +2804,30 @@ class StrategyIterator:
             if retry_adapter is not None:
                 retry_request = self._structured_request(retry_request, retry_adapter)
 
+            from backend.llm.base import LLMUsage
+            from backend.llm.exceptions import LLMTimeoutError
+            from backend.llm.retry import retry_timeout_observer
+
+            unpriced_timeout = False
+
+            def observe_timeout():
+                nonlocal unpriced_timeout
+                unpriced_timeout = True
+
+            observer_token = retry_timeout_observer.set(observe_timeout)
             try:
-                retry_response = await self._generate_with_credit_fallback(retry_request, iteration, result.cost_usd, phase='repair')
+                try:
+                    retry_response = await self._generate_with_credit_fallback(retry_request, iteration, result.cost_usd, phase='repair')
+                except (LLMTimeoutError, TimeoutError) as exc:
+                    if not isinstance(getattr(exc, 'usage', None), LLMUsage):
+                        observe_timeout()
+                    raise
+                finally:
+                    retry_timeout_observer.reset(observer_token)
+                    if unpriced_timeout:
+                        result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + 1
             except Exception as exc:
-                from backend.llm.base import LLMUsage
+
                 billed_usage = getattr(exc, "usage", None)
                 if isinstance(billed_usage, LLMUsage):
                     result.prompt_tokens += billed_usage.prompt_tokens
@@ -3008,7 +3028,7 @@ class StrategyIterator:
                 rejection_layer=rejection_layer,
                 rejection_details=details_json,
                 outcome=result.outcome.value,
-                cost_usd=result.cost_usd if result.cost_usd else None,
+                cost_usd=result.cost_usd or (0.0 if getattr(result, '_unpriced_repair_timeouts', 0) else None),
                 latency_ms=result.latency_ms if result.latency_ms else None,
                 tokens_in=result.prompt_tokens if result.prompt_tokens else None,
                 tokens_out=result.completion_tokens if result.completion_tokens else None,
@@ -3196,7 +3216,8 @@ class StrategyIterator:
         card = getattr(result, '_hypothesis_card', None)
         structured = getattr(result, '_structured_draft_audit', None)
         critic = getattr(result, '_critic_issues', None)
-        if card is None and structured is None and critic is None:
+        unpriced_timeouts = getattr(result, '_unpriced_repair_timeouts', 0)
+        if card is None and structured is None and critic is None and not unpriced_timeouts:
             return raw
         try:
             audit = json.loads(raw)
@@ -3206,6 +3227,8 @@ class StrategyIterator:
             audit = {'audit_raw': raw}
         if structured is not None:
             audit = json.loads(StrategyIterator._safe_draft_audit(json.dumps(audit, ensure_ascii=False)))
+        if unpriced_timeouts:
+            audit['unpriced_repair_timeouts'] = unpriced_timeouts
         if card is not None:
             audit['hypothesis_card'] = card
             warnings = getattr(result, '_hypothesis_warnings', [])
@@ -3636,7 +3659,7 @@ class StrategyIterator:
                 llm_provider=self._cfg.provider,
                 llm_model=self._cfg.model or "",
                 llm_reasoning=result.llm_reasoning,
-                cost_usd=result.cost_usd if result.cost_usd else None,
+                cost_usd=result.cost_usd or (0.0 if getattr(result, '_unpriced_repair_timeouts', 0) else None),
                 latency_ms=result.latency_ms if result.latency_ms else None,
                 tokens_in=result.prompt_tokens if result.prompt_tokens else None,
                 tokens_out=result.completion_tokens if result.completion_tokens else None,

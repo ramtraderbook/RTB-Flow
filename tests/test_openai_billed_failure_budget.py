@@ -58,17 +58,30 @@ def test_billed_semantic_retry_preserves_original_and_retry_cost():
     assert result.completion_tokens == 520
 
 
-def test_billed_retry_usage_reaches_storage_forwarder():
+@pytest.mark.parametrize('timed_out', [False, True, 'recovered'])
+def test_semantic_retry_accounting_reaches_storage(timed_out):
+    import json
     import time
     from types import SimpleNamespace
-    from unittest.mock import Mock, patch
+    from unittest.mock import AsyncMock, Mock, patch
     from backend.generator.llm_designer.iterator import StrategyIterator
     from backend.generator.llm_designer.models import IterationResult
     from backend.llm.base import LLMMessage, LLMRequest, LLMRole
-    exc = LLMResponseError("openai: incomplete", provider="openai", reason="incomplete",
-                          usage=LLMUsage(1000, 500, 1500, 0.007))
+    from backend.llm.exceptions import LLMTimeoutError
+    exc = (LLMTimeoutError('repair timed out', provider='openai') if timed_out is True else
+           LLMResponseError('openai: incomplete', provider='openai', reason='incomplete',
+                            usage=LLMUsage(1000, 500, 1500, 0.007)))
     with ExitStack() as stack:
-        iterator, storage, _ = _make_iterator(exc, stack)
+        iterator, storage, provider = _make_iterator(exc, stack)
+        if timed_out == 'recovered':
+            from backend.llm.retry import with_retry
+            stack.enter_context(patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock))
+            attempts = AsyncMock(side_effect=[LLMTimeoutError('first attempt'), exc])
+
+            async def generate(_):
+                return await with_retry(attempts)
+
+            provider.generate = generate
         iterator._persist_iteration = StrategyIterator._persist_iteration.__get__(iterator)
         iterator._semantic_catalog = {"synthetic": {}}
         iterator._prompt_builder.build_semantic_retry_request = Mock(
@@ -86,5 +99,11 @@ def test_billed_retry_usage_reaches_storage_forwarder():
     assert stopped
     storage.save_llm_iteration.assert_awaited_once()
     row = storage.save_llm_iteration.await_args.kwargs
-    assert row["cost_usd"] == pytest.approx(0.008)
-    assert (row["tokens_in"], row["tokens_out"]) == (1010, 520)
+    audit = json.loads(row['audit_blob'] or '{}')
+    assert audit.get('unpriced_repair_timeouts', 0) == int(bool(timed_out))
+    if timed_out is True:
+        assert row['cost_usd'] == pytest.approx(0.001)
+        assert (row['tokens_in'], row['tokens_out']) == (10, 20)
+    else:
+        assert row['cost_usd'] == pytest.approx(0.008)
+        assert (row['tokens_in'], row['tokens_out']) == (1010, 520)
