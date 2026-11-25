@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 import platform
+import re
+from datetime import datetime, timezone
 import subprocess
 import importlib.metadata
 import sys
@@ -87,9 +89,17 @@ def patch_timings(targets, measurements):
             setattr(owner, attribute, original)
 
 
+def within(path, root):
+    path, root = (os.path.normcase(str(Path(p).resolve())) for p in (path, root))
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
 def validate_cache_dir(cache, data_dir, source_root, skip_pass):
     cache, data_dir, source_root = map(lambda p: Path(p).resolve(), (cache, data_dir, source_root))
-    if cache.is_relative_to(data_dir) or cache.is_relative_to(source_root / 'data'):
+    if within(cache, data_dir) or within(cache, source_root / 'data'):
         raise ValueError('cache directory must not be inside data')
     if not cache.is_dir():
         raise ValueError('cache directory must exist')
@@ -190,9 +200,44 @@ def pin_source_root(source_root):
 
 
 def run_profile(args):
-    cache = Path(args.cache_dir) if args.cache_dir else Path(tempfile.mkdtemp(prefix='rtb_pr0_'))
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', args.run_id) or args.run_id in ('.', '..'):
+        raise ValueError('invalid run id')
+    if not args.skip_pass and args.cache_dir:
+        raise ValueError('build cache must be created by profiler')
+    out = Path(args.out_dir).resolve()
+    if within(out, args.data_dir) or within(out, Path(args.source_root) / 'data'):
+        raise ValueError('report directory must not be inside data')
+    cache = Path(args.cache_dir).resolve() if args.cache_dir else Path(tempfile.mkdtemp(prefix='rtb_pr0_')).resolve()
     validate_cache_dir(cache, args.data_dir, args.source_root, args.skip_pass)
+    if within(out, cache) or not within(out / args.run_id, out):
+        raise ValueError('unsafe report directory')
+    directory = out / args.run_id
+    if args.skip_pass:
+        index = 1
+        while (directory / f'skip_pass_{index}.json').exists():
+            index += 1
+        path = directory / f'skip_pass_{index}.json'
+    else:
+        path = directory / 'baseline.json'
+    if not within(path, out) or within(path, cache) or within(path, args.data_dir) or within(path, Path(args.source_root) / 'data'):
+        raise ValueError('unsafe report path')
     pin_source_root(args.source_root)
+    hashes = source_hashes()
+    code_hash = hashes.get('code_hash')
+    if not code_hash:
+        raise ValueError('cannot establish source code hash')
+    marker = cache / '.rtb_profile_cache.json'
+    if args.skip_pass:
+        if not cache.name.startswith('rtb_pr0_') or not within(cache, tempfile.gettempdir()):
+            raise ValueError('skip cache must be a profiler temporary directory')
+        try:
+            info = json.loads(marker.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ValueError('missing or invalid profiler marker') from exc
+        if any(info.get(k) != v for k, v in {'code_hash': code_hash, 'from': args.date_from, 'to': args.date_to}.items()):
+            raise ValueError('skip cache marker mismatch')
+    else:
+        marker.write_text(json.dumps({'run_id': args.run_id, 'code_hash': code_hash, 'from': args.date_from, 'to': args.date_to, 'created_utc': datetime.now(timezone.utc).isoformat()}), encoding='utf-8')
     import_start = perf_counter_ns()
     builder = load_builder(args.source_root)
     import_ns = perf_counter_ns() - import_start
@@ -210,15 +255,13 @@ def run_profile(args):
     report['bytes_written'] = sum(p.stat().st_size for p in cache.rglob('*') if p.is_file())
     report.update(process_memory())
     report['instrumentation_limitations'].append('peak_working_set/page_faults are whole-process values (includes imports and metadata collection)')
-    directory = Path(args.out_dir) / args.run_id
-    directory.mkdir(parents=True, exist_ok=True)
     if args.skip_pass:
-        index = 1
-        while (directory / f'skip_pass_{index}.json').exists():
-            index += 1
-        path = directory / f'skip_pass_{index}.json'
-    else:
-        path = directory / 'baseline.json'
+        report['skip_pass_valid'] = measurements.get('replay_one_day', {}).get('calls', 0) == 0
+        if not report['skip_pass_valid']:
+            code = code or 1
+    directory.mkdir(parents=True, exist_ok=True)
+    if not within(path, out) or within(path, cache) or within(path, args.data_dir) or within(path, Path(args.source_root) / 'data'):
+        raise ValueError('unsafe report path')
     write_report(path, report)
     return code
 

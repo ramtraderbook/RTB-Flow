@@ -148,8 +148,12 @@ def test_collect_metadata_reads_window_parquet(tmp_path):
 def test_run_profile_writes_baseline_with_fake_builder(monkeypatch, tmp_path):
     import json
     args = SimpleNamespace(date_from='2026-02-02', date_to='2026-02-06', data_dir=str(tmp_path / 'data'), out_dir=str(tmp_path / 'out'), run_id='run', source_root=str(tmp_path / 'source'), cache_dir=str(tmp_path / 'cache'), skip_pass=False)
-    (tmp_path / 'cache').mkdir()
-    builder = SimpleNamespace(main=lambda: (tmp_path / 'cache' / 'day.pkl.gz').write_bytes(b'x' * 7))
+    args.cache_dir = None
+    cache = tmp_path / 'rtb_pr0_test'
+    cache.mkdir()
+    monkeypatch.setattr(profiler.tempfile, 'mkdtemp', lambda **kw: str(cache))
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {'code_hash': 'fake'})
+    builder = SimpleNamespace(main=lambda: (cache / 'day.pkl.gz').write_bytes(b'x' * 7))
     monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
     monkeypatch.setattr(profiler, 'load_builder', lambda root: builder)
     monkeypatch.setattr(profiler, 'collect_targets', lambda module: [])
@@ -159,8 +163,92 @@ def test_run_profile_writes_baseline_with_fake_builder(monkeypatch, tmp_path):
     assert report['builder_exit_code'] == 0
     assert report['hashes']['code_hash'] == 'fake'
     # bytes written are measured AFTER the build, not before it
-    assert report['bytes_written'] == 7
+    assert report['bytes_written'] > 7  # includes the ownership marker
     assert 'builder_import_ns' in report and 'peak_working_set' in report
+
+
+@pytest.mark.parametrize('run_id', ['..', '../escape', '/absolute'])
+def test_run_id_rejected_before_builder(tmp_path, run_id):
+    args = SimpleNamespace(run_id=run_id, cache_dir=None, skip_pass=False, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data', source_root=tmp_path)
+    with pytest.raises(ValueError):
+        profiler.run_profile(args)
+
+
+def test_resolved_data_link_is_protected(tmp_path):
+    data_target = tmp_path / 'target'
+    data_target.mkdir()
+    source = tmp_path / 'source'
+    source.mkdir()
+    try:
+        (source / 'data').symlink_to(data_target, target_is_directory=True)
+    except OSError:
+        pytest.skip('directory links unavailable')
+    cache = data_target / 'cache'
+    cache.mkdir()
+    with pytest.raises(ValueError):
+        profiler.validate_cache_dir(cache, tmp_path / 'fixture', source, False)
+
+
+def test_skip_without_marker_refused(tmp_path, monkeypatch):
+    cache = tmp_path / 'rtb_pr0_missing'
+    cache.mkdir()
+    (cache / 'existing').write_text('x')
+    args = SimpleNamespace(run_id='run', cache_dir=cache, skip_pass=True, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data', source_root=tmp_path, date_from='a', date_to='b')
+    monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {'code_hash': 'fake'})
+    with pytest.raises(ValueError):
+        profiler.run_profile(args)
+
+
+@pytest.mark.parametrize('field', ['from', 'to', 'code_hash'])
+def test_skip_marker_mismatch_refused(tmp_path, monkeypatch, field):
+    import json
+    cache = tmp_path / 'rtb_pr0_cache'
+    cache.mkdir()
+    marker = {'from': 'a', 'to': 'b', 'code_hash': 'fake'}
+    marker[field] = 'different'
+    (cache / '.rtb_profile_cache.json').write_text(json.dumps(marker))
+    args = SimpleNamespace(run_id='run', cache_dir=cache, skip_pass=True, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data', source_root=tmp_path, date_from='a', date_to='b')
+    monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {'code_hash': 'fake'})
+    with pytest.raises(ValueError, match='marker mismatch'):
+        profiler.run_profile(args)
+
+
+def test_skip_replay_invalidates_report(tmp_path, monkeypatch):
+    import json
+    cache = tmp_path / 'rtb_pr0_cache'
+    cache.mkdir()
+    (cache / '.rtb_profile_cache.json').write_text(json.dumps({'from': 'a', 'to': 'b', 'code_hash': 'fake'}))
+    args = SimpleNamespace(run_id='run', cache_dir=cache, skip_pass=True, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data', source_root=tmp_path, date_from='a', date_to='b')
+    builder = SimpleNamespace(replay_one_day=lambda: None)
+    builder.main = lambda: builder.replay_one_day()
+    monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {'code_hash': 'fake'})
+    monkeypatch.setattr(profiler, 'load_builder', lambda root: builder)
+    monkeypatch.setattr(profiler, 'collect_targets', lambda module: [(module, 'replay_one_day', 'replay_one_day')])
+    monkeypatch.setattr(profiler, 'collect_metadata', lambda args, cache: {'hashes': {'code_hash': 'fake'}, 'source_ticks': 0, 'bytes_read': 0, 'bytes_written': 0, 'environment': {}})
+    assert profiler.run_profile(args) != 0
+    report = json.loads((tmp_path / 'out' / 'run' / 'skip_pass_1.json').read_text())
+    assert report['skip_pass_valid'] is False
+
+
+def test_checkout_data_junction_refused(tmp_path):
+    import os
+    import subprocess
+    if os.name != 'nt':
+        pytest.skip('Windows junction test')
+    source = tmp_path / 'source'
+    target = tmp_path / 'target'
+    source.mkdir()
+    target.mkdir()
+    link = source / 'data'
+    result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], capture_output=True)
+    if result.returncode:
+        pytest.skip('junction creation unavailable')
+    (target / 'cache').mkdir()
+    with pytest.raises(ValueError, match='inside data'):
+        profiler.validate_cache_dir(link / 'cache', tmp_path / 'fixture', source, False)
 
 
 def test_pin_source_root_refuses_a_different_package(tmp_path, monkeypatch):
