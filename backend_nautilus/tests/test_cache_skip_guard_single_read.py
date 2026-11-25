@@ -40,7 +40,27 @@ def test_single_read(tmp_path, case, expected):
     with patch.object(storage, '_read_raw', wraps=storage._read_raw) as spy:
         result = day_cached_with_matching_warmup(storage, key, expected_warmup_days=60, expected_chunk_start_day='2026-03-10')
     assert result is expected
-    assert spy.call_count <= 1
+    assert spy.call_count == (0 if case == 'absent' else 1)
+
+
+def test_missing_private_method_propagates():
+    class Storage:
+        def exists(self, key): return True
+        def _read_path_for(self, key): return 'path'
+    with pytest.raises(AttributeError):
+        day_cached_with_matching_warmup(Storage(), None, expected_warmup_days=0, expected_chunk_start_day='day')
+
+
+def test_build_failure_warns(tmp_path, caplog):
+    storage = CacheStorage(tmp_path)
+    key = CacheKey('2026-03-10', 'BTCUSDT', 'deadbeef00000000', 'cafebabe00000000', 'compat_fixed_slippage', engine_order_hash='feedface00000000')
+    storage.save(DayCache(key=key, snapshots=[RegistrySnapshot(1, {'x': 1.0}, {})], total_ticks=1, metadata={'warmup_days': 60, 'chunk_start_day': key.date}))
+    path = storage._path_for(key)
+    with gzip.open(path, 'rb') as f: data = pickle.load(f)
+    data['total_ticks'] = 'abc'
+    with gzip.open(path, 'wb') as f: pickle.dump(data, f)
+    assert not day_cached_with_matching_warmup(storage, key, expected_warmup_days=60, expected_chunk_start_day=key.date)
+    assert f'Corrupt nautilus_native cache payload ignored on load: path={path} date={key.date} exception=' in caplog.text
 
 
 @pytest.mark.parametrize('case', ['absent', 'corrupt', 'malformed', 'warmup', 'chunk', 'key', 'dead', 'empty', 'valid', 'alias', 'bad_hash', 'hash_disagreement', 'actor', 'engine', 'missing_metadata', 'bad_metadata', 'arity', 'nongzip', 'array_hash'])
@@ -65,7 +85,8 @@ def test_differential(tmp_path, case):
         else:
             with gzip.open(path, 'rb') as f:
                 data = pickle.load(f)
-            if case in ('malformed', 'arity'): data['snapshots'] = [(1, {})]
+            if case == 'malformed': data['snapshots'] = ['bad']
+            if case == 'arity': data['snapshots'] = [(1, {})]
             if case == 'warmup': data['metadata']['warmup_days'] = 1
             if case == 'chunk': data['metadata']['chunk_start_day'] = 'other'
             if case == 'key': data['key']['date'] = '2026-03-11'

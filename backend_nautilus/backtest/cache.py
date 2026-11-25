@@ -680,10 +680,8 @@ def day_cached_with_matching_warmup(
 
     Función pura, sin import del engine de Nautilus — deliberadamente
     llamable ANTES de cualquier import pesado del engine, así la decisión de
-    skip-guard entera se mantiene testeable en sys-py. Usa ``storage.load()``
-    (no solo ``load_metadata_only()``) una vez que pasan los checks baratos de
-    metadata, ya que ``is_dead_day`` necesita el payload real de snapshots —
-    sigue siendo IO de archivo plano, sin dependencia del engine.
+    skip-guard entera se mantiene testeable en sys-py. Decodifica el archivo una
+    sola vez y reutiliza el payload para metadata y snapshots, sin engine.
     """
     if not storage.exists(key):
         return False
@@ -692,6 +690,8 @@ def day_cached_with_matching_warmup(
         data = storage._read_raw(path)
         storage._validate_raw_readability(data)
         stored_key = storage._raw_key(data, key)
+    except AttributeError:
+        raise
     except Exception:
         return False
     if storage._artifact_stale_fields(key, stored_key, path):
@@ -704,7 +704,13 @@ def day_cached_with_matching_warmup(
     try:
         storage._validate_snapshot_payload_structure(data)
         day_cache = storage._build_day_cache(data, stored_key)
-    except Exception:
+    except AttributeError:
+        raise
+    except Exception as exc:
+        _log.warning(
+            "Corrupt nautilus_native cache payload ignored on load: "
+            "path=%s date=%s exception=%s", path, key.date, exc,
+        )
         return False
     if is_dead_day(day_cache.snapshots):
         return False

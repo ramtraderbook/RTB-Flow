@@ -1,4 +1,6 @@
 """Synthetic PR2 skip-guard benchmark; scratch is isolated and cleaned up."""
+import argparse
+import sys
 import json
 import statistics
 import tempfile
@@ -6,6 +8,8 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache, RegistrySnapshot, day_cached_with_matching_warmup, is_dead_day
 
@@ -21,6 +25,9 @@ def old(storage, key, start):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', type=Path, default=Path('results/cache_builder_perf/pr2/benchmark.json'))
+    args = parser.parse_args()
     results = {}
     with tempfile.TemporaryDirectory(prefix='rtb_pr2_') as tmp:
         storage = CacheStorage(Path(tmp))
@@ -38,11 +45,13 @@ def main():
                 with patch.object(storage, '_read_raw', wraps=storage._read_raw) as spy:
                     t = time.perf_counter()
                     for key in keys:
-                        assert old(storage, key, start) if name == 'old' else day_cached_with_matching_warmup(storage, key, expected_warmup_days=60, expected_chunk_start_day=start)
+                        result = old(storage, key, start) if name == 'old' else day_cached_with_matching_warmup(storage, key, expected_warmup_days=60, expected_chunk_start_day=start)
+                        if not result:
+                            raise RuntimeError(f'{name} rejected {key.date}')
                     times.append(time.perf_counter() - t)
                     counts.append(spy.call_count)
             results[name] = {'median_seconds': statistics.median(times), 'min_seconds': min(times), 'max_seconds': max(times), 'read_counts': counts}
-    path = Path('results/cache_builder_perf/pr2/benchmark.json')
+    path = args.out
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(results, indent=2) + '\n')
     print(json.dumps(results, indent=2))
