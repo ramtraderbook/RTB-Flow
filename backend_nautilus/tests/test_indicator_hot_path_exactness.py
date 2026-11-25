@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import random
 
 from backend_nautilus.indicators.general import volume_profile as vp
@@ -71,3 +72,31 @@ def test_bar_stats_repeated_runs_are_identical_across_bar_closes():
                                               "quantity": rng.random(), "is_buyer_maker": rng.random() < 0.5})))
         return out
     assert run() == run()
+
+
+# Digest recorded with the code before these caches (cbdd7c74) and reproduced
+# by the cached code: it pins published values to the uncached behaviour, not
+# only to themselves.
+_PRE_CACHE_DIGEST = "30082349bde003a6fcfc7129235ce3f6fb9b305fc83f53f2f855bb02e3192bab"
+
+
+def test_outputs_match_digest_recorded_before_the_caches():
+    h = hashlib.sha256()
+    rng = random.Random(20261124)
+    calc = BarStatsCalculator()
+    ts = 1773000000000
+    for i in range(20000):
+        ts += rng.randrange(0, 120_000)
+        if i % 97 == 0:
+            calc.update_oi(1e9 + rng.random() * 1e7)
+        h.update(repr(calc.update_trade({"timestamp": ts, "price": 70000 + rng.random() * 900,
+                                         "quantity": rng.random() * 2,
+                                         "is_buyer_maker": rng.random() < 0.5})).encode())
+    h.update(repr([calc.get_history(tf, 24) for tf in ("5m", "1h", "1D")]
+                  if hasattr(calc, "get_history") else None).encode())
+    vpc = vp.VolumeProfileCalculator()
+    dates = ["2026-03-01T04:00:00Z", "2026-02-27T23:59:59.999000+00:00", "2026-01-15T12:00:00+00:00", "bad", ""]
+    for _ in range(3000):
+        vpc._current_ts_ms = 1773000000000 + rng.randrange(0, 90 * 86_400_000)
+        h.update(repr([vpc._calc_age_days(rng.choice(dates)) for _ in range(4)]).encode())
+    assert h.hexdigest() == _PRE_CACHE_DIGEST
