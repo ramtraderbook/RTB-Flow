@@ -8,15 +8,18 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend_nautilus.data.source_manifest import build_source_manifest, build_dataset_manifest, verify_manifest
+from backend_nautilus.data.source_manifest import CACHE_BUILD_REQUIRED_FEEDS, build_source_manifest, build_dataset_manifest, verify_manifest
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Inspect sources or verify source bytes; no cache gating.')
     subs = parser.add_subparsers(dest='command', required=True)
     inspect = subs.add_parser('inspect', help='Write a source manifest outside the data directory')
-    for option in ('data-dir', 'symbol', 'feed', 'from', 'to', 'out'):
+    for option in ('data-dir', 'symbol', 'from', 'to', 'out'):
         inspect.add_argument('--' + option, required=True)
+    selection = inspect.add_mutually_exclusive_group(required=True)
+    selection.add_argument('--feed')
+    selection.add_argument('--profile', choices=['cache_build'])
     verify = subs.add_parser('verify', help='Rehash and verify a manifest')
     verify.add_argument('--manifest', required=True)
     verify.add_argument('--data-dir', required=True)
@@ -39,14 +42,20 @@ def main(argv=None):
                 raise ValueError('output must not have multiple hard links')
             start = dt.date.fromisoformat(getattr(args, 'from'))
             end = dt.date.fromisoformat(args.to)
-            if end < start or args.feed not in ('aggTrades', 'klines_1m', 'oi_history', 'liquidations', 'net_positions', 'funding_rate') or not args.symbol.isalnum():
+            if end < start or (args.feed and args.feed not in CACHE_BUILD_REQUIRED_FEEDS) or not args.symbol.isalnum():
                 raise ValueError('invalid range, feed or symbol')
-            base = root / args.symbol.lower() / args.feed
+            feeds = sorted(CACHE_BUILD_REQUIRED_FEEDS) if args.profile else [args.feed]
             days = [start + dt.timedelta(days=i) for i in range((end-start).days+1)]
-            entries = [build_source_manifest(base / (d.isoformat() + '.parquet'), feed=args.feed, symbol=args.symbol, utc_day=d.isoformat(), data_root=root) for d in days] if args.feed != 'funding_rate' else [build_source_manifest(base / 'funding_rates.json', feed=args.feed, symbol=args.symbol, utc_day=None, data_root=root)]
-            inventory = {'symbol': args.symbol, 'feeds': [args.feed], 'days': [d.isoformat() for d in days] if args.feed != 'funding_rate' else [None]}
+            entries = []
+            for feed in feeds:
+                base = root / args.symbol.lower() / feed
+                if feed == 'funding_rate':
+                    entries.append(build_source_manifest(base / 'funding_rates.json', feed=feed, symbol=args.symbol, utc_day=None, data_root=root, requested_range=(start.isoformat(), end.isoformat())))
+                else:
+                    entries.extend(build_source_manifest(base / (d.isoformat() + '.parquet'), feed=feed, symbol=args.symbol, utc_day=d.isoformat(), data_root=root) for d in days)
+            inventory = {'symbol': args.symbol, 'feeds': feeds, 'days': [d.isoformat() for d in days]}
             manifest = build_dataset_manifest(entries, inventory)
-            result = verify_manifest(manifest, root)
+            result = verify_manifest(manifest, root, profile=args.profile)
             out.parent.mkdir(parents=True, exist_ok=True)
             temp_name = None
             try:
@@ -58,7 +67,7 @@ def main(argv=None):
                 if temp_name is not None and os.path.exists(temp_name):
                     os.unlink(temp_name)
         print(json.dumps(result))
-        return 0 if result['status'] == 'CERTIFIED_SOURCE' else 1
+        return 0 if result['status'] in ('CERTIFIED_SOURCE', 'CERTIFIED_INVENTORY_ONLY', 'CERTIFIED_SOURCE_UNVERIFIED_COVERAGE') else 1
     except SystemExit as exc:
         return int(exc.code)
     except (ValueError, OSError, KeyError, TypeError) as exc:
