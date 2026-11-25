@@ -28,6 +28,13 @@ def test_classifies_only_real_cache_builder_python_processes() -> None:
     )
 
 
+def test_profile_builder_is_guarded() -> None:
+    assert runner.is_cache_build_process(
+        {"ProcessId": 10, "Name": "python.exe", "CommandLine": "python scripts/profile_cache_build.py"},
+        current_pid=999,
+    )
+
+
 def test_parses_pass_and_mixed_failure_pytest_summaries() -> None:
     assert runner.parse_pytest_summary("================== 12 passed in 1h 2m 3.45s ==================") == {
         "passed": 12,

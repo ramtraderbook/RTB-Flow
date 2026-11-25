@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import argparse
 import ctypes
 import importlib.util
+import inspect
 import json
 import os
 import platform
@@ -15,7 +16,7 @@ import sys
 import tempfile
 from pathlib import Path
 from functools import wraps
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 
 
 def timed(function, measurements, name):
@@ -23,6 +24,10 @@ def timed(function, measurements, name):
     @wraps(function)
     def wrapper(*args, **kwargs):
         start = perf_counter_ns()
+        if name == 'trade_ticks_from_df':
+            df = args[0] if args else kwargs.get('df')
+            item = measurements.setdefault(name, {"calls": 0, "inclusive_ns": 0})
+            item['rows'] = item.get('rows', 0) + len(df)
         try:
             return function(*args, **kwargs)
         finally:
@@ -37,15 +42,18 @@ def load_builder(source_root):
     spec = importlib.util.spec_from_file_location('_rtb_profiled_builder', Path(root) / 'scripts' / 'build_cache_nautilus.py')
     module = importlib.util.module_from_spec(spec)
     # dataclasses resolve annotations through sys.modules[cls.__module__]
+    missing = object()
+    previous = sys.modules.get(spec.name, missing)
     sys.modules[spec.name] = module
     sys.path.insert(0, root)
     try:
         spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(spec.name, None)
-        raise
     finally:
         sys.path.pop(0)
+        if previous is missing:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = previous
     return module
 
 
@@ -80,14 +88,21 @@ def patch_timings(targets, measurements):
     originals = []
     try:
         for owner, attribute, name in targets:
-            original = getattr(owner, attribute)
-            raw = vars(owner).get(attribute, original)
-            setattr(owner, attribute, timed(original, measurements, name))
-            originals.append((owner, attribute, raw))
+            raw = inspect.getattr_static(owner, attribute)
+            own = attribute in vars(owner)
+            function = raw.__func__ if isinstance(raw, (staticmethod, classmethod)) else raw
+            wrapper = timed(function, measurements, name)
+            if isinstance(raw, (staticmethod, classmethod)):
+                wrapper = type(raw)(wrapper)
+            setattr(owner, attribute, wrapper)
+            originals.append((owner, attribute, raw, own))
         yield
     finally:
-        for owner, attribute, original in reversed(originals):
-            setattr(owner, attribute, original)
+        for owner, attribute, original, own in reversed(originals):
+            if own:
+                setattr(owner, attribute, original)
+            else:
+                delattr(owner, attribute)
 
 
 def within(path, root):
@@ -142,7 +157,7 @@ def process_memory():
 def collect_metadata(args, cache):
     import pyarrow.parquet as parquet
     root = Path(args.data_dir) / 'btcusdt' / 'aggTrades'
-    files = [p for p in root.rglob('*.parquet') if args.date_from <= p.stem[:10] <= args.date_to]
+    files = [p for p in root.glob('*.parquet') if re.fullmatch(r'\d{4}-\d{2}-\d{2}\.parquet', p.name) and args.date_from <= p.stem <= args.date_to and p.is_file()]
     ticks = sum(parquet.ParquetFile(p).metadata.num_rows for p in files)
     versions = {}
     for name in ('nautilus_trader', 'pandas', 'pyarrow', 'numpy'):
@@ -150,10 +165,15 @@ def collect_metadata(args, cache):
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             versions[name] = None
-    try:
-        head = subprocess.run(['git', '-C', str(args.source_root), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        head = None
+    head = getattr(args, 'source_commit', None)
+    if head is None:
+        try:
+            prefix = ['git', '-C', str(args.source_root), 'rev-parse']
+            top = subprocess.run(prefix + ['--show-toplevel'], capture_output=True, text=True, check=True).stdout.strip()
+            if Path(top).resolve() == Path(args.source_root).resolve():
+                head = subprocess.run(prefix + ['HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            head = None
     environment = {'python': sys.version, 'versions': versions, 'platform': platform.platform(), 'cpu_count': os.cpu_count(), 'git_head': head, 'total_ram': total_ram()}
     return {'source_ticks': ticks, 'bytes_read': sum(p.stat().st_size for p in files),
             'bytes_written': sum(p.stat().st_size for p in Path(cache).rglob('*') if p.is_file()),
@@ -210,6 +230,14 @@ def reject_cache_report_path(path):
 
 
 def run_profile(args):
+    original_path = sys.path[:]
+    try:
+        return _run_profile(args)
+    finally:
+        sys.path[:] = original_path
+
+
+def _run_profile(args):
     if (not re.fullmatch(r'[A-Za-z0-9_.-]+', args.run_id)
             or args.run_id.endswith(('.', ' '))
             or re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', args.run_id, re.I)):
@@ -264,14 +292,19 @@ def run_profile(args):
             copy = Path(copy_dir)
             shutil.copytree(cache, copy, dirs_exist_ok=True)
             start = perf_counter_ns()
+            cpu_start = process_time_ns()
             code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, copy, targets=targets, measurements=measurements)
+            cpu_elapsed = process_time_ns() - cpu_start
             elapsed = perf_counter_ns() - start
     else:
         start = perf_counter_ns()
+        cpu_start = process_time_ns()
         code = invoke_builder(builder, args.date_from, args.date_to, args.data_dir, cache, targets=targets, measurements=measurements)
+        cpu_elapsed = process_time_ns() - cpu_start
         elapsed = perf_counter_ns() - start
     argv = ['build_cache_nautilus.py', '--from', args.date_from, '--to', args.date_to, '--data-dir', str(args.data_dir), '--cache-dir', str(cache), '--workers', '1']
     report = make_report(measurements, code, argv, metadata['hashes'], elapsed, metadata['source_ticks'], metadata['bytes_read'], metadata['bytes_written'])
+    report['process_cpu_ns'] = cpu_elapsed
     report['environment'] = metadata['environment']
     report['builder_import_ns'] = import_ns
     report['cache_dir'] = str(cache)
@@ -300,6 +333,7 @@ def main(argv=None):
     parser.add_argument('--cache-dir')
     parser.add_argument('--skip-pass', action='store_true')
     parser.add_argument('--source-root', default=str(Path(__file__).resolve().parent.parent))
+    parser.add_argument('--source-commit')
     args = parser.parse_args(argv)
     if args.skip_pass and not args.cache_dir:
         parser.error('--skip-pass requires --cache-dir')
@@ -307,16 +341,18 @@ def main(argv=None):
 
 
 def make_report(timings, exit_code, argv, hashes, elapsed_ns, source_ticks, bytes_read, bytes_written):
-    stages = {name: dict(values, exclusive_ns=values['inclusive_ns']) for name, values in timings.items()}
+    stages = {name: dict(values) for name, values in timings.items()}
     residual = engine_residual(timings)
-    if 'replay_one_day' in stages:
-        stages['replay_one_day']['exclusive_ns'] = residual
+    replayed_ticks = timings.get('trade_ticks_from_df', {}).get('rows', 0)
     return {'timings': stages, 'engine_time_derived_ns': residual,
             'builder_exit_code': exit_code, 'effective_argv': argv, 'hashes': hashes,
             'elapsed_ns': elapsed_ns, 'source_ticks': source_ticks,
-            'ticks_per_second': source_ticks * 1e9 / elapsed_ns if elapsed_ns else None,
+            'replayed_ticks': replayed_ticks,
+            'ticks_per_second': replayed_ticks * 1e9 / elapsed_ns if elapsed_ns and replayed_ticks else None,
             'bytes_read': bytes_read, 'bytes_written': bytes_written,
-            'instrumentation_limitations': ['engine time is a derived residual, not a direct measurement']}
+            'bytes_read_scope': 'window aggTrades parquet sizes only',
+            'bytes_written_scope': 'final cache dir footprint',
+            'instrumentation_limitations': ['engine time is a derived residual, not exclusive or a direct measurement']}
 
 
 def write_report(path, report):
