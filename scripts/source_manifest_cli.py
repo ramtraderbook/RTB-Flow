@@ -20,6 +20,7 @@ def main(argv=None):
     verify = subs.add_parser('verify', help='Rehash and verify a manifest')
     verify.add_argument('--manifest', required=True)
     verify.add_argument('--data-dir', required=True)
+    verify.add_argument('--profile', choices=['cache_build'])
     try:
         args = parser.parse_args(argv)
         root = Path(args.data_dir).resolve()
@@ -29,7 +30,7 @@ def main(argv=None):
             except json.JSONDecodeError:
                 print('manifest integrity failure: invalid JSON', file=sys.stderr)
                 return 1
-            result = verify_manifest(manifest, root)
+            result = verify_manifest(manifest, root, profile=args.profile)
         else:
             out = Path(args.out).resolve()
             if out.is_relative_to(root):

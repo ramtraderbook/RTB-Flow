@@ -229,3 +229,28 @@ def test_dataset_order_and_legacy(tmp_path):
     assert build_dataset_manifest([a, b]) == build_dataset_manifest([b, a])
     assert build_dataset_manifest([a]) != build_dataset_manifest([b])
     assert classify_legacy_cache_artifact(tmp_path / 'old.pkl.gz') == 'LEGACY_UNCERTIFIED'
+
+
+def test_root_alias_and_dependency_scope(tmp_path):
+    import subprocess
+    root = tmp_path / 'root'
+    root.mkdir()
+    alias = tmp_path / 'alias'
+    try:
+        if os.name == 'nt':
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(root)], check=True, capture_output=True)
+        else:
+            alias.symlink_to(root, target_is_directory=True)
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip('directory link unavailable')
+    p = alias / 'source.parquet'
+    start = 1770000000000
+    start -= start % 86400000
+    pq.write_table(pa.table({'open_time': [start + i * 60000 for i in range(1440)], **{k: [1.0] * 1440 for k in ('open', 'high', 'low', 'close', 'volume')}}), p)
+    m = build_source_manifest(p, feed='klines_1m', symbol='BTCUSDT', utc_day='2026-02-02', data_root=alias)
+    dataset = build_dataset_manifest([m], {'symbol': 'BTCUSDT', 'feeds': ['klines_1m'], 'days': ['2026-02-02']})
+    result = verify_manifest(dataset, alias)
+    assert result['status'] == 'CERTIFIED_SOURCE'
+    assert result['dependency_scope']['complete'] is False
+    assert 'aggTrades' in result['dependency_scope']['missing_feeds']
+    assert verify_manifest(dataset, alias, profile='cache_build')['status'] == 'SOURCE_INCOMPLETE'
