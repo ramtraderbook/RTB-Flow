@@ -1,0 +1,19 @@
+# Campaign deferred items
+Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573. Nothing here is a known code defect.
+
+## Specs
+- S1: "Reiniciar el Lab con el Generador libre, para que tome el último arreglo."
+- S2: "Prueba real juntos: Generador → campaña. Una idea tuya pasa por el Generador y entra como candidata. Esa cadena nunca se probó con datos reales."
+- S3: "Optimización real chica: 2 o 3 parámetros con pocos pasos. Hasta ahora solo corrió con datos simulados en los tests. Cada punto es un Replay completo de unas 2 horas, así que hay que planearla."
+- S4: "Etapas posteriores al walk-forward dentro de una campaña real: sensibilidad, escenarios, latencia, prueba fuera de muestra, y después paper y testnet con la evidencia firmada." Blocked until a strategy passes WFO (Paso 7).
+- S5: "Una advertencia vieja de un Día del Juicio anterior: si a la revisión previa le falta la lista de controles sin probar, la toma como vacía y no lo marca." Accepted residual (JD-A-004, `backend_nautilus/campaign/preflight.py` defaults a missing `untested_gates` to `[]`).
+
+## Tasks
+- T1 [S1]: Lab restart via `scripts/lab_supervisor.py stop` + `scripts\start_lab.cmd`, only when `/api/generator/status` is idle. No schema step needed. Status: deferred.
+- T2 [S2]: Real Generator → campaign run with the owner. Status: deferred.
+- T3 [S3]: Small real optimization; schedule after the backtester/cache sessions settle (engine changes invalidate optimization/OAT resume). Status: deferred.
+- T4 [S4]: Full post-WFO circuit; needs a WFO-passing strategy. Status: blocked (Paso 7).
+- T5 [S5]: Accepted residual; no work planned. Status: accepted.
+
+## Log
+- L1 (2026-11-24, owner): "dejalos como diferidos: [items 1-5 above]".
