@@ -10,6 +10,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+CACHE_BUILD_REQUIRED_FEEDS = frozenset(('aggTrades', 'klines_1m', 'oi_history', 'liquidations', 'net_positions', 'funding_rate'))
+
 REQUIRED_COLUMNS = {
     'aggTrades': {'agg_trade_id': 'int', 'price': 'number', 'quantity': 'number', 'timestamp': 'int', 'is_buyer_maker': 'bool'},
     'oi_history': {'timestamp': 'int', 'sum_open_interest': 'number'},
@@ -33,9 +35,11 @@ def _canonical(value):
 
 
 def build_source_manifest(path, *, feed, symbol, utc_day, data_root, expected_empty=False, now=None):
-    path, root = Path(path), Path(data_root)
-    relative = Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root))).as_posix()
-    path.resolve().relative_to(root.resolve())
+    original_root = Path(os.path.abspath(data_root))
+    relative = Path(os.path.abspath(path)).relative_to(original_root).as_posix()
+    root = Path(data_root).resolve()
+    path = root / relative
+    path.resolve().relative_to(root)
     result = dict(manifest_schema='rtb-source-manifest/v1', path=relative, feed=feed, symbol=symbol, utc_day=utc_day, source_file_sha256=None, size=None, row_count=None, min_event_ts=None, max_event_ts=None, timestamp_unit='ms', timestamp_unit_suspect=False, rows_outside_utc_day=False, schema_fingerprint=None, id_first=None, id_last=None, completeness='missing', ingestion_producer_revision=None, limitations=[])
     result['inspected_by_revision'] = None
     result['limitations'].append('ingestion_producer_revision unavailable from source')
@@ -118,7 +122,10 @@ def build_dataset_manifest(entries, inventory=None):
     return {'entries': entries, **binding, 'root': hashlib.sha256(_canonical(binding)).hexdigest()}
 
 
-def verify_manifest(manifest, data_root, *, now=None):
+def verify_manifest(manifest, data_root, *, now=None, profile=None):
+    if profile not in (None, 'cache_build'):
+        raise ValueError('unknown dependency profile')
+    data_root = Path(data_root).resolve()
     if not isinstance(manifest, dict):
         return {'status': 'SOURCE_INCOMPLETE', 'reasons': ['invalid manifest structure']}
     entries = manifest.get('entries', [manifest])
@@ -156,8 +163,8 @@ def verify_manifest(manifest, data_root, *, now=None):
         if entry.get('manifest_schema') != 'rtb-source-manifest/v1':
             incomplete.append('invalid manifest schema')
             continue
-        path = (Path(data_root) / entry['path']).resolve()
-        if not path.is_relative_to(Path(data_root).resolve()):
+        path = data_root / entry['path']
+        if not path.resolve().is_relative_to(data_root):
             incomplete.append(entry['path'] + ': path escapes data root')
             continue
         if not path.is_file():
@@ -179,7 +186,11 @@ def verify_manifest(manifest, data_root, *, now=None):
                 changed.append(entry['path'] + ': changed fields: ' + ', '.join(mismatches))
             elif entry['completeness'] not in ('closed_utc_day_verified', 'expected_empty'):
                 incomplete.append(entry['path'] + ': incomplete')
-    return {'status': 'SOURCE_CHANGED' if changed else 'SOURCE_INCOMPLETE' if incomplete else 'CERTIFIED_SOURCE', 'reasons': changed + incomplete}
+    missing_feeds = sorted(CACHE_BUILD_REQUIRED_FEEDS - {e['feed'] for e in entries})
+    scope = {'profile': 'cache_build', 'missing_feeds': missing_feeds, 'complete': not missing_feeds}
+    if profile == 'cache_build' and missing_feeds:
+        incomplete.append('cache_build dependency feeds missing: ' + ', '.join(missing_feeds))
+    return {'status': 'SOURCE_CHANGED' if changed else 'SOURCE_INCOMPLETE' if incomplete else 'CERTIFIED_SOURCE', 'reasons': changed + incomplete, 'dependency_scope': scope}
 
 
 def classify_legacy_cache_artifact(cache_file):

@@ -9,3 +9,6 @@ Completeness labels are `missing`, `partial`, `expected_empty`, `closed_utc_day_
 `inspect --data-dir DIR --symbol BTCUSDT --feed aggTrades --from YYYY-MM-DD --to YYYY-MM-DD --out FILE` writes a dataset manifest outside the data directory. `verify --manifest FILE --data-dir DIR` checks it. Exit 0 means `CERTIFIED_SOURCE`, 1 means `SOURCE_CHANGED` or `SOURCE_INCOMPLETE`, and 2 means usage or operational error. Legacy artifacts without a sidecar are `LEGACY_UNCERTIFIED`.
 
 These tools are observational: they do not change cache keys or gate production. Completeness checks do not prove every underlying event is present. Source bytes and metadata can change during inspection; no snapshot isolation is provided. The manifest is self-hashed, not authenticated, and cannot establish ingestion provenance or independently authorize an expected-empty assertion.
+
+
+CERTIFIED_SOURCE covers only inventoried bytes, not actor dependency closure. Verification reports dependency_scope against the cache-build feed set; use verify --profile cache_build to reject missing feeds. This scope does not establish per-feed coverage or certify cache correctness.
