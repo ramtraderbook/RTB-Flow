@@ -2,6 +2,8 @@
 import argparse
 import datetime as dt
 import json
+import os
+import tempfile
 import sys
 from pathlib import Path
 
@@ -32,6 +34,8 @@ def main(argv=None):
             out = Path(args.out).resolve()
             if out.is_relative_to(root):
                 raise ValueError('output must be outside data directory')
+            if out.exists() and out.stat().st_nlink > 1:
+                raise ValueError('output must not have multiple hard links')
             start = dt.date.fromisoformat(getattr(args, 'from'))
             end = dt.date.fromisoformat(args.to)
             if end < start or args.feed not in ('aggTrades', 'klines_1m', 'oi_history', 'liquidations', 'net_positions', 'funding_rate') or not args.symbol.isalnum():
@@ -39,10 +43,19 @@ def main(argv=None):
             base = root / args.symbol.lower() / args.feed
             days = [start + dt.timedelta(days=i) for i in range((end-start).days+1)]
             entries = [build_source_manifest(base / (d.isoformat() + '.parquet'), feed=args.feed, symbol=args.symbol, utc_day=d.isoformat(), data_root=root) for d in days] if args.feed != 'funding_rate' else [build_source_manifest(base / 'funding_rates.json', feed=args.feed, symbol=args.symbol, utc_day=None, data_root=root)]
-            manifest = build_dataset_manifest(entries)
+            inventory = {'symbol': args.symbol, 'feeds': [args.feed], 'days': [d.isoformat() for d in days] if args.feed != 'funding_rate' else [None]}
+            manifest = build_dataset_manifest(entries, inventory)
             result = verify_manifest(manifest, root)
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+            temp_name = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=out.parent, delete=False) as temp:
+                    temp_name = temp.name
+                    json.dump(manifest, temp, indent=2)
+                os.replace(temp_name, out)
+            finally:
+                if temp_name is not None and os.path.exists(temp_name):
+                    os.unlink(temp_name)
         print(json.dumps(result))
         return 0 if result['status'] == 'CERTIFIED_SOURCE' else 1
     except SystemExit as exc:
