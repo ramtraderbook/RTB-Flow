@@ -167,7 +167,7 @@ def test_run_profile_writes_baseline_with_fake_builder(monkeypatch, tmp_path):
     assert 'builder_import_ns' in report and 'peak_working_set' in report
 
 
-@pytest.mark.parametrize('run_id', ['..', '../escape', '/absolute'])
+@pytest.mark.parametrize('run_id', ['..', '../escape', '/absolute', 'CON', 'nul.txt', 'COM1.log', 'name.', 'name '])
 def test_run_id_rejected_before_builder(tmp_path, run_id):
     args = SimpleNamespace(run_id=run_id, cache_dir=None, skip_pass=False, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data', source_root=tmp_path)
     with pytest.raises(ValueError):
@@ -203,6 +203,7 @@ def test_skip_without_marker_refused(tmp_path, monkeypatch):
 @pytest.mark.parametrize('field', ['from', 'to', 'code_hash'])
 def test_skip_marker_mismatch_refused(tmp_path, monkeypatch, field):
     import json
+    monkeypatch.setattr(profiler.tempfile, 'gettempdir', lambda: str(tmp_path))
     cache = tmp_path / 'rtb_pr0_cache'
     cache.mkdir()
     marker = {'from': 'a', 'to': 'b', 'code_hash': 'fake'}
@@ -217,6 +218,7 @@ def test_skip_marker_mismatch_refused(tmp_path, monkeypatch, field):
 
 def test_skip_replay_invalidates_report(tmp_path, monkeypatch):
     import json
+    monkeypatch.setattr(profiler.tempfile, 'gettempdir', lambda: str(tmp_path))
     cache = tmp_path / 'rtb_pr0_cache'
     cache.mkdir()
     (cache / '.rtb_profile_cache.json').write_text(json.dumps({'from': 'a', 'to': 'b', 'code_hash': 'fake'}))
@@ -298,3 +300,39 @@ def test_load_builder_supports_module_level_dataclasses(tmp_path):
         encoding='utf-8')
     module = profiler.load_builder(tmp_path)
     assert module.main() == 0
+
+
+@pytest.mark.parametrize('artifact', ['.rtb_profile_cache.json', 'day.pkl.gz', '_checkpoints'])
+def test_output_inside_other_cache_refused(tmp_path, artifact):
+    cache = tmp_path / 'other'
+    cache.mkdir()
+    if artifact == '_checkpoints':
+        (cache / artifact).mkdir()
+    else:
+        (cache / artifact).write_text('x')
+    args = SimpleNamespace(run_id='run', cache_dir=None, skip_pass=False, out_dir=cache / 'reports', data_dir=tmp_path / 'data', source_root=tmp_path)
+    with pytest.raises(ValueError):
+        profiler.run_profile(args)
+
+
+def test_skip_builder_only_mutates_copy(tmp_path, monkeypatch):
+    import json, hashlib
+    monkeypatch.setattr(profiler.tempfile, 'gettempdir', lambda: str(tmp_path))
+    cache = tmp_path / 'rtb_pr0_cache'
+    cache.mkdir()
+    (cache / '.rtb_profile_cache.json').write_text(json.dumps({'from': 'a', 'to': 'b', 'code_hash': 'fake'}))
+    (cache / 'cache_build_report.json').write_text('original')
+    before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in cache.iterdir()}
+    args = SimpleNamespace(run_id='different', cache_dir=cache, skip_pass=True, out_dir=tmp_path / 'out', data_dir=tmp_path / 'data', source_root=tmp_path, date_from='a', date_to='b')
+    monkeypatch.setattr(profiler, 'pin_source_root', lambda root: None)
+    monkeypatch.setattr(profiler, 'source_hashes', lambda: {'code_hash': 'fake'})
+    monkeypatch.setattr(profiler, 'load_builder', lambda root: object())
+    monkeypatch.setattr(profiler, 'collect_targets', lambda builder: [])
+    monkeypatch.setattr(profiler, 'collect_metadata', lambda args, cache: {'hashes': {}, 'source_ticks': 0, 'bytes_read': 0, 'bytes_written': 0, 'environment': {}})
+    def invoke(builder, start, end, data, target, **kwargs):
+        assert target != cache
+        (target / 'cache_build_report.json').write_text('changed')
+        return 0
+    monkeypatch.setattr(profiler, 'invoke_builder', invoke)
+    assert profiler.run_profile(args) == 0
+    assert before == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in cache.iterdir()}
