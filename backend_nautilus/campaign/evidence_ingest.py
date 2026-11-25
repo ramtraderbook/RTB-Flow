@@ -378,24 +378,30 @@ class EvidenceIngestStore:
 
     def verify_stored_snapshot(self, campaign_id, candidate_id, kind, path, *, expected_sha256=None):
         """Verify an exact ingested snapshot against its persisted trust root."""
-        path = _safe_path(path)
+        def key(value):
+            # Textual identity only: never touches the filesystem, so an unusable stored
+            # path can neither block other rows nor hide its own legacy status.
+            return os.path.normcase(os.path.abspath(os.fspath(value)))
+        try:
+            wanted = key(path)
+        except (TypeError, ValueError):
+            raise EvidenceRejected('stored signature binding unavailable')
         rows = []
         for row in self.records(campaign_id, candidate_id, kind):
             if row.get('superseded_by') is not None:
                 continue
             try:
-                stored = _safe_path(row['snapshot_copy_path'])
-                _checked_lstat(stored)
-            except (EvidenceRejected, OSError, TypeError, ValueError):
-                if row.get('signing_key_id'):
-                    raise EvidenceRejected('stored signature binding unavailable')
+                if key(row['snapshot_copy_path']) == wanted:
+                    rows.append(row)
+            except (TypeError, ValueError, KeyError):
                 continue
-            if stored == path:
-                rows.append(row)
         if len(rows) != 1:
             raise EvidenceRejected('stored signature binding unavailable')
         if not rows[0].get('signing_key_id'):
+            # S4: a legacy unsigned session is excluded even when its folder is gone.
             raise EvidenceRejected('unsigned_legacy' if kind == 'testnet' else 'stored signature binding unavailable')
+        # Signed rows: the strict path checks still apply and fail closed.
+        path = _safe_path(path)
         raw = _read_file(path)
         digest = _digest(raw)
         if digest != rows[0]['snapshot_sha256'] or (expected_sha256 is not None and digest != expected_sha256):

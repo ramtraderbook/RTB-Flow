@@ -219,11 +219,12 @@ def test_checkpoint_fail_rejects_changed_config_link(opt_env):
             expected_state='IDEA', expected_approved_params_sha256=store.get_candidate_full('d')['approved_params_sha256'])
         return result
 
-    with pytest.raises(StaleStateError):
-        _run(opt_env, store, config, change_link, released)
-    assert released == [False]
+    outcome = _run(opt_env, store, config, change_link, released)
+    assert outcome['status'] == 'BLOCKED' and released == [False]
     assert store.get_candidate_full('d')['state'] == 'IDEA'
-    assert store.list_gate_results('d') == []
+    rows = store.list_gate_results('d')
+    assert [r['verdict'] for r in rows] == ['INCONCLUSIVE']  # executed points still counted
+    assert json.loads(rows[0]['details_json'])['dispatches']
     assert store._conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 0
 
 

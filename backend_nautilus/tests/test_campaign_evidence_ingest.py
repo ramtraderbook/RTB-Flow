@@ -99,9 +99,23 @@ def test_stored_snapshot_ignores_unusable_legacy_but_not_signed(evidence, monkey
         return safe(path, **kwargs)
     monkeypatch.setattr(module, '_safe_path', inspect)
     assert store.verify_stored_snapshot('c', 'd', 'paper', row['snapshot_copy_path']) == Path(row['snapshot_copy_path']).read_bytes()
+    # An unusable signed row neither blocks other rows nor is accepted itself.
     bad['signing_key_id'] = 'signed'
+    assert store.verify_stored_snapshot('c', 'd', 'paper', row['snapshot_copy_path']) == Path(row['snapshot_copy_path']).read_bytes()
     with pytest.raises(module.EvidenceRejected):
-        store.verify_stored_snapshot('c', 'd', 'paper', row['snapshot_copy_path'])
+        store.verify_stored_snapshot('c', 'd', 'paper', 'unusable')
+
+
+def test_missing_legacy_testnet_folder_is_still_excluded_as_legacy(evidence, monkeypatch, tmp_path):
+    from backend_nautilus.campaign import evidence_ingest as module
+    row = ingest(evidence)
+    store = module.EvidenceIngestStore(evidence[0])
+    gone = str(tmp_path / 'deleted-session' / 'snapshot.json')
+    legacy = dict(row, evidence_id='old', snapshot_copy_path=gone, signing_key_id=None)
+    monkeypatch.setattr(store, 'records', lambda *args: [legacy])
+    with pytest.raises(module.EvidenceRejected) as caught:
+        store.verify_stored_snapshot('c', 'd', 'testnet', gone)
+    assert caught.value.reason == 'unsigned_legacy'
 
 
 @pytest.mark.parametrize('reason', ['payload_hash_mismatch', 'key_mismatch'])

@@ -2821,9 +2821,29 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
         except Exception as exc:
             state.last_error = str(exc)
             try:
-                _atomic_write_json(error_path, {'schema': 'rtb-signing-error-v1',
+                # JD-A-401: never resolve the sidecar through a link: write a temp file in
+                # the session directory and replace the sidecar name itself.
+                record = json.dumps({'schema': 'rtb-signing-error-v1',
                     'snapshot_sha256': hashlib.sha256(payload).hexdigest(),
-                    'error': state.last_error, 'key_id': state[0]}, indent=None)
+                    'error': state.last_error, 'key_id': state[0]}, allow_nan=False).encode('utf-8')
+                directory = os.path.dirname(os.path.abspath(error_path))
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile('wb', delete=False, dir=directory,
+                                                     prefix='.signing_error.', suffix='.tmp') as handle:
+                        temporary = handle.name
+                        handle.write(record)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary, error_path)
+                    temporary = None
+                finally:
+                    # Never leave a temp file behind when the replace fails (JD-A-401 r2).
+                    if temporary is not None:
+                        try:
+                            os.unlink(temporary)
+                        except OSError:
+                            pass
             except Exception as record_exc:
                 log.error('Could not record snapshot signing error %s: %s', error_path, record_exc)
             # Dedupe by error KIND (type + errno), not message: Windows messages embed

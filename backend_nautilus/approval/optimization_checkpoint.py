@@ -238,11 +238,24 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             return {'status': 'BLOCKED', 'state': candidate['state'],
                     'error': 'optimization: approval or state changed during the run'}
         if verdict == Verdict.FAIL:
-            store.apply_gate_evidence_and_transition(
-                **evidence, details_json=json.dumps(details, sort_keys=True, separators=(',', ':')),
-                from_state=candidate['state'], to_state=CampaignState.CANDIDATE_REJECTED.value,
-                ts_ms=timestamp, actor=actor, reason='optimization found no profitable shortlisted point',
-                expected_approved_params_sha256=candidate['approved_params_sha256'], expected_config_id=config_id)
+            from backend_nautilus.campaign.errors import StaleStateError
+            try:
+                store.apply_gate_evidence_and_transition(
+                    **evidence, details_json=json.dumps(details, sort_keys=True, separators=(',', ':')),
+                    from_state=candidate['state'], to_state=CampaignState.CANDIDATE_REJECTED.value,
+                    ts_ms=timestamp, actor=actor, reason='optimization found no profitable shortlisted point',
+                    expected_approved_params_sha256=candidate['approved_params_sha256'], expected_config_id=config_id)
+            except StaleStateError:
+                # The run's state/approval/link changed underneath it: record the executed
+                # points as trials and stop without a terminal decision (JD-B-405).
+                stale = {'verdict': Verdict.INCONCLUSIVE.value, 'reason': 'candidate changed during the run',
+                         'plan_digest': digest, 'replay_identity': identity, 'base_config_id': config_id,
+                         'dispatches': _dispatches(artifact, is_window)}
+                store.record_gate_evidence_only(**common, verdict=Verdict.INCONCLUSIVE.value, artifact_path=None,
+                                                artifact_sha256=None,
+                                                details_json=json.dumps(stale, sort_keys=True, separators=(',', ':')))
+                return {'status': 'BLOCKED', 'state': candidate['state'],
+                        'error': 'optimization: candidate changed during the run'}
             ok = True
             return {'status': 'ADVANCED', 'state': CampaignState.CANDIDATE_REJECTED.value, 'gate': GATE_ID}
         winner_bytes = files[winner['point_id']]
