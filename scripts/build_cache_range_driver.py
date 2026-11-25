@@ -395,10 +395,8 @@ def _marker_is_valid(
     # SAVE-day, compare its stored artifact metadata (warmup_days,
     # chunk_start_day) against the recomputed per-chunk expected values —
     # inline, off the SAME single storage.load() this function already does
-    # (no second read introduced; day_cached_with_matching_warmup is
-    # deliberately NOT called here — it does exists()+_is_corrupt()+
-    # load_metadata_only()+load(), reintroducing the double/triple read
-    # WU-R2-FIX4 (below) already collapsed into one).
+    # (no second read introduced; day_cached_with_matching_warmup also
+    # decodes once, but calling it here would read the artifact again).
     #
     # Correctness: the union of chunk[wcount:] across all chunks equals
     # every day in [range_from, range_to] — chunk i>=1's warmup prefix is
