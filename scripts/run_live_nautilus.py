@@ -2740,7 +2740,7 @@ def _handle_testnet_reconciliation(
                 "session_id": getattr(args, "session_id", None),
             })
             os.makedirs(os.path.dirname(snapshot_file), exist_ok=True)
-            _write_signed_session_snapshot(snapshot_file, diagnostic, log, _init_snapshot_signing(args, log))
+            _write_signed_session_snapshot(snapshot_file, diagnostic, log, _init_snapshot_signing(args, log), final=True)
         except Exception as snap_exc:
             log.warning(
                 "Could not persist reconciliation-refused diagnostic snapshot: %s",
@@ -2795,8 +2795,23 @@ _snapshot_locks: dict[str, threading.Lock] = {}
 _snapshot_legacy_states = {}
 
 
-def _write_signed_session_snapshot(path, snapshot, log, signing_key):
+def _sync_diagnostic_directory(directory, log):
+    """Sync directory metadata where supported; diagnostics never block shutdown."""
+    if os.name == 'nt':
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        log.warning('Could not sync signing diagnostic directory: %s', exc)
+
+
+def _write_signed_session_snapshot(path, snapshot, log, signing_key, *, final=False):
     """Serialize each snapshot and its sidecar; sign the exact published bytes."""
+    path = os.fspath(path)
     identity = os.path.normcase(os.path.realpath(path))
     with _snapshot_locks_guard:
         lock = _snapshot_locks.setdefault(identity, threading.Lock())
@@ -2821,6 +2836,8 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
         except Exception as exc:
             state.last_error = str(exc)
             try:
+                if not final:
+                    raise StopIteration
                 # JD-A-401: never resolve the sidecar through a link: write a temp file in
                 # the session directory and replace the sidecar name itself.
                 record = json.dumps({'schema': 'rtb-signing-error-v1',
@@ -2837,6 +2854,7 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
                         os.fsync(handle.fileno())
                     os.replace(temporary, error_path)
                     temporary = None
+                    _sync_diagnostic_directory(directory, log)
                 finally:
                     # Never leave a temp file behind when the replace fails (JD-A-401 r2).
                     if temporary is not None:
@@ -2844,6 +2862,8 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
                             os.unlink(temporary)
                         except OSError:
                             pass
+            except StopIteration:
+                pass
             except Exception as record_exc:
                 log.error('Could not record snapshot signing error %s: %s', error_path, record_exc)
             # Dedupe by error KIND (type + errno), not message: Windows messages embed
@@ -2853,8 +2873,11 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key):
                 state.logged_errors.add(error)
                 log.error("Could not sign session snapshot %s: %s", path, exc)
         else:
+            if not final:
+                return
             try:
                 os.unlink(error_path)
+                _sync_diagnostic_directory(os.path.dirname(os.path.abspath(error_path)), log)
             except FileNotFoundError:
                 pass
             except OSError as exc:
@@ -3718,7 +3741,7 @@ class _PublisherThread(threading.Thread):
             snapshot = self._build_snapshot()  # re-reads native ledger incl. final trade
             snapshot["status"] = "offline"
             snapshot["heartbeat_ts"] = int(time.time() * 1000)
-            _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key)
+            _write_signed_session_snapshot(self._SNAPSHOT_FILE, snapshot, self._log, self._signing_key, final=True)
             self._log.info(
                 "Final offline snapshot persisted: %d trades",
                 len(snapshot.get("trade_history", [])),

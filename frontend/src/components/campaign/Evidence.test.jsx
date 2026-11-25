@@ -61,6 +61,22 @@ describe('post-paper evidence', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('409: identity mismatch')
     expect(JSON.parse(posts()[0][1].body)).toEqual({kind:'testnet',session_dir:'logs/sessions/s'})
   })
+  it.each([
+    ['key_unavailable', 'Clave de firma no disponible'],
+    ['signing_failed', 'Falló la firma'],
+    ['signing_disabled', 'Firma deshabilitada'],
+    ['signature_missing', 'Falta la firma'],
+    [null, '409: unsigned'],
+    ['private secret', '409: unsigned'],
+  ])('shows safe signing diagnostic %s', async (cause, expected) => {
+    setup(); const base = fetch.getMockImplementation()
+    fetch.mockImplementation((url, opts) => opts?.method === 'POST' ? Promise.resolve({ok:false,status:409,headers:new Headers(cause ? {'X-RTB-Evidence-Signing-Cause':cause} : {}),json:async()=>({detail:'unsigned'})}) : base(url, opts))
+    fireEvent.change(screen.getByLabelText('Tipo de evidencia'), {target:{value:'testnet'}})
+    fireEvent.change(screen.getByLabelText('Directorio de sesión'), {target:{value:'s'}})
+    fireEvent.click(screen.getByRole('button',{name:'Ingerir evidencia'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent(expected)
+    expect(screen.getByRole('alert')).not.toHaveTextContent('private secret')
+  })
   it('sends explicit policy and real evidence opt-in', async () => {
     setup(); fireEvent.change(screen.getByLabelText('Mínimo de sesiones testnet'),{target:{value:'21'}})
     fireEvent.change(screen.getByLabelText('Edad máxima testnet (días)'),{target:{value:'0'}})

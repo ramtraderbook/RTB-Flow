@@ -300,6 +300,79 @@ def test_evidence_real_refusal_preserves_database(tmp_path, monkeypatch):
     assert db.read_bytes() == before
 
 
+@pytest.mark.parametrize('reason,cause,expected', [
+    ('unsigned', 'key_unavailable', 'key_unavailable'),
+    ('unsigned', 'signing_failed', 'signing_failed'),
+    ('unsigned', 'signing_disabled', 'signing_disabled'),
+    ('unsigned', 'signature_missing', 'signature_missing'),
+    ('unsigned', None, None),
+    ('unsigned', 'private secret', None),
+    ('identity mismatch', 'key_unavailable', None),
+])
+def test_evidence_signing_diagnostic_header(tmp_path, monkeypatch, reason, cause, expected):
+    from backend_nautilus.api import campaign_actions as actions
+    from backend.lab_app import LAB_CORS_ORIGINS
+    from fastapi.middleware.cors import CORSMiddleware
+    db = tmp_path / 'sentinel.db'
+    db.write_bytes(b'unchanged')
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_db_path', lambda: db)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kw: None)
+    def reject(*args, **kwargs):
+        exc = actions.EvidenceRejected(reason, signing_cause=cause)
+        exc.signing_cause = cause  # Exercise the API boundary independently of the producer.
+        raise exc
+    monkeypatch.setattr(actions.EvidenceIngestStore, 'ingest', reject)
+    app = FastAPI()
+    app.add_middleware(CORSMiddleware, allow_origins=LAB_CORS_ORIGINS, allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
+    app.include_router(actions.router)
+    response = request(app, '/api/campaigns/c/candidates/d/evidence', method='POST',
+                       headers={'Origin': 'http://localhost:5173'}, payload={'kind': 'testnet', 'session_dir': 's'})
+    assert response.status_code == 409 and response.json() == {'detail': reason}
+    assert response.headers.get('X-RTB-Evidence-Signing-Cause') == expected
+    if expected:
+        assert 'x-rtb-evidence-signing-cause' in response.headers.get('access-control-expose-headers', '').lower()
+    assert db.read_bytes() == b'unchanged'
+
+
+def test_lab_factory_session_sidecar_exception_is_narrow(tmp_path, monkeypatch):
+    from backend.lab_app import create_lab_app
+    from backend_nautilus.api import campaign_actions as actions
+    monkeypatch.setenv('RTB_DB_PATH', str(tmp_path / 'db.sqlite'))
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')
+    monkeypatch.delenv('RTB_LAB_GENERATOR', raising=False)
+    monkeypatch.delenv('RTB_LAB_AI', raising=False)
+    monkeypatch.setattr(actions, '_RESULTS_ROOT', tmp_path)
+    monkeypatch.setattr(actions, '_ensure_exists', lambda **kwargs: None)
+    session = tmp_path / 'session'
+    session.mkdir()
+    target = tmp_path / 'target'
+    target.write_text('untouched')
+    try:
+        (session / 'snapshot.json.signing_error.json').symlink_to(target)
+    except OSError:
+        pytest.skip('symlink unavailable')
+    def reject(*args, **kwargs):
+        raise actions.EvidenceRejected('unsigned', signing_cause='signature_missing')
+    monkeypatch.setattr(actions.EvidenceIngestStore, 'ingest', reject)
+    app = create_lab_app()
+    url = '/api/campaigns/c/candidates/d/evidence'
+    headers = {'Origin': 'http://localhost:5173'}
+    body = {'kind': 'paper', 'session_dir': str(session)}
+    response = request(app, url, method='POST', headers=headers, payload=body)
+    assert response.status_code == 409
+    assert response.headers['x-rtb-evidence-signing-cause'] == 'signature_missing'
+    assert 'x-rtb-evidence-signing-cause' in response.headers['access-control-expose-headers'].lower()
+    response = request(app, url, method='POST', payload={**body, 'replay_dir': str(session)})
+    assert response.status_code == 422
+    nested = session / 'nested'
+    nested.mkdir()
+    (nested / 'snapshot.json.signing_error.json').symlink_to(target)
+    assert request(app, url, method='POST', payload=body).status_code == 422
+    assert target.read_text() == 'untouched'
+
+
 def test_postpaper_run_policy_flags(tmp_path, monkeypatch):
     from backend_nautilus.api import campaign_actions as actions
     monkeypatch.setenv('RTB_LIVE_API_TOKEN', '')

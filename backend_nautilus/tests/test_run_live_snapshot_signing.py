@@ -20,6 +20,27 @@ def test_final_snapshot_signed(tmp_path, monkeypatch):
     assert block == {'enabled': True, 'key_id': Fake._signing_key[0], 'last_error': None}
 
 
+def test_refusal_is_final_and_mainnet_none_leaves_sidecar(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scripts import run_live_nautilus as live
+    import logging
+    import pytest
+    path = tmp_path / 'snapshot.json'
+    sidecar = tmp_path / 'snapshot.json.signing_error.json'
+    sidecar.write_text('keep')
+    live._write_signed_session_snapshot(path, {}, logging.getLogger('test'), None, final=True)
+    assert sidecar.read_text() == 'keep'
+    monkeypatch.setattr(live, '_read_real_portfolio_position', lambda *args: None)
+    monkeypatch.setattr(live, '_reconcile_testnet_state', lambda *args, **kwargs: (_ for _ in ()).throw(live.TestnetReconciliationRefusedError('refused')))
+    calls = []
+    monkeypatch.setattr(live, '_init_snapshot_signing', lambda *args: None)
+    monkeypatch.setattr(live, '_write_signed_session_snapshot', lambda *args, **kwargs: calls.append(kwargs))
+    with pytest.raises(SystemExit) as exc:
+        live._handle_testnet_reconciliation(None, None, {}, None, SimpleNamespace(), str(path))
+    assert exc.value.code == 2
+    assert calls == [{'final': True}]
+
+
 def test_signing_error_does_not_interrupt_final_snapshot(tmp_path, monkeypatch, caplog):
     from scripts.run_live_nautilus import _PublisherThread, _init_snapshot_signing
     from backend_nautilus.campaign import evidence_signing
@@ -88,7 +109,7 @@ def test_snapshot_fsync_on_mainnet_and_shutdown(tmp_path, monkeypatch):
         def _build_snapshot(self):
             return {'trade_history': []}
     live._PublisherThread.write_final_snapshot(Fake())
-    assert len(syncs) == 2  # snapshot fsync only, not the sidecar
+    assert len(syncs) >= 2  # final cleanup may sync its parent directory
 
 
 def test_signing_failure_is_reported_in_next_signed_snapshot(tmp_path, monkeypatch, caplog):
@@ -102,17 +123,49 @@ def test_signing_failure_is_reported_in_next_signed_snapshot(tmp_path, monkeypat
     monkeypatch.setattr(evidence_signing, 'sign_bytes', fail)
     path = tmp_path / 'snapshot.json'
     for _ in range(2):
-        live._write_signed_session_snapshot(str(path), {}, logging.getLogger('test'), key)
+        live._write_signed_session_snapshot(path, {}, logging.getLogger('test'), key)
     assert caplog.text.count('sidecar failed') == 1
     import hashlib
     error_path = tmp_path / 'snapshot.json.signing_error.json'
+    assert not error_path.exists()
+    live._write_signed_session_snapshot(path, {}, logging.getLogger('test'), key, final=True)
     assert json.loads(error_path.read_text()) == {'schema': 'rtb-signing-error-v1', 'snapshot_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'error': 'sidecar failed', 'key_id': key[0]}
     monkeypatch.setattr(evidence_signing, 'sign_bytes', original)
-    live._write_signed_session_snapshot(str(path), {}, logging.getLogger('test'), key)
+    live._write_signed_session_snapshot(path, {}, logging.getLogger('test'), key)
     assert evidence_signing.verify_snapshot(path) == (True, None)
+    assert error_path.exists()
+    live._write_signed_session_snapshot(path, {}, logging.getLogger('test'), key, final=True)
     assert not error_path.exists()
     assert json.loads(path.read_text())['evidence_signing'] == {
         'enabled': True, 'key_id': key[0], 'last_error': 'sidecar failed'}
+
+
+def test_final_diagnostic_replace_failure_cleans_temp(tmp_path, monkeypatch, caplog):
+    from scripts import run_live_nautilus as live
+    from backend_nautilus.campaign import evidence_signing
+    monkeypatch.setattr(evidence_signing, 'sign_bytes', lambda *args: (_ for _ in ()).throw(OSError('sign failure')))
+    original = live.os.replace
+    def replace(source, dest):
+        if str(dest).endswith('.signing_error.json'):
+            raise OSError('replace failure')
+        return original(source, dest)
+    monkeypatch.setattr(live.os, 'replace', replace)
+    live._write_signed_session_snapshot(tmp_path / 'snapshot.json', {}, logging.getLogger('test'), ('id', b'key'), final=True)
+    assert (tmp_path / 'snapshot.json').is_file()
+    assert not list(tmp_path.glob('.signing_error.*.tmp'))
+    assert 'replace failure' in caplog.text
+
+
+def test_routine_never_unlinks_diagnostic(tmp_path, monkeypatch):
+    from scripts import run_live_nautilus as live
+    from backend_nautilus.campaign import evidence_signing
+    monkeypatch.setattr(evidence_signing, 'sign_bytes', lambda *args: None)
+    original = live.os.unlink
+    def guarded(path, *args, **kwargs):
+        assert not str(path).endswith('.signing_error.json')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(live.os, 'unlink', guarded)
+    live._write_signed_session_snapshot(tmp_path / 'snapshot.json', {}, logging.getLogger('test'), ('id', b'key'))
 
 
 def test_concurrent_writers_publish_matching_pair(tmp_path, monkeypatch):

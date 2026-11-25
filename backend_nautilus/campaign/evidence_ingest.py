@@ -28,8 +28,10 @@ from backend_nautilus.campaign.evidence_signing import _verify_bytes
 class EvidenceRejected(ValueError):
     """The supplied evidence cannot be bound to this candidate."""
 
-    def __init__(self, reason, message=None):
+    def __init__(self, reason, message=None, *, signing_cause=None):
         self.reason = reason
+        allowed = {'key_unavailable', 'signing_failed', 'signing_disabled', 'signature_missing'}
+        self.signing_cause = signing_cause if reason == 'unsigned' and signing_cause in allowed else None
         super().__init__(message or reason)
 
 
@@ -41,7 +43,7 @@ _DDL = '''CREATE TABLE IF NOT EXISTS campaign_ingested_evidence (
     ingested_at_ms INTEGER NOT NULL, signing_key_id TEXT)'''
 
 
-def _safe_path(value, *, tree=False):
+def _safe_path(value, *, tree=False, session_tree=False):
     text = os.fspath(value)
     drive, tail = ntpath.splitdrive(text)
     parts = re.split(r'[\\/]+', tail)
@@ -73,6 +75,8 @@ def _safe_path(value, *, tree=False):
                     if count > 100000:
                         raise EvidenceRejected('directory too large')
                     child = Path(entry.path)
+                    if session_tree and current == path and entry.name == 'snapshot.json.signing_error.json':
+                        continue
                     info = check(child)
                     if info is not None and stat.S_ISDIR(info.st_mode):
                         pending.append(child)
@@ -92,17 +96,21 @@ def _checked_lstat(path):
     return info
 
 
-def _read_file(path):
+def _read_file(path, *, max_bytes=None):
     path = _safe_path(path)
     try:
         parents = [(p, _identity(_checked_lstat(p))) for p in reversed(path.parents)]
         before = _checked_lstat(path)
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+        if not stat.S_ISREG(before.st_mode) or (max_bytes is not None and before.st_size > max_bytes):
+            raise EvidenceRejected('file cannot be safely read')
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
         with os.fdopen(fd, 'rb') as stream:
             opened = os.fstat(stream.fileno())
             if not stat.S_ISREG(opened.st_mode) or _identity(before) != _identity(opened):
                 raise EvidenceRejected('file identity changed')
-            raw = stream.read()
+            raw = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+            if max_bytes is not None and len(raw) > max_bytes:
+                raise EvidenceRejected('file too large')
             if _identity(_checked_lstat(path)) != _identity(opened):
                 raise EvidenceRejected('file identity changed')
         for parent, identity in parents:
@@ -113,11 +121,11 @@ def _read_file(path):
         raise EvidenceRejected('path cannot be safely read') from exc
 
 
-def _json_file(path, expected):
+def _json_file(path, expected, *, max_bytes=None):
     try:
-        raw = _read_file(path)
+        raw = _read_file(path, max_bytes=max_bytes)
         value = json.loads(raw)
-    except (OSError, ValueError, UnicodeError) as exc:
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
         if isinstance(exc, EvidenceRejected):
             raise
         raise EvidenceRejected('invalid evidence JSON') from exc
@@ -215,7 +223,7 @@ class EvidenceIngestStore:
     def ingest(self, kind, campaign_id, candidate_id, session_dir, now_ms, replay_dir=None, *, evidence_root, supersede=None, supersede_reason=None):
         if kind not in ('paper', 'testnet'):
             raise EvidenceRejected('invalid kind')
-        session = _safe_path(session_dir, tree=True)
+        session = _safe_path(session_dir, tree=True, session_tree=True)
         root = _safe_path(evidence_root)
         if not session.is_dir():
             raise EvidenceRejected('session directory missing')
@@ -226,22 +234,22 @@ class EvidenceIngestStore:
         except EvidenceRejected as exc:
             if exc.reason != 'unsigned':
                 raise
-            details = []
+            cause = 'signature_missing'
             block = snapshot.get('evidence_signing')
             if isinstance(block, dict):
-                if block.get('enabled') is False:
-                    details.append('signing disabled')
                 if isinstance(block.get('last_error'), str) and block['last_error']:
-                    details.append('last signing error: ' + block['last_error'])
+                    cause = 'signing_failed' if block.get('key_id') else 'key_unavailable'
+                elif block.get('enabled') is False:
+                    cause = 'signing_disabled'
             try:
-                _, sidecar = _json_file(session / 'snapshot.json.signing_error.json', dict)
+                _, sidecar = _json_file(session / 'snapshot.json.signing_error.json', dict, max_bytes=65536)
                 if (sidecar.get('schema') == 'rtb-signing-error-v1'
                         and sidecar.get('snapshot_sha256') == _digest(raw)
                         and isinstance(sidecar.get('error'), str) and sidecar['error']):
-                    details.append('signing error: ' + sidecar['error'])
-            except (EvidenceRejected, OSError, ValueError):
+                    cause = 'signing_failed' if sidecar.get('key_id') else 'key_unavailable'
+            except (EvidenceRejected, OSError, ValueError, RecursionError):
                 pass
-            raise EvidenceRejected('unsigned', 'unsigned' + (': ' + '; '.join(details) if details else '')) from exc
+            raise EvidenceRejected('unsigned', 'unsigned: ' + cause.replace('_', ' '), signing_cause=cause) from exc
         signing_key_id = json.loads(signature)['key_id']
         if snapshot.get('status') != 'offline' or snapshot.get('mode') != kind:
             raise EvidenceRejected('session is not offline in requested mode')

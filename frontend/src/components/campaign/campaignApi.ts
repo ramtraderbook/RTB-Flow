@@ -195,13 +195,22 @@ export interface FunnelData { funnel: { status: string; shortlist_k: number; win
 export interface Preflight { ok: boolean; items: { id: string; severity: string; status: string; detail: string }[] }
 const campaignPath = (id: string) => `${API_BASE}/api/campaigns/${encodeURIComponent(id)}`
 const candidatePath = (id: string, candidate: string) => `${campaignPath(id)}/candidates/${encodeURIComponent(candidate)}`
-async function postJson<T>(url: string, body: unknown, token: string): Promise<T> {
+async function postJson<T>(url: string, body: unknown, token: string, evidence = false): Promise<T> {
   let response: Response
   try { response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-RTB-Campaign-Action': '1', ...(token ? { 'X-RTB-Live-Token': token } : {}) }, body: JSON.stringify(body) }) }
   catch (error: any) { throw { status: 0, detail: error?.message ?? 'network error' } as ApiError }
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    throw { status: response.status, detail: typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? `HTTP ${response.status}`) } as ApiError
+    let detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? `HTTP ${response.status}`)
+    if (evidence && response.status === 409 && detail === 'unsigned') {
+      const labels: Record<string, string> = {
+        key_unavailable: 'Clave de firma no disponible', signing_failed: 'Falló la firma',
+        signing_disabled: 'Firma deshabilitada', signature_missing: 'Falta la firma',
+      }
+      const cause = response.headers?.get('X-RTB-Evidence-Signing-Cause')
+      if (cause && Object.hasOwn(labels, cause)) detail += ` — ${labels[cause]}`
+    }
+    throw { status: response.status, detail } as ApiError
   }
   return response.json() as Promise<T>
 }
@@ -210,7 +219,7 @@ export const addVariant = (id: string, body: { config_id: string; candidate_id: 
 export const approveParameters = (id: string, candidate: string, body: { config_id: string; params: Record<string, unknown>; expected_yaml_sha256: string }, token: string) => postJson<unknown>(`${candidatePath(id, candidate)}/approve-parameters`, body, token)
 export const campaignPreflight = (id: string, candidate: string, body: { stage?: string }, token: string) => postJson<Preflight>(`${candidatePath(id, candidate)}/preflight`, body, token)
 export interface EvidenceRecord { evidence_id: string; kind: 'paper' | 'testnet'; session_id: string; ingested_at_ms: number; snapshot_sha256: string; superseded_by?: string | null }
-export const ingestEvidence = (id: string, candidate: string, body: { kind: 'paper' | 'testnet'; session_dir: string; replay_dir?: string; supersede?: string; supersede_reason?: string }, token: string) => postJson<EvidenceRecord>(`${candidatePath(id, candidate)}/evidence`, body, token)
+export const ingestEvidence = (id: string, candidate: string, body: { kind: 'paper' | 'testnet'; session_dir: string; replay_dir?: string; supersede?: string; supersede_reason?: string }, token: string) => postJson<EvidenceRecord>(`${candidatePath(id, candidate)}/evidence`, body, token, true)
 export const listEvidence = (id: string, candidate: string) => getJson<EvidenceRecord[]>(`${candidatePath(id, candidate)}/evidence`)
 export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string; latency_results_root?: string; scenarios_results_root?: string; wfo_max_fold_profit_share?: number; dsr_min?: number; sensitivity_n_trials?: number; testnet_min_sessions?: number; testnet_max_age_days?: number; allow_real_approval_evidence?: boolean }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
 export const openFunnel = (id: string, k: number, token: string) => postJson<unknown>(`${campaignPath(id)}/funnel/open`, { k }, token)

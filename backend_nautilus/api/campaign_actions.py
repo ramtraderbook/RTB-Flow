@@ -241,7 +241,7 @@ def _validate_lexical_path(value, name):
         raise HTTPException(422, f'{name} has an invalid path')
 
 
-def _reject_reparse(path, name):
+def _reject_reparse(path, name, *, session_tree=False):
     def check(item):
         try:
             info = os.stat(item, follow_symlinks=False)
@@ -267,6 +267,8 @@ def _reject_reparse(path, name):
                     if count > 100000:
                         raise HTTPException(422, f'{name} directory is too large to validate')
                     child = Path(entry.path)
+                    if session_tree and current == path and entry.name == 'snapshot.json.signing_error.json':
+                        continue
                     child_info = check(child)
                     if child_info is not None and stat.S_ISDIR(child_info.st_mode):
                         pending.append(child)
@@ -337,7 +339,7 @@ def _evidence_path(value, name):
             return False
     if not any(inside(root) for root in roots):
         raise HTTPException(422, f'{name} must resolve inside results or sessions root')
-    _reject_reparse(path, name)
+    _reject_reparse(path, name, session_tree=name == 'session_dir')
     resolved = path.resolve()
     if not any(resolved.is_relative_to(root) for root in roots):
         raise HTTPException(422, f'{name} must resolve inside results or sessions root')
@@ -355,7 +357,13 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
                                                        _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
                                                        supersede=body.supersede, supersede_reason=body.supersede_reason)
     except EvidenceRejected as exc:
-        raise HTTPException(409, exc.reason) from exc
+        cause = exc.signing_cause
+        allowed = {'key_unavailable', 'signing_failed', 'signing_disabled', 'signature_missing'}
+        headers = None
+        if exc.reason == 'unsigned' and cause in allowed:
+            headers = {'X-RTB-Evidence-Signing-Cause': cause,
+                       'Access-Control-Expose-Headers': 'X-RTB-Evidence-Signing-Cause'}
+        raise HTTPException(409, exc.reason, headers=headers) from exc
 
 
 @router.get('/{campaign_id}/candidates/{candidate_id}/evidence')

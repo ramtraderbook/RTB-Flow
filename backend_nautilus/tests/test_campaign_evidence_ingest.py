@@ -56,6 +56,66 @@ def test_ingest_rejects_missing_session_without_mutating_database(tmp_path):
     assert db.read_bytes() == before
 
 
+@pytest.mark.parametrize('diagnostic', ['oversized', 'nonregular'])
+def test_unreadable_diagnostic_is_ignored(evidence, monkeypatch, diagnostic):
+    import stat
+    from backend_nautilus.campaign import evidence_ingest as module
+    db, session, replay, snapshot, root = evidence
+    path = session / 'snapshot.json.signing_error.json'
+    path.write_text('x' * (65537 if diagnostic == 'oversized' else 1))
+    if diagnostic == 'nonregular':
+        original = module._checked_lstat
+        def inspect(p):
+            info = original(p)
+            if p == path:
+                class Nonregular:
+                    st_mode = stat.S_IFIFO
+                    def __getattr__(self, name):
+                        return getattr(info, name)
+                return Nonregular()
+            return info
+        monkeypatch.setattr(module, '_checked_lstat', inspect)
+    before = db.read_bytes()
+    with pytest.raises(module.EvidenceRejected) as caught:
+        module.EvidenceIngestStore(db).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
+    assert caught.value.reason == 'unsigned'
+    assert caught.value.signing_cause == 'signature_missing'
+    assert db.read_bytes() == before
+
+
+def test_deep_diagnostic_and_key_error_are_safe(evidence):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    db, session, replay, snapshot, root = evidence
+    snapshot['evidence_signing'] = {'enabled': False, 'key_id': None, 'last_error': 'secret raw error'}
+    (session / 'snapshot.json').write_text(json.dumps(snapshot))
+    (session / 'snapshot.json.signing_error.json').write_text('[' * 2000 + ']' * 2000)
+    before = db.read_bytes()
+    with pytest.raises(EvidenceRejected) as caught:
+        EvidenceIngestStore(db).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
+    assert caught.value.reason == 'unsigned'
+    assert caught.value.signing_cause == 'key_unavailable'
+    assert 'secret raw error' not in str(caught.value)
+    assert db.read_bytes() == before
+
+
+def test_optional_sidecar_link_does_not_block_signed_or_unsigned(evidence, tmp_path):
+    from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
+    db, session, replay, _, root = evidence
+    target = tmp_path / 'target'
+    target.write_text('untouched')
+    try:
+        (session / 'snapshot.json.signing_error.json').symlink_to(target)
+    except OSError:
+        pytest.skip('symlink unavailable')
+    before = db.read_bytes()
+    with pytest.raises(EvidenceRejected) as exc:
+        EvidenceIngestStore(db).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
+    assert exc.value.reason == 'unsigned'
+    assert db.read_bytes() == before
+    assert ingest(evidence)['kind'] == 'paper'
+    assert target.read_text() == 'untouched'
+
+
 def test_unsigned_refused_without_database_changes(evidence):
     from backend_nautilus.campaign.evidence_ingest import EvidenceRejected
     before = evidence[0].read_bytes()
@@ -79,9 +139,8 @@ def test_unsigned_explanation(evidence, source):
         EvidenceIngestStore(db).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
     assert exc.value.reason == 'unsigned'
     message = str(exc.value)
-    assert ('disabled' in message) == (source == 'disabled')
-    assert ('key unavailable' in message) == (source == 'last_error')
-    assert ('sign failure' in message) == (source == 'sidecar')
+    assert exc.value.signing_cause == {'disabled': 'signing_disabled', 'last_error': 'key_unavailable', 'sidecar': 'key_unavailable', 'stale': 'signature_missing'}[source]
+    assert 'sign failure' not in message
     assert db.read_bytes() == before
 
 
