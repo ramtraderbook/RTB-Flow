@@ -1,0 +1,20 @@
+[package]
+name = "rtb_rust_poc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rtb_rust_poc"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["extension-module", "generate-import-lib"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+# No fast-math exists in stable Rust; LLVM never contracts a*b+c into FMA
+# without explicit mul_add, so f64 semantics follow IEEE-754 like CPython.
