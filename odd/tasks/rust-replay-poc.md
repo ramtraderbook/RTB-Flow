@@ -37,3 +37,5 @@ No production integration is authorized. Output: GO/NO-GO report `RTB_FLOW_RUST_
 - Fase final: ver `odd/tasks/rust-vp-fusion.md` y `experiments/rust_poc/RTB_FLOW_RUST_POC_FASE_FINAL_RESULTADOS.md`. INCONCLUSIVE: mapa estático, sin candidato compilado, sin tests ni Replay nuevos. Evidencia previa preservada.
 
 - Excepción del owner: fuentes fusionadas y harness A/B/C preparados bajo final/, no compilados. PAUSADO_POR_RECURSOS; ver experiments/rust_poc/RTB_FLOW_RUST_POC_DECISION_FINAL.md.
+
+- Build controlado en primer plano: timeout 30 s, sin DLL ni reintento; 2 tests de oráculo pasaron, comparación C pendiente.
