@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "purpose": "static preflight only; build execution disabled",
+  "source_inputs": ["../native/Cargo.toml", "../native/Cargo.lock", "../native/src/lib.rs"],
+  "intended_command_not_authorized": "cargo build --release --locked --offline --jobs 1",
+  "build_enabled": false,
+  "requirements_unverified": ["physical isolation", "dependency provenance and offline completeness", "test Python isolation", "secrets exclusion", "below-normal process-tree priority", "effective affinity", "job object process-tree memory cap", "fail-closed monitoring and own-job-only termination"]
+}

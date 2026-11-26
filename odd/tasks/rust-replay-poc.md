@@ -35,3 +35,5 @@ No production integration is authorized. Output: GO/NO-GO report `RTB_FLOW_RUST_
 - L3 Historical (odd/tasks/replay-speed-and-l2-continuity.md:26): actor callback shares VP 45.7 %, BarStats 21.3 % (denominator = timed callbacks, ~84 % of run); later VP gains −14.0 % / −8.3 %, BarStats/VP phase −5.2 % → current shares unknown, must be remeasured.
 
 - Fase final: ver `odd/tasks/rust-vp-fusion.md` y `experiments/rust_poc/RTB_FLOW_RUST_POC_FASE_FINAL_RESULTADOS.md`. INCONCLUSIVE: mapa estático, sin candidato compilado, sin tests ni Replay nuevos. Evidencia previa preservada.
+
+- Excepción del owner: fuentes fusionadas y harness A/B/C preparados bajo final/, no compilados. PAUSADO_POR_RECURSOS; ver experiments/rust_poc/RTB_FLOW_RUST_POC_DECISION_FINAL.md.

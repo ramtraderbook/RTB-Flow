@@ -13,3 +13,5 @@ T3 S3 differential harness and A/B/C microbench — worker
 T4 S4–5 controlled replay if eligible and final report — parent
 ## Log
 Baseline 414f4206, clean worktree, previous results on disk. Builders 655604/342020 present. Volume_profile.py:1138–1164 shares sorted levels for three trade profiles. Per full publication, six redundant volume-list extractions and three duplicate scans of interior extrema removable; B already crosses once per TF, not four times. Kline selection uses cached candidates (618–625); no historic recomputation. Prior exclusive upper bound for named functions (282.7+149.1+93.9+45.3)/1946.7=29.33%, strictly overstates accessible fraction: nearest includes kline work; naked tracking excluded. Actual fused gain unmeasured.
+
+- Reopened by owner on 2026-11-26: «No necesitas detener Lab para compilar el componente experimental independiente.» Source and tests permitted now. One controlled experimental release build only after path, pressure and process-tree cap verification; no full Replay until verified successful cache completion. No service, production, cache changes or publishing. Latest report RTB_FLOW_RUST_POC_DECISION_FINAL.md.
