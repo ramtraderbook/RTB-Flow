@@ -17,3 +17,26 @@
 ## Intento en primer plano con autorización aclarada
 
 Se creó venv independiente y se copiaron registry/target experimentales. Cargo release offline -j 1 a prioridad idle, supervisor con reserva de 12 GiB. RAM inicial 23,58 GiB. La invocación venció a los 30 s compilando dependencias, sin DLL ni diagnóstico sobre el candidato. No se repitió. Verificación posterior: sin procesos cargo/rustc observados; permanecían los dos builders. OracleTests: 2/2 (CPython aislado -I -B). Sin diferencial C ni microbench. Estado: intento de compilación incompleto por tiempo del ejecutor, no fallo de fidelidad ni falta de RAM demostrada.
+
+## Actualización 2026-11-26 — compilación y pruebas pequeñas ejecutadas
+
+**Compilación (autorización aclarada por el owner).** Foreground, `cargo build --release --locked --offline -j 1`, prioridad idle, reserva 12 GiB vigilada, venv/Cargo/target privados en `build/final-session` (ignorados por git). Terminó OK en 28,6 s; sin presión observada; builders del caché intactos. SHA256 `rtb_vp_fused.pyd` = `c8d119df689ae460ffb1b94cab0ed7584d0e10f0235dd24b08644154c1d4a591`; `rtb_rust_poc.pyd` (B) hash `902695d4d6c7a6bd5ba9cdd97bde7783faf9cf5b217f1e5bc11a29059bdd4c3f`.
+
+**Fidelidad (A=Python canónico, B=PoC1 + Python para nodos/forma, C=fusionado), bit a bit, orden de claves y tipos:**
+- `test_differential`: 3/3 OK (incluye `enriched` vs oráculo en ~109 perfiles × 4 precios y reset de barra).
+- `compare_abc.py`: A=B=C en los mismos casos + 300.000 aggTrades reales del 2026-03-09, comparando cada 997 ticks. Sin diferencias.
+- **No cubierto aún:** `install()` sobre `get_indicators` real (publicaciones completas, taps, kline), fronteras día/semana, warmup, mutación de referencias, hash del registro, trades/equity. No se acredita fidelidad de Replay.
+
+**Microbenchmark (publicación completa de un perfil trade, incluye extracción de niveles, conversión, retorno), mediana de 5×30:**
+
+| Niveles | A Python | B (PoC1) | C fusionado | C vs A | C vs B |
+|---|---|---|---|---|---|
+| 128 | 105,6 µs | 49,9 µs | 7,7 µs | 13,7× | 6,5× |
+| 256 | 202,4 µs | 101,5 µs | 16,6 µs | 12,2× | 6,1× |
+| 1024 | 790,9 µs | 392,1 µs | 47,2 µs | 16,8× | 8,3× |
+
+B aquí incluye los tramos Python de nodos y forma (publicación completa), por eso no coincide con el 7–9,5× de `compute` sola. El host seguía cargado por el caché (ruido).
+
+**Amdahl, no medición:** fracción exclusiva de las cuatro funciones ≈ 29,3 % (cota superior, incluye trabajo no fusionable). Con s≈12–17 sobre toda la fracción el techo sería ≈27 %; con la mitad de esa fracción accesible, ≈13–14 %. El corte del 15 % **no se puede descartar por matemática**, por lo tanto corresponde el Replay A/B/C después del cacheo.
+
+**Estado:** `PAUSADO_POR_RECURSOS` solo para los Replays (prohibidos mientras corre el caché). Sin decisión GO/NO-GO todavía.
