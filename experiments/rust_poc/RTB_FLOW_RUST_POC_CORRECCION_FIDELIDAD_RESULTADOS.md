@@ -1,3 +1,15 @@
+# C2 medido: NO_GO_FIDELITY como reemplazo general
+
+**Decisión sobre el artefacto medido.** Sí acelera Replay con floats nativos en CPython 3.14.4. No es intercambiable con la interfaz Python para todas las entradas aceptadas. El problema inicial de NaN está corregido. No desplegar.
+
+**Segunda ventana preseleccionada (12–21 marzo).** Evidencia `results/resume_20261127_025012_371953/`. Tres pares sin hashing: 3584,62/2350,93; 3589,56/2416,83; 3234 aprox./2195,44 s A/C2. Ahorros 34,42 / 32,67 / 32,13 %, mediana 32,67 %. La mediana de pared por lado fue 59,74 frente a 39,18 min. En ambos lados, memoria pico mediana alrededor de 2,9 GB. El par instrumentado fue 0,15 % más lento con C2 y no participa en el cálculo. Igualdad registrada sobre 1.791.356.690 escrituras (SHA256 3e0fb1981acf92ff522c345be8bfc5769711abf34fad2b441b4335f1a0462fa9), 115 señales y 478 fills (event hash 5443f71c9872d5772f2ae5ab9894e762c6059952a8b02d30d6a107691fc12fad). Ver CPU/pared/picos individuales en los summary.json. No se midió 300 días.
+
+**Judgment Day: ESCALATED.** Dos jueces ciegos más verificación independiente confirmaron sobre el binario C2: cantidades numpy o subclases float aceptadas por Python pueden producir TypeError en C2; para precios de consulta no exactamente float, convertir a f64 antes de calcular distancia puede cambiar el HVN. Caso numpy.float32(1e9): Python publica 999999910.0 y C2 999999930.0 con dos picos empatados bajo aritmética float32. Hallazgo crítico confirmado: falta despacho compatible para tipos no nativos en la interfaz experimental. Son entradas diferentes de los floats nativos generados por el actor Replay; no invalidan el tiempo medido. Ambos jueces verificaron los modos efectivos en logs. No hubo ronda de corrección ni aprobación de integración. Límites: repr no preserva payloads NaN en el digest del Replay; eventos no incluyen trigger_price ni on_order_updated. Las dos ventanas empatan en bytes de trades/equity y métricas estables, no certifican todos los eventos posibles. Falta atestación por corrida de dataset/binario, telemetría completa de presión, guard fail-closed para PID/RAM inválidos y compatibilidad fuera de CPython 3.14.4 Windows. No reutilizar el lanzador como garantía de protección.
+
+**Economía hipotética, PROYECCIÓN_NO_VALIDADA.** Con 34–40 h de base y 27,94–32,67 % de ahorro, serían 9,50–13,07 h/Replay; 95–131/190–261/475–653 h al mes para 10/20/50 Replays. Con un rebuild ilustrativo de 93 h serían 8–10 Replays solo para recuperar cómputo. No suma ingeniería, distribución, regresión o validación Paper/Linux. El beneficio observado permite estudiar una frontera explícita de tipos con respaldo canónico, no desplegar este adaptador, ni crear un alias de hash. No hubo integración, rebuild ni push.
+
+---
+## Historial del experimento (estados transitorios superados)
 # C2 — estado provisional: compilación pendiente de recursos
 
 ## A–C. Resultado, defecto y parche

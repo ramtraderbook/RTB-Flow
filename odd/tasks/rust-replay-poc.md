@@ -47,3 +47,5 @@ No production integration is authorized. Output: GO/NO-GO report `RTB_FLOW_RUST_
 - C2: reproducción histórica 12/2020 diferencias, parche de mínimo estricto en la rama; ver odd/tasks/rust-c2-fidelity.md y RTB_FLOW_RUST_POC_CORRECCION_FIDELIDAD_RESULTADOS.md. Compilación pendiente de RAM.
 
 - C2: job-8 completado con paridad observada y 27,94 % mediano; job-9 arrancado sobre 12–21 marzo.
+
+- Job-9 y revisión cerrados: 32,67 % mediano en 10 días; NO_GO_FIDELITY para C2 como reemplazo general (tipos numéricos no nativos).
