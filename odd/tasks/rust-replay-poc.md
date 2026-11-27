@@ -51,3 +51,5 @@ No production integration is authorized. Output: GO/NO-GO report `RTB_FLOW_RUST_
 - Job-9 y revisión cerrados: 32,67 % mediano en 10 días; NO_GO_FIDELITY para C2 como reemplazo general (tipos numéricos no nativos).
 
 - Variante D: dispatcher híbrido aislado + C2 conservado. Gate diferencial falló por lectura anticipada de shape frente a mutación intermedia; sin Replay D. Decisión NO_GO_FIDELITY: experiments/rust_poc/RTB_FLOW_RUST_HYBRID_FINAL_VALIDATION.md.
+
+- 2026-11-27 — CLOSED_NO_GO por decisión del owner. Inicio: perfilado noviembre 2026 y B (8,99 %); C fusionado y rechazo NaN; C2 corrige NaN (27,94/32,67 %), revisión independiente y Judgment Day detectan incompatibilidad NumPy; D resuelve esos casos por fallback pero falla el orden observable al mutar el perfil, sin Replay D. Informe oficial: experiments/rust_poc/RTB_FLOW_RUST_CAMPAIGN_FINAL_CLOSURE.md. Inventario y copia local verificados; sin nuevas pruebas. Commit de cierre: el que introduce dicho informe (git log --diff-filter=A --format=%H -- experiments/rust_poc/RTB_FLOW_RUST_CAMPAIGN_FINAL_CLOSURE.md).
