@@ -41,3 +41,5 @@ No production integration is authorized. Output: GO/NO-GO report `RTB_FLOW_RUST_
 - Build controlado en primer plano: timeout 30 s, sin DLL ni reintento; 2 tests de oráculo pasaron, comparación C pendiente.
 
 - 2026-11-26: C compilado (28,6 s, -j1 idle) y paridad A=B=C en tests + 300k ticks reales; micro 12-17x vs A, 6-8x vs B en publicación completa. Pendiente: tests de install()/publicación/fronteras y Replay A/B/C tras cacheo.
+
+- Job-7 completado: 23,80 % vs Python, 18,62 % vs B. Revisión + contraprueba NaN: NO_GO_FIDELITY para C medido. Ver decisión final.

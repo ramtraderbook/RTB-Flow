@@ -1,3 +1,21 @@
+# Decisión definitiva del candidato medido: NO_GO_FIDELITY
+
+Job-7, 14 procesos frescos, 6 h 36 min. Se autorizó expresamente medir con constructores activos aceptando ruido. Datos: `results/resume_20261126_134240_344463/`. No volver a ejecutar el lanzador de ff4d0cf3: la reanudación utilizó cambios locales de preservación y cierre por árbol. Mantener el hook fuera de los procesos operativos.
+
+| Comparación sin hashing | Ahorro de pared por par | Mediana |
+|---|---|---|
+| Python vs fusionado | 22,67 / 24,70 / 23,80 % | 23,80 % |
+| Rust anterior vs fusionado | 18,39 / 19,83 / 18,62 % | 18,62 % |
+
+Fidelidad histórica observada: 709.061.630 escrituras A/C, digest 8a9e46f1bb28ecf35e403bb096d2203521289d2495df5b4859304c4268cbebc0. Trades, equity y métricas byte-idénticos en 14 procesos (27 trades). Hash de clave y repr(valor), no ledger completo de fills/timestamps. El par instrumentado ahorró 9,91 % y no se usa para rendimiento. Los jueces y el verificador corroboraron las marcas de los 7 C, 3 B y 4 A. Sin manifiesto inmutable del dataset; sin OI ni liquidaciones, sin funding. Sin certificación Paper/Live, Linux ni Python 3.11.
+
+**Caso diferencial reproducido tras revisión**: tres trades a 70000, 70010 y 70020 con cantidades 1.0, 1.0 y NaN, precio de consulta 70000. En el mismo intérprete y binario medido, `oracle` devuelve clasificación/sesgo `(None,None)` y `enriched` devuelve `('B_SHAPE','SHORT')`. El guard Python compara min(vols) con max(vols); el predicado Rust all(v==best) no es equivalente con NaN. No se observó en la ventana real; sí es una salida distinta de la interfaz del indicador. No se debe sustituir el indicador canónico por este binario. No suprimir el caso ni declarar GO por el PnL. Una corrección posterior debería preservar exactamente el orden/comparaciones de Python y verificar de nuevo el binario; el resultado actual no se transfiere automáticamente.
+
+Economía ilustrativa, PROYECCIÓN_NO_VALIDADA: si una corrida de 300 días durase 40 h y escalase igual, 9,52 h ahorradas por corrida; 95/190/476 h para 10/20/50 corridas mensuales. Un rebuild hipotético de 93 h se compensaría en unas 10 corridas solo en cómputo. No incluye QA, empaquetado y mantenimiento. Ningún rebuild o despliegue autorizado. No se corrió segunda ventana: rechazo por fidelidad. Judgment Day: ESCALATED; dos jueces, además de verificación independiente, sin aprobación de integración. Los problemas del lanzador histórico no invalidan las marcas observadas pero impiden recomendar su reutilización tal cual.
+
+---
+## Historial anterior (estados superados)
+
 # Volume Profile fusionado — PAUSADO_POR_RECURSOS (no es un veredicto de integración)
 
 **Recomendación:** no integrar. No hay tiempo medido del candidato C. El único resultado integrado sigue siendo el de B (`compute` sola, 9,0 % mediano frente a A). No prueba nada sobre C.
