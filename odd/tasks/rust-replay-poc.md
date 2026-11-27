@@ -49,3 +49,5 @@ No production integration is authorized. Output: GO/NO-GO report `RTB_FLOW_RUST_
 - C2: job-8 completado con paridad observada y 27,94 % mediano; job-9 arrancado sobre 12–21 marzo.
 
 - Job-9 y revisión cerrados: 32,67 % mediano en 10 días; NO_GO_FIDELITY para C2 como reemplazo general (tipos numéricos no nativos).
+
+- Variante D: dispatcher híbrido aislado + C2 conservado. Gate diferencial falló por lectura anticipada de shape frente a mutación intermedia; sin Replay D. Decisión NO_GO_FIDELITY: experiments/rust_poc/RTB_FLOW_RUST_HYBRID_FINAL_VALIDATION.md.
