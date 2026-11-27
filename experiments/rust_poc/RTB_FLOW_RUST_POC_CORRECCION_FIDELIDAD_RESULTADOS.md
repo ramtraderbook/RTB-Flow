@@ -22,3 +22,6 @@ comparisons 2020 differences 12
 
 ## E–L. Verificaciones pendientes
 Sin binario C2. Reserva vigente de 12 GiB; mediciones libres 4,45 y 5,57 GiB y dos builders activos. No se autorizó una excepción a la reserva. Replay, publicaciones/eventos, tiempos, segunda ventana, Judgment Day y economía de C2 sin verificar. No extrapolar el 23,80 % anterior. Ventana secundaria preseleccionada: 12–21 de marzo, sujeta a cobertura. Siguiente paso: build controlado con identidad separada y GREEN antes de cualquier Replay. Sin integración.
+
+## Actualización: build y diferencial C2
+Con 21,35 GiB libres y ambos builders activos, release offline -j1 controlado: 10,65 s. SHA256 C2 `0c980be0de3e3771e195544c5768af69e1ac3135260a87bb3f2ca28d665c2499`, en `build/c2-277b2d8f/`; C original preservado. DIFFERENTIAL_PARITY_EXACT_PASS en batería dirigida: 0/2020 diferencias, cuatro pruebas de diferencial/publicación OK y 300.000 trades históricos en compare_abc. Evidencia en results/c2_green/. Job-8: par instrumentado A/C2, seguido únicamente si pasa por tres pares sin hashing. Sin veredicto integrado todavía.
