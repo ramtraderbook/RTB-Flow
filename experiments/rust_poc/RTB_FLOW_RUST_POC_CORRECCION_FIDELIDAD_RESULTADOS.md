@@ -1,0 +1,24 @@
+# C2 — estado provisional: compilación pendiente de recursos
+
+## A–C. Resultado, defecto y parche
+HEAD original 6ccee4f8, CPython 3.14.4, rustc 1.100.0 GNU, SHA256 C `c8d119df689ae460ffb1b94cab0ed7584d0e10f0235dd24b08644154c1d4a591`. Binario anterior conservado. En `final/native/src/lib.rs:150` la prueba all-equal no reproduce `min(vols) == max(vols)` de Python. El parche inicia mínimo y máximo con el primer volumen y solo los cambia con comparación estricta, en el recorrido ascendente ya existente. Sin saneamiento ni otro recorrido; no cambia suma, selección de nodos ni cierres.
+
+## D. Matriz RED (oráculo y binario anterior, sin tolerancia)
+Comando desde el worktree: `experiments/rust_poc/build/final-session/venv/Scripts/python.exe -I -B experiments/rust_poc/final/checks/check_extrema.py experiments/rust_poc/build`. Precios 70000+20·i, compras, consulta 70000 o 70030. Compara estructura y bits incluso de NaN; semilla 316279, controles de subnormales, desbordamiento y permutaciones. Exit 1 esperado, no GREEN.
+
+```text
+(1.0, 1.0, nan) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, None, None)) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, 'B_SHAPE', 'SHORT')) False
+(nan, 1.0, 1.0) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, 'B_SHAPE', 'SHORT')) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, 'B_SHAPE', 'SHORT')) True
+(1.0, nan, 1.0) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, None, None)) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, 'B_SHAPE', 'SHORT')) False
+(nan, nan, nan) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, 'B_SHAPE', 'SHORT')) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, 'B_SHAPE', 'SHORT')) True
+(0.0, 0.0, nan) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, None, None)) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': nan}, None, None, None, None)) True
+(1.0, 1.0, inf) ('ok', ({'vpoc': 70040.0, 'vah': 70040.0, 'val': 70040.0, 'total_volume': inf}, None, None, 'P_SHAPE', 'LONG')) ('ok', ({'vpoc': 70040.0, 'vah': 70040.0, 'val': 70040.0, 'total_volume': inf}, None, None, 'P_SHAPE', 'LONG')) True
+(1.0, 1.0, -inf) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': -inf}, None, None, 'B_SHAPE', 'SHORT')) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': -inf}, None, None, 'B_SHAPE', 'SHORT')) True
+(inf, 1.0, 1.0) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': inf}, None, None, 'B_SHAPE', 'SHORT')) ('ok', ({'vpoc': 70000.0, 'vah': 70000.0, 'val': 70000.0, 'total_volume': inf}, None, None, 'B_SHAPE', 'SHORT')) True
+(-inf, 1.0, 1.0) ('ok', ({'vpoc': 70020.0, 'vah': 70020.0, 'val': 70020.0, 'total_volume': -inf}, None, None, 'D_SHAPE', 'NEUTRAL')) ('ok', ({'vpoc': 70020.0, 'vah': 70020.0, 'val': 70020.0, 'total_volume': -inf}, None, None, 'D_SHAPE', 'NEUTRAL')) True
+(0.0, -0.0, 0.0) ('ok', ({}, None, None, None, None)) ('ok', ({}, None, None, None, None)) True
+comparisons 2020 differences 12
+```
+
+## E–L. Verificaciones pendientes
+Sin binario C2. Reserva vigente de 12 GiB; mediciones libres 4,45 y 5,57 GiB y dos builders activos. No se autorizó una excepción a la reserva. Replay, publicaciones/eventos, tiempos, segunda ventana, Judgment Day y economía de C2 sin verificar. No extrapolar el 23,80 % anterior. Ventana secundaria preseleccionada: 12–21 de marzo, sujeta a cobertura. Siguiente paso: build controlado con identidad separada y GREEN antes de cualquier Replay. Sin integración.

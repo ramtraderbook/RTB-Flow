@@ -98,7 +98,11 @@ fn vp_compute_core<'py>(
     // max(sorted_levels, key=vol): first maximum wins (strict >).
     let mut vpoc_idx = 0usize;
     let mut best = vols[0];
+    // Like Python min/max: start at the first element and replace only on
+    // strict comparison. f64::min and all-equal differ for unordered NaNs.
+    let mut least = vols[0];
     for (i, &v) in vols.iter().enumerate().skip(1) {
+        if v < least { least = v; }
         if v > best {
             best = v;
             vpoc_idx = i;
@@ -147,7 +151,7 @@ fn vp_compute_core<'py>(
     let p=vpoc.extract::<f64>()?;
     let first=prices[0].extract::<f64>()?;
     let last=prices[n-1].extract::<f64>()?;
-    let shape = if p == 0.0 || n<3 || best<=0.0 || vols.iter().all(|v| *v==best) || last==first { None }
+    let shape = if p == 0.0 || n<3 || best<=0.0 || least == best || last==first { None }
         else if peaks.len()>=2 && peaks[peaks.len()-1]-peaks[0]>=separation && valleys.iter().any(|v| peaks[0]<*v && *v<peaks[peaks.len()-1]) { Some(("DOUBLE_DISTRIBUTION","NEUTRAL")) }
         else { let pos=(p-first)/(last-first); Some(if pos>=upper {("P_SHAPE","LONG")} else if pos<=lower {("B_SHAPE","SHORT")} else {("D_SHAPE","NEUTRAL")}) };
     let node=|k:usize| nodes[k].map_or_else(|| py.None().into_bound(py), |(i,_)| prices[i].clone());
