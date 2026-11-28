@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backend_nautilus.data.source_manifest import CACHE_BUILD_REQUIRED_FEEDS, build_source_manifest, build_dataset_manifest, verify_manifest
+from backend_nautilus.audit.source_manifest import CACHE_BUILD_REQUIRED_FEEDS, build_source_manifest, build_dataset_manifest, verify_manifest
 
 
 def main(argv=None):
