@@ -1,12 +1,49 @@
-# Rendimiento: estado parcial del ítem 6
+# Rendimiento de Cribado: 100 estrategias × 30 días medido
 
-**Pendiente real, parcialmente avanzado; no resuelto ni retirado.**
-El usuario aceptó registrar este estado y publicar la documentación. El objetivo de
-100 estrategias × 30 días sigue bloqueado por caché compatible insuficiente. No se
-ha establecido un criterio estable de aceptación para esa carga; los 90 segundos
-mencionados antes fueron una estimación histórica, no un resultado ni un SLA validado.
+**Mediana serial: 283,67 s (4 min 44 s)** para BTCUSDT, del 2026-08-03 al 2026-09-01
+inclusive. La medición cerró el bloqueo de cobertura del ítem 6. No fija un SLA:
+los 90 s mencionados antes eran una estimación, no un resultado previo.
 
-## Qué se completó
+## Comparación serial vs dos workers, 2026-11-28
+
+| Modo | Pasadas | Mediana |
+|---|---:|---:|
+| Serial | 219,85 s / 231,85 s | **225,85 s** |
+| Paralelo (dos workers) | 135,73 s / 135,87 s | **135,80 s** |
+
+**1,66× de aceleración (39,9% menos tiempo)** en esta comparación, no contra la
+medición histórica de abajo. Se usó `7797dbc4` y la misma cohorte, configuración y
+30 archivos de caché (`ccbd18b643bcba36`); todos conservaron sus hashes. Orden de
+corridas: serial, paralelo, paralelo, serial. Los logs confirman dos particiones
+en cada corrida paralela. Las cuatro coincidieron estrategia por estrategia en
+trades, métricas, equity y el registro canónico de entradas: **3.379 registros de
+trades y 3.189 entradas observadas** por pasada.
+
+El pico de memoria comprometida del Job Object de Windows fue **1,57 GiB** al
+final de la primera pasada serial y subió a **3,92 GiB** en la primera pasada
+paralela (padre y workers juntos). Es un pico acumulativo del job, no working set
+ni un pico aislado de la segunda pasada serial. Estas cuatro muestras no miden
+disco frío, latencia p95 ni el Generator de punta a punta.
+
+## Medición serial original del 2026-11-28
+
+| Pasada serial | Tiempo de evaluación | Estrategias completadas | Con operaciones | Registros |
+|---|---:|---:|---:|---:|
+| 1 | 275,55 s | 100 | 42 | 3.379 |
+| 2 | 284,88 s | 100 | 42 | 3.379 |
+| 3 | 283,67 s | 100 | 42 | 3.379 |
+
+- Checkout de prueba `c770b699`; caché instalado `ccbd18b643bcba36`, validado por
+  contenido para los 30 días. Se conservaron los SHA-256 de los 30 archivos y de los
+  100 YAML de la cohorte histórica. Las tres pasadas produjeron el mismo hash de métricas.
+- Mismos parámetros virtuales que el preliminar: capital 5.000 USDT, leverage 5,
+  comisión 0,055% y slippage 0,01%. Los registros pueden incluir salidas parciales.
+- Pico del proceso: **1,03 GiB** de working set. Los tiempos incluyen carga y evaluación;
+  no incluyen el preflight ni el reporte. Las lecturas de preflight impiden tratarlo
+  como benchmark de disco frío. No se midió paralelo ni se estima p95 con tres pasadas.
+- Es una medición de Cribado: no mide el Generator completo, no valida PnL/WR ni confirma edge.
+
+## Medición preliminar histórica de 100 × 2
 
 Medición preliminar autorizada de **100 estrategias × 2 días**, 2026-08-31–2026-09-01,
 usando la API serial de Cribado sobre código `1465f752d5aa2738bfd191528b89bf32950a0278`.
@@ -48,32 +85,23 @@ no la lectura del caché en esta carga previamente calentada. Son proporciones d
 instrumentado, no porcentajes exactos del tiempo sin instrumentación; no sumar tiempos
 exclusivos y acumulativos. No se midió aquí el paralelo Capa 3, que ya existe.
 
-## Qué falta y por qué sigue pendiente
+## Qué sigue pendiente
 
-El preflight estricto del rango 2026-08-03–2026-09-01, con contexto
-`code_hash=1f15e06d72896c4a`, encontró sólo 2 días compatibles en el caché local de la
-auditoría: faltan 28. Los archivos de ese rango en el checkout Desktop se rechazaron
-para este contexto por `code_hash=d3697f55891fac28`. Hay diferencias reales en entradas
-hasheadas del código; no era sólo una diferencia de nombre o fin de línea.
+No hay un gate de performance ni un objetivo de latencia acordado. Para decidir
+si conviene cambiar el valor operativo, primero definir el presupuesto de memoria
+y de tiempo y medir con la concurrencia real del Lab. Esta comparación no cambia
+ningún default.
 
-Es evidencia puntual de ese checkout/contexto, **no una invalidación universal del caché**
-para otras versiones ni prueba de que falten los datos históricos originales. No se
-reconstruyó ni reetiquetó caché, no se cambió de versión y no se tocó superficie hasheada.
+El bloqueo anterior era específico del checkout `1465f752d5aa2738bfd191528b89bf32950a0278`:
+su lector sólo aceptaba 2 de los 30 días, con `code_hash=1f15e06d72896c4a`. No era una
+invalidación universal ni una falta de ticks históricos. El caché actualmente instalado
+permitió medir los 30 días sin reconstruir ni reetiquetar nada durante el benchmark.
 
-Para cerrar el ítem: disponer de 30 días compatibles, medir la carga representativa con
-repeticiones y condiciones declaradas, y acordar/verificar un límite de aceptación.
-Antes de modificar código por velocidad, comparar también el paralelo existente bajo
-la misma carga; cualquier optimización debe conservar fidelity bit-exact. Esta entrega
-no implementa un gate de performance ni marca completa la migración por rendimiento.
+## Evidencia
 
-## Evidencia y alcance de publicación
-
-Los artefactos locales, no versionados, quedan conservados en
-`results/benchmark_100x2_1465f75/` (resumen, informes de ambas configuraciones y perfil)
-y `results/benchmark_100x30_1465f75/preflight.json`. Engram registra medición y cierre
-preliminar en #14964/#14966, y el bloqueo en #14956/#14957.
-
-Esta publicación incorpora sólo el estado documental; no datos, cachés, logs completos,
-helpers temporales ni perfiles binarios. Las 8 pruebas aisladas del harness pasaron en
-la investigación anterior; validan su estructura con stubs, no este rendimiento real.
-No se ejecutaron builds, nuevos replays ni operaciones live para esta publicación.
+- Informe local `results/post_install_84e249b9/t1-benchmark/report.json` en el worktree
+  de validación; medición y bloqueo anterior registrados en Engram #14956.
+- El [registro de validación](../odd/tasks/cribado-parallel-observations.md)
+  identifica el informe local con las huellas por estrategia de la comparación.
+- Histórico local: `results/benchmark_100x2_1465f75/` (dos configuraciones y perfil) y
+  `results/benchmark_100x30_1465f75/preflight.json` (preflight de la versión anterior).
