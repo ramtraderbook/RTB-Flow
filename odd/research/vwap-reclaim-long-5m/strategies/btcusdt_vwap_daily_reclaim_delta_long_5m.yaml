@@ -1,0 +1,41 @@
+name: btcusdt_vwap_daily_reclaim_delta_long_5m
+version: "1.0"
+description: "Offline research only. Test long continuation after session VWAP reclaim with positive 5-minute trade delta."
+direction: LONG
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 600
+max_daily_trades: 4
+allowed_market_modes: [RANGE, TRENDING_BULLISH]
+
+required_conditions:
+  - module: general
+    indicator: vwap_session_reclaim
+    operator: "=="
+    value: LONG_RECLAIM
+    description: "Price recently crossed from below to above session VWAP."
+  - module: orderflow
+    indicator: delta
+    timeframe: "5m"
+    operator: ">"
+    value: 0.0
+    description: "Aggressive buy volume exceeds aggressive sell volume on the 5-minute bar."
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions: []
+stop_loss: {type: fixed_pct, value: 0.3}
+take_profit: {type: rr_ratio, value: 1.5}
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+exit_config:
+  trailing: {enabled: false}
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags: [offline-research, vwap-reclaim, scalping]
