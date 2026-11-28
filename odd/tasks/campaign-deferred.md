@@ -1,5 +1,5 @@
 # Campaign deferred items
-Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573. Nothing here is a known code defect.
+Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573. Two bounded offline checks now have evidence; the production paths below remain distinct.
 
 ## Specs
 - S1: "Reiniciar el Lab con el Generador libre, para que tome el último arreglo."
@@ -10,10 +10,11 @@ Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573.
 
 ## Tasks
 - T1 [S1]: Lab restart via `scripts/lab_supervisor.py stop` + `scripts\start_lab.cmd`, only when `/api/generator/status` is idle. No schema step needed. Status: deferred.
-- T2 [S2]: Real Generator → campaign run with the owner. Status: deferred.
-- T3 [S3]: Small real optimization; schedule after the backtester/cache sessions settle (engine changes invalidate optimization/OAT resume). Status: deferred.
+- T2 [S2]: Existing Generator-produced fixture copied byte-for-byte into a disposable Campaign as `IDEA` / `REQUESTED_UNVERIFIED`; SHA mismatch rejected without durable changes. Verified offline (proof L2). A newly generated operative candidate, owner parameter approval, Campaign binding beyond intake and promotion are not covered.
+- T3 [S3]: Standalone real-data optimization verified: nine Cribado points, mandatory baseline Replay, no eligible neighbor or winner. Proof L2. A Campaign-integrated optimization of an eligible candidate still needs its owner-bound parameters and campaign evidence.
 - T4 [S4]: Full post-WFO circuit; needs a WFO-passing strategy. Status: blocked (Paso 7).
 - T5 [S5]: Accepted residual; no work planned. Status: accepted.
 
 ## Log
 - L1 (2026-11-24, owner): "dejalos como diferidos: [items 1-5 above]".
+- L2 (2026-11-28): See [offline follow-up evidence](initial-offline-followups.md), L3–L10. Real tape was used for the diagnostics, not simulated fixture metrics added to a Campaign. No new provider run, production DB write, holdout consumption, promotion, restart or deployment.
