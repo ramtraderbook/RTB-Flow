@@ -579,6 +579,14 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 
 ## Cache Modes and Trust Semantics
 
+### Registro de instalación en Lab — 2026-11-27
+
+Se instalaron 300 archivos diarios de Cribado BTCUSDT en `data/nautilus_indicator_cache/btcusdt_precise/`, del 2026-01-01 al 2026-10-27. Se verificó cada copia por SHA-256. El checkout `ba68cf0c` produjo el hash `ccbd18b643bcba36` con dos bloques de 150 días y 60 días de calentamiento por bloque.
+
+Los 299 días con referencia `671fa38ee0a9f268` coincidieron snapshot por snapshot (timestamps, valores y `values_post_htf`); el 27 de octubre no tenía referencia. Los informes locales `final_compare_p1.json` y `final_compare_p2.json` quedaron en `cache-rebuild/results/rebuild_ba68cf0/`. Antes de retirar los archivos anteriores, el lector del checkout de Lab abrió el rango completo: `uncovered_dates: []` para el hash nuevo. Se retiraron únicamente los 299 archivos del hash reemplazado; quedaron intactos los 43 de otro hash. Para recuperación, los archivos retirados tienen copias verificadas por SHA-256 en `master/results/cache300_ckpt_2x150_4129023/{p1,p2}/cache/` del workspace de la operación. Después de la limpieza, el endpoint de Lab informó 300 días para el hash nuevo (`coverage_method=filename_estimate`).
+
+Es evidencia histórica de paridad de indicadores, no de PnL ni de cobertura actual. Para comprobar cobertura en otro checkout, usar `check_nautilus_cache_coverage()` con su hash resuelto; el conteo por nombre no valida el contenido.
+
 For DataFrame-backed cache production and fresh replay, aggTrades are grouped
 into half-open bars: a trade exactly at the close belongs to the next bar.
 A derived bar retains its close as `ts_event` but uses `ts_init = ts_event - 1ns`
