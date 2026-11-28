@@ -10,10 +10,11 @@ Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573.
 
 ## Tasks
 - T1 [S1]: Lab restart via `scripts/lab_supervisor.py stop` + `scripts\start_lab.cmd`, only when `/api/generator/status` is idle. No schema step needed. Status: deferred.
-- T2 [S2]: Real Generator → campaign run with the owner. Status: deferred.
+- T2 [S2]: Local Generator AUTO → Campaign byte-exact intake is verified for a fresh diagnostic `IDEA / REQUESTED_UNVERIFIED` (L2). A productive eligible candidate, owner parameter approval and Campaign validation remain deferred.
 - T3 [S3]: Small real optimization; schedule after the backtester/cache sessions settle (engine changes invalidate optimization/OAT resume). Status: deferred.
 - T4 [S4]: Full post-WFO circuit; needs a WFO-passing strategy. Status: blocked (Paso 7).
 - T5 [S5]: Accepted residual; no work planned. Status: accepted.
 
 ## Log
 - L1 (2026-11-24, owner): "dejalos como diferidos: [items 1-5 above]".
+- L2 (2026-11-28): [Offline AUTO diagnostic](cribado-parallel-observations.md), L8–L11. Real Generator worker exported new `SCREENING` YAML bytes; the disposable Campaign accepted the exact hash, and a mismatched hash was rejected without changing the DB. One trade did not meet the minimum of ten; no native Replay, approval, mint or promotion.

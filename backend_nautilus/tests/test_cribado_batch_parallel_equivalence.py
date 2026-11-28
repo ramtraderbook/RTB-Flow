@@ -261,16 +261,16 @@ def synthetic_cache_dir(tmp_path_factory):
 
 def _normalize_result(
     result: dict[str, tuple],
-) -> dict[str, tuple[list, dict, list]]:
-    """Strip non-picklable/identity-only fields (the strategy object itself),
-    keeping only (trades, dict(metrics), equity_curve) — the exact plain-data
-    contract both lanes must agree on byte-for-byte.
-    """
+) -> dict[str, tuple[list, dict, list, dict]]:
+    """Compare the plain-data contract consumed across both evaluator lanes."""
+    from backend_nautilus.signals.signal_observations import serialize_entry_signals
+
     normalized = {}
     for name, (trades, metrics, strategy) in result.items():
         sim = getattr(strategy, "_sim", None)
         equity_curve = list(getattr(sim, "equity_curve", []) or []) if sim is not None else []
-        normalized[name] = (trades, dict(metrics), equity_curve)
+        observations = serialize_entry_signals(strategy, "a" * 64)
+        normalized[name] = (trades, dict(metrics), equity_curve, observations)
     return normalized
 
 
@@ -346,8 +346,16 @@ def test_parallel_is_bit_identical_to_serial(synthetic_cache_dir, test_strategie
     )
 
     for name in STRATEGY_NAMES:
-        serial_bytes = pickle.dumps(serial_result[name])
-        parallel_bytes = pickle.dumps(parallel_result[name])
+        serial_signals = serial_result[name][3]
+        parallel_signals = parallel_result[name][3]
+        assert serial_signals["count"] > 0, f"Fixture {name} lacks accepted entry signals"
+        # Compare separate exports independently of pickle's memo: identical
+        # signal sides need not share string identity with trade directions.
+        assert pickle.dumps(parallel_signals) == pickle.dumps(serial_signals), (
+            f"Parallel lost or reordered entries for {name}"
+        )
+        serial_bytes = pickle.dumps(serial_result[name][:3])
+        parallel_bytes = pickle.dumps(parallel_result[name][:3])
         assert serial_bytes == parallel_bytes, (
             f"CRITICAL: {name} diverges between serial and parallel "
             f"(workers={workers}) — parallel batch is NOT bit-identical "

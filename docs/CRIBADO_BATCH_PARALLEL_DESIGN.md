@@ -24,7 +24,7 @@ Originally drafted on branch `perf/cribado-batch-parallel`.
 |---|---|---|
 | Partition axis | by strategy vs by day | **By strategy.** Per-strategy state is cross-day → day-partitioning would need serialize/merge of live position/counters/4h state (high-risk, exactly the `_feed_snapshot` drift class that caused the R2–R5 JD saga). Strategy-partitioning needs **zero merge logic**: each strategy runs whole-range in one worker, identical code path. |
 | Worker body | new loop vs reuse | **Each worker calls the existing serial `batch_evaluate_from_nautilus_cache` on its strategy sublist, unchanged.** Bit-exactness inherited by construction. Cost: each worker re-runs cache load + guards (~W× decode); wall time still ≈ `D + (N/W)·E`. |
-| IPC return | pickle strategy obj vs slim tuple | **Slim**: worker returns `{name: (trades, metrics, equity_curve)}` — all plain dicts/lists. `YAMLSignalStrategy` never crosses the process boundary. Parent wraps equity_curve in a tiny `_SlimResult` shim exposing `._sim.equity_curve` so `nautilus_batch_worker.py` needs minimal change. |
+| IPC return | pickle strategy obj vs slim tuple | **Slim**: worker returns trades, metrics, equity curve and ordered `(side, timestamp)` signal fields. No `YAMLSignalStrategy` crosses the process boundary. The parent result view exposes `._sim.equity_curve` and just the `signals` fields the existing entry-observation serializer reads. |
 | Pool pattern | ad-hoc vs mirror build CLI | Mirror `scripts/build_cache_nautilus.py`: module-level picklable worker fn, primitive-only args tuple, `Pool.imap_unordered`, spawn-safe lazy heavy imports. New module `backend_nautilus/backtest/nautilus_cache_parallel.py` (evaluator untouched). |
 | Workers default | cpu-2 vs build-CLI default | `min(8, os.cpu_count() or 4)`, param `workers`; `workers=1` or `N < threshold` (default 16 strategies) → call serial function directly (byte-identical, no Pool). |
 
@@ -69,7 +69,7 @@ Worker args: `(names_sublist, date_from, date_to, initial_capital, leverage, fee
 
 1. Build small cache (2–3 days), ≥5 strategies covering: trading, zero-signal, INVALID (bad exit module), UNRELIABLE-ish, duplicate-of-behavior.
 2. Run serial `batch_evaluate_from_nautilus_cache` and parallel with `workers=2` **and** `workers=3` (partition-boundary invariance).
-3. Assert **bit-exact** equality per strategy: `pickle.dumps` of normalized `(trades, metrics_without_strategy_obj, equity_curve)` serial == parallel (byte compare catches float/repr drift `==` might mask via NaN or type coercion; NaN-safe).
+3. Assert **bit-exact** equality per strategy: compare the pickled `(trades, metrics, equity_curve)` and the pickled canonical entry ledger separately so memo sharing across independent exports doesn't affect the result. Require non-empty entry observations on the fixture and compare their sides, timestamps and order.
 4. Assert result-dict key ORDER equals input order in both lanes.
 5. Guard tests: duplicates raise pre-partition; depth strategy aborts whole batch pre-partition; worker-fatal → whole-batch RuntimeError.
 6. Keep one real-`Pool` spawn test tiny (Windows spawn cost); logic tests run the worker fn in-process.
