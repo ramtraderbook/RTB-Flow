@@ -31,9 +31,9 @@ worker body, so they only pay import cost in processes that actually use them.
 
 ``YAMLSignalStrategy``/``TradeSimulator`` instances (locks, engine handles)
 never cross the process boundary. Workers return plain-old-data
-(``trades: list[dict]``, ``metrics: dict``, ``equity_curve: list[dict]``); the
-parent wraps ``equity_curve`` in the tiny ``_SlimResult`` shim so callers
-written against ``strategy_obj._sim.equity_curve``
+(``trades``, ``metrics``, ``equity_curve``, and scalar signal fields); the
+parent wraps equity and signals in the tiny ``_SlimResult`` shim so callers
+written against ``strategy_obj._sim.equity_curve`` or ``strategy_obj.signals``
 (``backend_nautilus/generator/nautilus_batch_worker.py``) keep working
 unmodified.
 """
@@ -44,7 +44,11 @@ import logging
 import math
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+_SignalFields = tuple[str | None, int | float | None]
+_SlimPayload = tuple[list[dict], dict, list[dict], list[_SignalFields]]
 
 _log = logging.getLogger(__name__)
 
@@ -62,19 +66,18 @@ class _SlimSim:
 
 
 class _SlimResult:
-    """Inert stand-in for a ``YAMLSignalStrategy`` exposing only ``._sim.equity_curve``.
+    """Inert strategy view for equity and canonical entry-signal serialization."""
 
-    Downstream consumers (``nautilus_batch_worker.py``) only ever read
-    ``strategy_obj._sim.equity_curve`` off the third tuple element returned by
-    ``batch_evaluate_from_nautilus_cache``/``batch_evaluate_parallel`` — never
-    any other attribute. This shim satisfies that exact contract without
-    reconstructing (or pickling) a real strategy/simulator object.
-    """
+    __slots__ = ("_sim", "signals")
 
-    __slots__ = ("_sim",)
-
-    def __init__(self, equity_curve: list[dict]):
+    def __init__(self, equity_curve: list[dict], signal_fields: list[_SignalFields]):
         self._sim = _SlimSim(equity_curve)
+        # Keep the serializer responsible for accepted sides and timestamp
+        # conversion; IPC carries only the two fields it actually reads.
+        self.signals = [
+            SimpleNamespace(type=SimpleNamespace(value=side), timestamp=timestamp)
+            for side, timestamp in signal_fields
+        ]
 
 
 def _partition_names(strategy_names: list[str], n_partitions: int) -> list[list[str]]:
@@ -98,7 +101,7 @@ def _partition_names(strategy_names: list[str], n_partitions: int) -> list[list[
 
 def _partition_worker(
     args_tuple: tuple,
-) -> tuple[str, dict[str, tuple[list[dict], dict, list[dict]]] | None, str | None]:
+) -> tuple[str, dict[str, _SlimPayload] | None, str | None]:
     """Module-level, Windows-spawn-safe worker.
 
     Runs the UNCHANGED serial ``batch_evaluate_from_nautilus_cache`` on a
@@ -114,8 +117,8 @@ def _partition_worker(
 
     Returns:
         ``(partition_label, slim_results_or_None, error_traceback_or_None)``.
-        ``slim_results`` maps ``strategy_name -> (trades, metrics, equity_curve)``
-        — plain dicts/lists only. On any exception, ``slim_results`` is
+        ``slim_results`` maps each strategy to trades, metrics, equity, and
+        scalar signal fields — no engine objects. On exception, ``slim_results`` is
         ``None`` and ``error_traceback`` carries the formatted traceback; the
         parent NEVER treats a partition error as an empty/partial result.
     """
@@ -161,13 +164,18 @@ def _partition_worker(
             imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
             verbose=False,
         )
-        slim: dict[str, tuple[list[dict], dict, list[dict]]] = {}
+        slim: dict[str, _SlimPayload] = {}
         for name, (trades, metrics, strategy) in result.items():
             sim = getattr(strategy, "_sim", None)
             equity_curve = (
                 list(getattr(sim, "equity_curve", []) or []) if sim is not None else []
             )
-            slim[name] = (trades, metrics, equity_curve)
+            signal_fields = [
+                (getattr(getattr(signal, "type", None), "value", None),
+                 getattr(signal, "timestamp", None))
+                for signal in getattr(strategy, "signals", ())
+            ]
+            slim[name] = (trades, metrics, equity_curve, signal_fields)
         return (partition_label, slim, None)
     except Exception as exc:  # noqa: BLE001 - must propagate to the parent, never swallow
         import traceback as _tb
@@ -327,8 +335,8 @@ def batch_evaluate_parallel(
             if err is not None:
                 failed_partitions.append(f"[{label}] {err}")
                 continue
-            for name, (trades, metrics, equity_curve) in slim_result.items():
-                merged[name] = (trades, metrics, _SlimResult(equity_curve))
+            for name, (trades, metrics, equity_curve, signal_fields) in slim_result.items():
+                merged[name] = (trades, metrics, _SlimResult(equity_curve, signal_fields))
 
     if failed_partitions:
         # Fail LOUDLY for the whole batch — never return a silent partial
