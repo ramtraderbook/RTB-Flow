@@ -639,19 +639,22 @@ Rules:
 | 1x2d | 1 | 2 | 0.20 | 0.10 | Second day benefits from OS page-cache hit |
 | 10x2d | 10 | 2 | 0.67 | 0.033 | Snapshot-outer amortization clearly visible |
 | 20x2d | 20 | 2 | 1.22 | 0.031 | Max-strategy cell (all 20 available strategies) |
-| 100x30d | — | — | not yet measured | — | Requires larger cache range |
 
 **Determinism**: PASS — two sequential runs of the same cell produce bit-identical metrics hashes (`1fef5cf4a1a4f505`).
 
 **Speedup vs fresh replay**: cache batch (1×1d) = 0.71s vs fresh Nautilus replay with `--max-ticks=10000` = 5.85s → **8.2× speedup** at limited tick count (includes ~3-4s subprocess startup).  Full-day fresh replay processes ~500K-2M ticks; the practical speedup for screening is substantially higher.
 
-#### Item 6 status: partially measured, still pending
+#### Item 6: 100 × 30 measured in serial (2026-11-28)
 
-A separate serial preliminary run of 100 strategies × 2 days measured a **12,89 s
-median** with executable simulated orders. It does not replace the historical table
-above or establish a 100×30 result. The audited context lacks 28 compatible cache days;
-stable acceptance targets remain pending. The earlier 90 s estimate is not a measured
-monthly result or a validated SLA. See [measurement, profile and limits](PERFORMANCE_BENCHMARK_STATUS.md).
+| Workload | Median wall time | Peak process memory |
+|----------|-----------------:|--------------------:|
+| 100 strategies, BTCUSDT 2026-08-03 through 2026-09-01 | **283.67 s** | **1.03 GiB** |
+
+All three passes completed the same 100 strategies, produced identical metrics, and
+left the installed cache (`ccbd18b643bcba36`) and strategy files unchanged. The
+older 100 × 2 preliminary run measured 12.89 s, but neither result establishes a
+latency SLA or measures cold-disk or parallel performance. See the
+[measurement, profile and limits](PERFORMANCE_BENCHMARK_STATUS.md).
 
 #### Notes on amortization
 
