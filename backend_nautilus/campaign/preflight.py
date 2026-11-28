@@ -38,6 +38,7 @@ def _cache(start, end):
         _read_raw = CacheStorage._read_raw
         _raw_key = CacheStorage._raw_key
         _stale_fields = CacheStorage._stale_fields
+        _artifact_stale_fields = CacheStorage._artifact_stale_fields
         _stale_message = CacheStorage._stale_message
         _warn_stale = CacheStorage._warn_stale
         _validate_snapshot_payload_structure = CacheStorage._validate_snapshot_payload_structure
