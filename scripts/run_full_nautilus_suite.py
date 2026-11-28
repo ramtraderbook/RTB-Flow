@@ -81,21 +81,32 @@ def query_python_processes() -> list[dict[str, object]]:
 
 
 def parse_pytest_summary(output: str) -> dict[str, int | float]:
-    """Extract pytest result counts and the final duration when present."""
+    """Extract counts from the last pytest summary line, not surrounding diagnostics."""
     result: dict[str, int | float] = {"passed": 0, "failed": 0}
-    summaries = re.findall(r"=+\s*(.*?)\s*=+", output, flags=re.DOTALL)
-    summary = summaries[-1] if summaries else output
+    count = r"\d+\s+(?:passed|failed|errors?|skipped|deselected|warnings?|xfailed|xpassed)"
+    summary_line = re.compile(
+        rf"(?:{count}(?:,\s*{count})*|no tests ran)"
+        r"(?:\s+in\s+(?P<duration>(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)"
+        r"(?:\s+\([^()]*\))?)?"
+    )
+    for line in reversed(output.splitlines()):
+        summary = line.strip("= \t")
+        parsed = summary_line.fullmatch(summary)
+        if parsed is not None:
+            break
+    else:
+        return result
+
     for key in ("passed", "failed", "errors?"):
         match = re.search(rf"\b(\d+)\s+{key}\b", summary)
         if match:
             result["errors" if key == "errors?" else key] = int(match.group(1))
-    duration_match = re.search(r"\bin\s+((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\b", summary)
-    if duration_match:
-        duration_s = 0.0
-        duration = duration_match.group(1)
-        for value, unit in re.findall(r"(\d+(?:\.\d+)?)([hms])", duration):
-            duration_s += float(value) * {"h": 3600, "m": 60, "s": 1}[unit]
-        result["duration_s"] = duration_s
+    duration = parsed.group("duration")
+    if duration is not None:
+        result["duration_s"] = sum(
+            float(value) * {"h": 3600, "m": 60, "s": 1}[unit]
+            for value, unit in re.findall(r"(\d+(?:\.\d+)?)([hms])", duration)
+        )
     return result
 
 

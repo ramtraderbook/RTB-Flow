@@ -103,7 +103,11 @@ def test_status_and_rotation_after_successful_run(tmp_path: Path) -> None:
     calls = []
 
     def launch(*args, **kwargs):
-        kwargs["stdout"].write("================ 3 passed in 1.25s ================\n")
+        kwargs["stdout"].write(
+            "============= short test summary info =============\n"
+            "SKIPPED [1] optional fixture: set MODE=enabled\n"
+            "= 3 passed, 1 skipped, 1 warning in 1.25s (0:00:01) ==\n"
+        )
         kwargs["stdout"].flush()
         calls.append((args, kwargs))
         return SuccessfulProcess()
