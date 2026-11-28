@@ -4,7 +4,28 @@
 inclusive. La medición cerró el bloqueo de cobertura del ítem 6. No fija un SLA:
 los 90 s mencionados antes eran una estimación, no un resultado previo.
 
-## Medición del 2026-11-28
+## Comparación serial vs dos workers, 2026-11-28
+
+| Modo | Pasadas | Mediana |
+|---|---:|---:|
+| Serial | 219,85 s / 231,85 s | **225,85 s** |
+| Paralelo (dos workers) | 135,73 s / 135,87 s | **135,80 s** |
+
+**1,66× de aceleración (39,9% menos tiempo)** en esta comparación, no contra la
+medición histórica de abajo. Se usó `7797dbc4` y la misma cohorte, configuración y
+30 archivos de caché (`ccbd18b643bcba36`); todos conservaron sus hashes. Orden de
+corridas: serial, paralelo, paralelo, serial. Los logs confirman dos particiones
+en cada corrida paralela. Las cuatro coincidieron estrategia por estrategia en
+trades, métricas, equity y el registro canónico de entradas: **3.379 registros de
+trades y 3.189 entradas observadas** por pasada.
+
+El pico de memoria comprometida del Job Object de Windows fue **1,57 GiB** al
+final de la primera pasada serial y subió a **3,92 GiB** en la primera pasada
+paralela (padre y workers juntos). Es un pico acumulativo del job, no working set
+ni un pico aislado de la segunda pasada serial. Estas cuatro muestras no miden
+disco frío, latencia p95 ni el Generator de punta a punta.
+
+## Medición serial original del 2026-11-28
 
 | Pasada serial | Tiempo de evaluación | Estrategias completadas | Con operaciones | Registros |
 |---|---:|---:|---:|---:|
@@ -66,9 +87,10 @@ exclusivos y acumulativos. No se midió aquí el paralelo Capa 3, que ya existe.
 
 ## Qué sigue pendiente
 
-Si se necesita un límite de aceptación, definirlo primero. Para decidir si vale la pena
-optimizar, comparar luego el paralelo existente con esta misma carga y exigir fidelidad
-bit-exact. No hay un gate de performance ni un objetivo de latencia acordado.
+No hay un gate de performance ni un objetivo de latencia acordado. Para decidir
+si conviene cambiar el valor operativo, primero definir el presupuesto de memoria
+y de tiempo y medir con la concurrencia real del Lab. Esta comparación no cambia
+ningún default.
 
 El bloqueo anterior era específico del checkout `1465f752d5aa2738bfd191528b89bf32950a0278`:
 su lector sólo aceptaba 2 de los 30 días, con `code_hash=1f15e06d72896c4a`. No era una

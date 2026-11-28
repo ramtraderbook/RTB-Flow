@@ -10,7 +10,7 @@ Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573.
 
 ## Tasks
 - T1 [S1]: Lab restart via `scripts/lab_supervisor.py stop` + `scripts\start_lab.cmd`, only when `/api/generator/status` is idle. No schema step needed. Status: deferred.
-- T2 [S2]: Existing Generator-produced fixture copied byte-for-byte into a disposable Campaign as `IDEA` / `REQUESTED_UNVERIFIED`; SHA mismatch rejected without durable changes. Verified offline (proof L2). A newly generated operative candidate, owner parameter approval, Campaign binding beyond intake and promotion are not covered.
+- T2 [S2]: Byte-exact import into a disposable Campaign as `IDEA` / `REQUESTED_UNVERIFIED` is verified for both the archived Generator fixture (L2) and a fresh provider-free AUTO diagnostic (L3). SHA mismatch was rejected without durable changes. This does not cover a newly generated operative candidate, owner parameter approval, Campaign binding beyond intake or promotion.
 - T3 [S3]: Standalone real-data optimization verified: nine Cribado points, mandatory baseline Replay, no eligible neighbor or winner. Proof L2. A Campaign-integrated optimization of an eligible candidate still needs its owner-bound parameters and campaign evidence.
 - T4 [S4]: Full post-WFO circuit; needs a WFO-passing strategy. Status: blocked (Paso 7).
 - T5 [S5]: Accepted residual; no work planned. Status: accepted.
@@ -18,3 +18,4 @@ Owner-deferred follow-ups for /campaigns after the code work closed at c4ac3573.
 ## Log
 - L1 (2026-11-24, owner): "dejalos como diferidos: [items 1-5 above]".
 - L2 (2026-11-28): See [offline follow-up evidence](initial-offline-followups.md), L3–L10. Real tape was used for the diagnostics, not simulated fixture metrics added to a Campaign. No new provider run, production DB write, holdout consumption, promotion, restart or deployment.
+- L3 (2026-11-28): [Fresh AUTO diagnostic](cribado-parallel-observations.md), L8–L11. Actual local Generator router plus Nautilus worker; exported new YAML byte-for-byte, then imported into disposable Campaign. `SCREENING` and one trade did not pass activity filters. No fresh Replay, production save, mint, or owner approval.
