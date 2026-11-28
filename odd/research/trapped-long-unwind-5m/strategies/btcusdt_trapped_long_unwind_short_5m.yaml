@@ -1,0 +1,42 @@
+name: btcusdt_trapped_long_unwind_short_5m
+version: "1.0"
+description: "Offline research only. Test short continuation when trapped longs coexist with negative closed-bar trade delta."
+direction: SHORT
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 600
+max_daily_trades: 4
+allowed_market_modes: [RANGE, TRANSITION]
+
+required_conditions:
+  - module: orderflow
+    indicator: trapped_longs_active
+    timeframe: "5m"
+    operator: "=="
+    value: true
+    description: "Trapped longs are active on the five-minute horizon."
+  - module: orderflow
+    indicator: delta
+    timeframe: "5m"
+    operator: "<"
+    value: 0.0
+    description: "Aggressive selling exceeds aggressive buying on the closed five-minute bar."
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions: []
+stop_loss: {type: fixed_pct, value: 0.3}
+take_profit: {type: rr_ratio, value: 1.5}
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+exit_config:
+  trailing: {enabled: false}
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags: [offline-research, trapped-long-unwind, scalping]
