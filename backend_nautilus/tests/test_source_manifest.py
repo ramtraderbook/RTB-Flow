@@ -7,6 +7,19 @@ import pyarrow.parquet as pq
 from backend_nautilus.data.source_manifest import build_source_manifest, build_dataset_manifest, verify_manifest, classify_legacy_cache_artifact
 
 
+def test_legacy_source_manifest_sidecar_writer_keeps_public_behavior(tmp_path):
+    from backend_nautilus.data.source_manifest import write_sidecar
+
+    cache_file = tmp_path / "existing.pkl.gz"
+    cache_file.write_bytes(b"untouched cache")
+    sidecar = write_sidecar(cache_file, {"entries": [], "root": "example"})
+
+    assert sidecar == tmp_path / "existing.pkl.gz.source.json"
+    assert sidecar.read_bytes() == b'{"entries":[],"root":"example"}'
+    assert classify_legacy_cache_artifact(cache_file) == "SIDECAR_PRESENT"
+    assert cache_file.read_bytes() == b"untouched cache"
+
+
 @pytest.mark.parametrize('field,value', [('completeness', 'closed_utc_day_verified'), ('row_count', 42), ('completeness', 'expected_empty')])
 def test_self_rehashed_content_forgery_is_changed(tmp_path, field, value):
     p = tmp_path / 'source.parquet'
@@ -362,6 +375,19 @@ def test_malformed_types_fail_closed(tmp_path, field, value):
     manifest = tmp_path / 'manifest.json'
     manifest.write_text(json.dumps(m))
     assert main(['verify', '--manifest', str(manifest), '--data-dir', str(tmp_path)]) == 1
+
+
+def test_audit_and_legacy_default_clock_match_for_closed_day(tmp_path):
+    from backend_nautilus.audit.source_manifest import build_source_manifest as audit_build
+    from backend_nautilus.data.source_manifest import build_source_manifest as legacy_build
+
+    p = tmp_path / 'event.parquet'
+    pq.write_table(pa.table({'timestamp': [1577923200000], 'agg_trade_id': [1], 'price': [1.0], 'quantity': [1.0], 'is_buyer_maker': [True]}), p)
+    kwargs = dict(feed='aggTrades', symbol='BTCUSDT', utc_day='2020-01-02', data_root=tmp_path)
+    audit = audit_build(p, **kwargs)
+    assert audit == legacy_build(p, **kwargs)
+    assert audit['completeness'] == 'closed_utc_day_unverified_coverage'
+    assert 'day_open_at_inspection' not in audit['limitations']
 
 
 def test_dataset_order_and_legacy(tmp_path):
