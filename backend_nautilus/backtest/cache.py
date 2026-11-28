@@ -680,22 +680,37 @@ def day_cached_with_matching_warmup(
 
     Función pura, sin import del engine de Nautilus — deliberadamente
     llamable ANTES de cualquier import pesado del engine, así la decisión de
-    skip-guard entera se mantiene testeable en sys-py. Usa ``storage.load()``
-    (no solo ``load_metadata_only()``) una vez que pasan los checks baratos de
-    metadata, ya que ``is_dead_day`` necesita el payload real de snapshots —
-    sigue siendo IO de archivo plano, sin dependencia del engine.
+    skip-guard entera se mantiene testeable en sys-py. Decodifica el archivo una
+    sola vez y reutiliza el payload para metadata y snapshots, sin engine.
     """
-    if not storage.exists(key) or storage._is_corrupt(storage._read_path_for(key)):
+    if not storage.exists(key):
         return False
-    metadata = storage.load_metadata_only(key)
-    if metadata is None:
+    path = storage._read_path_for(key)
+    try:
+        data = storage._read_raw(path)
+        storage._validate_raw_readability(data)
+        stored_key = storage._raw_key(data, key)
+    except AttributeError:
+        raise
+    except Exception:
         return False
+    if storage._artifact_stale_fields(key, stored_key, path):
+        return False
+    metadata = dict(data.get("metadata") or {})
     if metadata.get("warmup_days") != expected_warmup_days:
         return False
     if metadata.get("chunk_start_day") != expected_chunk_start_day:
         return False
-    day_cache = storage.load(key)
-    if day_cache is None:
+    try:
+        storage._validate_snapshot_payload_structure(data)
+        day_cache = storage._build_day_cache(data, stored_key)
+    except AttributeError:
+        raise
+    except Exception as exc:
+        _log.warning(
+            "Corrupt nautilus_native cache payload ignored on load: "
+            "path=%s date=%s exception=%s", path, key.date, exc,
+        )
         return False
     if is_dead_day(day_cache.snapshots):
         return False
@@ -913,18 +928,15 @@ class CacheStorage:
         """
         try:
             data = self._read_raw(path)
-            fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
-            self._raw_key(data, fallback)
-            # WU3 (F3): also validate the snapshots payload STRUCTURE. A pickle
-            # that reads back and has a syntactically valid key block but a
-            # malformed snapshots payload (wrong tuple arity, non-dict values)
-            # would otherwise pass this guard, then crash deep inside
-            # _build_day_cache when load()/load_strict() unpack it. A
-            # structurally-corrupt-but-readable file must be reported corrupt.
-            self._validate_snapshot_payload_structure(data)
+            self._validate_raw_readability(data)
         except Exception:
             return True
         return False
+
+    def _validate_raw_readability(self, data: dict[str, Any]) -> None:
+        fallback = CacheKey("", "BTCUSDT", "", "", "compat_fixed_slippage", engine_order_hash="")
+        self._raw_key(data, fallback)
+        self._validate_snapshot_payload_structure(data)
 
     def _validate_snapshot_payload_structure(self, data: dict[str, Any]) -> None:
         """Validate the shape of ``data['snapshots']`` without imposing minimums.
@@ -996,6 +1008,14 @@ class CacheStorage:
         return [name for name, (expected, actual) in checks.items()
                 if (not is_accepted_code_hash(expected, actual) if name == "code_hash" else expected != actual)]
 
+    def _artifact_stale_fields(self, requested: CacheKey, found: CacheKey, path: Path) -> list[str]:
+        stale = self._stale_fields(requested, found)
+        if "code_hash" in stale:
+            return stale
+        if not isinstance(found.code_hash, str) or found.code_hash != path.name.split("__")[2]:
+            stale.append("code_hash")
+        return stale
+
     def _stale_message(self, requested: CacheKey, found: CacheKey, fields: list[str]) -> str:
         return (
             "Stale cache artifact rejected for nautilus_native: "
@@ -1047,7 +1067,7 @@ class CacheStorage:
             stored_key = self._raw_key(data, key)
         except Exception:
             return None
-        if self._stale_fields(key, stored_key) or stored_key.code_hash != path.name.split("__")[2]:
+        if self._artifact_stale_fields(key, stored_key, path):
             return None
         return dict(data.get("metadata") or {})
 
@@ -1090,9 +1110,7 @@ class CacheStorage:
             )
             return None
 
-        stale = self._stale_fields(key, stored_key)
-        if stored_key.code_hash != path.name.split("__")[2] and "code_hash" not in stale:
-            stale.append("code_hash")
+        stale = self._artifact_stale_fields(key, stored_key, path)
         if stale:
             self._warn_stale(key, stored_key)
             return None
