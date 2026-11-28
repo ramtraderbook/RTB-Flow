@@ -41,7 +41,7 @@ def is_cache_build_process(process: Mapping[str, object], *, current_pid: int) -
     normalized = command_line.casefold()
     if name not in {"python.exe", "pythonw.exe"}:
         return False
-    if CACHE_BUILD_TOKEN not in normalized:
+    if not any(token in normalized for token in (CACHE_BUILD_TOKEN, "profile_cache_build.py")):
         return False
     # Exclude Python snippets used to inspect process command lines rather than run it.
     if re.search(r"(?:^|\s)-c(?:\s|$)", normalized):
