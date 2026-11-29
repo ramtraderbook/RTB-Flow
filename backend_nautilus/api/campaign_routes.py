@@ -298,13 +298,23 @@ def _public_transition_reason(reason):
     return "Motivo registrado no público"
 
 
+def _public_actor(actor: Any) -> bool:
+    """Human actors match the validated pattern; machine actors are `gate:<known gate>`."""
+    from backend_nautilus.campaign.contracts import GATE_TARGETS
+    if not isinstance(actor, str):
+        return False
+    if actor.startswith("gate:"):
+        return actor[5:] in GATE_TARGETS
+    return re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', actor) is not None
+
+
 def _row_to_transition_dict(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
         "from_state": row["from_state"],
         "to_state": row["to_state"],
         "ts_ms": row["ts_ms"],
-        "actor": row["actor"] if isinstance(row["actor"], str) and re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}|gate:[a-z_]{1,40}', row["actor"]) else None,
+        "actor": row["actor"] if _public_actor(row["actor"]) else None,
         "reason": _public_transition_reason(row["reason"]),
         "gate_result_id": row["gate_result_id"],
     }

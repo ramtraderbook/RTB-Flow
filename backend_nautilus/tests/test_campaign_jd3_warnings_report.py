@@ -81,7 +81,7 @@ def test_transition_safe_actor(setup):
     assert r.json()[-1]['actor'] == 'operator.name@example'
 
 
-@pytest.mark.parametrize('actor', ['gate:replay', 'gate:approved_for_paper', 'driver'])
+@pytest.mark.parametrize('actor', ['gate:replay', 'gate:paper', 'gate:approved_for_paper', 'driver'])
 def test_transition_keeps_canonical_automated_actors(setup, actor):
     client, db, _ = setup
     with sqlite3.connect(db) as con:
@@ -91,7 +91,7 @@ def test_transition_keeps_canonical_automated_actors(setup, actor):
     assert r.json()[-1]['actor'] == actor
 
 
-@pytest.mark.parametrize('actor', ['gate:C:/private', 'gate:', 'gate:replay/../x'])
+@pytest.mark.parametrize('actor', ['gate:C:/private', 'gate:', 'gate:replay/../x', 'gate:not_a_campaign_gate'])
 def test_transition_refuses_malformed_gate_actor(setup, actor):
     client, db, _ = setup
     with sqlite3.connect(db) as con:
