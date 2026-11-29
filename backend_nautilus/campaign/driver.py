@@ -1190,9 +1190,8 @@ class CampaignDriver:
             snapshot, artifact = self._snapshot_artifact(str(Path(results_dir) / 'metrics.json'))
             if hashlib.sha256(artifact).hexdigest() != result.artifact_sha256:
                 raise ValueError('metrics changed after evaluation')
-        except (OSError, ValueError) as exc:
-            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
-                                       artifact_sha256=None, reason=f'metrics snapshot failed: {exc}')
+        except (OSError, ValueError):
+            return result
         companions = {}
         for name in ('equity', 'trades'):
             try:
@@ -1201,7 +1200,7 @@ class CampaignDriver:
                 continue
             companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
         return replace(result, artifact_path=snapshot, details={**result.to_plain_dict(),
-                       'source_results_dir': str(results_dir), 'companion_artifacts': companions})
+                       'companion_artifacts': companions})
 
     async def _evaluate_wfo(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float

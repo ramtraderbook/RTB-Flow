@@ -31,9 +31,13 @@ def artifact(path, value):
     return {'path': str(path), 'sha256': hashlib.sha256(data).hexdigest()}
 
 
-def gate(db, kind, ref, details=None):
+def gate(db, kind, ref, details=None, *, bind_oos=False):
+    defaults = {'result_class': 'VALIDATED'} if kind in ('replay', 'oos') else {'wfo_verdict': 'PASS'} if kind == 'wfo' else {}
+    details = {**defaults, **(details or {})}
     with sqlite3.connect(db) as con:
-        cur = con.execute("INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES ('camp1','cand1',?,'PASS',?,?,?,0)", (kind, ref['path'], ref['sha256'], json.dumps(details or {})))
+        cur = con.execute("INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES ('camp1','cand1',?,'PASS',?,?,?,0)", (kind, ref['path'], ref['sha256'], json.dumps(details)))
+        if bind_oos:
+            con.execute('INSERT INTO campaign_oos_looks VALUES (?, ?, ?, ?, ?, ?)', ('camp1', 'cand1', 'a' * 64, 0, 'PASS', cur.lastrowid))
         return cur.lastrowid
 
 
@@ -42,14 +46,14 @@ def response(client):
 
 
 def metrics(tmp):
-    return artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'total_trades': 4, 'total_pnl': 123, 'profit_factor': float('inf'), 'win_rate': True})
+    return artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'execution_mode': 'nautilus_trade_fill', 'result_class': 'VALIDATED', 'total_trades': 4, 'total_pnl': 123, 'profit_factor': float('inf'), 'win_rate': True})
 
 
 def test_snapshot_caps_whitelist_and_summary(setup):
     client, db, tmp = setup
     ref = metrics(tmp)
-    equity = artifact(tmp / 'equity.json', [{'timestamp': 1700000000000 + i * 1000, 'equity': i} for i in range(2001)])
-    trades = artifact(tmp / 'trades.json', [{'entry_time': 1700000000000 + i * 1000, 'pnl_net': i} for i in range(550)])
+    equity = artifact(tmp / 'equity.json', [{'timestamp': 1767225600000 + i * 1000, 'equity': i} for i in range(2001)])
+    trades = artifact(tmp / 'trades.json', [{'entry_time': 1767225600000 + i * 1000, 'pnl_net': i} for i in range(550)])
     gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
     r = response(client)
     assert r.status_code == 200
@@ -72,7 +76,7 @@ def test_snapshot_caps_whitelist_and_summary(setup):
 def test_trades_and_equity_are_time_ordered_before_capping(setup):
     client, db, tmp = setup
     ref = metrics(tmp)
-    base = 1700000000000
+    base = 1767225600000
     # Stored out of order: newest trades first; equity points shuffled.
     rows = [{'entry_time': base + i * 1000, 'exit_time': base + i * 1000 + 500, 'pnl_net': i} for i in reversed(range(600))]
     trades = artifact(tmp / 'trades.json', rows)
@@ -89,7 +93,7 @@ def test_legacy_source_bound_and_unavailable(setup, monkeypatch):
     client, db, tmp = setup
     monkeypatch.setattr('backend_nautilus.api.campaign_actions._RESULTS_ROOT', tmp)
     ref = metrics(tmp)
-    artifact(tmp / 'equity.json', [{'timestamp': 1700000000000, 'equity': 10}])
+    artifact(tmp / 'equity.json', [{'timestamp': 1767225600000, 'equity': 10}])
     gate(db, 'replay', ref, {'source_results_dir': str(tmp)})
     r = response(client)
     assert r.status_code == 200
@@ -109,8 +113,8 @@ def test_companion_hash_mismatch_is_409(setup):
 
 def test_oos_never_exposes_dates_or_series(setup):
     client, db, tmp = setup
-    ref = artifact(tmp / 'oos.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-05-01', 'date_to': '2026-05-31', 'total_pnl': 2, 'trades': [1], 'equity': [2]})
-    gate(db, 'oos', ref)
+    ref = artifact(tmp / 'oos.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-05-01', 'date_to': '2026-05-31', 'execution_mode': 'nautilus_trade_fill', 'total_pnl': 2, 'trades': [1], 'equity': [2]})
+    gate(db, 'oos', ref, bind_oos=True)
     r = response(client)
     assert r.status_code == 200
     oos = r.json()['oos']
@@ -121,30 +125,30 @@ def test_oos_never_exposes_dates_or_series(setup):
 def test_wfo_and_iso_timestamp_mapping(setup):
     client, db, tmp = setup
     ref = metrics(tmp)
-    equity = artifact(tmp / 'equity.json', [{'timestamp': '2024-01-01T00:00:00Z', 'equity': 5}])
-    trades = artifact(tmp / 'trades.json', [{'entry_time': '2024-01-01T00:00:00Z', 'exit_time': 1704067200000000000, 'entry_side': 'BUY', 'entry_quantity': 0.1, 'duration_seconds': 12}])
+    equity = artifact(tmp / 'equity.json', [{'timestamp': '2026-01-01T00:00:00Z', 'equity': 5}])
+    trades = artifact(tmp / 'trades.json', [{'entry_time': '2026-01-01T00:00:00Z', 'exit_time': 1767225600000000000, 'entry_side': 'BUY', 'entry_quantity': 0.1, 'duration_seconds': 12}])
     gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
-    wfo = artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS', 'folds': [{'fold_id': 1, 'decay_pct': 0.5, 'is_metrics': {'custom': 8, 'bool': True}, 'oos_metrics': {'total_pnl': 2}, 'oos_window': ['2026-02-01', '2026-02-02']}]})
+    wfo = artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS', 'folds': [{'fold_id': 1, 'decay_pct': 0.5, 'is_metrics': {'total_pnl': 8, 'bool': True}, 'oos_metrics': {'total_pnl': 2}, 'oos_window': ['2026-02-01', '2026-02-02']}]})
     gate(db, 'wfo', wfo)
     r = response(client)
     assert r.status_code == 200
     body = r.json()
-    assert body['replay']['equity']['points'][0]['t'] == 1704067200000
+    assert body['replay']['equity']['points'][0]['t'] == 1767225600000
     trade = body['replay']['trades']['rows'][0]
-    assert trade['entry_time_ms'] == trade['exit_time_ms'] == 1704067200000
+    assert trade['entry_time_ms'] == trade['exit_time_ms'] == 1767225600000
     assert trade['side'] == 'LONG' and trade['quantity'] == 0.1 and trade['duration_s'] == 12
     fold = body['wfo']['folds'][0]
-    assert fold['is_metrics'] == {'custom': 8} and 'oos_window' not in fold
+    assert fold['is_metrics'] == {'total_pnl': 8} and 'oos_window' not in fold
 
 
 @pytest.mark.parametrize('stage', ['replay', 'oos'])
-def test_driver_companions_and_report(tmp_path, stage):
+def test_driver_companions_and_report(tmp_path, stage, monkeypatch):
     from backend_nautilus.tests import test_campaign_driver as d
     from backend_nautilus.campaign.reporting import build_candidate_status_report
     db, store = d._make_store(tmp_path)
     d._seed_campaign(db, 'camp1')
     d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED' if stage == 'replay' else 'LATENCY_PASSED')
-    directory = tmp_path / 'run'
+    directory = tmp_path / ('run' if stage == 'replay' else '2026-05-01_2026-05-31')
     d._write_metrics(directory, {'date_from': d._IS_FROM if stage == 'replay' else d._OOS_FROM, 'date_to': d._IS_TO if stage == 'replay' else d._OOS_TO, 'result_class': 'VALIDATED'})
     (directory / 'equity.json').write_text('[]')
     (directory / 'trades.json').write_text('[]')
@@ -153,6 +157,15 @@ def test_driver_companions_and_report(tmp_path, stage):
     result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(**kwargs)))
     assert result.verdict.value == 'PASS'
     assert set(result.details['companion_artifacts']) == {'equity', 'trades'}
+    if stage == 'oos':
+        assert 'source_results_dir' not in result.details
+        from backend_nautilus.api import campaign_routes
+        monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+        with TestClient(_make_test_app()) as client:
+            public = client.get('/api/campaigns/camp1/candidates/cand1/report')
+            assert public.status_code == 200
+            assert '2026-05-01_2026-05-31' not in public.text
+            assert 'source_results_dir' not in public.text
     report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
     assert next(s for s in report.stages if s.gate_id == stage).verdict == 'PASS'
     store.close()
@@ -212,8 +225,8 @@ def test_tampered_oos_companion_refuses_performance(setup):  # C2
     client, db, tmp = setup
     companion = tmp / 'equity.json'
     gate(db, 'oos', artifact(tmp / 'oos.json', {
-        'strategy_yaml_sha256': 'a' * 64, 'total_pnl': -9,
-    }), {'companion_artifacts': {'equity': artifact(companion, [])}})
+        'strategy_yaml_sha256': 'a' * 64, 'execution_mode': 'nautilus_trade_fill', 'total_pnl': -9,
+    }), {'companion_artifacts': {'equity': artifact(companion, [])}}, bind_oos=True)
     assert response(client).status_code == 200
     companion.write_bytes(b'[1]')
     assert response(client).status_code == 409
@@ -280,7 +293,7 @@ def test_wfo_canonical_warning_verdict_is_kept(setup):  # C2 regression (allowli
     gate(db, 'wfo', artifact(tmp / 'wfo.json', {
         'strategy_yaml_sha256': 'a' * 64, 'verdict': 'WARNING',
         'fitness_metric': 'calmar_ratio', 'decay_metric': 'total_pnl_pct', 'folds': [],
-    }))
+    }), {'wfo_verdict': 'WARNING', 'accept_warning_opt_in': True})
     r = response(client)
     assert r.status_code == 200
     assert r.json()['wfo']['summary'] == {
@@ -292,8 +305,121 @@ def test_unknown_oos_companion_key_is_rejected_without_echo(setup):  # C2 regres
     client, db, tmp = setup
     companion = artifact(tmp / 'equity.json', [])
     gate(db, 'oos', artifact(tmp / 'oos.json', {
-        'strategy_yaml_sha256': 'a' * 64, 'total_pnl': -9,
-    }), {'companion_artifacts': {'2026-05-01': companion}})
+        'strategy_yaml_sha256': 'a' * 64, 'execution_mode': 'nautilus_trade_fill', 'total_pnl': -9,
+    }), {'companion_artifacts': {'2026-05-01': companion}}, bind_oos=True)
     r = response(client)
     assert r.status_code == 409
     assert '2026-05-01' not in r.text
+
+
+def test_unconsumed_oos_is_not_published(setup):
+    client, db, tmp = setup
+    gate(db, 'oos', artifact(tmp / 'oos.json', {'strategy_yaml_sha256': 'a' * 64, 'total_pnl': 42}))
+    assert response(client).json()['oos'] is None
+
+
+def test_screening_replay_is_refused_on_both_surfaces(setup):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'result_class': 'SCREENING', 'execution_mode': 'nautilus_trade_fill'})
+    gate(db, 'replay', ref)
+    assert response(client).status_code == 409
+    item = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
+    assert item['summary'] is None and item['summary_error'] == 'integrity'
+
+
+@pytest.mark.parametrize('name,row', [
+    ('equity', {'timestamp': 1700000000000, 'equity': 7}),
+    ('trades', {'entry_time': 1767225600000, 'exit_time': 1700000000000}),
+])
+def test_companion_outside_replay_window_refused(setup, name, row):
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    companion = artifact(tmp / (name + '.json'), [row])
+    gate(db, 'replay', ref, {'companion_artifacts': {name: companion}})
+    assert response(client).status_code == 409
+
+
+def test_wfo_metric_keys_are_whitelisted(setup):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'folds': [{'is_metrics': {'2026-05-01': 123, 'date_from': 1770000000, 'total_pnl': 7}, 'oos_metrics': {'2026-05-01': 123, 'total_pnl': 8}}]})
+    gate(db, 'wfo', ref)
+    r = response(client)
+    assert r.status_code == 200
+    fold = r.json()['wfo']['folds'][0]
+    assert fold['is_metrics'] == {'total_pnl': 7}
+    assert fold['oos_metrics'] == {'total_pnl': 8}
+    assert '2026-05-01' not in r.text
+
+
+@pytest.mark.parametrize('override', [
+    {'result_class': 'SCREENING'}, {'cache_source': 'cache'},
+    {'execution_mode': 'screening'},
+])
+def test_non_replay_provenance_refused_on_both_surfaces(setup, override):
+    client, db, tmp = setup
+    payload = {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'result_class': 'VALIDATED', 'execution_mode': 'nautilus_trade_fill', **override}
+    gate(db, 'replay', artifact(tmp / 'metrics.json', payload))
+    assert response(client).status_code == 409
+    item = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
+    assert item['summary'] is None and item['summary_error'] == 'integrity'
+
+
+def test_tampered_replay_verdict_refused_on_both_surfaces(setup):
+    client, db, tmp = setup
+    gate(db, 'replay', metrics(tmp), {'result_class': 'REJECTED'})
+    assert response(client).status_code == 409
+    item = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
+    assert item['summary'] is None and item['summary_error'] == 'integrity'
+
+
+def test_oos_binding_required_and_consumed_result_published(setup):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'oos.json', {'strategy_yaml_sha256': 'a' * 64, 'execution_mode': 'nautilus_trade_fill', 'result_class': 'VALIDATED', 'total_pnl': 7})
+    gid = gate(db, 'oos', ref)
+    assert response(client).json()['oos'] is None
+    with sqlite3.connect(db) as con:
+        con.execute('INSERT INTO campaign_oos_looks VALUES (?, ?, ?, ?, ?, ?)', ('camp1', 'cand1', 'a' * 64, 0, 'PASS', gid))
+    r = response(client)
+    assert r.status_code == 200
+    assert r.json()['oos']['metrics'] == {'total_pnl': 7}
+    with sqlite3.connect(db) as con:
+        con.execute('UPDATE campaign_oos_looks SET gate_result_id=?', (gid + 1,))
+    assert response(client).json()['oos'] is None
+
+
+def test_oos_snapshot_failure_keeps_gate_result(tmp_path, monkeypatch):
+    from backend_nautilus.tests import test_campaign_driver as d
+    db, store = d._make_store(tmp_path)
+    d._seed_campaign(db, 'camp1')
+    d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+    directory = tmp_path / 'run'
+    d._write_metrics(directory, {'date_from': d._OOS_FROM, 'date_to': d._OOS_TO, 'result_class': 'VALIDATED'})
+    driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+    def failure(path):
+        raise OSError('snapshot failure')
+    monkeypatch.setattr(driver, '_snapshot_artifact', failure)
+    result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(oos_results_dir=str(directory))))
+    assert result.verdict.value == 'PASS'
+    assert result.artifact_path == str(directory / 'metrics.json')
+    assert 'source_results_dir' not in result.details
+    from backend_nautilus.api import campaign_routes
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+    with TestClient(_make_test_app()) as client:
+        report = client.get('/api/campaigns/camp1/candidates/cand1/report')
+        assert report.status_code == 200
+        assert 'source_results_dir' not in report.text
+        assert any(stage['gate_id'] == 'oos' and stage['verdict'] == 'PASS'
+                   for stage in report.json()['stages'])
+    store.close()
+
+
+@pytest.mark.parametrize('cache_source, fresh', [('none', True), (None, True), ('nautilus_native', False)])
+def test_lane_honours_canonical_cache_source_literal(cache_source, fresh):  # JD-A-003 / real artifacts
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    from backend_nautilus.campaign.performance import _verify_lane
+    payload = {'result_class': 'VALIDATED', 'execution_mode': 'nautilus_trade_fill', 'cache_source': cache_source}
+    if fresh:
+        _verify_lane(payload)
+    else:
+        with pytest.raises(ReportIntegrityError):
+            _verify_lane(payload)
