@@ -16,6 +16,39 @@ from backend_nautilus.campaign.reporting import (
 METRICS = frozenset('initial_capital final_capital total_pnl total_pnl_pct total_pnl_haircut total_pnl_pct_haircut total_trades winners losers win_rate win_rate_haircut gross_profit gross_loss profit_factor profit_factor_haircut avg_win avg_loss avg_trade expectancy avg_rr max_consecutive_wins max_consecutive_losses max_drawdown_pct max_drawdown_abs max_drawdown_pct_mtm max_drawdown_abs_mtm sharpe_ratio sortino_ratio sharpe_ratio_haircut sortino_ratio_haircut sqn calmar_ratio total_fees total_funding max_stagnation_days avg_duration_seconds avg_winner_duration_seconds avg_loser_duration_seconds median_duration_seconds liquidation_halts days_requested days_covered'.split())
 WFO_METRICS = frozenset('total_pnl total_pnl_pct total_trades win_rate sharpe_ratio profit_factor calmar_ratio max_drawdown_pct total_pnl_raw total_pnl_pct_raw haircut_roundtrip_bps'.split())
 EXECUTION = ('execution_mode', 'exit_model', 'fill_model', 'capital', 'leverage', 'slippage_pct', 'fees_pct', 'maker_fees_pct', 'funding_modeled')
+EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'condition_exit', 'exit_on_exhaustion', 'other'))
+MARKET_MODES = frozenset(('TRENDING_BULLISH', 'TRENDING_BEARISH', 'RANGE', 'TRANSITION', 'other'))
+EXIT_MODELS = frozenset(('native_bracket', 'bar_close_heuristic', 'other'))
+FILL_MODELS = frozenset(('nautilus_fill_model', 'default_certain_fill', 'trade_simulator', 'other'))
+
+
+def _closed(value, allowed):
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in allowed else 'other'
+
+
+def _breakdowns(payload):
+    result = {}
+    for key in ('by_exit_reason', 'by_market_mode', 'by_convergence_score'):
+        result[key] = {}
+        data = payload.get(key)
+        if not isinstance(data, Mapping):
+            continue
+        for label, stats in data.items():
+            if not isinstance(stats, Mapping):
+                continue
+            if key == 'by_convergence_score':
+                name = str(label) if isinstance(label, (str, int)) and not isinstance(label, bool) and re.fullmatch(r'(0|[1-9][0-9]*)', str(label)) else 'other'
+            else:
+                name = _closed(label, EXIT_REASONS if key == 'by_exit_reason' else MARKET_MODES) or 'other'
+            clean = {field: value for field, value in stats.items() if _number(value)}
+            if name not in result[key]:
+                result[key][name] = clean
+            else:
+                # Ambiguous collapsed labels must not fabricate aggregate metrics.
+                result[key][name] = {}
+    return result
 
 
 def _number(v):
@@ -180,6 +213,9 @@ def _trade(value):
         result[field] = v if (isinstance(v, str) if field in {'side', 'exit_reason', 'market_mode'} else _number(v)) else None
     if result['side'] in ('BUY', 'SELL'):
         result['side'] = {'BUY': 'LONG', 'SELL': 'SHORT'}[result['side']]
+    result['side'] = _closed(result['side'], {'LONG', 'SHORT', 'other'})
+    result['exit_reason'] = _closed(result['exit_reason'], EXIT_REASONS)
+    result['market_mode'] = _closed(result['market_mode'], MARKET_MODES)
     if result['duration_s'] is None and result['entry_time_ms'] is not None and result['exit_time_ms'] is not None:
         result['duration_s'] = (result['exit_time_ms'] - result['entry_time_ms']) / 1000
     return result
@@ -207,7 +243,9 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     if not companions:
         return result
     result['execution'] = {k: (v if isinstance(v, (str, bool)) or _number(v) else None) for k in EXECUTION for v in [payload.get(k)]}
-    result['breakdowns'] = {k: {str(label): {name: val for name, val in stats.items() if _number(val)} for label, stats in payload.get(k, {}).items() if isinstance(stats, Mapping)} if isinstance(payload.get(k), Mapping) else {} for k in ('by_exit_reason', 'by_market_mode', 'by_convergence_score')}
+    result['execution']['exit_model'] = _closed(payload.get('exit_model'), EXIT_MODELS)
+    result['execution']['fill_model'] = _closed(payload.get('fill_model'), FILL_MODELS)
+    result['breakdowns'] = _breakdowns(payload)
     equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'])
     trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'])
     lower = _epoch_ms(window_from + 'T00:00:00Z')

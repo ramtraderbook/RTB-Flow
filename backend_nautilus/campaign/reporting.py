@@ -860,6 +860,51 @@ def _guard_identity_read_only(
     return candidate_row
 
 
+_PUBLIC_REASON = {(gate, verdict): 'Motivo registrado no público (ver logs)'
+                  for gate in (*_STAGE_ORDER, 'optimization')
+                  for verdict in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR')}
+_OOS_ENUMS = {
+    'result_class': {'VALIDATED', 'SCREENING', 'EXPERIMENTAL', 'COMPAT', 'BLOCKED'},
+    'gate_status': {'passed', 'failed', 'untested'},
+    'validation_status': {'VALIDATED', 'WARNING'},
+    'historical_feed_coverage_validation_status': {'VALIDATED', 'WARNING'},
+}
+
+
+def _public_details(details, gate_id, verdict):
+    def project(value, *, top=False):
+        if isinstance(value, Mapping):
+            result = {}
+            for key, item in value.items():
+                if key == 'source_results_dir' or key in ('artifact_path', 'path', 'snapshot_path', 'sessions_root'):
+                    continue
+                if key == 'reason' and top:
+                    result[key] = _PUBLIC_REASON.get((gate_id, verdict), 'Motivo registrado no público (ver logs)')
+                elif key == 'companion_artifacts' and isinstance(item, Mapping):
+                    result[key] = {name: {'available': True, 'sha256': ref.get('sha256')}
+                                   for name, ref in item.items() if name in ('equity', 'trades') and isinstance(ref, Mapping)}
+                else:
+                    result[key] = project(item)
+            return result
+        if isinstance(value, (list, tuple)):
+            return [project(item) for item in value]
+        return value
+
+    if gate_id != 'oos':
+        return project(details, top=True)
+    result = {}
+    for key, value in details.items():
+        if key in _OOS_ENUMS and isinstance(value, str) and value in _OOS_ENUMS[key]:
+            result[key] = value
+        elif key in ('gate_status_present', 'days_missing', 'is_promotable', 'window_matched') and type(value) is bool:
+            result[key] = value
+        elif key in ('max_ticks', 'total_trades') and type(value) in (int, float) and math.isfinite(value):
+            result[key] = value
+        elif key in ('reason', 'companion_artifacts'):
+            result.update(project({key: value}, top=True))
+    return result
+
+
 def build_candidate_status_report(
     store: CampaignStore, *, campaign_id: str, candidate_id: str
 ) -> CandidateStatusReport:
@@ -1086,11 +1131,11 @@ def build_candidate_status_report(
                 present=True,
                 verdict=stored_verdict,
                 gate_result_id=row["id"],
-                artifact_path=None if gate_id == "oos" else row["artifact_path"],
+                artifact_path=None,
                 artifact_sha256=row["artifact_sha256"],
                 produced_at_ms=row["produced_at_ms"],
                 linked_to_transition=row["id"] in linked_gate_result_ids,
-                details=details,
+                details=_public_details(details, gate_id, stored_verdict),
                 integrity_checked=integrity_checked,
                 mc_stress=mc_stress,
             )

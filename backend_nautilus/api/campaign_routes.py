@@ -97,6 +97,30 @@ from backend_nautilus.campaign.errors import (
     ReportIntegrityError,
 )
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.public_redaction import redact_reserved
+
+
+def _redact_campaign(store, campaign_id, payload):
+    try:
+        try:
+            campaign = store._conn.execute(
+                'SELECT oos_from, oos_to FROM campaigns WHERE campaign_id = ?', (campaign_id,)
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            # A database without the campaigns table holds no reserved window.
+            if 'no such table: campaigns' not in str(exc):
+                raise
+            campaign = None
+        if campaign is None:
+            # No campaign row means no reserved window exists to protect.
+            return payload
+        return redact_reserved(payload, campaign['oos_from'], campaign['oos_to'])
+    except Exception as exc:
+        raise ReportIntegrityError('public redaction failed') from exc
+
+
+def _redact_items(store, items):
+    return [_redact_campaign(store, item['campaign_id'], item) for item in items]
 
 router = APIRouter(prefix="/api/campaigns")
 
@@ -178,14 +202,14 @@ def _store_session() -> Iterator[CampaignStore]:
 def execution_index():
     """Candidate state metadata; use existing reports for validated evidence."""
     with _store_session() as store:
-        return execution_views.list_executions(store)
+        return _redact_items(store, execution_views.list_executions(store))
 
 
 @router.get('/results')
 def result_index():
     """Terminal states and historical attempts without invented currentness."""
     with _store_session() as store:
-        return execution_views.list_results(store)
+        return _redact_items(store, execution_views.list_results(store))
 
 
 @router.get('/executions/page')
@@ -199,8 +223,10 @@ def paged_index(
     sort: Literal['newest', 'oldest'] = 'newest',
 ):
     with _store_session() as store:
-        return paged_views.page_index(store, results=request.url.path.endswith('/results/page'),
+        result = paged_views.page_index(store, results=request.url.path.endswith('/results/page'),
             page=page, page_size=page_size, q=q, state=state.value if state else None, sort=sort)
+        result['items'] = _redact_items(store, result['items'])
+        return result
 
 
 @router.get('/library')
@@ -271,7 +297,7 @@ def _row_to_transition_dict(row: Any) -> dict[str, Any]:
 def list_campaigns() -> list[dict[str, Any]]:
     """Lista todas las campanas conocidas, orden `created_at_ms`."""
     with _store_session() as store:
-        return [_row_to_campaign_dict(row) for row in store.list_campaigns()]
+        return _redact_items(store, [_row_to_campaign_dict(row) for row in store.list_campaigns()])
 
 
 @router.get("/{campaign_id}/candidates")
@@ -282,10 +308,10 @@ def list_candidates(campaign_id: str) -> list[dict[str, Any]]:
             raise HTTPException(
                 status_code=404, detail=f"campaign_id={campaign_id!r} not found"
             )
-        return [
+        return _redact_campaign(store, campaign_id, [
             _row_to_candidate_dict(row)
             for row in store.list_candidates_for_campaign(campaign_id)
-        ]
+        ])
 
 
 @router.get("/{campaign_id}/candidates/{candidate_id}/transitions")
@@ -306,9 +332,9 @@ def get_transition_log(campaign_id: str, candidate_id: str) -> list[dict[str, An
                     f"campaign_id={campaign_id!r}"
                 ),
             )
-        return [
+        return _redact_campaign(store, campaign_id, [
             _row_to_transition_dict(row) for row in store.list_transitions(candidate_id)
-        ]
+        ])
 
 
 @router.get("/{campaign_id}/candidates/{candidate_id}/report")
@@ -325,7 +351,7 @@ def get_candidate_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ReportIntegrityError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return dataclasses.asdict(report)
+        return _redact_campaign(store, campaign_id, dataclasses.asdict(report))
 
 
 @router.get("/{campaign_id}/candidates/{candidate_id}/performance")
@@ -333,7 +359,7 @@ def get_candidate_performance(campaign_id: str, candidate_id: str) -> dict[str, 
     """Read-only performance projection with the same error mapping as report."""
     with _store_session() as store:
         try:
-            return performance.build_performance(store, campaign_id=campaign_id, candidate_id=candidate_id)
+            return _redact_campaign(store, campaign_id, performance.build_performance(store, campaign_id=campaign_id, candidate_id=candidate_id))
         except (CampaignNotFound, CandidateNotFound) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -351,7 +377,7 @@ def get_run_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ReportIntegrityError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return dataclasses.asdict(report)
+        return _redact_campaign(store, campaign_id, dataclasses.asdict(report))
 
 
 # Both component routers already own the full campaign prefix.

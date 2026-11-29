@@ -51,7 +51,8 @@ def test_inconclusive_paper_reason_renders(tmp_path, details):
     _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='paper', verdict='INCONCLUSIVE', details=details)
     report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
     panel = next(stage for stage in report.stages if stage.gate_id == 'paper')
-    assert panel.verdict == 'INCONCLUSIVE' and panel.details == details
+    assert panel.verdict == 'INCONCLUSIVE'
+    assert panel.details == {**details, 'reason': 'Motivo registrado no público (ver logs)'}
 
 
 @pytest.mark.parametrize('details', [{}, {'reason': ''}, {'reason': '   '}, {'reason': 42}])
@@ -1298,7 +1299,7 @@ def test_reporting_paper_count_mismatch_is_readable(tmp_path, comparisons):
     report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
     panel = next(stage for stage in report.stages if stage.gate_id == "paper")
     assert panel.verdict == "FAIL"
-    assert panel.details == details
+    assert panel.details == {**details, 'reason': 'Motivo registrado no público (ver logs)'}
 
 
 @pytest.mark.parametrize("changes", [

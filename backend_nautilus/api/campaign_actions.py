@@ -531,6 +531,10 @@ def stage_runs(campaign_id: str):
             FROM campaign_stage_runs r JOIN campaign_candidates c
               ON c.campaign_id=r.campaign_id AND c.candidate_id=r.candidate_id
             WHERE c.campaign_id=? ORDER BY r.run_id''', (campaign_id,)).fetchall()
-        return [dict(row) for row in rows]
+        payload = [dict(row) for row in rows]
     finally:
         conn.close()
+    # Reuse the read router's snapshot and fail-closed privacy boundary.
+    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+    with _store_session() as store:
+        return _redact_campaign(store, campaign_id, payload)
