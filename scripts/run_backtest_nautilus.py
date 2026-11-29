@@ -1337,8 +1337,7 @@ def _save_outputs(
     paper over."""
 
     persisted_trades = _persistable_trades(trades)
-    with open(os.path.join(out_dir, "trades.json"), "w", encoding="utf-8") as f:
-        json.dump(persisted_trades, f, indent=2, default=str)
+    trades_bytes = json.dumps(persisted_trades, indent=2, default=str).encode('utf-8')
 
     # metrics.json — include execution_mode + run metadata for auditability and for
     # downstream --skip-existing fingerprint checks (e.g. scripts/latency_stress_sweep.py)
@@ -1401,16 +1400,26 @@ def _save_outputs(
             "drawdown_pct": 0.0,
         }
         equity_out = [baseline, *equity_out]
-    with open(os.path.join(out_dir, "equity.json"), "w", encoding="utf-8") as f:
-        json.dump(equity_out, f, indent=2, default=str)
+    equity_bytes = json.dumps(equity_out, indent=2, default=str).encode('utf-8')
 
-    # Companion provenance: trades.json and equity.json are written BEFORE
-    # metrics.json so metrics.json can carry the SHA-256 of their exact on-disk
-    # bytes. Campaign gates hash-verify metrics.json, so the report can prove
-    # which replay produced a companion instead of relying on aggregate
-    # consistency. Metadata only: no PnL, fill or ordering logic reads it.
+    # Seal the serialized bytes, never a competing writer's replacement.
+    companions = {'trades': trades_bytes, 'equity': equity_bytes}
+    for name, data in companions.items():
+        target = Path(out_dir) / f'{name}.json'
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f'.{name}-', suffix='.tmp', delete=False) as f:
+                temp_name = f.name
+                f.write(data)
+            os.replace(temp_name, target)
+            temp_name = None
+        finally:
+            if temp_name is not None:
+                os.unlink(temp_name)
+    if any((Path(out_dir) / f'{name}.json').read_bytes() != data for name, data in companions.items()):
+        raise RuntimeError('companion changed before sealing')
     metrics["companion_sha256"] = {
-        name: _sha256_file(Path(out_dir) / f"{name}.json") for name in ("trades", "equity")
+        name: hashlib.sha256(data).hexdigest() for name, data in companions.items()
     }
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         # B4 (intentional): metrics.json may contain the literal `Infinity` token

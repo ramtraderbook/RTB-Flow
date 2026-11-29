@@ -129,7 +129,7 @@ export default function CandidateList({
                 <span style={styles.meta}>
                   Creado {formatTimestamp(candidate.created_at_ms)} · Actualizado{' '}
                   {formatTimestamp(candidate.updated_at_ms)}
-                  {candidate.owner_approval_ts_ms != null
+                  {candidate.inferred_parameters_approved === true && candidate.owner_approval_ts_ms != null
                     ? ` · Aprobado por owner ${formatTimestamp(candidate.owner_approval_ts_ms)}`
                     : ' · Sin aprobación de owner'}
                 </span>

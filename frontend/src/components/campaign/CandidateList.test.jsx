@@ -18,6 +18,17 @@ function candidate(overrides = {}) {
 }
 
 describe('CandidateList', () => {
+  it('requires validated approval rather than a timestamp alone', () => {
+    render(<CandidateList state={{ data: [candidate({ owner_approval_ts_ms: 123, inferred_parameters_approved: false })], loading: false, error: null }} selectedCandidateId={null} onSelect={vi.fn()} />)
+    expect(screen.getByText(/Sin aprobación de owner/)).toBeInTheDocument()
+    expect(screen.queryByText(/Aprobado por owner/)).not.toBeInTheDocument()
+  })
+
+  it('shows validated owner approval', () => {
+    render(<CandidateList state={{ data: [candidate({ owner_approval_ts_ms: 123, inferred_parameters_approved: true })], loading: false, error: null }} selectedCandidateId={null} onSelect={vi.fn()} />)
+    expect(screen.getByText(/Aprobado por owner/)).toBeInTheDocument()
+  })
+
   it('renders a loading state', () => {
     render(<CandidateList state={{ data: null, loading: true, error: null }} selectedCandidateId={null} onSelect={vi.fn()} />)
     expect(screen.getByText(/Cargando candidatos/)).toBeInTheDocument()

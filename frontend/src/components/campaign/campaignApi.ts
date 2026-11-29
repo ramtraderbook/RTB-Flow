@@ -65,8 +65,9 @@ export interface Candidate {
   yaml_path: string | null
   yaml_sha256: string | null
   owner_approval_ts_ms: number | null
-  created_at_ms: number
-  updated_at_ms: number
+  inferred_parameters_approved?: boolean
+  created_at_ms: number | null
+  updated_at_ms: number | null
 }
 
 export interface Transition {
@@ -231,7 +232,7 @@ export const createCampaign = (body: { config_id: string; campaign_id: string; c
 export const addVariant = (id: string, body: { config_id: string; candidate_id: string }, token: string) => postJson<unknown>(`${campaignPath(id)}/variants`, body, token)
 export const approveParameters = (id: string, candidate: string, body: { config_id: string; params: Record<string, unknown>; expected_yaml_sha256: string }, token: string) => postJson<unknown>(`${candidatePath(id, candidate)}/approve-parameters`, body, token)
 export const campaignPreflight = (id: string, candidate: string, body: { stage?: string }, token: string) => postJson<Preflight>(`${candidatePath(id, candidate)}/preflight`, body, token)
-export interface EvidenceRecord { evidence_id: string | null; kind: 'paper' | 'testnet' | null; session_id: string | null; ingested_at_ms: number | null; snapshot_sha256: string | null; superseded_by?: string | null }
+export interface EvidenceRecord { evidence_id: string | null; kind: 'paper' | 'testnet' | null; session_id: string | null; ingested_at_ms: number | null; snapshot_sha256: string | null; superseded_by?: string | null; superseded?: boolean }
 export const ingestEvidence = (id: string, candidate: string, body: { kind: 'paper' | 'testnet'; session_dir: string; replay_dir?: string; supersede?: string; supersede_reason?: string }, token: string) => postJson<EvidenceRecord>(`${candidatePath(id, candidate)}/evidence`, body, token, true)
 export const listEvidence = (id: string, candidate: string) => getJson<EvidenceRecord[]>(`${candidatePath(id, candidate)}/evidence`)
 export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string; latency_results_root?: string; scenarios_results_root?: string; wfo_max_fold_profit_share?: number; dsr_min?: number; sensitivity_n_trials?: number; testnet_min_sessions?: number; testnet_max_age_days?: number; allow_real_approval_evidence?: boolean }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
