@@ -16,7 +16,7 @@ from backend_nautilus.campaign.reporting import (
 METRICS = frozenset('initial_capital final_capital total_pnl total_pnl_pct total_pnl_haircut total_pnl_pct_haircut total_trades winners losers win_rate win_rate_haircut gross_profit gross_loss profit_factor profit_factor_haircut avg_win avg_loss avg_trade expectancy avg_rr max_consecutive_wins max_consecutive_losses max_drawdown_pct max_drawdown_abs max_drawdown_pct_mtm max_drawdown_abs_mtm sharpe_ratio sortino_ratio sharpe_ratio_haircut sortino_ratio_haircut sqn calmar_ratio total_fees total_funding max_stagnation_days avg_duration_seconds avg_winner_duration_seconds avg_loser_duration_seconds median_duration_seconds liquidation_halts days_requested days_covered'.split())
 WFO_METRICS = frozenset('total_pnl total_pnl_pct total_trades win_rate sharpe_ratio profit_factor calmar_ratio max_drawdown_pct total_pnl_raw total_pnl_pct_raw haircut_roundtrip_bps'.split())
 EXECUTION = ('execution_mode', 'exit_model', 'fill_model', 'capital', 'leverage', 'slippage_pct', 'fees_pct', 'maker_fees_pct', 'funding_modeled')
-EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'condition_exit', 'exit_on_exhaustion', 'other'))
+EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion', 'other'))
 MARKET_MODES = frozenset(('TRENDING_BULLISH', 'TRENDING_BEARISH', 'RANGE', 'TRANSITION', 'other'))
 EXIT_MODELS = frozenset(('native_bracket', 'bar_close_heuristic', 'other'))
 FILL_MODELS = frozenset(('nautilus_fill_model', 'default_certain_fill', 'trade_simulator', 'other'))
@@ -26,6 +26,20 @@ def _closed(value, allowed):
     if value is None:
         return None
     return value if isinstance(value, str) and value in allowed else 'other'
+
+
+def _fill_model(value):
+    if not isinstance(value, Mapping):
+        return _closed(value, FILL_MODELS)
+    result = {}
+    for key in ('prob_fill_on_limit', 'prob_slippage'):
+        v = value.get(key)
+        if _number(v) and 0 <= v <= 1:
+            result[key] = v
+    seed = value.get('seed')
+    if type(seed) is int and _number(seed) and 0 <= seed <= 2**63 - 1:
+        result['seed'] = seed
+    return result
 
 
 def _breakdowns(payload):
@@ -42,7 +56,7 @@ def _breakdowns(payload):
                 name = str(label) if isinstance(label, (str, int)) and not isinstance(label, bool) and re.fullmatch(r'(0|[1-9][0-9]*)', str(label)) else 'other'
             else:
                 name = _closed(label, EXIT_REASONS if key == 'by_exit_reason' else MARKET_MODES) or 'other'
-            clean = {field: value for field, value in stats.items() if _number(value)}
+            clean = {field: value for field, value in stats.items() if field in {"trades", "count", "win_rate", "total_pnl", "avg_pnl", "avg_duration_seconds"} and _number(value)}
             if name not in result[key]:
                 result[key][name] = clean
             else:
@@ -52,7 +66,12 @@ def _breakdowns(payload):
 
 
 def _number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def _metrics(data):
@@ -102,7 +121,8 @@ def _verify_lane(payload):
 def _epoch_ms(value):
     if _number(value):
         divisor = 1000000 if abs(value) >= 1e17 else 1000 if abs(value) >= 1e14 else None
-        return int(value // divisor if divisor and isinstance(value, int) else value / divisor if divisor else value * 1000 if abs(value) < 1e11 else value)
+        millis = value // divisor if divisor and isinstance(value, int) else value / divisor if divisor else value * 1000 if abs(value) < 1e11 else value
+        return int(millis) if abs(millis) <= 253402300799999 else None
     if not isinstance(value, str):
         return None
     m = re.fullmatch(r'(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?', value)
@@ -140,14 +160,28 @@ def _within_window(value, lower, boundary, *, terminal):
 def _verified_companion(ref, candidate_id, gate, name):
     if not isinstance(ref, Mapping):
         raise ReportIntegrityError('invalid companion reference')
+    digest, path = ref.get('sha256'), ref.get('path')
+    if not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None or not isinstance(path, str):
+        raise ReportIntegrityError('invalid companion reference')
+    try:
+        from backend_nautilus.api import campaign_actions
+        configured = campaign_actions._RESULTS_ROOT.resolve()
+        root = (configured / '.campaign_snapshots').resolve()
+        if root.parent != configured:
+            raise ReportIntegrityError('invalid companion reference')
+        resolved = Path(path).resolve()
+        if resolved.parent != root or resolved.name != digest + '.json':
+            raise ReportIntegrityError('invalid companion reference')
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ReportIntegrityError('invalid companion reference') from exc
     return _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate + ':' + name,
-                                 row={'artifact_path': ref.get('path'), 'artifact_sha256': ref.get('sha256')})
+                                 row={'artifact_path': str(resolved), 'artifact_sha256': digest})
 
 
 def _companion(row, details, name, candidate_id):
     refs = details.get('companion_artifacts')
-    if refs is not None:
-        if not isinstance(refs, Mapping):
+    if 'companion_artifacts' in details:
+        if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
             raise ReportIntegrityError('invalid companion references')
         if name not in refs:
             return 'unavailable', []
@@ -242,9 +276,11 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     result = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'window': {'from': window_from, 'to': window_to}, 'metrics': _metrics(payload)}
     if not companions:
         return result
-    result['execution'] = {k: (v if isinstance(v, (str, bool)) or _number(v) else None) for k in EXECUTION for v in [payload.get(k)]}
+    result['execution'] = {k: (v if _number(v) else None) for k in EXECUTION for v in [payload.get(k)]}
+    result['execution']['execution_mode'] = _closed(payload.get('execution_mode'), {'nautilus_trade_fill'})
+    result['execution']['funding_modeled'] = payload.get('funding_modeled') if type(payload.get('funding_modeled')) is bool else None
     result['execution']['exit_model'] = _closed(payload.get('exit_model'), EXIT_MODELS)
-    result['execution']['fill_model'] = _closed(payload.get('fill_model'), FILL_MODELS)
+    result['execution']['fill_model'] = _fill_model(payload.get('fill_model'))
     result['breakdowns'] = _breakdowns(payload)
     equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'])
     trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'])
@@ -287,7 +323,7 @@ def build_performance(store, *, campaign_id, candidate_id):
         if gate == 'oos':
             _verify_lane(payload)
             refs = details.get('companion_artifacts')
-            if refs is not None:
+            if 'companion_artifacts' in details:
                 # Closed key set: an unknown key is refused without echoing it
                 # (a persisted key could carry reserved-window text).
                 if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
@@ -306,6 +342,8 @@ def build_performance(store, *, campaign_id, candidate_id):
                     summary[key] = value
                 elif key in ('fitness_metric', 'decay_metric') and isinstance(value, str) and re.fullmatch(r'[a-z_]+', value):
                     summary[key] = value
+            if type(payload.get('decay_scoreable')) is bool:
+                summary['decay_scoreable'] = payload['decay_scoreable']
             raw_folds = payload.get('folds', [])
             if not isinstance(raw_folds, list):
                 raise ReportIntegrityError('invalid WFO folds')

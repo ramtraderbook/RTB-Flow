@@ -1043,13 +1043,10 @@ class CampaignDriver:
                 poll_interval_s=poll_interval_s,
             )
             if results_dir is None:
+                logging.getLogger(__name__).warning('%s child failed: %s', gate_id, spawn_error)
                 return engine_error_result(
                     gate_id=gate_id, ctx=ctx, artifact_path=None,
-                    artifact_sha256=None,
-                    reason=(
-                        f"spawn de run_backtest_nautilus.py ({gate_id}) "
-                        f"fallo: {spawn_error}"
-                    ),
+                    artifact_sha256=None, reason='Backtest run failed',
                 )
         try:
             snapshot, artifact = self._snapshot_artifact(str(Path(results_dir) / 'metrics.json'))
@@ -1215,10 +1212,10 @@ class CampaignDriver:
                 fixed_overhead_s=stage_inputs.wfo_fixed_overhead_s,
             )
             if wfo_json_path is None:
+                logging.getLogger(__name__).warning('WFO child failed: %s', spawn_error)
                 return engine_error_result(
                     gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
-                    artifact_sha256=None,
-                    reason=f"spawn de run_wfo_nautilus.py fallo: {spawn_error}",
+                    artifact_sha256=None, reason='WFO run failed',
                 )
         return gate.evaluate(ctx, wfo_json_path=wfo_json_path)
 
@@ -1266,13 +1263,10 @@ class CampaignDriver:
                 stage_inputs=stage_inputs,
             )
             if robustness_json_path is None:
+                logging.getLogger(__name__).warning('Sensitivity child failed: %s', spawn_error)
                 return engine_error_result(
                     gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
-                    artifact_sha256=None,
-                    reason=(
-                        f"spawn de run_robustness.py (sensitivity) fallo: "
-                        f"{spawn_error}"
-                    ),
+                    artifact_sha256=None, reason='Sensitivity run failed',
                 )
         produced_robustness_path = robustness_json_path
         try:

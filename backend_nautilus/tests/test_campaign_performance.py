@@ -15,6 +15,7 @@ def setup(tmp_path, monkeypatch):
     from backend_nautilus.api import campaign_routes
     db = str(tmp_path / 'campaign.db')
     monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+    monkeypatch.setattr('backend_nautilus.api.campaign_actions._RESULTS_ROOT', tmp_path)
     store = CampaignStore(db)
     store.ensure_schema()
     store.close()
@@ -35,6 +36,18 @@ def artifact(path, value):
 def gate(db, kind, ref, details=None, *, bind_oos=False):
     defaults = {'result_class': 'VALIDATED'} if kind in ('replay', 'oos') else {'wfo_verdict': 'PASS'} if kind == 'wfo' else {}
     details = {**defaults, **(details or {})}
+    # Model the driver's content-addressed writer for synthetic companions.
+    if isinstance(details.get('companion_artifacts'), dict):
+        from backend_nautilus.api import campaign_actions
+        snapshot_dir = campaign_actions._RESULTS_ROOT / '.campaign_snapshots'
+        snapshot_dir.mkdir(exist_ok=True, parents=True)
+        refs = {}
+        for name, item in details['companion_artifacts'].items():
+            source = Path(item['path'])
+            target = snapshot_dir / (item['sha256'] + '.json')
+            target.write_bytes(source.read_bytes())
+            refs[name] = {**item, 'path': str(target)}
+        details['companion_artifacts'] = refs
     with sqlite3.connect(db) as con:
         cur = con.execute("INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES ('camp1','cand1',?,'PASS',?,?,?,0)", (kind, ref['path'], ref['sha256'], json.dumps(details)))
         if bind_oos:
@@ -108,7 +121,7 @@ def test_companion_hash_mismatch_is_409(setup):
     ref = metrics(tmp)
     companion = artifact(tmp / 'equity.json', [])
     gate(db, 'replay', ref, {'companion_artifacts': {'equity': companion}})
-    (tmp / 'equity.json').write_text('[1]')
+    (tmp / '.campaign_snapshots' / (companion['sha256'] + '.json')).write_text('[1]')
     assert response(client).status_code == 409
 
 
@@ -229,7 +242,8 @@ def test_tampered_oos_companion_refuses_performance(setup):  # C2
         'strategy_yaml_sha256': 'a' * 64, 'execution_mode': 'nautilus_trade_fill', 'total_pnl': -9,
     }), {'companion_artifacts': {'equity': artifact(companion, [])}}, bind_oos=True)
     assert response(client).status_code == 200
-    companion.write_bytes(b'[1]')
+    snapshot = tmp / '.campaign_snapshots' / (hashlib.sha256(b'[]').hexdigest() + '.json')
+    snapshot.write_bytes(b'[1]')
     assert response(client).status_code == 409
 
 
