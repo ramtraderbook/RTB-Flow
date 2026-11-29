@@ -1,6 +1,6 @@
 # Búsqueda de candidatas para Campaign — noviembre 2026
 
-**Resultado:** ninguna de las 6 candidatas que llegaron a Replay superó el Replay
+**Resultado:** ninguna de las 7 candidatas que llegaron a Replay superó el Replay
 Nautilus fresco con PnL neto positivo después de costos en todos sus tramos. No se
 pidió ni se registró aprobación de parámetros, no se acuñó ninguna candidata y
 no se puntuó ningún holdout reservado.
@@ -36,6 +36,7 @@ búsqueda** sobre los mismos datos (BTCUSDT, julio–agosto 2026).
 | 5 | Cuatro reglas de tendencia (pullback RSI/MACD, presión DI) | — | 0 en Cribado | — | Sin finalistas |
 | 6a | Short por divergencia CVD 15m + estocástico alto (`4eae3ec0…`) | A 2026-08-01 → 08-07 / B 2026-08-12 → 08-18 | 8 / 7 | +0,86 / −3,19 USDT | Rechazada en B |
 | 6b | Short por sobrecompra + flujo vendedor 5m (`52b3c743…`) | A 2026-08-01 → 08-07 | 8 | −3,90 USDT | Rechazada; no corrió B |
+| 7 | Short contra squeeze de liquidaciones 15m + estocástico 1h alto (`ca2b1c56…`) | A 2026-09-18 → 09-24 | 1 | +1,72 USDT | Rechazada por actividad; no corrió B |
 
 ### Qué se aprendió de cada rechazo
 
@@ -62,12 +63,28 @@ búsqueda** sobre los mismos datos (BTCUSDT, julio–agosto 2026).
    A (bruto +4,04, neto +0,86 con 6 de 6 muestras de cinta resueltas) y perdió en B
    (bruto −0,47, neto −3,19). La de sobrecompra perdió en A (neto −3,90). Con
    7–8 trades por tramo, un tramo positivo aislado no es evidencia de ventaja.
+7. **Septiembre–octubre.** Ventana sin puntuar, con régimen más equilibrado:
+   44% `RANGE`, 29% `TRANSITION`, 17% bajista y 11% alcista. Se probaron dos
+   reversiones tras liquidaciones extremas y dos acumulaciones de OI a favor de
+   tendencia; solo una superó actividad (7 entradas en 6 días). En A hizo un único
+   trade (+1,72 USDT) y no alcanzó el mínimo de 3 entradas en 2 días.
+   `oi_percentile_24h` mostró valores entre −9,5 y 115, fuera de su rango
+   declarado de 0 a 100: no usarla hasta revisar el actor.
 
 ## Presupuesto de Replays
 
 El owner autorizó hasta 6 Replays frescos para la búsqueda en datos anteriores.
 Se usaron 4: uno `EXPERIMENTAL` en la cohorte 4 y tres en la 6. La cohorte 5 no
-generó finalistas y no consumió llamadas.
+generó finalistas y no consumió llamadas. Para septiembre–octubre autorizó
+hasta 4 Replays nuevos: se usó 1 y quedan 3.
+
+## Funding
+
+La tabla de funding de Lab tenía datos solo hasta el 2026-09-02 08:00 UTC; los
+backtests posteriores no cubrían ese costo. Se actualizó el 2026-11-29 con
+`scripts/download_funding_history.py`: pasó de 734 a 998 filas. Las filas viejas
+no cambiaron y quedó un backup. Antes de confiar en `funding_modeled` para una
+ventana reciente, revisar la última fila de la tabla.
 
 ## Antes de la próxima búsqueda
 
@@ -88,9 +105,10 @@ Aug 3 → 9) y la 6 (Aug 1–7, Aug 12–18). Es la misma muestra de mercado, as
 estos ensayos cuentan como costo de búsqueda en cualquier inferencia posterior
 (por ejemplo, el número de ensayos del DSR), no como confirmación independiente.
 
-Ventanas reservadas sin puntuar en esta búsqueda: 2026-09-27 → 10-26 (cohorte 1),
-2026-09-02 → 09-26 (cohorte 2), 2026-06-15 → 07-12 (cohorte 4) y
-2026-08-20 → 08-23 (cohortes 5–6). La ventana 2026-08-24 → 09-01 fue reserva
+Ventanas reservadas sin puntuar en esta búsqueda: 2026-06-15 → 07-12 (cohorte 4),
+2026-08-20 → 08-23 (cohortes 5–6) y 2026-10-13 → 10-26 (cohorte 7). Los holdouts
+de las cohortes 1 y 2 (2026-09-02 → 10-26) se liberaron con acuerdo del owner para
+la cohorte 7, porque esas candidatas ya estaban rechazadas y nunca se puntuaron. La ventana 2026-08-24 → 09-01 fue reserva
 provisoria de la cohorte 3, pero ya formaba parte del desarrollo de las cohortes 1
 y 2: no es mercado sin ver.
 
