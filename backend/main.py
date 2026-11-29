@@ -1787,13 +1787,15 @@ async def lifespan(app: FastAPI):
     if state.depth_recorder:
         await state.depth_recorder.stop()
 
-    # Flush DepthHFRecorder 1s/Parquet (si estaba grabando o hay datos en buffer)
-    if state.depth_hf_recorder:
-        await state.depth_hf_recorder.shutdown()
-
-    # Flush DepthL2RawRecorder (manual-start; solo si fue iniciado via API/CLI)
-    if state.depth_l2_raw_recorder:
-        await state.depth_l2_raw_recorder.shutdown()
+    # Registrar fallos sin impedir el teardown de los demás componentes.
+    shutdown_errors = []
+    for recorder in (state.depth_hf_recorder, state.depth_l2_raw_recorder):
+        if recorder:
+            try:
+                await recorder.shutdown()
+            except Exception as exc:
+                logger.exception("Falló el flush final de %s", type(recorder).__name__)
+                shutdown_errors.append(exc)
 
     # Flush LiquidationRecorder (siempre activo — persistir buffer pendiente)
     if state.liquidation_recorder:
@@ -1829,13 +1831,16 @@ async def lifespan(app: FastAPI):
     # excepción se propaga (lifespan shutdown.failed → sin recibo) y la DB
     # SIEMPRE se cierra, incluso en fallo.
     if state.db:
-        await shutdown_flush_aggressive_orders(
-            state.db, state.aggressive_tracker
-        )
+        try:
+            await shutdown_flush_aggressive_orders(state.db, state.aggressive_tracker)
+        except Exception as exc:
+            shutdown_errors.append(exc)
 
-    # Cerrar cliente REST
+    # Cerrar cliente REST incluso si falló un flush.
     await state.rest_client.__aexit__(None, None, None)
 
+    if shutdown_errors:
+        raise ExceptionGroup("Backend shutdown flush failed", shutdown_errors)
     logger.info("RTB-Flow v1.0 Backend detenido")
 
 

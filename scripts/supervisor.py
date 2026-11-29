@@ -1855,6 +1855,30 @@ def _collect_backend_stop_candidates(state: dict, port_pid: int | None) -> list[
     return candidates
 
 
+def _record_cooperative_stop(state: dict, pid: int, result: str, context: str) -> None:
+    """Persistir evidencia de salida, sin confundir timeout con muerte probada."""
+    if result == "exited":
+        state["last_unclean_stop"] = {"at": _now_iso(), "pid": pid, "context": context, "detail": "exited_without_receipt"}
+        state["unclean_stop_pending"] = True
+        _save_state(state)
+        logger.error("parada NO limpia: el backend salió sin recibo — posible pérdida del buffer de recorders (PID %s, %s)", pid, context)
+    elif result == "clean" and _unclean_stop_warning(state):
+        state["last_clean_stop_at"] = _now_iso()
+        state["unclean_stop_pending"] = False
+        _save_state(state)
+
+
+def _unclean_stop_warning(state: dict) -> str | None:
+    record = state.get("last_unclean_stop")
+    if not isinstance(record, dict):
+        return None
+    pending = state.get("unclean_stop_pending")
+    if pending is False or (pending is None and state.get("last_clean_stop_at", "") >= record.get("at", "")):
+        return None
+    return (f"⚠️  Última parada NO limpia: {record.get('at', '?')} "
+            f"(PID {record.get('pid', '?')}, {record.get('context', '?')}) — posible pérdida de buffer de recorders")
+
+
 def _stop_backend_processes_fail_closed(
     state: dict,
     pids: list[int],
@@ -1878,6 +1902,7 @@ def _stop_backend_processes_fail_closed(
             max_wait_s=max_wait_s,
             port_pid=port_pid if pid == port_pid else None,
         )
+        _record_cooperative_stop(state, pid, result, "stop" if context == "teardown" else context)
         if result != "clean":
             logger.error(
                 "Backend (PID %d) NO terminó por vía cooperativa (%s) [contexto=%s] — "
@@ -1909,6 +1934,7 @@ def _sweep_orphan_backends_cooperative(
     remaining: list[int] = []
     for pid in orphans:
         result = _request_cooperative_backend_stop(state, pid)
+        _record_cooperative_stop(state, pid, result, "stop")
         if result == "clean":
             logger.warning(
                 "Backend huérfano del proyecto (PID %d) detenido cooperativamente", pid
@@ -2998,11 +3024,23 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
         else:
             tracked_backend_active = True
     orphan_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
-    needs_confirm_stop = (
-        trust.status != "free"
-        or tracked_backend_active
-        or bool(orphan_backend_pids)
+    # Lost listener (incidente 2026-11-29): el backend sigue vivo pero ya no
+    # escucha en 8000 (p.ej. WinError 64 cerró el socket del accept). El flush
+    # HTTP de confirm_stop es IMPOSIBLE con el puerto libre — exigirlo abortaba
+    # cada ciclo para siempre. La parada cooperativa por archivo (abajo) sigue
+    # siendo fail-closed: solo un recibo limpio — escrito tras el lifespan
+    # shutdown, que cierra los recorders — habilita el relanzamiento.
+    lost_listener = trust.status == "free" and (
+        tracked_backend_active or bool(orphan_backend_pids)
     )
+    needs_confirm_stop = trust.status != "free"
+    if lost_listener:
+        logger.warning(
+            "Puerto 8000 libre con backend vivo (PID rastreado=%s, huérfanos=%s) — "
+            "listener perdido: se omite el flush HTTP de recorders (imposible) y se "
+            "exige parada cooperativa con recibo (el lifespan cierra los recorders)",
+            tracked_pid, orphan_backend_pids,
+        )
 
     # ── confirm_stop: flush de los recorders + confirmar detenido antes de matar ──
     if needs_confirm_stop:
@@ -3106,14 +3144,25 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
     # credenciales o dueño ambiguo, el reinicio ABORTA acá — jamás se lanza un
     # segundo escritor con un backend vivo sin parada limpia.
     stop_candidates = _collect_backend_stop_candidates(state, port_pid=trust.pid)
+    # Preserve PIDs observed before the second scan: a failed scan cannot
+    # establish their exit. The stop gate revalidates identity and liveness.
+    stop_candidates = list(dict.fromkeys([*stop_candidates, *orphan_backend_pids]))
     if stop_candidates and not _stop_backend_processes_fail_closed(
         state, stop_candidates, context="restart", port_pid=trust.pid
     ):
         return False
+    if lost_listener and state.get("confirm_stop_abort_streak", 0):
+        # El recibo limpio resolvió el incidente: no dejar una racha pegajosa
+        # que escale el próximo incidente no relacionado.
+        state["confirm_stop_abort_streak"] = 0
+        _save_state(state)
 
     time.sleep(PORT_KILL_WAIT_S)
 
     # Lanzar nuevo uvicorn
+    warning = _unclean_stop_warning(state)
+    if warning:
+        logger.error("Relanzando tras %s", warning)
     logger.info("Lanzando uvicorn (logs en %s)...", BACKEND_LOG_PATH.name)
     # Para el banner de sesión del backend.log: en boot inicial el contador de
     # sesión se queda como está (0 recién sellado); en un reinicio real este
@@ -3159,6 +3208,7 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
         stop_result = _request_cooperative_backend_stop(
             state, proc.pid, max_wait_s=COOP_STOP_TIMEOUT_S
         )
+        _record_cooperative_stop(state, proc.pid, stop_result, "restart")
         if stop_result in ("clean", "exited"):
             state["backend_pid"] = None
         else:
@@ -5469,6 +5519,10 @@ def cmd_status() -> None:
         cooldown_str += f" (ACTIVO hasta {until})"
     print(f" Cooldowns:   {cooldown_str}")
 
+    warning = _unclean_stop_warning(state)
+    if warning:
+        print(f" {warning}")
+
     # Forced recycles (fixes B) — surfaced only once one has fired, because it is
     # the lossy escape hatch (kill despite an unconfirmed recorder flush).
     forced_recycle_at = state.get("last_forced_recycle_at")
@@ -5506,6 +5560,9 @@ def cmd_stop(force: bool = False) -> int:
     _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     state = _load_state()
     print("Deteniendo RTB-Flow...")
+    warning = _unclean_stop_warning(state)
+    if warning:
+        print(f"  {warning}")
 
     # Flush recorder — only if port 8000 is trusted
     trusted, occupant = _is_port_8000_trusted()
@@ -5652,6 +5709,7 @@ def cmd_stop(force: bool = False) -> int:
             state, backend_pid,
             port_pid=occupant if occupant == backend_pid else None,
         )
+        _record_cooperative_stop(state, backend_pid, result, "stop")
         if result == "clean":
             print(f"  Backend (PID {backend_pid}) detenido cooperativamente.")
             handled_backends.add(backend_pid)
@@ -5678,6 +5736,7 @@ def cmd_stop(force: bool = False) -> int:
             and _pid_liveness(occupant) is not False):
         if _is_pid_trusted_backend(occupant):
             result = _request_cooperative_backend_stop(state, occupant, port_pid=occupant)
+            _record_cooperative_stop(state, occupant, result, "stop")
             if result == "clean":
                 print(f"  Proceso del proyecto en puerto 8000 (PID {occupant}) detenido cooperativamente.")
                 handled_backends.add(occupant)
@@ -5706,6 +5765,7 @@ def cmd_stop(force: bool = False) -> int:
     if not skip_orphan_kill_unflushed or force:
         for orphan_pid in orphan_pids:
             result = _request_cooperative_backend_stop(state, orphan_pid)
+            _record_cooperative_stop(state, orphan_pid, result, "stop")
             if result == "clean":
                 print(f"  Backend huérfano (PID {orphan_pid}) detenido cooperativamente.")
             elif result == "exited":

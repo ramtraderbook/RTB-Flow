@@ -206,6 +206,12 @@ class TestRestartAbortSettleBeforeEnsure:
         monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        # Hermetic: these scenarios need a reachable backend on 8000; never
+        # depend on whether the developer machine has port 8000 bound.
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust("trusted", 12345, "ok"),
+        )
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
             lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")),
@@ -472,6 +478,12 @@ class TestRestartConfirmStopBudget:
         monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        # Hermetic: these scenarios need a reachable backend on 8000; never
+        # depend on whether the developer machine has port 8000 bound.
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust("trusted", 12345, "ok"),
+        )
         monkeypatch.setattr(
             "scripts.supervisor._wait_recorders_stop_settled",
             lambda max_wait_s=20.0: False,

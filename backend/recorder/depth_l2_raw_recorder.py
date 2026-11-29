@@ -1384,8 +1384,10 @@ class DepthL2RawRecorder:
 
     async def shutdown(self) -> None:
         """Flush de seguridad al cerrar el backend."""
-        if self._running:
-            await self.stop()
+        if self._running or self._stop_failure:
+            result = await self.stop()
+            if result.get("status") == "stop_failed":
+                raise RuntimeError(f"DepthL2RawRecorder shutdown failed: {result}")
         else:
             await self._drain_flush_tasks()
             self._flush_task = None
@@ -1395,7 +1397,7 @@ class DepthL2RawRecorder:
                     "DepthL2RawRecorder shutdown: flushing %d diffs / %d checkpoints pendientes",
                     len(self._diff_buffer), len(self._checkpoint_buffer),
                 )
-                await self._flush_async()
+                await self._flush_async(raise_on_error=True)
 
     # ── Retención / prune ────────────────────────────────────────────────────
 
