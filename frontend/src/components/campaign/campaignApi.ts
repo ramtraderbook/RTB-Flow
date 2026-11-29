@@ -62,7 +62,7 @@ export interface Candidate {
   candidate_id: string
   campaign_id: string
   state: string
-  yaml_path: string
+  yaml_path: string | null
   yaml_sha256: string | null
   owner_approval_ts_ms: number | null
   created_at_ms: number

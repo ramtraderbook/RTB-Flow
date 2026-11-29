@@ -414,6 +414,8 @@ def build_performance(store, *, campaign_id, candidate_id):
                     raise ReportIntegrityError('invalid WFO fold')
                 fid, decay = fold.get('fold_id'), fold.get('decay_pct')
                 folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index, 'decay_pct': decay if _number(decay) else None, 'is_metrics': {k: v for k, v in (fold.get('is_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('is_metrics'), Mapping) else {}, 'oos_metrics': {k: v for k, v in (fold.get('oos_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('oos_metrics'), Mapping) else {}})
+                if isinstance(fold.get('decay_scoreable'), bool):
+                    folds[-1]['decay_scoreable'] = fold['decay_scoreable']
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'summary': summary, 'folds': folds}
         _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=gate, details=panel)
         result[gate] = panel

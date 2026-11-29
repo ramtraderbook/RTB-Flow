@@ -139,6 +139,18 @@ def test_oos_never_exposes_dates_or_series(setup):
     assert not any(k in json.dumps(oos) for k in ('date_from', 'date_to', 'trades', 'equity'))
 
 
+def test_wfo_fold_scoreability_is_public(setup):
+    client, db, tmp = setup
+    wfo = artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS', 'folds': [
+        {'fold_id': 1, 'decay_scoreable': False, 'decay_pct': 0.0},
+        {'fold_id': 2, 'decay_scoreable': True, 'decay_pct': 0.5},
+    ]})
+    gate(db, 'wfo', wfo)
+    r = response(client)
+    assert r.status_code == 200
+    assert [fold['decay_scoreable'] for fold in r.json()['wfo']['folds']] == [False, True]
+
+
 def test_wfo_and_iso_timestamp_mapping(setup):
     client, db, tmp = setup
     ref = metrics(tmp, total_trades=1, total_pnl=0)

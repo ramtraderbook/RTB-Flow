@@ -39,6 +39,12 @@ describe('CandidateList', () => {
     expect(screen.getByText('CANDIDATE_REJECTED')).toBeInTheDocument()
   })
 
+  it('omits the path line when the API returns null', () => {
+    render(<CandidateList state={{ data: [candidate({ yaml_path: null })], loading: false, error: null }} selectedCandidateId={null} onSelect={vi.fn()} />)
+    const option = screen.getByRole('option', { name: /cand-1/ })
+    expect(option.querySelectorAll(':scope > span')).toHaveLength(1)
+  })
+
   it('clicking a row calls onSelect with its candidate_id', async () => {
     const onSelect = vi.fn()
     render(
