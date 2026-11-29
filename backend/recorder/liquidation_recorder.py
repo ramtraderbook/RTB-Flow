@@ -216,6 +216,8 @@ class LiquidationRecorder:
         self._periodic_flush_task = None
 
         await self._flush_async()
+        if self._buffer:
+            raise RuntimeError("LiquidationRecorder final flush failed; rows remain buffered")
 
         duration_min = 0.0
         if self._recording_since:
@@ -260,6 +262,8 @@ class LiquidationRecorder:
                     len(self._buffer),
                 )
                 await self._flush_async()
+                if self._buffer:
+                    raise RuntimeError("LiquidationRecorder final flush failed; rows remain buffered")
 
     # ── Info ──────────────────────────────────────────────────────────────
 

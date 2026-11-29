@@ -490,16 +490,24 @@ Dos defensas, ambas en el repo (sin configuración por máquina):
    pero el PID rastreado (o un huérfano) sigue vivo, se omite el flush HTTP y se
    exige directamente la parada cooperativa por archivo. Sigue siendo
    fail-closed: requiere salida del proceso y recibo limpio tras el lifespan
-   shutdown. Fallos del flush final HF/L2 se propagan y no producen recibo;
+   shutdown. Fallos del flush final HF/L2/liquidaciones se propagan y no producen recibo;
    el buffer no persistido permanece en memoria solo hasta que termine el
    proceso, no es recuperación durable (ver I-5). Sin recibo el reinicio
-   aborta ese ciclo; si la salida está probada, se persiste `last_unclean_stop`
-   y el siguiente ciclo puede relanzar, con ERROR y alerta en `status`. Si el
-   proceso sigue vivo o su estado es indeterminado, nunca se lanza otro writer.
-   `stop` devuelve 1 al observar la salida sin recibo; un segundo `stop` puede
-   devolver 0 si confirma que todo está detenido, pero muestra la alerta hasta
-   una parada cooperativa limpia posterior. Tras la parada limpia se resetea
-   `confirm_stop_abort_streak`.
+   aborta ese ciclo. El wrapper escribe atómicamente `unclean-<pid>.json` en
+   el directorio de control cuando falla el lifespan shutdown o termina una
+   parada cooperativa sin recibo; no lo hace en una parada limpia ni ante un
+   fallo de arranque. El loop consume cada marcador nuevo con un ERROR y lo
+   renombra a `.acked.json`, reteniendo los 20 reconocidos más recientes.
+   También consume marcadores justo antes de lanzar y registra un ERROR de
+   relanzamiento cuando encuentra uno nuevo. `status` y `stop` leen sin
+   consumir y muestran el marcador más reciente, reconocido o no; la alerta no
+   se guarda en `supervisor_state.json` ni se borra con una parada limpia.
+   Una salida posterior al timeout puede así alertarse en un ciclo posterior.
+   Si el proceso sigue vivo o su estado es indeterminado, nunca se lanza otro
+   writer. Con puerto libre, un escaneo inicial o re-escaneo indeterminado
+   bloquea el lanzamiento; los huérfanos del primer escaneo se incluyen en
+   los candidatos de parada. `stop` devuelve 1 al observar salida sin recibo.
+   Tras la parada limpia se resetea `confirm_stop_abort_streak`.
 
 Tests: `backend/tests/test_cooperative_backend.py` (incluye reproducción real
 del cierre del listener con el loop stock y recuperación con el resiliente) y

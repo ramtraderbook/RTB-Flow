@@ -44,6 +44,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
+from datetime import datetime, timezone
 
 import uvicorn
 from uvicorn import Server
@@ -465,20 +466,26 @@ def main(argv: list[str] | None = None) -> int:
     server = CooperativeUvicornServer(
         config, control_dir, stop_token, poll_interval_s=args.poll_interval
     )
+    receipt_written = False
     try:
         server.run()
-    except SystemExit:
-        # Uvicorn llama sys.exit(1) si el bind del puerto falla: sin recibo.
+        receipt_written = maybe_write_receipt(server, control_dir, stop_token)
+    except (SystemExit, Exception):
         traceback.print_exc()
-        return EXIT_NO_RECEIPT
-    except Exception:
-        # App que falló al importar/arrancar: sin recibo, exit code no-cero.
-        traceback.print_exc()
-        return EXIT_NO_RECEIPT
-
-    if not maybe_write_receipt(server, control_dir, stop_token):
-        return EXIT_NO_RECEIPT
-    return EXIT_OK
+    finally:
+        lifespan = getattr(server, 'lifespan', None)
+        shutdown_failed = (getattr(server, '_lifespan_shutdown_clean', None) is False or
+                           getattr(lifespan, 'shutdown_failed', False) is True)
+        if not receipt_written and (getattr(server, 'cooperative_stop_requested', False) or shutdown_failed):
+            reason = 'lifespan_shutdown_failed' if shutdown_failed else 'cooperative_stop_without_receipt'
+            try:
+                _atomic_write_json(control_dir / f'unclean-{os.getpid()}.json', {
+                    'pid': os.getpid(), 'event': 'unclean_stop', 'reason': reason,
+                    'at': datetime.now(timezone.utc).isoformat(),
+                })
+            except OSError:
+                logging.exception('No se pudo escribir el marcador de parada NO limpia')
+    return EXIT_OK if receipt_written else EXIT_NO_RECEIPT
 
 
 if __name__ == "__main__":

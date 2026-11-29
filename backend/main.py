@@ -1789,17 +1789,13 @@ async def lifespan(app: FastAPI):
 
     # Registrar fallos sin impedir el teardown de los demás componentes.
     shutdown_errors = []
-    for recorder in (state.depth_hf_recorder, state.depth_l2_raw_recorder):
+    for recorder in (state.depth_hf_recorder, state.depth_l2_raw_recorder, state.liquidation_recorder):
         if recorder:
             try:
                 await recorder.shutdown()
             except Exception as exc:
                 logger.exception("Falló el flush final de %s", type(recorder).__name__)
                 shutdown_errors.append(exc)
-
-    # Flush LiquidationRecorder (siempre activo — persistir buffer pendiente)
-    if state.liquidation_recorder:
-        await state.liquidation_recorder.shutdown()
 
     # Detener ws_manager (Binance)
     await state.ws_manager.stop()

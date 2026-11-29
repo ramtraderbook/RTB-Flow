@@ -14,52 +14,84 @@ from scripts import supervisor as sup
 from scripts import cooperative_backend as wrapper
 
 
-def test_exit_without_receipt_is_persisted_and_logged(monkeypatch, caplog):
-    state = {'backend_pid': 123}
-    saved = []
-    monkeypatch.setattr(sup, '_save_state', lambda s: saved.append(dict(s)))
-    monkeypatch.setattr(sup, '_request_cooperative_backend_stop', lambda *a, **k: 'exited')
+@pytest.fixture(autouse=True)
+def isolated_supervisor_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(sup, 'STATE_PATH', tmp_path / 'supervisor_state.json')
+    monkeypatch.setattr(sup, 'LOGS_DIR', tmp_path)
+    monkeypatch.setattr(sup, 'COOP_CONTROL_DIR', tmp_path)
+
+
+def test_consume_markers_once_and_retain_newest(tmp_path, caplog):
+    import json
+    for pid in range(22):
+        path = tmp_path / f'unclean-{pid}.json'
+        path.write_text(json.dumps({'pid': pid, 'reason': 'lifespan_shutdown_failed', 'at': str(pid)}), encoding='utf-8')
+        os.utime(path, (pid + 100, pid + 100))
     with caplog.at_level(logging.ERROR):
-        assert not sup._stop_backend_processes_fail_closed(state, [123], context='restart')
-    assert state['last_unclean_stop']['pid'] == 123
-    assert state['last_unclean_stop']['context'] == 'restart'
-    assert saved[-1]['last_unclean_stop'] == state['last_unclean_stop']
-    assert 'parada NO limpia' in caplog.text
+        assert len(sup._consume_unclean_markers(tmp_path)) == 22
+        assert sup._consume_unclean_markers(tmp_path) == []
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 22
+    assert {p.name for p in tmp_path.glob('*.acked.json')} == {f'unclean-{i}.acked.json' for i in range(2, 22)}
+    assert not list(tmp_path.glob('unclean-[0-9]*.json')) or all(p.name.endswith('.acked.json') for p in tmp_path.glob('unclean-*.json'))
+
+
+def test_warning_uses_newest_marker(tmp_path):
+    import json
+    assert sup._unclean_stop_warning(tmp_path) is None
+    for pid, suffix in [(1, '.json'), (2, '.acked.json')]:
+        path = tmp_path / f'unclean-{pid}{suffix}'
+        path.write_text(json.dumps({'pid': pid, 'reason': 'lifespan_shutdown_failed', 'at': f'time-{pid}'}), encoding='utf-8')
+        os.utime(path, (pid + 100, pid + 100))
+    assert sup._unclean_stop_warning(tmp_path) == '⚠️  Última parada NO limpia: time-2 (PID 2, lifespan_shutdown_failed) — posible pérdida de buffer de recorders'
 
 
 def test_live_without_receipt_still_blocks(monkeypatch):
     state = {}
     monkeypatch.setattr(sup, '_request_cooperative_backend_stop', lambda *a, **k: 'timeout')
     assert not sup._stop_backend_processes_fail_closed(state, [123], context='restart')
-    assert 'last_unclean_stop' not in state
 
 
-def test_stop_retry_warns_and_status_shows_unclean(monkeypatch, capsys):
-    state = {'last_unclean_stop': {'at': '2026-01-01T12:00:00', 'pid': 123, 'context': 'stop', 'detail': 'exited'}}
+def _write_marker(directory, pid, at='2026-01-01T12:00:00+00:00', reason='lifespan_shutdown_failed'):
+    import json
+    path = directory / f'unclean-{pid}.json'
+    path.write_text(json.dumps({'pid': pid, 'event': 'unclean_stop', 'reason': reason, 'at': at}), encoding='utf-8')
+    return path
+
+
+def _patch_cmd_stop_free_port(monkeypatch, state, saved):
     monkeypatch.setattr(sup, '_load_state', lambda: state)
-    monkeypatch.setattr(sup, '_save_state', lambda s: None)
+    monkeypatch.setattr(sup, '_save_state', lambda s: saved.append(dict(s)))
     monkeypatch.setattr(sup, '_is_port_8000_trusted', lambda: (True, None))
     monkeypatch.setattr(sup, '_should_query_trusted_backend', lambda *a: False)
     monkeypatch.setattr(sup, '_find_rtb_backend_pids', lambda **kw: [])
     monkeypatch.setattr(sup, '_probe_port', lambda port: SimpleNamespace(state='free', pid=None))
     monkeypatch.setattr(sup, '_get_pid_from_port', lambda port: None)
+
+
+def test_stop_and_status_show_marker_read_only(monkeypatch, capsys, tmp_path):
+    marker = _write_marker(tmp_path, 123)
+    saved = []
+    _patch_cmd_stop_free_port(monkeypatch, {}, saved)
     assert sup.cmd_stop() == 0
-    assert 'Última parada NO limpia' in capsys.readouterr().out
+    assert 'Última parada NO limpia: 2026-01-01T12:00:00+00:00 (PID 123, lifespan_shutdown_failed)' in capsys.readouterr().out
     sup.cmd_status()
     assert 'Última parada NO limpia' in capsys.readouterr().out
+    assert marker.exists()  # readers never consume/ack
+    assert all('last_unclean_stop' not in s and 'unclean_stop_pending' not in s for s in saved)
 
 
-def test_first_stop_exit_without_receipt_is_persisted(monkeypatch, capsys):
+def test_first_stop_exit_without_receipt_writes_no_alert_state(monkeypatch, capsys):
     state = {'backend_pid': 123}
-    monkeypatch.setattr(sup, '_load_state', lambda: state)
-    monkeypatch.setattr(sup, '_save_state', lambda s: None)
-    monkeypatch.setattr(sup, '_is_port_8000_trusted', lambda: (True, None))
-    monkeypatch.setattr(sup, '_should_query_trusted_backend', lambda *a: False)
+    saved = []
+    _patch_cmd_stop_free_port(monkeypatch, state, saved)
     monkeypatch.setattr(sup, '_resolve_tracked_backend_for_stop', lambda s: ('proceed', 123))
     monkeypatch.setattr(sup, '_request_cooperative_backend_stop', lambda *a, **kw: 'exited')
     assert sup.cmd_stop() == 1
-    assert state['last_unclean_stop']['context'] == 'stop'
     assert 'NO terminó' in capsys.readouterr().out
+    # JD-A-004: the CLI never writes alert/stop-protocol data, so a stale CLI
+    # snapshot cannot clobber a newer backend_pid/token through this path.
+    assert 'last_unclean_stop' not in state
+    assert all('last_unclean_stop' not in s and 'unclean_stop_pending' not in s for s in saved)
 
 
 @pytest.mark.parametrize('failure,expected', [(False, 0), (True, 1)])
@@ -89,29 +121,70 @@ def test_real_wrapper_receipt(tmp_path, failure, expected):
         wrapper.write_stop_request(tmp_path, proc.pid, token)
     assert proc.wait(timeout=15) == expected
     assert wrapper.receipt_path(tmp_path, proc.pid).exists() is (not failure)
+    marker = tmp_path / f'unclean-{proc.pid}.json'
+    assert marker.exists() is failure
+    if failure:
+        import json
+        record = json.loads(marker.read_text(encoding='utf-8'))
+        assert record['event'] == 'unclean_stop'
+        assert record['pid'] == proc.pid
+        assert record['reason'] == 'lifespan_shutdown_failed'
 
 
-def test_restart_next_cycle_logs_and_relaunches(monkeypatch, caplog):
-    state = {'backend_pid': 123}
-    alive = [True]
+def _patch_restart(monkeypatch, scans, alive, stop_result, launched):
     monkeypatch.setattr(sup, '_beat', lambda *a: None)
     monkeypatch.setattr(sup, '_save_state', lambda s: None)
     monkeypatch.setattr(sup, '_get_backend_trust', lambda: sup.BackendTrust('free', None, 'free'))
     monkeypatch.setattr(sup, '_backend_identity_probe', lambda pid: True if alive[0] else False)
+    monkeypatch.setattr(sup, '_scan_rtb_backend_pids', lambda **kw: next(scans))
     monkeypatch.setattr(sup, '_find_rtb_backend_pids', lambda **kw: [])
     monkeypatch.setattr(sup, '_pid_liveness', lambda pid: alive[0])
-    monkeypatch.setattr(sup, '_request_cooperative_backend_stop', lambda *a, **kw: 'exited')
+    monkeypatch.setattr(sup, '_request_cooperative_backend_stop', lambda *a, **kw: stop_result[0])
     monkeypatch.setattr(sup.time, 'sleep', lambda _: None)
-    monkeypatch.setattr(sup, '_start_uvicorn', lambda **kw: SimpleNamespace(pid=456))
+    monkeypatch.setattr(sup, '_start_uvicorn', lambda **kw: launched.append(kw) or SimpleNamespace(pid=456))
     monkeypatch.setattr(sup, '_wait_for_backend', lambda *a, **kw: True)
     monkeypatch.setattr(sup, '_record_restart_attempt', lambda *a, **kw: None)
+
+
+def test_slow_failed_flush_marker_alerts_then_relaunches(monkeypatch, caplog, tmp_path):
+    """JD-A-002: the supervisor stopped waiting (timeout); the backend later
+    exits without receipt and leaves its own marker. The next cycle relaunches
+    (owner decision) but only after logging the unclean stop."""
+    state = {'backend_pid': 123}
+    alive = [True]
+    stop_result = ['timeout']
+    launched = []
+    _patch_restart(monkeypatch, iter([([], True)] * 4), alive, stop_result, launched)
+    assert not sup._restart_backend(state, reason='dead')
+    assert not launched
+    _write_marker(tmp_path, 123)
+    alive[0] = False
+    with caplog.at_level(logging.ERROR):
+        assert sup._restart_backend(state, reason='dead')
+    assert state['backend_pid'] == 456
+    assert len(launched) == 1
+    assert 'Parada NO limpia del backend (PID 123' in caplog.text
+    assert 'Relanzando el backend tras una parada NO limpia' in caplog.text
+    assert (tmp_path / 'unclean-123.acked.json').exists()
+
+
+@pytest.mark.parametrize('scans,stop', [
+    ([([], False)], 'clean'),               # first scan inconclusive
+    ([([], True), ([], False)], 'clean'),   # re-scan inconclusive
+    ([([123], True)] * 2, 'refused'),       # live orphan refuses the stop
+    ([([123], True)] * 2, 'timeout'),       # live orphan does not finish
+])
+def test_free_port_never_launches_next_to_possible_writer(monkeypatch, caplog, scans, stop):
+    """JD-A-001: with port 8000 free, an inconclusive scan is never absence and
+    a live orphan without a clean stop blocks the launch; nothing is persisted
+    across cycles, so a recycled PID cannot lock recovery later."""
+    launched = []
+    _patch_restart(monkeypatch, iter(scans), [True], [stop], launched)
+    state = {}
     with caplog.at_level(logging.ERROR):
         assert not sup._restart_backend(state, reason='dead')
-        alive[0] = False
-        assert sup._restart_backend(state, reason='dead')
-    assert state['last_unclean_stop']['pid'] == 123
-    assert 'Relanzando tras' in caplog.text
-    assert state['backend_pid'] == 456
+    assert not launched
+    assert 'unconfirmed_backend_pids' not in state and 'pending_coop_stop' not in state
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows IOCP only')

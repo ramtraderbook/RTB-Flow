@@ -86,6 +86,24 @@ def test_flush_preserva_buffer_cuando_escritura_falla() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("running", [True, False])
+def test_shutdown_reports_failed_final_flush(tmp_path, running) -> None:
+    async def run() -> None:
+        rec = LiquidationRecorder(data_dir=str(tmp_path))
+        rec._running = running
+        rec._buffer = [_make_liq(1_700_000_000_000, 50000.0, 0.1)]
+
+        def boom(_rows):
+            raise OSError("disk full")
+
+        rec._write_parquet = boom
+        with pytest.raises(RuntimeError, match="final flush failed"):
+            await rec.shutdown()
+        assert len(rec._buffer) == 1
+
+    asyncio.run(run())
+
+
 def test_flush_conserva_filas_nuevas_durante_escritura() -> None:
     """Las filas que llegan DURANTE el flush no se pierden."""
 
