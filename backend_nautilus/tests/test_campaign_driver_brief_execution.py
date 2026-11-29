@@ -155,6 +155,7 @@ def test_legacy_execution_capital_is_forwarded(tmp_path):
     ({"execution": {"mode": []}}, "mode"),
     ({"execution": {"leverage": None}}, "null"),
     ({"reference_capital": None}, "null"),
+    ({"execution": None}, "null"),
 ])
 def test_invalid_declarations_fail_closed_without_spawning(tmp_path, brief, fragment):
     drv, jobs = _driver(tmp_path, brief)

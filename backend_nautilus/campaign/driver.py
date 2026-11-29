@@ -271,9 +271,9 @@ def brief_execution_argv(brief, *, stage: str) -> list[str]:
     """
     if not isinstance(brief, dict):
         raise _BriefExecutionError("brief root must be an object")
-    execution = brief.get("execution")
-    if execution is None:
-        execution = {}
+    if "execution" in brief and brief["execution"] is None:
+        raise _BriefExecutionError("execution is declared as null")
+    execution = brief.get("execution", {})
     if not isinstance(execution, dict):
         raise _BriefExecutionError("brief execution must be a mapping")
     argv: list[str] = []
@@ -310,8 +310,9 @@ def brief_execution_argv(brief, *, stage: str) -> list[str]:
                     f"fold replays use {_WFO_FOLD_MAKER_FEES_PCT})")
         elif stage != _CRIBADO_GATE_ID:
             # The Cribado cache evaluator builds its own config without a maker
-            # fee, so it always screens with the default maker fee (0.02%).
-            # Cribado PnL never decides a Campaign; Replay/OOS do get it.
+            # fee, so maker fills there use the default 0.02%. The Cribado gate
+            # does not judge PnL; pre-mint optimization uses Cribado PnL only to
+            # shortlist points, and a fresh Replay (which gets this fee) decides.
             argv += ["--maker-fees-pct", repr(maker)]
     modes = []
     for key in ("execution_mode", "mode"):
