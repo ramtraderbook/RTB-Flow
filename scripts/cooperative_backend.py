@@ -42,6 +42,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 from datetime import datetime, timezone
@@ -69,6 +70,9 @@ DEFAULT_POLL_INTERVAL_S = 0.1
 # (recorder flush). Kept well below the supervisor's 30s cooperative-stop
 # deadline so the lifespan flush fits in the remaining time.
 DEFAULT_GRACEFUL_SHUTDOWN_S = 10.0
+
+UNCLEAN_MARKER_WRITE_ATTEMPTS = 5
+UNCLEAN_MARKER_RETRY_DELAY_S = 0.2
 
 EXIT_OK = 0
 EXIT_NO_RECEIPT = 1
@@ -223,6 +227,14 @@ def make_resilient_accept(loop, original_accept, *, logger):
             else:
                 if not outer.done():
                     outer.set_result(result)
+                else:
+                    # Accept completed just as the outer future was cancelled
+                    # (server shutting down): nobody will own this socket.
+                    conn = result[0] if isinstance(result, tuple) and result else None
+                    close = getattr(conn, 'close', None)
+                    if callable(close):
+                        with contextlib.suppress(OSError):
+                            close()
 
         def attempt():
             nonlocal inner, timer
@@ -478,13 +490,21 @@ def main(argv: list[str] | None = None) -> int:
                            getattr(lifespan, 'shutdown_failed', False) is True)
         if not receipt_written and (getattr(server, 'cooperative_stop_requested', False) or shutdown_failed):
             reason = 'lifespan_shutdown_failed' if shutdown_failed else 'cooperative_stop_without_receipt'
-            try:
-                _atomic_write_json(control_dir / f'unclean-{os.getpid()}.json', {
-                    'pid': os.getpid(), 'event': 'unclean_stop', 'reason': reason,
-                    'at': datetime.now(timezone.utc).isoformat(),
-                })
-            except OSError:
-                logging.exception('No se pudo escribir el marcador de parada NO limpia')
+            marker = {
+                'pid': os.getpid(), 'event': 'unclean_stop', 'reason': reason,
+                'at': datetime.now(timezone.utc).isoformat(),
+            }
+            # Reintentos acotados: un sharing violation transitorio de Windows
+            # (antivirus/indexador) no puede borrar la única evidencia.
+            for attempt in range(UNCLEAN_MARKER_WRITE_ATTEMPTS):
+                try:
+                    _atomic_write_json(control_dir / f'unclean-{os.getpid()}.json', marker)
+                    break
+                except OSError:
+                    if attempt + 1 == UNCLEAN_MARKER_WRITE_ATTEMPTS:
+                        logging.exception('No se pudo escribir el marcador de parada NO limpia')
+                    else:
+                        time.sleep(UNCLEAN_MARKER_RETRY_DELAY_S)
     return EXIT_OK if receipt_written else EXIT_NO_RECEIPT
 
 

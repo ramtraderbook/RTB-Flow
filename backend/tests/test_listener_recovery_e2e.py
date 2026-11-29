@@ -136,7 +136,7 @@ def _patch_restart(monkeypatch, scans, alive, stop_result, launched):
     monkeypatch.setattr(sup, '_save_state', lambda s: None)
     monkeypatch.setattr(sup, '_get_backend_trust', lambda: sup.BackendTrust('free', None, 'free'))
     monkeypatch.setattr(sup, '_backend_identity_probe', lambda pid: True if alive[0] else False)
-    monkeypatch.setattr(sup, '_scan_rtb_backend_pids', lambda **kw: next(scans))
+    monkeypatch.setattr(sup, '_scan_rtb_backend_pids', lambda *a, **kw: next(scans))
     monkeypatch.setattr(sup, '_find_rtb_backend_pids', lambda **kw: [])
     monkeypatch.setattr(sup, '_pid_liveness', lambda pid: alive[0])
     monkeypatch.setattr(sup, '_request_cooperative_backend_stop', lambda *a, **kw: stop_result[0])
@@ -224,5 +224,101 @@ def test_iocp_helper_duplicate_is_suppressed():
     try:
         loop.run_until_complete(run())
         assert seen == []
+    finally:
+        loop.close()
+
+
+def test_free_port_rescan_positive_evidence_joins_stop_set(monkeypatch):
+    """A PID found only by the final re-scan (the collect scan failed silently)
+    is a possible writer: it must receive the cooperative stop, never be
+    ignored in favour of a launch."""
+    launched = []
+    stops = []
+    _patch_restart(monkeypatch, iter([([], True), ([13579], True)]), [True], ['refused'], launched)
+    monkeypatch.setattr(
+        sup, '_request_cooperative_backend_stop',
+        lambda state, pid, *a, **kw: stops.append(pid) or 'refused',
+    )
+    assert not sup._restart_backend({}, reason='dead')
+    assert stops == [13579]
+    assert not launched
+
+
+def test_blocked_ack_logs_error_once_then_acks(monkeypatch, caplog, tmp_path):
+    """Windows: an open reader can reject the ack rename; the ERROR must not
+    repeat every cycle while the ack is retried."""
+    _write_marker(tmp_path, 321)
+    real_replace = os.replace
+    blocked = [True]
+
+    def flaky_replace(src, dst):
+        if blocked[0]:
+            raise PermissionError(13, 'in use')
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(sup.os, 'replace', flaky_replace)
+    sup._LOGGED_UNCLEAN_MARKERS.clear()
+    with caplog.at_level(logging.ERROR):
+        assert sup._consume_unclean_markers(tmp_path) == []
+        assert sup._consume_unclean_markers(tmp_path) == []
+        blocked[0] = False
+        sup._consume_unclean_markers(tmp_path)
+    assert caplog.text.count('Parada NO limpia del backend (PID 321') == 1
+    assert (tmp_path / 'unclean-321.acked.json').exists()
+
+
+def test_restart_never_discards_orphan_from_final_scan(monkeypatch):
+    """JD-A-001 (verifier probe): a failed scan cannot erase a later positive observation."""
+    real_find = sup._find_rtb_backend_pids
+    launched = []
+    scans = iter([([], True), ([], False), ([13579], True)])
+    _patch_restart(monkeypatch, scans, [None], ['refused'], launched)
+    monkeypatch.setattr(sup, '_find_rtb_backend_pids', real_find)
+    assert not sup._restart_backend({}, initial_startup=True)
+    assert not launched
+
+
+def test_transient_marker_publish_failure_still_surfaces_alert(monkeypatch, tmp_path):
+    """JD-A-002 (verifier probe): one transient marker write failure cannot erase the alert."""
+    monkeypatch.setenv(wrapper.STOP_TOKEN_ENV, 'synthetic-token-123456789')
+    server = SimpleNamespace(
+        run=lambda: None, started=True, cooperative_stop_requested=True,
+        _lifespan_shutdown_clean=False, force_exit=False,
+    )
+    monkeypatch.setattr(wrapper, 'CooperativeUvicornServer', lambda *a, **k: server)
+    monkeypatch.setattr(wrapper, 'UNCLEAN_MARKER_RETRY_DELAY_S', 0)
+    original = wrapper._atomic_write_json
+    failures = []
+
+    def fail_once(path, payload):
+        if path.name.startswith('unclean-') and not failures:
+            failures.append(path)
+            raise PermissionError('transient sharing violation')
+        original(path, payload)
+
+    monkeypatch.setattr(wrapper, '_atomic_write_json', fail_once)
+    assert wrapper.main([
+        '--app', 'unused:app', '--app-dir', str(tmp_path),
+        '--host', '127.0.0.1', '--port', '0', '--control-dir', str(tmp_path),
+    ]) == 1
+    assert len(failures) == 1
+    assert not wrapper.receipt_path(tmp_path, os.getpid()).exists()
+    assert 'Última parada NO limpia' in (sup._unclean_stop_warning(tmp_path) or '')
+
+
+def test_accept_success_after_cancel_closes_socket():
+    """AcceptEx completes just before the server cancels the outer future: the
+    orphaned connection is closed instead of left to garbage collection."""
+    loop = asyncio.new_event_loop()
+    try:
+        inner = loop.create_future()
+        accept = wrapper.make_resilient_accept(loop, lambda listener: inner, logger=logging.getLogger('t'))
+        outer = accept(SimpleNamespace(fileno=lambda: 3))
+        closed = []
+        inner.set_result((SimpleNamespace(close=lambda: closed.append(True)), ('127.0.0.1', 1)))
+        outer.cancel()  # before the completion callback runs
+        loop.run_until_complete(asyncio.sleep(0))
+        assert outer.cancelled()
+        assert closed == [True]
     finally:
         loop.close()

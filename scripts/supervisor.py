@@ -1858,6 +1858,7 @@ def _collect_backend_stop_candidates(state: dict, port_pid: int | None) -> list[
 UNCLEAN_MARKER_PREFIX = "unclean-"
 UNCLEAN_MARKER_ACKED_SUFFIX = ".acked.json"
 UNCLEAN_MARKER_RETENTION = 20
+_LOGGED_UNCLEAN_MARKERS: set[str] = set()  # ERROR ya emitido, ack pendiente
 
 
 def _unclean_marker_files(control_dir: Path | None = None) -> list[Path]:
@@ -1899,6 +1900,16 @@ def _consume_unclean_markers(control_dir: Path | None = None) -> list[dict]:
         if path.name.endswith(UNCLEAN_MARKER_ACKED_SUFFIX):
             continue
         record = _read_unclean_marker(path)
+        if path.name in _LOGGED_UNCLEAN_MARKERS:
+            # Ack pendiente (p.ej. lector abierto en Windows bloqueó el rename):
+            # el ERROR ya se emitió; solo reintentar el ack.
+            try:
+                os.replace(path, path.with_name(path.name[: -len(".json")] + UNCLEAN_MARKER_ACKED_SUFFIX))
+            except OSError:
+                continue
+            _LOGGED_UNCLEAN_MARKERS.discard(path.name)
+            continue
+        _LOGGED_UNCLEAN_MARKERS.add(path.name)
         logger.error(
             "Parada NO limpia del backend (PID %s, %s, %s) — salió sin recibo: "
             "posible pérdida del buffer de recorders",
@@ -1909,6 +1920,7 @@ def _consume_unclean_markers(control_dir: Path | None = None) -> list[dict]:
         except OSError as exc:
             logger.warning("No se pudo reconocer el marcador %s: %s", path.name, exc)
             continue
+        _LOGGED_UNCLEAN_MARKERS.discard(path.name)
         consumed.append(record)
     acked = [f for f in _unclean_marker_files(control_dir) if f.name.endswith(UNCLEAN_MARKER_ACKED_SUFFIX)]
     for old in acked[UNCLEAN_MARKER_RETENTION:]:
@@ -3198,8 +3210,9 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
     # credenciales o dueño ambiguo, el reinicio ABORTA acá — jamás se lanza un
     # segundo escritor con un backend vivo sin parada limpia.
     stop_candidates = _collect_backend_stop_candidates(state, port_pid=trust.pid)
+    rescan_pids: list[int] = []
     if trust.status == "free":
-        _, rescan_certain = _scan_rtb_backend_pids(exclude_pid=os.getpid())
+        rescan_pids, rescan_certain = _scan_rtb_backend_pids(exclude_pid=os.getpid())
         if not rescan_certain:
             logger.error(
                 "Re-escaneo de procesos no concluyente con el puerto 8000 libre — "
@@ -3208,7 +3221,9 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
             return False
     # Preserve PIDs observed before the second scan: a failed scan cannot
     # establish their exit. The stop gate revalidates identity and liveness.
-    stop_candidates = list(dict.fromkeys([*stop_candidates, *orphan_backend_pids]))
+    # Same for PIDs only the final re-scan found (the collect scan can fail
+    # silently): positive evidence of a possible writer always joins the set.
+    stop_candidates = list(dict.fromkeys([*stop_candidates, *orphan_backend_pids, *rescan_pids]))
     if stop_candidates and not _stop_backend_processes_fail_closed(
         state, stop_candidates, context="restart", port_pid=trust.pid
     ):
