@@ -218,9 +218,31 @@ class CampaignJobRunner:
 job_runner = CampaignJobRunner()
 
 
+def _public_job(record):
+    from backend_nautilus.campaign.states import CampaignState
+    result = record.get('result')
+    if isinstance(result, dict):
+        enums = {
+            'status': {'ok', 'error', 'BLOCKED', 'STOPPED', 'BUSY', 'PREFLIGHT_BLOCKED', 'AWAITING_EVIDENCE', 'AWAITING_OWNER', 'AWAITING_APPROVAL', 'TARGET_REACHED', 'ADVANCED', 'FAILED', 'COMPLETE', 'NO_PROGRESS', 'STEP_LIMIT'},
+            'kind': {'paper', 'testnet'},
+            'verdict': {'PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR', 'WARNING', 'CAUTION'},
+            'state': {state.value for state in CampaignState},
+        }
+        projected = {key: result[key] for key, allowed in enums.items()
+                     if isinstance(result.get(key), str) and result[key] in allowed}
+        for key in ('steps', 'count', 'downstream_calls'):
+            value = result.get(key)
+            if type(value) is int and 0 <= value <= 2**31 - 1:
+                projected[key] = value
+        result = projected
+    else:
+        result = None
+    return {**record, 'result': result}
+
+
 @router.get('/jobs')
 def web_jobs(campaign_id: str):
-    return job_runner.list(campaign_id)
+    return [_public_job(record) for record in job_runner.list(campaign_id)]
 
 
 @router.get('/jobs/{job_id}')
@@ -228,7 +250,7 @@ def web_job(job_id: str):
     record = job_runner.get(job_id)
     if record is None:
         raise HTTPException(404, 'job not found')
-    return record
+    return _public_job(record)
 
 
 def _validate_lexical_path(value, name):
@@ -353,9 +375,13 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
     replay = _evidence_path(body.replay_dir, 'replay_dir') if body.replay_dir is not None else None
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
     try:
-        return EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
+        row = EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
                                                        _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
                                                        supersede=body.supersede, supersede_reason=body.supersede_reason)
+        from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+        with _store_session() as store:
+            _evidence_identity(store._conn, campaign_id, candidate_id, has_records=True)
+            return _redact_campaign(store, campaign_id, _public_evidence(row))
     except EvidenceRejected as exc:
         cause = exc.signing_cause
         allowed = {'key_unavailable', 'signing_failed', 'signing_disabled', 'signature_missing'}
@@ -366,15 +392,42 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
         raise HTTPException(409, exc.reason, headers=headers) from exc
 
 
+def _public_evidence(row):
+    def digest(value):
+        return value if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) else None
+    session = row.get('session_id')
+    return {
+        'evidence_id': digest(row.get('evidence_id')),
+        'kind': row.get('kind') if row.get('kind') in ('paper', 'testnet') else None,
+        'session_id': session if isinstance(session, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', session) else None,
+        'ingested_at_ms': row.get('ingested_at_ms') if type(row.get('ingested_at_ms')) is int and 0 <= row['ingested_at_ms'] <= 2**63 - 1 else None,
+        'snapshot_sha256': digest(row.get('snapshot_sha256')),
+        'superseded_by': digest(row.get('superseded_by')),
+    }
+
+
+def _evidence_identity(conn, campaign_id, candidate_id, *, has_records):
+    campaign = (conn.execute('SELECT 1 FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+                if _has_table(conn, 'campaigns') else None)
+    candidate = (conn.execute('SELECT 1 FROM campaign_candidates WHERE campaign_id=? AND candidate_id=?',
+                              (campaign_id, candidate_id)).fetchone()
+                 if _has_table(conn, 'campaign_candidates') else None)
+    if not campaign or not candidate:
+        if has_records:
+            raise HTTPException(409, 'Campaign evidence integrity check failed')
+        raise HTTPException(404, 'campaign not found' if not campaign else 'candidate not found')
+
+
 @router.get('/{campaign_id}/candidates/{candidate_id}/evidence')
 def list_evidence(campaign_id: str, candidate_id: str):
-    _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
-    records = EvidenceIngestStore(_db_path()).records(campaign_id, candidate_id)
-    fields = ('evidence_id', 'kind', 'session_id', 'ingested_at_ms', 'snapshot_sha256', 'superseded_by')
-    payload = [{key: row.get(key) for key in fields} for row in records]
     from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
     with _store_session() as store:
-        return _redact_campaign(store, campaign_id, payload)
+        conn = store._conn
+        rows = (conn.execute('SELECT * FROM campaign_ingested_evidence WHERE campaign_id=? AND candidate_id=? ORDER BY evidence_id',
+                             (campaign_id, candidate_id)).fetchall()
+                if _has_table(conn, 'campaign_ingested_evidence') else [])
+        _evidence_identity(conn, campaign_id, candidate_id, has_records=bool(rows))
+        return _redact_campaign(store, campaign_id, [_public_evidence(dict(row)) for row in rows])
 
 
 class CreateBody(_Body):
@@ -484,7 +537,7 @@ def preflight_action(campaign_id: str, candidate_id: str, body: PreflightBody):
 def open_action(campaign_id: str, body: OpenBody):
     store = _funnel(campaign_id)
     _call(store.open_funnel, campaign_id, body.k)
-    return store.status(campaign_id)
+    return funnel_status(campaign_id)
 
 
 def _existing_funnel(campaign_id):
@@ -499,7 +552,7 @@ def _existing_funnel(campaign_id):
 def freeze_action(campaign_id: str, body: EmptyBody):
     store = _existing_funnel(campaign_id)
     _call(store.freeze, campaign_id, _now_ms())
-    return store.status(campaign_id)
+    return funnel_status(campaign_id)
 
 
 @router.post('/{campaign_id}/funnel/discard', dependencies=[Depends(require_campaign_mutation_access)])
@@ -507,7 +560,7 @@ def discard_action(campaign_id: str, body: DiscardBody):
     _ensure_exists(campaign_id=campaign_id, candidate_id=body.candidate_id)
     store = _existing_funnel(campaign_id)
     _call(store.discard, campaign_id, body.candidate_id, body.reason, _now_ms())
-    return store.status(campaign_id)
+    return funnel_status(campaign_id)
 
 
 @router.get('/{campaign_id}/funnel')

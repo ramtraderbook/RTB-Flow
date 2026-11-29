@@ -178,15 +178,29 @@ def _verified_companion(ref, candidate_id, gate, name):
                                  row={'artifact_path': str(resolved), 'artifact_sha256': digest})
 
 
+def _companion_binding(row, details, refs, candidate_id):
+    binding = details.get('companion_binding')
+    if 'companion_binding' not in details:
+        return False  # Historical rows prove only the recorded content digest.
+    if not isinstance(binding, Mapping) or binding != {
+        'candidate_id': candidate_id, 'gate_id': row['gate_id'],
+        'metrics_sha256': row['artifact_sha256'],
+        'digests': {name: ref.get('sha256') for name, ref in refs.items() if isinstance(ref, Mapping)},
+    } or any(not isinstance(ref, Mapping) for ref in refs.values()):
+        raise ReportIntegrityError('companion binding disagrees with gate evidence')
+    return True
+
+
 def _companion(row, details, name, candidate_id):
     refs = details.get('companion_artifacts')
     if 'companion_artifacts' in details:
         if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
             raise ReportIntegrityError('invalid companion references')
+        bound = _companion_binding(row, details, refs, candidate_id)
         if name not in refs:
             return 'unavailable', []
         raw = _verified_companion(refs[name], candidate_id, 'replay', name)
-        status = 'snapshot_verified'
+        status = 'snapshot_verified' if bound else 'digest_verified'
     else:
         source = details.get('source_results_dir')
         if not isinstance(source, str) or not source:
@@ -328,6 +342,7 @@ def build_performance(store, *, campaign_id, candidate_id):
                 # (a persisted key could carry reserved-window text).
                 if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
                     raise ReportIntegrityError('invalid companion references')
+                _companion_binding(row, details, refs, candidate_id)
                 for name, ref in refs.items():
                     _verified_companion(ref, candidate_id, gate, name)
             revealed, consumed = store.get_oos_status(campaign_id)

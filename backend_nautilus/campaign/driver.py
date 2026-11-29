@@ -1065,6 +1065,9 @@ class CampaignDriver:
                     continue
                 companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
             details['companion_artifacts'] = companions
+            details['companion_binding'] = {'candidate_id': ctx.candidate_id, 'gate_id': gate_id,
+                                            'metrics_sha256': result.artifact_sha256,
+                                            'digests': {name: ref['sha256'] for name, ref in companions.items()}}
         return replace(result, details=details)
 
     def _resolve_min_trades(self) -> Optional[int]:
@@ -1196,7 +1199,10 @@ class CampaignDriver:
                 continue
             companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
         return replace(result, artifact_path=snapshot, details={**result.to_plain_dict(),
-                       'companion_artifacts': companions})
+                       'companion_artifacts': companions,
+                       'companion_binding': {'candidate_id': ctx.candidate_id, 'gate_id': gate.gate_id,
+                                             'metrics_sha256': result.artifact_sha256,
+                                             'digests': {name: ref['sha256'] for name, ref in companions.items()}}})
 
     async def _evaluate_wfo(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float

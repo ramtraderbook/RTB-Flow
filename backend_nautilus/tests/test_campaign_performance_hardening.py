@@ -10,6 +10,30 @@ from backend_nautilus.campaign import performance
 from backend_nautilus.campaign.errors import ReportIntegrityError
 
 
+def test_foreign_snapshot_binding_is_rejected(setup):
+    client, db, tmp = setup
+    companion = artifact(tmp / 'foreign.json', [{'entry_time': '2026-01-01T00:00:00Z'}])
+    replay = metrics(tmp)
+    gate(db, 'replay', replay, {'companion_artifacts': {'trades': companion},
+        'companion_binding': {'candidate_id': 'other-candidate', 'gate_id': 'replay',
+                              'metrics_sha256': replay['sha256'],
+                              'digests': {'trades': companion['sha256']}}})
+    assert response(client).status_code == 409
+
+
+def test_legacy_snapshot_is_only_digest_verified(setup):
+    import sqlite3
+    client, db, tmp = setup
+    companion = artifact(tmp / 'trades.json', [])
+    gate(db, 'replay', metrics(tmp), {'companion_artifacts': {'trades': companion}})
+    with sqlite3.connect(db) as con:
+        row = con.execute('SELECT id, details_json FROM campaign_gate_results').fetchone()
+        details = json.loads(row[1])
+        del details['companion_binding']
+        con.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), row[0]))
+    assert response(client).json()['replay']['trades']['status'] == 'digest_verified'
+
+
 def test_oversized_integer_is_not_a_number():
     assert not performance._number(10 ** 400)
 

@@ -268,6 +268,10 @@ def test_evidence_api_security_paths_and_read_only(tmp_path, monkeypatch):
     db = tmp_path / 'db.sqlite'
     with sqlite3.connect(db) as conn:
         conn.execute('CREATE TABLE sentinel (value TEXT)')
+        conn.execute('CREATE TABLE campaigns (campaign_id TEXT, oos_from TEXT, oos_to TEXT)')
+        conn.execute("INSERT INTO campaigns VALUES ('c', '2026-05-01', '2026-05-31')")
+        conn.execute('CREATE TABLE campaign_candidates (campaign_id TEXT, candidate_id TEXT)')
+        conn.execute("INSERT INTO campaign_candidates VALUES ('c', 'd')")
     monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
     monkeypatch.setattr(actions, '_RESULTS_ROOT', root)
     monkeypatch.setattr(actions, '_PROJECT_ROOT', tmp_path)
@@ -302,7 +306,7 @@ def test_evidence_api_security_paths_and_read_only(tmp_path, monkeypatch):
     assert refusal.status_code == 409 and refusal.json() == {'detail': 'bad evidence'}
     assert db.read_bytes() == before
     with sqlite3.connect(db) as conn:
-        assert [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")] == ['sentinel']
+        assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {'sentinel', 'campaigns', 'campaign_candidates'}
 
 
 def test_evidence_real_refusal_preserves_database(tmp_path, monkeypatch):
@@ -535,6 +539,7 @@ def test_browser_mutation_boundary(tmp_path, monkeypatch, headers, content, expe
         def freeze(self, *args): calls.append(args)
         def status(self, campaign_id): return {'ok': True}
     monkeypatch.setattr(actions, '_existing_funnel', lambda campaign_id: Store())
+    monkeypatch.setattr(actions, 'funnel_status', lambda campaign_id: {'ok': True})
     app = FastAPI()
     app.add_middleware(CORSMiddleware, allow_origins=LAB_CORS_ORIGINS, allow_methods=['*'], allow_headers=['*'])
     app.include_router(actions.router)

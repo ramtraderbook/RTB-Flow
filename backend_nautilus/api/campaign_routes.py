@@ -283,7 +283,7 @@ def _row_to_candidate_dict(row: Any) -> dict[str, Any]:
         "campaign_id": row["campaign_id"],
         "state": row["state"],
         "yaml_path": None,
-        "yaml_sha256": row["yaml_sha256"],
+        "yaml_sha256": row["yaml_sha256"] if isinstance(row["yaml_sha256"], str) and re.fullmatch(r'[0-9a-f]{64}', row["yaml_sha256"]) else None,
         "owner_approval_ts_ms": row["owner_approval_ts_ms"],
         "created_at_ms": row["created_at_ms"],
         "updated_at_ms": row["updated_at_ms"],

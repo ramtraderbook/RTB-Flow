@@ -123,7 +123,7 @@ describe('operational contracts', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(screen.getByRole('button',{name:'Ejecutar / reanudar'})).toBeEnabled()
     expect(screen.getByRole('status')).toHaveTextContent(result.status)
-    if (result.error) expect(screen.getByRole('status')).toHaveTextContent(result.error)
+    if (result.error) expect(screen.getByRole('status')).not.toHaveTextContent(result.error)
     expect(refresh).toHaveBeenCalled()
     await act(async () => { await vi.advanceTimersByTimeAsync(4000) }); expect(calls).toBe(1)
   })

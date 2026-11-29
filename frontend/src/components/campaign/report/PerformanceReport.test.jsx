@@ -15,6 +15,11 @@ it('does not render date-like strings in OOS even in unexpected fields', () => {
   render(<PerformanceReport data={{ ...data, oos: { status: '2030-01-02', verdict: '2031-03-04', metrics: { total_pnl: 12, oos_from: '2032-05-06' } } }} />)
   expect(screen.getByLabelText('OOS').textContent).not.toMatch(/\d{4}-\d{2}-\d{2}/)
 })
+it('labels legacy digest-only companions without claiming replay binding', () => {
+  render(<PerformanceReport data={{ ...data, replay: { ...data.replay, equity: { ...data.replay.equity, status: 'digest_verified' }, trades: { ...data.replay.trades, status: 'digest_verified' } } }} />)
+  expect(screen.getByText(/Curva de equity: hash verificado, sin vínculo al Replay/)).toBeInTheDocument()
+  expect(screen.getByText(/Operaciones: hash verificado, sin vínculo al Replay/)).toBeInTheDocument()
+})
 it('spaces chart positions by timestamps, not point index', () => {
   const { container } = render(<PerformanceReport data={{ ...data, replay: { ...data.replay, equity: { ...data.replay.equity, initial_capital: 1000, points: [{ t: 0, equity: 1000 }, { t: 1, equity: 1050 }, { t: 10, equity: 1100 }] } } }} />)
   const path = container.querySelector('path[data-series="equity"]')

@@ -48,6 +48,9 @@ def gate(db, kind, ref, details=None, *, bind_oos=False):
             target.write_bytes(source.read_bytes())
             refs[name] = {**item, 'path': str(target)}
         details['companion_artifacts'] = refs
+        details.setdefault('companion_binding', {'candidate_id': 'cand1', 'gate_id': kind,
+                           'metrics_sha256': ref['sha256'],
+                           'digests': {name: item['sha256'] for name, item in refs.items()}})
     with sqlite3.connect(db) as con:
         cur = con.execute("INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES ('camp1','cand1',?,'PASS',?,?,?,0)", (kind, ref['path'], ref['sha256'], json.dumps(details)))
         if bind_oos:

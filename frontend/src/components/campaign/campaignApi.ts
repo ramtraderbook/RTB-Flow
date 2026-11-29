@@ -201,7 +201,8 @@ export const libraryYamlUrl = (strategyId: string, hash: string) =>
 
 // ── Endpoints ────────────────────────────────────────────────────────────
 
-export interface CampaignJob { job_id: string; campaign_id: string; candidate_id: string; status: string; exit_code: number | null; result: unknown; started_at: string | null; ended_at: string | null }
+export interface CampaignJobResult { status?: string; kind?: string; state?: string; verdict?: string; steps?: number; count?: number; downstream_calls?: number }
+export interface CampaignJob { job_id: string; campaign_id: string; candidate_id: string; status: string; exit_code: number | null; result: CampaignJobResult | null; started_at: string | null; ended_at: string | null }
 export interface StageRun { run_id: string; candidate_id: string; stage: string; status: string; attempt: number; heartbeat_at_ms: number | null; deadline_at_ms: number | null }
 export interface FunnelData { funnel: { status: string; shortlist_k: number; winner_candidate_id: string | null } | null; members: { position: number; candidate_id: string; activity_trades: number | null }[]; attempts: { position: number; candidate_id: string; verdict: string }[]; discards: unknown[] }
 export interface Preflight { ok: boolean; items: { id: string; severity: string; status: string; detail: string }[] }
@@ -261,7 +262,7 @@ export function fetchTransitions(campaignId: string, candidateId: string): Promi
 export type Metrics = Record<string, number>
 export interface CandidatePerformance {
   campaign_id: string; candidate_id: string
-  replay: null | { gate_result_id: number; verdict: string; window: { from: string; to: string }; execution: Record<string, string | number | boolean | { prob_fill_on_limit?: number; prob_slippage?: number; seed?: number } | null>; metrics: Metrics; breakdowns: Record<string, Record<string, unknown>>; equity: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; points: { t: number; equity: number }[]; initial_capital: number | null }; trades: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; total: number; rows: { entry_time_ms: number | null; exit_time_ms: number | null; side: string | null; entry_price: number | null; exit_price: number | null; quantity: number | null; pnl_net: number | null; pnl_pct: number | null; exit_reason: string | null; duration_s: number | null; market_mode: string | null }[] } }
+  replay: null | { gate_result_id: number; verdict: string; window: { from: string; to: string }; execution: Record<string, string | number | boolean | { prob_fill_on_limit?: number; prob_slippage?: number; seed?: number } | null>; metrics: Metrics; breakdowns: Record<string, Record<string, unknown>>; equity: { status: 'snapshot_verified' | 'digest_verified' | 'source_bound' | 'unavailable'; points: { t: number; equity: number }[]; initial_capital: number | null }; trades: { status: 'snapshot_verified' | 'digest_verified' | 'source_bound' | 'unavailable'; total: number; rows: { entry_time_ms: number | null; exit_time_ms: number | null; side: string | null; entry_price: number | null; exit_price: number | null; quantity: number | null; pnl_net: number | null; pnl_pct: number | null; exit_reason: string | null; duration_s: number | null; market_mode: string | null }[] } }
   oos: null | { gate_result_id: number; verdict: string; status: string; metrics: Metrics }
   wfo: null | { gate_result_id: number; verdict: string; summary: Record<string, number | string>; folds: { fold_id: string | number; decay_pct: number | null; decay_scoreable?: boolean; is_metrics: Metrics; oos_metrics: Metrics }[] }
 }

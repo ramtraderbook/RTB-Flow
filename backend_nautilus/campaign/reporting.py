@@ -1381,11 +1381,13 @@ def build_run_report(
     params_json = candidate_row["params_json"]
     approved_params_sha256 = candidate_row["approved_params_sha256"]
     owner_approval_ts_ms = candidate_row["owner_approval_ts_ms"]
-    inferred_parameters_approved = (
-        owner_approval_ts_ms is not None
-        and params_json is not None
-        and approved_params_sha256 is not None
-    )
+    inferred_parameters_approved = False
+    if owner_approval_ts_ms is not None and isinstance(params_json, str) and approved_params_sha256 is not None:
+        from backend_nautilus.campaign.authoring import compute_params_sha256
+        try:
+            inferred_parameters_approved = compute_params_sha256(params_json) == approved_params_sha256
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            pass
 
     return RunReport(
         campaign_id=campaign_id,
