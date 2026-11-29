@@ -14,130 +14,66 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from backend.llm.catalog import ModelInfo, get_provider_info, list_models
+
 logger = logging.getLogger(__name__)
 
-# ── Catálogo de modelos disponibles para el módulo AI ─────────────────────────
-# Listado corto: modelos de frontera disponibles en OpenCode Zen.
-# temp_recommended: temperatura sugerida para análisis técnico de mercado.
-# temp_note: tooltip/hint para mostrar en la UI sin ser invasivo.
+# El selector comparte los modelos Zen vigentes del Generador. Las etiquetas
+# existentes y las recomendaciones de temperatura siguen siendo propias de Analysis.
+_ANALYSIS_LABELS = {
+    "claude-sonnet-5": "Claude Sonnet 5",
+    "claude-opus-4-8": "Claude Opus 4.8",
+    "gpt-5.6-sol": "GPT 5.6 Sol",
+    "gpt-5.6-terra": "GPT 5.6 Terra",
+    "gemini-3.1-pro": "Gemini 3.1 Pro",
+    "gemini-3.5-flash": "Gemini 3.5 Flash",
+    "deepseek-v4-pro": "DeepSeek V4 Pro",
+    "glm-5.2": "GLM 5.2",
+}
+_ANALYSIS_TEMP_OVERRIDES = {"gemini-3.5-flash": 0.6, "deepseek-v4-pro": 0.6, "glm-5.2": 0.6}
+_ANALYSIS_DEFAULT = "claude-sonnet-5"
+_ZEN_PROVIDER = "opencode_zen"
 
-# Catálogo verificado empíricamente contra OpenCode Zen el 2026-07-17: solo se
-# listan modelos que respondieron 200 a un generate real. Los IDs de la
-# generación previa (claude-sonnet-4-6, claude-haiku-4-5, gpt-5.4-mini,
-# gemini-3-flash, etc.) devuelven 401 "Model is disabled" y quedan FUERA del
-# selector. Si Zen habilita otro modelo, agregarlo acá + en backend/llm/catalog.yaml
-# (el provider lee familia/endpoint de ahí). Costos = estimación (Zen no publica
-# tarifas por API); se usan solo para el estimado de costo en la UI, no facturan.
-AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
-    {
-        "id": "claude-sonnet-5",
-        "label": "Claude Sonnet 5",
-        "family": "claude",
-        "provider": "opencode_zen",
-        "input_cost": 3.00,
-        "output_cost": 15.00,
-        "context_window": 200000,
-        "temp_recommended": 0.5,
-        "temp_note": "Balance calidad/costo. Default del módulo AI",
-    },
-    {
-        "id": "claude-opus-4-8",
-        "label": "Claude Opus 4.8",
-        "family": "claude",
-        "provider": "opencode_zen",
-        "input_cost": 5.00,
-        "output_cost": 25.00,
-        "context_window": 200000,
-        "temp_recommended": 0.5,
-        "temp_note": "Máxima calidad de razonamiento. El más caro — usar para lecturas profundas",
-    },
-    {
-        "id": "gpt-5.6-sol",
-        "label": "GPT 5.6 Sol",
-        "family": "gpt",
-        "provider": "opencode_zen",
-        "input_cost": 2.00,
-        "output_cost": 12.00,
-        "context_window": 400000,
-        "temp_recommended": 0.5,
-        "temp_note": "Frontera GPT 5.6. Buen análisis, ventana de 400K",
-    },
-    {
-        "id": "gpt-5.6-terra",
-        "label": "GPT 5.6 Terra",
-        "family": "gpt",
-        "provider": "opencode_zen",
-        "input_cost": 2.00,
-        "output_cost": 12.00,
-        "context_window": 400000,
-        "temp_recommended": 0.5,
-        "temp_note": "Variante GPT 5.6. Alternativa a Sol para contraste de lectura",
-    },
-    {
-        "id": "gemini-3.1-pro",
-        "label": "Gemini 3.1 Pro",
-        "family": "gemini",
-        "provider": "opencode_zen",
-        "input_cost": 2.00,
-        "output_cost": 12.00,
-        "context_window": 1000000,
-        "temp_recommended": 0.5,
-        "temp_note": "Ventana de 1M tokens. Útil si el snapshot es muy grande",
-    },
-    {
-        "id": "gemini-3.5-flash",
-        "label": "Gemini 3.5 Flash",
-        "family": "gemini",
-        "provider": "opencode_zen",
-        "input_cost": 0.50,
-        "output_cost": 3.00,
-        "context_window": 1000000,
-        "temp_recommended": 0.6,
-        "temp_note": "Rápido y económico, ventana de 1M. Bueno para contexto rápido",
-    },
-    {
-        "id": "deepseek-v4-pro",
-        "label": "DeepSeek V4 Pro",
-        "family": "oss",
-        "provider": "opencode_zen",
-        "input_cost": 0.50,
-        "output_cost": 2.00,
-        "context_window": 131072,
-        "temp_recommended": 0.6,
-        "temp_note": "Económico y capaz. Bueno para contexto rápido",
-    },
-    {
-        "id": "glm-5.2",
-        "label": "GLM 5.2",
-        "family": "oss",
-        "provider": "opencode_zen",
-        "input_cost": 1.50,
-        "output_cost": 4.50,
-        "context_window": 128000,
-        "temp_recommended": 0.6,
-        "temp_note": "Alternativa OSS de costo medio",
-    },
-]
 
-# Índice rápido por model_id
-_MODEL_INDEX: dict[str, dict] = {m["id"]: m for m in AI_ANALYSIS_MODELS}
+def _model_payload(model: ModelInfo) -> dict[str, Any]:
+    return {
+        "id": model.id,
+        "label": _ANALYSIS_LABELS.get(model.id, model.id),
+        "family": model.family,
+        "provider": _ZEN_PROVIDER,
+        "input_cost": model.input_price_per_1m,
+        "output_cost": model.output_price_per_1m,
+        "context_window": model.context_window,
+        "temp_recommended": _ANALYSIS_TEMP_OVERRIDES.get(model.id, 0.5),
+        "temp_note": "Temperatura sugerida para análisis técnico de mercado" if model.supports_temperature else "",
+        "supports_temperature": model.supports_temperature,
+    }
+
+
+def get_analysis_models() -> list[dict[str, Any]]:
+    """Lee el catálogo al usar Analysis, no al importar sus rutas en Data."""
+    return [_model_payload(model) for model in list_models(_ZEN_PROVIDER)]
 
 
 def get_model_config(model_id: str) -> dict[str, Any] | None:
-    """Retorna la configuración del modelo o None si no está en el catálogo."""
-    return _MODEL_INDEX.get(model_id)
+    """Retorna la configuración del modelo si sigue vigente en Zen."""
+    model = get_provider_info(_ZEN_PROVIDER).models.get(model_id)
+    return _model_payload(model) if model is not None and not model.deprecated else None
 
 
 def get_default_model_id() -> str:
-    """Retorna el model_id default desde settings (o claude-sonnet-5 como fallback)."""
-    try:
-        from backend.config import settings
-        m = settings.ai_analysis_default_model
-        if m and m in _MODEL_INDEX:
-            return m
-    except Exception:
-        pass
-    return "claude-sonnet-5"
+    """Usa la preferencia de Analysis o su fallback mientras estén vigentes."""
+    from backend.config import settings
+
+    provider = get_provider_info(_ZEN_PROVIDER)
+    for model_id in (settings.ai_analysis_default_model, _ANALYSIS_DEFAULT, provider.default_model):
+        model = provider.models.get(model_id)
+        if model is not None and not model.deprecated:
+            return model.id
+    active_models = list_models(_ZEN_PROVIDER)
+    if not active_models:
+        raise AnalysisConfigError("No hay modelos vigentes en el catálogo de OpenCode Zen.")
+    return active_models[0].id
 
 
 # ── Excepción ─────────────────────────────────────────────────────────────────
@@ -259,7 +195,7 @@ class LLMAnalysisClient:
         if not model_cfg:
             raise AnalysisError(
                 f"Modelo '{effective_model}' no está en el catálogo del módulo AI. "
-                f"Modelos disponibles: {[m['id'] for m in AI_ANALYSIS_MODELS]}"
+                f"Modelos disponibles: {[m['id'] for m in get_analysis_models()]}"
             )
 
         # Temperatura: usar la provista, o la recomendada del catálogo
@@ -269,13 +205,7 @@ class LLMAnalysisClient:
         # Honestidad: los modelos de razonamiento marcados supports_temperature=false
         # en el catálogo descartan `temperature` (el provider la omite del body). En
         # ese caso NO reportamos un valor que nunca se envió — se persiste None.
-        supports_temp = True
-        try:
-            from backend.llm.catalog import get_model_info
-            supports_temp = get_model_info("opencode_zen", effective_model).supports_temperature
-        except Exception:
-            supports_temp = True
-        reported_temp = effective_temp if supports_temp else None
+        reported_temp = effective_temp if model_cfg["supports_temperature"] else None
 
         provider = self._get_provider()
 

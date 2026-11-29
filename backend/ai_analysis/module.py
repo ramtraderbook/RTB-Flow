@@ -441,7 +441,7 @@ class AIAnalysisModule:
 
         Args:
             user_context: Texto adicional del trader (eventos macro, noticias, etc.).
-            model: Model ID del catálogo AI_ANALYSIS_MODELS. None = default de settings.
+            model: ID de un modelo vigente en OpenCode Zen. None = default de Analysis.
             temperature: Temperatura 0.0-1.0. None = temp_recommended del modelo.
             use_memory: Si True, incluye el resumen ejecutivo del análisis anterior en el prompt.
 

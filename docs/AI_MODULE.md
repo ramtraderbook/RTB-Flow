@@ -143,26 +143,9 @@ En split, los endpoints de generación e historial pertenecen a Lab; el snapshot
 
 ## Modelos disponibles (selector)
 
-El módulo expone un catálogo de **8 modelos de frontera** vía OpenCode Zen
-(`AI_ANALYSIS_MODELS` en `backend/ai_analysis/claude_client.py`). La UI permite elegir modelo y
-temperatura; si no se pasa temperatura, se usa la `temp_recommended` del modelo. El default sale de
-`settings.ai_analysis_default_model` (fallback `claude-sonnet-5`).
+El selector muestra los mismos modelos vigentes que el proveedor `opencode_zen` de **Generator → LLM**. Ambos leen `backend/llm/catalog.yaml` y excluyen del selector los modelos marcados `deprecated`. La lista no confirma disponibilidad en vivo con la cuenta de Analysis.
 
-> Catálogo **verificado empíricamente contra OpenCode Zen el 2026-07-17**: solo se listan modelos que
-> respondieron 200 a un generate real. Los IDs de la generación previa (`claude-sonnet-4-6`,
-> `claude-haiku-4-5`, `gpt-5.4-mini`, `gemini-3-flash`) devuelven **401 "Model is disabled"** y quedan
-> FUERA del selector.
-
-| Modelo | Familia | temp_recomendada | Nota |
-|--------|---------|------------------|------|
-| `claude-sonnet-5` | claude | 0.5 | Default del módulo — balance calidad/costo |
-| `claude-opus-4-8` | claude | 0.5 | Máxima calidad de razonamiento. El más caro |
-| `gpt-5.6-sol` | gpt | 0.5 | Frontera GPT 5.6, ventana de 400K |
-| `gpt-5.6-terra` | gpt | 0.5 | Variante para contraste de lectura |
-| `gemini-3.1-pro` | gemini | 0.5 | Ventana de 1M tokens |
-| `gemini-3.5-flash` | gemini | 0.6 | Rápido y económico, ventana de 1M |
-| `deepseek-v4-pro` | oss | 0.6 | Económico y capaz |
-| `glm-5.2` | oss | 0.6 | Alternativa OSS de costo medio |
+Analysis sigue usando su propia credencial de OpenCode Zen; no agrega los proveedores directos Anthropic y OpenAI. El modelo por defecto sigue siendo `claude-sonnet-5`, salvo que `settings.ai_analysis_default_model` apunte a otro modelo vigente. La temperatura solo es configurable cuando el catálogo declara que el modelo la acepta; si se omite, se usa su `temp_recommended`.
 
 ---
 

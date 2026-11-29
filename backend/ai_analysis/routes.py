@@ -15,7 +15,7 @@ from backend.ai_analysis.claude_client import (
     AnalysisInProgressError,
     AnalysisRateLimitError,
     AnalysisTimeoutError,
-    AI_ANALYSIS_MODELS,
+    get_analysis_models,
     get_default_model_id,
 )
 
@@ -78,22 +78,9 @@ async def get_models() -> dict:
     Incluye id, label, familia, costos, context_window, temperatura recomendada
     y nota de temperatura para mostrar en la UI.
     """
-    default_id = get_default_model_id()
-    # Enriquecer con supports_temperature (fuente de verdad: catalog.yaml) para
-    # que la UI pueda gatear el slider de temperatura: los modelos de razonamiento
-    # la descartan y mostrar el control sería engañoso.
-    from backend.llm.catalog import get_model_info
-    enriched = []
-    for m in AI_ANALYSIS_MODELS:
-        supports_temp = True
-        try:
-            supports_temp = get_model_info("opencode_zen", m["id"]).supports_temperature
-        except Exception:
-            supports_temp = True
-        enriched.append({**m, "supports_temperature": supports_temp})
     return {
-        "default": default_id,
-        "models": enriched,
+        "default": get_default_model_id(),
+        "models": get_analysis_models(),
     }
 
 

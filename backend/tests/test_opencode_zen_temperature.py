@@ -10,10 +10,15 @@ por familia omitan el campo. Verificado empíricamente 2026-07-17.
 from __future__ import annotations
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from backend.ai_analysis.claude_client import AI_ANALYSIS_MODELS
+from backend.ai_analysis.claude_client import get_analysis_models
+from backend.ai_analysis.routes import router as analysis_router
+from backend.config import settings
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole
 from backend.llm.catalog import get_model_info, reload_catalog
+from backend.llm.factory import list_available_models
 from backend.llm.opencode_zen_provider import OpenCodeZenProvider
 
 # Modelos que RECHAZAN temperature (deben quedar sin el campo en el body).
@@ -85,16 +90,42 @@ def test_default_builders_send_temperature(provider):
     assert "temperature" in provider._build_gemini_body(_req("m"), "m")["generationConfig"]
 
 
+@pytest.mark.parametrize(("configured", "default"), [
+    ("gpt-6.1-sol", "gpt-6.1-sol"),
+    ("claude-sonnet-4-6", "claude-sonnet-5"),
+    ("", "claude-sonnet-5"),
+])
+def test_analysis_endpoint_lists_the_active_generator_zen_models(monkeypatch, configured, default):
+    monkeypatch.setattr(settings, "ai_analysis_default_model", configured)
+    app = FastAPI()
+    app.include_router(analysis_router)
+    with TestClient(app) as client:
+        response = client.get("/api/analysis/models")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["default"] == default
+    models = body["models"]
+    expected = [m for m in list_available_models("opencode_zen") if not m["deprecated"]]
+    assert [m["id"] for m in models] == [m["model"] for m in expected]
+    for model, generator_model in zip(models, expected, strict=True):
+        for key in ("provider", "family", "input_cost", "output_cost", "context_window"):
+            assert model[key] == generator_model[key]
+        assert model["supports_temperature"] == get_model_info(
+            "opencode_zen", model["id"],
+        ).supports_temperature
+
+
 def test_ai_selector_ids_resolve_in_catalog_with_matching_family():
     # Guard anti-drift: todo id del selector DEBE existir en catalog.yaml con la
     # misma familia (si no, el provider levanta LLMConfigError en runtime).
-    for m in AI_ANALYSIS_MODELS:
+    for m in get_analysis_models():
         info = get_model_info("opencode_zen", m["id"])
         assert info.family == m["family"], f"{m['id']}: {info.family} != {m['family']}"
 
 
 def test_disabled_zen_models_excluded_from_selector():
-    ids = {m["id"] for m in AI_ANALYSIS_MODELS}
+    ids = {m["id"] for m in get_analysis_models()}
     # gemini-3-flash sigue disabled en Zen → NO debe estar en el selector.
     assert "gemini-3-flash" not in ids
     # gemini-3.5-flash está enabled → SÍ debe estar.
