@@ -277,37 +277,51 @@ def brief_execution_argv(brief, *, stage: str) -> list[str]:
     if not isinstance(execution, dict):
         raise _BriefExecutionError("brief execution must be a mapping")
     argv: list[str] = []
+    # A declared key with an explicit null is invalid, never "use the default".
+    for label, mapping, key in (("reference_capital", brief, "reference_capital"),
+                                *((f"execution.{k}", execution, k) for k in (
+                                    "capital", "leverage", "fees_pct", "maker_fees_pct",
+                                    "slippage_pct", "execution_mode", "mode"))):
+        if key in mapping and mapping[key] is None:
+            raise _BriefExecutionError(f"{label} is declared as null")
     capitals = {}
-    for label, value in (("reference_capital", brief.get("reference_capital")),
-                         ("execution.capital", execution.get("capital"))):
-        if value is not None:
-            capitals[label] = _finite_number(value, label, positive=True)
+    for label, mapping, key in (("reference_capital", brief, "reference_capital"),
+                                ("execution.capital", execution, "capital")):
+        if key in mapping:
+            capitals[label] = _finite_number(mapping[key], label, positive=True)
     if len(set(capitals.values())) > 1:
         raise _BriefExecutionError(f"conflicting capital declarations: {capitals}")
     if capitals:
         argv += ["--capital", repr(next(iter(capitals.values())))]
-    leverage = execution.get("leverage")
-    if leverage is not None:
+    if "leverage" in execution:
+        leverage = execution["leverage"]
         if isinstance(leverage, bool) or not isinstance(leverage, int) or leverage < 1:
             raise _BriefExecutionError(f"leverage={leverage!r} must be an integer >= 1")
         argv += ["--leverage", str(leverage)]
     for field, flag in (("fees_pct", "--fees-pct"), ("slippage_pct", "--slippage-pct")):
-        if execution.get(field) is not None:
+        if field in execution:
             argv += [flag, repr(_finite_number(execution[field], field, positive=False))]
-    maker = execution.get("maker_fees_pct")
-    if maker is not None:
-        maker = _finite_number(maker, "maker_fees_pct", positive=False)
+    if "maker_fees_pct" in execution:
+        maker = _finite_number(execution["maker_fees_pct"], "maker_fees_pct", positive=False)
         if stage == "wfo":
             if maker != _WFO_FOLD_MAKER_FEES_PCT:
                 raise _BriefExecutionError(
                     f"maker_fees_pct={maker!r} cannot be forwarded to WFO (no CLI flag; "
                     f"fold replays use {_WFO_FOLD_MAKER_FEES_PCT})")
-        else:
+        elif stage != _CRIBADO_GATE_ID:
+            # The Cribado cache evaluator builds its own config without a maker
+            # fee, so it always screens with the default maker fee (0.02%).
+            # Cribado PnL never decides a Campaign; Replay/OOS do get it.
             argv += ["--maker-fees-pct", repr(maker)]
-    modes = {execution[k] for k in ("execution_mode", "mode") if execution.get(k) is not None}
-    if modes and modes != {_CANONICAL_REPLAY_MODE}:
+    modes = []
+    for key in ("execution_mode", "mode"):
+        if key in execution:
+            if not isinstance(execution[key], str):
+                raise _BriefExecutionError(f"execution.{key}={execution[key]!r} must be a string")
+            modes.append(execution[key])
+    if any(mode != _CANONICAL_REPLAY_MODE for mode in modes):
         raise _BriefExecutionError(
-            f"execution_mode={sorted(map(str, modes))} must be {_CANONICAL_REPLAY_MODE!r}")
+            f"execution_mode={modes} must be {_CANONICAL_REPLAY_MODE!r}")
     return argv
 _WFO_CLI = PROJECT_ROOT / "scripts" / "run_wfo_nautilus.py"
 _ROBUSTNESS_CLI = PROJECT_ROOT / "scripts" / "run_robustness.py"

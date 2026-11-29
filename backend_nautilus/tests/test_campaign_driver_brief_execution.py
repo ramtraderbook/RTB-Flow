@@ -95,9 +95,14 @@ def test_backtest_stages_run_with_the_brief_economics(tmp_path, gate_id):
     assert error is None and path is not None
     args = _parse_args(jobs.argv)
     assert (args.capital, args.leverage) == (5000.0, 1)
-    assert (args.fees_pct, args.maker_fees_pct, args.slippage_pct) == (0.04, 0.015, 0.02)
+    assert (args.fees_pct, args.slippage_pct) == (0.04, 0.02)
     expected_mode = "compat_fixed_slippage" if gate_id == "cribado" else "nautilus_trade_fill"
     assert args.execution_mode == expected_mode
+    if gate_id == "cribado":
+        # The cache evaluator ignores a maker flag (default 0.02%); none is sent
+        assert "--maker-fees-pct" not in jobs.argv
+    else:
+        assert args.maker_fees_pct == 0.015
 
 
 def test_wfo_runs_with_the_brief_economics(tmp_path):
@@ -147,6 +152,9 @@ def test_legacy_execution_capital_is_forwarded(tmp_path):
     ({"reference_capital": 0}, "capital"),
     ({"execution": {"execution_mode": "compat_fixed_slippage"}}, "execution_mode"),
     ({"execution": "not a mapping"}, "execution"),
+    ({"execution": {"mode": []}}, "mode"),
+    ({"execution": {"leverage": None}}, "null"),
+    ({"reference_capital": None}, "null"),
 ])
 def test_invalid_declarations_fail_closed_without_spawning(tmp_path, brief, fragment):
     drv, jobs = _driver(tmp_path, brief)
