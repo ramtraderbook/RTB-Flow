@@ -258,7 +258,7 @@ export interface CandidatePerformance {
   campaign_id: string; candidate_id: string
   replay: null | { gate_result_id: number; verdict: string; window: { from: string; to: string }; execution: Record<string, string | number | boolean | null>; metrics: Metrics; breakdowns: Record<string, Record<string, unknown>>; equity: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; points: { t: number; equity: number }[]; initial_capital: number | null }; trades: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; total: number; rows: { entry_time_ms: number | null; exit_time_ms: number | null; side: string | null; entry_price: number | null; exit_price: number | null; quantity: number | null; pnl_net: number | null; pnl_pct: number | null; exit_reason: string | null; duration_s: number | null; market_mode: string | null }[] } }
   oos: null | { gate_result_id: number; verdict: string; status: string; metrics: Metrics }
-  wfo: null | { gate_result_id: number; verdict: string; summary: Record<string, number | string>; folds: { fold_id: string | number; decay_pct: number | null; is_metrics: Metrics; oos_metrics: Metrics }[] }
+  wfo: null | { gate_result_id: number; verdict: string; summary: Record<string, number | string>; folds: { fold_id: string | number; decay_pct: number | null; decay_scoreable?: boolean; is_metrics: Metrics; oos_metrics: Metrics }[] }
 }
 export const fetchCandidatePerformance = (campaignId: string, candidateId: string) =>
   getJson<CandidatePerformance>(`${candidatePath(campaignId, candidateId)}/performance`)

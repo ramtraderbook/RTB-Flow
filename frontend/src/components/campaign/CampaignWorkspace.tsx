@@ -153,6 +153,7 @@ export default function CampaignWorkspace() {
   const changeLayout = (next: 'cards' | 'table') => {
     setLayout(next)
     const url = new URL(window.location.href)
+    url.searchParams.set('view', 'results')
     if (next === 'table') url.searchParams.set('layout', 'table'); else url.searchParams.delete('layout')
     window.history.replaceState(window.history.state, '', url)
   }

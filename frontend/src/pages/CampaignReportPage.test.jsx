@@ -12,13 +12,13 @@ const report = { campaign_id: 'camp 1', candidate_id: 'cand-1', current_state: '
 const run = { campaign_id: 'camp 1', candidate_id: 'cand-1', is_from: '2026-01-01', is_to: '2026-01-31',
   oos_status: 'reserved', in_sample_metrics: {}, unsatisfiable_risk_skips: 'not_modeled',
   inferred_parameters_json: null, inferred_parameters_approved: false, owner_approval_ts_ms: 0, minted_yaml_sha256: 'a'.repeat(64) }
-function setup(overrides = {}) {
+function setup(overrides = {}, search = '') {
   const data = { report, 'run-report': run, transitions: [], performance: { campaign_id: 'camp 1', candidate_id: 'cand-1', replay: null, wfo: null, oos: null }, ...overrides }
   vi.stubGlobal('fetch', vi.fn(async url => {
     const name = String(url).split('/').pop()
     return { ok: true, status: 200, json: async () => data[name] }
   }))
-  render(<MemoryRouter initialEntries={[reportUrl('camp 1', 'cand-1')]}><Routes>
+  render(<MemoryRouter initialEntries={[reportUrl('camp 1', 'cand-1') + search]}><Routes>
     <Route path="/campaigns/:campaignId/candidates/:candidateId/report" element={<CampaignReportPage />} />
   </Routes></MemoryRouter>)
   return userEvent.setup()
@@ -38,6 +38,19 @@ it('loads the exact evaluation by shareable URL and organizes real evidence with
   expect(screen.getByRole('link', { name: 'Volver a resultados' })).toHaveAttribute('href', '/campaigns?view=results')
   expect(document.querySelector('h1')).toHaveFocus()
   expect(fetch.mock.calls.every(([, options]) => !options || options.method === 'GET')).toBe(true)
+})
+
+it('preserves table layout when returning to results', async () => {
+  setup({}, '?layout=table')
+  expect(screen.getByRole('link', { name: 'Volver a resultados' })).toHaveAttribute('href', '/campaigns?view=results&layout=table')
+  expect(await screen.findByText(/ventana reservada sellada/)).toBeInTheDocument()
+})
+
+it('uses a same-origin results referrer when layout is not in the report URL', async () => {
+  vi.spyOn(document, 'referrer', 'get').mockReturnValue(`${window.location.origin}/campaigns?view=results&layout=table`)
+  setup()
+  await screen.findByText(/ventana reservada sellada/)
+  expect(screen.getByRole('link', { name: 'Volver a resultados' })).toHaveAttribute('href', '/campaigns?view=results&layout=table')
 })
 
 it('keeps independent failures visible without discarding the available run report', async () => {

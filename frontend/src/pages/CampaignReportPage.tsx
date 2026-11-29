@@ -23,8 +23,12 @@ const sections = [
 ]
 const text = (value: string) => redactReservedWindowKeys(value).value
 
-function ReportBody({ campaignId, candidateId }: { campaignId: string; candidateId: string }) {
-  const artifacts = useCandidateArtifacts(campaignId, candidateId)
+function ReportBody({ campaignId, candidateId, search }: { campaignId: string; candidateId: string; search: string }) {
+  const artifacts = useCandidateArtifacts(campaignId, candidateId, { performance: true })
+  const requestedLayout = new URLSearchParams(search).get('layout')
+  let referrerLayout: string | null = null
+  try { const referrer = new URL(document.referrer); if (referrer.origin === window.location.origin && referrer.pathname === '/campaigns') referrerLayout = referrer.searchParams.get('layout') } catch { /* no usable referrer */ }
+  const tableLayout = (requestedLayout ?? referrerLayout) === 'table'
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { heading.current?.focus() }, [])
   const matches = (data: { campaign_id: string; candidate_id: string } | null) =>
@@ -43,7 +47,7 @@ function ReportBody({ campaignId, candidateId }: { campaignId: string; candidate
   const kpis: [string, string][] = [['PnL neto', 'total_pnl'], ['PnL c/haircut', 'total_pnl_haircut'], ['PF', 'profit_factor'], ['WR %', 'win_rate'], ['DD máx %', 'max_drawdown_pct'], ['Trades', 'total_trades'], ['Sharpe', 'sharpe_ratio']]
   const palette = { '--report-accent': ACCENT, '--report-border': BORDER, '--report-panel': PANEL, '--report-text': TEXT_PRIMARY, '--report-muted': TEXT_SECONDARY } as CSSProperties
   return <article className="campaign-report" style={palette}>
-    <a className="campaign-report-back" href="/campaigns?view=results"><span aria-hidden="true">← </span>Volver a resultados</a>
+    <a className="campaign-report-back" href={tableLayout ? '/campaigns?view=results&layout=table' : '/campaigns?view=results'}><span aria-hidden="true">← </span>Volver a resultados</a>
     <header className="report-hero">
       <p className="campaign-report-eyebrow">Campaigns / Evidencia de evaluación</p>
       <h1 ref={heading} tabIndex={-1}>Informe de {text(candidateId)}</h1>
@@ -68,7 +72,7 @@ function ReportBody({ campaignId, candidateId }: { campaignId: string; candidate
     {performanceMismatch && <p role="alert">La identidad del rendimiento no corresponde a esta evaluación.</p>}
     {artifacts.performance.loading && <p role="status">Cargando rendimiento…</p>}
     {artifacts.performance.error && <ApiErrorBanner error={artifacts.performance.error} />}
-    {!performanceMismatch && artifacts.performance.data && <PerformanceReport data={artifacts.performance.data} />}
+    {!performanceMismatch && artifacts.performance.data && <PerformanceReport data={artifacts.performance.data} oosStatus={run.data?.oos_status} />}
     <StageInsights sensitivity={report.data?.stages.find(stage => stage.gate_id === 'sensitivity')} scenarios={report.data?.stages.find(stage => stage.gate_id === 'scenarios')} />
     <section id="report-history"><h2>Evidencia y límites de lectura</h2>
       <p><strong>Ausencia explícita, no ceros.</strong> Los datos no disponibles no representan resultados nulos ni aprobación.</p>
@@ -82,7 +86,7 @@ function ReportBody({ campaignId, candidateId }: { campaignId: string; candidate
 export default function CampaignReportPage() {
   // Read raw path segments: router params additionally unescape literal %2F.
   // Exactly one decode preserves admitted IDs such as "candidate%2Fraw".
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
   const match = /^\/campaigns\/([^/]+)\/candidates\/([^/]+)\/report\/?$/.exec(pathname)
   let campaignId: string, candidateId: string
   try {
@@ -94,6 +98,6 @@ export default function CampaignReportPage() {
   }
   const identity = JSON.stringify([campaignId, candidateId])
   return <div className="campaign-report-shell"><CampaignErrorBoundary key={identity}>
-    <ReportBody key={identity} campaignId={campaignId} candidateId={candidateId} />
+    <ReportBody key={identity} campaignId={campaignId} candidateId={candidateId} search={search} />
   </CampaignErrorBoundary></div>
 }

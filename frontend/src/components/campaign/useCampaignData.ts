@@ -146,7 +146,9 @@ const EMPTY_STATE = { data: null, loading: false, error: null }
 export function useCandidateArtifacts(
   campaignId: string | null,
   candidateId: string | null,
+  options: { performance?: boolean } = {},
 ): UseCandidateArtifactsResult {
+  const includePerformance = options.performance === true
   const [report, setReport] = useState<FetchState<CandidateStatusReport>>(EMPTY_STATE)
   const [runReport, setRunReport] = useState<FetchState<RunReport>>(EMPTY_STATE)
   const [transitions, setTransitions] = useState<FetchState<Transition[]>>(EMPTY_STATE)
@@ -172,10 +174,12 @@ export function useCandidateArtifacts(
     setReport({ data: null, loading: true, error: null })
     setRunReport({ data: null, loading: true, error: null })
     setTransitions({ data: null, loading: true, error: null })
-    setPerformance({ data: null, loading: true, error: null })
-    fetchCandidatePerformance(campaignId, candidateId)
-      .then(data => { if (mountedRef.current && requestIdRef.current === requestId) setPerformance({ data, loading: false, error: null }) })
-      .catch(exc => { if (mountedRef.current && requestIdRef.current === requestId) setPerformance({ data: null, loading: false, error: toApiError(exc) }) })
+    if (includePerformance) {
+      setPerformance({ data: null, loading: true, error: null })
+      fetchCandidatePerformance(campaignId, candidateId)
+        .then(data => { if (mountedRef.current && requestIdRef.current === requestId) setPerformance({ data, loading: false, error: null }) })
+        .catch(exc => { if (mountedRef.current && requestIdRef.current === requestId) setPerformance({ data: null, loading: false, error: toApiError(exc) }) })
+    } else setPerformance(EMPTY_STATE)
 
     fetchCandidateReport(campaignId, candidateId)
       .then((data) => {
@@ -212,7 +216,7 @@ export function useCandidateArtifacts(
           setTransitions({ data: null, loading: false, error: toApiError(exc) })
         }
       })
-  }, [campaignId, candidateId])
+  }, [campaignId, candidateId, includePerformance])
 
   useEffect(() => {
     mountedRef.current = true
