@@ -12,6 +12,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   fetchCampaigns,
   fetchCandidateReport,
+  fetchCandidatePerformance,
+  type CandidatePerformance,
   fetchCandidates,
   fetchRunReport,
   fetchTransitions,
@@ -130,6 +132,7 @@ export interface UseCandidateArtifactsResult {
   report: FetchState<CandidateStatusReport>
   runReport: FetchState<RunReport>
   transitions: FetchState<Transition[]>
+  performance: FetchState<CandidatePerformance>
   refresh: () => void
 }
 
@@ -147,6 +150,7 @@ export function useCandidateArtifacts(
   const [report, setReport] = useState<FetchState<CandidateStatusReport>>(EMPTY_STATE)
   const [runReport, setRunReport] = useState<FetchState<RunReport>>(EMPTY_STATE)
   const [transitions, setTransitions] = useState<FetchState<Transition[]>>(EMPTY_STATE)
+  const [performance, setPerformance] = useState<FetchState<CandidatePerformance>>(EMPTY_STATE)
   const mountedRef = useRef(true)
   // Bumped on every `load()` call so a response belonging to a SUPERSEDED
   // candidate selection can never overwrite the state of a newer selection
@@ -162,11 +166,16 @@ export function useCandidateArtifacts(
       setReport(EMPTY_STATE)
       setRunReport(EMPTY_STATE)
       setTransitions(EMPTY_STATE)
+      setPerformance(EMPTY_STATE)
       return
     }
     setReport({ data: null, loading: true, error: null })
     setRunReport({ data: null, loading: true, error: null })
     setTransitions({ data: null, loading: true, error: null })
+    setPerformance({ data: null, loading: true, error: null })
+    fetchCandidatePerformance(campaignId, candidateId)
+      .then(data => { if (mountedRef.current && requestIdRef.current === requestId) setPerformance({ data, loading: false, error: null }) })
+      .catch(exc => { if (mountedRef.current && requestIdRef.current === requestId) setPerformance({ data: null, loading: false, error: toApiError(exc) }) })
 
     fetchCandidateReport(campaignId, candidateId)
       .then((data) => {
@@ -213,5 +222,5 @@ export function useCandidateArtifacts(
     }
   }, [load])
 
-  return { report, runReport, transitions, refresh: load }
+  return { report, runReport, transitions, performance, refresh: load }
 }

@@ -9,9 +9,33 @@
 .campaign-report a { color: #e5e7eb; text-decoration-color: #f472b6; text-underline-offset: 4px; display: inline-block; padding: 8px 0; }
 .campaign-report a:hover { color: #f472b6; }
 .campaign-report button { color: #e5e7eb; background: #0a0e17; border: 1px solid #1f2937; border-radius: 6px; padding: 9px 14px; cursor: pointer; font: inherit; }
-.campaign-report nav { display: flex; flex-wrap: wrap; gap: 8px 24px; padding: 12px 0; border-block: 1px solid #1f2937; margin-bottom: 28px; }
+.campaign-report nav { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 8px 12px; border-block: 1px solid #1f2937; margin-bottom: 28px; position: sticky; top: 0; z-index: 5; background: #0a0e17; }
 .campaign-report section { margin: 0 0 32px; scroll-margin-top: 16px; }
 .campaign-report-note, .campaign-report-absent { color: #94a3b8; font-size: 12px; }
 .campaign-report-absent { border-left: 2px solid #1f2937; padding: 12px 16px; }
 .campaign-report :is(a, button, summary):focus-visible { outline: 2px solid #f472b6; outline-offset: 4px; }
+.campaign-report .report-hero { background: var(--report-panel); border: 1px solid var(--report-border); border-top: 3px solid var(--report-accent); border-radius: 10px; padding: 24px; color: var(--report-text); }
+.report-verdict { display: inline-block; border-radius: 4px; padding: 3px 9px; font-weight: 700; font-size: 11px; }
+.report-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 20px 0; }
+.report-kpis div { background: #0d1117; border: 1px solid var(--report-border); border-radius: 6px; padding: 12px; }
+.report-kpis span, .report-kpis strong { display: block; }
+.report-kpis span { color: var(--report-muted); font-size: 10px; }
+.report-kpis strong { font: 600 15px 'JetBrains Mono', monospace; margin-top: 6px; }
+.campaign-report table { border-collapse: collapse; width: 100%; font: 12px 'JetBrains Mono', monospace; }
+.campaign-report th, .campaign-report td { text-align: left; border-bottom: 1px solid var(--report-border); padding: 8px; }
+.campaign-report tr:nth-child(even) { background: rgba(30,41,59,.3); }
+.report-table-scroll { overflow-x: auto; }
+.report-bar { display: inline-block; height: 6px; border-radius: 3px; vertical-align: middle; }
+.report-metric-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+@media (max-width: 1099px) { .report-metric-grid { grid-template-columns: 1fr; } }
+.report-positive { color: #22c55e; } .report-negative { color: #ef4444; }
+.report-nowrap th, .report-nowrap td { white-space: nowrap; overflow-wrap: normal; }
+.report-equity-chart { display: flex; gap: 8px; align-items: stretch; height: 200px; }
+.report-equity-ticks { display: flex; flex-direction: column; justify-content: space-between; color: var(--report-muted); font: 11px 'JetBrains Mono', monospace; text-align: right; }
+.campaign-report .report-equity-chart svg { flex: 1; min-width: 0; height: 100%; margin: 0; }
+.campaign-report .report-drawdown svg { height: 70px; margin: 0; }
+.report-chart-labels { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; color: var(--report-muted); font: 11px 'JetBrains Mono', monospace; }
+.campaign-report svg { width: 100%; max-height: 300px; background: #0d1117; margin: 12px 0; }
+.campaign-report details { border: 1px solid var(--report-border); border-radius: 6px; padding: 10px; margin: 8px 0; }
+.campaign-report summary { cursor: pointer; }
 @media (max-width: 600px) { .campaign-report { padding: 20px 12px 36px; } .campaign-report h1 { font-size: 23px; } .campaign-report nav { gap: 4px 16px; } }

@@ -43,7 +43,7 @@ it('shows execution state, precise request identity and lazy stage details witho
   expect(screen.getByText(/REQUESTED_UNVERIFIED/)).toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'Ver evidencia de cand-1' }))
   await screen.findByRole('heading', { name: 'Evidencia de cand-1' })
-  await waitFor(() => expect(globalThis.fetch.mock.calls).toHaveLength(4))
+  await waitFor(() => expect(globalThis.fetch.mock.calls).toHaveLength(5))
   expect(globalThis.fetch.mock.calls.every(([, options]) => !options || options.method === 'GET')).toBe(true)
 })
 

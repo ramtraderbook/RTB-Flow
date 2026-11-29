@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import CampaignPagedIndex from './CampaignPagedIndex'
+import ResultsTable from './ResultsTable'
 import CampaignActionsPanel from './CampaignActionsPanel'
 import { reportUrl } from './reportUrl'
 import { fetchLibraryIndex, libraryYamlUrl, isApiError,
@@ -148,6 +149,13 @@ export default function CampaignWorkspace() {
     const requested = new URLSearchParams(window.location.search).get('view')
     return requested === 'results' || requested === 'library' ? requested : 'executions'
   })
+  const [layout, setLayout] = useState<'cards' | 'table'>(() => new URLSearchParams(window.location.search).get('layout') === 'table' ? 'table' : 'cards')
+  const changeLayout = (next: 'cards' | 'table') => {
+    setLayout(next)
+    const url = new URL(window.location.href)
+    if (next === 'table') url.searchParams.set('layout', 'table'); else url.searchParams.delete('layout')
+    window.history.replaceState(window.history.state, '', url)
+  }
   const [selected, setSelected] = useState<Identity | null>(null)
   const [actionsOpen, setActionsOpen] = useState(false)
   const [searchDirty, setSearchDirty] = useState(false)
@@ -172,7 +180,7 @@ export default function CampaignWorkspace() {
     </nav>
     <div className="campaign-view-intro"><p>{descriptions[view]}</p><span>Actualización periódica y manual</span></div>
     <div id="campaign-index" key={view}>
-      {view !== 'library' && <CampaignPagedIndex view={view} externalRevision={revision} onDirtyChange={setSearchDirty}>{rows => <Runs rows={rows} select={setSelected} />}</CampaignPagedIndex>}
+      {view !== 'library' && <CampaignPagedIndex view={view} externalRevision={revision} onDirtyChange={setSearchDirty} headingControl={view === 'results' ? <div className="campaign-layout-toggle" role="group" aria-label="Diseño de resultados"><button aria-pressed={layout === 'cards'} onClick={() => changeLayout('cards')}>Tarjetas</button><button aria-pressed={layout === 'table'} onClick={() => changeLayout('table')}>Tabla</button></div> : undefined}>{rows => view === 'results' && layout === 'table' ? <ResultsTable rows={rows as ResultIndex[]} /> : <Runs rows={rows} select={setSelected} />}</CampaignPagedIndex>}
       {view === 'library' && <Index fetcher={fetchLibraryIndex} title="Biblioteca" empty="No hay estrategias registradas.">{rows => <Library rows={rows} select={setSelected} />}</Index>}
     </div>
     <p className="campaign-disclaimer"><span aria-hidden="true">ⓘ </span>Índice de estado; no certifica evidencia ni rentabilidad. Abrí el detalle para ver cada etapa y sus motivos.</p>
