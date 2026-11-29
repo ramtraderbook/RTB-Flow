@@ -121,9 +121,11 @@ export default function CandidateList({
                   <span style={styles.id}>{candidate.candidate_id}</span>
                   <span style={styles.badge(chrome.bg, chrome.fg)}>{candidate.state}</span>
                 </div>
-                <span style={styles.meta}>
-                  <GuardedYamlPath path={candidate.yaml_path} />
-                </span>
+                {candidate.yaml_path !== null && (
+                  <span style={styles.meta}>
+                    <GuardedYamlPath path={candidate.yaml_path} />
+                  </span>
+                )}
                 <span style={styles.meta}>
                   Creado {formatTimestamp(candidate.created_at_ms)} · Actualizado{' '}
                   {formatTimestamp(candidate.updated_at_ms)}

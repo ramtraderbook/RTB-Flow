@@ -99,6 +99,28 @@ def test_run_report_rejects_untrusted_digest_projection(setup):
     assert '/private' not in r.text
 
 
+def test_candidate_list_hides_untrusted_yaml_digest(setup):
+    client, db, _ = setup
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_candidates SET yaml_sha256='/private/secret' WHERE candidate_id='cand1'")
+    r = client.get('/api/campaigns/camp1/candidates')
+    assert r.status_code == 200
+    assert r.json()[0]['yaml_sha256'] is None
+    assert '/private' not in r.text
+
+
+def test_run_report_does_not_approve_changed_parameters(setup):
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    client, db, _ = setup
+    approved = json.dumps({'threshold': 1})
+    with sqlite3.connect(db) as con:
+        con.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1 WHERE candidate_id=?',
+                    (json.dumps({'threshold': 2}), compute_params_sha256(approved), 'cand1'))
+    r = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert r.status_code == 200
+    assert r.json()['inferred_parameters_approved'] is False
+
+
 def test_cribado_conflict_exposes_only_trusted_gate_id(setup, monkeypatch):
     from backend_nautilus.api import campaign_routes
     from backend_nautilus.campaign.errors import ReportIntegrityError

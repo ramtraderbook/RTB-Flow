@@ -16,7 +16,7 @@ from backend_nautilus.campaign.reporting import (
 METRICS = frozenset('initial_capital final_capital total_pnl total_pnl_pct total_pnl_haircut total_pnl_pct_haircut total_trades winners losers win_rate win_rate_haircut gross_profit gross_loss profit_factor profit_factor_haircut avg_win avg_loss avg_trade expectancy avg_rr max_consecutive_wins max_consecutive_losses max_drawdown_pct max_drawdown_abs max_drawdown_pct_mtm max_drawdown_abs_mtm sharpe_ratio sortino_ratio sharpe_ratio_haircut sortino_ratio_haircut sqn calmar_ratio total_fees total_funding max_stagnation_days avg_duration_seconds avg_winner_duration_seconds avg_loser_duration_seconds median_duration_seconds liquidation_halts days_requested days_covered'.split())
 WFO_METRICS = frozenset('total_pnl total_pnl_pct total_trades win_rate sharpe_ratio profit_factor calmar_ratio max_drawdown_pct total_pnl_raw total_pnl_pct_raw haircut_roundtrip_bps'.split())
 EXECUTION = ('execution_mode', 'exit_model', 'fill_model', 'capital', 'leverage', 'slippage_pct', 'fees_pct', 'maker_fees_pct', 'funding_modeled')
-EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion', 'nautilus_position_closed', 'other'))
+EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'end_of_data_force_close', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion', 'nautilus_position_closed', 'other'))
 MARKET_MODES = frozenset(('TRENDING_BULLISH', 'TRENDING_BEARISH', 'RANGE', 'TRANSITION', 'other'))
 EXIT_MODELS = frozenset(('native_bracket', 'bar_close_heuristic', 'other'))
 FILL_MODELS = frozenset(('nautilus_fill_model', 'default_certain_fill', 'trade_simulator', 'other'))
@@ -145,7 +145,9 @@ def _epoch_ms(value):
 def _within_window(value, lower, boundary, *, terminal):
     t = _epoch_ms(value)
     if t is None:
-        return True
+        # Only an absent timestamp is tolerated; a present value that does not
+        # parse (invalid calendar date, out of range, wrong type) fails closed.
+        return value is None
     if lower <= t < boundary:
         return True
     if not terminal or t != boundary:
@@ -157,6 +159,24 @@ def _within_window(value, lower, boundary, *, terminal):
     return bool(match) and not any(c != '0' for c in (match.group(1) or ''))
 
 
+def _other_snapshot_root(ref):
+    """Old bindings do not identify a non-default root; do not read there."""
+    from backend_nautilus.api import campaign_actions
+    configured = campaign_actions._RESULTS_ROOT.resolve()
+    snapshots = configured / '.campaign_snapshots'
+    if snapshots.resolve() != snapshots:
+        raise ReportIntegrityError('invalid companion reference')
+    if not isinstance(ref, Mapping):
+        return False
+    path, digest = ref.get('path'), ref.get('sha256')
+    if not isinstance(path, str) or not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
+        return False
+    if '\x00' in path:
+        raise ReportIntegrityError('invalid companion reference')
+    candidate = Path(path)
+    return candidate.name == digest + '.json' and candidate.parent.name == '.campaign_snapshots' and candidate.parent.resolve() != snapshots
+
+
 def _verified_companion(ref, candidate_id, gate, name):
     if not isinstance(ref, Mapping):
         raise ReportIntegrityError('invalid companion reference')
@@ -166,8 +186,8 @@ def _verified_companion(ref, candidate_id, gate, name):
     try:
         from backend_nautilus.api import campaign_actions
         configured = campaign_actions._RESULTS_ROOT.resolve()
-        root = (configured / '.campaign_snapshots').resolve()
-        if root.parent != configured:
+        root = configured / '.campaign_snapshots'
+        if root.resolve() != root:
             raise ReportIntegrityError('invalid companion reference')
         resolved = Path(path).resolve()
         if resolved.parent != root or resolved.name != digest + '.json':
@@ -178,15 +198,58 @@ def _verified_companion(ref, candidate_id, gate, name):
                                  row={'artifact_path': str(resolved), 'artifact_sha256': digest})
 
 
-def _companion(row, details, name, candidate_id):
+def _companion_binding(row, details, refs, candidate_id):
+    binding = details.get('companion_binding')
+    if 'companion_binding' not in details:
+        return False  # Historical rows prove only the recorded content digest.
+    if not isinstance(binding, Mapping) or binding != {
+        'candidate_id': candidate_id, 'gate_id': row['gate_id'],
+        'metrics_sha256': row['artifact_sha256'],
+        'digests': {name: ref.get('sha256') for name, ref in refs.items() if isinstance(ref, Mapping)},
+    } or any(not isinstance(ref, Mapping) for ref in refs.values()):
+        raise ReportIntegrityError('companion binding disagrees with gate evidence')
+    return True
+
+
+def _check_sealed(payload, name, raw):
+    """Enforce provenance sealed by the producer inside the hash-verified metrics.
+
+    New Replay runs stamp `companion_sha256` in metrics.json with the digest of
+    the exact trades/equity bytes they wrote. When present, a companion must
+    match it; legacy runs without the field keep the consistency checks only.
+    """
+    if 'companion_sha256' not in payload:
+        return False
+    sealed = payload.get('companion_sha256')
+    if not isinstance(sealed, Mapping) or not isinstance(sealed.get(name), str):
+        raise ReportIntegrityError('invalid sealed companion digests')
+    if hashlib.sha256(raw).hexdigest() != sealed[name]:
+        raise ReportIntegrityError('companion does not match the sealed replay digest')
+    return True
+
+
+def _check_sealed_ref(payload, name, ref):
+    """Compare the declared companion digest with the sealed one before any skip."""
+    if 'companion_sha256' not in payload:
+        return
+    sealed = payload.get('companion_sha256')
+    if not isinstance(sealed, Mapping) or not isinstance(sealed.get(name), str) or not isinstance(ref, Mapping) or ref.get('sha256') != sealed[name]:
+        raise ReportIntegrityError('companion does not match the sealed replay digest')
+
+
+def _companion(row, details, name, candidate_id, payload=None):
     refs = details.get('companion_artifacts')
     if 'companion_artifacts' in details:
         if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
             raise ReportIntegrityError('invalid companion references')
-        if name not in refs:
+        bound = _companion_binding(row, details, refs, candidate_id)
+        if name in refs:
+            _check_sealed_ref(payload or {}, name, refs[name])
+        if name not in refs or _other_snapshot_root(refs[name]):
             return 'unavailable', []
         raw = _verified_companion(refs[name], candidate_id, 'replay', name)
-        status = 'snapshot_verified'
+        sealed = _check_sealed(payload or {}, name, raw)
+        status = 'snapshot_verified' if bound or sealed else 'digest_verified'
     else:
         source = details.get('source_results_dir')
         if not isinstance(source, str) or not source:
@@ -207,6 +270,7 @@ def _companion(row, details, name, candidate_id):
             raw = companion_path.read_bytes()
         except (OSError, ValueError, RuntimeError):
             return 'unavailable', []
+        _check_sealed(payload or {}, name, raw)
         status = 'source_bound'
     try:
         result = json.loads(raw)
@@ -215,6 +279,68 @@ def _companion(row, details, name, candidate_id):
     except (ValueError, UnicodeError) as exc:
         raise ReportIntegrityError('invalid companion artifact') from exc
     return status, result
+
+
+def _check_companion_consistency(name, values, metrics):
+    """Reject inconsistent evidence as an integrity error (HTTP 409).
+
+    This is a consistency check, not proof of provenance: different replays
+    can have identical aggregate metrics. Compare with the independently hashed
+    metrics artifact, allowing small rounding differences in monetary values.
+    """
+    def close(a, b):
+        return math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+
+    if name == 'trades':
+        count = metrics.get('total_trades')
+        if _number(count) and count != len(values):
+            raise ReportIntegrityError('companion disagrees with replay metrics')
+        pnl = metrics.get('total_pnl')
+        fields = ('total_pnl', 'winners', 'losers', 'gross_profit', 'gross_loss')
+        if any(_number(metrics.get(field)) for field in fields):
+            amounts = [v.get('pnl_net') if isinstance(v, Mapping) else None for v in values]
+            if not all(_number(v) for v in amounts):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            try:
+                total = math.fsum(amounts)
+            except (OverflowError, ValueError):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            if not math.isfinite(total) or (_number(pnl) and not close(total, pnl)):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            winners = [v for v in amounts if v > 0]
+            losers = [v for v in amounts if v <= 0]
+            try:
+                derived = {'winners': len(winners), 'losers': len(losers),
+                           'gross_profit': math.fsum(winners), 'gross_loss': abs(math.fsum(losers))}
+            except (OverflowError, ValueError):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            if any(_number(metrics.get(k)) and not close(metrics[k], v) for k, v in derived.items()):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+    else:
+        checks = [(metrics.get('initial_capital'), 0), (metrics.get('final_capital'), -1)]
+        if not values and metrics.get('total_trades') == 0 and metrics.get('total_pnl') == 0 and all(_number(v) for v, _ in checks) and close(checks[0][0], checks[1][0]):
+            return
+        if any(_number(expected) for expected, _ in checks):
+            if not values or any(not isinstance(v, Mapping) or _epoch_ms(v.get('timestamp')) is None or not _number(v.get('equity')) for v in values):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            ordered = sorted(values, key=lambda v: _epoch_ms(v['timestamp']))
+            if any(_number(expected) and not close(ordered[index]['equity'], expected) for expected, index in checks):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+        if values and any(_number(metrics.get(k)) for k in ('max_drawdown_abs', 'max_drawdown_pct')):
+            if any(not isinstance(v, Mapping) or _epoch_ms(v.get('timestamp')) is None or not _number(v.get('equity')) for v in values):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            ordered = sorted(values, key=lambda v: _epoch_ms(v['timestamp']))
+            peak = ordered[0]['equity']
+            worst_pct, worst_abs = 0.0, 0.0
+            for point in ordered:
+                peak = max(peak, point['equity'])
+                gap = peak - point['equity']
+                pct = gap / peak * 100 if peak > 0 else 0.0
+                if pct > worst_pct:
+                    worst_pct, worst_abs = pct, gap
+            for key, actual in (('max_drawdown_pct', worst_pct), ('max_drawdown_abs', worst_abs)):
+                if _number(metrics.get(key)) and not close(metrics[key], actual):
+                    raise ReportIntegrityError('companion disagrees with replay metrics')
 
 
 def _points(values):
@@ -282,8 +408,12 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     result['execution']['exit_model'] = _closed(payload.get('exit_model'), EXIT_MODELS)
     result['execution']['fill_model'] = _fill_model(payload.get('fill_model'))
     result['breakdowns'] = _breakdowns(payload)
-    equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'])
-    trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'])
+    equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'], payload)
+    trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'], payload)
+    if equity_status != 'unavailable':
+        _check_companion_consistency('equity', equity, payload)
+    if trade_status != 'unavailable':
+        _check_companion_consistency('trades', trades, payload)
     lower = _epoch_ms(window_from + 'T00:00:00Z')
     upper = _epoch_ms(window_to + 'T23:59:59.999Z')
     points = _points(equity)
@@ -328,8 +458,20 @@ def build_performance(store, *, campaign_id, candidate_id):
                 # (a persisted key could carry reserved-window text).
                 if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
                     raise ReportIntegrityError('invalid companion references')
+                _companion_binding(row, details, refs, candidate_id)
                 for name, ref in refs.items():
-                    _verified_companion(ref, candidate_id, gate, name)
+                    _check_sealed_ref(payload, name, ref)
+                    if _other_snapshot_root(ref):
+                        continue
+                    raw = _verified_companion(ref, candidate_id, gate, name)
+                    _check_sealed(payload, name, raw)
+                    try:
+                        values = json.loads(raw)
+                        if not isinstance(values, list):
+                            raise ValueError('expected list')
+                    except (ValueError, UnicodeError) as exc:
+                        raise ReportIntegrityError('invalid companion artifact') from exc
+                    _check_companion_consistency(name, values, payload)
             revealed, consumed = store.get_oos_status(campaign_id)
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'status': _oos_status_literal(revealed, consumed), 'metrics': _metrics(payload)}
         else:
@@ -353,6 +495,8 @@ def build_performance(store, *, campaign_id, candidate_id):
                     raise ReportIntegrityError('invalid WFO fold')
                 fid, decay = fold.get('fold_id'), fold.get('decay_pct')
                 folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index, 'decay_pct': decay if _number(decay) else None, 'is_metrics': {k: v for k, v in (fold.get('is_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('is_metrics'), Mapping) else {}, 'oos_metrics': {k: v for k, v in (fold.get('oos_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('oos_metrics'), Mapping) else {}})
+                if isinstance(fold.get('decay_scoreable'), bool):
+                    folds[-1]['decay_scoreable'] = fold['decay_scoreable']
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'summary': summary, 'folds': folds}
         _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=gate, details=panel)
         result[gate] = panel

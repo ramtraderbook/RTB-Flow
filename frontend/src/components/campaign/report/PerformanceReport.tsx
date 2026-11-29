@@ -30,7 +30,7 @@ const shortDate = (n: unknown) => {
 }
 const exits: Record<string, string> = { max_hold_time: 'Tiempo máximo', stop_loss: 'Stop loss', take_profit_1: 'TP1', take_profit_2: 'TP2', trailing_stop: 'Trailing stop' }
 const exitLabel = (value: unknown) => typeof value === 'string' ? exits[value] ?? safe(value) : 'No disponible'
-const statuses = { snapshot_verified: 'verificado por snapshot', source_bound: 'vinculado al directorio fuente, sin snapshot', unavailable: 'No disponible' }
+const statuses = { snapshot_verified: 'verificado por snapshot', digest_verified: 'hash verificado, sin vínculo al Replay', source_bound: 'vinculado al directorio fuente, sin snapshot', unavailable: 'No disponible' }
 const labels: Record<string, string> = {
   total_pnl: 'PnL neto (USD)', total_pnl_haircut: 'PnL con haircut (USD)', total_pnl_pct: 'PnL neto (%)', profit_factor: 'Factor de beneficio', profit_factor_haircut: 'Factor de beneficio con haircut', win_rate: 'Aciertos (%)', expectancy: 'Expectativa (USD)', gross_profit: 'Beneficio bruto (USD)', gross_loss: 'Pérdida bruta (USD)',
   max_drawdown_pct: 'Drawdown máx. (%)', max_drawdown_abs: 'Drawdown máx. (USD)', max_drawdown_pct_mtm: 'Drawdown mark-to-market (%)', sharpe_ratio: 'Sharpe', sortino_ratio: 'Sortino', sqn: 'SQN', calmar_ratio: 'Calmar', total_fees: 'Comisiones (USD)', total_funding: 'Funding (USD)', max_stagnation_days: 'Estancamiento máximo',

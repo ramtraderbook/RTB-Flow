@@ -1379,17 +1379,6 @@ def _save_outputs(
     # caveat that let a cached/mismatched cell silently no-op the slippage stress.
     metrics["slippage_pct"] = slippage_pct
     metrics["fees_pct"] = fees_pct
-    with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
-        # B4 (intentional): metrics.json may contain the literal `Infinity` token
-        # (invalid strict JSON) for profit_factor/sortino_ratio when a strategy has
-        # zero losses/zero downside — that is the BEST case, not missing data. This
-        # file's only consumers are Python (WFO/loader via json.load, which accepts
-        # Infinity, and the optimizer.py degenerate-fitness guard, which handles it
-        # explicitly). Do NOT sanitize inf->null here — that re-introduces the WFO
-        # float(None) crash on best-case folds. The API->UI path is a SEPARATE concern
-        # (Pydantic would null inf and the UI would mis-color it) and is sanitized to a
-        # finite sentinel at the HTTP boundary (generator_routes.py, FIX B1), never here.
-        json.dump(metrics, f, indent=2, default=str)
 
     # equity.json
     # F8: seed a t=0 baseline point (equity == initial capital) so the exported
@@ -1414,6 +1403,26 @@ def _save_outputs(
         equity_out = [baseline, *equity_out]
     with open(os.path.join(out_dir, "equity.json"), "w", encoding="utf-8") as f:
         json.dump(equity_out, f, indent=2, default=str)
+
+    # Companion provenance: trades.json and equity.json are written BEFORE
+    # metrics.json so metrics.json can carry the SHA-256 of their exact on-disk
+    # bytes. Campaign gates hash-verify metrics.json, so the report can prove
+    # which replay produced a companion instead of relying on aggregate
+    # consistency. Metadata only: no PnL, fill or ordering logic reads it.
+    metrics["companion_sha256"] = {
+        name: _sha256_file(Path(out_dir) / f"{name}.json") for name in ("trades", "equity")
+    }
+    with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
+        # B4 (intentional): metrics.json may contain the literal `Infinity` token
+        # (invalid strict JSON) for profit_factor/sortino_ratio when a strategy has
+        # zero losses/zero downside — that is the BEST case, not missing data. This
+        # file's only consumers are Python (WFO/loader via json.load, which accepts
+        # Infinity, and the optimizer.py degenerate-fitness guard, which handles it
+        # explicitly). Do NOT sanitize inf->null here — that re-introduces the WFO
+        # float(None) crash on best-case folds. The API->UI path is a SEPARATE concern
+        # (Pydantic would null inf and the UI would mis-color it) and is sanitized to a
+        # finite sentinel at the HTTP boundary (generator_routes.py, FIX B1), never here.
+        json.dump(metrics, f, indent=2, default=str)
 
     # report.txt
     report = _build_report_text(

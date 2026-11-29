@@ -283,7 +283,7 @@ def _row_to_candidate_dict(row: Any) -> dict[str, Any]:
         "campaign_id": row["campaign_id"],
         "state": row["state"],
         "yaml_path": None,
-        "yaml_sha256": row["yaml_sha256"],
+        "yaml_sha256": row["yaml_sha256"] if isinstance(row["yaml_sha256"], str) and re.fullmatch(r'[0-9a-f]{64}', row["yaml_sha256"]) else None,
         "owner_approval_ts_ms": row["owner_approval_ts_ms"],
         "created_at_ms": row["created_at_ms"],
         "updated_at_ms": row["updated_at_ms"],
@@ -298,13 +298,23 @@ def _public_transition_reason(reason):
     return "Motivo registrado no público"
 
 
+def _public_actor(actor: Any) -> bool:
+    """Human actors match the validated pattern; machine actors are `gate:<known gate>`."""
+    from backend_nautilus.campaign.contracts import GATE_TARGETS
+    if not isinstance(actor, str):
+        return False
+    if actor.startswith("gate:"):
+        return actor[5:] in GATE_TARGETS
+    return re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', actor) is not None
+
+
 def _row_to_transition_dict(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
         "from_state": row["from_state"],
         "to_state": row["to_state"],
         "ts_ms": row["ts_ms"],
-        "actor": row["actor"] if row["actor"] in {"driver", "web-operator", "system", "owner", "codex-revised-approval"} or row["actor"] in {f'gate:{gate}' for gate in reporting._STAGE_ORDER} else None,
+        "actor": row["actor"] if _public_actor(row["actor"]) else None,
         "reason": _public_transition_reason(row["reason"]),
         "gate_result_id": row["gate_result_id"],
     }

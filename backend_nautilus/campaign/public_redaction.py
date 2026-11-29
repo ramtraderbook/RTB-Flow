@@ -1,4 +1,5 @@
 """Final, fail-closed redaction of reserved OOS dates in public payloads."""
+import math
 import re
 
 
@@ -23,6 +24,8 @@ def redact_reserved(payload, oos_from, oos_to):
             return result
         if isinstance(value, (list, tuple)):
             return [walk(item) for item in value]
+        if type(value) is float and not math.isfinite(value):
+            return None
         if value is None or type(value) in (bool, int, float):
             return value
         raise ValueError("unsupported public value")

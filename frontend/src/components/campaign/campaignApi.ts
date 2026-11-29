@@ -62,7 +62,7 @@ export interface Candidate {
   candidate_id: string
   campaign_id: string
   state: string
-  yaml_path: string
+  yaml_path: string | null
   yaml_sha256: string | null
   owner_approval_ts_ms: number | null
   created_at_ms: number
@@ -201,7 +201,8 @@ export const libraryYamlUrl = (strategyId: string, hash: string) =>
 
 // ── Endpoints ────────────────────────────────────────────────────────────
 
-export interface CampaignJob { job_id: string; campaign_id: string; candidate_id: string; status: string; exit_code: number | null; result: unknown; started_at: string | null; ended_at: string | null }
+export interface CampaignJobResult { status?: string; config_id?: string; next_action?: 'rerun_with_config' | 'ingest_evidence' | 'review_evidence'; kind?: string; state?: string; verdict?: string; steps?: number; count?: number; downstream_calls?: number }
+export interface CampaignJob { job_id: string; campaign_id: string; candidate_id: string; status: string; exit_code: number | null; result: CampaignJobResult | null; started_at: string | null; ended_at: string | null }
 export interface StageRun { run_id: string; candidate_id: string; stage: string; status: string; attempt: number; heartbeat_at_ms: number | null; deadline_at_ms: number | null }
 export interface FunnelData { funnel: { status: string; shortlist_k: number; winner_candidate_id: string | null } | null; members: { position: number; candidate_id: string; activity_trades: number | null }[]; attempts: { position: number; candidate_id: string; verdict: string }[]; discards: unknown[] }
 export interface Preflight { ok: boolean; items: { id: string; severity: string; status: string; detail: string }[] }
@@ -230,7 +231,7 @@ export const createCampaign = (body: { config_id: string; campaign_id: string; c
 export const addVariant = (id: string, body: { config_id: string; candidate_id: string }, token: string) => postJson<unknown>(`${campaignPath(id)}/variants`, body, token)
 export const approveParameters = (id: string, candidate: string, body: { config_id: string; params: Record<string, unknown>; expected_yaml_sha256: string }, token: string) => postJson<unknown>(`${candidatePath(id, candidate)}/approve-parameters`, body, token)
 export const campaignPreflight = (id: string, candidate: string, body: { stage?: string }, token: string) => postJson<Preflight>(`${candidatePath(id, candidate)}/preflight`, body, token)
-export interface EvidenceRecord { evidence_id: string; kind: 'paper' | 'testnet'; session_id: string; ingested_at_ms: number; snapshot_sha256: string; superseded_by?: string | null }
+export interface EvidenceRecord { evidence_id: string | null; kind: 'paper' | 'testnet' | null; session_id: string | null; ingested_at_ms: number | null; snapshot_sha256: string | null; superseded_by?: string | null }
 export const ingestEvidence = (id: string, candidate: string, body: { kind: 'paper' | 'testnet'; session_dir: string; replay_dir?: string; supersede?: string; supersede_reason?: string }, token: string) => postJson<EvidenceRecord>(`${candidatePath(id, candidate)}/evidence`, body, token, true)
 export const listEvidence = (id: string, candidate: string) => getJson<EvidenceRecord[]>(`${candidatePath(id, candidate)}/evidence`)
 export const runCampaign = (id: string, candidate: string, body: { max_steps: number; run_timeout_s: number; cleanup_timeout_s: number; staging_root: string; examples: string; smoke_from: string; smoke_to: string; actor: string; latency_results_root?: string; scenarios_results_root?: string; wfo_max_fold_profit_share?: number; dsr_min?: number; sensitivity_n_trials?: number; testnet_min_sessions?: number; testnet_max_age_days?: number; allow_real_approval_evidence?: boolean }, token: string) => postJson<{ job_id: string }>(`${candidatePath(id, candidate)}/run`, body, token)
@@ -261,7 +262,7 @@ export function fetchTransitions(campaignId: string, candidateId: string): Promi
 export type Metrics = Record<string, number>
 export interface CandidatePerformance {
   campaign_id: string; candidate_id: string
-  replay: null | { gate_result_id: number; verdict: string; window: { from: string; to: string }; execution: Record<string, string | number | boolean | { prob_fill_on_limit?: number; prob_slippage?: number; seed?: number } | null>; metrics: Metrics; breakdowns: Record<string, Record<string, unknown>>; equity: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; points: { t: number; equity: number }[]; initial_capital: number | null }; trades: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; total: number; rows: { entry_time_ms: number | null; exit_time_ms: number | null; side: string | null; entry_price: number | null; exit_price: number | null; quantity: number | null; pnl_net: number | null; pnl_pct: number | null; exit_reason: string | null; duration_s: number | null; market_mode: string | null }[] } }
+  replay: null | { gate_result_id: number; verdict: string; window: { from: string; to: string }; execution: Record<string, string | number | boolean | { prob_fill_on_limit?: number; prob_slippage?: number; seed?: number } | null>; metrics: Metrics; breakdowns: Record<string, Record<string, unknown>>; equity: { status: 'snapshot_verified' | 'digest_verified' | 'source_bound' | 'unavailable'; points: { t: number; equity: number }[]; initial_capital: number | null }; trades: { status: 'snapshot_verified' | 'digest_verified' | 'source_bound' | 'unavailable'; total: number; rows: { entry_time_ms: number | null; exit_time_ms: number | null; side: string | null; entry_price: number | null; exit_price: number | null; quantity: number | null; pnl_net: number | null; pnl_pct: number | null; exit_reason: string | null; duration_s: number | null; market_mode: string | null }[] } }
   oos: null | { gate_result_id: number; verdict: string; status: string; metrics: Metrics }
   wfo: null | { gate_result_id: number; verdict: string; summary: Record<string, number | string>; folds: { fold_id: string | number; decay_pct: number | null; decay_scoreable?: boolean; is_metrics: Metrics; oos_metrics: Metrics }[] }
 }
