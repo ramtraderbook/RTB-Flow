@@ -116,7 +116,19 @@ def test_multistep_web_argv_passes_cli_timestamp_guard(tmp_path):
     assert 'database' in (result.stdout + result.stderr).lower()
 
 
-def test_job_result_public_projection(monkeypatch):
+def _job_read_db(tmp_path, monkeypatch):
+    """Job reads redact the campaign's reserved window, so they need its row."""
+    import sqlite3
+    from backend_nautilus.api import campaign_routes
+    db = tmp_path / 'jobs-campaign.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE campaigns (campaign_id TEXT, oos_from TEXT, oos_to TEXT)')
+        conn.execute("INSERT INTO campaigns VALUES ('c', '2026-05-01', '2026-05-31')")
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
+
+
+def test_job_result_public_projection(tmp_path, monkeypatch):
+    _job_read_db(tmp_path, monkeypatch)
     from fastapi import FastAPI
     from backend_nautilus.api import campaign_actions as actions
 
@@ -137,6 +149,7 @@ def test_job_result_public_projection(monkeypatch):
 
 
 def test_web_job_lifecycle(tmp_path, monkeypatch):
+    _job_read_db(tmp_path, monkeypatch)
     import json
     import threading
     import time
