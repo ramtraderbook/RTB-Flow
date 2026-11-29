@@ -37,8 +37,8 @@ C4 — Frontend: Resultados gets a `Tarjetas | Tabla` toggle (aria-pressed butto
 ## Tasks
 
 - T1 — (S4; C1, C2, C3) Backend: companion snapshots in driver, `performance.py` + route, results-page summary, tests. Route: worker (backend). Risk: item 3 (shared gate details / governance report). Commit: 38543cd4 (slice 1, backend, ~462 lines). Evidence: campaign suite 1516 passed/3 skipped; live QA vs DB copy: /performance 200 (source_bound equity 192 pts, 185 trades), /results/page summaries for 7 candidates.
-- T2 — (S1, S2; C3, C4) Frontend Cards/Table toggle in Resultados. Route: worker (frontend). Commit: —
-- T3 — (S3, S4, S5; C2, C4) Frontend rich report page. Route: worker (frontend, same as T2). Commit: —
+- T2 — (S1, S2; C3, C4) Frontend Cards/Table toggle in Resultados. Route: worker (frontend). Commit: 7445e393 (slice 2, frontend, ~484 lines). Evidence: vitest 26 files/219 tests; live visual QA on 5193 vs DB copy.
+- T3 — (S3, S4, S5; C2, C4) Frontend rich report page. Route: worker (frontend, same as T2). Commit: 7445e393 (shared with T2).
 - T4 — Docs + verification (vitest, nautilus campaign tests, visual check on live Lab). Route: parent + gentle-ai-verify for T1 risk. Commit: —
 
 ## Log
@@ -47,4 +47,5 @@ C4 — Frontend: Resultados gets a `Tarjetas | Tabla` toggle (aria-pressed butto
 - L2 — Answers: scope "Completo, con curva de equity"; table "Toggle Tarjetas/Tabla en Resultados".
 - L3 — Findings: Resultados tab = cards without metrics; report page renders raw key/value stage details. Replay snapshot (`results/.campaign_snapshots/<sha>.json`) holds rich summary metrics (PnL/haircut, PF, WR, DD, Sharpe/Sortino/SQN, by_exit_reason, by_market_mode) but no trade list or equity series. WFO job JSON holds per-fold IS/OOS metrics.
 - L4 — Explorer evidence: replay/oos snapshot only `metrics.json` (driver.py:1055-1059 via `_snapshot_artifact` 1007-1025); Nautilus CLI writes sibling `trades.json` + `equity.json` (run_backtest_nautilus.py:1288-1416) already present at snapshot time; report integrity via `_verify_artifact_hash` (reporting.py:641-660); results page in paged_views.page_index. None of these files is in the Cribado code_hash surface. Decision: contract C1-C4 above.
+- L6 — gentle-ai-verify on 38543cd4: C1 met, S4 persistence met, C2/C3 UNMET. Blockers: (1) lexical replay date check leaks reserved date via window.from / summary.window_from; (2) WFO free-form fold_id leaks a date; (3) WFO folds:null → 500 not 409; (4) declared OOS companions not hash-verified; (5) legacy source_results_dir not confined to results root. Fix routed to backend worker with verifier's regression tests verbatim.
 - L5 — User (verbatim): "ok, ten en cuenta que cuiiando amerite debes lanzar dia del juicio!! para auditar los trabajas, aparte de agente verify de odd claro". Plan: T4 runs gentle-ai-verify (Risk item 3, driver/governance) AND a Judgment Day blind dual review over the full branch diff (backend integrity/OOS leak + frontend) before closing.

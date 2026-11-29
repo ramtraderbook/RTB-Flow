@@ -85,8 +85,9 @@ def test_trades_and_equity_are_time_ordered_before_capping(setup):
     assert [p['equity'] for p in replay['equity']['points']] == [0, 1, 2]
 
 
-def test_legacy_source_bound_and_unavailable(setup):
+def test_legacy_source_bound_and_unavailable(setup, monkeypatch):
     client, db, tmp = setup
+    monkeypatch.setattr('backend_nautilus.api.campaign_actions._RESULTS_ROOT', tmp)
     ref = metrics(tmp)
     artifact(tmp / 'equity.json', [{'timestamp': 1700000000000, 'equity': 10}])
     gate(db, 'replay', ref, {'source_results_dir': str(tmp)})
@@ -175,3 +176,100 @@ def test_driver_snapshot_error_is_fail_soft(tmp_path, monkeypatch):
     result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(replay_results_dir=str(directory))))
     assert result.verdict.value == 'PASS' and result.details['companion_artifacts'] == {}
     store.close()
+
+
+def test_replay_window_rejects_non_date_on_both_surfaces(setup):  # C2/C3
+    client, db, tmp = setup
+    ref = artifact(tmp / 'metrics.json', {
+        'strategy_yaml_sha256': 'a' * 64,
+        'date_from': '2026-01-01 (2026-05-01)',
+        'date_to': '2026-04-30',
+    })
+    gate(db, 'replay', ref)
+    assert response(client).status_code == 409
+    r = client.get('/api/campaigns/results/page')
+    assert r.status_code == 200
+    row = next(i for i in r.json()['items'] if i['kind'] == 'candidate_result')
+    assert (row['summary'], row['summary_error']) == (None, 'integrity')
+    assert '2026-05-01' not in r.text
+
+
+@pytest.mark.parametrize('folds', [None, [{'fold_id': '2026-05-01'}]])
+def test_wfo_malformed_fold_fields_are_not_exposed(setup, folds):  # C2
+    client, db, tmp = setup
+    gate(db, 'wfo', artifact(tmp / 'wfo.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS', 'folds': folds,
+    }))
+    r = response(client)
+    if folds is None:
+        assert r.status_code == 409
+    else:
+        assert r.status_code in (200, 409)
+        assert '2026-05-01' not in r.text
+
+
+def test_tampered_oos_companion_refuses_performance(setup):  # C2
+    client, db, tmp = setup
+    companion = tmp / 'equity.json'
+    gate(db, 'oos', artifact(tmp / 'oos.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'total_pnl': -9,
+    }), {'companion_artifacts': {'equity': artifact(companion, [])}})
+    assert response(client).status_code == 200
+    companion.write_bytes(b'[1]')
+    assert response(client).status_code == 409
+
+
+@pytest.mark.parametrize('dates', [('2026-02-30', '2026-04-30'), ('2026-01-01', '2026-04-30X')])
+def test_invalid_replay_dates_refuse_both_surfaces(setup, dates):
+    client, db, tmp = setup
+    gate(db, 'replay', artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': dates[0], 'date_to': dates[1]}))
+    assert response(client).status_code == 409
+    row = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
+    assert row['summary'] is None and row['summary_error'] == 'integrity'
+
+
+@pytest.mark.parametrize('folds', [{}, 'bad', [None]])
+def test_wfo_invalid_fold_containers_refuse(setup, folds):
+    client, db, tmp = setup
+    gate(db, 'wfo', artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'folds': folds}))
+    assert response(client).status_code == 409
+
+
+def test_wfo_summary_strings_and_fold_ids_are_restricted(setup):
+    client, db, tmp = setup
+    gate(db, 'wfo', artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'verdict': '2026-05-01', 'fitness_metric': 'profit_2026-05-01', 'decay_metric': 'total_pnl_pct', 'dsr': '2026-05-01', 'folds': [{'fold_id': True}, {'fold_id': 17}, {'fold_id': 1.5}]}))
+    r = response(client)
+    assert r.status_code == 200 and '2026-05-01' not in r.text
+    wfo = r.json()['wfo']
+    assert wfo['summary'] == {'decay_metric': 'total_pnl_pct'}
+    assert [f['fold_id'] for f in wfo['folds']] == [0, 17, 2]
+
+
+def test_legacy_source_cannot_read_outside_results_root(setup, monkeypatch):  # C2
+    from pathlib import Path
+
+    client, db, tmp = setup
+    root, outside = tmp / 'approved', tmp / 'outside'
+    root.mkdir()
+    outside.mkdir()
+    ref = metrics(root)
+    (outside / 'metrics.json').write_bytes(Path(ref['path']).read_bytes())
+    artifact(outside / 'equity.json', [{'timestamp': 1767225600000, 'equity': 314}])
+    gate(db, 'replay', ref, {'source_results_dir': str(root / '..' / 'outside')})
+    monkeypatch.setattr('backend_nautilus.api.campaign_actions._RESULTS_ROOT', root)
+
+    reads = []
+    real_read = Path.read_bytes
+
+    def track(path):
+        if path.resolve().parent == outside:
+            reads.append(path.name)
+        return real_read(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', track)
+    r = response(client)
+    assert reads == []
+    assert r.status_code in (200, 409)
+    if r.status_code == 200:
+        assert r.json()['replay']['equity']['status'] == 'unavailable'
+        assert r.json()['replay']['equity']['points'] == []

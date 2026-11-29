@@ -74,6 +74,13 @@ def _epoch_ms(value):
         return None
 
 
+def _verified_companion(ref, candidate_id, gate, name):
+    if not isinstance(ref, Mapping):
+        raise ReportIntegrityError('invalid companion reference')
+    return _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate + ':' + name,
+                                 row={'artifact_path': ref.get('path'), 'artifact_sha256': ref.get('sha256')})
+
+
 def _companion(row, details, name, candidate_id):
     refs = details.get('companion_artifacts')
     if refs is not None:
@@ -81,20 +88,27 @@ def _companion(row, details, name, candidate_id):
             raise ReportIntegrityError('invalid companion references')
         if name not in refs:
             return 'unavailable', []
-        ref = refs[name]
-        if not isinstance(ref, Mapping):
-            raise ReportIntegrityError('invalid companion reference')
-        raw = _verify_artifact_hash(candidate_id=candidate_id, gate_id='replay:' + name, row={'artifact_path': ref.get('path'), 'artifact_sha256': ref.get('sha256')})
+        raw = _verified_companion(refs[name], candidate_id, 'replay', name)
         status = 'snapshot_verified'
     else:
         source = details.get('source_results_dir')
         if not isinstance(source, str) or not source:
             return 'unavailable', []
         try:
-            if hashlib.sha256((Path(source) / 'metrics.json').read_bytes()).hexdigest() != row['artifact_sha256']:
+            # Use the same configured root as the campaign action; resolve before reading.
+            from backend_nautilus.api import campaign_actions
+            root = campaign_actions._RESULTS_ROOT.resolve()
+            directory = Path(source).resolve()
+            if not directory.is_relative_to(root):
                 return 'unavailable', []
-            raw = (Path(source) / (name + '.json')).read_bytes()
-        except OSError:
+            metrics_path = (directory / 'metrics.json').resolve()
+            companion_path = (directory / (name + '.json')).resolve()
+            if not metrics_path.is_relative_to(root) or not companion_path.is_relative_to(root):
+                return 'unavailable', []
+            if hashlib.sha256(metrics_path.read_bytes()).hexdigest() != row['artifact_sha256']:
+                return 'unavailable', []
+            raw = companion_path.read_bytes()
+        except (OSError, ValueError, RuntimeError):
             return 'unavailable', []
         status = 'source_bound'
     try:
@@ -146,8 +160,17 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     details = _details(row, candidate['candidate_id'])
     start, end = store.get_in_sample_window(campaign_id)
     window_from, window_to = payload.get('date_from'), payload.get('date_to')
-    if not (isinstance(window_from, str) and isinstance(window_to, str) and start <= window_from <= window_to <= end):
-        raise ReportIntegrityError('replay window disagrees with campaign')
+    try:
+        # The action's date type provides parsing without importing a clock in campaign/.
+        from backend_nautilus.api.campaign_actions import date
+        dates = (window_from, window_to)
+        if any(not isinstance(v, str) or re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', v) is None for v in dates):
+            raise ValueError('invalid date syntax')
+        parsed_from, parsed_to = (date.fromisoformat(v) for v in dates)
+        if not (date.fromisoformat(start) <= parsed_from <= parsed_to <= date.fromisoformat(end)):
+            raise ValueError('outside IS window')
+    except (ValueError, TypeError) as exc:
+        raise ReportIntegrityError('replay window disagrees with campaign') from exc
     result = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'window': {'from': window_from, 'to': window_to}, 'metrics': _metrics(payload)}
     if not companions:
         return result
@@ -175,25 +198,38 @@ def build_performance(store, *, campaign_id, candidate_id):
         row = rows.get(gate)
         if row is None or row['verdict'] == 'ENGINE_ERROR':
             continue
-        _details(row, candidate_id)
+        details = _details(row, candidate_id)
         payload = _payload(row, candidate, gate)
         if gate == 'oos':
+            refs = details.get('companion_artifacts')
+            if refs is not None:
+                if not isinstance(refs, Mapping):
+                    raise ReportIntegrityError('invalid companion references')
+                for name, ref in refs.items():
+                    _verified_companion(ref, candidate_id, gate, name)
             revealed, consumed = store.get_oos_status(campaign_id)
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'status': _oos_status_literal(revealed, consumed), 'metrics': _metrics(payload)}
         else:
             summary = {}
             for key in ('wfo_verdict', 'oos_profitable_count', 'median_decay_pct', 'dsr', 'fitness_metric', 'decay_metric'):
                 value = payload.get('verdict' if key == 'wfo_verdict' else key)
-                if _number(value) or isinstance(value, str):
+                if key not in ('wfo_verdict', 'fitness_metric', 'decay_metric') and _number(value):
                     summary[key] = value
+                elif key == 'wfo_verdict' and value in ('PASS', 'FAIL', 'WARN', 'INCONCLUSIVE'):
+                    summary[key] = value
+                elif key in ('fitness_metric', 'decay_metric') and isinstance(value, str) and re.fullmatch(r'[a-z_]+', value):
+                    summary[key] = value
+            raw_folds = payload.get('folds', [])
+            if not isinstance(raw_folds, list):
+                raise ReportIntegrityError('invalid WFO folds')
             folds = []
-            for fold in payload.get('folds', []):
+            for index, fold in enumerate(raw_folds):
                 if not isinstance(fold, Mapping):
                     raise ReportIntegrityError('invalid WFO fold')
                 fid, decay = fold.get('fold_id'), fold.get('decay_pct')
                 def numeric_values(value):
                     return {k: v for k, v in value.items() if _number(v)} if isinstance(value, Mapping) else {}
-                folds.append({'fold_id': fid if isinstance(fid, str) or _number(fid) else None, 'decay_pct': decay if _number(decay) else None, 'is_metrics': numeric_values(fold.get('is_metrics')), 'oos_metrics': numeric_values(fold.get('oos_metrics'))})
+                folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index, 'decay_pct': decay if _number(decay) else None, 'is_metrics': numeric_values(fold.get('is_metrics')), 'oos_metrics': numeric_values(fold.get('oos_metrics'))})
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'summary': summary, 'folds': folds}
         _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=gate, details=panel)
         result[gate] = panel

@@ -30,6 +30,8 @@ Manage an existing database with `python scripts/run_campaign.py funnel open --d
 
 `GET /api/campaigns/{campaign_id}/candidates/{candidate_id}/performance` is a read-only projection of hash-verified, YAML-bound Replay, WFO and OOS evidence. Replay and OOS snapshot available sibling `equity.json` and `trades.json` as content-addressed companion artifacts; a missing or failed companion does not change the gate verdict. Replay series are labelled `snapshot_verified` when the companion hash verifies, `source_bound` for legacy rows whose source metrics still match the recorded hash, or `unavailable` when neither source is usable. OOS exposes only its status and numeric metrics, never its dates or series. These reports do not grant trading approval.
 
+Legacy source reads are confined to the resolved campaign results root; paths resolving outside it are unavailable and are not read. Replay window dates must be valid, strictly formatted `YYYY-MM-DD` dates inside the campaign IS window. Invalid dates cause a 409 performance response and an integrity error on the results-page summary. Declared OOS companion hashes are also verified, without exposing their contents.
+
 ## WFO concentration
 
 WFO reports the share of positive OOS fold profit from the largest profitable fold as a diagnostic, without changing its verdict. `run --wfo-max-fold-profit-share` optionally gates this share (range `(0,1]`): above the declared limit fails, missing share is inconclusive. RTB-MT5 references 0.65; no threshold is applied by default. WFO inputs are Replay, never Cribado PnL.
