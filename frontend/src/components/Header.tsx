@@ -332,14 +332,15 @@ export default function Header() {
 
       {/* Derecha: alertas + estado conexión */}
       <div className="flex shrink-0 items-center gap-3 justify-end">
-        {/* I3 fix: the dockable-workspace mode toggle (+ reset, dockable-only)
-            lives in the ALWAYS-VISIBLE header, next to the layout preset
-            selector — previously it was reachable only from column 5, which
-            the default preset hides on narrower screens. */}
-        <WorkspaceModeToggleButton />
-        <WorkspaceResetButton />
-        <LayoutPresetSelector />
-        <AlertsMenu />
+        {/* Keep the Trading controls reachable regardless of the active layout preset. */}
+        {profile !== 'lab' && (
+          <>
+            <WorkspaceModeToggleButton />
+            <WorkspaceResetButton />
+            <LayoutPresetSelector />
+            <AlertsMenu />
+          </>
+        )}
         <div className="flex flex-col items-end leading-tight">
           <div className="flex items-center gap-2">
             <div className={`w-2.5 h-2.5 rounded-full ${status.label !== 'LIVE' ? 'blink' : ''}`} style={{ backgroundColor: status.dot }} />
