@@ -25,13 +25,53 @@ def test_legacy_snapshot_is_only_digest_verified(setup):
     import sqlite3
     client, db, tmp = setup
     companion = artifact(tmp / 'trades.json', [])
-    gate(db, 'replay', metrics(tmp), {'companion_artifacts': {'trades': companion}})
+    gate(db, 'replay', metrics(tmp, total_trades=0, total_pnl=0), {'companion_artifacts': {'trades': companion}})
     with sqlite3.connect(db) as con:
         row = con.execute('SELECT id, details_json FROM campaign_gate_results').fetchone()
         details = json.loads(row[1])
         del details['companion_binding']
         con.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), row[0]))
     assert response(client).json()['replay']['trades']['status'] == 'digest_verified'
+
+
+@pytest.mark.parametrize('stage,name,series', [
+    ('replay', 'trades', [{'pnl_net': 999}]),
+    ('replay', 'equity', [{'timestamp': '2026-01-01T00:00:00Z', 'equity': 999}]),
+    ('oos', 'trades', [{'pnl_net': 999}]),
+    ('oos', 'equity', [{'timestamp': '2026-01-01T00:00:00Z', 'equity': 999}]),
+])
+def test_coordinated_foreign_snapshot_swap_rejected(setup, stage, name, series):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'metrics.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01',
+        'date_to': '2026-04-30', 'execution_mode': 'nautilus_trade_fill',
+        'total_trades': 1, 'total_pnl': 5, 'initial_capital': 100, 'final_capital': 105,
+    })
+    foreign = artifact(tmp / 'foreign.json', series)
+    gate(db, stage, ref, {'companion_artifacts': {name: foreign}}, bind_oos=stage == 'oos')
+    assert response(client).status_code == 409
+
+
+@pytest.mark.parametrize('stage', ['replay', 'oos'])
+def test_matching_companions_and_rounding_are_accepted(setup, stage):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'metrics.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01',
+        'date_to': '2026-04-30', 'execution_mode': 'nautilus_trade_fill',
+        'total_trades': 2, 'total_pnl': 5, 'initial_capital': 100, 'final_capital': 105,
+    })
+    trades = artifact(tmp / 'trades.json', [{'pnl_net': 2}, {'pnl_net': 3.00001}])
+    equity = artifact(tmp / 'equity.json', [
+        {'timestamp': '2026-01-02T00:00:00Z', 'equity': 105},
+        {'timestamp': '2026-01-01T00:00:00Z', 'equity': 100},
+    ])
+    gate(db, stage, ref, {'companion_artifacts': {'trades': trades, 'equity': equity}}, bind_oos=stage == 'oos')
+    r = response(client)
+    assert r.status_code == 200
+    if stage == 'replay':
+        assert r.json()['replay']['trades']['status'] == 'snapshot_verified'
+    else:
+        assert 'trades' not in r.json()['oos'] and 'equity' not in r.json()['oos']
 
 
 def test_oversized_integer_is_not_a_number():

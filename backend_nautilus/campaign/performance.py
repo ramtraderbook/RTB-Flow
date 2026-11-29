@@ -231,6 +231,41 @@ def _companion(row, details, name, candidate_id):
     return status, result
 
 
+def _check_companion_consistency(name, values, metrics):
+    """Reject inconsistent evidence as an integrity error (HTTP 409).
+
+    This is a consistency check, not proof of provenance: different replays
+    can have identical aggregate metrics. Compare with the independently hashed
+    metrics artifact, allowing small rounding differences in monetary values.
+    """
+    def close(a, b):
+        return math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-4)
+
+    if name == 'trades':
+        count = metrics.get('total_trades')
+        if _number(count) and count != len(values):
+            raise ReportIntegrityError('companion disagrees with replay metrics')
+        pnl = metrics.get('total_pnl')
+        if _number(pnl):
+            amounts = [v.get('pnl_net') if isinstance(v, Mapping) else None for v in values]
+            if not all(_number(v) for v in amounts):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            try:
+                total = math.fsum(amounts)
+            except (OverflowError, ValueError):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            if not math.isfinite(total) or not close(total, pnl):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+    else:
+        checks = [(metrics.get('initial_capital'), 0), (metrics.get('final_capital'), -1)]
+        if any(_number(expected) for expected, _ in checks):
+            if not values or any(not isinstance(v, Mapping) or _epoch_ms(v.get('timestamp')) is None or not _number(v.get('equity')) for v in values):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            ordered = sorted(values, key=lambda v: _epoch_ms(v['timestamp']))
+            if any(_number(expected) and not close(ordered[index]['equity'], expected) for expected, index in checks):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+
+
 def _points(values):
     points = []
     for value in values:
@@ -298,6 +333,10 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     result['breakdowns'] = _breakdowns(payload)
     equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'])
     trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'])
+    if equity_status != 'unavailable':
+        _check_companion_consistency('equity', equity, payload)
+    if trade_status != 'unavailable':
+        _check_companion_consistency('trades', trades, payload)
     lower = _epoch_ms(window_from + 'T00:00:00Z')
     upper = _epoch_ms(window_to + 'T23:59:59.999Z')
     points = _points(equity)
@@ -344,7 +383,14 @@ def build_performance(store, *, campaign_id, candidate_id):
                     raise ReportIntegrityError('invalid companion references')
                 _companion_binding(row, details, refs, candidate_id)
                 for name, ref in refs.items():
-                    _verified_companion(ref, candidate_id, gate, name)
+                    raw = _verified_companion(ref, candidate_id, gate, name)
+                    try:
+                        values = json.loads(raw)
+                        if not isinstance(values, list):
+                            raise ValueError('expected list')
+                    except (ValueError, UnicodeError) as exc:
+                        raise ReportIntegrityError('invalid companion artifact') from exc
+                    _check_companion_consistency(name, values, payload)
             revealed, consumed = store.get_oos_status(campaign_id)
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'status': _oos_status_literal(revealed, consumed), 'metrics': _metrics(payload)}
         else:

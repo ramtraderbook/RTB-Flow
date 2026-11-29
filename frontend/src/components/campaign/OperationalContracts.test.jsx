@@ -127,6 +127,16 @@ describe('operational contracts', () => {
     expect(refresh).toHaveBeenCalled()
     await act(async () => { await vi.advanceTimersByTimeAsync(4000) }); expect(calls).toBe(1)
   })
+  it('shows optimized configuration and fixed next action without diagnostics', async () => {
+    mockFetch(); const base = fetch.getMockImplementation(); const config = 'a'.repeat(64)
+    fetch.mockImplementation((url, opts) => String(url).endsWith('/jobs/j') ? Promise.resolve(ok({job_id:'j', status:'done', exit_code:0, result:{status:'OPTIMIZED', config_id:config, next_action:'rerun_with_config', error:'C:/secret'}})) : base(url, opts))
+    render(<CampaignActionsPanel selected={selected} onRefresh={vi.fn()}/>); await screen.findByRole('option',{name:/strategy/})
+    fillRun(); fireEvent.click(screen.getByRole('button',{name:'Ejecutar / reanudar'}))
+    const detail = await screen.findByRole('status')
+    expect(detail).toHaveTextContent('OPTIMIZED'); expect(detail).toHaveTextContent(config)
+    expect(detail).toHaveTextContent('Reanudar con la configuración optimizada')
+    expect(detail).not.toHaveTextContent('C:/secret')
+  })
   it('polls every two seconds and stops at terminal status with refresh', async () => {
     mockFetch(); let calls = 0; const base = fetch.getMockImplementation(); fetch.mockImplementation((url,opts) => String(url).endsWith('/jobs/j') ? Promise.resolve(ok({job_id:'j',status:++calls === 1 ? 'running' : 'error',exit_code:calls === 1 ? null : 3})) : base(url,opts))
     const refresh = vi.fn(); render(<CampaignActionsPanel selected={selected} onRefresh={refresh}/>); await screen.findByRole('option',{name:/strategy/})

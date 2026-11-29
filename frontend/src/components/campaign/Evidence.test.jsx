@@ -23,6 +23,13 @@ function run() {
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 describe('post-paper evidence', () => {
+  it('renders evidence with unavailable digests', async () => {
+    records.push({ evidence_id: null, kind: 'paper', session_id: 'session.null', ingested_at_ms: 1700000000000, snapshot_sha256: null })
+    try {
+      setup()
+      expect(await screen.findByText(/session.null/, { selector: 'li' })).toBeInTheDocument()
+    } finally { records.pop() }
+  })
   it('lists evidence and requires replay for paper; sends exact authenticated payload', async () => {
     setup(); expect(await screen.findByText(/session-1/, {selector: 'li'})).toHaveTextContent('abcdef12')
     expect(screen.getByText(/session-1/, {selector: 'li'})).toHaveTextContent('paper')

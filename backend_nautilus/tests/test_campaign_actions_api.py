@@ -116,6 +116,26 @@ def test_multistep_web_argv_passes_cli_timestamp_guard(tmp_path):
     assert 'database' in (result.stdout + result.stderr).lower()
 
 
+def test_job_result_public_projection(monkeypatch):
+    from fastapi import FastAPI
+    from backend_nautilus.api import campaign_actions as actions
+
+    runner = actions.CampaignJobRunner()
+    config = 'a' * 64
+    runner.records['j'] = dict(job_id='j', campaign_id='c', candidate_id='d', status='done', exit_code=0,
+        result={'status': 'OPTIMIZED', 'config_id': config, 'next_action': f'rerun with --config-id {config}',
+                'error': 'C:/secret', 'steps': 2}, started_at=None, ended_at=None)
+    monkeypatch.setattr(actions, 'job_runner', runner)
+    app = FastAPI(); app.include_router(actions.router)
+    expected = {'status': 'OPTIMIZED', 'config_id': config, 'next_action': 'rerun_with_config', 'steps': 2}
+    assert request(app, '/api/campaigns/jobs/j').json()['result'] == expected
+    assert request(app, '/api/campaigns/jobs?campaign_id=c').json()[0]['result'] == expected
+    runner.records['j']['result'] = {'status': 'CONTROL', 'config_id': '../secret', 'next_action': 'C:/secret', 'steps': True}
+    assert request(app, '/api/campaigns/jobs/j').json()['result'] == {'status': 'CONTROL'}
+    runner.records['j']['result'] = {'status': 'BLOCKED', 'error': 'C:/secret'}
+    assert request(app, '/api/campaigns/jobs/j').json()['result'] == {'status': 'BLOCKED'}
+
+
 def test_web_job_lifecycle(tmp_path, monkeypatch):
     import json
     import threading
@@ -157,7 +177,7 @@ def test_web_job_lifecycle(tmp_path, monkeypatch):
         if job['status'] in ('done', 'error', 'timeout'):
             break
         time.sleep(.01)
-    assert job['status'] == 'error' and job['exit_code'] == 3 and job['result'] == {'status': 'ok'}
+    assert job['status'] == 'error' and job['exit_code'] == 3 and job['result'] == {}
     assert request(app, '/api/campaigns/jobs?campaign_id=c').json()[0]['job_id'] == job_id
     assert 'RTB_LIVE_API_TOKEN' not in observed['kwargs']['env']
     import sys

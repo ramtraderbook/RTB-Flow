@@ -26,6 +26,14 @@ def test_evidence_get_projects_only_safe_identifiers_and_digests(setup):
     assert '/private' not in response.text
 
 
+def test_evidence_get_preserves_valid_dotted_session_id(setup):
+    client, db, _ = setup
+    seed_evidence(db, session='session.v1')
+    response = client.get(URL)
+    assert response.status_code == 200
+    assert response.json()[0]['session_id'] == 'session.v1'
+
+
 def test_evidence_get_uses_one_snapshot_during_campaign_replacement(setup, monkeypatch):
     from backend_nautilus.api import campaign_routes
     client, db, _ = setup
@@ -54,6 +62,16 @@ def test_orphan_evidence_fails_closed(setup):
     response = client.get(URL)
     assert response.status_code == 409
     assert response.json() == {'detail': 'Campaign evidence integrity check failed'}
+
+
+def test_run_report_invalid_approved_parameters_are_unavailable(setup):
+    client, db, _ = setup
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1 WHERE candidate_id='cand1'", ('[]', 'a' * 64))
+    response = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert response.status_code == 200
+    assert response.json()['inferred_parameters_approved'] is False
+    assert response.json()['inferred_parameters_json'] is None
 
 
 def test_funnel_open_response_matches_safe_get(setup, monkeypatch):

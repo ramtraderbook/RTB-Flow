@@ -1384,10 +1384,11 @@ def build_run_report(
     inferred_parameters_approved = False
     if owner_approval_ts_ms is not None and isinstance(params_json, str) and approved_params_sha256 is not None:
         from backend_nautilus.campaign.authoring import compute_params_sha256
+        from backend_nautilus.campaign.errors import InvalidApprovedParametersError
         try:
             inferred_parameters_approved = compute_params_sha256(params_json) == approved_params_sha256
-        except (ValueError, TypeError, OverflowError, RecursionError):
-            pass
+        except (InvalidApprovedParametersError, ValueError, TypeError, OverflowError, RecursionError):
+            params_json = None
 
     return RunReport(
         campaign_id=campaign_id,

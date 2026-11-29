@@ -223,13 +223,26 @@ def _public_job(record):
     result = record.get('result')
     if isinstance(result, dict):
         enums = {
-            'status': {'ok', 'error', 'BLOCKED', 'STOPPED', 'BUSY', 'PREFLIGHT_BLOCKED', 'AWAITING_EVIDENCE', 'AWAITING_OWNER', 'AWAITING_APPROVAL', 'TARGET_REACHED', 'ADVANCED', 'FAILED', 'COMPLETE', 'NO_PROGRESS', 'STEP_LIMIT'},
+            'status': {'BLOCKED', 'STOPPED', 'BUSY', 'PREFLIGHT_BLOCKED', 'AWAITING_EVIDENCE', 'AWAITING_OWNER', 'AWAITING_APPROVAL', 'ADVANCED', 'PRODUCT_REJECTED', 'CONTROL', 'OPTIMIZED', 'NO_PROGRESS', 'STEP_LIMIT'},
             'kind': {'paper', 'testnet'},
             'verdict': {'PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR', 'WARNING', 'CAUTION'},
             'state': {state.value for state in CampaignState},
         }
         projected = {key: result[key] for key, allowed in enums.items()
                      if isinstance(result.get(key), str) and result[key] in allowed}
+        config = result.get('config_id')
+        if isinstance(config, str) and re.fullmatch(r'[0-9a-f]{64}', config):
+            projected['config_id'] = config
+        action = result.get('next_action')
+        if projected.get('status') == 'OPTIMIZED' and 'config_id' in projected and action == f'rerun with --config-id {config}':
+            projected['next_action'] = 'rerun_with_config'
+        elif projected.get('status') == 'AWAITING_EVIDENCE' and projected.get('kind') in ('paper', 'testnet') and action == f"run_campaign.py ingest-evidence --kind {projected['kind']} ...":
+            projected['next_action'] = 'ingest_evidence'
+        elif projected.get('status') == 'AWAITING_OWNER' and action in {
+            'review evidence; rerun with --allow-real-approval-evidence to record APPROVED_FOR_REAL evidence (never arms mainnet)',
+            'review evidence; rerun with --allow-real-approval-evidence (never arms mainnet)',
+        }:
+            projected['next_action'] = 'review_evidence'
         for key in ('steps', 'count', 'downstream_calls'):
             value = result.get(key)
             if type(value) is int and 0 <= value <= 2**31 - 1:
@@ -399,7 +412,7 @@ def _public_evidence(row):
     return {
         'evidence_id': digest(row.get('evidence_id')),
         'kind': row.get('kind') if row.get('kind') in ('paper', 'testnet') else None,
-        'session_id': session if isinstance(session, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', session) else None,
+        'session_id': session if isinstance(session, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', session) else None,
         'ingested_at_ms': row.get('ingested_at_ms') if type(row.get('ingested_at_ms')) is int and 0 <= row['ingested_at_ms'] <= 2**63 - 1 else None,
         'snapshot_sha256': digest(row.get('snapshot_sha256')),
         'superseded_by': digest(row.get('superseded_by')),

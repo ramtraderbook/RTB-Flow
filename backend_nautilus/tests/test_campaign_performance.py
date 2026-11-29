@@ -62,13 +62,13 @@ def response(client):
     return client.get('/api/campaigns/camp1/candidates/cand1/performance')
 
 
-def metrics(tmp):
-    return artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'execution_mode': 'nautilus_trade_fill', 'result_class': 'VALIDATED', 'total_trades': 4, 'total_pnl': 123, 'profit_factor': float('inf'), 'win_rate': True})
+def metrics(tmp, **overrides):
+    return artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'execution_mode': 'nautilus_trade_fill', 'result_class': 'VALIDATED', 'total_trades': 4, 'total_pnl': 123, 'profit_factor': float('inf'), 'win_rate': True, **overrides})
 
 
 def test_snapshot_caps_whitelist_and_summary(setup):
     client, db, tmp = setup
-    ref = metrics(tmp)
+    ref = metrics(tmp, total_trades=550, total_pnl=sum(range(550)))
     equity = artifact(tmp / 'equity.json', [{'timestamp': 1767225600000 + i * 1000, 'equity': i} for i in range(2001)])
     trades = artifact(tmp / 'trades.json', [{'entry_time': 1767225600000 + i * 1000, 'pnl_net': i} for i in range(550)])
     gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
@@ -80,11 +80,11 @@ def test_snapshot_caps_whitelist_and_summary(setup):
     assert len(points) <= 1500 and points[0]['equity'] == 0 and points[-1]['equity'] == 2000
     assert replay['trades']['status'] == 'snapshot_verified' and replay['trades']['total'] == 550
     assert len(replay['trades']['rows']) == 500
-    assert replay['metrics']['total_pnl'] == 123
+    assert replay['metrics']['total_pnl'] == sum(range(550))
     assert 'profit_factor' not in replay['metrics'] and 'win_rate' not in replay['metrics']
     page = client.get('/api/campaigns/results/page').json()
     item = next(i for i in page['items'] if i['kind'] == 'candidate_result')
-    assert item['summary']['total_pnl'] == 123 and item['summary']['stages']['replay'] == 'PASS'
+    assert item['summary']['total_pnl'] == sum(range(550)) and item['summary']['stages']['replay'] == 'PASS'
     (tmp / 'metrics.json').write_text('{}')
     item = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
     assert item['summary'] is None and item['summary_error'] == 'integrity'
@@ -92,7 +92,7 @@ def test_snapshot_caps_whitelist_and_summary(setup):
 
 def test_trades_and_equity_are_time_ordered_before_capping(setup):
     client, db, tmp = setup
-    ref = metrics(tmp)
+    ref = metrics(tmp, total_trades=600, total_pnl=sum(range(600)))
     base = 1767225600000
     # Stored out of order: newest trades first; equity points shuffled.
     rows = [{'entry_time': base + i * 1000, 'exit_time': base + i * 1000 + 500, 'pnl_net': i} for i in reversed(range(600))]
@@ -141,9 +141,9 @@ def test_oos_never_exposes_dates_or_series(setup):
 
 def test_wfo_and_iso_timestamp_mapping(setup):
     client, db, tmp = setup
-    ref = metrics(tmp)
+    ref = metrics(tmp, total_trades=1, total_pnl=0)
     equity = artifact(tmp / 'equity.json', [{'timestamp': '2026-01-01T00:00:00Z', 'equity': 5}])
-    trades = artifact(tmp / 'trades.json', [{'entry_time': '2026-01-01T00:00:00Z', 'exit_time': 1767225600000000000, 'entry_side': 'BUY', 'entry_quantity': 0.1, 'duration_seconds': 12}])
+    trades = artifact(tmp / 'trades.json', [{'entry_time': '2026-01-01T00:00:00Z', 'exit_time': 1767225600000000000, 'entry_side': 'BUY', 'entry_quantity': 0.1, 'duration_seconds': 12, 'pnl_net': 0}])
     gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
     wfo = artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS', 'folds': [{'fold_id': 1, 'decay_pct': 0.5, 'is_metrics': {'total_pnl': 8, 'bool': True}, 'oos_metrics': {'total_pnl': 2}, 'oos_window': ['2026-02-01', '2026-02-02']}]})
     gate(db, 'wfo', wfo)
@@ -443,8 +443,8 @@ def test_lane_honours_canonical_cache_source_literal(cache_source, fresh):  # JD
 ])
 def test_terminal_boundary_exactness(setup, name, row, expected):
     client, db, tmp = setup
-    companion = artifact(tmp / (name + '.json'), [row])
-    gate(db, 'replay', metrics(tmp), {'companion_artifacts': {name: companion}})
+    companion = artifact(tmp / (name + '.json'), [{**row, **({'pnl_net': 0} if name == 'trades' else {})}])
+    gate(db, 'replay', metrics(tmp, total_trades=1, total_pnl=0), {'companion_artifacts': {name: companion}})
     assert response(client).status_code == expected
 
 
