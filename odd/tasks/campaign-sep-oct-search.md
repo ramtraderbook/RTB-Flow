@@ -1,0 +1,25 @@
+# Campaign candidate search on unscored September–October 2026
+Branch `research/campaign-sep-oct` on `e270424d`. Owner-chosen route and budget; earlier cohorts and their rejected YAMLs are closed and are not retested.
+Offline only: no orders, providers, cache-hashed edits, production writes or fabricated approvals. Campaign intake/approval only for a verified two-block winner.
+
+## Specs
+
+- S1: "resuelve!!! y continua"
+- S2 (owner choice): "Nueva cohorte en sep–oct sin puntuar (Recomendado)" — "55 días con aggTrades, OI y caché instalado; eran holdouts de candidatas ya rechazadas y nunca se usaron."
+- S3 (owner choice): "Hasta 4 nuevos: dos finalistas (Recomendado)" — "Dos finalistas con tramos A y B; cada Replay de 7 días tarda entre 15 y 60 minutos."
+
+## Tasks
+
+- [ ] T1 [S1,S2] Measure the canonical regime census and key distributions on the discovery window only (no outcomes), then pre-register and freeze a distinct cohort compatible with that regime. Route: isolated harness. Commit: pending. Status: in progress.
+- [ ] T2 [S1,S2] Verify strict native plans (promotable, 100% mapped) and OI/aggTrades/liquidation content for both native blocks; Cribado activity-only shortlist (≤2). Commit: pending.
+- [ ] T3 [S1,S3] Fresh native Replay, A gates B, at most four new calls; independent ledger, cost and tape audit. Commit: pending.
+- [ ] T4 [S1] Only for a two-block winner: unapproved Campaign IDEA and exact YAML/parameter packet for the owner's decision. Otherwise record the outcome. Commit: pending.
+
+## Log
+
+- L1 (user): "resuelve!!! y continua"; then selected S2 and S3 in one structured question.
+- L2 (windows, pre-registered before any measurement): discovery 2026-09-02..09-15 (14 days) for regime census, key distributions and Cribado activity; native A 2026-09-18..09-24 and B 2026-10-02..10-08 (7 days each, disjoint, separated); prospective Campaign IS 2026-09-02..10-12; reserved OOS 2026-10-13..10-26 (14 days), not opened or scored. Auxiliary warmup seeds (klines, OI, liquidations) start 2026-07-13 and end at each evaluated block; aggTrades staged only for block days. Earlier reserved windows (Aug 20–Sep 1) are used at most as indicator warmup, never scored. Filenames: aggTrades+OI 25/25 (Sep 2–26) and 30/30 (Sep 27–Oct 26), liquidations present; installed Cribado covers through Oct 27 (`ccbd18b643bcba36`), no rebuild.
+- L3 (candidate key facts, explorer `mx1urf65-x-tjkg`): catalogued and natively mapped — `liq_imbalance_pct_15m` (%), `liq_value_percentile_15m`/`liq_count_percentile_15m` (0–100) via LiquidationActor (needs recorded forceOrder; `None` without data); `oi_change_1h_pct`/`oi_change_4h_pct` (%), `oi_percentile_24h` via OITrackerActor; `stoch_1h_k`, `stoch_4h_k`, `bb_1h_width`, `atr_1h` via TechnicalIndicatorsActor. `liq_cascade_active` is published but not catalogued: excluded. No actor is SCREENING-tier; eligibility is still decided by the strict plan preflight.
+- L4 (exclusions): no retest of any rejected YAML or its exact rule family (VWAP reclaim, trapped longs, VPIN, OI squeeze breakout, hidden CVD, absorption+value area, RSI 5m/15m extremes, ROC, whale share, RSI/MACD pullback, DI pressure, stoch15m+delta_ratio5m, regular CVD divergence 15m+stoch15m).
+- L5 (census, `job-82`, values only): Sep 2–15, 4,032 snapshots, canonical modes RANGE 1,777, TRANSITION 1,152, TRENDING_BEARISH 671, TRENDING_BULLISH 432. Distributions: `liq_value_percentile_15m` populated 2,299 (p95 98.4); `liq_imbalance_pct_15m` saturates at ±100 in >20% of snapshots (positive = more longs liquidated, catalog); `oi_change_1h_pct` p05 −0.55 / p95 +0.58; `stoch_1h_k` p05 14.5 / p95 89.3; `oi_percentile_24h` ranges −9.5..115.3, outside its declared 0–100, so it is excluded as suspect. No prices after a bar, PnL or reserved dates read. Receipt `results/eligible_campaign/discovery-census.json`.
+- L6 (pre-registration, before any outcome): four hypotheses. (1) LONG, RANGE/TRANSITION: `liq_value_percentile_15m >= 95`, `liq_imbalance_pct_15m >= 50`, `stoch_1h_k <= 30`. (2) SHORT mirror: `<= -50`, `stoch_1h_k >= 70`. (3) LONG, TRENDING_BULLISH: `oi_change_1h_pct >= 0.5`, `delta_ratio_15m >= 0.55`, `stoch_1h_k <= 85`. (4) SHORT, TRENDING_BEARISH: `oi_change_1h_pct >= 0.5`, `delta_ratio_15m <= 0.45`, `stoch_1h_k >= 15`. Identical exits: fixed 333.33 USDT, SL 0.8%, single TP 2R, 8h max hold, 2h cooldown, 2 trades/day, context invalidation, no trailing; capital 5,000 virtual, leverage 1, taker 0.055%, maker 0.020%, haircut 0.01%/side. Activity: ≥5 distinct booked entries over ≥3 days in discovery, cap saturated on ≤1/3 active days; rank by days, then fewer entries, then frozen order; ≤2 finalists. Native per block: VALIDATED, cache-free, exact SHA, ≥3 entries over ≥2 days, positive audited net after haircut, no liquidation/open boundary, funding covered, tape samples resolved; together ≥10 entries. Preflight adds non-empty liquidation files for every block day. Budget for this round: 4 new calls (owner); previous rounds used 4 and are anchored by receipt hash only.
