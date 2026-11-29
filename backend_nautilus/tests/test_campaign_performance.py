@@ -273,3 +273,27 @@ def test_legacy_source_cannot_read_outside_results_root(setup, monkeypatch):  # 
     if r.status_code == 200:
         assert r.json()['replay']['equity']['status'] == 'unavailable'
         assert r.json()['replay']['equity']['points'] == []
+
+
+def test_wfo_canonical_warning_verdict_is_kept(setup):  # C2 regression (allowlist)
+    client, db, tmp = setup
+    gate(db, 'wfo', artifact(tmp / 'wfo.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'verdict': 'WARNING',
+        'fitness_metric': 'calmar_ratio', 'decay_metric': 'total_pnl_pct', 'folds': [],
+    }))
+    r = response(client)
+    assert r.status_code == 200
+    assert r.json()['wfo']['summary'] == {
+        'wfo_verdict': 'WARNING', 'fitness_metric': 'calmar_ratio', 'decay_metric': 'total_pnl_pct',
+    }
+
+
+def test_unknown_oos_companion_key_is_rejected_without_echo(setup):  # C2 regression (leak)
+    client, db, tmp = setup
+    companion = artifact(tmp / 'equity.json', [])
+    gate(db, 'oos', artifact(tmp / 'oos.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'total_pnl': -9,
+    }), {'companion_artifacts': {'2026-05-01': companion}})
+    r = response(client)
+    assert r.status_code == 409
+    assert '2026-05-01' not in r.text

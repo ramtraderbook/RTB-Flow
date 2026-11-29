@@ -203,7 +203,9 @@ def build_performance(store, *, campaign_id, candidate_id):
         if gate == 'oos':
             refs = details.get('companion_artifacts')
             if refs is not None:
-                if not isinstance(refs, Mapping):
+                # Closed key set: an unknown key is refused without echoing it
+                # (a persisted key could carry reserved-window text).
+                if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
                     raise ReportIntegrityError('invalid companion references')
                 for name, ref in refs.items():
                     _verified_companion(ref, candidate_id, gate, name)
@@ -215,7 +217,7 @@ def build_performance(store, *, campaign_id, candidate_id):
                 value = payload.get('verdict' if key == 'wfo_verdict' else key)
                 if key not in ('wfo_verdict', 'fitness_metric', 'decay_metric') and _number(value):
                     summary[key] = value
-                elif key == 'wfo_verdict' and value in ('PASS', 'FAIL', 'WARN', 'INCONCLUSIVE'):
+                elif key == 'wfo_verdict' and value in ('PASS', 'FAIL', 'WARNING', 'WARN', 'INCONCLUSIVE'):
                     summary[key] = value
                 elif key in ('fitness_metric', 'decay_metric') and isinstance(value, str) and re.fullmatch(r'[a-z_]+', value):
                     summary[key] = value
