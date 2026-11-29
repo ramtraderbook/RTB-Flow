@@ -407,16 +407,24 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
     session = _evidence_path(body.session_dir, 'session_dir')
     replay = _evidence_path(body.replay_dir, 'replay_dir') if body.replay_dir is not None else None
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
+    projected = []
     def project(conn, row):
         from backend_nautilus.campaign.public_redaction import redact_reserved
         _evidence_identity(conn, campaign_id, candidate_id, has_records=True)
         campaign = conn.execute('SELECT oos_from, oos_to FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
-        return redact_reserved(_public_evidence(row), campaign['oos_from'], campaign['oos_to'])
+        projected.append(redact_reserved(_public_evidence(row), campaign['oos_from'], campaign['oos_to']))
+        return projected[-1]
     try:
-        return EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
-                                                       _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
-                                                       supersede=body.supersede, supersede_reason=body.supersede_reason,
-                                                       project=project)
+        result = EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
+                                                         _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
+                                                         supersede=body.supersede, supersede_reason=body.supersede_reason,
+                                                         project=project)
+        if projected:
+            return projected[-1]
+        # Never publish a store row that skipped the transaction-bound projection.
+        from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+        with _store_session() as store:
+            return _redact_campaign(store, campaign_id, _public_evidence(dict(result)))
     except EvidenceRejected as exc:
         cause = exc.signing_cause
         allowed = {'key_unavailable', 'signing_failed', 'signing_disabled', 'signature_missing'}
