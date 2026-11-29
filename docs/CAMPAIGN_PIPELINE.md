@@ -26,6 +26,10 @@ Manage an existing database with `python scripts/run_campaign.py funnel open --d
 
 `python scripts/run_campaign.py add-variant --db EXPLICIT.db --campaign-id ID --candidate-id ID --config-id ID [--ts-ms INTEGER]` adds a library-linked IDEA to an existing campaign. K is fixed when the funnel opens. `add-variant` auto-opens a funnel with K=2; run `funnel open --k N` before the first `add-variant` to choose another K. Variants share its brief, windows and single OOS look; additions are refused after OOS reservation or funnel freeze, and exact duplicate YAML is refused. Each variant follows the normal pre-mint checkpoint and Cribado path; adding one does not mint or approve it.
 
+## Performance report
+
+`GET /api/campaigns/{campaign_id}/candidates/{candidate_id}/performance` is a read-only projection of hash-verified, YAML-bound Replay, WFO and OOS evidence. Replay and OOS snapshot available sibling `equity.json` and `trades.json` as content-addressed companion artifacts; a missing or failed companion does not change the gate verdict. Replay series are labelled `snapshot_verified` when the companion hash verifies, `source_bound` for legacy rows whose source metrics still match the recorded hash, or `unavailable` when neither source is usable. OOS exposes only its status and numeric metrics, never its dates or series. These reports do not grant trading approval.
+
 ## WFO concentration
 
 WFO reports the share of positive OOS fold profit from the largest profitable fold as a diagnostic, without changing its verdict. `run --wfo-max-fold-profit-share` optionally gates this share (range `(0,1]`): above the declared limit fails, missing share is inconclusive. RTB-MT5 references 0.65; no threshold is applied by default. WFO inputs are Replay, never Cribado PnL.

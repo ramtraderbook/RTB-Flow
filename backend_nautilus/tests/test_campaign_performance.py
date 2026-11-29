@@ -1,0 +1,177 @@
+"""Public performance and paged-results contracts, using isolated SQLite and artifacts."""
+import hashlib
+import json
+import sqlite3
+
+import pytest
+from fastapi.testclient import TestClient
+from backend_nautilus.tests.test_campaign_routes import _make_test_app, _seed_campaign, _seed_candidate_at
+from backend_nautilus.campaign.store import CampaignStore
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_routes
+    db = str(tmp_path / 'campaign.db')
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+    store = CampaignStore(db)
+    store.ensure_schema()
+    store.close()
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CANDIDATE_REJECTED')
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_candidates SET yaml_sha256=? WHERE candidate_id='cand1'", ('a' * 64,))
+    with TestClient(_make_test_app()) as client:
+        yield client, db, tmp_path
+
+
+def artifact(path, value):
+    data = json.dumps(value).encode()
+    path.write_bytes(data)
+    return {'path': str(path), 'sha256': hashlib.sha256(data).hexdigest()}
+
+
+def gate(db, kind, ref, details=None):
+    with sqlite3.connect(db) as con:
+        cur = con.execute("INSERT INTO campaign_gate_results (campaign_id,candidate_id,gate_id,verdict,artifact_path,artifact_sha256,details_json,produced_at_ms) VALUES ('camp1','cand1',?,'PASS',?,?,?,0)", (kind, ref['path'], ref['sha256'], json.dumps(details or {})))
+        return cur.lastrowid
+
+
+def response(client):
+    return client.get('/api/campaigns/camp1/candidates/cand1/performance')
+
+
+def metrics(tmp):
+    return artifact(tmp / 'metrics.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-04-30', 'total_trades': 4, 'total_pnl': 123, 'profit_factor': float('inf'), 'win_rate': True})
+
+
+def test_snapshot_caps_whitelist_and_summary(setup):
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    equity = artifact(tmp / 'equity.json', [{'timestamp': 1700000000000 + i * 1000, 'equity': i} for i in range(2001)])
+    trades = artifact(tmp / 'trades.json', [{'entry_time': 1700000000000 + i * 1000, 'pnl_net': i} for i in range(550)])
+    gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
+    r = response(client)
+    assert r.status_code == 200
+    replay = r.json()['replay']
+    assert replay['equity']['status'] == 'snapshot_verified'
+    points = replay['equity']['points']
+    assert len(points) <= 1500 and points[0]['equity'] == 0 and points[-1]['equity'] == 2000
+    assert replay['trades']['status'] == 'snapshot_verified' and replay['trades']['total'] == 550
+    assert len(replay['trades']['rows']) == 500
+    assert replay['metrics']['total_pnl'] == 123
+    assert 'profit_factor' not in replay['metrics'] and 'win_rate' not in replay['metrics']
+    page = client.get('/api/campaigns/results/page').json()
+    item = next(i for i in page['items'] if i['kind'] == 'candidate_result')
+    assert item['summary']['total_pnl'] == 123 and item['summary']['stages']['replay'] == 'PASS'
+    (tmp / 'metrics.json').write_text('{}')
+    item = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
+    assert item['summary'] is None and item['summary_error'] == 'integrity'
+
+
+def test_trades_and_equity_are_time_ordered_before_capping(setup):
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    base = 1700000000000
+    # Stored out of order: newest trades first; equity points shuffled.
+    rows = [{'entry_time': base + i * 1000, 'exit_time': base + i * 1000 + 500, 'pnl_net': i} for i in reversed(range(600))]
+    trades = artifact(tmp / 'trades.json', rows)
+    equity = artifact(tmp / 'equity.json', [{'timestamp': base + i, 'equity': i} for i in (2, 0, 1)])
+    gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
+    replay = response(client).json()['replay']
+    kept = [row['pnl_net'] for row in replay['trades']['rows']]
+    assert replay['trades']['total'] == 600
+    assert kept == list(range(100, 600))  # the 500 most recent, chronological
+    assert [p['equity'] for p in replay['equity']['points']] == [0, 1, 2]
+
+
+def test_legacy_source_bound_and_unavailable(setup):
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    artifact(tmp / 'equity.json', [{'timestamp': 1700000000000, 'equity': 10}])
+    gate(db, 'replay', ref, {'source_results_dir': str(tmp)})
+    r = response(client)
+    assert r.status_code == 200
+    replay = r.json()['replay']
+    assert replay['equity']['status'] == 'source_bound'
+    assert replay['trades']['status'] == 'unavailable' and replay['trades']['rows'] == []
+
+
+def test_companion_hash_mismatch_is_409(setup):
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    companion = artifact(tmp / 'equity.json', [])
+    gate(db, 'replay', ref, {'companion_artifacts': {'equity': companion}})
+    (tmp / 'equity.json').write_text('[1]')
+    assert response(client).status_code == 409
+
+
+def test_oos_never_exposes_dates_or_series(setup):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'oos.json', {'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-05-01', 'date_to': '2026-05-31', 'total_pnl': 2, 'trades': [1], 'equity': [2]})
+    gate(db, 'oos', ref)
+    r = response(client)
+    assert r.status_code == 200
+    oos = r.json()['oos']
+    assert oos['metrics'] == {'total_pnl': 2}
+    assert not any(k in json.dumps(oos) for k in ('date_from', 'date_to', 'trades', 'equity'))
+
+
+def test_wfo_and_iso_timestamp_mapping(setup):
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    equity = artifact(tmp / 'equity.json', [{'timestamp': '2024-01-01T00:00:00Z', 'equity': 5}])
+    trades = artifact(tmp / 'trades.json', [{'entry_time': '2024-01-01T00:00:00Z', 'exit_time': 1704067200000000000, 'entry_side': 'BUY', 'entry_quantity': 0.1, 'duration_seconds': 12}])
+    gate(db, 'replay', ref, {'companion_artifacts': {'equity': equity, 'trades': trades}})
+    wfo = artifact(tmp / 'wfo.json', {'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS', 'folds': [{'fold_id': 1, 'decay_pct': 0.5, 'is_metrics': {'custom': 8, 'bool': True}, 'oos_metrics': {'total_pnl': 2}, 'oos_window': ['2026-02-01', '2026-02-02']}]})
+    gate(db, 'wfo', wfo)
+    r = response(client)
+    assert r.status_code == 200
+    body = r.json()
+    assert body['replay']['equity']['points'][0]['t'] == 1704067200000
+    trade = body['replay']['trades']['rows'][0]
+    assert trade['entry_time_ms'] == trade['exit_time_ms'] == 1704067200000
+    assert trade['side'] == 'LONG' and trade['quantity'] == 0.1 and trade['duration_s'] == 12
+    fold = body['wfo']['folds'][0]
+    assert fold['is_metrics'] == {'custom': 8} and 'oos_window' not in fold
+
+
+@pytest.mark.parametrize('stage', ['replay', 'oos'])
+def test_driver_companions_and_report(tmp_path, stage):
+    from backend_nautilus.tests import test_campaign_driver as d
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    db, store = d._make_store(tmp_path)
+    d._seed_campaign(db, 'camp1')
+    d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED' if stage == 'replay' else 'LATENCY_PASSED')
+    directory = tmp_path / 'run'
+    d._write_metrics(directory, {'date_from': d._IS_FROM if stage == 'replay' else d._OOS_FROM, 'date_to': d._IS_TO if stage == 'replay' else d._OOS_TO, 'result_class': 'VALIDATED'})
+    (directory / 'equity.json').write_text('[]')
+    (directory / 'trades.json').write_text('[]')
+    driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+    kwargs = {stage + '_results_dir': str(directory)}
+    result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(**kwargs)))
+    assert result.verdict.value == 'PASS'
+    assert set(result.details['companion_artifacts']) == {'equity', 'trades'}
+    report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert next(s for s in report.stages if s.gate_id == stage).verdict == 'PASS'
+    store.close()
+
+
+def test_driver_snapshot_error_is_fail_soft(tmp_path, monkeypatch):
+    from backend_nautilus.tests import test_campaign_driver as d
+    db, store = d._make_store(tmp_path)
+    d._seed_campaign(db, 'camp1')
+    d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    directory = tmp_path / 'run'
+    d._write_metrics(directory, {'date_from': d._IS_FROM, 'date_to': d._IS_TO, 'result_class': 'VALIDATED'})
+    (directory / 'equity.json').write_text('[]')
+    driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+    original = driver._snapshot_artifact
+    def snapshot(path):
+        if path.endswith('equity.json'):
+            raise OSError('simulated failure')
+        return original(path)
+    monkeypatch.setattr(driver, '_snapshot_artifact', snapshot)
+    result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(replay_results_dir=str(directory))))
+    assert result.verdict.value == 'PASS' and result.details['companion_artifacts'] == {}
+    store.close()

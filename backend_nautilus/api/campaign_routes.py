@@ -89,7 +89,7 @@ from typing import Any, Iterator, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from backend_nautilus.api._subprocess_job import PROJECT_ROOT
-from backend_nautilus.campaign import reporting, execution_views, library_views, paged_views
+from backend_nautilus.campaign import reporting, execution_views, library_views, paged_views, performance
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.errors import (
     CampaignNotFound,
@@ -326,6 +326,16 @@ def get_candidate_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
         except ReportIntegrityError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     return dataclasses.asdict(report)
+
+
+@router.get("/{campaign_id}/candidates/{candidate_id}/performance")
+def get_candidate_performance(campaign_id: str, candidate_id: str) -> dict[str, Any]:
+    """Read-only performance projection with the same error mapping as report."""
+    with _store_session() as store:
+        try:
+            return performance.build_performance(store, campaign_id=campaign_id, candidate_id=candidate_id)
+        except (CampaignNotFound, CandidateNotFound) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/{campaign_id}/candidates/{candidate_id}/run-report")

@@ -4,6 +4,7 @@ from backend_nautilus.campaign.execution_views import KNOWN_GATE_IDS, _configura
 from backend_nautilus.campaign.errors import ReportIntegrityError
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.search_cost import projection
+from backend_nautilus.campaign.performance import build_summary
 
 
 def page_index(store, *, results, page, page_size, q, state, sort):
@@ -37,7 +38,12 @@ def page_index(store, *, results, page, page_size, q, state, sort):
                           'latest_stage_run': _latest_stage_run(store, row['candidate_id']),
                           'search_cost': projection(store._conn, row['campaign_id'])})
         elif row['kind'] == 'candidate_result':
-            items.append({**identity, 'kind': 'candidate_result', 'candidate_outcome': candidate_state})
+            try:
+                summary = build_summary(store, campaign_id=row['campaign_id'], candidate_id=row['candidate_id'])
+                extra = {'summary': summary}
+            except ReportIntegrityError:
+                extra = {'summary': None, 'summary_error': 'integrity'}
+            items.append({**identity, 'kind': 'candidate_result', 'candidate_outcome': candidate_state, **extra})
         else:
             gate = _gate({'id': row['gate_result_id'], 'gate_id': row['gate_id'], 'verdict': row['verdict']})
             items.append({**identity, **gate, 'kind': 'gate_attempt', 'currentness': 'unknown',

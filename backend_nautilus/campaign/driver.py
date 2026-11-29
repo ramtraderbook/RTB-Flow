@@ -1058,7 +1058,17 @@ class CampaignDriver:
                                        artifact_sha256=None, reason=f'metrics snapshot failed: {exc}')
         result = gate.evaluate(ctx, results_dir=results_dir, metrics_path=snapshot,
                                artifact_bytes=artifact, **(extra_evaluate_kwargs or {}))
-        return replace(result, details={**result.to_plain_dict(), 'source_results_dir': str(results_dir)})
+        details = {**result.to_plain_dict(), 'source_results_dir': str(results_dir)}
+        if gate_id in {'replay', 'oos'}:
+            companions = {}
+            for name in ('equity', 'trades'):
+                try:
+                    path, data = self._snapshot_artifact(str(Path(results_dir) / f'{name}.json'))
+                except (OSError, ValueError):
+                    continue
+                companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
+            details['companion_artifacts'] = companions
+        return replace(result, details=details)
 
     def _resolve_min_trades(self) -> Optional[int]:
         """Task 9.1 (`campaign-governance-layer`): resuelve el `min_trades`
@@ -1170,10 +1180,28 @@ class CampaignDriver:
                         f"{spawn_error}"
                     ),
                 )
-        return gate.evaluate(
+        result = gate.evaluate(
             ctx, results_dir=results_dir,
             expected_oos_from=oos_from, expected_oos_to=oos_to,
         )
+        if result.artifact_sha256 is None:
+            return result
+        try:
+            snapshot, artifact = self._snapshot_artifact(str(Path(results_dir) / 'metrics.json'))
+            if hashlib.sha256(artifact).hexdigest() != result.artifact_sha256:
+                raise ValueError('metrics changed after evaluation')
+        except (OSError, ValueError) as exc:
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason=f'metrics snapshot failed: {exc}')
+        companions = {}
+        for name in ('equity', 'trades'):
+            try:
+                path, data = self._snapshot_artifact(str(Path(results_dir) / f'{name}.json'))
+            except (OSError, ValueError):
+                continue
+            companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
+        return replace(result, artifact_path=snapshot, details={**result.to_plain_dict(),
+                       'source_results_dir': str(results_dir), 'companion_artifacts': companions})
 
     async def _evaluate_wfo(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
