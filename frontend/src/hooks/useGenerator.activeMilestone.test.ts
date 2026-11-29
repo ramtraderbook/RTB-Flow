@@ -28,7 +28,7 @@ it('loads the ranked milestone shortlist on terminal progress', async () => {
 
 it.each(['milestone', 'llm'])('stops %s cooperatively', async (runType) => {
   useGeneratorStore.setState({ runId: 'llm_new', runType, status: 'generating' })
-  const fetcher = vi.fn(async () => ({ ok: true, json: async () => ({}) }))
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({}) }))
   vi.stubGlobal('fetch', fetcher)
   await useGeneratorStore.getState().stopRun()
   expect(fetcher).toHaveBeenCalledOnce()
