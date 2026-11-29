@@ -304,7 +304,7 @@ def _row_to_transition_dict(row: Any) -> dict[str, Any]:
         "from_state": row["from_state"],
         "to_state": row["to_state"],
         "ts_ms": row["ts_ms"],
-        "actor": row["actor"] if row["actor"] in {"driver", "web-operator", "system", "owner", "codex-revised-approval"} or row["actor"] in {f'gate:{gate}' for gate in reporting._STAGE_ORDER} else None,
+        "actor": row["actor"] if isinstance(row["actor"], str) and re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', row["actor"]) else None,
         "reason": _public_transition_reason(row["reason"]),
         "gate_result_id": row["gate_result_id"],
     }

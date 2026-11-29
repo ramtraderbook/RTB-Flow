@@ -234,6 +234,8 @@ def _public_job(record):
         if isinstance(config, str) and re.fullmatch(r'[0-9a-f]{64}', config):
             projected['config_id'] = config
         action = result.get('next_action')
+        if not isinstance(action, str):
+            action = None
         if projected.get('status') == 'OPTIMIZED' and 'config_id' in projected and action == f'rerun with --config-id {config}':
             projected['next_action'] = 'rerun_with_config'
         elif projected.get('status') == 'AWAITING_EVIDENCE' and projected.get('kind') in ('paper', 'testnet') and action == f"run_campaign.py ingest-evidence --kind {projected['kind']} ...":

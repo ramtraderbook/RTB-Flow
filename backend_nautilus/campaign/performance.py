@@ -16,7 +16,7 @@ from backend_nautilus.campaign.reporting import (
 METRICS = frozenset('initial_capital final_capital total_pnl total_pnl_pct total_pnl_haircut total_pnl_pct_haircut total_trades winners losers win_rate win_rate_haircut gross_profit gross_loss profit_factor profit_factor_haircut avg_win avg_loss avg_trade expectancy avg_rr max_consecutive_wins max_consecutive_losses max_drawdown_pct max_drawdown_abs max_drawdown_pct_mtm max_drawdown_abs_mtm sharpe_ratio sortino_ratio sharpe_ratio_haircut sortino_ratio_haircut sqn calmar_ratio total_fees total_funding max_stagnation_days avg_duration_seconds avg_winner_duration_seconds avg_loser_duration_seconds median_duration_seconds liquidation_halts days_requested days_covered'.split())
 WFO_METRICS = frozenset('total_pnl total_pnl_pct total_trades win_rate sharpe_ratio profit_factor calmar_ratio max_drawdown_pct total_pnl_raw total_pnl_pct_raw haircut_roundtrip_bps'.split())
 EXECUTION = ('execution_mode', 'exit_model', 'fill_model', 'capital', 'leverage', 'slippage_pct', 'fees_pct', 'maker_fees_pct', 'funding_modeled')
-EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion', 'nautilus_position_closed', 'other'))
+EXIT_REASONS = frozenset(('stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'end_of_data_force_close', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion', 'nautilus_position_closed', 'other'))
 MARKET_MODES = frozenset(('TRENDING_BULLISH', 'TRENDING_BEARISH', 'RANGE', 'TRANSITION', 'other'))
 EXIT_MODELS = frozenset(('native_bracket', 'bar_close_heuristic', 'other'))
 FILL_MODELS = frozenset(('nautilus_fill_model', 'default_certain_fill', 'trade_simulator', 'other'))
@@ -145,7 +145,7 @@ def _epoch_ms(value):
 def _within_window(value, lower, boundary, *, terminal):
     t = _epoch_ms(value)
     if t is None:
-        return True
+        return not isinstance(value, (int, float)) or isinstance(value, bool)
     if lower <= t < boundary:
         return True
     if not terminal or t != boundary:
@@ -157,6 +157,22 @@ def _within_window(value, lower, boundary, *, terminal):
     return bool(match) and not any(c != '0' for c in (match.group(1) or ''))
 
 
+def _other_snapshot_root(ref):
+    """Old bindings do not identify a non-default root; do not read there."""
+    from backend_nautilus.api import campaign_actions
+    configured = campaign_actions._RESULTS_ROOT.resolve()
+    snapshots = configured / '.campaign_snapshots'
+    if snapshots.resolve() != snapshots:
+        raise ReportIntegrityError('invalid companion reference')
+    if not isinstance(ref, Mapping):
+        return False
+    path, digest = ref.get('path'), ref.get('sha256')
+    if not isinstance(path, str) or not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
+        return False
+    candidate = Path(path)
+    return candidate.name == digest + '.json' and candidate.parent.name == '.campaign_snapshots' and candidate.parent.resolve() != snapshots
+
+
 def _verified_companion(ref, candidate_id, gate, name):
     if not isinstance(ref, Mapping):
         raise ReportIntegrityError('invalid companion reference')
@@ -166,8 +182,8 @@ def _verified_companion(ref, candidate_id, gate, name):
     try:
         from backend_nautilus.api import campaign_actions
         configured = campaign_actions._RESULTS_ROOT.resolve()
-        root = (configured / '.campaign_snapshots').resolve()
-        if root.parent != configured:
+        root = configured / '.campaign_snapshots'
+        if root.resolve() != root:
             raise ReportIntegrityError('invalid companion reference')
         resolved = Path(path).resolve()
         if resolved.parent != root or resolved.name != digest + '.json':
@@ -197,7 +213,7 @@ def _companion(row, details, name, candidate_id):
         if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
             raise ReportIntegrityError('invalid companion references')
         bound = _companion_binding(row, details, refs, candidate_id)
-        if name not in refs:
+        if name not in refs or _other_snapshot_root(refs[name]):
             return 'unavailable', []
         raw = _verified_companion(refs[name], candidate_id, 'replay', name)
         status = 'snapshot_verified' if bound else 'digest_verified'
@@ -246,7 +262,8 @@ def _check_companion_consistency(name, values, metrics):
         if _number(count) and count != len(values):
             raise ReportIntegrityError('companion disagrees with replay metrics')
         pnl = metrics.get('total_pnl')
-        if _number(pnl):
+        fields = ('total_pnl', 'winners', 'losers', 'gross_profit', 'gross_loss')
+        if any(_number(metrics.get(field)) for field in fields):
             amounts = [v.get('pnl_net') if isinstance(v, Mapping) else None for v in values]
             if not all(_number(v) for v in amounts):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
@@ -254,16 +271,42 @@ def _check_companion_consistency(name, values, metrics):
                 total = math.fsum(amounts)
             except (OverflowError, ValueError):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
-            if not math.isfinite(total) or not close(total, pnl):
+            if not math.isfinite(total) or (_number(pnl) and not close(total, pnl)):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            winners = [v for v in amounts if v > 0]
+            losers = [v for v in amounts if v <= 0]
+            try:
+                derived = {'winners': len(winners), 'losers': len(losers),
+                           'gross_profit': math.fsum(winners), 'gross_loss': abs(math.fsum(losers))}
+            except (OverflowError, ValueError):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            if any(_number(metrics.get(k)) and not close(metrics[k], v) for k, v in derived.items()):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
     else:
         checks = [(metrics.get('initial_capital'), 0), (metrics.get('final_capital'), -1)]
+        if not values and metrics.get('total_trades') == 0 and metrics.get('total_pnl') == 0 and all(_number(v) for v, _ in checks) and close(checks[0][0], checks[1][0]):
+            return
         if any(_number(expected) for expected, _ in checks):
             if not values or any(not isinstance(v, Mapping) or _epoch_ms(v.get('timestamp')) is None or not _number(v.get('equity')) for v in values):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
             ordered = sorted(values, key=lambda v: _epoch_ms(v['timestamp']))
             if any(_number(expected) and not close(ordered[index]['equity'], expected) for expected, index in checks):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
+        if values and any(_number(metrics.get(k)) for k in ('max_drawdown_abs', 'max_drawdown_pct')):
+            if any(not isinstance(v, Mapping) or _epoch_ms(v.get('timestamp')) is None or not _number(v.get('equity')) for v in values):
+                raise ReportIntegrityError('companion disagrees with replay metrics')
+            ordered = sorted(values, key=lambda v: _epoch_ms(v['timestamp']))
+            peak = ordered[0]['equity']
+            worst_pct, worst_abs = 0.0, 0.0
+            for point in ordered:
+                peak = max(peak, point['equity'])
+                gap = peak - point['equity']
+                pct = gap / peak * 100 if peak > 0 else 0.0
+                if pct > worst_pct:
+                    worst_pct, worst_abs = pct, gap
+            for key, actual in (('max_drawdown_pct', worst_pct), ('max_drawdown_abs', worst_abs)):
+                if _number(metrics.get(key)) and not close(metrics[key], actual):
+                    raise ReportIntegrityError('companion disagrees with replay metrics')
 
 
 def _points(values):
@@ -383,6 +426,8 @@ def build_performance(store, *, campaign_id, candidate_id):
                     raise ReportIntegrityError('invalid companion references')
                 _companion_binding(row, details, refs, candidate_id)
                 for name, ref in refs.items():
+                    if _other_snapshot_root(ref):
+                        continue
                     raw = _verified_companion(ref, candidate_id, gate, name)
                     try:
                         values = json.loads(raw)

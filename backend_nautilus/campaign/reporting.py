@@ -869,13 +869,18 @@ _PUBLIC_PARAMETER_AXES = frozenset({'cooldown_seconds', 'stop_loss', 'stop_loss.
     'take_profit', 'take_profit.value', 'take_profit_2', 'take_profit_2.value'})
 
 
+def _public_parameter_axis(name):
+    return isinstance(name, str) and (name in _PUBLIC_PARAMETER_AXES or re.fullmatch(
+        r'(?:required_conditions|optional_conditions)\.[0-9]+\.value', name) is not None)
+
+
 def public_parameters_json(raw):
     """Project the approved-parameter schema without reflecting arbitrary names."""
     if raw is None:
         return None
     try:
         data = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -903,9 +908,8 @@ def public_parameters_json(raw):
         axes = source.get('parameters')
         if isinstance(axes, dict):
             safe_axes = {}
-            for name in _PUBLIC_PARAMETER_AXES:
-                spec = axes.get(name)
-                if isinstance(spec, dict):
+            for name, spec in axes.items():
+                if _public_parameter_axis(name) and isinstance(spec, dict):
                     fields = {key: spec[key] for key in ('step', 'n_steps', 'min', 'max')
                               if key in spec and number(spec[key])}
                     if fields:
@@ -933,7 +937,7 @@ _OOS_ENUMS = {
 
 _PUBLIC_NUMERIC_FIELDS = frozenset('total_trades min_trades max_ticks age_days live_trade_count replay_trade_count trade_count bar_window_tolerance n_trials value bound threshold robust_fraction n_neighbours n_robust n_invalid offset trades pnl max_profitable_fold_share max_fold_profit_share oos_profitable_count median_decay_pct dsr total_pnl discarded_by_prefilter not_shortlisted dispatch_count objective min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl id index bar_diff min_sessions max_age_days now_ms'.split())
 _PUBLIC_BOOLEAN_FIELDS = frozenset('loaded_ok has_evaluation_evidence signals_present gate_status_present days_missing is_promotable window_matched below_min live_content_bound matched robust accept_warning_opt_in accept_caution_opt_in any_bound_fresh_but_failing'.split())
-_PUBLIC_OBJECT_FIELDS = frozenset('criteria dsr pbo bootstrap montecarlo oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
+_PUBLIC_OBJECT_FIELDS = frozenset('criteria dsr pbo bootstrap montecarlo bootstrap_pnl_ci_low mc_p_value oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
 _PUBLIC_LIST_FIELDS = frozenset('points comparisons folds shortlist bound_fresh_verdicts'.split())
 _SCENARIO_RECEIPT_VERDICTS = frozenset(('ROBUST', 'CAUTION', 'REJECT', 'INCONCLUSIVE'))
 _PUBLIC_ENUM_FIELDS = {**_OOS_ENUMS,
@@ -966,7 +970,9 @@ _PUBLIC_GATE_FIELDS = {
     'optimization': frozenset('verdict shortlist winner discarded_by_prefilter not_shortlisted dispatch_count base_config_id promoted_config_id'.split()),
 }
 _PUBLIC_CHILD_FIELDS = {
-    'criteria': frozenset(('dsr', 'pbo', 'bootstrap', 'montecarlo')),
+    'criteria': frozenset(('dsr', 'pbo', 'bootstrap', 'montecarlo', 'bootstrap_pnl_ci_low', 'mc_p_value')),
+    'bootstrap_pnl_ci_low': frozenset(('status', 'value', 'bound', 'reason')),
+    'mc_p_value': frozenset(('status', 'value', 'bound', 'reason')),
     'dsr': frozenset(('status', 'value', 'bound', 'reason')),
     'pbo': frozenset(('status', 'value', 'bound', 'reason')),
     'bootstrap': frozenset(('status', 'value', 'bound', 'reason')),
@@ -987,7 +993,7 @@ _PUBLIC_CHILD_FIELDS = {
     'winner': frozenset(('point_id', 'objective', 'yaml_sha256')),
     'scenarios': frozenset(('verdict', 'details')),
     'latency': frozenset(('verdict', 'details')),
-    'details': frozenset(('reason', 'accept_caution_opt_in', 'any_bound_fresh_but_failing', 'age_days')),
+    'details': frozenset(('reason', 'accept_caution_opt_in', 'any_bound_fresh_but_failing', 'age_days', 'best_verdict', 'bound_fresh_verdicts')),
 }
 
 
@@ -1023,7 +1029,7 @@ def _public_details(details, gate_id, verdict):
                 result[key] = item
             elif key == 'point_id' and isinstance(item, str) and re.fullmatch(r'p[0-9]{4,}', item):
                 result[key] = item
-            elif key == 'parameter' and isinstance(item, str) and item in _PUBLIC_PARAMETER_AXES:
+            elif key == 'parameter' and _public_parameter_axis(item):
                 result[key] = item
             elif key in _PUBLIC_OBJECT_FIELDS and isinstance(item, Mapping):
                 result[key] = project(item, context=key)
@@ -1038,7 +1044,21 @@ def _public_details(details, gate_id, verdict):
                 result[key] = values
         return result
 
-    return project(details)
+    result = project(details)
+    if gate_id == 'static_validation' and isinstance(details.get('errors'), list):
+        errors = details['errors']
+        result['error_count'] = len(errors)
+        codes = {f'R{n:02}' for n in range(1, 9)} | {'RA01'}
+        result['error_codes'] = sorted({match.group(1) for error in errors if isinstance(error, str)
+                                        for match in [re.match(r'^(R(?:0[1-8])|RA01)(?=\b|:)', error)]
+                                        if match and match.group(1) in codes})
+    if gate_id == 'semantic_verification' and isinstance(details.get('examples'), list):
+        examples = details['examples']
+        result['example_count'] = len(examples)
+        result['matched_count'] = sum(1 for example in examples if isinstance(example, Mapping) and example.get('matched') is True)
+    if gate_id == 'testnet' and isinstance(details.get('session_ids'), list):
+        result['session_count'] = len(details['session_ids'])
+    return result
 
 
 def build_candidate_status_report(
