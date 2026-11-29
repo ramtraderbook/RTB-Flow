@@ -474,10 +474,11 @@ def test_nautilus_cache_status_endpoint_leverages_check():
         assert "uncovered_dates" in j or "missing_dates" in j or "build_command" in j
 
 
-def test_build_nautilus_success_contract_returns_job_with_key_fields():
+def test_build_nautilus_success_contract_returns_job_with_key_fields(tmp_path, monkeypatch):
     """PR2-4: POST /api/cache/build-nautilus accepts params, returns 200 + job shape (job_id, status, dates, build_type=nautilus).
     Uses patch on venv resolver so test is hermetic (no real venv required for route contract).
     """
+    monkeypatch.chdir(tmp_path)  # The build endpoint opens logs/ before spawning.
     app = _make_app_with_cache()
     body = {
         "date_from": "2026-03-10",
