@@ -887,6 +887,14 @@ def public_parameters_json(raw):
             return False
 
     result = {}
+    threshold = data.get('threshold')
+    if number(threshold):
+        result['threshold'] = threshold
+    elif isinstance(threshold, dict):
+        fields = {key: threshold[key] for key in ('min', 'max', 'step')
+                  if key in threshold and number(threshold[key])}
+        if fields:
+            result['threshold'] = fields
     for section in ('optimization', 'oat'):
         source = data.get(section)
         if not isinstance(source, dict):
@@ -927,7 +935,9 @@ _PUBLIC_NUMERIC_FIELDS = frozenset('total_trades min_trades max_ticks age_days l
 _PUBLIC_BOOLEAN_FIELDS = frozenset('loaded_ok has_evaluation_evidence signals_present gate_status_present days_missing is_promotable window_matched below_min live_content_bound matched robust accept_warning_opt_in accept_caution_opt_in any_bound_fresh_but_failing'.split())
 _PUBLIC_OBJECT_FIELDS = frozenset('criteria dsr pbo bootstrap montecarlo oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
 _PUBLIC_LIST_FIELDS = frozenset('points comparisons folds shortlist bound_fresh_verdicts'.split())
+_SCENARIO_RECEIPT_VERDICTS = frozenset(('ROBUST', 'CAUTION', 'REJECT', 'INCONCLUSIVE'))
 _PUBLIC_ENUM_FIELDS = {**_OOS_ENUMS,
+    'best_verdict': _SCENARIO_RECEIPT_VERDICTS,
     'verdict': {'PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR', 'WARNING'},
     'wfo_verdict': {'PASS', 'FAIL', 'WARNING', 'INCONCLUSIVE'},
     'status': {'PASS', 'FAIL', 'INCONCLUSIVE', 'DIAGNOSTIC', 'VALID', 'INVALID', 'skipped'},
@@ -947,7 +957,7 @@ _PUBLIC_GATE_FIELDS = {
     'oos': _PUBLIC_REPLAY_FIELDS | {'window_matched'},
     'wfo': frozenset('max_profitable_fold_share max_fold_profit_share folds wfo_verdict accept_warning_opt_in oos_profitable_count median_decay_pct dsr'.split()),
     'sensitivity': frozenset(('criteria', 'oat', 'n_trials')),
-    'scenarios': frozenset(('accept_caution_opt_in', 'bound_fresh_verdicts')),
+    'scenarios': frozenset(('accept_caution_opt_in', 'bound_fresh_verdicts', 'best_verdict')),
     'latency': frozenset(('age_days', 'any_bound_fresh_but_failing')),
     'paper': frozenset('live_trade_count replay_trade_count trade_count bar_window_tolerance comparisons live_content_bound artifact_refs'.split()),
     'testnet': frozenset(('min_sessions', 'max_age_days', 'policy')),
@@ -1023,7 +1033,7 @@ def _public_details(details, gate_id, verdict):
                     if isinstance(entry, Mapping) and key in ('points', 'comparisons', 'folds'):
                         values.append(project(entry, context=key))
                     elif isinstance(entry, str) and ((key == 'shortlist' and re.fullmatch(r'p[0-9]{4,}', entry))
-                            or (key == 'bound_fresh_verdicts' and entry in _PUBLIC_ENUM_FIELDS['verdict'])):
+                            or (key == 'bound_fresh_verdicts' and entry in _SCENARIO_RECEIPT_VERDICTS)):
                         values.append(entry)
                 result[key] = values
         return result

@@ -525,6 +525,11 @@ def funnel_status(campaign_id: str):
             raise HTTPException(409, 'Campaign evidence integrity check failed')
         if campaign is None:
             return payload
+        for rows, field in ((payload['members'], 'cribado_artifact_sha256'),
+                            (payload['attempts'], 'artifact_sha256')):
+            for item in rows:
+                digest = item.get(field)
+                item[field] = digest if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) else None
         for discard in payload['discards']:
             if discard['reason'] not in {'terminal rejected', 'unverifiable Cribado artifact'}:
                 discard['reason'] = 'Motivo registrado no público'

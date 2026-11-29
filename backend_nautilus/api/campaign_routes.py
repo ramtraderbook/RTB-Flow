@@ -323,9 +323,7 @@ def list_candidates(campaign_id: str) -> list[dict[str, Any]]:
     """Lista los candidatos de una campana. 404 si `campaign_id` no existe."""
     with _store_session() as store:
         if store.get_campaign(campaign_id) is None:
-            raise HTTPException(
-                status_code=404, detail=f"campaign_id={campaign_id!r} not found"
-            )
+            raise HTTPException(status_code=404, detail="campaign not found")
         return _redact_campaign(store, campaign_id, [
             _row_to_candidate_dict(row)
             for row in store.list_candidates_for_campaign(campaign_id)
@@ -338,17 +336,12 @@ def get_transition_log(campaign_id: str, candidate_id: str) -> list[dict[str, An
     candidato no existen (o el candidato pertenece a OTRA campana)."""
     with _store_session() as store:
         if store.get_campaign(campaign_id) is None:
-            raise HTTPException(
-                status_code=404, detail=f"campaign_id={campaign_id!r} not found"
-            )
+            raise HTTPException(status_code=404, detail="campaign not found")
         candidate_row = store.get_candidate(candidate_id)
         if candidate_row is None or candidate_row["campaign_id"] != campaign_id:
             raise HTTPException(
                 status_code=404,
-                detail=(
-                    f"candidate_id={candidate_id!r} not found under "
-                    f"campaign_id={campaign_id!r}"
-                ),
+                detail="candidate not found",
             )
         return _redact_campaign(store, campaign_id, [
             _row_to_transition_dict(row) for row in store.list_transitions(candidate_id)
@@ -366,7 +359,7 @@ def get_candidate_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
                 store, campaign_id=campaign_id, candidate_id=candidate_id
             )
         except (CampaignNotFound, CandidateNotFound) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail='campaign not found' if isinstance(exc, CampaignNotFound) else 'candidate not found') from exc
         except ReportIntegrityError as exc:
             gate_id = getattr(exc, 'public_gate_id', None)
             detail = 'Campaign evidence integrity check failed'
@@ -383,7 +376,7 @@ def get_candidate_performance(campaign_id: str, candidate_id: str) -> dict[str, 
         try:
             return _redact_campaign(store, campaign_id, performance.build_performance(store, campaign_id=campaign_id, candidate_id=candidate_id))
         except (CampaignNotFound, CandidateNotFound) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail='campaign not found' if isinstance(exc, CampaignNotFound) else 'candidate not found') from exc
 
 
 @router.get("/{campaign_id}/candidates/{candidate_id}/run-report")
@@ -396,7 +389,7 @@ def get_run_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
                 store, campaign_id=campaign_id, candidate_id=candidate_id
             )
         except (CampaignNotFound, CandidateNotFound) as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail='campaign not found' if isinstance(exc, CampaignNotFound) else 'candidate not found') from exc
         except ReportIntegrityError as exc:
             raise HTTPException(status_code=409, detail="Campaign evidence integrity check failed") from exc
         payload = dataclasses.asdict(report)

@@ -62,6 +62,34 @@ def test_run_report_projects_approved_parameters_without_hostile_fields(setup):
     assert '/private' not in r.text and '2026-05-01' not in r.text
 
 
+@pytest.mark.parametrize('threshold', [0.5, {'min': 1, 'max': 10, 'step': 1}])
+def test_run_report_preserves_approved_legacy_threshold(setup, threshold):
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    client, db, _ = setup
+    params = {'threshold': threshold, '/private/key': '/private/value'}
+    raw = json.dumps(params, sort_keys=True)
+    with sqlite3.connect(db) as con:
+        con.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1 WHERE candidate_id=?',
+                    (raw, compute_params_sha256(raw), 'cand1'))
+    r = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert r.status_code == 200 and r.json()['inferred_parameters_approved'] is True
+    assert json.loads(r.json()['inferred_parameters_json']) == {'threshold': threshold}
+    assert '/private' not in r.text
+    with sqlite3.connect(db) as con:
+        assert con.execute('SELECT params_json FROM campaign_candidates WHERE candidate_id=?', ('cand1',)).fetchone()[0] == raw
+
+
+def test_legacy_threshold_drops_untyped_and_unknown_values(setup):
+    client, db, _ = setup
+    raw = json.dumps({'threshold': {'min': 1, 'max': '/private/value', 'step': True, '/private/key': 2}})
+    with sqlite3.connect(db) as con:
+        con.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', (raw, 'cand1'))
+    r = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert r.status_code == 200
+    assert json.loads(r.json()['inferred_parameters_json']) == {'threshold': {'min': 1}}
+    assert '/private' not in r.text
+
+
 def test_run_report_rejects_untrusted_digest_projection(setup):
     client, db, _ = setup
     with sqlite3.connect(db) as con:
@@ -103,6 +131,64 @@ def test_report_smoke_projects_only_typed_known_evidence(setup):
     assert '/private' not in r.text and 'unknown_field' not in r.text and 'diagnostic' not in r.text
     with sqlite3.connect(db) as con:
         assert json.loads(con.execute("SELECT details_json FROM campaign_gate_results WHERE gate_id='smoke'").fetchone()[0]) == details
+
+
+@pytest.mark.parametrize('receipt', ['ROBUST', 'CAUTION', 'REJECT', 'INCONCLUSIVE'])
+def test_scenario_receipt_enum_excludes_untrusted_values(setup, receipt):
+    client, db, tmp = setup
+    gid = gate(db, 'scenarios', artifact(tmp / 'scenario.json', {}),
+               {'best_verdict': receipt, 'bound_fresh_verdicts': [receipt, '/private/receipt']})
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_gate_results SET verdict='FAIL' WHERE id=?", (gid,))
+    r = client.get(REPORT)
+    assert r.status_code == 200
+    details = next(s for s in r.json()['stages'] if s['gate_id'] == 'scenarios')['details']
+    assert details['best_verdict'] == receipt and details['bound_fresh_verdicts'] == [receipt]
+    assert '/private' not in r.text
+
+
+def test_scenario_report_preserves_receipt_verdicts_without_mutation(setup):
+    client, db, tmp = setup
+    details = {'best_verdict': 'CAUTION', 'bound_fresh_verdicts': ['CAUTION', 'REJECT', 'INCONCLUSIVE'],
+               'accept_caution_opt_in': False, 'message': '/private/diagnostic'}
+    gid = gate(db, 'scenarios', artifact(tmp / 'scenario.json', {}), details)
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_gate_results SET verdict='FAIL' WHERE id=?", (gid,))
+    r = client.get(REPORT)
+    assert r.status_code == 200
+    panel = next(s for s in r.json()['stages'] if s['gate_id'] == 'scenarios')
+    assert panel['verdict'] == 'FAIL' and panel['integrity_checked'] is True
+    assert panel['details'] == {k: v for k, v in details.items() if k != 'message'}
+    with sqlite3.connect(db) as con:
+        assert json.loads(con.execute('SELECT details_json FROM campaign_gate_results WHERE id=?', (gid,)).fetchone()[0]) == details
+
+
+@pytest.mark.parametrize('candidate_id', ['20260501', '2026-05-01'])
+@pytest.mark.parametrize('endpoint', ['report', 'run-report', 'performance', 'transitions'])
+def test_missing_candidate_errors_do_not_echo_reserved_token(setup, candidate_id, endpoint):
+    client, _, _ = setup
+    r = client.get('/api/campaigns/camp1/candidates/' + candidate_id + '/' + endpoint)
+    assert r.status_code == 404
+    assert r.json() == {'detail': 'candidate not found'}
+    assert candidate_id not in r.text
+
+
+def test_funnel_digests_are_publicly_typed_without_mutation(setup):
+    from backend_nautilus.campaign.funnel import FunnelStore
+    client, db, _ = setup
+    FunnelStore(db)
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO campaign_funnels VALUES ('camp1','funnel-v1',2,'FROZEN',0,NULL,1)")
+        con.execute("INSERT INTO campaign_funnel_members VALUES ('camp1',1,'cand1',1,1,?)", ('/private/receipt',))
+        con.execute("INSERT INTO campaign_funnel_attempts VALUES ('camp1',1,'cand1',2,'FAIL',?,1)", ('a' * 64,))
+        con.execute("INSERT INTO campaign_funnel_events VALUES ('camp1',2,'cand1',3,'REJECTED_DOWNSTREAM',?,2)", ('/private/event',))
+    r = client.get('/api/campaigns/camp1/funnel')
+    assert r.status_code == 200 and '/private' not in r.text
+    assert r.json()['members'][0]['cribado_artifact_sha256'] is None
+    assert [a['artifact_sha256'] for a in r.json()['attempts']] == ['a' * 64, None]
+    with sqlite3.connect(db) as con:
+        assert con.execute('SELECT cribado_artifact_sha256 FROM campaign_funnel_members').fetchone()[0] == '/private/receipt'
+        assert con.execute('SELECT artifact_sha256 FROM campaign_funnel_events').fetchone()[0] == '/private/event'
 
 
 def test_smoke_run_report_validates_status(setup):
