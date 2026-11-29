@@ -1,0 +1,60 @@
+name: covered_bear_trend_pullback
+version: '1.0'
+description: Offline research only. Trend rally in RSI with negative slow MACD and
+  strength.
+direction: SHORT
+enabled: true
+primary_timeframe: 5m
+cooldown_seconds: 3600
+max_daily_trades: 3
+allowed_market_modes:
+- TRENDING_BEARISH
+required_conditions:
+- module: technical
+  indicator: rsi
+  timeframe: 15m
+  operator: '>='
+  value: 55
+  description: rsi 15m >= 55
+- module: technical
+  indicator: rsi
+  timeframe: 15m
+  operator: <=
+  value: 65
+  description: rsi 15m <= 65
+- module: technical
+  indicator: macd
+  timeframe: 1h
+  operator: <
+  value: 0
+  description: macd 1h < 0
+- module: technical
+  indicator: adx
+  timeframe: 1h
+  operator: '>='
+  value: 25
+  description: adx 1h >= 25
+optional_conditions:
+  min_required: 0
+  conditions: []
+exit_conditions: []
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+take_profit:
+  type: rr_ratio
+  value: 1.8
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  max_hold_seconds: 7200
+  context_invalidation: true
+  exit_on_exhaustion: false
+tags:
+- offline-research
+- covered-window
+- six-total-budget
