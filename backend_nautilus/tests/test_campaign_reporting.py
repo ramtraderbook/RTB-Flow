@@ -148,10 +148,13 @@ def test_sensitivity_without_oat_preserves_details(tmp_path):
     (1, 3, None, 0, 0, 6), (2, 2, 'p0001', 1, 2, 7),
 ])
 def test_optimization_real_checkpoint_report(tmp_path, monkeypatch, steps, k, rejected, discarded, not_shortlisted, dispatches):
-    from backend_nautilus.tests.test_campaign_optimization_integration import _opt_store, _run, _Child
+    from backend_nautilus.tests.test_campaign_optimization_integration import (
+        _opt_store, _run, _Child, opt_wrapper as wrapper,
+    )
     from backend_nautilus.approval import optimization_checkpoint as checkpoint
-    from scripts import run_campaign_optimization as wrapper
     from pathlib import Path
+
+    # Patch the exact module _Child calls; cache tests can re-import scripts during collection.
     monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(checkpoint, '_load_strategy', lambda x: x)
