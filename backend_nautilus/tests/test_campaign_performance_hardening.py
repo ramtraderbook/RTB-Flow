@@ -152,3 +152,31 @@ def test_writer_snapshot_read_with_configured_root(tmp_path, monkeypatch, use_de
     path, data = driver._snapshot_artifact(str(source))
     assert performance._verified_companion({'path': path, 'sha256': hashlib.sha256(data).hexdigest()}, 'c', 'replay', 'equity') == b'[]'
     store.close()
+
+
+def _sealed_metrics(tmp, sealed):
+    return artifact(tmp / 'metrics.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01',
+        'date_to': '2026-04-30', 'execution_mode': 'nautilus_trade_fill',
+        'total_trades': 2, 'total_pnl': 5, 'companion_sha256': sealed,
+    })
+
+
+@pytest.mark.parametrize('stage', ['replay', 'oos'])
+def test_sealed_metrics_refuse_foreign_companion_with_identical_aggregates(setup, stage):
+    client, db, tmp = setup
+    own = artifact(tmp / 'own.json', [{'pnl_net': 2}, {'pnl_net': 3}])
+    foreign = artifact(tmp / 'foreign.json', [{'pnl_net': 1}, {'pnl_net': 4}])
+    ref = _sealed_metrics(tmp, {'trades': own['sha256']})
+    gate(db, stage, ref, {'companion_artifacts': {'trades': foreign}}, bind_oos=stage == 'oos')
+    assert response(client).status_code == 409
+
+
+def test_sealed_metrics_matching_companion_is_snapshot_verified(setup):
+    client, db, tmp = setup
+    own = artifact(tmp / 'own.json', [{'pnl_net': 2}, {'pnl_net': 3}])
+    ref = _sealed_metrics(tmp, {'trades': own['sha256']})
+    gate(db, 'replay', ref, {'companion_artifacts': {'trades': own}})
+    r = response(client)
+    assert r.status_code == 200
+    assert r.json()['replay']['trades']['status'] == 'snapshot_verified'

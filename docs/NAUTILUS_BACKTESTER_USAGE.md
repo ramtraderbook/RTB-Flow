@@ -311,6 +311,10 @@ before this feature (byte-identical, gated on `accrued_funding != 0.0`).
 
 Key report fields (`metrics.json`):
 
+- `companion_sha256` — `{"trades": <sha256>, "equity": <sha256>}` of the exact
+  bytes of `trades.json` and `equity.json`, which are written before
+  `metrics.json`. Additive metadata (no PnL/fill/ordering effect); Campaign
+  reports use it to prove which replay produced each companion.
 - `funding_modeled` — `True` only when the flag is on, the lane is native,
   AND a funding table actually loaded with no validation error observed.
 - `funding_windows_charged` / `funding_windows_missing` /

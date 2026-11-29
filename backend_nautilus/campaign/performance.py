@@ -207,7 +207,24 @@ def _companion_binding(row, details, refs, candidate_id):
     return True
 
 
-def _companion(row, details, name, candidate_id):
+def _check_sealed(payload, name, raw):
+    """Enforce provenance sealed by the producer inside the hash-verified metrics.
+
+    New Replay runs stamp `companion_sha256` in metrics.json with the digest of
+    the exact trades/equity bytes they wrote. When present, a companion must
+    match it; legacy runs without the field keep the consistency checks only.
+    """
+    if 'companion_sha256' not in payload:
+        return False
+    sealed = payload.get('companion_sha256')
+    if not isinstance(sealed, Mapping) or not isinstance(sealed.get(name), str):
+        raise ReportIntegrityError('invalid sealed companion digests')
+    if hashlib.sha256(raw).hexdigest() != sealed[name]:
+        raise ReportIntegrityError('companion does not match the sealed replay digest')
+    return True
+
+
+def _companion(row, details, name, candidate_id, payload=None):
     refs = details.get('companion_artifacts')
     if 'companion_artifacts' in details:
         if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
@@ -216,7 +233,8 @@ def _companion(row, details, name, candidate_id):
         if name not in refs or _other_snapshot_root(refs[name]):
             return 'unavailable', []
         raw = _verified_companion(refs[name], candidate_id, 'replay', name)
-        status = 'snapshot_verified' if bound else 'digest_verified'
+        sealed = _check_sealed(payload or {}, name, raw)
+        status = 'snapshot_verified' if bound or sealed else 'digest_verified'
     else:
         source = details.get('source_results_dir')
         if not isinstance(source, str) or not source:
@@ -237,6 +255,7 @@ def _companion(row, details, name, candidate_id):
             raw = companion_path.read_bytes()
         except (OSError, ValueError, RuntimeError):
             return 'unavailable', []
+        _check_sealed(payload or {}, name, raw)
         status = 'source_bound'
     try:
         result = json.loads(raw)
@@ -374,8 +393,8 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     result['execution']['exit_model'] = _closed(payload.get('exit_model'), EXIT_MODELS)
     result['execution']['fill_model'] = _fill_model(payload.get('fill_model'))
     result['breakdowns'] = _breakdowns(payload)
-    equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'])
-    trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'])
+    equity_status, equity = _companion(row, details, 'equity', candidate['candidate_id'], payload)
+    trade_status, trades = _companion(row, details, 'trades', candidate['candidate_id'], payload)
     if equity_status != 'unavailable':
         _check_companion_consistency('equity', equity, payload)
     if trade_status != 'unavailable':
@@ -429,6 +448,7 @@ def build_performance(store, *, campaign_id, candidate_id):
                     if _other_snapshot_root(ref):
                         continue
                     raw = _verified_companion(ref, candidate_id, gate, name)
+                    _check_sealed(payload, name, raw)
                     try:
                         values = json.loads(raw)
                         if not isinstance(values, list):
