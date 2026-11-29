@@ -1049,9 +1049,10 @@ def _public_details(details, gate_id, verdict):
         errors = details['errors']
         result['error_count'] = len(errors)
         codes = {f'R{n:02}' for n in range(1, 9)} | {'RA01'}
-        result['error_codes'] = sorted({match.group(1) for error in errors if isinstance(error, str)
-                                        for match in [re.match(r'^(R(?:0[1-8])|RA01)(?=\b|:)', error)]
-                                        if match and match.group(1) in codes})
+        # Canonical SemanticIssue text is "[ERROR][R01] ..."; older rows use "R01: ...".
+        result['error_codes'] = sorted({code for error in errors if isinstance(error, str)
+                                        for match in [re.match(r'^(?:\[[A-Z]+\])?\[(R0[1-8]|RA01)\]|^(R0[1-8]|RA01)(?=\b|:)', error)]
+                                        if match for code in [match.group(1) or match.group(2)] if code in codes})
     if gate_id == 'semantic_verification' and isinstance(details.get('examples'), list):
         examples = details['examples']
         result['example_count'] = len(examples)
@@ -1226,6 +1227,12 @@ def build_candidate_status_report(
                 integrity_checked = True
             except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
                 raise ReportIntegrityError('invalid optimization evidence') from exc
+        if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id == "replay" and (row["artifact_path"] or row["artifact_sha256"]):
+            try:
+                _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+            except ReportIntegrityError as exc:
+                exc.public_gate_id = gate_id
+                raise
         if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id in {"smoke", "cribado"}:
             try:
                 _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])

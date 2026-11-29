@@ -1,3 +1,4 @@
+import pathlib
 import hashlib
 import json
 from pathlib import Path
@@ -180,3 +181,39 @@ def test_sealed_metrics_matching_companion_is_snapshot_verified(setup):
     r = response(client)
     assert r.status_code == 200
     assert r.json()['replay']['trades']['status'] == 'snapshot_verified'
+
+
+@pytest.mark.parametrize('stage', ['replay', 'oos'])
+def test_sealed_mismatch_is_refused_even_under_another_snapshot_root(setup, stage):
+    import hashlib as _h
+    import sqlite3
+    client, db, tmp = setup
+    own = artifact(tmp / 'own.json', [{'pnl_net': 2}, {'pnl_net': 3}])
+    body = json.dumps([{'pnl_net': 1}, {'pnl_net': 4}]).encode()
+    digest = _h.sha256(body).hexdigest()
+    other = tmp / 'elsewhere' / '.campaign_snapshots'
+    other.mkdir(parents=True)
+    (other / (digest + '.json')).write_bytes(body)
+    ref = _sealed_metrics(tmp, {'trades': own['sha256']})
+    gid = gate(db, stage, ref, {'companion_artifacts': {'trades': own}}, bind_oos=stage == 'oos')
+    with sqlite3.connect(db) as con:
+        details = json.loads(con.execute('SELECT details_json FROM campaign_gate_results WHERE id=?', (gid,)).fetchone()[0])
+        details['companion_artifacts']['trades'] = {'path': str(other / (digest + '.json')), 'sha256': digest}
+        details['companion_binding']['digests']['trades'] = digest
+        con.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), gid))
+    r = response(client)
+    assert r.status_code == 409, r.text
+
+
+def test_companion_path_with_nul_is_refused(setup):
+    import sqlite3
+    client, db, tmp = setup
+    own = artifact(tmp / 'own.json', [{'pnl_net': 2}, {'pnl_net': 3}])
+    gid = gate(db, 'replay', metrics(tmp), {'companion_artifacts': {'trades': own}})
+    with sqlite3.connect(db) as con:
+        details = json.loads(con.execute('SELECT details_json FROM campaign_gate_results WHERE id=?', (gid,)).fetchone()[0])
+        snapshot = pathlib.Path(own['path'])
+        details['companion_artifacts']['trades']['path'] = str(snapshot.parent.parent / 'x\x00' / '.campaign_snapshots' / snapshot.name)
+        con.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), gid))
+    r = response(client)
+    assert r.status_code == 409, r.text

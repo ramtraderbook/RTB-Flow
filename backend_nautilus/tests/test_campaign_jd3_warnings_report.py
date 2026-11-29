@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from backend_nautilus.tests.test_campaign_performance import setup, artifact, gate
 
 REPORT = '/api/campaigns/camp1/candidates/cand1/report'
@@ -77,3 +79,44 @@ def test_transition_safe_actor(setup):
     r = client.get(BASE + 'transitions')
     assert r.status_code == 200
     assert r.json()[-1]['actor'] == 'operator.name@example'
+
+
+@pytest.mark.parametrize('actor', ['gate:replay', 'gate:approved_for_paper', 'driver'])
+def test_transition_keeps_canonical_automated_actors(setup, actor):
+    client, db, _ = setup
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,actor,ts_ms) VALUES ('camp1','cand1','IDEA','GENERATED',?,0)", (actor,))
+    r = client.get(BASE + 'transitions')
+    assert r.status_code == 200
+    assert r.json()[-1]['actor'] == actor
+
+
+@pytest.mark.parametrize('actor', ['gate:C:/private', 'gate:', 'gate:replay/../x'])
+def test_transition_refuses_malformed_gate_actor(setup, actor):
+    client, db, _ = setup
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,actor,ts_ms) VALUES ('camp1','cand1','IDEA','GENERATED',?,0)", (actor,))
+    r = client.get(BASE + 'transitions')
+    assert r.status_code == 200 and r.json()[-1]['actor'] is None
+
+
+def test_canonical_bracketed_static_errors_keep_rule_codes(setup):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'static.json', {})
+    gate(db, 'static_validation', ref, {'errors': ['[ERROR][R01] required condition missing', '[ERROR][RA01] bad archetype', 'free text C:/private']})
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_gate_results SET verdict='FAIL' WHERE gate_id='static_validation'")
+    details = panel(client, 'static_validation')
+    assert details['error_count'] == 3
+    assert details['error_codes'] == ['R01', 'RA01']
+    assert 'C:/private' not in json.dumps(details)
+
+
+def test_report_refuses_changed_replay_metrics(setup):
+    from backend_nautilus.tests.test_campaign_performance import metrics
+    client, db, tmp = setup
+    ref = metrics(tmp)
+    gate(db, 'replay', ref, {})
+    with open(ref['path'], 'ab') as fh:
+        fh.write(b' ')
+    assert client.get(REPORT).status_code == 409

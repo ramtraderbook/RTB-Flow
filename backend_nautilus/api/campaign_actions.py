@@ -257,7 +257,10 @@ def _public_job(record):
 
 @router.get('/jobs')
 def web_jobs(campaign_id: str):
-    return [_public_job(record) for record in job_runner.list(campaign_id)]
+    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+    payload = [_public_job(record) for record in job_runner.list(campaign_id)]
+    with _store_session() as store:
+        return _redact_campaign(store, campaign_id, payload)
 
 
 @router.get('/jobs/{job_id}')
@@ -265,7 +268,12 @@ def web_job(job_id: str):
     record = job_runner.get(job_id)
     if record is None:
         raise HTTPException(404, 'job not found')
-    return _public_job(record)
+    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+    campaign_id = record.get('campaign_id') if isinstance(record, dict) else None
+    if not isinstance(campaign_id, str):
+        raise HTTPException(404, 'job not found')
+    with _store_session() as store:
+        return _redact_campaign(store, campaign_id, _public_job(record))
 
 
 def _validate_lexical_path(value, name):

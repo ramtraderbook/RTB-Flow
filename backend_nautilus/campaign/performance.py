@@ -145,7 +145,9 @@ def _epoch_ms(value):
 def _within_window(value, lower, boundary, *, terminal):
     t = _epoch_ms(value)
     if t is None:
-        return not isinstance(value, (int, float)) or isinstance(value, bool)
+        # Only an absent timestamp is tolerated; a present value that does not
+        # parse (invalid calendar date, out of range, wrong type) fails closed.
+        return value is None
     if lower <= t < boundary:
         return True
     if not terminal or t != boundary:
@@ -169,6 +171,8 @@ def _other_snapshot_root(ref):
     path, digest = ref.get('path'), ref.get('sha256')
     if not isinstance(path, str) or not isinstance(digest, str) or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
         return False
+    if '\x00' in path:
+        raise ReportIntegrityError('invalid companion reference')
     candidate = Path(path)
     return candidate.name == digest + '.json' and candidate.parent.name == '.campaign_snapshots' and candidate.parent.resolve() != snapshots
 
@@ -224,12 +228,23 @@ def _check_sealed(payload, name, raw):
     return True
 
 
+def _check_sealed_ref(payload, name, ref):
+    """Compare the declared companion digest with the sealed one before any skip."""
+    if 'companion_sha256' not in payload:
+        return
+    sealed = payload.get('companion_sha256')
+    if not isinstance(sealed, Mapping) or not isinstance(sealed.get(name), str) or not isinstance(ref, Mapping) or ref.get('sha256') != sealed[name]:
+        raise ReportIntegrityError('companion does not match the sealed replay digest')
+
+
 def _companion(row, details, name, candidate_id, payload=None):
     refs = details.get('companion_artifacts')
     if 'companion_artifacts' in details:
         if not isinstance(refs, Mapping) or not set(refs) <= {'equity', 'trades'}:
             raise ReportIntegrityError('invalid companion references')
         bound = _companion_binding(row, details, refs, candidate_id)
+        if name in refs:
+            _check_sealed_ref(payload or {}, name, refs[name])
         if name not in refs or _other_snapshot_root(refs[name]):
             return 'unavailable', []
         raw = _verified_companion(refs[name], candidate_id, 'replay', name)
@@ -445,6 +460,7 @@ def build_performance(store, *, campaign_id, candidate_id):
                     raise ReportIntegrityError('invalid companion references')
                 _companion_binding(row, details, refs, candidate_id)
                 for name, ref in refs.items():
+                    _check_sealed_ref(payload, name, ref)
                     if _other_snapshot_root(ref):
                         continue
                     raw = _verified_companion(ref, candidate_id, gate, name)

@@ -65,3 +65,14 @@ def test_inconsistent_derived_aggregates_refused(setup, field, bad):
     data[field] = bad
     gate(db, 'replay', metrics(tmp, **data), {'companion_artifacts': {'equity': equity, 'trades': trades}})
     assert response(client).status_code == 409
+
+
+@pytest.mark.parametrize('value', ['2026-04-31T12:00:00Z', '10000-01-01T00:00:00Z', 'not a date', ''])
+def test_present_unparseable_timestamp_fails_window_check(value):
+    from backend_nautilus.campaign import performance as perf
+    assert perf._within_window(value, 0, 10**13, terminal=True) is False
+
+
+def test_absent_timestamp_is_still_accepted():
+    from backend_nautilus.campaign import performance as perf
+    assert perf._within_window(None, 0, 10**13, terminal=True) is True
