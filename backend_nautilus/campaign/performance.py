@@ -14,6 +14,7 @@ from backend_nautilus.campaign.reporting import (
 )
 
 METRICS = frozenset('initial_capital final_capital total_pnl total_pnl_pct total_pnl_haircut total_pnl_pct_haircut total_trades winners losers win_rate win_rate_haircut gross_profit gross_loss profit_factor profit_factor_haircut avg_win avg_loss avg_trade expectancy avg_rr max_consecutive_wins max_consecutive_losses max_drawdown_pct max_drawdown_abs max_drawdown_pct_mtm max_drawdown_abs_mtm sharpe_ratio sortino_ratio sharpe_ratio_haircut sortino_ratio_haircut sqn calmar_ratio total_fees total_funding max_stagnation_days avg_duration_seconds avg_winner_duration_seconds avg_loser_duration_seconds median_duration_seconds liquidation_halts days_requested days_covered'.split())
+WFO_METRICS = frozenset('total_pnl total_pnl_pct total_trades win_rate sharpe_ratio profit_factor calmar_ratio max_drawdown_pct total_pnl_raw total_pnl_pct_raw haircut_roundtrip_bps'.split())
 EXECUTION = ('execution_mode', 'exit_model', 'fill_model', 'capital', 'leverage', 'slippage_pct', 'fees_pct', 'maker_fees_pct', 'funding_modeled')
 
 
@@ -61,13 +62,14 @@ def _verify_verdict(row, details, candidate_id):
 def _verify_lane(payload):
     # The backtester writes cache_source="none" for fresh replays (run_backtest_nautilus.py).
     if (payload.get('result_class') == 'SCREENING' or payload.get('cache_source') not in (None, 'none')
-            or payload.get('execution_mode') not in {'nautilus_trade_fill', 'compat_fixed_slippage', 'nautilus_l2_fill'}):
+            or payload.get('execution_mode') != 'nautilus_trade_fill'):
         raise ReportIntegrityError('artifact is not fresh Replay evidence')
 
 
 def _epoch_ms(value):
     if _number(value):
-        return int(value / 1000000 if abs(value) >= 1e17 else value / 1000 if abs(value) >= 1e14 else value * 1000 if abs(value) < 1e11 else value)
+        divisor = 1000000 if abs(value) >= 1e17 else 1000 if abs(value) >= 1e14 else None
+        return int(value // divisor if divisor and isinstance(value, int) else value / divisor if divisor else value * 1000 if abs(value) < 1e11 else value)
     if not isinstance(value, str):
         return None
     m = re.fullmatch(r'(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?', value)
@@ -85,6 +87,21 @@ def _epoch_ms(value):
         return seconds * 1000 + int(((m.group(7) or '') + '000')[:3])
     except (ValueError, OverflowError):
         return None
+
+
+def _within_window(value, lower, boundary, *, terminal):
+    t = _epoch_ms(value)
+    if t is None:
+        return True
+    if lower <= t < boundary:
+        return True
+    if not terminal or t != boundary:
+        return False
+    if _number(value):
+        scale = 1000000 if abs(value) >= 1e17 else 1000 if abs(value) >= 1e14 else 0.001 if abs(value) < 1e11 else 1
+        return value == boundary * scale
+    match = re.fullmatch(r'.*?(?:\.(\d+))?(?:Z|[+-]\d\d:\d\d)?', value)
+    return bool(match) and not any(c != '0' for c in (match.group(1) or ''))
 
 
 def _verified_companion(ref, candidate_id, gate, name):
@@ -197,9 +214,10 @@ def _replay(store, campaign_id, candidate, row, *, companions):
     upper = _epoch_ms(window_to + 'T23:59:59.999Z')
     points = _points(equity)
     mapped = [_trade(t) for t in trades]
-    if any(t is not None and not lower <= t <= upper for value in equity if isinstance(value, Mapping) for t in [_epoch_ms(value.get('timestamp'))]) or any(
-        t[key] is not None and not lower <= t[key] <= upper
-        for t in mapped for key in ('entry_time_ms', 'exit_time_ms')
+    boundary = upper + 1
+    if any(not _within_window(value.get('timestamp'), lower, boundary, terminal=True) for value in equity if isinstance(value, Mapping)) or any(
+        not _within_window(value.get(key), lower, boundary, terminal=(key == 'exit_time'))
+        for value in trades if isinstance(value, Mapping) for key in ('entry_time', 'exit_time')
     ):
         raise ReportIntegrityError('companion timestamp outside replay window')
     result['equity'] = {'status': equity_status, 'points': points, 'initial_capital': result['metrics'].get('initial_capital')}
@@ -258,7 +276,7 @@ def build_performance(store, *, campaign_id, candidate_id):
                 if not isinstance(fold, Mapping):
                     raise ReportIntegrityError('invalid WFO fold')
                 fid, decay = fold.get('fold_id'), fold.get('decay_pct')
-                folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index, 'decay_pct': decay if _number(decay) else None, 'is_metrics': _metrics(fold.get('is_metrics')), 'oos_metrics': _metrics(fold.get('oos_metrics'))})
+                folds.append({'fold_id': fid if isinstance(fid, int) and not isinstance(fid, bool) else index, 'decay_pct': decay if _number(decay) else None, 'is_metrics': {k: v for k, v in (fold.get('is_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('is_metrics'), Mapping) else {}, 'oos_metrics': {k: v for k, v in (fold.get('oos_metrics') or {}).items() if k in WFO_METRICS and _number(v)} if isinstance(fold.get('oos_metrics'), Mapping) else {}})
             panel = {'gate_result_id': row['id'], 'verdict': row['verdict'], 'summary': summary, 'folds': folds}
         _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=gate, details=panel)
         result[gate] = panel
@@ -275,7 +293,9 @@ def build_summary(store, *, campaign_id, candidate_id):
     # The summary also exposes stage verdicts: apply the same checks as the
     # detailed projection, and do not surface an unbound OOS attempt.
     panels = build_performance(store, campaign_id=campaign_id, candidate_id=candidate_id)
-    stages = {k: v['verdict'] for k, v in rows.items()
-              if k not in ('replay', 'wfo', 'oos') or panels[k] is not None}
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    report = build_candidate_status_report(store, campaign_id=campaign_id, candidate_id=candidate_id)
+    stages = {stage.gate_id: stage.verdict for stage in report.stages if stage.present
+              and (stage.gate_id not in ('wfo', 'oos') or stage.verdict == 'ENGINE_ERROR' or panels[stage.gate_id] is not None)}
     keys = ('total_trades', 'total_pnl', 'total_pnl_haircut', 'total_pnl_pct', 'profit_factor', 'win_rate', 'max_drawdown_pct', 'sharpe_ratio')
     return {'replay_verdict': replay['verdict'], **{k: replay['metrics'].get(k) for k in keys}, 'window_from': replay['window']['from'], 'window_to': replay['window']['to'], 'stages': stages}

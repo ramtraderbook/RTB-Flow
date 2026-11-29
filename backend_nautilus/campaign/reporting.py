@@ -1086,7 +1086,7 @@ def build_candidate_status_report(
                 present=True,
                 verdict=stored_verdict,
                 gate_result_id=row["id"],
-                artifact_path=row["artifact_path"],
+                artifact_path=None if gate_id == "oos" else row["artifact_path"],
                 artifact_sha256=row["artifact_sha256"],
                 produced_at_ms=row["produced_at_ms"],
                 linked_to_transition=row["id"] in linked_gate_result_ids,

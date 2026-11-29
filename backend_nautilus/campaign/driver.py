@@ -1185,13 +1185,15 @@ class CampaignDriver:
             expected_oos_from=oos_from, expected_oos_to=oos_to,
         )
         if result.artifact_sha256 is None:
-            return result
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason='OOS metrics snapshot unavailable')
         try:
             snapshot, artifact = self._snapshot_artifact(str(Path(results_dir) / 'metrics.json'))
             if hashlib.sha256(artifact).hexdigest() != result.artifact_sha256:
                 raise ValueError('metrics changed after evaluation')
         except (OSError, ValueError):
-            return result
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason='OOS metrics snapshot unavailable')
         companions = {}
         for name in ('equity', 'trades'):
             try:

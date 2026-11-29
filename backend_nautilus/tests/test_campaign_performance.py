@@ -2,6 +2,7 @@
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -387,7 +388,7 @@ def test_oos_binding_required_and_consumed_result_published(setup):
     assert response(client).json()['oos'] is None
 
 
-def test_oos_snapshot_failure_keeps_gate_result(tmp_path, monkeypatch):
+def test_oos_snapshot_failure_refuses_gate_result(tmp_path, monkeypatch):
     from backend_nautilus.tests import test_campaign_driver as d
     db, store = d._make_store(tmp_path)
     d._seed_campaign(db, 'camp1')
@@ -399,17 +400,9 @@ def test_oos_snapshot_failure_keeps_gate_result(tmp_path, monkeypatch):
         raise OSError('snapshot failure')
     monkeypatch.setattr(driver, '_snapshot_artifact', failure)
     result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(oos_results_dir=str(directory))))
-    assert result.verdict.value == 'PASS'
-    assert result.artifact_path == str(directory / 'metrics.json')
+    assert result.verdict.value == 'ENGINE_ERROR'
+    assert result.artifact_path is None and result.artifact_sha256 is None
     assert 'source_results_dir' not in result.details
-    from backend_nautilus.api import campaign_routes
-    monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
-    with TestClient(_make_test_app()) as client:
-        report = client.get('/api/campaigns/camp1/candidates/cand1/report')
-        assert report.status_code == 200
-        assert 'source_results_dir' not in report.text
-        assert any(stage['gate_id'] == 'oos' and stage['verdict'] == 'PASS'
-                   for stage in report.json()['stages'])
     store.close()
 
 
@@ -423,3 +416,130 @@ def test_lane_honours_canonical_cache_source_literal(cache_source, fresh):  # JD
     else:
         with pytest.raises(ReportIntegrityError):
             _verify_lane(payload)
+
+
+@pytest.mark.parametrize('name,row,expected', [
+    ('trades', {'entry_time': 1777593600000000000}, 409),
+    ('trades', {'exit_time': 1777593600000000000}, 200),
+    ('trades', {'exit_time': 1777593600000000001}, 409),
+    ('equity', {'timestamp': '2026-05-01T00:00:00.000001Z', 'equity': 1}, 409),
+])
+def test_terminal_boundary_exactness(setup, name, row, expected):
+    client, db, tmp = setup
+    companion = artifact(tmp / (name + '.json'), [row])
+    gate(db, 'replay', metrics(tmp), {'companion_artifacts': {name: companion}})
+    assert response(client).status_code == expected
+
+
+def test_summary_keeps_wfo_engine_error(setup):
+    client, db, tmp = setup
+    gate(db, 'replay', metrics(tmp))
+    gid = gate(db, 'wfo', artifact(tmp / 'wfo.json', {}))
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_gate_results SET verdict='ENGINE_ERROR' WHERE id=?", (gid,))
+    item = next(i for i in client.get('/api/campaigns/results/page').json()['items'] if i['kind'] == 'candidate_result')
+    assert item['summary']['stages']['wfo'] == 'ENGINE_ERROR'
+
+
+REPORT = '/api/campaigns/camp1/candidates/cand1/report'
+RESULTS = '/api/campaigns/results/page'
+
+
+@pytest.mark.parametrize('offset', [-1, 0])
+def test_jd001_terminal_equity(setup, offset):  # S4/C2
+    client, db, tmp = setup
+    end_ns = 1777593600000000000  # Midnight after the last IS day.
+    equity = artifact(tmp / 'equity.json', [
+        {'timestamp': end_ns - 1_000_000_000, 'equity': 1000},
+        {'timestamp': end_ns + offset, 'equity': 999},
+    ])
+    gate(db, 'replay', metrics(tmp), {'companion_artifacts': {'equity': equity}})
+    r = response(client)
+    assert r.status_code == 200, r.text
+    if offset == -1:
+        assert r.json()['replay']['equity']['points'][-1]['t'] == 1777593599999
+
+
+def test_jd002_wfo_keeps_canonical_numeric_fields(setup):  # C2
+    client, db, tmp = setup
+    expected = {'total_pnl': 7, 'total_pnl_raw': 8,
+                'total_pnl_pct_raw': 2.5, 'haircut_roundtrip_bps': 2}
+    segment = {**expected, 'source_dir': 'C:/2026-05-01'}
+    gate(db, 'wfo', artifact(tmp / 'wfo.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'verdict': 'PASS',
+        'folds': [{'is_metrics': segment, 'oos_metrics': segment}],
+    }))
+    r = response(client)
+    assert r.status_code == 200, r.text
+    fold = r.json()['wfo']['folds'][0]
+    assert (fold['is_metrics'], fold['oos_metrics']) == (expected, expected)
+
+
+def test_jd003_compat_metrics_are_not_replay(setup):  # C2/C3
+    client, db, tmp = setup
+    path = Path(metrics(tmp)['path'])
+    payload = json.loads(path.read_text())
+    ref = artifact(path, {**payload, 'execution_mode': 'compat_fixed_slippage',
+                          'result_class': 'COMPAT', 'cache_source': 'none'})
+    gid = gate(db, 'replay', ref, {
+        'result_class': 'COMPAT', 'gate_status': 'passed', 'reason': 'non-validated',
+    })
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_gate_results SET verdict='INCONCLUSIVE' WHERE id=?", (gid,))
+    r = response(client)
+    item = next(i for i in client.get(RESULTS).json()['items']
+                if i['kind'] == 'candidate_result')
+    assert (r.status_code, item['summary'], item.get('summary_error')) == (409, None, 'integrity')
+
+
+def test_jd004_summary_refuses_contradicted_cribado_pass(setup):  # C3
+    client, db, tmp = setup
+    gate(db, 'replay', metrics(tmp), {'result_class': 'VALIDATED'})
+    ref = artifact(tmp / 'cribado.json', {
+        'strategy_yaml_sha256': 'a' * 64, 'result_class': 'SCREENING', 'total_trades': 0,
+    })
+    gate(db, 'cribado', ref, {'result_class': 'SCREENING', 'signals_present': False})
+    report = client.get(REPORT)
+    assert report.status_code == 409 and "gate_id='cribado'" in report.text
+    item = next(i for i in client.get(RESULTS).json()['items']
+                if i['kind'] == 'candidate_result')
+    assert item['summary'] is None or 'cribado' not in item['summary']['stages']
+
+
+def test_jd006_oos_snapshot_failure_does_not_publish_source(tmp_path, monkeypatch):  # C1/C2
+    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.tests import test_campaign_driver as d
+
+    db, store = d._make_store(tmp_path)
+    try:
+        d._seed_campaign(db, 'camp1')
+        d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+        gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})
+        with sqlite3.connect(db) as con:
+            con.execute(
+                "INSERT INTO campaign_transitions "
+                "(campaign_id,candidate_id,from_state,to_state,actor,ts_ms,gate_result_id) "
+                "VALUES ('camp1','cand1','SCENARIOS_PASSED','LATENCY_PASSED','driver',0,?)",
+                (gid,),
+            )
+        directory = tmp_path / f'{d._OOS_FROM}_{d._OOS_TO}'
+        d._write_metrics(directory, {
+            'date_from': d._OOS_FROM, 'date_to': d._OOS_TO, 'result_class': 'VALIDATED',
+            'execution_mode': 'nautilus_trade_fill', 'total_pnl': 42,
+        })
+        driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+
+        def denied(path):
+            raise OSError('snapshot failure')
+
+        monkeypatch.setattr(driver, '_snapshot_artifact', denied)
+        d._run(driver.advance(now_ms=d._NOW_MS,
+                             stage_inputs=d.StageInputs(oos_results_dir=str(directory))))
+        monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+        with TestClient(_make_test_app()) as client:
+            report, perf = client.get(REPORT), response(client)
+        assert (report.status_code, perf.status_code) == (200, 200)
+        assert d._OOS_FROM not in report.text and d._OOS_TO not in report.text
+        assert perf.json()['oos'] is None
+    finally:
+        store.close()
