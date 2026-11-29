@@ -23,6 +23,8 @@ def redact_reserved(payload, oos_from, oos_to):
             return result
         if isinstance(value, (list, tuple)):
             return [walk(item) for item in value]
-        return value
+        if value is None or type(value) in (bool, int, float):
+            return value
+        raise ValueError("unsupported public value")
 
     return walk(payload)

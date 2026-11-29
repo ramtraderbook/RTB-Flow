@@ -185,7 +185,7 @@ function RunReportBody({ report }: { report: RunReport }) {
         {report.inferred_parameters_json ? (
           <InferredParametersJson raw={report.inferred_parameters_json} />
         ) : (
-          <div style={{ color: TEXT_MUTED, fontSize: 10, fontStyle: 'italic' }}>Sin parámetros inferidos todavía.</div>
+          <div style={{ color: TEXT_MUTED, fontSize: 10, fontStyle: 'italic' }}>Parámetros no disponibles o aún no inferidos.</div>
         )}
       </div>
 

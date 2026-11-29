@@ -83,6 +83,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import re
 import sqlite3
 from typing import Any, Iterator, Literal
 
@@ -98,6 +99,10 @@ from backend_nautilus.campaign.errors import (
 )
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.public_redaction import redact_reserved
+
+
+class _PublicRedactionError(ReportIntegrityError):
+    pass
 
 
 def _redact_campaign(store, campaign_id, payload):
@@ -116,7 +121,7 @@ def _redact_campaign(store, campaign_id, payload):
             return payload
         return redact_reserved(payload, campaign['oos_from'], campaign['oos_to'])
     except Exception as exc:
-        raise ReportIntegrityError('public redaction failed') from exc
+        raise _PublicRedactionError('public redaction failed') from exc
 
 
 def _redact_items(store, items):
@@ -188,8 +193,13 @@ def _store_session() -> Iterator[CampaignStore]:
         with _open_store() as store:
             with store.read_snapshot():
                 yield store
+    except _PublicRedactionError as exc:
+        raise HTTPException(status_code=409, detail="public redaction failed") from exc
     except ReportIntegrityError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        safe_categories = {'invalid library integrity', 'invalid gate identifier',
+                           'invalid gate verdict', 'invalid candidate campaign'}
+        detail = str(exc) if str(exc) in safe_categories else 'Campaign evidence integrity check failed'
+        raise HTTPException(status_code=409, detail=detail) from exc
     except sqlite3.OperationalError as exc:
         message = str(exc).lower()
         if (getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_CANTOPEN
@@ -272,12 +282,20 @@ def _row_to_candidate_dict(row: Any) -> dict[str, Any]:
         "candidate_id": row["candidate_id"],
         "campaign_id": row["campaign_id"],
         "state": row["state"],
-        "yaml_path": row["yaml_path"],
+        "yaml_path": None,
         "yaml_sha256": row["yaml_sha256"],
         "owner_approval_ts_ms": row["owner_approval_ts_ms"],
         "created_at_ms": row["created_at_ms"],
         "updated_at_ms": row["updated_at_ms"],
     }
+
+
+def _public_transition_reason(reason):
+    if reason is None:
+        return None
+    if reason in {"terminal rejected", "unverifiable Cribado artifact"}:
+        return reason
+    return "Motivo registrado no público"
 
 
 def _row_to_transition_dict(row: Any) -> dict[str, Any]:
@@ -286,8 +304,8 @@ def _row_to_transition_dict(row: Any) -> dict[str, Any]:
         "from_state": row["from_state"],
         "to_state": row["to_state"],
         "ts_ms": row["ts_ms"],
-        "actor": row["actor"],
-        "reason": row["reason"],
+        "actor": row["actor"] if row["actor"] in {"driver", "web-operator", "system", "owner", "codex-revised-approval"} or row["actor"] in {f'gate:{gate}' for gate in reporting._STAGE_ORDER} else None,
+        "reason": _public_transition_reason(row["reason"]),
         "gate_result_id": row["gate_result_id"],
     }
 
@@ -350,7 +368,11 @@ def get_candidate_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
         except (CampaignNotFound, CandidateNotFound) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ReportIntegrityError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            gate_id = getattr(exc, 'public_gate_id', None)
+            detail = 'Campaign evidence integrity check failed'
+            if isinstance(gate_id, str) and gate_id in reporting._STAGE_ORDER:
+                detail += f" (gate_id='{gate_id}')"
+            raise HTTPException(status_code=409, detail=detail) from exc
         return _redact_campaign(store, campaign_id, dataclasses.asdict(report))
 
 
@@ -376,8 +398,12 @@ def get_run_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
         except (CampaignNotFound, CandidateNotFound) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ReportIntegrityError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return _redact_campaign(store, campaign_id, dataclasses.asdict(report))
+            raise HTTPException(status_code=409, detail="Campaign evidence integrity check failed") from exc
+        payload = dataclasses.asdict(report)
+        payload['inferred_parameters_json'] = reporting.public_parameters_json(report.inferred_parameters_json)
+        digest = report.minted_yaml_sha256
+        payload['minted_yaml_sha256'] = digest if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) else None
+        return _redact_campaign(store, campaign_id, payload)
 
 
 # Both component routers already own the full campaign prefix.

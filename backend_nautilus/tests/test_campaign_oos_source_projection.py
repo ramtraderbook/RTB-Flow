@@ -40,6 +40,71 @@ def test_spawned_oos_failure_persists_fixed_reason(tmp_path, monkeypatch, caplog
         store.close()
 
 
+def test_run_report_projects_approved_parameters_without_hostile_fields(setup):
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    client, db, _ = setup
+    params = {'optimization': {'parameters': {'stop_loss': {'step': 0.5, 'n_steps': 2, 'min': 1, 'max': 3},
+                                              '/private/axis': {'step': 1, 'n_steps': 1}},
+                               'shortlist_k': 2, 'max_points': 50},
+              'oat': {'parameters': {'cooldown_seconds': {'step': 2, 'n_steps': 1}},
+                      'criterion': 'retention-v1'},
+              '/private/key': '2026-05-01'}
+    raw = json.dumps(params, sort_keys=True)
+    with sqlite3.connect(db) as con:
+        con.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1 WHERE candidate_id=?',
+                    (raw, compute_params_sha256(raw), 'cand1'))
+    r = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert r.status_code == 200 and r.json()['inferred_parameters_approved'] is True
+    projected = json.loads(r.json()['inferred_parameters_json'])
+    assert projected['optimization']['parameters']['stop_loss'] == {'step': 0.5, 'n_steps': 2, 'min': 1, 'max': 3}
+    assert projected['oat']['parameters']['cooldown_seconds']['step'] == 2
+    assert projected['oat']['criterion'] == 'retention-v1'
+    assert '/private' not in r.text and '2026-05-01' not in r.text
+
+
+def test_run_report_rejects_untrusted_digest_projection(setup):
+    client, db, _ = setup
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_candidates SET yaml_sha256='/private/2026-05-01' WHERE candidate_id='cand1'")
+    r = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert r.status_code == 200 and r.json()['minted_yaml_sha256'] is None
+    assert '/private' not in r.text
+
+
+def test_cribado_conflict_exposes_only_trusted_gate_id(setup, monkeypatch):
+    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    client, _, _ = setup
+    def fail(*args, **kwargs):
+        raise ReportIntegrityError("gate_id='cribado' /private/2026-05-01")
+    monkeypatch.setattr(campaign_routes.reporting, 'build_candidate_status_report', fail)
+    r = client.get(REPORT)
+    assert r.status_code == 409
+    assert r.json()['detail'] == 'Campaign evidence integrity check failed'
+    assert '/private' not in r.text and '2026-05-01' not in r.text
+
+
+def test_report_smoke_projects_only_typed_known_evidence(setup):
+    client, db, tmp = setup
+    ref = artifact(tmp / 'smoke.json', {'total_trades': 2})
+    details = {'total_trades': 2, 'gate_status': 'passed', 'validation_status': 'VALIDATED',
+               'loaded_ok': True, 'has_evaluation_evidence': True,
+               'unknown_field': '/private/diagnostic', 'extra': {'total_trades': 999, 'path': '/private/nested'},
+               'reason': '/private/reason', 'diagnostic': 'plain private text',
+               'criteria': {'dsr': {'value': 999}}, 'total_pnl': 987}
+    gate(db, 'smoke', ref, details)
+    r = client.get(REPORT)
+    assert r.status_code == 200
+    panel = next(s for s in r.json()['stages'] if s['gate_id'] == 'smoke')
+    assert panel['artifact_sha256'] == ref['sha256']
+    assert panel['details'] == {'total_trades': 2, 'gate_status': 'passed', 'validation_status': 'VALIDATED',
+                                'loaded_ok': True, 'has_evaluation_evidence': True,
+                                'reason': 'Motivo registrado no público (ver logs)'}
+    assert '/private' not in r.text and 'unknown_field' not in r.text and 'diagnostic' not in r.text
+    with sqlite3.connect(db) as con:
+        assert json.loads(con.execute("SELECT details_json FROM campaign_gate_results WHERE gate_id='smoke'").fetchone()[0]) == details
+
+
 def test_smoke_run_report_validates_status(setup):
     client, db, tmp = setup
     secret = str(tmp / '2026-05-01_2026-05-31')
@@ -150,10 +215,57 @@ def test_transition_reserved_dates_are_redacted(setup):
         con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,reason) VALUES ('camp1','cand1','IDEA','GENERATED',0,'test',?)", ('reserved 2026-05-01 and 20260531',))
     r = client.get('/api/campaigns/camp1/candidates/cand1/transitions')
     assert r.status_code == 200
-    assert r.json()[0]['reason'] == 'reserved [reservado] and [reservado]'
+    assert r.json()[0]['reason'] == 'Motivo registrado no público'
 
 
-def test_performance_unknown_labels_are_other(setup):
+@pytest.mark.parametrize('endpoint,module,function', [
+    ('report', 'reporting', 'build_candidate_status_report'),
+    ('performance', 'performance', 'build_performance'),
+])
+def test_integrity_error_never_exposes_untrusted_values(setup, monkeypatch, endpoint, module, function):
+    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    client, _, _ = setup
+    def fail(*args, **kwargs):
+        raise ReportIntegrityError('bad verdict /private/2026-05-01.json')
+    monkeypatch.setattr(getattr(campaign_routes, module), function, fail)
+    r = client.get('/api/campaigns/camp1/candidates/cand1/' + endpoint)
+    assert r.status_code == 409
+    assert r.json()['detail'] == 'Campaign evidence integrity check failed'
+
+
+def test_transition_known_actor_and_reason_are_preserved(setup):
+    client, db, _ = setup
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,reason) VALUES ('camp1','cand1','IDEA','GENERATED',0,'owner','terminal rejected')")
+    r = client.get('/api/campaigns/camp1/candidates/cand1/transitions')
+    assert r.status_code == 200
+    assert r.json()[0]['actor'] == 'owner' and r.json()[0]['reason'] == 'terminal rejected'
+
+
+def test_transition_paths_are_not_public(setup):
+    client, db, _ = setup
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,reason) VALUES ('camp1','cand1','IDEA','GENERATED',0,?,?)", ('/private/actor', '/private/receipt.json'))
+    r = client.get('/api/campaigns/camp1/candidates/cand1/transitions')
+    assert r.status_code == 200 and '/private' not in r.text
+
+
+def test_funnel_redacts_reserved_dates_and_refuses_orphan(setup):
+    from backend_nautilus.campaign.funnel import FunnelStore
+    client, db, _ = setup
+    store = FunnelStore(db)
+    store.open_funnel('camp1')
+    store.discard('camp1', 'cand1', 'reserved 2026-05-01 and 20260531', 1)
+    r = client.get('/api/campaigns/camp1/funnel')
+    assert r.status_code == 200
+    assert r.json()['discards'][0]['reason'] == 'Motivo registrado no público'
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO campaign_funnels VALUES ('orphan','funnel-v1',2,'OPEN',NULL,NULL,1)")
+    assert client.get('/api/campaigns/orphan/funnel').status_code == 409
+
+
+def test_performance_unknown_labels_are_other(setup, monkeypatch):
     client, db, tmp = setup
     ref = artifact(tmp / 'metrics.json', {
         'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01',
@@ -161,7 +273,16 @@ def test_performance_unknown_labels_are_other(setup):
         'result_class': 'VALIDATED', 'exit_model': '2026-05-01',
         'by_exit_reason': {'2026-05-01': {'total_pnl': 2}},
     })
-    trades = artifact(tmp / 'trades.json', [{'exit_reason': '2026-05-01'}])
+    import hashlib
+    from backend_nautilus.api import campaign_actions
+    monkeypatch.setattr(campaign_actions, '_RESULTS_ROOT', tmp)
+    root = tmp / '.campaign_snapshots'
+    root.mkdir()
+    data = json.dumps([{'exit_reason': '2026-05-01'}]).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    path = root / (digest + '.json')
+    path.write_bytes(data)
+    trades = {'path': str(path), 'sha256': digest}
     gate(db, 'replay', ref, {'companion_artifacts': {'trades': trades}})
     r = response(client)
     assert r.status_code == 200

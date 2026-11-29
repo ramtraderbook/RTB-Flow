@@ -291,10 +291,13 @@ class FunnelStore:
         finally:
             conn.close()
 
-    def status(self, campaign_id):
-        conn = _open_db(self.db_path, read_only=True)
+    def status(self, campaign_id, *, conn=None):
+        owned = conn is None
+        if owned:
+            conn = _open_db(self.db_path, read_only=True)
         try:
-            conn.execute('BEGIN')
+            if owned:
+                conn.execute('BEGIN')
             row = conn.execute('SELECT * FROM campaign_funnels WHERE campaign_id=?', (campaign_id,)).fetchone()
             members = conn.execute('SELECT * FROM campaign_funnel_members WHERE campaign_id=? ORDER BY position', (campaign_id,)).fetchall()
             attempts = conn.execute('''SELECT * FROM campaign_funnel_attempts WHERE campaign_id=?
@@ -302,7 +305,8 @@ class FunnelStore:
             discards = conn.execute('SELECT * FROM campaign_funnel_discards WHERE campaign_id=? ORDER BY candidate_id', (campaign_id,)).fetchall()
             return {'funnel': dict(row) if row else None, 'members': [dict(r) for r in members], 'attempts': [dict(r) for r in attempts], 'discards': [dict(r) for r in discards]}
         finally:
-            conn.close()
+            if owned:
+                conn.close()
 
     def is_oos_eligible(self, campaign_id, candidate_id):
         conn = _open_db(self.db_path, read_only=True)
