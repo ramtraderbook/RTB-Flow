@@ -369,7 +369,12 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
 @router.get('/{campaign_id}/candidates/{candidate_id}/evidence')
 def list_evidence(campaign_id: str, candidate_id: str):
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
-    return EvidenceIngestStore(_db_path()).records(campaign_id, candidate_id)
+    records = EvidenceIngestStore(_db_path()).records(campaign_id, candidate_id)
+    fields = ('evidence_id', 'kind', 'session_id', 'ingested_at_ms', 'snapshot_sha256', 'superseded_by')
+    payload = [{key: row.get(key) for key in fields} for row in records]
+    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+    with _store_session() as store:
+        return _redact_campaign(store, campaign_id, payload)
 
 
 class CreateBody(_Body):
@@ -507,30 +512,45 @@ def discard_action(campaign_id: str, body: DiscardBody):
 
 @router.get('/{campaign_id}/funnel')
 def funnel_status(campaign_id: str):
-    db = _db_path()
-    conn = _open_db(db, read_only=True)
-    try:
+    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+    with _store_session() as campaign_store:
+        conn = campaign_store._conn
         if not _has_table(conn, 'campaign_funnels'):
             return {'funnel': None, 'members': [], 'attempts': [], 'discards': []}
-    finally:
-        conn.close()
-    # The constructor runs DDL; status itself is explicitly read-only.
-    store = FunnelStore.__new__(FunnelStore)
-    store.db_path = str(db)
-    return store.status(campaign_id)
+        store = FunnelStore.__new__(FunnelStore)
+        payload = store.status(campaign_id, conn=conn)
+        campaign = (conn.execute('SELECT 1 FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+                    if _has_table(conn, 'campaigns') else None)
+        if campaign is None and (payload['funnel'] or payload['members'] or payload['attempts'] or payload['discards']):
+            raise HTTPException(409, 'Campaign evidence integrity check failed')
+        if campaign is None:
+            return payload
+        for rows, field in ((payload['members'], 'cribado_artifact_sha256'),
+                            (payload['attempts'], 'artifact_sha256')):
+            for item in rows:
+                digest = item.get(field)
+                item[field] = digest if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) else None
+        for discard in payload['discards']:
+            if discard['reason'] not in {'terminal rejected', 'unverifiable Cribado artifact'}:
+                discard['reason'] = 'Motivo registrado no público'
+        return _redact_campaign(campaign_store, campaign_id, payload)
 
 
 @router.get('/{campaign_id}/stage-runs')
 def stage_runs(campaign_id: str):
-    conn = _open_db(_db_path(), read_only=True)
-    try:
+    from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
+    with _store_session() as store:
+        conn = store._conn
         if not _has_table(conn, 'campaign_stage_runs'):
             return []
+        exists = conn.execute('SELECT 1 FROM campaign_stage_runs WHERE campaign_id=? LIMIT 1', (campaign_id,)).fetchone()
+        campaign = (conn.execute('SELECT 1 FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+                    if _has_table(conn, 'campaigns') else None)
+        if exists and campaign is None:
+            raise HTTPException(409, 'Campaign evidence integrity check failed')
         rows = conn.execute('''SELECT r.run_id, r.candidate_id, r.stage, r.status,
             r.attempt, r.heartbeat_at_ms, r.deadline_at_ms
             FROM campaign_stage_runs r JOIN campaign_candidates c
               ON c.campaign_id=r.campaign_id AND c.candidate_id=r.candidate_id
             WHERE c.campaign_id=? ORDER BY r.run_id''', (campaign_id,)).fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        conn.close()
+        return _redact_campaign(store, campaign_id, [dict(row) for row in rows])

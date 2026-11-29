@@ -10,8 +10,8 @@ const states = ['IDEA', 'GENERATED', 'STATIC_VALIDATED', 'SMOKE_PASSED', 'SEMANT
   'SCENARIOS_PASSED', 'LATENCY_PASSED', 'OOS_PASSED', 'APPROVED_FOR_PAPER',
   'PAPER_PASSED', 'TESTNET_PASSED', 'APPROVED_FOR_REAL', 'CANDIDATE_REJECTED']
 
-export default function CampaignPagedIndex({ view, children, externalRevision = 0, onDirtyChange }: {
-  view: 'executions' | 'results'; children: (rows: Row[]) => ReactNode; externalRevision?: number; onDirtyChange?: (dirty: boolean) => void
+export default function CampaignPagedIndex({ view, children, externalRevision = 0, onDirtyChange, headingControl }: {
+  view: 'executions' | 'results'; children: (rows: Row[]) => ReactNode; externalRevision?: number; onDirtyChange?: (dirty: boolean) => void; headingControl?: ReactNode
 }) {
   const [query, setQuery] = useState<IndexQuery>({ page: 1, page_size: 25, q: '', state: '', sort: 'newest' })
   const [draft, setDraft] = useState('')
@@ -34,7 +34,7 @@ export default function CampaignPagedIndex({ view, children, externalRevision = 
   const title = view === 'executions' ? 'Ejecuciones' : 'Resultados'
   return <>
     <div className="campaign-toolbar campaign-index-heading">
-      <h2>{title}</h2><button disabled={read.loading} onClick={() => setRevision(value => value + 1)}>
+      <div className="campaign-index-title"><h2>{title}</h2>{headingControl}</div><button disabled={read.loading} onClick={() => setRevision(value => value + 1)}>
         {read.error ? 'Reintentar' : 'Actualizar'}
       </button>
     </div>

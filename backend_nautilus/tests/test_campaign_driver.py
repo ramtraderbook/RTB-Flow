@@ -545,6 +545,24 @@ class TestAdvanceViaProvidedArtifacts:
         assert result.verdict == Verdict.PASS
         assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
 
+    def test_replay_snapshots_available_companions_without_changing_verdict(self, tmp_path):
+        import hashlib
+
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
+        results_dir = tmp_path / "replay_run"
+        _write_metrics(results_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED"})
+        equity = b'[{"equity": 1000}]'
+        (results_dir / "equity.json").write_bytes(equity)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))))
+        assert result.verdict == Verdict.PASS
+        companions = result.details["companion_artifacts"]
+        assert set(companions) == {"equity"}
+        assert companions["equity"]["sha256"] == hashlib.sha256(equity).hexdigest()
+        assert Path(companions["equity"]["path"]).read_bytes() == equity
+
     def test_cribado_gate_never_reads_a_replay_results_dir(self, tmp_path):
         """Judgment-day round 1, GRUPO B (WARNING): antes CRIBADO/REPLAY
         compartian un unico campo `results_dir` -- un caller reusando la

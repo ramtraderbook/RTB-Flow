@@ -44,6 +44,7 @@ it('shows execution state, precise request identity and lazy stage details witho
   await user.click(screen.getByRole('button', { name: 'Ver evidencia de cand-1' }))
   await screen.findByRole('heading', { name: 'Evidencia de cand-1' })
   await waitFor(() => expect(globalThis.fetch.mock.calls).toHaveLength(4))
+  expect(globalThis.fetch.mock.calls.some(([url]) => String(url).endsWith('/performance'))).toBe(false)
   expect(globalThis.fetch.mock.calls.every(([, options]) => !options || options.method === 'GET')).toBe(true)
 })
 

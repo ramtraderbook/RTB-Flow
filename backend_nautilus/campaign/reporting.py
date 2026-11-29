@@ -68,6 +68,7 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import re
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
@@ -860,6 +861,186 @@ def _guard_identity_read_only(
     return candidate_row
 
 
+_PUBLIC_REASON = {(gate, verdict): 'Motivo registrado no público (ver logs)'
+                  for gate in (*_STAGE_ORDER, 'optimization')
+                  for verdict in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR')}
+# Explicit strategy YAML axes; arbitrary dotted paths in authoring are not public.
+_PUBLIC_PARAMETER_AXES = frozenset({'cooldown_seconds', 'stop_loss', 'stop_loss.value',
+    'take_profit', 'take_profit.value', 'take_profit_2', 'take_profit_2.value'})
+
+
+def public_parameters_json(raw):
+    """Project the approved-parameter schema without reflecting arbitrary names."""
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    def number(value):
+        try:
+            return type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            return False
+
+    result = {}
+    threshold = data.get('threshold')
+    if number(threshold):
+        result['threshold'] = threshold
+    elif isinstance(threshold, dict):
+        fields = {key: threshold[key] for key in ('min', 'max', 'step')
+                  if key in threshold and number(threshold[key])}
+        if fields:
+            result['threshold'] = fields
+    for section in ('optimization', 'oat'):
+        source = data.get(section)
+        if not isinstance(source, dict):
+            continue
+        projected = {}
+        axes = source.get('parameters')
+        if isinstance(axes, dict):
+            safe_axes = {}
+            for name in _PUBLIC_PARAMETER_AXES:
+                spec = axes.get(name)
+                if isinstance(spec, dict):
+                    fields = {key: spec[key] for key in ('step', 'n_steps', 'min', 'max')
+                              if key in spec and number(spec[key])}
+                    if fields:
+                        safe_axes[name] = fields
+            if safe_axes:
+                projected['parameters'] = safe_axes
+        for key in (('max_points', 'shortlist_k', 'min_trades') if section == 'optimization'
+                    else ('max_points', 'min_profitable_fraction', 'min_median_retention')):
+            if key in source and number(source[key]):
+                projected[key] = source[key]
+        if section == 'oat' and source.get('criterion') in ('retention-v1', 'distribution-v1'):
+            projected['criterion'] = source['criterion']
+        if projected:
+            result[section] = projected
+    return json.dumps(result, sort_keys=True) if result or not data else None
+
+
+_OOS_ENUMS = {
+    'result_class': {'VALIDATED', 'SCREENING', 'EXPERIMENTAL', 'COMPAT', 'BLOCKED'},
+    'gate_status': {'passed', 'failed', 'untested'},
+    'validation_status': {'VALIDATED', 'WARNING'},
+    'historical_feed_coverage_validation_status': {'VALIDATED', 'WARNING'},
+}
+
+
+_PUBLIC_NUMERIC_FIELDS = frozenset('total_trades min_trades max_ticks age_days live_trade_count replay_trade_count trade_count bar_window_tolerance n_trials value bound threshold robust_fraction n_neighbours n_robust n_invalid offset trades pnl max_profitable_fold_share max_fold_profit_share oos_profitable_count median_decay_pct dsr total_pnl discarded_by_prefilter not_shortlisted dispatch_count objective min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl id index bar_diff min_sessions max_age_days now_ms'.split())
+_PUBLIC_BOOLEAN_FIELDS = frozenset('loaded_ok has_evaluation_evidence signals_present gate_status_present days_missing is_promotable window_matched below_min live_content_bound matched robust accept_warning_opt_in accept_caution_opt_in any_bound_fresh_but_failing'.split())
+_PUBLIC_OBJECT_FIELDS = frozenset('criteria dsr pbo bootstrap montecarlo oat min_trades_check scenarios latency details winner oos_metrics evidence_links replay paper testnet policy artifact_refs metrics trades snapshot'.split())
+_PUBLIC_LIST_FIELDS = frozenset('points comparisons folds shortlist bound_fresh_verdicts'.split())
+_SCENARIO_RECEIPT_VERDICTS = frozenset(('ROBUST', 'CAUTION', 'REJECT', 'INCONCLUSIVE'))
+_PUBLIC_ENUM_FIELDS = {**_OOS_ENUMS,
+    'best_verdict': _SCENARIO_RECEIPT_VERDICTS,
+    'verdict': {'PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR', 'WARNING'},
+    'wfo_verdict': {'PASS', 'FAIL', 'WARNING', 'INCONCLUSIVE'},
+    'status': {'PASS', 'FAIL', 'INCONCLUSIVE', 'DIAGNOSTIC', 'VALID', 'INVALID', 'skipped'},
+    'criterion': {'retention-v1', 'distribution-v1'},
+    'execution_mode': {'nautilus_trade_fill', 'compat_fixed_slippage', 'nautilus_l2_fill'},
+    'live_direction': {'LONG', 'SHORT', 'long', 'short'},
+    'replay_direction': {'LONG', 'SHORT', 'long', 'short'},
+    'live_exit_reason': {'stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion'},
+    'replay_exit_reason': {'stop_loss', 'trailing_stop', 'take_profit_1', 'take_profit_2', 'context_invalidation', 'liquidation', 'end_of_data', 'END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'condition_exit', 'exit_on_exhaustion'},
+}
+_PUBLIC_DIGEST_FIELDS = frozenset(('sha256', 'yaml_sha256', 'base_config_id', 'promoted_config_id'))
+_PUBLIC_REPLAY_FIELDS = frozenset('result_class gate_status gate_status_present validation_status historical_feed_coverage_validation_status days_missing max_ticks is_promotable total_trades companion_artifacts'.split())
+_PUBLIC_GATE_FIELDS = {
+    'smoke': frozenset('total_trades gate_status validation_status loaded_ok has_evaluation_evidence'.split()),
+    'cribado': frozenset(('result_class', 'signals_present')),
+    'replay': _PUBLIC_REPLAY_FIELDS | {'execution_mode', 'min_trades_check'},
+    'oos': _PUBLIC_REPLAY_FIELDS | {'window_matched'},
+    'wfo': frozenset('max_profitable_fold_share max_fold_profit_share folds wfo_verdict accept_warning_opt_in oos_profitable_count median_decay_pct dsr'.split()),
+    'sensitivity': frozenset(('criteria', 'oat', 'n_trials')),
+    'scenarios': frozenset(('accept_caution_opt_in', 'bound_fresh_verdicts', 'best_verdict')),
+    'latency': frozenset(('age_days', 'any_bound_fresh_but_failing')),
+    'paper': frozenset('live_trade_count replay_trade_count trade_count bar_window_tolerance comparisons live_content_bound artifact_refs'.split()),
+    'testnet': frozenset(('min_sessions', 'max_age_days', 'policy')),
+    'approved_for_real': frozenset(('evidence_links',)),
+    'approved_for_paper': frozenset(('scenarios', 'latency')),
+    'optimization': frozenset('verdict shortlist winner discarded_by_prefilter not_shortlisted dispatch_count base_config_id promoted_config_id'.split()),
+}
+_PUBLIC_CHILD_FIELDS = {
+    'criteria': frozenset(('dsr', 'pbo', 'bootstrap', 'montecarlo')),
+    'dsr': frozenset(('status', 'value', 'bound', 'reason')),
+    'pbo': frozenset(('status', 'value', 'bound', 'reason')),
+    'bootstrap': frozenset(('status', 'value', 'bound', 'reason')),
+    'montecarlo': frozenset(('status', 'value', 'bound', 'reason')),
+    'oat': frozenset('status reason verdict threshold robust_fraction n_neighbours n_robust n_invalid points criterion min_profitable_fraction min_median_retention profitable_fraction median_pnl p25_pnl'.split()),
+    'points': frozenset('point_id parameter value offset trades pnl robust status'.split()),
+    'comparisons': frozenset('index bar_diff matched live_direction replay_direction live_exit_reason replay_exit_reason'.split()),
+    'policy': frozenset(('min_sessions', 'max_age_days', 'now_ms')),
+    'evidence_links': frozenset(('replay', 'paper', 'testnet')),
+    'replay': frozenset(('id', 'sha256', 'verdict')),
+    'paper': frozenset(('id', 'sha256', 'verdict')),
+    'testnet': frozenset(('id', 'sha256', 'verdict')),
+    'artifact_refs': frozenset(('metrics', 'trades', 'snapshot')),
+    'metrics': frozenset(('sha256',)), 'trades': frozenset(('sha256',)), 'snapshot': frozenset(('sha256',)),
+    'folds': frozenset(('oos_metrics',)),
+    'oos_metrics': frozenset(('total_pnl',)),
+    'min_trades_check': frozenset(('min_trades', 'total_trades', 'below_min')),
+    'winner': frozenset(('point_id', 'objective', 'yaml_sha256')),
+    'scenarios': frozenset(('verdict', 'details')),
+    'latency': frozenset(('verdict', 'details')),
+    'details': frozenset(('reason', 'accept_caution_opt_in', 'any_bound_fresh_but_failing', 'age_days')),
+}
+
+
+def _public_details(details, gate_id, verdict):
+    """Typed public projection; the original evidence remains the verification input."""
+    def project(value, *, context=None):
+        if not isinstance(value, Mapping):
+            return {}
+        result = {}
+        allowed = (_PUBLIC_GATE_FIELDS.get(gate_id, frozenset()) | {'reason'}
+                   if context is None else _PUBLIC_CHILD_FIELDS.get(context, frozenset()))
+        for key, item in value.items():
+            if key not in allowed:
+                continue
+            if key == 'reason':
+                known_codes = {'sensitivity': {'dsr_failed', 'oat_not_robust'}, 'paper': {'trade_count_mismatch'}}
+                result[key] = (item if isinstance(item, str) and item in known_codes.get(gate_id, set())
+                               else _PUBLIC_REASON.get((gate_id, verdict), 'Motivo registrado no público (ver logs)'))
+            elif key == 'companion_artifacts':
+                result[key] = {name: {'available': True, 'sha256': ref['sha256']}
+                               for name, ref in item.items() if name in ('equity', 'trades') and isinstance(ref, Mapping) and isinstance(ref.get('sha256'), str) and re.fullmatch(r'[0-9a-f]{64}', ref['sha256'])} if isinstance(item, Mapping) else {}
+            elif key in _PUBLIC_NUMERIC_FIELDS and type(item) in (int, float):
+                try:
+                    if math.isfinite(item):
+                        result[key] = item
+                except OverflowError:
+                    pass
+            elif key in _PUBLIC_BOOLEAN_FIELDS and type(item) is bool:
+                result[key] = item
+            elif key in _PUBLIC_ENUM_FIELDS and isinstance(item, str) and item in _PUBLIC_ENUM_FIELDS[key]:
+                result[key] = item
+            elif key in _PUBLIC_DIGEST_FIELDS and isinstance(item, str) and re.fullmatch(r'[0-9a-f]{64}', item):
+                result[key] = item
+            elif key == 'point_id' and isinstance(item, str) and re.fullmatch(r'p[0-9]{4,}', item):
+                result[key] = item
+            elif key == 'parameter' and isinstance(item, str) and item in _PUBLIC_PARAMETER_AXES:
+                result[key] = item
+            elif key in _PUBLIC_OBJECT_FIELDS and isinstance(item, Mapping):
+                result[key] = project(item, context=key)
+            elif key in _PUBLIC_LIST_FIELDS and isinstance(item, (list, tuple)):
+                values = []
+                for entry in item:
+                    if isinstance(entry, Mapping) and key in ('points', 'comparisons', 'folds'):
+                        values.append(project(entry, context=key))
+                    elif isinstance(entry, str) and ((key == 'shortlist' and re.fullmatch(r'p[0-9]{4,}', entry))
+                            or (key == 'bound_fresh_verdicts' and entry in _SCENARIO_RECEIPT_VERDICTS)):
+                        values.append(entry)
+                result[key] = values
+        return result
+
+    return project(details)
+
+
 def build_candidate_status_report(
     store: CampaignStore, *, campaign_id: str, candidate_id: str
 ) -> CandidateStatusReport:
@@ -1026,7 +1207,11 @@ def build_candidate_status_report(
             except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
                 raise ReportIntegrityError('invalid optimization evidence') from exc
         if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id in {"smoke", "cribado"}:
-            _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])
+            try:
+                _verify_activity_artifact(candidate_id=candidate_id, gate_id=gate_id, row=row, details=details, minted_yaml_sha256=candidate_row["yaml_sha256"])
+            except ReportIntegrityError as exc:
+                exc.public_gate_id = gate_id
+                raise
         if gate_id == "paper" and stored_verdict == Verdict.INCONCLUSIVE.value:
             reason = details.get("reason")
             if not isinstance(reason, str) or not reason.strip():
@@ -1037,13 +1222,15 @@ def build_candidate_status_report(
             if recomputed is not None:
                 integrity_checked = True
                 if recomputed.value != stored_verdict:
-                    raise ReportIntegrityError(
+                    exc = ReportIntegrityError(
                         f"candidate_id={candidate_id!r} gate_id={gate_id!r}: el "
                         f"veredicto re-derivado desde la evidencia persistida "
                         f"({recomputed.value!r}) no coincide con el veredicto "
                         f"almacenado ({stored_verdict!r}) -- rehusado, este "
                         f"reporte nunca renderiza un panel inconsistente"
                     )
+                    exc.public_gate_id = gate_id
+                    raise exc
 
         mc_stress = None
         if gate_id == "sensitivity" and stored_verdict != Verdict.ENGINE_ERROR.value and (row["artifact_path"] or row["artifact_sha256"]):
@@ -1069,16 +1256,8 @@ def build_candidate_status_report(
             oat = details["oat"]
             if not isinstance(oat, Mapping) or not isinstance(oat.get("points"), (list, tuple)):
                 raise ReportIntegrityError("malformed OAT summary")
-            def scalar(value: Any) -> bool:
-                return isinstance(value, (str, bool)) or (type(value) in (int, float) and math.isfinite(value))
-            def project(source: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
-                return {key: source[key] for key in keys if key in source and scalar(source[key])}
-            points = oat["points"]
-            if not all(isinstance(point, Mapping) for point in points):
+            if not all(isinstance(point, Mapping) for point in oat["points"]):
                 raise ReportIntegrityError("malformed OAT points")
-            clean = project(oat, ("verdict", "threshold", "robust_fraction", "n_neighbours", "n_robust", "n_invalid"))
-            clean["points"] = [project(point, ("point_id", "parameter", "value", "offset", "trades", "pnl", "robust", "status")) for point in points]
-            details = {**details, "oat": clean}
 
         stages.append(
             StagePanel(
@@ -1086,11 +1265,11 @@ def build_candidate_status_report(
                 present=True,
                 verdict=stored_verdict,
                 gate_result_id=row["id"],
-                artifact_path=row["artifact_path"],
-                artifact_sha256=row["artifact_sha256"],
+                artifact_path=None,
+                artifact_sha256=row["artifact_sha256"] if isinstance(row["artifact_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["artifact_sha256"]) else None,
                 produced_at_ms=row["produced_at_ms"],
                 linked_to_transition=row["id"] in linked_gate_result_ids,
-                details=details,
+                details=_public_details(details, gate_id, stored_verdict),
                 integrity_checked=integrity_checked,
                 mc_stress=mc_stress,
             )
@@ -1185,6 +1364,19 @@ def build_run_report(
             _reject_reserved_window_leak(
                 candidate_id=candidate_id, gate_id="smoke", details=in_sample_metrics
             )
+            enums = {'gate_status': {'passed', 'failed', 'untested'},
+                     'validation_status': {'VALIDATED', 'WARNING', 'OK'}}
+            counts = {'total_trades'}
+            flags = {'loaded_ok', 'has_evaluation_evidence'}
+            projected = {}
+            for key, value in in_sample_metrics.items():
+                if key in enums:
+                    projected[key] = value if isinstance(value, str) and value in enums[key] else None
+                elif key in counts:
+                    projected[key] = value if type(value) is int else None
+                elif key in flags:
+                    projected[key] = value if type(value) is bool else None
+            in_sample_metrics = projected
 
     params_json = candidate_row["params_json"]
     approved_params_sha256 = candidate_row["approved_params_sha256"]

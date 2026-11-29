@@ -3,53 +3,62 @@ import { useLocation } from 'react-router-dom'
 import { CampaignErrorBoundary } from './CampaignPage'
 import { useCandidateArtifacts } from '../components/campaign/useCampaignData'
 import StatusReportPanel from '../components/campaign/StatusReportPanel'
+import PerformanceReport from '../components/campaign/report/PerformanceReport'
+import StageInsights from '../components/campaign/report/StageInsights'
+import { formatNumber } from '../utils/formatNumber'
+import { ACCENT, BORDER, PANEL, TEXT_PRIMARY, TEXT_SECONDARY, verdictChrome } from '../components/campaign/campaignTheme'
+import type { CSSProperties } from 'react'
+import ApiErrorBanner from '../components/campaign/ApiErrorBanner'
 import RunReportPanel from '../components/campaign/RunReportPanel'
 import TransitionLogTable from '../components/campaign/TransitionLogTable'
 import { redactReservedWindowKeys } from '../components/campaign/reservedWindowGuard'
 import '../components/campaign/CampaignReport.css'
 
 const sections = [
-  { id: 'backtest', title: 'Backtesting IS', gates: ['smoke', 'cribado', 'replay'],
-    note: 'Smoke y Cribado describen actividad, no rentabilidad validada. El reporte no expone series de operaciones y curvas de equity.' },
-  { id: 'wfo', title: 'Walk-forward', gates: ['wfo'],
-    note: 'Evidencia persistida del gate. Las series de folds no están disponibles en este reporte.' },
-  { id: 'sensitivity', title: 'Sensibilidad y Monte Carlo', gates: ['sensitivity'],
-    note: 'Bootstrap, Monte Carlo y PBO son diagnósticos cuando así los declara la evidencia; no equivalen a aprobación. Este reporte no expone muestras ni distribuciones Monte Carlo.' },
-  { id: 'scenarios', title: 'Escenarios de robustez', gates: ['scenarios'],
-    note: 'Resultados registrados, sin recalcular umbrales ni simular escenarios ausentes.' },
-  { id: 'oos', title: 'Out-of-sample', gates: ['oos'],
-    note: 'La ventana reservada permanece oculta. Una etapa ausente no es una aprobación.' },
+  { id: 'balance', title: 'Balance' }, { id: 'metrics', title: 'Métricas' },
+  { id: 'breakdowns', title: 'Desglose' }, { id: 'operation', title: 'Cómo opera' },
+  { id: 'trades', title: 'Operaciones' }, { id: 'wfo', title: 'Walk-forward' },
+  { id: 'sensitivity', title: 'Sensibilidad' }, { id: 'scenarios', title: 'Escenarios' },
+  { id: 'oos', title: 'OOS' }, { id: 'history', title: 'Evidencia' },
 ]
-const known = new Set(sections.flatMap(section => section.gates))
 const text = (value: string) => redactReservedWindowKeys(value).value
 
-function ReportBody({ campaignId, candidateId }: { campaignId: string; candidateId: string }) {
-  const artifacts = useCandidateArtifacts(campaignId, candidateId)
+function ReportBody({ campaignId, candidateId, search }: { campaignId: string; candidateId: string; search: string }) {
+  const artifacts = useCandidateArtifacts(campaignId, candidateId, { performance: true })
+  const requestedLayout = new URLSearchParams(search).get('layout')
+  let referrerLayout: string | null = null
+  try { const referrer = new URL(document.referrer); if (referrer.origin === window.location.origin && referrer.pathname === '/campaigns') referrerLayout = referrer.searchParams.get('layout') } catch { /* no usable referrer */ }
+  const tableLayout = (requestedLayout ?? referrerLayout) === 'table'
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { heading.current?.focus() }, [])
   const matches = (data: { campaign_id: string; candidate_id: string } | null) =>
     !data || (data.campaign_id === campaignId && data.candidate_id === candidateId)
   const reportMismatch = !matches(artifacts.report.data)
   const runMismatch = !matches(artifacts.runReport.data)
+  const performanceMismatch = !matches(artifacts.performance.data)
   const report = reportMismatch ? { data: null, loading: false, error: {
     status: 409, detail: 'La identidad de la evidencia no corresponde a esta evaluación.',
   } } : artifacts.report
   const run = runMismatch ? { data: null, loading: false, error: {
     status: 409, detail: 'La identidad del run no corresponde a esta evaluación.',
   } } : artifacts.runReport
-  const extra = report.data?.stages.filter(stage => !known.has(stage.gate_id)) ?? []
-  return <article className="campaign-report">
-    <a className="campaign-report-back" href="/campaigns?view=results"><span aria-hidden="true">← </span>Volver a resultados</a>
-    <header>
+  const replay = performanceMismatch ? null : artifacts.performance.data?.replay
+  const chrome = verdictChrome(replay?.verdict)
+  const kpis: [string, string][] = [['PnL neto', 'total_pnl'], ['PnL c/haircut', 'total_pnl_haircut'], ['PF', 'profit_factor'], ['WR %', 'win_rate'], ['DD máx %', 'max_drawdown_pct'], ['Trades', 'total_trades'], ['Sharpe', 'sharpe_ratio']]
+  const palette = { '--report-accent': ACCENT, '--report-border': BORDER, '--report-panel': PANEL, '--report-text': TEXT_PRIMARY, '--report-muted': TEXT_SECONDARY } as CSSProperties
+  return <article className="campaign-report" style={palette}>
+    <a className="campaign-report-back" href={tableLayout ? '/campaigns?view=results&layout=table' : '/campaigns?view=results'}><span aria-hidden="true">← </span>Volver a resultados</a>
+    <header className="report-hero">
       <p className="campaign-report-eyebrow">Campaigns / Evidencia de evaluación</p>
       <h1 ref={heading} tabIndex={-1}>Informe de {text(candidateId)}</h1>
-      <p>Campaña: {text(campaignId)} · Solo lectura</p>
+      <p>Campaña: {text(campaignId)} · Solo lectura · <span className="report-verdict" style={{ background: chrome.bg, color: chrome.fg }}>{replay?.verdict ? text(replay.verdict) : 'No disponible'}</span></p>
+      <p>Ventana IS: {replay?.window ? `${text(replay.window.from)} – ${text(replay.window.to)}` : 'No disponible'}</p>
+      <div className="report-kpis">{kpis.map(([label, key]) => { const value = replay?.metrics[key]; return <div key={key}><span>{label}</span><strong>{typeof value === 'number' && Number.isFinite(value) ? formatNumber(value, key === 'total_trades' ? 0 : 2) : 'No disponible'}</strong></div> })}</div>
       <button onClick={artifacts.refresh}>Actualizar informe</button>
     </header>
     <nav aria-label="Secciones del informe">
       <a href="#report-summary">Resumen</a>
       {sections.map(section => <a key={section.id} href={'#report-' + section.id}>{section.title}</a>)}
-      <a href="#report-history">Trazabilidad</a>
     </nav>
     <section id="report-summary">
       <h2>Resumen de la evaluación</h2>
@@ -57,25 +66,19 @@ function ReportBody({ campaignId, candidateId }: { campaignId: string; candidate
         La evidencia corresponde a este candidato, no a todas las versiones de la estrategia.</p>
       <p>No arma paper, testnet ni real. Los datos faltantes no se sustituyen por ceros ni por resultados simulados.</p>
       {(reportMismatch || runMismatch) && <p role="alert" aria-label="Identidad del informe">La evidencia recibida no corresponde a esta evaluación.</p>}
-      {!report.data && <StatusReportPanel state={report} />}
-      <RunReportPanel state={run} />
-      <p className="campaign-report-note">Las métricas IS de este panel provienen de Smoke; no son un resumen financiero del Replay. Revisá la evidencia de Replay en Backtesting IS.</p>
+      {report.error && <ApiErrorBanner error={report.error} />}
+      {run.error && <ApiErrorBanner error={run.error} />}
     </section>
-    {sections.map(section => {
-      const stages = report.data?.stages.filter(stage => section.gates.includes(stage.gate_id)) ?? []
-      return <section id={'report-' + section.id} key={section.id}>
-        <h2>{section.title}</h2><p className="campaign-report-note">{section.note}</p>
-        {report.data && stages.length > 0
-          ? <StatusReportPanel state={{ ...report, data: { ...report.data, stages } }} />
-          : <p className="campaign-report-absent">{report.data ? 'Esta sección no tiene etapas incluidas en el reporte.' : 'Evidencia no disponible: revisá el estado de lectura del reporte.'}</p>}
-      </section>
-    })}
-    {report.data && extra.length > 0 && <section>
-      <h2>Etapas adicionales</h2><StatusReportPanel state={{ ...report, data: { ...report.data, stages: extra } }} />
-    </section>}
-    <section id="report-history"><h2>Trazabilidad</h2>
-      <p>Historial registrado de transiciones. Los intentos históricos no reemplazan el resultado actual.</p>
-      <TransitionLogTable state={artifacts.transitions} />
+    {performanceMismatch && <p role="alert">La identidad del rendimiento no corresponde a esta evaluación.</p>}
+    {artifacts.performance.loading && <p role="status">Cargando rendimiento…</p>}
+    {artifacts.performance.error && <ApiErrorBanner error={artifacts.performance.error} />}
+    {!performanceMismatch && artifacts.performance.data && <PerformanceReport data={artifacts.performance.data} oosStatus={run.data?.oos_status} />}
+    <StageInsights sensitivity={report.data?.stages.find(stage => stage.gate_id === 'sensitivity')} scenarios={report.data?.stages.find(stage => stage.gate_id === 'scenarios')} />
+    <section id="report-history"><h2>Evidencia y límites de lectura</h2>
+      <p><strong>Ausencia explícita, no ceros.</strong> Los datos no disponibles no representan resultados nulos ni aprobación.</p>
+      <details><summary>Reporte de estado y etapas</summary><StatusReportPanel state={report} /></details>
+      <details><summary>Reporte de run (IS)</summary><RunReportPanel state={run} /></details>
+      <details><summary>Trazabilidad: transiciones</summary><TransitionLogTable state={artifacts.transitions} /></details>
     </section>
   </article>
 }
@@ -83,7 +86,7 @@ function ReportBody({ campaignId, candidateId }: { campaignId: string; candidate
 export default function CampaignReportPage() {
   // Read raw path segments: router params additionally unescape literal %2F.
   // Exactly one decode preserves admitted IDs such as "candidate%2Fraw".
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
   const match = /^\/campaigns\/([^/]+)\/candidates\/([^/]+)\/report\/?$/.exec(pathname)
   let campaignId: string, candidateId: string
   try {
@@ -95,6 +98,6 @@ export default function CampaignReportPage() {
   }
   const identity = JSON.stringify([campaignId, candidateId])
   return <div className="campaign-report-shell"><CampaignErrorBoundary key={identity}>
-    <ReportBody key={identity} campaignId={campaignId} candidateId={candidateId} />
+    <ReportBody key={identity} campaignId={campaignId} candidateId={candidateId} search={search} />
   </CampaignErrorBoundary></div>
 }

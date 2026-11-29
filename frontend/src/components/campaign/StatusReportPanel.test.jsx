@@ -8,7 +8,7 @@ function stage(overrides = {}) {
     present: true,
     verdict: 'PASS',
     gate_result_id: 5,
-    artifact_path: 'results/x/metrics.json',
+    artifact_path: null,
     artifact_sha256: 'a'.repeat(64),
     produced_at_ms: 1735689600000,
     linked_to_transition: true,
@@ -29,6 +29,16 @@ function report(overrides = {}) {
 }
 
 describe('StatusReportPanel', () => {
+  it('shows opaque artifact and companion hashes without paths', () => {
+    const hash = 'a'.repeat(64), companion = 'b'.repeat(64)
+    const s = stage({ artifact_path: null, artifact_sha256: hash,
+      details: { companion_artifacts: { equity: { available: true, sha256: companion } } } })
+    render(<StatusReportPanel state={{ data: report({ stages: [s] }), loading: false, error: null }} />)
+    const card = within(screen.getByTestId('stage-cribado'))
+    expect(card.getByTitle(hash)).toHaveTextContent('sha256 aaaaaaaaaaaa…')
+    expect(card.getByTitle(companion)).toHaveTextContent('disponible · sha256 bbbbbbbbbbbb…')
+    expect(card.queryByText(/results\/x/)).not.toBeInTheDocument()
+  })
   it('shows verified optimization details in European format', () => {
     const details = { verdict: 'PASS', winner: { point_id: 'p0002', objective: 1234.56 },
       shortlist: ['p0001', 'p0002'], discarded_by_prefilter: 1234, not_shortlisted: 5678, dispatch_count: 1236,

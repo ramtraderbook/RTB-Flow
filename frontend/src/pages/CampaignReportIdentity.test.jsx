@@ -13,9 +13,9 @@ it('preserves literal percent-slash evaluation identities', async () => {
     <Routes><Route path="/campaigns/:campaignId/candidates/:candidateId/report"
       element={<CampaignReportPage />} /></Routes>
   </MemoryRouter>)
-  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3))
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4))
   expect(fetcher.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(
-    ['report', 'run-report', 'transitions'].map(endpoint =>
+    ['performance', 'report', 'run-report', 'transitions'].map(endpoint =>
       `/api/campaigns/camp%252Fraw/candidates/cand%252Fraw/${endpoint}`))
   expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Informe de cand%2Fraw')
 })

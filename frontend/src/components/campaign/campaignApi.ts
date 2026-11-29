@@ -90,16 +90,21 @@ export interface OatSummary {
   n_neighbours?: number; n_robust?: number; n_invalid?: number; points: OatPoint[]
 }
 
+export interface CompanionArtifact { available: boolean; sha256: string | null }
+export type StageDetails = Record<string, unknown> & {
+  companion_artifacts?: Partial<Record<'equity' | 'trades', CompanionArtifact>>
+}
+
 export interface StagePanel {
   gate_id: string
   present: boolean
   verdict: string | null
   gate_result_id: number | null
-  artifact_path: string | null
+  artifact_path: null
   artifact_sha256: string | null
   produced_at_ms: number | null
   linked_to_transition: boolean
-  details: Record<string, unknown> | null
+  details: StageDetails | null
   integrity_checked: boolean
   mc_stress?: Record<string, number> | null
 }
@@ -147,6 +152,11 @@ export interface ExecutionIndex {
   configurations: ConfigurationLink[]
   integrity_checked: false
 }
+export interface ResultSummary {
+  replay_verdict: string | null; total_trades: number | null; total_pnl: number | null; total_pnl_haircut: number | null
+  total_pnl_pct: number | null; profit_factor: number | null; win_rate: number | null; max_drawdown_pct: number | null
+  sharpe_ratio: number | null; window_from: string | null; window_to: string | null; stages: Record<string, string>
+}
 export interface ResultIndex {
   campaign_id: string
   candidate_id: string
@@ -156,6 +166,8 @@ export interface ResultIndex {
   gate_id?: string
   verdict?: string
   currentness?: 'unknown'
+  summary?: ResultSummary | null
+  summary_error?: 'integrity'
   configurations: ConfigurationLink[]
   integrity_checked: false
 }
@@ -245,6 +257,16 @@ export function fetchTransitions(campaignId: string, candidateId: string): Promi
     `${API_BASE}/api/campaigns/${encodeURIComponent(campaignId)}/candidates/${encodeURIComponent(candidateId)}/transitions`,
   )
 }
+
+export type Metrics = Record<string, number>
+export interface CandidatePerformance {
+  campaign_id: string; candidate_id: string
+  replay: null | { gate_result_id: number; verdict: string; window: { from: string; to: string }; execution: Record<string, string | number | boolean | { prob_fill_on_limit?: number; prob_slippage?: number; seed?: number } | null>; metrics: Metrics; breakdowns: Record<string, Record<string, unknown>>; equity: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; points: { t: number; equity: number }[]; initial_capital: number | null }; trades: { status: 'snapshot_verified' | 'source_bound' | 'unavailable'; total: number; rows: { entry_time_ms: number | null; exit_time_ms: number | null; side: string | null; entry_price: number | null; exit_price: number | null; quantity: number | null; pnl_net: number | null; pnl_pct: number | null; exit_reason: string | null; duration_s: number | null; market_mode: string | null }[] } }
+  oos: null | { gate_result_id: number; verdict: string; status: string; metrics: Metrics }
+  wfo: null | { gate_result_id: number; verdict: string; summary: Record<string, number | string>; folds: { fold_id: string | number; decay_pct: number | null; decay_scoreable?: boolean; is_metrics: Metrics; oos_metrics: Metrics }[] }
+}
+export const fetchCandidatePerformance = (campaignId: string, candidateId: string) =>
+  getJson<CandidatePerformance>(`${candidatePath(campaignId, candidateId)}/performance`)
 
 export function fetchCandidateReport(
   campaignId: string,

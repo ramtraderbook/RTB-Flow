@@ -54,6 +54,8 @@ def test_reads_are_read_only(tmp_path, monkeypatch, populated):
             from backend_nautilus.campaign.funnel import _DDL
             for ddl in _DDL:
                 conn.execute(ddl)
+            conn.execute('CREATE TABLE campaigns (campaign_id TEXT, oos_from TEXT, oos_to TEXT)')
+            conn.execute("INSERT INTO campaigns VALUES ('c', '2026-05-01', '2026-05-31')")
             conn.execute("INSERT INTO campaign_funnels VALUES ('c', 'funnel-v1', 2, 'OPEN', NULL, NULL, 1)")
             conn.execute("INSERT INTO campaign_candidates VALUES ('c', 'a'), ('other', 'b')")
             conn.execute('CREATE TABLE campaign_stage_runs (run_id TEXT, campaign_id TEXT, candidate_id TEXT, stage TEXT, status TEXT, attempt INTEGER, heartbeat_at_ms INTEGER, deadline_at_ms INTEGER)')
@@ -75,6 +77,27 @@ def test_reads_are_read_only(tmp_path, monkeypatch, populated):
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert ('campaign_funnels' in names) == populated
     assert ('campaign_stage_runs' in names) == populated
+
+
+def test_orphan_reads_fail_closed_without_writes(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.campaign.funnel import _DDL
+    db = tmp_path / 'campaign.db'
+    with sqlite3.connect(db) as conn:
+        for ddl in _DDL:
+            conn.execute(ddl)
+        conn.execute("INSERT INTO campaign_funnels VALUES ('orphan', 'funnel-v1', 2, 'OPEN', NULL, NULL, 1)")
+        conn.execute('CREATE TABLE campaign_stage_runs (campaign_id TEXT)')
+        conn.execute("INSERT INTO campaign_stage_runs VALUES ('orphan')")
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
+    app = FastAPI()
+    app.include_router(campaign_routes.router)
+    before = hashlib.sha256(db.read_bytes()).digest()
+    for endpoint in ('funnel', 'stage-runs'):
+        response = request(app, '/api/campaigns/orphan/' + endpoint)
+        assert response.status_code == 409
+        assert response.json() == {'detail': 'Campaign evidence integrity check failed'}
+    assert hashlib.sha256(db.read_bytes()).digest() == before
 
 
 def test_multistep_web_argv_passes_cli_timestamp_guard(tmp_path):

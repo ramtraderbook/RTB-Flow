@@ -26,6 +26,18 @@ Manage an existing database with `python scripts/run_campaign.py funnel open --d
 
 `python scripts/run_campaign.py add-variant --db EXPLICIT.db --campaign-id ID --candidate-id ID --config-id ID [--ts-ms INTEGER]` adds a library-linked IDEA to an existing campaign. K is fixed when the funnel opens. `add-variant` auto-opens a funnel with K=2; run `funnel open --k N` before the first `add-variant` to choose another K. Variants share its brief, windows and single OOS look; additions are refused after OOS reservation or funnel freeze, and exact duplicate YAML is refused. Each variant follows the normal pre-mint checkpoint and Cribado path; adding one does not mint or approve it.
 
+## Performance report
+
+`GET /api/campaigns/{campaign_id}/candidates/{candidate_id}/performance` is a read-only projection of hash-verified, YAML-bound Replay, WFO and OOS evidence. Replay and OOS snapshot available sibling `equity.json` and `trades.json` as content-addressed companion artifacts; a missing or failed companion does not change the gate verdict. Replay series are labelled `snapshot_verified` when the companion hash verifies, `source_bound` for legacy rows whose source metrics still match the recorded hash, or `unavailable` when neither source is usable. OOS exposes only its status and numeric metrics, never its dates or series. These reports do not grant trading approval.
+
+Legacy source reads are confined to the resolved campaign results root; paths resolving outside it are unavailable and are not read. Replay window dates must be valid, strictly formatted `YYYY-MM-DD` dates inside the campaign IS window. Invalid dates cause a 409 performance response and an integrity error on the results-page summary. Declared OOS companion hashes are also verified, without exposing their contents.
+
+### Public projection and OOS privacy
+
+Campaign reports verify integrity against internal stored rows and artifacts before projecting public output; this does not alter gate verdicts or transitions. Stage `artifact_path` is null publicly; the UI displays the artifact SHA-256. Public stage details use stage-specific known fields, finite numeric values, typed flags, closed status labels and validated digests; unknown fields and free-form strings are omitted. Companion references expose availability plus SHA-256, never paths. Unsupported parameter labels may be unavailable. Public gate reasons are fixed messages or known codes rather than raw diagnostics. Newly spawned OOS failures persist a fixed reason; child diagnostics remain in logs.
+
+`/performance` uses closed vocabularies for execution models, breakdown labels and trade labels; unknown labels become `other`. `/run-report` projects smoke metrics with typed counts and flags and closed status values. Parameter declarations expose only recognized numeric fields and explicit strategy axes; unsupported content is unavailable, never echoed. A final read-path pass redacts the campaign's actual reserved dates in ISO and `YYYYMMDD` forms from nested keys and strings in campaign reports, transitions, results, executions and stage-runs. A redaction failure returns 409, never the unredacted payload. Nonempty funnel or stage-run evidence without its campaign is refused with 409; empty reads remain empty. These projections are read-only and do not reveal or consume the OOS look.
+
 ## WFO concentration
 
 WFO reports the share of positive OOS fold profit from the largest profitable fold as a diagnostic, without changing its verdict. `run --wfo-max-fold-profit-share` optionally gates this share (range `(0,1]`): above the declared limit fails, missing share is inconclusive. RTB-MT5 references 0.65; no threshold is applied by default. WFO inputs are Replay, never Cribado PnL.
