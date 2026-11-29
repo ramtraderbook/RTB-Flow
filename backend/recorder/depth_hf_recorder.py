@@ -871,9 +871,11 @@ class DepthHFRecorder:
 
     async def shutdown(self) -> None:
         """Flush de seguridad al cerrar el backend."""
-        if self._running:
+        if self._running or self._stop_failure:
             # stop() ya drena tasks en vuelo y hace flush final
-            await self.stop()
+            result = await self.stop()
+            if result.get("status") == "stop_failed":
+                raise RuntimeError(f"DepthHFRecorder shutdown failed: {result}")
         else:
             # Ya detenido: primero drenar cualquier flush residual, luego buffer.
             await self._drain_flush_tasks()
@@ -881,7 +883,7 @@ class DepthHFRecorder:
             self._periodic_flush_task = None
             if self._buffer:
                 logger.info("DepthHFRecorder shutdown: flushing %d registros pendientes", len(self._buffer))
-                await self._flush_async()
+                await self._flush_async(raise_on_error=True)
 
     # ── Limpieza ──────────────────────────────────────────────────────────
 

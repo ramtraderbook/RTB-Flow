@@ -467,6 +467,52 @@ del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se sur
   "Watchdog externo + auto-arranque" más abajo), no el propio proceso.
 - Al arrancar con backend ya corriendo: detecta el PID vía `netstat`, no lo reinicia, solo asegura recorder y frontend.
 
+### Listener perdido: backend vivo con el puerto 8000 libre
+
+**Incidente 2026-11-29.** En Windows, `ProactorEventLoop` de asyncio cierra el
+socket de escucha para siempre cuando un `accept` falla con un error de
+conexión del cliente (`OSError [WinError 64] The specified network name is no
+longer available`; log: `Accept failed on a socket ... laddr=('0.0.0.0', 8000)`).
+El proceso seguía vivo, capturando y atendiendo las conexiones ya abiertas, pero
+no aceptaba nuevas. `status` lo mostraba `🔴 CAÍDO` y cada reinicio abortaba en
+`confirm_stop` (flush HTTP de recorders imposible con el puerto libre) hasta
+quedar en "requiere intervención del operador".
+
+Dos defensas, ambas en el repo (sin configuración por máquina):
+
+1. **Backend** (`scripts/cooperative_backend.py`): en Windows el wrapper corre
+   Uvicorn sobre `AcceptResilientProactorEventLoop`. Los errores transitorios
+   de accept (`ConnectionAbortedError`/`ConnectionResetError`, WinError
+   64/1236/10053/10054) re-emiten el accept con backoff acotado (≤1 s) sin
+   cerrar el listener; los errores no transitorios conservan el comportamiento
+   de asyncio. Warning rate-limited en `backend.log`. En Linux/macOS no cambia nada.
+2. **Supervisor** (`_restart_backend`): si el puerto 8000 está confirmado libre
+   pero el PID rastreado (o un huérfano) sigue vivo, se omite el flush HTTP y se
+   exige directamente la parada cooperativa por archivo. Sigue siendo
+   fail-closed: requiere salida del proceso y recibo limpio tras el lifespan
+   shutdown. Fallos del flush final HF/L2/liquidaciones se propagan y no producen recibo;
+   el buffer no persistido permanece en memoria solo hasta que termine el
+   proceso, no es recuperación durable (ver I-5). Sin recibo el reinicio
+   aborta ese ciclo. El wrapper escribe atómicamente `unclean-<pid>.json` en
+   el directorio de control cuando falla el lifespan shutdown o termina una
+   parada cooperativa sin recibo; no lo hace en una parada limpia ni ante un
+   fallo de arranque. El loop consume cada marcador nuevo con un ERROR y lo
+   renombra a `.acked.json`, reteniendo los 20 reconocidos más recientes.
+   También consume marcadores justo antes de lanzar y registra un ERROR de
+   relanzamiento cuando encuentra uno nuevo. `status` y `stop` leen sin
+   consumir y muestran el marcador más reciente, reconocido o no; la alerta no
+   se guarda en `supervisor_state.json` ni se borra con una parada limpia.
+   Una salida posterior al timeout puede así alertarse en un ciclo posterior.
+   Si el proceso sigue vivo o su estado es indeterminado, nunca se lanza otro
+   writer. Con puerto libre, un escaneo inicial o re-escaneo indeterminado
+   bloquea el lanzamiento; los huérfanos del primer escaneo se incluyen en
+   los candidatos de parada. `stop` devuelve 1 al observar salida sin recibo.
+   Tras la parada limpia se resetea `confirm_stop_abort_streak`.
+
+Tests: `backend/tests/test_cooperative_backend.py` (incluye reproducción real
+del cierre del listener con el loop stock y recuperación con el resiliente) y
+`backend/tests/test_supervisor_reliability.py::TestRestartBackendSafety::test_restart_backend_with_lost_listener_*`.
+
 ### Detección y eliminación de orphan uvicorns
 
 El supervisor ya NO mata procesos de backend por puerto: en ciertos escenarios queda un proceso `python.exe` huérfano corriendo el backend (`uvicorn backend.main:app` o el wrapper `cooperative_backend.py`) que perdió el puerto (otro backend se lo tomó) y sigue corriendo su `DepthRecorder` asyncio task, escribiendo en paralelo a `depth_history.db`. El resultado es **dos recorders concurrentes** con feeds de mercado distintos → snapshots intercalados → tablas de OB Changes con valores artificiales.

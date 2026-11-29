@@ -1855,6 +1855,89 @@ def _collect_backend_stop_candidates(state: dict, port_pid: int | None) -> list[
     return candidates
 
 
+UNCLEAN_MARKER_PREFIX = "unclean-"
+UNCLEAN_MARKER_ACKED_SUFFIX = ".acked.json"
+UNCLEAN_MARKER_RETENTION = 20
+_LOGGED_UNCLEAN_MARKERS: dict[Path, dict] = {}  # ERROR ya emitido, ack pendiente
+
+
+def _unclean_marker_files(control_dir: Path | None = None) -> list[Path]:
+    """Marcadores ``unclean-<pid>[.acked].json`` escritos por el wrapper al morir.
+
+    El backend que sale sin recibo limpio (lifespan shutdown fallido o parada
+    cooperativa sin recibo) deja su propio marcador en el control dir: la
+    evidencia no depende de que el supervisor estuviera esperando ni de
+    ``supervisor_state.json`` (sin escritores concurrentes). Orden: más nuevo
+    primero (mtime). Errores de I/O degradan a lista vacía.
+    """
+    directory = Path(control_dir) if control_dir is not None else COOP_CONTROL_DIR
+    try:
+        files = [
+            f for f in directory.glob(f"{UNCLEAN_MARKER_PREFIX}*.json")
+            if f.is_file() and not f.is_symlink()
+        ]
+        return sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return []
+
+
+def _read_unclean_marker(path: Path) -> dict:
+    try:
+        if path.stat().st_size > 4096:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _consume_unclean_markers(control_dir: Path | None = None) -> list[dict]:
+    """Loop del supervisor (ÚNICO consumidor): ERROR una vez por marcador nuevo
+    y ack por rename atómico a ``.acked.json``; retención acotada de los acked.
+    ``status``/``stop`` solo leen. Retorna los marcadores recién reconocidos."""
+    consumed: list[dict] = []
+    for path in _unclean_marker_files(control_dir):
+        if path.name.endswith(UNCLEAN_MARKER_ACKED_SUFFIX):
+            continue
+        ack = path.with_name(path.name[: -len(".json")] + UNCLEAN_MARKER_ACKED_SUFFIX)
+        try:
+            os.replace(path, ack)
+        except OSError as exc:
+            record = _read_unclean_marker(path)
+            if _LOGGED_UNCLEAN_MARKERS.get(path) == record:
+                continue
+            logger.warning("No se pudo reconocer el marcador %s: %s", path.name, exc)
+            _LOGGED_UNCLEAN_MARKERS[path] = record
+        else:
+            # El PID puede haberse reutilizado. Leer el evento que realmente
+            # movimos, no una versión previa del mismo nombre.
+            record = _read_unclean_marker(ack)
+            consumed.append(record)
+            if _LOGGED_UNCLEAN_MARKERS.pop(path, None) == record:
+                continue
+        logger.error(
+            "Parada NO limpia del backend (PID %s, %s, %s) — salió sin recibo: "
+            "posible pérdida del buffer de recorders",
+            record.get("pid", "?"), record.get("reason", "?"), record.get("at", "?"),
+        )
+    acked = [f for f in _unclean_marker_files(control_dir) if f.name.endswith(UNCLEAN_MARKER_ACKED_SUFFIX)]
+    for old in acked[UNCLEAN_MARKER_RETENTION:]:
+        with contextlib.suppress(OSError):
+            old.unlink()
+    return consumed
+
+
+def _unclean_stop_warning(control_dir: Path | None = None) -> str | None:
+    """Línea de alerta con el marcador más reciente (reconocido o no)."""
+    files = _unclean_marker_files(control_dir)
+    if not files:
+        return None
+    record = _read_unclean_marker(files[0])
+    return (f"⚠️  Última parada NO limpia: {record.get('at', '?')} "
+            f"(PID {record.get('pid', '?')}, {record.get('reason', '?')}) — "
+            "posible pérdida de buffer de recorders")
+
+
 def _stop_backend_processes_fail_closed(
     state: dict,
     pids: list[int],
@@ -2997,12 +3080,31 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
                 return False
         else:
             tracked_backend_active = True
-    orphan_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
-    needs_confirm_stop = (
-        trust.status != "free"
-        or tracked_backend_active
-        or bool(orphan_backend_pids)
+    orphan_backend_pids, orphan_scan_certain = _scan_rtb_backend_pids(exclude_pid=os.getpid())
+    if trust.status == "free" and not orphan_scan_certain:
+        logger.error(
+            "Escaneo de procesos no concluyente con el puerto 8000 libre — no se "
+            "lanza un backend (posible escritor vivo sin listener); se reintenta "
+            "en el próximo ciclo"
+        )
+        return False
+    # Lost listener (incidente 2026-11-29): el backend sigue vivo pero ya no
+    # escucha en 8000 (p.ej. WinError 64 cerró el socket del accept). El flush
+    # HTTP de confirm_stop es IMPOSIBLE con el puerto libre — exigirlo abortaba
+    # cada ciclo para siempre. La parada cooperativa por archivo (abajo) sigue
+    # siendo fail-closed: solo un recibo limpio — escrito tras el lifespan
+    # shutdown, que cierra los recorders — habilita el relanzamiento.
+    lost_listener = trust.status == "free" and (
+        tracked_backend_active or bool(orphan_backend_pids)
     )
+    needs_confirm_stop = trust.status != "free"
+    if lost_listener:
+        logger.warning(
+            "Puerto 8000 libre con backend vivo (PID rastreado=%s, huérfanos=%s) — "
+            "listener perdido: se omite el flush HTTP de recorders (imposible) y se "
+            "exige parada cooperativa con recibo (el lifespan cierra los recorders)",
+            tracked_pid, orphan_backend_pids,
+        )
 
     # ── confirm_stop: flush de los recorders + confirmar detenido antes de matar ──
     if needs_confirm_stop:
@@ -3106,14 +3208,35 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
     # credenciales o dueño ambiguo, el reinicio ABORTA acá — jamás se lanza un
     # segundo escritor con un backend vivo sin parada limpia.
     stop_candidates = _collect_backend_stop_candidates(state, port_pid=trust.pid)
+    rescan_pids: list[int] = []
+    if trust.status == "free":
+        rescan_pids, rescan_certain = _scan_rtb_backend_pids(exclude_pid=os.getpid())
+        if not rescan_certain:
+            logger.error(
+                "Re-escaneo de procesos no concluyente con el puerto 8000 libre — "
+                "no se lanza un backend; se reintenta en el próximo ciclo"
+            )
+            return False
+    # Preserve PIDs observed before the second scan: a failed scan cannot
+    # establish their exit. The stop gate revalidates identity and liveness.
+    # Same for PIDs only the final re-scan found (the collect scan can fail
+    # silently): positive evidence of a possible writer always joins the set.
+    stop_candidates = list(dict.fromkeys([*stop_candidates, *orphan_backend_pids, *rescan_pids]))
     if stop_candidates and not _stop_backend_processes_fail_closed(
         state, stop_candidates, context="restart", port_pid=trust.pid
     ):
         return False
+    if lost_listener and state.get("confirm_stop_abort_streak", 0):
+        # El recibo limpio resolvió el incidente: no dejar una racha pegajosa
+        # que escale el próximo incidente no relacionado.
+        state["confirm_stop_abort_streak"] = 0
+        _save_state(state)
 
     time.sleep(PORT_KILL_WAIT_S)
 
     # Lanzar nuevo uvicorn
+    if _consume_unclean_markers():
+        logger.error("Relanzando el backend tras una parada NO limpia (ver ERROR previo)")
     logger.info("Lanzando uvicorn (logs en %s)...", BACKEND_LOG_PATH.name)
     # Para el banner de sesión del backend.log: en boot inicial el contador de
     # sesión se queda como está (0 recién sellado); en un reinicio real este
@@ -4680,6 +4803,10 @@ def _run_supervisor_loop(split: bool | None = None) -> None:
             _ensure_recorder(state)
             _ensure_l2_raw_recorder(state)
 
+        # Paradas NO limpias que el backend dejó registradas al morir (aunque el
+        # supervisor ya no estuviera esperando): ERROR una vez + ack.
+        _consume_unclean_markers()
+
         # Dormir en fragmentos de 1s para responder rápido a Ctrl+C
         for _ in range(HEALTH_INTERVAL_S):
             if _stop_flag:
@@ -5469,6 +5596,10 @@ def cmd_status() -> None:
         cooldown_str += f" (ACTIVO hasta {until})"
     print(f" Cooldowns:   {cooldown_str}")
 
+    warning = _unclean_stop_warning()
+    if warning:
+        print(f" {warning}")
+
     # Forced recycles (fixes B) — surfaced only once one has fired, because it is
     # the lossy escape hatch (kill despite an unconfirmed recorder flush).
     forced_recycle_at = state.get("last_forced_recycle_at")
@@ -5506,6 +5637,9 @@ def cmd_stop(force: bool = False) -> int:
     _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     state = _load_state()
     print("Deteniendo RTB-Flow...")
+    warning = _unclean_stop_warning()
+    if warning:
+        print(f"  {warning}")
 
     # Flush recorder — only if port 8000 is trusted
     trusted, occupant = _is_port_8000_trusted()

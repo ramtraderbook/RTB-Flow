@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Wrapper cooperativo de Uvicorn para el backend RTB-Flow (CS-02a).
 
+En Windows reintenta errores transitorios de accept sin cerrar el listener.
+
 Protocolo de parada one-shot, local, basado en archivos (SIN endpoints HTTP
 nuevos): un proceso padre (futuro supervisor) escribe en ``--control-dir`` un
 pedido de parada atómico ``stop-<pid>.json`` con ``{"token": "<secreto>"}``,
@@ -34,13 +36,16 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import math
 import os
 import stat
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
+from datetime import datetime, timezone
 
 import uvicorn
 from uvicorn import Server
@@ -65,6 +70,9 @@ DEFAULT_POLL_INTERVAL_S = 0.1
 # (recorder flush). Kept well below the supervisor's 30s cooperative-stop
 # deadline so the lifespan flush fits in the remaining time.
 DEFAULT_GRACEFUL_SHUTDOWN_S = 10.0
+
+UNCLEAN_MARKER_WRITE_ATTEMPTS = 5
+UNCLEAN_MARKER_RETRY_DELAY_S = 0.2
 
 EXIT_OK = 0
 EXIT_NO_RECEIPT = 1
@@ -164,6 +172,126 @@ def token_from_env() -> str | None:
     return token
 
 
+def _transient_accept_error(exc):
+    return isinstance(exc, (ConnectionAbortedError, ConnectionResetError)) or (
+        isinstance(exc, OSError) and getattr(exc, 'winerror', None) in {64, 1236, 10053, 10054}
+    )
+
+
+def make_resilient_accept(loop, original_accept, *, logger):
+    """Wrap proactor accept, preserving cancellation and fatal errors."""
+    last_warning = None
+    suppressed = 0
+
+    def accept(listener):
+        outer = loop.create_future()
+        inner = None
+        timer = None
+        failures = 0
+
+        def cancelled(future):
+            if future.cancelled():
+                if timer is not None:
+                    timer.cancel()
+                if inner is not None:
+                    inner.cancel()
+
+        def failed(exc):
+            nonlocal failures, last_warning, suppressed, timer
+            if not _transient_accept_error(exc) or listener.fileno() == -1 or loop.is_closed():
+                outer.set_exception(exc)
+                return
+            now = loop.time()
+            if last_warning is None or now - last_warning >= 60:
+                logger.warning(
+                    'Transient listener accept error %r; listener kept open, retrying '
+                    '(suppressed since last warning: %d)', exc, suppressed,
+                )
+                last_warning, suppressed = now, 0
+            else:
+                suppressed += 1
+            failures += 1
+            delay = 0 if failures == 1 else min(1.0, 0.01 * 2 ** min(failures - 2, 7))
+            timer = loop.call_later(delay, attempt)
+
+        def completed(future):
+            if future.cancelled():
+                if not outer.done():
+                    outer.cancel()
+                return
+            try:
+                result = future.result()
+            except Exception as exc:
+                if not outer.done():
+                    failed(exc)
+            else:
+                if not outer.done():
+                    outer.set_result(result)
+                else:
+                    # Accept completed just as the outer future was cancelled
+                    # (server shutting down): nobody will own this socket.
+                    conn = result[0] if isinstance(result, tuple) and result else None
+                    close = getattr(conn, 'close', None)
+                    if callable(close):
+                        with contextlib.suppress(OSError):
+                            close()
+
+        def attempt():
+            nonlocal inner, timer
+            timer = None
+            if outer.done():
+                return
+            try:
+                inner = original_accept(listener)
+            except Exception as exc:
+                failed(exc)
+            else:
+                inner.add_done_callback(completed)
+
+        outer.add_done_callback(cancelled)
+        attempt()
+        return outer
+
+    return accept
+
+
+if sys.platform == 'win32':
+    class AcceptResilientProactorEventLoop(asyncio.ProactorEventLoop):
+        def call_exception_handler(self, context):
+            task = context.get('future') or context.get('task')
+            coro = task.get_coro() if isinstance(task, asyncio.Task) else None
+            code = getattr(coro, 'cr_code', None)
+            windows_events = getattr(asyncio, 'windows_events', None)
+            module_file = getattr(windows_events, '__file__', None)
+            if (context.get('message') == 'Task exception was never retrieved'
+                    and code is not None and module_file
+                    and code.co_qualname == 'IocpProactor.accept.<locals>.accept_coro'
+                    and os.path.normcase(os.path.abspath(code.co_filename)) == os.path.normcase(os.path.abspath(module_file))
+                    and _transient_accept_error(context.get('exception'))):
+                # The corresponding accept future is already logged by the
+                # retry wrapper; this is its duplicate CPython helper task.
+                return
+            super().call_exception_handler(context)
+
+        def __init__(self):
+            super().__init__()
+            proactor = getattr(self, '_proactor', None)
+            original = getattr(proactor, 'accept', None)
+            if not callable(original):
+                logging.getLogger('uvicorn.error').warning('Proactor accept unavailable; using stock loop')
+                return
+            self._resilient_original_accept = original
+            try:
+                proactor.accept = make_resilient_accept(
+                    self, lambda listener: self._resilient_original_accept(listener),
+                    logger=logging.getLogger('uvicorn.error'),
+                )
+            except (AttributeError, TypeError):
+                logging.getLogger('uvicorn.error').warning('Cannot wrap proactor accept; using stock loop')
+else:
+    AcceptResilientProactorEventLoop = None
+
+
 class CooperativeUvicornServer(Server):
     """Uvicorn Server con watcher in-process del pedido de parada local.
 
@@ -192,6 +320,12 @@ class CooperativeUvicornServer(Server):
         # receive()``) y setear ``error_occurred`` DESPUÉS de un shutdown OK,
         # lo que envenenaría el recibo por ruido ajeno al apagado.
         self._lifespan_shutdown_clean: bool | None = None
+
+    def run(self, sockets=None):
+        if sys.platform != 'win32':
+            return super().run(sockets=sockets)
+        with asyncio.Runner(loop_factory=AcceptResilientProactorEventLoop) as runner:
+            return runner.run(self.serve(sockets=sockets))
 
     async def shutdown(self, sockets=None) -> None:
         await super().shutdown(sockets=sockets)
@@ -344,20 +478,34 @@ def main(argv: list[str] | None = None) -> int:
     server = CooperativeUvicornServer(
         config, control_dir, stop_token, poll_interval_s=args.poll_interval
     )
+    receipt_written = False
     try:
         server.run()
-    except SystemExit:
-        # Uvicorn llama sys.exit(1) si el bind del puerto falla: sin recibo.
+        receipt_written = maybe_write_receipt(server, control_dir, stop_token)
+    except (SystemExit, Exception):
         traceback.print_exc()
-        return EXIT_NO_RECEIPT
-    except Exception:
-        # App que falló al importar/arrancar: sin recibo, exit code no-cero.
-        traceback.print_exc()
-        return EXIT_NO_RECEIPT
-
-    if not maybe_write_receipt(server, control_dir, stop_token):
-        return EXIT_NO_RECEIPT
-    return EXIT_OK
+    finally:
+        lifespan = getattr(server, 'lifespan', None)
+        shutdown_failed = (getattr(server, '_lifespan_shutdown_clean', None) is False or
+                           getattr(lifespan, 'shutdown_failed', False) is True)
+        if not receipt_written and (getattr(server, 'cooperative_stop_requested', False) or shutdown_failed):
+            reason = 'lifespan_shutdown_failed' if shutdown_failed else 'cooperative_stop_without_receipt'
+            marker = {
+                'pid': os.getpid(), 'event': 'unclean_stop', 'reason': reason,
+                'at': datetime.now(timezone.utc).isoformat(),
+            }
+            # Reintentos acotados: un sharing violation transitorio de Windows
+            # (antivirus/indexador) no puede borrar la única evidencia.
+            for attempt in range(UNCLEAN_MARKER_WRITE_ATTEMPTS):
+                try:
+                    _atomic_write_json(control_dir / f'unclean-{os.getpid()}.json', marker)
+                    break
+                except OSError:
+                    if attempt + 1 == UNCLEAN_MARKER_WRITE_ATTEMPTS:
+                        logging.exception('No se pudo escribir el marcador de parada NO limpia')
+                    else:
+                        time.sleep(UNCLEAN_MARKER_RETRY_DELAY_S)
+    return EXIT_OK if receipt_written else EXIT_NO_RECEIPT
 
 
 if __name__ == "__main__":

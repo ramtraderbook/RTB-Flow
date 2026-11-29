@@ -64,8 +64,10 @@ def client(app):
 # ── State reset ───────────────────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)
-def reset_module_state():
+def reset_module_state(tmp_path, monkeypatch):
     """Reset module-level session state and stop-file before/after each test."""
+    monkeypatch.setattr(live_routes_mod, "_SESSION_LOG", tmp_path / "paper.log")
+    monkeypatch.setattr(live_routes_mod, "_STOP_FILE", tmp_path / live_routes_mod._STOP_FILE.name)
     # Before
     live_routes_mod._paper_process = None
     live_routes_mod._paper_pid = None

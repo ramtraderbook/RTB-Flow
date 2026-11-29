@@ -538,6 +538,94 @@ class TestRestartBackendSafety:
         assert state["backend_pid"] == 77777
         assert state["last_restart_reason"] == "dead"
 
+    @staticmethod
+    def _patch_lost_listener(monkeypatch, stop_result: bool):
+        """Port 8000 free while the tracked backend PID is still alive (listener lost)."""
+        from types import SimpleNamespace
+
+        from scripts.supervisor import BackendTrust
+
+        events: list[object] = []
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust("free", None, "port 8000 is free"),
+        )
+        monkeypatch.setattr("scripts.supervisor._backend_identity_probe", lambda pid: True)
+        monkeypatch.setattr(
+            "scripts.supervisor.confirm_stop",
+            lambda state, max_wait_s=15.0: (_ for _ in ()).throw(
+                AssertionError("confirm_stop needs HTTP on port 8000, which is free")
+            ),
+        )
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr(
+            "scripts.supervisor._collect_backend_stop_candidates",
+            lambda state, port_pid=None: [state["backend_pid"]],
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._stop_backend_processes_fail_closed",
+            lambda state, candidates, context, port_pid=None: events.append(("coop-stop", list(candidates), context)) or stop_result,
+        )
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._start_uvicorn",
+            lambda *a, **k: events.append("start") or SimpleNamespace(pid=77777),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._wait_for_backend",
+            lambda max_wait_s, backend_pid=None: backend_pid == 77777,
+        )
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
+        return events
+
+    def test_free_port_does_not_drop_known_orphan_on_failed_rescan(self, monkeypatch):
+        from scripts import supervisor as sup
+        scans = iter([([654321], True)])
+        launches = []
+        for name, value in {
+            '_get_backend_trust': lambda: sup.BackendTrust('free', None, 'refused'),
+            '_scan_rtb_backend_pids': lambda exclude_pid=None: next(scans, ([], False)),
+            '_pid_liveness': lambda pid: True,
+            '_request_cooperative_backend_stop': lambda *a, **kw: 'refused',
+            '_beat': lambda state: None,
+            '_save_state': lambda state: None,
+            '_start_uvicorn': lambda **kw: launches.append(kw),
+            'PORT_KILL_WAIT_S': 0,
+        }.items():
+            monkeypatch.setattr(sup, name, value)
+        state = {'confirm_stop_abort_streak': 1}
+        assert sup._restart_backend(state, reason='dead') is False
+        assert launches == []
+        assert state['confirm_stop_abort_streak'] >= 1
+
+    def test_restart_backend_with_lost_listener_uses_cooperative_stop_and_relaunches(self, monkeypatch):
+        """Incident 2026-11-29: WinError 64 closed the listener, the backend PID
+        stayed alive and every restart aborted in confirm_stop (HTTP to a free
+        port) forever. With the port free the HTTP flush is impossible; the
+        receipt-backed cooperative stop (lifespan shutdown flushes recorders)
+        is the only safe path and must be taken."""
+        from scripts.supervisor import _restart_backend
+
+        events = self._patch_lost_listener(monkeypatch, stop_result=True)
+        state = {"backend_pid": 130404, "last_restart_reason": None, "confirm_stop_abort_streak": 8}
+
+        assert _restart_backend(state, reason="dead") is True
+        assert events == [("coop-stop", [130404], "restart"), "start"]
+        assert state["backend_pid"] == 77777
+        assert state["confirm_stop_abort_streak"] == 0
+
+    def test_restart_backend_with_lost_listener_stays_fail_closed_without_clean_stop(self, monkeypatch):
+        from scripts.supervisor import _restart_backend
+
+        events = self._patch_lost_listener(monkeypatch, stop_result=False)
+        state = {"backend_pid": 130404, "last_restart_reason": None, "confirm_stop_abort_streak": 2}
+
+        assert _restart_backend(state, reason="dead") is False
+        assert events == [("coop-stop", [130404], "restart")]  # never relaunches
+        assert state["backend_pid"] == 130404
+        assert state["confirm_stop_abort_streak"] == 2
+
     def test_restart_backend_aborts_before_kills_when_confirm_stop_is_unsafe(self, monkeypatch, caplog):
         import logging
 
@@ -547,6 +635,9 @@ class TestRestartBackendSafety:
 
         ensure_calls: list[str] = []
 
+        from scripts.supervisor import BackendTrust
+
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 12345, "ok"))
         monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: False)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: kill_calls.append("port-8000") or 12345)

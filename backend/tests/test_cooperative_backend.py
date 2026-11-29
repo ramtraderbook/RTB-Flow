@@ -631,3 +631,173 @@ def test_data_wrapper_preserves_transport_peer(
         "--control-dir", str(tmp_path),
     ]) == wrapper.EXIT_NO_RECEIPT
     assert seen == peers
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows IOCP only')
+def test_retried_acceptex_failure_has_no_unhandled_task(wrapper):
+    import asyncio
+    import socket
+    with asyncio.Runner(loop_factory=wrapper.AcceptResilientProactorEventLoop) as runner:
+        async def run():
+            loop = asyncio.get_running_loop()
+            errors = []
+            loop.set_exception_handler(lambda _, ctx: errors.append(ctx['message']))
+            fault = loop.create_future()
+            accepted = asyncio.Event()
+            listener = socket.socket()
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            register = loop._proactor._register
+            def inject(ov, obj, callback):
+                def finish(*args):
+                    if obj is listener and not fault.done():
+                        fault.set_result(None)
+                        raise OSError(22, 'network name deleted', None, 64)
+                    return callback(*args)
+                return register(ov, obj, finish)
+            class Protocol(asyncio.Protocol):
+                def connection_made(self, transport):
+                    accepted.set()
+                    transport.close()
+            loop._proactor._register = inject
+            server = await loop.create_server(Protocol, sock=listener)
+            try:
+                for i in range(2):
+                    _, writer = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', port), 2)
+                    writer.close()
+                    await writer.wait_closed()
+                    if i == 0:
+                        await asyncio.wait_for(fault, 2)
+                await asyncio.wait_for(accepted.wait(), 2)
+                await asyncio.sleep(0)
+            finally:
+                server.close()
+                await server.wait_closed()
+            assert errors == []
+        runner.run(run())
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows IOCP only')
+def test_resilient_loop_delegates_unrelated_exception_context(wrapper):
+    loop = wrapper.AcceptResilientProactorEventLoop()
+    try:
+        seen = []
+        loop.set_exception_handler(lambda _, context: seen.append(context))
+        context = {'message': 'other error', 'exception': OSError(22, 'error', None, 64)}
+        loop.call_exception_handler(context)
+        assert seen == [context]
+    finally:
+        loop.close()
+
+
+def test_resilient_accept_outcomes(wrapper):
+    import asyncio
+    import logging
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        listener = SimpleNamespace(fileno=lambda: 42)
+        for synchronous in (False, True):
+            calls = []
+            def accept(sock):
+                calls.append(sock)
+                if len(calls) == 1 and synchronous:
+                    raise ConnectionResetError('reset')
+                future = loop.create_future()
+                if len(calls) == 1:
+                    future.set_exception(ConnectionAbortedError('aborted'))
+                else:
+                    future.set_result(('connection', 'address'))
+                return future
+            result = await wrapper.make_resilient_accept(loop, accept, logger=logging.getLogger('test'))(listener)
+            assert result == ('connection', 'address') and len(calls) == 2
+            assert listener.fileno() == 42
+        for error, fd in ((OSError('fatal'), 42), (ConnectionResetError('closed'), -1)):
+            def fail(sock):
+                future = loop.create_future()
+                future.set_exception(error)
+                return future
+            with pytest.raises(type(error)) as caught:
+                await wrapper.make_resilient_accept(loop, fail, logger=logging.getLogger('test'))(SimpleNamespace(fileno=lambda: fd))
+            assert caught.value is error
+        inner = loop.create_future()
+        outer = wrapper.make_resilient_accept(loop, lambda sock: inner, logger=logging.getLogger('test'))(listener)
+        outer.cancel()
+        await asyncio.sleep(0)
+        assert inner.cancelled()
+    asyncio.run(exercise())
+
+
+def test_run_uses_windows_loop(wrapper, monkeypatch, tmp_path):
+    import asyncio
+    import uvicorn
+    seen = []
+    class Runner:
+        def __init__(self, *, loop_factory):
+            seen.append(loop_factory)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def run(self, coro):
+            coro.close()
+    monkeypatch.setattr(wrapper.sys, 'platform', 'win32')
+    monkeypatch.setattr(asyncio, 'Runner', Runner)
+    server = wrapper.CooperativeUvicornServer(uvicorn.Config('unused:app'), tmp_path, 'a' * 32)
+    server.run()
+    assert seen == [wrapper.AcceptResilientProactorEventLoop]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows proactor only')
+def test_real_proactor_accept_recovery(wrapper):
+    import asyncio
+    import logging
+
+    def probe(loop, resilient):
+        async def run():
+            original = loop._proactor.accept
+            if resilient:
+                # Replace the underlying accept with a one-shot fault injector.
+                original = loop._resilient_original_accept
+            calls = 0
+            def injected(sock):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    future = loop.create_future()
+                    future.set_exception(OSError(22, 'network name deleted', None, 64))
+                    return future
+                return original(sock)
+            if resilient:
+                loop._resilient_original_accept = injected
+            else:
+                loop._proactor.accept = injected
+            accepted = asyncio.Queue()
+            class Protocol(asyncio.Protocol):
+                def connection_made(self, transport):
+                    accepted.put_nowait(True)
+                    transport.close()
+            server = await loop.create_server(Protocol, '127.0.0.1', 0)
+            sock = server.sockets[0]
+            port = sock.getsockname()[1]
+            try:
+                await asyncio.sleep(0.1)
+                if not resilient:
+                    assert sock.fileno() == -1
+                else:
+                    for _ in range(2):
+                        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                        await asyncio.wait_for(accepted.get(), 2)
+                        writer.close()
+                        await writer.wait_closed()
+                    assert sock.fileno() != -1
+            finally:
+                server.close()
+                await server.wait_closed()
+        try:
+            loop.run_until_complete(run())
+        finally:
+            loop.close()
+    probe(asyncio.ProactorEventLoop(), False)
+    probe(wrapper.AcceptResilientProactorEventLoop(), True)
