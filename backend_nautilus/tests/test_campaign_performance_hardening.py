@@ -14,7 +14,7 @@ def test_oversized_integer_is_not_a_number():
     assert not performance._number(10 ** 400)
 
 
-@pytest.mark.parametrize('reason', ['END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion'])
+@pytest.mark.parametrize('reason', ['END_OF_DATA', 'max_hold_time', 'exit_condition', 'tape_exhaustion', 'nautilus_position_closed'])
 def test_real_exit_labels_survive(reason):
     assert performance._trade({'exit_reason': reason})['exit_reason'] == reason
     assert reason in performance._breakdowns({'by_exit_reason': {reason: {'count': 2}}})['by_exit_reason']

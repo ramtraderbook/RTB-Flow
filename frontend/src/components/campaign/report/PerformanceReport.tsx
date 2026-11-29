@@ -6,6 +6,14 @@ import { formatNumber, formatTimestamp } from '../../../utils/formatNumber'
 const safe = (s: unknown) => typeof s === 'string' ? redactReservedWindowKeys(s).value : 'No disponible'
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n)
 const fmt = (n: unknown, decimals = 2) => finite(n) ? formatNumber(n, decimals) : 'No disponible'
+function fillModelLabel(model: { prob_fill_on_limit?: number; prob_slippage?: number; seed?: number }) {
+  const parts: string[] = []
+  for (const [label, value] of [['Límite', model.prob_fill_on_limit], ['Slippage', model.prob_slippage]] as const) {
+    if (finite(value) && value >= 0 && value <= 1) parts.push(`${label}: ${fmt(value * 100)}%`)
+  }
+  if (Number.isSafeInteger(model.seed)) parts.push(`Semilla: ${fmt(model.seed, 0)}`)
+  return parts.join(' · ') || 'No disponible'
+}
 const signClass = (n: unknown) => finite(n) && n !== 0 ? n > 0 ? 'report-positive' : 'report-negative' : ''
 const duration = (n: unknown) => {
   if (!finite(n)) return 'No disponible'
@@ -75,7 +83,7 @@ export default function PerformanceReport({ data, oosStatus }: { data: Candidate
     <section id="report-balance"><h2>El recorrido del balance</h2>{r ? <Equity replay={r} /> : <p>Curva de equity: No disponible</p>}</section>
     <div id="report-metrics">{r ? <div className="report-metric-grid">{groups.map(([title,keys]) => <section key={title}><h2>{title}</h2><MetricsTable metrics={r.metrics} keys={keys} /></section>)}</div> : <section><h2>Métricas</h2><p>No disponible</p></section>}</div>
     <section id="report-breakdowns"><h2>Desglose</h2>{r ? <><Breakdown title="Por motivo de salida" entries={r.breakdowns.by_exit_reason} reasons /><Breakdown title="Por modo de mercado" entries={r.breakdowns.by_market_mode} /><Breakdown title="Por convergencia" entries={r.breakdowns.by_convergence_score} /></> : <p>No disponible</p>}</section>
-    <section id="report-operation"><h2>Cómo opera</h2>{r && Object.keys(r.execution).length ? <table><tbody>{Object.entries(r.execution).map(([key,val]) => <tr key={key}><th>{executionLabels[key] ?? safe(key)}</th><td>{finite(val) ? `${fmt(val)}${key.endsWith('_pct') ? '%' : ''}` : val == null ? 'No disponible' : typeof val === 'boolean' ? val ? 'Sí' : 'No' : translations[val] ?? safe(val)}</td></tr>)}</tbody></table> : <p>No disponible</p>}</section>
+    <section id="report-operation"><h2>Cómo opera</h2>{r && Object.keys(r.execution).length ? <table><tbody>{Object.entries(r.execution).map(([key,val]) => <tr key={key}><th>{executionLabels[key] ?? safe(key)}</th><td>{finite(val) ? `${fmt(val)}${key.endsWith('_pct') ? '%' : ''}` : val == null ? 'No disponible' : typeof val === 'boolean' ? val ? 'Sí' : 'No' : typeof val === 'string' ? translations[val] ?? safe(val) : key === 'fill_model' && typeof val === 'object' ? fillModelLabel(val) : 'No disponible'}</td></tr>)}</tbody></table> : <p>No disponible</p>}</section>
     <section id="report-trades"><h2>Últimas operaciones</h2>{r ? <Trades trades={r.trades} /> : <p>No disponible</p>}</section>
     <section id="report-wfo"><h2>Folds walk-forward</h2>{data.wfo ? <><p>{safe(data.wfo.verdict)}</p><p>El decay es informativo; los folds con IS no positivo no son puntuables.</p><table><thead><tr><th>Fold</th><th>Decay</th><th>IS PnL</th><th>OOS PnL</th></tr></thead><tbody>{data.wfo.folds.map((fold,i) => <tr key={i}><td>{safe(String(fold.fold_id))}</td><td>{fold.decay_scoreable === false ? 'no puntuable' : finite(fold.decay_pct) ? `${fmt(fold.decay_pct * 100)}%` : 'No disponible'}</td>{[fold.is_metrics.total_pnl,fold.oos_metrics.total_pnl].map((n,j) => <td key={j} className={signClass(n)}>{fmt(n)} {finite(n) && <span className="report-bar" style={{ width: `${100 * Math.abs(n) / Math.max(1,Math.abs(fold.is_metrics.total_pnl || 0),Math.abs(fold.oos_metrics.total_pnl || 0))}px`, background: n < 0 ? '#ef4444' : '#22c55e' }} />}</td>)}</tr>)}</tbody></table></> : <p>No disponible</p>}</section>
     <section id="report-oos" aria-label="OOS"><h2>OOS</h2>{data.oos ? <><p>Estado: {['reserved','revealed','consumed'].includes(data.oos.status) ? safe(data.oos.status) : 'No disponible'} · Veredicto: {['PASS','FAIL','INCONCLUSIVE'].includes(data.oos.verdict) ? safe(data.oos.verdict) : 'No disponible'}</p><MetricsTable metrics={data.oos.metrics} keys={['total_pnl','total_pnl_haircut','total_trades','profit_factor','win_rate','max_drawdown_pct']} /></> : <p>OOS sin métricas publicadas para este candidato{oosStatus === 'reserved' ? ' — ventana reservada sellada' : oosStatus === 'revealed' || oosStatus === 'consumed' ? ' — ventana ya revelada/consumida en la campaña' : ''}</p>}</section>

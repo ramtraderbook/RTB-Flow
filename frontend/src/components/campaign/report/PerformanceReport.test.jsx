@@ -32,6 +32,12 @@ it('labels metrics in Spanish, formats counts as integers and exposes a single O
   expect(screen.getByLabelText('OOS')).not.toHaveTextContent('sellada')
   expect(within(screen.getByLabelText('OOS')).queryByRole('table')).not.toBeInTheDocument()
 })
+it('renders the typed fill probabilities and seed without free-text fields', () => {
+  render(<PerformanceReport data={{ ...data, replay: { ...data.replay, execution: { fill_model: { prob_fill_on_limit: 1, prob_slippage: 0.25, seed: 0, unknown: 'private' } } } }} />)
+  const row = screen.getByText('Modelo de fills').closest('tr')
+  expect(row).toHaveTextContent('Límite: 100,00% · Slippage: 25,00% · Semilla: 0')
+  expect(row).not.toHaveTextContent('private')
+})
 it('renders translated breakdown and execution values', () => {
   render(<PerformanceReport data={{ ...data, replay: { ...data.replay, execution: { execution_mode: 'nautilus_trade_fill', exit_model: 'native_bracket', slippage_pct: .2 }, breakdowns: { by_exit_reason: { max_hold_time: { count: 4, win_rate: 50, total_pnl: -25, avg_pnl: -6.25, avg_duration_seconds: 3600 } } } } }} />)
   expect(screen.getByText('Replay Nautilus (SimulatedExchange)')).toBeInTheDocument()
