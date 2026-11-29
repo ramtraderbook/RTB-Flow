@@ -315,8 +315,7 @@ def _check_companion_consistency(name, values, metrics):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
             expected_pnl = total
             reconciliation = metrics.get('reconciliation')
-            if (type(metrics.get('native_open_trades')) is int and metrics['native_open_trades'] > 0
-                    and isinstance(reconciliation, Mapping) and reconciliation.get('ok') is True
+            if (isinstance(reconciliation, Mapping) and reconciliation.get('ok') is True
                     and reconciliation.get('anomalous_rows') == 0
                     and all(_number(reconciliation.get(k)) for k in ('sum_trade_pnl', 'unscored_open_fees', 'unscored_open_funding'))
                     and reconciliation['unscored_open_fees'] >= 0
@@ -359,7 +358,20 @@ def _check_companion_consistency(name, values, metrics):
                 pct = gap / peak * 100 if peak > 0 else 0.0
                 if pct > worst_pct:
                     worst_pct, worst_abs = pct, gap
+            reconciliation = metrics.get('reconciliation')
+            zero_scored_fee = (metrics.get('total_trades') == 0 and isinstance(reconciliation, Mapping)
+                               and reconciliation.get('ok') is True and reconciliation.get('anomalous_rows') == 0
+                               and _number(reconciliation.get('unscored_open_fees'))
+                               and _number(reconciliation.get('unscored_open_funding'))
+                               and _number(reconciliation.get('sum_trade_pnl'))
+                               and close(reconciliation['sum_trade_pnl'], 0)
+                               and reconciliation['unscored_open_fees'] >= 0
+                               and _number(metrics.get('total_pnl'))
+                               and close(metrics['total_pnl'], -reconciliation['unscored_open_fees'] + reconciliation['unscored_open_funding'])
+                               and worst_abs <= reconciliation['unscored_open_fees'] + 1e-4)
             for key, actual in (('max_drawdown_pct', worst_pct), ('max_drawdown_abs', worst_abs)):
+                if zero_scored_fee and metrics.get(key) == 0:
+                    continue
                 if _number(metrics.get(key)) and not close(metrics[key], actual):
                     raise ReportIntegrityError('companion disagrees with replay metrics')
 

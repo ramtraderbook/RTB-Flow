@@ -9,6 +9,16 @@ from backend_nautilus.tests.test_campaign_performance import setup, gate, metric
 from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, inputs
 
 
+@pytest.mark.parametrize('override', [{'gate_status': 'failed'}, {'validation_status': 'WARNING'}, {'is_promotable': False}])
+def test_legacy_pass_rejects_contradictory_replay_metrics(setup, override):
+    client, db, tmp = setup
+    gate(db, 'replay', metrics(tmp, **override))
+    before = hashlib.sha256(open(db, 'rb').read()).digest()
+    response = client.get('/api/campaigns/camp1/candidates/cand1/report')
+    assert response.status_code == 409
+    assert hashlib.sha256(open(db, 'rb').read()).digest() == before
+
+
 @pytest.mark.parametrize('case', ['identity', 'class', 'missing'])
 def test_report_rejects_unbound_replay(setup, case):
     client, db, tmp = setup
@@ -137,6 +147,38 @@ def test_transition_states_do_not_echo_paths(setup):
     assert response.json()[-1]['from_state'] is None
     assert response.json()[-1]['to_state'] == 'MINTED'
     assert 'C:/private/path' not in response.text
+
+
+@pytest.mark.parametrize('invalid', ['.', '..'])
+def test_funnel_dot_segments_are_not_public(setup, monkeypatch, invalid):
+    from backend_nautilus.api import campaign_actions
+    from backend_nautilus.campaign.funnel import FunnelStore
+    client, db, _ = setup
+    funnel = FunnelStore(db)
+    funnel.open_funnel('camp1', 2)
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE campaign_funnels SET winner_candidate_id=? WHERE campaign_id=?', (invalid, 'camp1'))
+        conn.execute('INSERT INTO campaign_funnel_members VALUES (?, 0, ?, 1, 1, NULL)', ('camp1', invalid))
+    monkeypatch.setattr(campaign_actions, '_funnel', lambda _: funnel)
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', 'test-token')
+    headers = {'Host': 'localhost', 'X-RTB-Campaign-Action': '1', 'X-RTB-Live-Token': 'test-token'}
+    for response in (client.get('/api/campaigns/camp1/funnel'), client.post('/api/campaigns/camp1/funnel/open', json={'k': 2}, headers=headers)):
+        assert response.status_code == 200
+        assert response.json()['funnel']['winner_candidate_id'] is None
+        assert response.json()['members'][0]['candidate_id'] is None
+
+
+def test_evidence_without_transaction_projection_fails_closed(setup, monkeypatch):
+    from backend_nautilus.api import campaign_actions
+    client, db, root = setup
+    monkeypatch.setenv('RTB_LIVE_API_TOKEN', 'test-token')
+    monkeypatch.setattr(campaign_actions, '_RESULTS_ROOT', root)
+    monkeypatch.setattr(campaign_actions.EvidenceIngestStore, 'ingest', lambda *args, **kwargs: {'session_id': '20260501'})
+    before = hashlib.sha256(open(db, 'rb').read()).digest()
+    response = client.post('/api/campaigns/camp1/candidates/cand1/evidence', json={'kind': 'paper', 'session_dir': str(root)}, headers={'Host': 'localhost', 'X-RTB-Campaign-Action': '1', 'X-RTB-Live-Token': 'test-token'})
+    assert response.status_code == 409
+    assert response.json() == {'detail': 'Campaign evidence integrity check failed'}
+    assert hashlib.sha256(open(db, 'rb').read()).digest() == before
 
 
 def test_funnel_policy_path_is_not_public(tmp_path, monkeypatch):

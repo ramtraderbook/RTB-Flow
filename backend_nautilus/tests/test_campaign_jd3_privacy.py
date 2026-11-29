@@ -104,13 +104,17 @@ def test_funnel_open_response_matches_safe_get(setup, monkeypatch):
 def test_evidence_post_never_exposes_private_copy_paths(setup, monkeypatch):
     from backend_nautilus.api import campaign_actions as actions
     from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
-    client, _, root = setup
+    client, db, root = setup
     monkeypatch.setenv('RTB_LIVE_API_TOKEN', 'test-token')
     monkeypatch.setattr(actions, '_RESULTS_ROOT', root)
-    monkeypatch.setattr(EvidenceIngestStore, 'ingest', lambda *args, **kwargs: {
-        'evidence_id': 'a' * 64, 'kind': 'paper', 'session_id': 'session-1',
-        'snapshot_sha256': 'b' * 64, 'snapshot_copy_path': '/private/snapshot',
-        'replay_copy_dir': '/private/replay', 'ingested_at_ms': 1})
+    def ingest(*args, **kwargs):
+        row = {'evidence_id': 'a' * 64, 'kind': 'paper', 'session_id': 'session-1',
+               'snapshot_sha256': 'b' * 64, 'snapshot_copy_path': '/private/snapshot',
+               'replay_copy_dir': '/private/replay', 'ingested_at_ms': 1}
+        with sqlite3.connect(db) as conn:
+            conn.row_factory = sqlite3.Row
+            return kwargs['project'](conn, row)
+    monkeypatch.setattr(EvidenceIngestStore, 'ingest', ingest)
     response = client.post(URL, json={'kind': 'paper', 'session_dir': str(root)}, headers={'Host': 'localhost', 'X-RTB-Campaign-Action': '1', 'X-RTB-Live-Token': 'test-token'})
     assert response.status_code == 200
     assert '/private' not in response.text and 'snapshot_copy_path' not in response.json()

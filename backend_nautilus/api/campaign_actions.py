@@ -421,10 +421,8 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
                                                          project=project)
         if projected:
             return projected[-1]
-        # Never publish a store row that skipped the transaction-bound projection.
-        from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
-        with _store_session() as store:
-            return _redact_campaign(store, campaign_id, _public_evidence(dict(result)))
+        # A later read cannot establish the window of the ingest transaction.
+        raise HTTPException(409, 'Campaign evidence integrity check failed')
     except EvidenceRejected as exc:
         cause = exc.signing_cause
         allowed = {'key_unavailable', 'signing_failed', 'signing_disabled', 'signature_missing'}
@@ -625,7 +623,7 @@ def funnel_status(campaign_id: str):
         if campaign is None:
             return payload
         def ident(value):
-            return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', value) else None
+            return value if isinstance(value, str) and value not in ('.', '..') and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', value) else None
         def number(value):
             return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
         def digest(value):

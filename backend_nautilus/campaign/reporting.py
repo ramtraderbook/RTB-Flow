@@ -1254,17 +1254,16 @@ def build_candidate_status_report(
                     for key in ('execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
                         if key in details and details[key] != payload.get(key):
                             raise ValueError('replay evidence differs')
-                    if 'reason' in details:
-                        verdict, _ = _replay_verdict(payload)
-                        minimum = details.get('min_trades_check')
-                        if isinstance(minimum, Mapping):
-                            count, threshold = payload.get('total_trades'), minimum.get('min_trades')
-                            if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
-                                raise ValueError('minimum trades differs')
-                            if verdict is Verdict.PASS and count < threshold:
-                                verdict = Verdict.FAIL
-                        if verdict.value != stored_verdict:
-                            raise ValueError('replay verdict differs')
+                    verdict, _ = _replay_verdict(payload)
+                    minimum = details.get('min_trades_check')
+                    if isinstance(minimum, Mapping):
+                        count, threshold = payload.get('total_trades'), minimum.get('min_trades')
+                        if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
+                            raise ValueError('minimum trades differs')
+                        if verdict is Verdict.PASS and count < threshold:
+                            verdict = Verdict.FAIL
+                    if verdict.value != stored_verdict:
+                        raise ValueError('replay verdict differs')
                 except (ValueError, TypeError, UnicodeError, ContentMismatchError) as exc:
                     raise ReportIntegrityError('replay artifact evidence disagrees') from exc
             except ReportIntegrityError as exc:

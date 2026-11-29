@@ -7,6 +7,36 @@ import pytest
 from backend_nautilus.tests.test_campaign_performance import setup, artifact, gate, metrics, response
 
 
+@pytest.mark.parametrize('prior', [False, True])
+def test_producer_eod_open_replay_is_readable(setup, prior):
+    from backend_nautilus.backtest.metrics import BacktestMetrics
+    from scripts.run_backtest_nautilus import _annotate_native_execution_metrics, _save_outputs
+    client, db, tmp = setup
+    trades = ([{'status': 'CLOSED', 'pnl_net': 10.0, 'entry_fee': 0.5, 'exit_fee': 0.5, 'duration_seconds': 300}] if prior else [])
+    trades.append({'status': 'CLOSED', 'pnl_net': None, 'entry_fee': 1.0, 'exit_fee': 0.0,
+                   'exit_source': 'native_end_of_data_synthetic', 'exit_reason': 'END_OF_DATA',
+                   'eod_fee_booked_to_equity': True})
+    equity = [{'timestamp': 1767225600000, 'equity': 1000.0, 'peak': 1000.0, 'drawdown_pct': 0.0},
+              {'timestamp': 1767225601000, 'equity': 1009.0 if prior else 999.0, 'peak': 1009.0 if prior else 1000.0, 'drawdown_pct': 0.0 if prior else 0.1}]
+    m = BacktestMetrics.calculate_from_event_ledger(trades, 1000.0, equity)
+    m['reconciliation'] = BacktestMetrics.reconcile_three_way(m, trades, 1000.0)
+    _annotate_native_execution_metrics(m, trades, len(trades))
+    m['result_class'] = 'VALIDATED'
+    _save_outputs(str(tmp), 'test', '2026-01-01', '2026-04-30', 1000.0, 1, 0.0, 0.0,
+                  'nautilus_trade_fill', trades, m, equity, strategy_yaml_sha256='a' * 64)
+    assert m['native_open_trades'] == 0
+    assert m['reconciliation']['ok'] is True
+    refs = {name: {'path': str(tmp / (name + '.json')), 'sha256': m['companion_sha256'][name]} for name in ('trades', 'equity')}
+    import hashlib
+    ref = {'path': str(tmp / 'metrics.json'), 'sha256': hashlib.sha256((tmp / 'metrics.json').read_bytes()).hexdigest()}
+    gate(db, 'replay', ref, {'companion_artifacts': refs})
+    r = response(client)
+    assert r.status_code == 200, r.text
+    assert r.json()['replay']['trades']['total'] == int(prior)
+    (tmp / '.campaign_snapshots' / (m['companion_sha256']['trades'] + '.json')).write_text('[{"pnl_net": 99}]')
+    assert response(client).status_code == 409
+
+
 @pytest.mark.parametrize('kind', ['replay', 'oos'])
 def test_binding_without_companion_references_fails_closed(setup, kind):
     client, db, tmp = setup
