@@ -368,6 +368,8 @@ Caso medido (2026-11-16): `value_area_state_1D` generó 46 operaciones en un Rep
 
 - **Aviso temprano:** `GET /api/generator/strategies/{id}/replay-approval-preflight` responde `ready: false`, `reason: "replay_cannot_validate"` y la lista, así que "Validar con Replay completo" se niega antes de gastar horas. Usa el mismo planner que el CLI del Replay.
 - **Corrección de fondo pendiente:** agregar las rutas en `actor_planner.py`. Ese archivo está en la superficie hasheada del cache Cribado, así que requiere autorización del owner; conviene incluirlo en el próximo rebuild que haya que hacer de todos modos.
+- **Segundo caso medido (2026-11-29):** dos estrategias de investigación con `value_area_state_4h` pasaron el Cribado de actividad, pero su plan nativo quedó `WARNING` (3/4 refs mapeadas). El primer Replay fresco corrió completo y terminó `EXPERIMENTAL`; no sirve para aprobar ni para rechazar económicamente. Antes de lanzar Replays de investigación hay que exigir `plan_for_strategies(...).is_promotable` (100% mapeado) sobre el YAML exacto.
+- **Decisión del owner (2026-11-29):** diferir el arreglo y agruparlo con el próximo cambio que igual invalide el `code_hash`. Hasta entonces, no usar estas familias en candidatas que deban validarse con Replay nativo. El cache `ccbd18b643bcba36` sigue vigente.
 
 ## Tier 3 — DEUDA TÉCNICA (no usar)
 
