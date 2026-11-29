@@ -1858,7 +1858,7 @@ def _collect_backend_stop_candidates(state: dict, port_pid: int | None) -> list[
 UNCLEAN_MARKER_PREFIX = "unclean-"
 UNCLEAN_MARKER_ACKED_SUFFIX = ".acked.json"
 UNCLEAN_MARKER_RETENTION = 20
-_LOGGED_UNCLEAN_MARKERS: set[str] = set()  # ERROR ya emitido, ack pendiente
+_LOGGED_UNCLEAN_MARKERS: dict[Path, dict] = {}  # ERROR ya emitido, ack pendiente
 
 
 def _unclean_marker_files(control_dir: Path | None = None) -> list[Path]:
@@ -1899,29 +1899,27 @@ def _consume_unclean_markers(control_dir: Path | None = None) -> list[dict]:
     for path in _unclean_marker_files(control_dir):
         if path.name.endswith(UNCLEAN_MARKER_ACKED_SUFFIX):
             continue
-        record = _read_unclean_marker(path)
-        if path.name in _LOGGED_UNCLEAN_MARKERS:
-            # Ack pendiente (p.ej. lector abierto en Windows bloqueó el rename):
-            # el ERROR ya se emitió; solo reintentar el ack.
-            try:
-                os.replace(path, path.with_name(path.name[: -len(".json")] + UNCLEAN_MARKER_ACKED_SUFFIX))
-            except OSError:
+        ack = path.with_name(path.name[: -len(".json")] + UNCLEAN_MARKER_ACKED_SUFFIX)
+        try:
+            os.replace(path, ack)
+        except OSError as exc:
+            record = _read_unclean_marker(path)
+            if _LOGGED_UNCLEAN_MARKERS.get(path) == record:
                 continue
-            _LOGGED_UNCLEAN_MARKERS.discard(path.name)
-            continue
-        _LOGGED_UNCLEAN_MARKERS.add(path.name)
+            logger.warning("No se pudo reconocer el marcador %s: %s", path.name, exc)
+            _LOGGED_UNCLEAN_MARKERS[path] = record
+        else:
+            # El PID puede haberse reutilizado. Leer el evento que realmente
+            # movimos, no una versión previa del mismo nombre.
+            record = _read_unclean_marker(ack)
+            consumed.append(record)
+            if _LOGGED_UNCLEAN_MARKERS.pop(path, None) == record:
+                continue
         logger.error(
             "Parada NO limpia del backend (PID %s, %s, %s) — salió sin recibo: "
             "posible pérdida del buffer de recorders",
             record.get("pid", "?"), record.get("reason", "?"), record.get("at", "?"),
         )
-        try:
-            os.replace(path, path.with_name(path.name[: -len(".json")] + UNCLEAN_MARKER_ACKED_SUFFIX))
-        except OSError as exc:
-            logger.warning("No se pudo reconocer el marcador %s: %s", path.name, exc)
-            continue
-        _LOGGED_UNCLEAN_MARKERS.discard(path.name)
-        consumed.append(record)
     acked = [f for f in _unclean_marker_files(control_dir) if f.name.endswith(UNCLEAN_MARKER_ACKED_SUFFIX)]
     for old in acked[UNCLEAN_MARKER_RETENTION:]:
         with contextlib.suppress(OSError):

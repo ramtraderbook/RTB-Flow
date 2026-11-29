@@ -322,3 +322,26 @@ def test_accept_success_after_cancel_closes_socket():
         assert closed == [True]
     finally:
         loop.close()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires Windows file sharing')
+@pytest.mark.parametrize('reused', [False, True], ids=['retry', 'pid-reuse'])
+def test_blocked_ack_recognizes_actual_event(tmp_path, caplog, reused):
+    path = _write_marker(tmp_path, 4321)
+    first = sup._read_unclean_marker(path)
+    current = first
+    with caplog.at_level(logging.ERROR):
+        with path.open('rb'):
+            assert sup._consume_unclean_markers(tmp_path) == []
+            assert sup._consume_unclean_markers(tmp_path) == []
+        if reused:
+            current = dict(first, at='2026-01-01T12:02:00+00:00')
+            wrapper._atomic_write_json(path, current)
+        assert sup._consume_unclean_markers(tmp_path) == [current]
+        assert sup._consume_unclean_markers(tmp_path) == []
+    assert not path.exists()
+    assert sup._read_unclean_marker(tmp_path / 'unclean-4321.acked.json') == current
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    expected = [first, current] if reused else [first]
+    assert len(errors) == len(expected)
+    assert all(event['at'] in line for event, line in zip(expected, errors))
