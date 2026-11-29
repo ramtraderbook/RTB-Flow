@@ -1230,6 +1230,19 @@ def build_run_report(
             _reject_reserved_window_leak(
                 candidate_id=candidate_id, gate_id="smoke", details=in_sample_metrics
             )
+            enums = {'gate_status': {'passed', 'failed', 'untested'},
+                     'validation_status': {'VALIDATED', 'WARNING', 'OK'}}
+            counts = {'total_trades'}
+            flags = {'loaded_ok', 'has_evaluation_evidence'}
+            projected = {}
+            for key, value in in_sample_metrics.items():
+                if key in enums:
+                    projected[key] = value if isinstance(value, str) and value in enums[key] else None
+                elif key in counts:
+                    projected[key] = value if type(value) is int else None
+                elif key in flags:
+                    projected[key] = value if type(value) is bool else None
+            in_sample_metrics = projected
 
     params_json = candidate_row["params_json"]
     approved_params_sha256 = candidate_row["approved_params_sha256"]

@@ -1172,13 +1172,10 @@ class CampaignDriver:
                 poll_interval_s=poll_interval_s,
             )
             if results_dir is None:
+                logging.getLogger(__name__).warning('OOS child failed: %s', spawn_error)
                 return engine_error_result(
                     gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
-                    artifact_sha256=None,
-                    reason=(
-                        f"spawn de run_backtest_nautilus.py (OOS) fallo: "
-                        f"{spawn_error}"
-                    ),
+                    artifact_sha256=None, reason='OOS run failed',
                 )
         result = gate.evaluate(
             ctx, results_dir=results_dir,

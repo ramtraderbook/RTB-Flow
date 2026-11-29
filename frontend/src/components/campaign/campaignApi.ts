@@ -90,16 +90,21 @@ export interface OatSummary {
   n_neighbours?: number; n_robust?: number; n_invalid?: number; points: OatPoint[]
 }
 
+export interface CompanionArtifact { available: boolean; sha256: string | null }
+export type StageDetails = Record<string, unknown> & {
+  companion_artifacts?: Partial<Record<'equity' | 'trades', CompanionArtifact>>
+}
+
 export interface StagePanel {
   gate_id: string
   present: boolean
   verdict: string | null
   gate_result_id: number | null
-  artifact_path: string | null
+  artifact_path: null
   artifact_sha256: string | null
   produced_at_ms: number | null
   linked_to_transition: boolean
-  details: Record<string, unknown> | null
+  details: StageDetails | null
   integrity_checked: boolean
   mc_stress?: Record<string, number> | null
 }

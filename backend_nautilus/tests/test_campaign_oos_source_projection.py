@@ -9,6 +9,96 @@ from backend_nautilus.tests.test_campaign_performance import setup, artifact, ga
 REPORT = '/api/campaigns/camp1/candidates/cand1/report'
 
 
+def test_spawned_oos_failure_persists_fixed_reason(tmp_path, monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.tests import test_campaign_driver as d
+    from backend_nautilus.tests.test_campaign_routes import _make_test_app
+
+    db, store = d._make_store(tmp_path)
+    try:
+        d._seed_campaign(db, 'camp1')
+        d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+        gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,actor,ts_ms,gate_result_id) VALUES ('camp1','cand1','SCENARIOS_PASSED','LATENCY_PASSED','driver',0,?)", (gid,))
+        secret = str(tmp_path / '2026-05-01_2026-05-31' / 'output')
+        jobs = d._FakeJobManager([lambda: (None, 'error', 'failure ' + secret)])
+        driver = d._make_driver(store, tmp_path, job_manager=jobs)
+        result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs()))
+        assert result.verdict.value == 'ENGINE_ERROR'
+        with sqlite3.connect(db) as con:
+            persisted = con.execute("SELECT details_json FROM campaign_gate_results WHERE gate_id='oos'").fetchone()[0]
+        assert secret not in json.loads(persisted)['reason']
+        assert json.loads(persisted)['reason'] == 'OOS run failed'
+        assert secret in caplog.text
+        monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+        with TestClient(_make_test_app()) as client:
+            r = client.get(REPORT)
+        assert r.status_code == 200 and secret not in r.text
+    finally:
+        store.close()
+
+
+def test_smoke_run_report_validates_status(setup):
+    client, db, tmp = setup
+    secret = str(tmp / '2026-05-01_2026-05-31')
+    ref = artifact(tmp / 'smoke.json', {'total_trades': 2})
+    gate(db, 'smoke', ref, {'total_trades': 2, 'gate_status': secret, 'validation_status': 'VALIDATED', 'loaded_ok': True})
+    r = client.get('/api/campaigns/camp1/candidates/cand1/run-report')
+    assert r.status_code == 200
+    payload = r.json()['in_sample_metrics']
+    assert payload['gate_status'] is None and payload['validation_status'] == 'VALIDATED'
+    assert payload['total_trades'] == 2 and payload['loaded_ok'] is True
+    assert secret not in r.text
+
+
+@pytest.mark.parametrize('case', ['strategy', 'gate_status', 'max_ticks'])
+def test_oos_gate_untrusted_fields_do_not_escape(tmp_path, monkeypatch, case):
+    from fastapi.testclient import TestClient
+    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.tests import test_campaign_driver as d
+    from backend_nautilus.tests.test_campaign_routes import _make_test_app
+    db, store = d._make_store(tmp_path)
+    try:
+        d._seed_campaign(db, 'camp1')
+        d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+        gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})
+        with sqlite3.connect(db) as con:
+            con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,actor,ts_ms,gate_result_id) VALUES ('camp1','cand1','SCENARIOS_PASSED','LATENCY_PASSED','driver',0,?)", (gid,))
+        secret = str(tmp_path / '2026-05-01_2026-05-31')
+        directory = tmp_path / 'oos'
+        values = {'date_from': d._OOS_FROM, 'date_to': d._OOS_TO, 'result_class': 'VALIDATED', case: secret}
+        if case == 'gate_status':
+            values['result_class'] = 'COMPAT'
+        d._write_metrics(directory, values)
+        driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+        result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(oos_results_dir=str(directory))))
+        assert result.verdict.value == {'strategy': 'ENGINE_ERROR', 'gate_status': 'INCONCLUSIVE', 'max_ticks': 'PASS'}[case]
+        monkeypatch.setattr(campaign_routes, '_DB_PATH', db)
+        with TestClient(_make_test_app()) as client:
+            r = client.get(REPORT)
+        assert r.status_code == 200
+        assert '2026-05-01' not in r.text and secret not in r.text
+        panel = next(s for s in r.json()['stages'] if s['gate_id'] == 'oos')
+        if case == 'max_ticks':
+            assert 'max_ticks' not in panel['details']
+    finally:
+        store.close()
+
+
+def test_wfo_missing_artifact_path_is_not_public(setup):
+    client, db, tmp = setup
+    secret = str(tmp / '2026-05-01_2026-05-31' / 'wfo.json')
+    gid = gate(db, 'wfo', {'path': secret, 'sha256': None})
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_gate_results SET verdict='ENGINE_ERROR' WHERE id=?", (gid,))
+    r = client.get(REPORT)
+    assert r.status_code == 200
+    panel = next(s for s in r.json()['stages'] if s['gate_id'] == 'wfo')
+    assert panel['artifact_path'] is None and '2026-05-01' not in r.text
+
+
 def test_redaction_helper_nested_keys_and_values():
     from backend_nautilus.campaign.public_redaction import redact_reserved
     payload = {'20260501': [{'nested': '2026-05-01 / 20260531 / 2026-05-31'}]}

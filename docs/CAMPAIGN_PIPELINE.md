@@ -32,6 +32,12 @@ Manage an existing database with `python scripts/run_campaign.py funnel open --d
 
 Legacy source reads are confined to the resolved campaign results root; paths resolving outside it are unavailable and are not read. Replay window dates must be valid, strictly formatted `YYYY-MM-DD` dates inside the campaign IS window. Invalid dates cause a 409 performance response and an integrity error on the results-page summary. Declared OOS companion hashes are also verified, without exposing their contents.
 
+### Public projection and OOS privacy
+
+Campaign reports verify integrity against internal stored rows and artifacts before projecting public output; this does not alter gate verdicts or transitions. Stage `artifact_path` is null publicly; the UI displays the artifact SHA-256. Public stage details omit source directories and expose companion references as availability plus SHA-256, never their paths. OOS details use typed, closed values and public gate reasons are fixed messages rather than raw diagnostics. Newly spawned OOS failures persist a fixed reason; child diagnostics remain in logs.
+
+`/performance` uses closed vocabularies for execution models, breakdown labels and trade labels; unknown labels become `other`. `/run-report` projects smoke metrics with typed counts and flags and closed status values. A final read-path pass redacts the campaign's actual reserved dates in ISO and `YYYYMMDD` forms from nested keys and strings in campaign reports, transitions, results, executions and stage-runs. A redaction failure returns 409, never the unredacted payload. If the campaign row or campaigns table is absent, there is no reserved window to redact and the existing payload passes through. This projection is read-only and does not itself reveal or consume the OOS look.
+
 ## WFO concentration
 
 WFO reports the share of positive OOS fold profit from the largest profitable fold as a diagnostic, without changing its verdict. `run --wfo-max-fold-profit-share` optionally gates this share (range `(0,1]`): above the declared limit fails, missing share is inconclusive. RTB-MT5 references 0.65; no threshold is applied by default. WFO inputs are Replay, never Cribado PnL.

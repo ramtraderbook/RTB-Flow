@@ -18,7 +18,6 @@ import ApiErrorBanner from './ApiErrorBanner'
 import DetailsBlock from './DetailsBlock'
 import { gateLabel } from './gateLabels'
 import { integrityCheckedExplanation } from './integrityChecked'
-import { redactReservedWindowKeys } from './reservedWindowGuard'
 import { formatTimestamp } from '../../utils/formatNumber'
 import { formatNumber } from '../../utils/format'
 import {
@@ -134,7 +133,6 @@ const styles = {
   }),
   integrityExplanation: { color: TEXT_SECONDARY, fontSize: 10, marginTop: 4, marginBottom: 6, lineHeight: 1.4 },
   metaRow: { color: TEXT_MUTED, fontSize: 9, marginBottom: 6 },
-  guardWarning: { color: NEGATIVE, fontWeight: 'bold' as const, marginLeft: 4 },
 }
 
 /** The absorbing reject state — once reached, the ladder can no longer
@@ -147,27 +145,6 @@ const REJECTED_TERMINAL_STATE = 'CANDIDATE_REJECTED'
  * low-key dashed badge (Judgment Day round 2 finding D). */
 const APPROVED_TERMINAL_STATE = 'APPROVED_FOR_REAL'
 
-/** `stage.artifact_path` is a server-provided string rendered verbatim —
- * routed through `redactReservedWindowKeys` before rendering, same
- * defense-in-depth as every other server-provided payload in this feature
- * (Judgment Day round 2 finding B). */
-function GuardedArtifactPath({ path }: { path: string }) {
-  const { value, redacted } = redactReservedWindowKeys(path)
-  return (
-    <>
-      {` · ${value}`}
-      {redacted && (
-        <span
-          role="alert"
-          title="Se ocultó una clave reservada de la ventana OOS embebida en esta ruta — nunca debería aparecer aquí; repórtelo como un bug."
-          style={styles.guardWarning}
-        >
-          ⚠
-        </span>
-      )}
-    </>
-  )
-}
 
 function SensitivitySummary({ stage }: { stage: StagePanel }) {
   const details = stage.present ? stage.details : null
@@ -269,9 +246,15 @@ function StageCard({ stage, currentState }: { stage: StagePanel; currentState: s
           <div style={styles.metaRow}>
             {stage.produced_at_ms != null ? `Producido ${formatTimestamp(stage.produced_at_ms)} · ` : ''}
             Enlazado a transición: {stage.linked_to_transition ? 'sí' : 'no'}
-            {stage.artifact_path ? <GuardedArtifactPath path={stage.artifact_path} /> : ''}
-            {stage.artifact_sha256 ? ` · sha256 ${stage.artifact_sha256.slice(0, 12)}…` : ''}
+            {stage.artifact_sha256 && <span title={stage.artifact_sha256}> · sha256 {stage.artifact_sha256.slice(0, 12)}…</span>}
           </div>
+          {stage.details?.companion_artifacts && Object.entries(stage.details.companion_artifacts).map(([name, ref]) => (
+            <div key={name} style={styles.metaRow}>
+              {name}: {ref?.available && typeof ref.sha256 === 'string'
+                ? <span title={ref.sha256}>disponible · sha256 {ref.sha256.slice(0, 12)}…</span>
+                : 'no disponible'}
+            </div>
+          ))}
           <DetailsBlock details={stage.details} />
         </>
       )}

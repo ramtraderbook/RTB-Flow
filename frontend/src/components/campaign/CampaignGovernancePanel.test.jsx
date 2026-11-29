@@ -47,7 +47,7 @@ const REPORT = {
       present: true,
       verdict: 'PASS',
       gate_result_id: 5,
-      artifact_path: 'results/x/metrics.json',
+      artifact_path: null,
       artifact_sha256: 'a'.repeat(64),
       produced_at_ms: 1735689600000,
       linked_to_transition: true,
