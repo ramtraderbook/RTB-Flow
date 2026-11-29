@@ -158,6 +158,26 @@ def test_funnel_policy_path_is_not_public(tmp_path, monkeypatch):
     assert 'C:/private/path' not in response.text
 
 
+def test_funnel_lifecycle_verdicts_remain_public(tmp_path, monkeypatch):
+    from backend_nautilus.api import campaign_actions, campaign_routes
+    from backend_nautilus.campaign.funnel import _DDL
+    db = tmp_path / 'campaign.db'
+    with sqlite3.connect(db) as conn:
+        for sql in _DDL:
+            conn.execute(sql)
+        conn.execute('CREATE TABLE campaigns (campaign_id TEXT, oos_from TEXT, oos_to TEXT)')
+        conn.execute("INSERT INTO campaigns VALUES ('c', '2026-05-01', '2026-05-31')")
+        conn.execute("INSERT INTO campaign_funnels VALUES ('c', 'funnel-v1', 2, 'FROZEN', 1, NULL, 2)")
+        conn.execute("INSERT INTO campaign_funnel_attempts VALUES ('c', 0, 'a', 1, 'REJECTED_DOWNSTREAM', NULL, 1)")
+        conn.execute("INSERT INTO campaign_funnel_attempts VALUES ('c', 1, 'b', 2, 'SKIPPED', NULL, 1)")
+    monkeypatch.setattr(campaign_routes, '_DB_PATH', str(db))
+    app = FastAPI()
+    app.include_router(campaign_actions.router)
+    response = request(app, '/api/campaigns/c/funnel')
+    assert response.status_code == 200
+    assert [row['verdict'] for row in response.json()['attempts']] == ['REJECTED_DOWNSTREAM', 'SKIPPED']
+
+
 def test_freeze_pending_error_is_fixed(monkeypatch):
     from backend_nautilus.api import campaign_actions
     from backend_nautilus.campaign.funnel import FunnelNotReady

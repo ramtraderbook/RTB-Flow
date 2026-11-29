@@ -641,7 +641,7 @@ def funnel_status(campaign_id: str):
         payload['members'] = [project(row, {'campaign_id': ident, 'position': number, 'candidate_id': ident,
             'activity_trades': number, 'cribado_gate_result_id': number, 'cribado_artifact_sha256': digest}) for row in payload['members']]
         payload['attempts'] = [project(row, {'campaign_id': ident, 'position': number, 'candidate_id': ident,
-            'replay_gate_result_id': number, 'verdict': lambda v: v if v in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR') else None,
+            'replay_gate_result_id': number, 'verdict': lambda v: v if v in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR', 'SKIPPED', 'REJECTED_DOWNSTREAM') else None,
             'artifact_sha256': digest, 'recorded_at_ms': number}) for row in payload['attempts']]
         payload['discards'] = [project(row, {'campaign_id': ident, 'candidate_id': ident,
             'reason': lambda v: v if v in ('terminal rejected', 'unverifiable Cribado artifact') else 'Motivo registrado no público',
