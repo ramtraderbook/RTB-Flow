@@ -153,16 +153,6 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
         "--min-trades", type=int, default=5, help="Trials with fewer IS trades than this are pruned. Default: 5."
     )
     parser.add_argument("--seed", type=int, default=42, help="Optuna TPE sampler seed. Default: 42.")
-    effective_argv = sys.argv[1:] if argv is None else argv
-    worker_action = parser._option_string_actions.get('--workers')
-    if worker_action is not None and not any(
-        arg == '--workers' or arg.startswith('--workers=') or arg in ('--help', '-h')
-        for arg in effective_argv
-    ):
-        original_help = worker_action.help
-        worker_action.help = argparse.SUPPRESS
-        parser.usage = parser.format_usage().removeprefix('usage: ').rstrip('\n')
-        worker_action.help = original_help
     args = parser.parse_args(argv)
 
     if args.workers < 1:

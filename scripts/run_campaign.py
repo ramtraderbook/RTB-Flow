@@ -256,15 +256,6 @@ def main():
     release.add_argument('--db', required=True)
     release.add_argument('--run-id', required=True)
     release.add_argument('--confirm-no-child', action='store_true', required=True)
-    worker_action = run._option_string_actions.get('--wfo-workers')
-    if worker_action is not None and not any(
-        arg == '--wfo-workers' or arg.startswith('--wfo-workers=') or arg in ('--help', '-h')
-        for arg in sys.argv[1:]
-    ):
-        original_help = worker_action.help
-        worker_action.help = argparse.SUPPRESS
-        run.usage = run.format_usage().removeprefix('usage: ').rstrip('\n')
-        worker_action.help = original_help
     args = parser.parse_args()
     if args.command == 'run' and args.wfo_json_path is not None and args.wfo_workers is not None:
         run.error('--wfo-json-path cannot be combined with --wfo-workers')

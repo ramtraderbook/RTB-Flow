@@ -51,27 +51,24 @@ def test_existing_wfo_evidence_with_workers_refused(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('which', ['wfo', 'campaign'])
-def test_legacy_malformed_usage_exact(monkeypatch, capsys, which):
-    import argparse
+def test_malformed_usage_matches_help_usage(monkeypatch, capsys, which):
+    """Error usage stays consistent with --help (existing project CLI contract)."""
     from scripts import run_campaign, run_wfo_nautilus
-    original = argparse.ArgumentParser.add_argument
-    def invoke():
+    def invoke(extra):
         with pytest.raises(SystemExit) as exc:
             if which == 'wfo':
-                run_wfo_nautilus._parse_args(['--strategy'])
+                run_wfo_nautilus._parse_args(extra)
             else:
-                monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'run', '--db'])
+                monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'run', *extra])
                 run_campaign.main()
-        assert exc.value.code == 2
-        return capsys.readouterr().err
-    def legacy(self, *args, **kwargs):
-        if args and args[0] in ('--workers', '--wfo-workers'):
-            return None
-        return original(self, *args, **kwargs)
-    with monkeypatch.context() as m:
-        m.setattr(argparse.ArgumentParser, 'add_argument', legacy)
-        baseline = invoke()
-    assert invoke() == baseline
+        return exc.value.code, capsys.readouterr()
+    code, help_out = invoke(['--help'])
+    assert code == 0
+    usage = help_out.out.split('\n\n', 1)[0]
+    code, err = invoke(['--strategy'] if which == 'wfo' else ['--db'])
+    assert code == 2
+    assert err.err.startswith(usage)
+    assert ('--workers' if which == 'wfo' else '--wfo-workers') in usage
 
 
 def test_workers_forwarded_to_wfo(tmp_path):
