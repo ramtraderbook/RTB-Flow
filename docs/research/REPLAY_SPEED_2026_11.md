@@ -13,6 +13,34 @@ Mediciones offline sobre `74e1365c` y la rama `perf/replay-speed-program`. No so
 
 Usar el CLI documentado en `docs/NAUTILUS_BACKTESTER_USAGE.md`, en un worktree sin servicios, con `--execution-mode nautilus_trade_fill --planner-mode strict`, datos verificados, salidas separadas y recibo vigente de los gates. Para los controles de línea base: capital 5.000, leverage 1, taker 0,055 %, maker 0,020 %, slippage 0,01 %. Para el perfil, envolver el mismo comando en `python -m cProfile -o replay.prof`; no usar ese wall time para calcular aceleración. El registro local, los manifiestos y las salidas por corrida están en `results/replay_speed/` (no versionados).
 
+## WFO: mismo trabajo, distinta planificación
+
+`run_wfo_nautilus.py --workers 2` y `run_campaign.py run --wfo-workers 2` son opt-in. Sin la opción sigue siendo secuencial. Cada segmento tiene proceso y directorio propios; no se paraleliza el interior de una simulación. Optuna con más de un worker se rechaza. El límite no participa de la identidad de la estrategia, la campaña o el veredicto.
+
+Prueba real: `enginetest_c_rsi_long`, 1–5 de agosto, 2 folds con `--is-days 2 --oos-days 1 --purge-days 1 --embargo-days 1`, 4 segmentos. Serie **459,47 s**; primer ensayo con 2 workers **282,02 s** (**38,6 %** menos). El código final con las correcciones de cancelación y compatibilidad completó la misma carga en **347,43 s** bajo carga compartida. Este último tiempo verifica la versión final; no es otra medición limpia del factor de aceleración.
+
+- **41 trades**: trades y equity byte-idénticos en cada uno de los cuatro segmentos; métricas económicas iguales. Igual orden de folds, identidad, veredicto `WARNING` y exit 4. `WARNING` es el resultado de la estrategia de diagnóstico, no un permiso para operar.
+- El primer chequeo de igualdad del informe **completo** falló: sólo difiere `generated_at`. En la corrida final se contrastó ese campo UTC con la fecha de escritura de cada informe y se comparó todo el resto, sin excluir ningún campo financiero.
+- Precios contra una fuente independiente: primer trade de cada segmento, entrada y salida (8 precios). Los 8 aparecen en el tape de aggTrades del día a **4–224 ms** del timestamp simulado. Es un control de plausibilidad del precio, no prueba de fill en la misma transacción, prioridad de cola ni paridad con un venue real.
+- Verificación del código: revisión independiente estática con cuatro hallazgos corregidos (compatibilidad posicional, carrera entre stop y lanzamiento, workers ignorados con evidencia preexistente y stderr legacy). El preparador del verificador no soportó el worktree enlazado: **no ejecutó tests independientes**. El padre sí ejecutó 365 tests aprobados/1 omitido, 14 diferenciales de CLI contra la base y gates PR 189 aprobados/1 omitido/18 deselectados.
+
+## Híbrido con fills nativos: NO-GO para sustituir al Replay fresco
+
+Experimento offline, no una opción de producción. En procesos separados se usó el mismo `BacktestEngine`, instrumento, tape de aggTrades, brackets nativos, estrategia y economía. El control ejecutó los actores normales. En el otro proceso no se registraron los actores de indicadores: antes del `on_bar` real de la estrategia se inyectó `values` del snapshot correspondiente al **timestamp exacto** de 5 min; sólo en el callback coincidente de 4 h se leyó `values_post_htf`. No se usaron fills de `TradeSimulator`. Se interceptó la salida antes de persistir un reporte canónico: estos archivos de diagnóstico no son evidencia promocionable. Cada par comprobó los mismos hashes de tape y snapshot, 288 cierres de 5 min distintos y 6 overlays de 4 h en el híbrido.
+
+| Fixture y fecha UTC | Trades cerrados (fresco / híbrido) | Ledger idéntico | Equity idéntico |
+|---|---:|---|---|
+| RSI, 01-08 | 12 / 12 | No | Sí |
+| RSI, 04-08 | 9 / 11 | No | No |
+| CVD, 01-08 | 34 / 34 | No | Sí |
+| CVD, 04-08 | 38 / 38 | No | No |
+
+**Contraejemplo:** el 4 de agosto el primer trade RSI del fresco entró en el cierre de **06:40 UTC a 63.663,40**; el híbrido entró en el de **00:15 a 63.440,30**. En CVD ese mismo día hubo 38 trades en ambos, pero los primeros fills también fueron distintos. El 1 de agosto el primer trade en ambos fixtures conservó precio y momento pero cambió el régimen (`RANGE` frente a `TRANSITION`). El chequeo de la primera entrada y salida de cada carril/fixture/día encontró los 16 precios en aggTrades a una distancia de 4–833 ms: pueden ser fills plausibles y aun así **no ser los mismos trades**.
+
+En ambos días, a las 00:05 coincidió el precio de cierre en ambos carriles. El caché declara 60 días de calentamiento logrados y contiene 10 barras en `bar_stats_4h_history`; el Replay recién iniciado tiene 0. En el RSI del 04-08 la clave no estaba publicada en el control y valía 51,4008 en el caché. Se demostró una diferencia de estado **antes** de decidir, sin atribuir toda la divergencia a un único indicador. Resultado: **0/4 pares cumplieron el contrato**. No habilitar el híbrido para validar PnL o WFO. No intentar resolverlo con tolerancias, ignorando el régimen o quitando las entradas del arranque. Una investigación futura tendría que ligar los snapshots al mismo estado inicial, semillas, orden de eventos y fuentes de cada Replay; luego repetir la comparación completa. No se justifica prometer una aceleración de 10× con este experimento.
+
+Evidencia local: `results/replay_speed/{snapshot_probe.py,native_snapshot_ab.py,native-snapshot-ab-summary.json,native-snapshot-tape-sample.json}` más los ocho ledgers `diagnostic_*.json`. Los controles de entrada usaron `enginetest_c_rsi_long` y `enginetest_b_cvd_long`, exclusivamente en 2026-08-01 y 2026-08-04. No se usaron estrategias candidatas ni fechas reservadas en este experimento.
+
 ## BarStats: qué se podría cambiar y qué no
 
 El calculador actualiza acumuladores en **cada trade**; detecta el cambio de período e incorpora OI en la frontera. Entrega 9 claves por cada uno de los 5 timeframes y el actor también publica `bar_stats_4h_history`. `current`, `vol_vs_avg_pct` y `delta_vs_avg_pct` pueden variar intrabar. Las medias, dispersiones y última barra cerrada ya se cachean internamente; no tiene sentido volver a optimizar su aritmética. Ver `backend_nautilus/indicators/general/bar_stats.py::update_trade` y `bar_stats_actor.py::on_trade_tick`.
