@@ -78,6 +78,12 @@ Se usaron 4: uno `EXPERIMENTAL` en la cohorte 4 y tres en la 6. La cohorte 5 no
 generó finalistas y no consumió llamadas. Para septiembre–octubre autorizó
 hasta 4 Replays nuevos: se usó 1 y quedan 3.
 
+## Generador LLM y primera Campaign real (2026-11-29/30)
+
+- **Campaign operativa** `cvd_short_ops_20261129` con el short CVD (6a), aprobada por el owner: pasó static, smoke, semántica, Cribado y Replay, y terminó `CANDIDATE_REJECTED` por WFO FAIL. Fold OOS: +8,40, +3,55 y −23,72 USDT. Fue la primera ejecución completa del circuito con datos reales.
+- **Generador LLM** (carril milestone, tope del owner de 10 USD, ventana 2026-09-02 → 10-12): tres corridas, 60 iteraciones y 0,86 USD en total, sin candidata validada. Las dos primeras propusieron reglas de alta rotación con PF de 0,29 a 0,81 y repitieron familias excluidas en el brief, porque esas exclusiones eran solo texto. Desde #300, `indicator_filters.exclude` se aplica por código. En la tercera, con `exclude` y máximo de 1 trade por día, la mejor idea —short en ruptura del mínimo diario con CVD bajista— tuvo PnL positivo con solo 5 trades en 41 días. No alcanza el mínimo de 10 y no es evidencia.
+- **Límite actual:** Replay solo valida con OI completo, y el OI local existe desde 2026-07-25; Binance no sirve histórico de más de unos 30 días. Una estrategia de baja rotación no junta suficientes trades en ese horizonte. Hace falta acumular más historia de OI antes de validar ese tipo de reglas.
+
 ## Funding
 
 La tabla de funding de Lab tenía datos solo hasta el 2026-09-02 08:00 UTC; los
