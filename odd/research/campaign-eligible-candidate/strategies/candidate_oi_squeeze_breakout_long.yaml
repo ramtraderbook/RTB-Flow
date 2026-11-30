@@ -1,0 +1,90 @@
+name: candidate_oi_squeeze_breakout_long
+version: '2.0'
+description: Breakout alcista tras OI Squeeze 1H — scalp sub-intradiario con delta
+  15m
+direction: LONG
+enabled: true
+primary_timeframe: 1h
+cooldown_seconds: 60
+max_daily_trades: 20
+allowed_market_modes:
+- TRANSITION
+- TRENDING_BULLISH
+- RANGE
+required_conditions:
+- module: orderflow
+  indicator: oi_squeeze
+  timeframe: 1h
+  operator: ==
+  value: true
+  description: OI Squeeze activo en 1H — compresión confirmada
+- module: orderflow
+  indicator: delta
+  timeframe: 15m
+  operator: '>'
+  value: 0
+  description: Delta 15m positivo — momentum comprador
+- module: orderflow
+  indicator: delta
+  timeframe: 1h
+  operator: '>'
+  value: 0
+  description: Delta 1H positivo — acumulación horaria
+optional_conditions:
+  min_required: 1
+  conditions:
+  - module: general
+    indicator: price_above_vwap_session
+    operator: ==
+    value: true
+    description: Precio sobre VWAP de sesión — contexto alcista
+exit_conditions:
+- module: orderflow
+  indicator: delta
+  timeframe: 5m
+  operator: <
+  value: 0
+  description: Delta 5m negativo — momentum perdido
+- module: orderflow
+  indicator: oi_squeeze
+  timeframe: 1h
+  operator: ==
+  value: false
+  description: OI Squeeze resuelto — salir del trade
+- module: orderflow
+  indicator: delta
+  timeframe: 1h
+  operator: <
+  value: 0
+  description: Delta 1H negativo — acumulación revertida
+stop_loss:
+  type: fixed_pct
+  value: 0.4
+  offset_pct: 0.1
+take_profit:
+  type: rr_ratio
+  value: 2.0
+take_profit_2:
+  type: rr_ratio
+  value: 3.5
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+exit_config:
+  trailing:
+    enabled: true
+    type: structure
+    activation_rr: 1.5
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 7200
+  exit_on_exhaustion: false
+tags:
+- squeeze
+- breakout
+- scalp
+- orderflow
+- long

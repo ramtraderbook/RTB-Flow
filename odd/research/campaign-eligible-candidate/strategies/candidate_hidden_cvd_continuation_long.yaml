@@ -1,0 +1,55 @@
+name: candidate_hidden_cvd_continuation_long
+version: '1.0'
+description: 'REFERENCE (not active): demonstrates a condition on the new p2a-cvd-hidden-divergence
+  indicator cvd_divergence_hidden_1h. Hidden divergence is a trend-CONTINUATION signal
+  (price Higher Low + CVD Lower Low = bullish continuation), the mirror of the existing
+  reversal-only cvd_divergence_1h. Documentation/catalog purposes only — not tuned,
+  not backtested for edge.
+
+  '
+direction: LONG
+enabled: true
+primary_timeframe: 1h
+cooldown_seconds: 900
+max_daily_trades: 4
+allowed_market_modes:
+- TRENDING_BULLISH
+- TRANSITION
+required_conditions:
+- module: orderflow
+  indicator: cvd_divergence_hidden
+  timeframe: 1h
+  operator: ==
+  value: BULLISH
+  description: cvd_divergencia_hidden_alcista_1h
+optional_conditions:
+  min_required: 0
+  conditions:
+  - module: orderflow
+    indicator: cvd_divergence_hidden_1h_strength
+    operator: ==
+    value: STRONG
+    description: cvd_divergencia_hidden_1h_reciente
+exit_conditions: []
+stop_loss:
+  type: fixed_pct
+  value: 0.8
+take_profit:
+  type: rr_ratio
+  value: 2.0
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 10800
+  exit_on_exhaustion: false
+tags:
+- reference
+- cvd
+- hidden-divergence
+- p2a
+- not-active
