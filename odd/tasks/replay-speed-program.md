@@ -1,0 +1,30 @@
+# Replay speed program
+Reduce fresh Replay Nautilus wall time (about 300 days ≈ 40 h per strategy today) without changing indicator math, fills or the backtest ↔ paper ↔ real fidelity rules. Branch `perf/replay-speed-program` from master `74e1365c`.
+Rust stays closed (NO_GO). No edit to the Cribado cache-hashed surface without an explicit, itemized owner authorization.
+
+## Specs
+
+- S1: "el objetivo principal is reducir el tempo del bactérias. Approximadamente para 300 días nos vamos a demorar 40 hours. Ese es el objetivo."
+- S2: "cómo reducir el tiempo de backtesting sin desviarnos de los objetivos del programa, sin perder fidelidad entre backtesting, operativa en paper y operativa real."
+- S3: "vamos acepto tus recomendaciones, GO!!!" — the accepted recommendations, verbatim from the evaluation:
+  1. "Medir limpio y fijar el objetivo, con el host libre y separando arranque de costo por tick."
+  2. "Paralelizar los Replays independientes."
+  3. "Probar el Replay con indicadores del caché contra el Replay completo, en varias ventanas y estrategias. Toca tu regla de que los finalistas se validan sin caché; mientras no haya evidencia, entraría como escalón intermedio y el Replay completo seguiría siendo la confirmación final. Las estrategias con depth quedan afuera."
+  4. "Agrupar el cambio de BarStats con los dos arreglos que ya difiriste (`value_area_state_4h` y `oi_percentile`), en un solo rebuild."
+  5. "Mantener cerrado Rust. Reabrirlo solo si lo anterior no alcanza, y entonces por actor completo."
+
+## Tasks
+
+- [x] T1 [S1,S2,S3.1] Baseline, phase and resource measurements, actor profile, scaling pilot and absolute target proposed. Route: parent. Evidence: `docs/research/REPLAY_SPEED_2026_11.md`; commit: see L6. Host shared; not a measured 300-day SLA.
+- [ ] T2 [S3.2] WFO CLI and Campaign pass-through implemented on the feature branch; independent static verification plus parent runtime gates. Route: bounded workers + verifier (Risk: items 3, 4). Final checks pending.
+- [ ] T3 [S3.3] Cached-indicator replay: real BacktestEngine and native tick fills, indicators injected from the Cribado cache at bar closes. Equivalence gate: trades bit-identical to the full Replay over several windows and strategies. Experimental tier; the full Replay remains the final confirmation. Route: inline, test-first plus real-data equivalence. Commit: pending.
+- [ ] T4 [S3.4] Registry read-map (who reads which key, when); design the BarStats publication change bundled with the deferred hashed fixes. STOP for explicit owner authorization (files and cache days lost) before editing any hashed file. Commit: pending.
+- [x] T5 [S3.5] Rust stays closed; nothing to implement.
+
+## Log
+
+- L1 (user, original request, verbatim): "Se realizan nuevamente todos estos informes y todos los trabajos y pruebas que hicimos para migrar el motor de backtexting o partes del motor de backtexting al lenguaje Rads, R U St.Mira si es que Two encuentras que nos faltó hacer ores realizar la prueba de alguna otra manera para ver si in reality nos conviene emigrar a Rodz. O el objetivo principal is reducir el tempo del bactérias. Approximadamente para 300 días nos vamos a demorar 40 hours. Ese es el objetivo. cómo reducir el tiempo de backtesting sin desviarnos de los objetivos del programa, sin perder fidelidad entre backtesting, operativa en paper y operativa real.Así que nuevamente realicemos esta evaluación para ver si existe alguna manera de reducir ese tiempo de backtesting sin dañar el programa, sin tener datos irreales, sin perder fidelidad y sin desviarnos de los objetivos del programa. Mi idea principal era cambiar al lenguaje de programación RUCT y todo el motor de beta test y no parte del motor, pero según las pruebas anteriores, perdemos o tenemos problemas de fidelidad. Realiza nuevamente la evaluación de notas, recomendaciones y sugerencias."
+- L2 (user, authorization): "vamos acepto tus recomendaciones, GO!!!"
+- L3 (evaluation evidence, 2026-11-30, read-only): previous Rust campaign ported only Volume Profile kernels via PyO3 inside a Python actor (compute-only −9% with exact parity over 709,061,630 registry writes; fused −28%/−33% on two windows; hybrid never measured in Replay). Profile: Volume Profile actor 47.1% of wall, BarStats 21.1%; about 90 registry writes per tick; fresh Replay 3,170–3,400 ticks/s in one process on a 20-logical-CPU host. Code facts on master: the strategy evaluates entries/exits at 5m bar close and context at 4h close, `on_trade_tick` only does the daily reset; `BarSnapshotActor` stores the whole registry at each 5m close plus `values_post_htf`; no mode feeds cached snapshots into a real engine with raw ticks; WFO folds and IS/OOS run sequentially; `BarStatsActor` publishes 45 keys on every trade without a throttle. Engram #15623.
+- L5 (T2 design decision, parent): `scripts/run_wfo_nautilus.py` gains `--workers N` (integer >= 1, default 1). With 1 the behaviour, artifacts and messages are exactly today's. With N > 1 the fold segments (each already an isolated `run_backtest_nautilus.py` subprocess with its own output directory) run up to N at a time; fold results are assembled in fold order, so `wfo.json` is the same as the sequential run. On failure the first `WfoError` in (fold, IS then OOS) order is reported with today's message and exit code, and segments not yet started are not launched. `--workers` is not part of the run identity (`_run_id`, `WfoRunIdentity`): it does not change results. `--optimize` with N > 1 is refused before any replay with a clear error (the optimizer shares a trials directory; out of this slice). No change to `run_segment` guardrails or timeouts. No file of the Cribado cache-hashed surface is touched.
+- L4 (scope guards): hashed surface per `CLAUDE.md` is off-limits until T4's authorization. T3 lives in new, non-hashed modules. Reserved research windows stay unscored. Host is shared: at start, one unrelated Python process holds a full core and an MT5 terminal about 0.6 core; measurements record the background load.
