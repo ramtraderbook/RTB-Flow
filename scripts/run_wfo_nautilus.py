@@ -51,7 +51,7 @@ if PROJECT_ROOT not in sys.path:
 
 from backend_nautilus.analysis.wfo import search_space  # noqa: E402
 from backend_nautilus.analysis.wfo.contracts import WfoError, WfoRunIdentity  # noqa: E402
-from backend_nautilus.analysis.wfo.fold_runner import run_fold  # noqa: E402
+from backend_nautilus.analysis.wfo.fold_runner import run_fold, run_folds  # noqa: E402
 from backend_nautilus.analysis.wfo.optimizer import optimize_fold  # noqa: E402
 from backend_nautilus.analysis.wfo.purged_folds import generate_folds  # noqa: E402
 from backend_nautilus.analysis.wfo.report import build_report  # noqa: E402
@@ -94,6 +94,7 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     parser.add_argument("--from", dest="date_from", required=True, help="Overall window start, YYYY-MM-DD inclusive.")
     parser.add_argument("--to", dest="date_to", required=True, help="Overall window end, YYYY-MM-DD inclusive.")
     parser.add_argument("--k-folds", type=int, default=3, help="Number of rolling folds. Default: 3.")
+    parser.add_argument("--workers", type=int, default=1, help="Maximum concurrent fixed-param segments. Default: 1; incompatible with --optimize when greater than 1.")
     parser.add_argument("--is-days", type=int, default=10, help="In-sample window days (pre-purge). Default: 10.")
     parser.add_argument("--oos-days", type=int, default=5, help="Out-of-sample window days; also the fold stride. Default: 5.")
     parser.add_argument("--purge-days", type=int, default=1, help="Days trimmed off the tail of IS. Default: 1.")
@@ -153,6 +154,9 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     )
     parser.add_argument("--seed", type=int, default=42, help="Optuna TPE sampler seed. Default: 42.")
     args = parser.parse_args(argv)
+
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
 
     # B2 (judgment-day round 2): a malformed --from/--to used to raise an
     # unhandled ValueError traceback (exit code 1 — indistinguishable from a
@@ -466,6 +470,9 @@ _RATIO_FITNESS_METRICS = frozenset({"sharpe_ratio", "profit_factor", "calmar_rat
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.optimize and args.workers > 1:
+        print("ERROR: --optimize cannot be combined with --workers > 1", file=sys.stderr)
+        return _EXIT_CODE_ABORT
     # H2 (c)-slice fidelity fix (fix/fill-fidelity-r2): the CLI default is
     # now "total_pnl_pct" (haircut-aware), so a ratio metric only reaches
     # here when the operator EXPLICITLY opted back into it via --fitness-metric.
@@ -509,6 +516,9 @@ def _run(args: argparse.Namespace) -> int:
         optimize=args.optimize,
         n_trials=args.n_trials,
     )
+
+    if args.workers > 1:
+        print(f"  concurrent segments: up to {args.workers} (--workers)")
 
     if args.dry_run:
         return 0
@@ -595,7 +605,30 @@ def _run(args: argparse.Namespace) -> int:
         tmp_root = os.path.join(out_root, "_trials_tmp")
 
     fold_results = []
-    for spec in folds:
+    # --optimize with --workers > 1 was refused at the top of _run().
+    parallel = args.workers > 1
+    if parallel:
+        try:
+            fold_results = run_folds(
+                folds,
+                workers=args.workers,
+                strategy=args.strategy,
+                capital=args.capital,
+                leverage=args.leverage,
+                slippage_pct=args.slippage_pct,
+                fees_pct=args.fees_pct,
+                symbol=args.symbol,
+                data_dir=args.data_dir,
+                strategies_dir=args.strategies_dir,
+                out_root=out_root,
+                seconds_per_day=args.seconds_per_day,
+                fixed_overhead_s=args.fixed_overhead_s,
+                timeout_safety=args.timeout_safety,
+            )
+        except WfoError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return _EXIT_CODE_ABORT
+    for spec in ([] if parallel else folds):
         try:
             if args.optimize:
                 fold_results.append(

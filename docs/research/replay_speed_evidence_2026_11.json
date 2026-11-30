@@ -1,0 +1,361 @@
+{
+  "cache_impact": {
+    "artifact_date_range": [
+      "2026-01-01",
+      "2026-10-27"
+    ],
+    "hash": "ccbd18b643bcba36",
+    "method": "content_load",
+    "uncovered_days": 0,
+    "utc": "2026-11-30T15:10:16.116917+00:00",
+    "valid_days": 300,
+    "valid_first": "2026-01-01",
+    "valid_last": "2026-10-27"
+  },
+  "data_market": "BTCUSDT",
+  "feature_base": "74e1365c",
+  "hybrid": [
+    {
+      "aggtrades_sha256": "3d975c53e0740cf23010594ae261d9e08d555da5daf057ec5d28552d584bfe63",
+      "closed_fresh": 12,
+      "closed_hybrid": 12,
+      "day": "2026-08-01",
+      "equity_digest": [
+        "32a1c23a351398f61bc38f45e881678e8df5c41118f534aa0005d668d3b1fcc9",
+        "32a1c23a351398f61bc38f45e881678e8df5c41118f534aa0005d668d3b1fcc9"
+      ],
+      "equity_equal": true,
+      "first_difference": {
+        "differing_fields": [
+          "market_mode"
+        ],
+        "fresh": {
+          "entry": "2026-08-01T05:40:00.000+00:00",
+          "entry_ns": 1785562799999999999,
+          "exit": "2026-08-01T06:10:00.000+00:00",
+          "exit_price": 62965.2,
+          "mode": "RANGE",
+          "price": 62989.4
+        },
+        "hybrid": {
+          "entry": "2026-08-01T05:40:00.000+00:00",
+          "entry_ns": 1785562799999999999,
+          "exit": "2026-08-01T06:10:00.000+00:00",
+          "exit_price": 62965.2,
+          "mode": "TRANSITION",
+          "price": 62989.4
+        },
+        "record": 1
+      },
+      "full_ledger_equal": false,
+      "overlays_4h": 6,
+      "shared_5m_closes": 288,
+      "snapshot_sha256": "491c4ab0382a272c405a2d961f1aaec1d2d2952eb7d432a952410ce7b051c438",
+      "strategy": "enginetest_c_rsi_long",
+      "strategy_yaml_sha256": "d6c7849629b7a8b2a5af265e8cff1e7edd8e2c940c6b1ffae3833555ed117fdb",
+      "trades_digest": [
+        "e5c762d2f34c0f0660bea22814a2aadf01dd9d3196d2743e7c80deef33f8abca",
+        "5eebf280e47d4c3cf9e1c20c9b46b6a617a2ce2dc0d1b26d1ba6032a981cb405"
+      ]
+    },
+    {
+      "aggtrades_sha256": "8004b820eaa31c77e47cffab7694fe640b0ee03846249625b2ead195730e3a19",
+      "closed_fresh": 9,
+      "closed_hybrid": 11,
+      "day": "2026-08-04",
+      "equity_digest": [
+        "d30b941e16af95df243f57e7e8965b2452b0a0f76bf65fcd0d8c54b9c4de48cc",
+        "b0040376f8ef5fe13f728b090d4ab6c000a7f0bb253caa122c000320bf5214f5"
+      ],
+      "equity_equal": false,
+      "first_difference": {
+        "differing_fields": [
+          "client_order_id",
+          "entry_fee",
+          "entry_intended_price",
+          "entry_price",
+          "entry_time",
+          "exit_fee",
+          "exit_fill_delta",
+          "exit_intended_price",
+          "exit_price",
+          "exit_signal_fill_delta",
+          "exit_signal_price",
+          "exit_time",
+          "market_mode",
+          "pnl_gross",
+          "pnl_net",
+          "position_size_usdt"
+        ],
+        "fresh": {
+          "entry": "2026-08-04T06:40:00.000+00:00",
+          "entry_ns": 1785825599999999999,
+          "exit": "2026-08-04T07:10:00.000+00:00",
+          "exit_price": 63612.6,
+          "mode": "RANGE",
+          "price": 63663.4
+        },
+        "hybrid": {
+          "entry": "2026-08-04T00:15:00.000+00:00",
+          "entry_ns": 1785802499999999999,
+          "exit": "2026-08-04T00:45:00.000+00:00",
+          "exit_price": 63371.2,
+          "mode": "TRANSITION",
+          "price": 63440.3
+        },
+        "record": 1
+      },
+      "full_ledger_equal": false,
+      "overlays_4h": 6,
+      "shared_5m_closes": 288,
+      "snapshot_sha256": "6643114b821daf96782e81ebf4084606618ad2e99e070a1f90bb3d5771a5a7bc",
+      "strategy": "enginetest_c_rsi_long",
+      "strategy_yaml_sha256": "d6c7849629b7a8b2a5af265e8cff1e7edd8e2c940c6b1ffae3833555ed117fdb",
+      "trades_digest": [
+        "27f12b1e647fd70a075adfbb9b830c612836255f9dc0bce22b50d3c071226417",
+        "d32b7befa4ec4e9ba849213263537800ca7989d07a1ef3aa70a7f114b1299240"
+      ]
+    },
+    {
+      "aggtrades_sha256": "3d975c53e0740cf23010594ae261d9e08d555da5daf057ec5d28552d584bfe63",
+      "closed_fresh": 34,
+      "closed_hybrid": 34,
+      "day": "2026-08-01",
+      "equity_digest": [
+        "a93dc38f49f94e32d5558a1604c60a1d0ae34d0285e6376aaaf237d654e26fda",
+        "a93dc38f49f94e32d5558a1604c60a1d0ae34d0285e6376aaaf237d654e26fda"
+      ],
+      "equity_equal": true,
+      "first_difference": {
+        "differing_fields": [
+          "market_mode"
+        ],
+        "fresh": {
+          "entry": "2026-08-01T00:25:00.000+00:00",
+          "entry_ns": 1785543899999999999,
+          "exit": "2026-08-01T00:55:00.000+00:00",
+          "exit_price": 62941.6,
+          "mode": "RANGE",
+          "price": 62942.4
+        },
+        "hybrid": {
+          "entry": "2026-08-01T00:25:00.000+00:00",
+          "entry_ns": 1785543899999999999,
+          "exit": "2026-08-01T00:55:00.000+00:00",
+          "exit_price": 62941.6,
+          "mode": "TRANSITION",
+          "price": 62942.4
+        },
+        "record": 1
+      },
+      "full_ledger_equal": false,
+      "overlays_4h": 6,
+      "shared_5m_closes": 288,
+      "snapshot_sha256": "491c4ab0382a272c405a2d961f1aaec1d2d2952eb7d432a952410ce7b051c438",
+      "strategy": "enginetest_b_cvd_long",
+      "strategy_yaml_sha256": "acbaaad1e3cd7676f9f4204be42cecdcdc78cc2939f1b1cffbb4ffc602f52b57",
+      "trades_digest": [
+        "b6e843e98304a5da0fa633ae10d3606b0901fe975dbe147cb1013f598de14f3c",
+        "2641b5cc8d5939a499876a082ffaa3ca0c814da1e828b2238049c77b1a0786f6"
+      ]
+    },
+    {
+      "aggtrades_sha256": "8004b820eaa31c77e47cffab7694fe640b0ee03846249625b2ead195730e3a19",
+      "closed_fresh": 38,
+      "closed_hybrid": 38,
+      "day": "2026-08-04",
+      "equity_digest": [
+        "b1d788f9b8f1f20cf7d6ef20e615728cd07b3c6bb232550d56dfd56b13994d79",
+        "94392437182ca3941ff6debfc3e78be5220a53fd0162698e2c73b72e87a7011d"
+      ],
+      "equity_equal": false,
+      "first_difference": {
+        "differing_fields": [
+          "client_order_id",
+          "entry_fee",
+          "entry_intended_price",
+          "entry_price",
+          "entry_time",
+          "exit_fee",
+          "exit_intended_price",
+          "exit_price",
+          "exit_signal_price",
+          "exit_time",
+          "market_mode",
+          "pnl_gross",
+          "pnl_net",
+          "position_size_usdt"
+        ],
+        "fresh": {
+          "entry": "2026-08-04T00:10:00.000+00:00",
+          "entry_ns": 1785802199999999999,
+          "exit": "2026-08-04T00:40:00.000+00:00",
+          "exit_price": 63351.0,
+          "mode": "RANGE",
+          "price": 63519.1
+        },
+        "hybrid": {
+          "entry": "2026-08-04T00:05:00.000+00:00",
+          "entry_ns": 1785801899999999999,
+          "exit": "2026-08-04T00:35:00.000+00:00",
+          "exit_price": 63366.0,
+          "mode": "TRANSITION",
+          "price": 63558.8
+        },
+        "record": 1
+      },
+      "full_ledger_equal": false,
+      "overlays_4h": 6,
+      "shared_5m_closes": 288,
+      "snapshot_sha256": "6643114b821daf96782e81ebf4084606618ad2e99e070a1f90bb3d5771a5a7bc",
+      "strategy": "enginetest_b_cvd_long",
+      "strategy_yaml_sha256": "acbaaad1e3cd7676f9f4204be42cecdcdc78cc2939f1b1cffbb4ffc602f52b57",
+      "trades_digest": [
+        "37504eb8b142825102a9994e830cec550bdff82c8765c5177e968224638320fa",
+        "681aea6551d8f546101cf0ae93c9198a0016c51b385f917ec2dad5b39863f76a"
+      ]
+    }
+  ],
+  "scope": "offline diagnostic only; not approval or trading evidence",
+  "throughput": {
+    "batch_speedup": 1.912152108018738,
+    "digest": [
+      "a632d7b918f49c3436a51ca3167329ad6388250e4371d9c89e86c04cc39f4757",
+      "e8b33477207a0b38c4b0e84e0a313426bff3755bfbaed8977ed88e1cd90f6ea4"
+    ],
+    "parity": "matched trades, equity and stable metrics",
+    "rows_per_replay": 399219,
+    "samples": [
+      {
+        "cpu": 83.359375,
+        "free_gib": 33.29811096191406,
+        "label": "m2-diag-s1",
+        "peak_commit_gib": 1.0059127807617188,
+        "trades": 12,
+        "wall_s": 83.291,
+        "workers": 1
+      },
+      {
+        "cpu": 181.125,
+        "free_gib": 33.041744232177734,
+        "label": "m2-diag-p2",
+        "peak_commit_gib": 1.9873771667480469,
+        "trades": 12,
+        "wall_s": 90.725,
+        "workers": 2
+      },
+      {
+        "cpu": 90.546875,
+        "free_gib": 33.008583068847656,
+        "label": "m2-diag-s2",
+        "peak_commit_gib": 1.007049560546875,
+        "trades": 12,
+        "wall_s": 90.189,
+        "workers": 1
+      }
+    ]
+  },
+  "version": 1,
+  "wfo": {
+    "base": {
+      "per_segment": {
+        "fold_0_is": [
+          "697b1b71b272366a74cdb043bfaa79778b29fc02d79b0d8637f4521316206a5c",
+          "7b65be8ec2f0c91b4eae19e040331b5c2f3fe08ba5802292bce3dd087e68fd52",
+          "72654d131338bdbd07f157da62966c527307080f9fb8f1cb4b24d064674e536e"
+        ],
+        "fold_0_oos": [
+          "28a527842f01089f5f9af6ec5a5839473c1e4ba56c9c8734285a21cb2681325a",
+          "91b0bad07d7c37f3caf92fc0dd274e4d630c917a4790b2f5b2f7accae8bbef8b",
+          "5cd1c2b9c95925335fc112b752188eb4f9d3cf7289a6df5465d0c2216e4a427b"
+        ],
+        "fold_1_is": [
+          "c549df97a92bafc46d509718fc9080673b73bdcb6ee5509a62dde13dfb04a255",
+          "5d71b6fa55639447416673fe465e7ca1a413a0827289c0a7b10ef50bf7137e04",
+          "a2af5c8777302c2e713c39e934fb5cd7ab029e45266154efb99eb827e64ddb29"
+        ],
+        "fold_1_oos": [
+          "4ec1be6f06794f7c72b30e29dfde0ea2a8589a9a0e14fbb2c26cd09fcacd93f1",
+          "c750c2baddd2962608149d8259ea89dde0955457bab845f2678df9753f4cccd8",
+          "fc649bd9157376c5081cde980c549b5ada76d82ebd526f8c39c0e37955bdba7e"
+        ]
+      },
+      "rc": 4,
+      "trades": 41,
+      "verdict": "WARNING",
+      "wall_s": 459.472,
+      "workers": 1
+    },
+    "final": {
+      "per_segment": {
+        "fold_0_is": [
+          "697b1b71b272366a74cdb043bfaa79778b29fc02d79b0d8637f4521316206a5c",
+          "7b65be8ec2f0c91b4eae19e040331b5c2f3fe08ba5802292bce3dd087e68fd52",
+          "72654d131338bdbd07f157da62966c527307080f9fb8f1cb4b24d064674e536e"
+        ],
+        "fold_0_oos": [
+          "28a527842f01089f5f9af6ec5a5839473c1e4ba56c9c8734285a21cb2681325a",
+          "91b0bad07d7c37f3caf92fc0dd274e4d630c917a4790b2f5b2f7accae8bbef8b",
+          "5cd1c2b9c95925335fc112b752188eb4f9d3cf7289a6df5465d0c2216e4a427b"
+        ],
+        "fold_1_is": [
+          "c549df97a92bafc46d509718fc9080673b73bdcb6ee5509a62dde13dfb04a255",
+          "5d71b6fa55639447416673fe465e7ca1a413a0827289c0a7b10ef50bf7137e04",
+          "a2af5c8777302c2e713c39e934fb5cd7ab029e45266154efb99eb827e64ddb29"
+        ],
+        "fold_1_oos": [
+          "4ec1be6f06794f7c72b30e29dfde0ea2a8589a9a0e14fbb2c26cd09fcacd93f1",
+          "c750c2baddd2962608149d8259ea89dde0955457bab845f2678df9753f4cccd8",
+          "fc649bd9157376c5081cde980c549b5ada76d82ebd526f8c39c0e37955bdba7e"
+        ]
+      },
+      "rc": 4,
+      "trades": 41,
+      "verdict": "WARNING",
+      "wall_s": 347.425,
+      "workers": 2
+    },
+    "job": {
+      "cpu_kernel_s": 3.09375,
+      "cpu_user_s": 604.828125,
+      "memory_cap_gib": 12,
+      "peak_job_commit_gib": 2.9818954467773438,
+      "peak_process_commit_gib": 1.3242034912109375,
+      "processes": 15
+    },
+    "original_raw_report_equal": false,
+    "prototype": {
+      "per_segment": {
+        "fold_0_is": [
+          "697b1b71b272366a74cdb043bfaa79778b29fc02d79b0d8637f4521316206a5c",
+          "7b65be8ec2f0c91b4eae19e040331b5c2f3fe08ba5802292bce3dd087e68fd52",
+          "72654d131338bdbd07f157da62966c527307080f9fb8f1cb4b24d064674e536e"
+        ],
+        "fold_0_oos": [
+          "28a527842f01089f5f9af6ec5a5839473c1e4ba56c9c8734285a21cb2681325a",
+          "91b0bad07d7c37f3caf92fc0dd274e4d630c917a4790b2f5b2f7accae8bbef8b",
+          "5cd1c2b9c95925335fc112b752188eb4f9d3cf7289a6df5465d0c2216e4a427b"
+        ],
+        "fold_1_is": [
+          "c549df97a92bafc46d509718fc9080673b73bdcb6ee5509a62dde13dfb04a255",
+          "5d71b6fa55639447416673fe465e7ca1a413a0827289c0a7b10ef50bf7137e04",
+          "a2af5c8777302c2e713c39e934fb5cd7ab029e45266154efb99eb827e64ddb29"
+        ],
+        "fold_1_oos": [
+          "4ec1be6f06794f7c72b30e29dfde0ea2a8589a9a0e14fbb2c26cd09fcacd93f1",
+          "c750c2baddd2962608149d8259ea89dde0955457bab845f2678df9753f4cccd8",
+          "fc649bd9157376c5081cde980c549b5ada76d82ebd526f8c39c0e37955bdba7e"
+        ]
+      },
+      "rc": 4,
+      "trades": 41,
+      "verdict": "WARNING",
+      "wall_s": 282.017,
+      "workers": 2
+    },
+    "report_only_difference": [
+      "generated_at"
+    ]
+  },
+  "wfo_code": "d347aec2"
+}

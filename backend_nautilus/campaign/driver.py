@@ -491,6 +491,13 @@ class StageInputs:
     testnet_max_age_days: Optional[int] = None
     paper_session_snapshot_path: Optional[str] = None
     paper_replay_results_dir: Optional[str] = None
+    wfo_workers: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.wfo_json_path is not None and self.wfo_workers is not None:
+            raise ValueError('wfo_json_path cannot be combined with wfo_workers')
+        if self.wfo_workers is not None and (type(self.wfo_workers) is not int or self.wfo_workers < 1):
+            raise ValueError('wfo_workers must be a positive integer')
 
 
 class CampaignDriver:
@@ -1302,6 +1309,7 @@ class CampaignDriver:
                 date_from=is_from, date_to=is_to, poll_interval_s=poll_interval_s,
                 seconds_per_day=stage_inputs.wfo_seconds_per_day,
                 fixed_overhead_s=stage_inputs.wfo_fixed_overhead_s,
+                workers=stage_inputs.wfo_workers,
             )
             if wfo_json_path is None:
                 logging.getLogger(__name__).warning('WFO child failed: %s', spawn_error)
@@ -1825,12 +1833,15 @@ class CampaignDriver:
 
     async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float,
                          seconds_per_day: Optional[float] = None,
-                         fixed_overhead_s: Optional[float] = None):
+                         fixed_overhead_s: Optional[float] = None,
+                         workers: Optional[int] = None):
         """Spawnea `run_wfo_nautilus.py` sobre `[date_from, date_to]`
         (NUNCA un flag de cache -- `run_wfo_nautilus.py` no expone ninguno,
         ver `wfo_routes.py`'s propia nota de fidelidad), espera su
         finalizacion, y devuelve `(wfo_json_path, error)`. Mismo contrato de
         retorno que `_spawn_backtest`."""
+        if workers is not None and (type(workers) is not int or workers < 1):
+            raise ValueError('wfo_workers must be a positive integer')
         cmd_args = [
             "--strategy", self._strategy_name,
             "--strategies-dir", self._strategies_dir,
@@ -1845,6 +1856,8 @@ class CampaignDriver:
             cmd_args += ["--seconds-per-day", repr(float(seconds_per_day))]
         if fixed_overhead_s is not None:
             cmd_args += ["--fixed-overhead-s", repr(float(fixed_overhead_s))]
+        if workers is not None:
+            cmd_args += ["--workers", str(workers)]
         _assert_no_cache_flag_for_stage("wfo", cmd_args)
         try:
             job = await self._jobs.spawn(

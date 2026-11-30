@@ -140,6 +140,7 @@ def run_candidate(args):
         wfo_max_fold_profit_share=getattr(args, 'wfo_max_fold_profit_share', None),
         wfo_seconds_per_day=getattr(args, 'wfo_seconds_per_day', None),
         wfo_fixed_overhead_s=getattr(args, 'wfo_fixed_overhead_s', None),
+        wfo_workers=getattr(args, 'wfo_workers', None),
         robustness_json_path=absolute(args.robustness_json_path),
         sensitivity_n_trials=args.sensitivity_n_trials,
         sensitivity_thresholds=None if args.dsr_min is None else SensitivityThresholds(dsr_min=args.dsr_min),
@@ -213,6 +214,7 @@ def main():
     run.add_argument('--wfo-max-fold-profit-share', type=_positive_probability, help='Optional maximum profitable-fold share (0,1]; RTB-MT5 reference 0.65, no default applied.')
     run.add_argument('--wfo-seconds-per-day', type=_positive_float, help='Optional WFO replay timeout basis (seconds per replay day) passed to run_wfo_nautilus.py; default: its own (161). Timeout only, never a verdict input.')
     run.add_argument('--wfo-fixed-overhead-s', type=_positive_float, help='Optional fixed per-replay overhead (seconds) for the WFO replay timeout; default: run_wfo_nautilus.py own (600).')
+    run.add_argument('--wfo-workers', type=_positive_int, help='Optional maximum concurrent WFO segments; omitted uses the WFO default (1).')
     policy_help = 'required to evaluate the testnet gate; project policy suggests 20 / 30 (MAINNET_MIN_TESTNET_SESSIONS / MAINNET_EVIDENCE_MAX_AGE_DAYS)'
     run.add_argument('--testnet-min-sessions', type=_positive_int, help=policy_help)
     run.add_argument('--testnet-max-age-days', type=_nonnegative_int, help=policy_help)
@@ -255,6 +257,8 @@ def main():
     release.add_argument('--run-id', required=True)
     release.add_argument('--confirm-no-child', action='store_true', required=True)
     args = parser.parse_args()
+    if args.command == 'run' and args.wfo_json_path is not None and args.wfo_workers is not None:
+        run.error('--wfo-json-path cannot be combined with --wfo-workers')
     try:
         if args.command in ('ingest-evidence', 'evidence'):
             if not Path(args.db).is_file():

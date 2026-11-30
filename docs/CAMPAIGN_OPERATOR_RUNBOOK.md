@@ -31,6 +31,8 @@ Ejecute/reanude el siguiente comando, inspeccionando `status` y `state` en cada 
 
 El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → sensibilidad → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`. Si los replays del WFO abortan por timeout (`replay timed out after ...`, ENGINE_ERROR no terminal), agregue `--wfo-seconds-per-day` y `--wfo-fixed-overhead-s` (solo amplian el tiempo de espera de `run_wfo_nautilus.py`; nunca cambian el veredicto). Referencia medida 2026-11-23: ~340 s por dia de replay y >2.000 s de arranque por replay; por ejemplo `--wfo-seconds-per-day 450 --wfo-fixed-overhead-s 2400`.
 
+Opcionalmente agregue `--wfo-workers N` con un entero positivo para limitar los segmentos WFO concurrentes; sin la opción se conserva el default secuencial de WFO (1). No combine `--wfo-workers` con `--wfo-json-path`: la evidencia existente no ejecuta WFO. Es un ajuste operativo, no cambia la identidad del candidato ni los gates; dimensione N según los recursos disponibles.
+
 La política de DSR decidida por el owner cuenta identidades de trials entre campañas del mismo símbolo con ventanas IS superpuestas. Sin `--sensitivity-n-trials` se usa `max(2, ledger global)`; un override no puede ser inferior. El umbral DSR debe ser explícito.
 
 Tras `APPROVED_FOR_PAPER` obtenga el nombre staged y la sugerencia de lanzamiento, y lance paper **fuera** de Campaign:
