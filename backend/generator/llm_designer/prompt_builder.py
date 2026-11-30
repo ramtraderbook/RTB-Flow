@@ -739,7 +739,9 @@ class PromptBuilder:
 
     def _get_allowed_catalog(self) -> dict[str, list[dict]]:
         """Filtra la vista efectiva sin reescribir el snapshot original de auditoría."""
-        catalog = self._run.catalog_snapshot.get("allowed_catalog", {})
+        from backend.generator.llm_designer.key_exclusions import filter_catalog
+        catalog = filter_catalog(self._run.catalog_snapshot.get("allowed_catalog", {}),
+                                 (getattr(self._run, "indicator_filters", None) or {}).get("exclude"))
         if not self._use_nautilus:
             return catalog
         from backend.generator.nautilus_indicator_gate import is_cribado_supported

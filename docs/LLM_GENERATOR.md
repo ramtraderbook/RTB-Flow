@@ -461,7 +461,9 @@ class LLMRunConfig:
     sizing_params: dict                 # parámetros del sizing según mode
     exit_constraints: dict              # restricciones de salida (sl_range, tp1_range, etc.)
     fitness_targets: dict               # filtros de fitness (min_pf, max_dd, etc.)
-    indicator_filters: dict             # módulos, families, excludes
+    indicator_filters: dict             # módulos, families, exclude (aplicado: ver abajo)
+
+`indicator_filters.exclude` es una lista de claves exactas o patrones `fnmatch` (por ejemplo `value_area_state_*`), comparados con la clave resuelta: `indicator` más `_<timeframe>` si existe; en notación con punto, se usa la base. Las claves excluidas salen del catálogo que ve el LLM. Si una estrategia generada usa alguna en condiciones requeridas, opcionales o de salida, se rechaza como `fail_validate` con capa `excluded_keys` y el motivo persistido. Si `exclude` no es una lista de patrones no vacíos, el run se rechaza. Hasta el 2026-11-30 el campo se aceptaba pero no se aplicaba. Las exclusiones escritas en `strategy_brief` siguen siendo texto libre: no se validan.
     catalog_snapshot: dict              # snapshot de indicadores disponibles al crear el run
     archetype: str | None = None        # None → round-robin; nombre fijo → siempre ese arquetipo
     status: str = "in_progress"         # "in_progress" | "completed" | "failed" | "stopped"
@@ -628,7 +630,8 @@ La iteración actual **nunca se interrumpe a mitad** — el loop termina o pausa
       "max_stagnation": 50
     },
     "indicator_filters": {
-      "modules": ["orderflow", "general"]
+      "modules": ["orderflow", "general"],
+      "exclude": ["value_area_state_*", "oi_percentile_*"]
     },
     "archetype": null
   },

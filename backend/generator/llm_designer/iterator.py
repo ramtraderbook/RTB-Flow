@@ -36,6 +36,7 @@ from backend.generator.llm_designer.context_manager import ContextManager
 from backend.generator.llm_designer.provider_fallback import is_credit_exhaustion, is_quota_exhaustion
 from backend.generator.llm_designer.exploration_progress import ExplorationProgress
 from backend.generator.llm_designer.exit_bounds import validate_generated_exit_bounds
+from backend.generator.llm_designer.key_exclusions import validate_excluded_keys
 from backend.generator.llm_designer.exit_policy import (
     apply_exit_policy,
     normalize_exit_policy,
@@ -2051,6 +2052,19 @@ class StrategyIterator:
             await self._persist_rejected(
                 result=result, iteration_number=iteration, rejection_layer="exit_bounds",
                 rejection_details=result.error_msg, rejection_payload={"errors": exit_bounds_errors},
+            )
+            return result
+
+        excluded_errors = validate_excluded_keys(
+            yaml_dict, (getattr(self._run, "indicator_filters", None) or {}).get("exclude"))
+        if excluded_errors:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.filter_failures = excluded_errors
+            result.error_msg = "Rechazado por indicadores excluidos: " + "; ".join(excluded_errors)
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(
+                result=result, iteration_number=iteration, rejection_layer="excluded_keys",
+                rejection_details=result.error_msg, rejection_payload={"errors": excluded_errors},
             )
             return result
 
