@@ -1,0 +1,76 @@
+name: candidate_vpin_calm_long
+version: '2.0'
+description: Mean-reversion scalp 5m gateado por VPIN — no entra mientras el flujo
+  informado está HIGH/EXTREME (toxicidad activa)
+direction: LONG
+enabled: true
+primary_timeframe: 5m
+cooldown_seconds: 300
+max_daily_trades: 10
+allowed_market_modes:
+- RANGE
+- TRANSITION
+required_conditions:
+- module: orderflow
+  indicator: vpin_toxicity_active
+  operator: ==
+  value: false
+  description: VPIN toxicity gate — bloquea entrada si flujo informado HIGH/EXTREME
+    (o warmup)
+- module: orderflow
+  indicator: delta
+  timeframe: 5m
+  operator: '>'
+  value: 0
+  description: Delta 5m positivo — momentum comprador
+optional_conditions:
+  min_required: 1
+  conditions:
+  - module: general
+    indicator: price_above_vwap_session
+    operator: ==
+    value: true
+    description: Precio sobre VWAP de sesión — contexto fino
+exit_conditions:
+- module: orderflow
+  indicator: vpin_toxicity_active
+  operator: ==
+  value: true
+  description: VPIN toxicity gate — salir si el flujo informado se vuelve HIGH/EXTREME
+- module: orderflow
+  indicator: delta
+  timeframe: 5m
+  operator: <
+  value: 0
+  description: Delta 5m negativo — momentum perdido
+stop_loss:
+  type: fixed_pct
+  value: 0.4
+  offset_pct: 0.1
+take_profit:
+  type: rr_ratio
+  value: 1.5
+take_profit_2:
+  type: rr_ratio
+  value: 2.5
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+exit_config:
+  trailing:
+    enabled: true
+    type: structure
+    activation_rr: 1.0
+    use_vpoc: true
+    use_swing: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+tags:
+- vpin
+- toxicity-gate
+- scalp
+- orderflow
+- long

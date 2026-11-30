@@ -1,0 +1,52 @@
+name: sepoct_bull_oi_buildup_long
+version: '1.0'
+description: Offline research only. Bullish trend with fresh open-interest build-up
+  and 15m buyer dominance.
+direction: LONG
+enabled: true
+primary_timeframe: 5m
+cooldown_seconds: 7200
+max_daily_trades: 2
+allowed_market_modes:
+- TRENDING_BULLISH
+required_conditions:
+- module: general
+  indicator: oi_change_1h_pct
+  operator: '>='
+  value: 0.5
+  description: oi_change_1h_pct >= 0.5
+- module: orderflow
+  indicator: delta_ratio
+  operator: '>='
+  value: 0.55
+  timeframe: 15m
+  description: delta_ratio_15m >= 0.55
+- module: technical
+  indicator: stoch_1h_k
+  operator: <=
+  value: 85
+  description: stoch_1h_k <= 85
+optional_conditions:
+  min_required: 0
+  conditions: []
+exit_conditions: []
+position_size:
+  sizing_mode: fixed_usd
+  fixed_usd_amount: 333.33
+stop_loss:
+  type: fixed_pct
+  value: 0.8
+take_profit:
+  type: rr_ratio
+  value: 2.0
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  max_hold_seconds: 28800
+  context_invalidation: true
+  exit_on_exhaustion: false
+tags:
+- offline-research
+- sep-oct
+- four-call-budget

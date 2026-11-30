@@ -17,7 +17,7 @@ Durable per-day state checkpoints for the Nautilus cache builder, so an interrup
 - [x] T2 (S3) Refusal paths: context mismatch, SHA mismatch, truncated file; .stale rename; exact messages. Route: inline, test-first. Commit: 6dcab93 — 11 PASS (incl. builder integration: refused → *.stale → fresh build).
 - [x] T3 (S4) Memory backpressure before parquet load with injected memory probe and patched sleep; abort message. Route: inline, test-first. Commit: 6dcab93 — 6 PASS (disabled by default, hysteresis, exact pause/resume lines, abort message, probe-before-read order).
 - [x] T4 (S5) CLI flags, default checkpoint path, cleanup on chunk success, help text, docs. Route: inline. Commit: 6dcab93 — --help lists the six flags; docs §3.2.
-- [ ] T5 Focused regression: existing determinism/cache tests + full build_cache test files. Route: inline. Commit: n/a
+- [x] T5 Focused regression: existing determinism/cache tests + full build_cache test files. Route: isolated fixtures. Evidence: `cribado-post-install-validation.md`, L16 (344 passed, zero failures or skips). Commit: n/a (validation only).
 
 ## Log
 
