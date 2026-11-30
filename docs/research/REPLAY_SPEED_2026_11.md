@@ -12,3 +12,17 @@ Mediciones offline sobre `74e1365c` y la rama `perf/replay-speed-program`. No so
 ### Reproducción
 
 Usar el CLI documentado en `docs/NAUTILUS_BACKTESTER_USAGE.md`, en un worktree sin servicios, con `--execution-mode nautilus_trade_fill --planner-mode strict`, datos verificados, salidas separadas y recibo vigente de los gates. Para los controles de línea base: capital 5.000, leverage 1, taker 0,055 %, maker 0,020 %, slippage 0,01 %. Para el perfil, envolver el mismo comando en `python -m cProfile -o replay.prof`; no usar ese wall time para calcular aceleración. El registro local, los manifiestos y las salidas por corrida están en `results/replay_speed/` (no versionados).
+
+## BarStats: qué se podría cambiar y qué no
+
+El calculador actualiza acumuladores en **cada trade**; detecta el cambio de período e incorpora OI en la frontera. Entrega 9 claves por cada uno de los 5 timeframes y el actor también publica `bar_stats_4h_history`. `current`, `vol_vs_avg_pct` y `delta_vs_avg_pct` pueden variar intrabar. Las medias, dispersiones y última barra cerrada ya se cachean internamente; no tiene sentido volver a optimizar su aritmética. Ver `backend_nautilus/indicators/general/bar_stats.py::update_trade` y `bar_stats_actor.py::on_trade_tick`.
+
+| Lector | Momento | Consecuencia de diferir escrituras |
+|---|---|---|
+| `MarketModeClassifier.classify` | Cierre de 4 h o contexto inválido durante la evaluación de 5 min | Lee `bar_stats_4h_history`; con menos de seis barras conserva el modo anterior. |
+| `BarSnapshotActor` y `_feed_snapshot` | Cierre de 5 min; post-HTF separado | El primero copia todo el registro; el evaluador también contempla `bar_stats_5m_current.close`. Cambiar el orden puede alterar los datos persistidos aunque el PnL de un fixture no cambie. |
+| Estrategias YAML y bridge genérico | Condiciones o referencias a indicadores resueltas en ejecución | No encontrar un nombre literal en otro actor **no** prueba que nadie pueda leerlo. Las rutas dinámicas de fill, salida y live deben conservar el valor disponible en el mismo evento. |
+
+**Propuesta:** no mover las 46 publicaciones en bloque al cierre de 5 min. Probar por separado reducir la construcción de diccionarios de barras cerradas, preservando lo observable en cada tick, incluido el momento de publicación y sin exponer objetos mutables compartidos. Comparar contra la versión original el estado que ve cada consumidor y el ledger real. Descartar si no hay ganancia end-to-end reproducible. El 11,7 % de tiempo instrumentado de BarStats en el fixture RSI es el costo de *todo* su callback, no el ahorro esperable.
+
+**Gate del owner:** la verificación por contenido del 2026-11-30 a las 15:10 UTC confirmó **300/300** días válidos (01-01 a 27-10), hash `ccbd18b643bcba36`. La superficie prevista del paquete es `backend_nautilus/indicators/general/bar_stats.py`, `backend_nautilus/indicators/general/bar_stats_actor.py`, `backend_nautilus/backtest/actor_planner.py` (mapeo `value_area_state_4h`) y `backend_nautilus/indicators/general/oi_tracker_actor.py` (rango de `oi_percentile_24h`/`week`). Un cambio en cualquiera modifica la identidad del caché y deja esos 300 días sin reutilizar al desplegar. **No se editó ninguno, ni se inició un rebuild.** Las dos correcciones semánticas llevarían sus propios tests: su cambio intencional no puede usarse para disimular una divergencia de BarStats. Un solo despliegue/rebuild si se autorizan y verifican; sin despliegue implícito.
