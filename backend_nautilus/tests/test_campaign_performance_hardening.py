@@ -70,7 +70,7 @@ def test_matching_companions_and_rounding_are_accepted(setup, stage):
     r = response(client)
     assert r.status_code == 200
     if stage == 'replay':
-        assert r.json()['replay']['trades']['status'] == 'snapshot_verified'
+        assert r.json()['replay']['trades']['status'] == 'digest_verified'
     else:
         assert 'trades' not in r.json()['oos'] and 'equity' not in r.json()['oos']
 

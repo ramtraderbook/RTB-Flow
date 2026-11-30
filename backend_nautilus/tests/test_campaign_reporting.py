@@ -610,9 +610,15 @@ def test_recompute_agrees_with_matching_evidence(tmp_path, gate_id, details, ver
     db_path, store = _make_store(tmp_path)
     _seed_campaign(db_path, "camp1")
     _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    artifact_path = artifact_sha256 = None
+    if gate_id == 'replay':
+        artifact = tmp_path / 'replay.json'
+        artifact.write_text(json.dumps({'strategy_yaml_sha256': 'fixture-hash', 'result_class': 'VALIDATED'}), encoding='utf-8')
+        artifact_path = str(artifact)
+        artifact_sha256 = hashlib.sha256(artifact.read_bytes()).hexdigest()
     _insert_gate_result(
         db_path, campaign_id="camp1", candidate_id="cand1", gate_id=gate_id,
-        verdict=verdict.value, details=details,
+        verdict=verdict.value, details=details, artifact_path=artifact_path, artifact_sha256=artifact_sha256,
     )
 
     report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")

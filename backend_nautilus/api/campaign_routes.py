@@ -277,6 +277,14 @@ def _row_to_campaign_dict(row: Any) -> dict[str, Any]:
     }
 
 
+def _public_timestamp(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def _public_state(value: Any) -> str | None:
+    return value if isinstance(value, str) and value in {state.value for state in CampaignState} else None
+
+
 def _row_to_candidate_dict(row: Any) -> dict[str, Any]:
     return {
         "candidate_id": row["candidate_id"],
@@ -284,9 +292,9 @@ def _row_to_candidate_dict(row: Any) -> dict[str, Any]:
         "state": row["state"],
         "yaml_path": None,
         "yaml_sha256": row["yaml_sha256"] if isinstance(row["yaml_sha256"], str) and re.fullmatch(r'[0-9a-f]{64}', row["yaml_sha256"]) else None,
-        "owner_approval_ts_ms": row["owner_approval_ts_ms"],
-        "created_at_ms": row["created_at_ms"],
-        "updated_at_ms": row["updated_at_ms"],
+        "owner_approval_ts_ms": _public_timestamp(row["owner_approval_ts_ms"]),
+        "created_at_ms": _public_timestamp(row["created_at_ms"]),
+        "updated_at_ms": _public_timestamp(row["updated_at_ms"]),
     }
 
 
@@ -311,8 +319,8 @@ def _public_actor(actor: Any) -> bool:
 def _row_to_transition_dict(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
-        "from_state": row["from_state"],
-        "to_state": row["to_state"],
+        "from_state": _public_state(row["from_state"]),
+        "to_state": _public_state(row["to_state"]),
         "ts_ms": row["ts_ms"],
         "actor": row["actor"] if _public_actor(row["actor"]) else None,
         "reason": _public_transition_reason(row["reason"]),
@@ -335,7 +343,8 @@ def list_candidates(campaign_id: str) -> list[dict[str, Any]]:
         if store.get_campaign(campaign_id) is None:
             raise HTTPException(status_code=404, detail="campaign not found")
         return _redact_campaign(store, campaign_id, [
-            _row_to_candidate_dict(row)
+            {**_row_to_candidate_dict(row),
+             'inferred_parameters_approved': reporting._approved_parameters(store.get_candidate_full(row['candidate_id']))[0]}
             for row in store.list_candidates_for_campaign(campaign_id)
         ])
 

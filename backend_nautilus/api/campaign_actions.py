@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend_nautilus.campaign.errors import CampaignError, CampaignNotFound, CandidateNotFound
 from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
-from backend_nautilus.campaign.funnel import FunnelStore
+from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
 from backend_nautilus.campaign.intake import add_variant, create
 from backend_nautilus.campaign.library import get_strategy_config, list_strategy_links
 from backend_nautilus.approval.windows_process import WindowsJobProcess
@@ -260,6 +260,11 @@ def web_jobs(campaign_id: str):
     from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
     payload = [_public_job(record) for record in job_runner.list(campaign_id)]
     with _store_session() as store:
+        conn = store._conn
+        campaign = (conn.execute('SELECT 1 FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+                    if _has_table(conn, 'campaigns') else None)
+        if payload and campaign is None:
+            raise HTTPException(409, 'Campaign evidence integrity check failed')
         return _redact_campaign(store, campaign_id, payload)
 
 
@@ -273,6 +278,11 @@ def web_job(job_id: str):
     if not isinstance(campaign_id, str):
         raise HTTPException(404, 'job not found')
     with _store_session() as store:
+        conn = store._conn
+        campaign = (conn.execute('SELECT 1 FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+                    if _has_table(conn, 'campaigns') else None)
+        if campaign is None:
+            raise HTTPException(409, 'Campaign evidence integrity check failed')
         return _redact_campaign(store, campaign_id, _public_job(record))
 
 
@@ -397,14 +407,22 @@ def ingest_evidence(campaign_id: str, candidate_id: str, body: EvidenceBody):
     session = _evidence_path(body.session_dir, 'session_dir')
     replay = _evidence_path(body.replay_dir, 'replay_dir') if body.replay_dir is not None else None
     _ensure_exists(campaign_id=campaign_id, candidate_id=candidate_id)
+    projected = []
+    def project(conn, row):
+        from backend_nautilus.campaign.public_redaction import redact_reserved
+        _evidence_identity(conn, campaign_id, candidate_id, has_records=True)
+        campaign = conn.execute('SELECT oos_from, oos_to FROM campaigns WHERE campaign_id=?', (campaign_id,)).fetchone()
+        projected.append(redact_reserved(_public_evidence(row), campaign['oos_from'], campaign['oos_to']))
+        return projected[-1]
     try:
-        row = EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
-                                                       _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
-                                                       supersede=body.supersede, supersede_reason=body.supersede_reason)
-        from backend_nautilus.api.campaign_routes import _store_session, _redact_campaign
-        with _store_session() as store:
-            _evidence_identity(store._conn, campaign_id, candidate_id, has_records=True)
-            return _redact_campaign(store, campaign_id, _public_evidence(row))
+        result = EvidenceIngestStore(_db_path()).ingest(body.kind, campaign_id, candidate_id, session,
+                                                         _now_ms(), replay, evidence_root=_RESULTS_ROOT.resolve(),
+                                                         supersede=body.supersede, supersede_reason=body.supersede_reason,
+                                                         project=project)
+        if projected:
+            return projected[-1]
+        # A later read cannot establish the window of the ingest transaction.
+        raise HTTPException(409, 'Campaign evidence integrity check failed')
     except EvidenceRejected as exc:
         cause = exc.signing_cause
         allowed = {'key_unavailable', 'signing_failed', 'signing_disabled', 'signature_missing'}
@@ -426,6 +444,7 @@ def _public_evidence(row):
         'ingested_at_ms': row.get('ingested_at_ms') if type(row.get('ingested_at_ms')) is int and 0 <= row['ingested_at_ms'] <= 2**63 - 1 else None,
         'snapshot_sha256': digest(row.get('snapshot_sha256')),
         'superseded_by': digest(row.get('superseded_by')),
+        'superseded': row.get('superseded_by') is not None,
     }
 
 
@@ -509,6 +528,8 @@ def _ensure_exists(*, campaign_id=None, candidate_id=None, config_id=None):
 def _call(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
+    except FunnelNotReady as exc:
+        raise HTTPException(409, 'Cribado pending') from exc
     except (CampaignNotFound, CandidateNotFound, KeyError) as exc:
         raise HTTPException(404, str(exc)) from exc
     except (CampaignError, sqlite3.IntegrityError, ValueError, RuntimeError) as exc:
@@ -601,14 +622,28 @@ def funnel_status(campaign_id: str):
             raise HTTPException(409, 'Campaign evidence integrity check failed')
         if campaign is None:
             return payload
-        for rows, field in ((payload['members'], 'cribado_artifact_sha256'),
-                            (payload['attempts'], 'artifact_sha256')):
-            for item in rows:
-                digest = item.get(field)
-                item[field] = digest if isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest) else None
-        for discard in payload['discards']:
-            if discard['reason'] not in {'terminal rejected', 'unverifiable Cribado artifact'}:
-                discard['reason'] = 'Motivo registrado no público'
+        def ident(value):
+            return value if isinstance(value, str) and value not in ('.', '..') and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', value) else None
+        def number(value):
+            return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+        def digest(value):
+            return value if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) else None
+        def project(row, fields):
+            return {key: convert(row.get(key)) for key, convert in fields.items()}
+        f = payload['funnel']
+        payload['funnel'] = project(f, {
+            'campaign_id': ident, 'policy_version': lambda v: v if v == 'funnel-v1' else None,
+            'shortlist_k': number, 'status': lambda v: v if v in ('OPEN', 'FROZEN', 'WINNER', 'NONE_PASS') else None,
+            'frozen_at_ms': number, 'winner_candidate_id': ident, 'version': number,
+        }) if f else None
+        payload['members'] = [project(row, {'campaign_id': ident, 'position': number, 'candidate_id': ident,
+            'activity_trades': number, 'cribado_gate_result_id': number, 'cribado_artifact_sha256': digest}) for row in payload['members']]
+        payload['attempts'] = [project(row, {'campaign_id': ident, 'position': number, 'candidate_id': ident,
+            'replay_gate_result_id': number, 'verdict': lambda v: v if v in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR', 'SKIPPED', 'REJECTED_DOWNSTREAM') else None,
+            'artifact_sha256': digest, 'recorded_at_ms': number}) for row in payload['attempts']]
+        payload['discards'] = [project(row, {'campaign_id': ident, 'candidate_id': ident,
+            'reason': lambda v: v if v in ('terminal rejected', 'unverifiable Cribado artifact') else 'Motivo registrado no público',
+            'discarded_at_ms': number}) for row in payload['discards']]
         return _redact_campaign(campaign_store, campaign_id, payload)
 
 

@@ -650,7 +650,7 @@ def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, 
     try:
         data = Path(path).read_bytes()
         actual_hash = hashlib.sha256(data).hexdigest()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise ReportIntegrityError(
             f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact is unreadable"
         ) from exc
@@ -838,6 +838,20 @@ class RunReport:
     inferred_parameters_approved: bool
     owner_approval_ts_ms: Optional[int]
     minted_yaml_sha256: Optional[str]
+
+
+def _approved_parameters(candidate_row: Mapping[str, Any]) -> tuple[bool, Any]:
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.errors import InvalidApprovedParametersError
+    params = candidate_row['params_json']
+    digest = candidate_row['approved_params_sha256']
+    timestamp = candidate_row['owner_approval_ts_ms']
+    if type(timestamp) is not int or timestamp < 0 or not isinstance(params, str) or digest is None:
+        return False, params
+    try:
+        return compute_params_sha256(params) == digest, params
+    except (InvalidApprovedParametersError, ValueError, TypeError, OverflowError, RecursionError):
+        return False, None
 
 
 def _guard_identity_read_only(
@@ -1227,9 +1241,31 @@ def build_candidate_status_report(
                 integrity_checked = True
             except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
                 raise ReportIntegrityError('invalid optimization evidence') from exc
-        if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id == "replay" and (row["artifact_path"] or row["artifact_sha256"]):
+        if stored_verdict != Verdict.ENGINE_ERROR.value and gate_id == "replay":
             try:
-                _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+                raw = _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+                try:
+                    payload = json.loads(raw)
+                    if not isinstance(payload, Mapping):
+                        raise ValueError('invalid replay artifact')
+                    assert_content_bound(artifact_path=row['artifact_path'], stored_hash=payload.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                    if details.get('result_class') != payload.get('result_class'):
+                        raise ValueError('replay classification differs')
+                    for key in ('execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
+                        if key in details and details[key] != payload.get(key):
+                            raise ValueError('replay evidence differs')
+                    verdict, _ = _replay_verdict(payload)
+                    minimum = details.get('min_trades_check')
+                    if isinstance(minimum, Mapping):
+                        count, threshold = payload.get('total_trades'), minimum.get('min_trades')
+                        if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
+                            raise ValueError('minimum trades differs')
+                        if verdict is Verdict.PASS and count < threshold:
+                            verdict = Verdict.FAIL
+                    if verdict.value != stored_verdict:
+                        raise ValueError('replay verdict differs')
+                except (ValueError, TypeError, UnicodeError, ContentMismatchError) as exc:
+                    raise ReportIntegrityError('replay artifact evidence disagrees') from exc
             except ReportIntegrityError as exc:
                 exc.public_gate_id = gate_id
                 raise
@@ -1408,14 +1444,7 @@ def build_run_report(
     params_json = candidate_row["params_json"]
     approved_params_sha256 = candidate_row["approved_params_sha256"]
     owner_approval_ts_ms = candidate_row["owner_approval_ts_ms"]
-    inferred_parameters_approved = False
-    if owner_approval_ts_ms is not None and isinstance(params_json, str) and approved_params_sha256 is not None:
-        from backend_nautilus.campaign.authoring import compute_params_sha256
-        from backend_nautilus.campaign.errors import InvalidApprovedParametersError
-        try:
-            inferred_parameters_approved = compute_params_sha256(params_json) == approved_params_sha256
-        except (InvalidApprovedParametersError, ValueError, TypeError, OverflowError, RecursionError):
-            params_json = None
+    inferred_parameters_approved, params_json = _approved_parameters(candidate_row)
 
     return RunReport(
         campaign_id=campaign_id,

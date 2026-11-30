@@ -220,7 +220,7 @@ class EvidenceIngestStore:
         finally:
             conn.close()
 
-    def ingest(self, kind, campaign_id, candidate_id, session_dir, now_ms, replay_dir=None, *, evidence_root, supersede=None, supersede_reason=None):
+    def ingest(self, kind, campaign_id, candidate_id, session_dir, now_ms, replay_dir=None, *, evidence_root, supersede=None, supersede_reason=None, project=None):
         if kind not in ('paper', 'testnet'):
             raise EvidenceRejected('invalid kind')
         session = _safe_path(session_dir, tree=True, session_tree=True)
@@ -340,8 +340,11 @@ class EvidenceIngestStore:
                 except (TypeError, ValueError):
                     previous_files = None
                 if existing['snapshot_sha256'] == digest and (kind != 'paper' or previous_files == replay_files):
+                    result = dict(existing)
+                    if project is not None:
+                        result = project(conn, result)
                     conn.execute('COMMIT')
-                    return dict(existing)
+                    return result
                 if kind != 'paper':
                     raise EvidenceRejected('session identity already ingested with different bytes')
                 if supersede is None and existing['snapshot_sha256'] == digest:
@@ -375,6 +378,8 @@ class EvidenceIngestStore:
             if active:
                 conn.execute('UPDATE campaign_ingested_evidence SET superseded_by=?, supersede_reason=?, superseded_at_ms=? WHERE evidence_id=?', (evidence_id, supersede_reason, now_ms, active[0]['evidence_id']))
             result = dict(conn.execute('SELECT * FROM campaign_ingested_evidence WHERE evidence_id=?', (evidence_id,)).fetchone())
+            if project is not None:
+                result = project(conn, result)
             conn.execute('COMMIT')
             return result
         except BaseException:

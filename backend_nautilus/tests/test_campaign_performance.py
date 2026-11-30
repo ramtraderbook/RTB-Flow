@@ -75,10 +75,10 @@ def test_snapshot_caps_whitelist_and_summary(setup):
     r = response(client)
     assert r.status_code == 200
     replay = r.json()['replay']
-    assert replay['equity']['status'] == 'snapshot_verified'
+    assert replay['equity']['status'] == 'digest_verified'
     points = replay['equity']['points']
     assert len(points) <= 1500 and points[0]['equity'] == 0 and points[-1]['equity'] == 2000
-    assert replay['trades']['status'] == 'snapshot_verified' and replay['trades']['total'] == 550
+    assert replay['trades']['status'] == 'digest_verified' and replay['trades']['total'] == 550
     assert len(replay['trades']['rows']) == 500
     assert replay['metrics']['total_pnl'] == sum(range(550))
     assert 'profit_factor' not in replay['metrics'] and 'win_rate' not in replay['metrics']

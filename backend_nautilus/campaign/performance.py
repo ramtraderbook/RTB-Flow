@@ -102,6 +102,8 @@ def _payload(row, candidate, gate):
 def _details(row, candidate_id):
     details = _parse_details_json(candidate_id=candidate_id, gate_id=row['gate_id'], details_json=row['details_json'])
     _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=row['gate_id'], details=details)
+    if row['gate_id'] in ('replay', 'oos') and 'companion_binding' in details and 'companion_artifacts' not in details:
+        raise ReportIntegrityError('companion binding lacks references')
     return details
 
 
@@ -135,6 +137,8 @@ def _epoch_ms(value):
         seconds = calendar.timegm((y, mo, day, h, minute, sec))
         zone = m.group(8)
         if zone and zone != 'Z':
+            if int(zone[1:3]) > 23 or int(zone[4:6]) > 59:
+                return None
             offset = int(zone[1:3]) * 60 + int(zone[4:6])
             seconds -= (1 if zone[0] == '+' else -1) * offset * 60
         return seconds * 1000 + int(((m.group(7) or '') + '000')[:3])
@@ -245,11 +249,15 @@ def _companion(row, details, name, candidate_id, payload=None):
         bound = _companion_binding(row, details, refs, candidate_id)
         if name in refs:
             _check_sealed_ref(payload or {}, name, refs[name])
-        if name not in refs or _other_snapshot_root(refs[name]):
+        if name not in refs:
+            return 'unavailable', []
+        if _other_snapshot_root(refs[name]):
+            if 'companion_sha256' in (payload or {}):
+                raise ReportIntegrityError('sealed companion outside configured root')
             return 'unavailable', []
         raw = _verified_companion(refs[name], candidate_id, 'replay', name)
         sealed = _check_sealed(payload or {}, name, raw)
-        status = 'snapshot_verified' if bound or sealed else 'digest_verified'
+        status = 'snapshot_verified' if sealed else 'digest_verified'
     else:
         source = details.get('source_results_dir')
         if not isinstance(source, str) or not source:
@@ -276,7 +284,7 @@ def _companion(row, details, name, candidate_id, payload=None):
         result = json.loads(raw)
         if not isinstance(result, list):
             raise ValueError('expected list')
-    except (ValueError, UnicodeError) as exc:
+    except (ValueError, UnicodeError, RecursionError) as exc:
         raise ReportIntegrityError('invalid companion artifact') from exc
     return status, result
 
@@ -305,7 +313,16 @@ def _check_companion_consistency(name, values, metrics):
                 total = math.fsum(amounts)
             except (OverflowError, ValueError):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
-            if not math.isfinite(total) or (_number(pnl) and not close(total, pnl)):
+            expected_pnl = total
+            reconciliation = metrics.get('reconciliation')
+            if (isinstance(reconciliation, Mapping) and reconciliation.get('ok') is True
+                    and reconciliation.get('anomalous_rows') == 0
+                    and all(_number(reconciliation.get(k)) for k in ('sum_trade_pnl', 'unscored_open_fees', 'unscored_open_funding'))
+                    and reconciliation['unscored_open_fees'] >= 0
+                    and close(reconciliation['sum_trade_pnl'], total)
+                    and not (metrics.get('equity_floor_masked') is True or metrics.get('liquidated') is True)):
+                expected_pnl = total - reconciliation['unscored_open_fees'] + reconciliation['unscored_open_funding']
+            if not math.isfinite(total) or not math.isfinite(expected_pnl) or (_number(pnl) and not close(expected_pnl, pnl)):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
             winners = [v for v in amounts if v > 0]
             losers = [v for v in amounts if v <= 0]
@@ -317,7 +334,10 @@ def _check_companion_consistency(name, values, metrics):
             if any(_number(metrics.get(k)) and not close(metrics[k], v) for k, v in derived.items()):
                 raise ReportIntegrityError('companion disagrees with replay metrics')
     else:
-        checks = [(metrics.get('initial_capital'), 0), (metrics.get('final_capital'), -1)]
+        final = metrics.get('final_capital')
+        if _number(final) and final < 0 and (metrics.get('equity_floor_masked') is True or metrics.get('liquidated') is True):
+            final = 0
+        checks = [(metrics.get('initial_capital'), 0), (final, -1)]
         if not values and metrics.get('total_trades') == 0 and metrics.get('total_pnl') == 0 and all(_number(v) for v, _ in checks) and close(checks[0][0], checks[1][0]):
             return
         if any(_number(expected) for expected, _ in checks):
@@ -338,7 +358,20 @@ def _check_companion_consistency(name, values, metrics):
                 pct = gap / peak * 100 if peak > 0 else 0.0
                 if pct > worst_pct:
                     worst_pct, worst_abs = pct, gap
+            reconciliation = metrics.get('reconciliation')
+            zero_scored_fee = (metrics.get('total_trades') == 0 and isinstance(reconciliation, Mapping)
+                               and reconciliation.get('ok') is True and reconciliation.get('anomalous_rows') == 0
+                               and _number(reconciliation.get('unscored_open_fees'))
+                               and _number(reconciliation.get('unscored_open_funding'))
+                               and _number(reconciliation.get('sum_trade_pnl'))
+                               and close(reconciliation['sum_trade_pnl'], 0)
+                               and reconciliation['unscored_open_fees'] >= 0
+                               and _number(metrics.get('total_pnl'))
+                               and close(metrics['total_pnl'], -reconciliation['unscored_open_fees'] + reconciliation['unscored_open_funding'])
+                               and worst_abs <= reconciliation['unscored_open_fees'] + 1e-4)
             for key, actual in (('max_drawdown_pct', worst_pct), ('max_drawdown_abs', worst_abs)):
+                if zero_scored_fee and metrics.get(key) == 0:
+                    continue
                 if _number(metrics.get(key)) and not close(metrics[key], actual):
                     raise ReportIntegrityError('companion disagrees with replay metrics')
 
@@ -462,6 +495,8 @@ def build_performance(store, *, campaign_id, candidate_id):
                 for name, ref in refs.items():
                     _check_sealed_ref(payload, name, ref)
                     if _other_snapshot_root(ref):
+                        if 'companion_sha256' in payload:
+                            raise ReportIntegrityError('sealed companion outside configured root')
                         continue
                     raw = _verified_companion(ref, candidate_id, gate, name)
                     _check_sealed(payload, name, raw)
@@ -469,7 +504,7 @@ def build_performance(store, *, campaign_id, candidate_id):
                         values = json.loads(raw)
                         if not isinstance(values, list):
                             raise ValueError('expected list')
-                    except (ValueError, UnicodeError) as exc:
+                    except (ValueError, UnicodeError, RecursionError) as exc:
                         raise ReportIntegrityError('invalid companion artifact') from exc
                     _check_companion_consistency(name, values, payload)
             revealed, consumed = store.get_oos_status(campaign_id)

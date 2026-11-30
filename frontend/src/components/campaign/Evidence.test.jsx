@@ -23,6 +23,14 @@ function run() {
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 describe('post-paper evidence', () => {
+  it('does not offer superseded evidence when its replacement digest is invalid', async () => {
+    records.push({evidence_id:'unsafe-id',kind:'paper',session_id:'superseded-session',ingested_at_ms:1,snapshot_sha256:null,superseded_by:null,superseded:true})
+    try {
+      setup()
+      expect(await screen.findByText(/superseded-session/, {selector:'li'})).toHaveTextContent('Reemplazada')
+      expect(screen.queryByRole('option', {name:/superseded-session/})).not.toBeInTheDocument()
+    } finally { records.pop() }
+  })
   it('renders evidence with unavailable digests', async () => {
     records.push({ evidence_id: null, kind: 'paper', session_id: 'session.null', ingested_at_ms: 1700000000000, snapshot_sha256: null })
     try {

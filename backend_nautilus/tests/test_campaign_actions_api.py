@@ -314,7 +314,10 @@ def test_evidence_api_security_paths_and_read_only(tmp_path, monkeypatch):
         calls.append((args, kwargs))
         if args[3].name == 'bad':
             raise EvidenceRejected('bad evidence')
-        return {'kind': args[0]}
+        # The real store projects inside its transaction; stubs must do the same.
+        with sqlite3.connect(db) as conn:
+            conn.row_factory = sqlite3.Row
+            return kwargs['project'](conn, {'kind': args[0]})
     monkeypatch.setattr(EvidenceIngestStore, 'ingest', ingest)
     app = FastAPI()
     app.include_router(actions.router)

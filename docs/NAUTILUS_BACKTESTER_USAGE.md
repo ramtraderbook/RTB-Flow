@@ -313,8 +313,10 @@ Key report fields (`metrics.json`):
 
 - `companion_sha256` — `{"trades": <sha256>, "equity": <sha256>}` of the exact
   bytes of `trades.json` and `equity.json`, which are written before
-  `metrics.json`. Additive metadata (no PnL/fill/ordering effect); Campaign
-  reports use it to prove which replay produced each companion.
+  `metrics.json`. The producer hashes its serialized bytes and atomically writes
+  each companion, refusing to seal if the final bytes have changed. Additive
+  metadata (no PnL/fill/ordering effect); Campaign reports label producer-sealed
+  snapshots `snapshot_verified` and historical unsealed snapshots `digest_verified`.
 - `funding_modeled` — `True` only when the flag is on, the lane is native,
   AND a funding table actually loaded with no validation error observed.
 - `funding_windows_charged` / `funding_windows_missing` /

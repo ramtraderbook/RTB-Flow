@@ -73,6 +73,14 @@ def test_present_unparseable_timestamp_fails_window_check(value):
     assert perf._within_window(value, 0, 10**13, terminal=True) is False
 
 
+@pytest.mark.parametrize('value', ['2026-01-02T12:00:00+00:99', '2026-01-02T12:00:00+24:99', '2026-01-02T12:00:00-24:00'])
+def test_invalid_timezone_offset_is_refused_by_performance_api(setup, value):
+    client, db, tmp = setup
+    trades = artifact(tmp / 'trades.json', [{'entry_time': value, 'pnl_net': 0}])
+    gate(db, 'replay', metrics(tmp, total_trades=1, total_pnl=0), {'companion_artifacts': {'trades': trades}})
+    assert response(client).status_code == 409
+
+
 def test_absent_timestamp_is_still_accepted():
     from backend_nautilus.campaign import performance as perf
     assert perf._within_window(None, 0, 10**13, terminal=True) is True
