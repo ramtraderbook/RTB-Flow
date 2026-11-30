@@ -19,6 +19,51 @@ def test_legacy_pass_rejects_contradictory_replay_metrics(setup, override):
     assert hashlib.sha256(open(db, 'rb').read()).digest() == before
 
 
+def test_historical_replay_fail_is_not_reclassified_by_current_gate(setup):
+    # Stored FAIL from an earlier gate policy: the current classifier reads this
+    # checkout's fidelity status and would say INCONCLUSIVE. A non-PASS verdict
+    # never grants anything, so the report keeps it instead of refusing.
+    client, db, tmp = setup
+    gate(db, 'replay', metrics(tmp, result_class='EXPERIMENTAL', gate_status='untested'),
+         {'result_class': 'EXPERIMENTAL'})
+    with sqlite3.connect(db) as conn:
+        # Production shape: legacy details without the cause-aware `reason`.
+        conn.execute("UPDATE campaign_gate_results SET verdict='FAIL', details_json=json_remove(details_json, '$.reason') WHERE gate_id='replay'")
+    response = client.get('/api/campaigns/camp1/candidates/cand1/report')
+    assert response.status_code == 200
+    replay = [g for g in response.json()['stages'] if g['gate_id'] == 'replay'][0]
+    assert replay['verdict'] == 'FAIL'
+
+
+def test_reasoned_historical_replay_fail_is_not_reclassified(setup):
+    client, db, tmp = setup
+    gate(db, 'replay', metrics(tmp, result_class='EXPERIMENTAL', gate_status='untested'),
+         {'result_class': 'EXPERIMENTAL', 'gate_status': 'untested', 'reason': 'old failure'})
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE campaign_gate_results SET verdict='FAIL' WHERE gate_id='replay'")
+    response = client.get('/api/campaigns/camp1/candidates/cand1/report')
+    assert response.status_code == 200, response.text
+    assert next(g for g in response.json()['stages'] if g['gate_id'] == 'replay')['verdict'] == 'FAIL'
+
+
+def test_production_shaped_historical_replay_fail(setup):
+    client, db, tmp = setup
+    ref = metrics(tmp, result_class='EXPERIMENTAL', gate_status='untested',
+                  validation_status='VALIDATED', is_promotable=True, total_trades=38)
+    details = {'result_class': 'EXPERIMENTAL', 'execution_mode': 'nautilus_trade_fill',
+               'total_trades': 38, 'min_trades_check': {'min_trades': 10, 'total_trades': 38, 'below_min': False},
+               'source_results_dir': str(tmp), 'search_cost': {}, 'funnel_decisive': {}}
+    gate(db, 'replay', ref, details)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE campaign_gate_results SET verdict='FAIL' WHERE gate_id='replay'")
+    before = hashlib.sha256(open(db, 'rb').read()).digest()
+    response = client.get('/api/campaigns/camp1/candidates/cand1/report')
+    assert response.status_code == 200, response.text
+    replay = next(g for g in response.json()['stages'] if g['gate_id'] == 'replay')
+    assert replay['verdict'] == 'FAIL'
+    assert hashlib.sha256(open(db, 'rb').read()).digest() == before
+
+
 @pytest.mark.parametrize('case', ['identity', 'class', 'missing'])
 def test_report_rejects_unbound_replay(setup, case):
     client, db, tmp = setup

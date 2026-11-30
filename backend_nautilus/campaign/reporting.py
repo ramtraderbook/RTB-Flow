@@ -1262,7 +1262,10 @@ def build_candidate_status_report(
                             raise ValueError('minimum trades differs')
                         if verdict is Verdict.PASS and count < threshold:
                             verdict = Verdict.FAIL
-                    if verdict.value != stored_verdict:
+                    # Only a PASS grants anything. The classifier reads this checkout's
+                    # fidelity status, so historical non-PASS verdicts recorded under an
+                    # earlier policy stay as stored; an unsupported PASS is refused.
+                    if stored_verdict == Verdict.PASS.value and verdict is not Verdict.PASS:
                         raise ValueError('replay verdict differs')
                 except (ValueError, TypeError, UnicodeError, ContentMismatchError) as exc:
                     raise ReportIntegrityError('replay artifact evidence disagrees') from exc
@@ -1280,7 +1283,9 @@ def build_candidate_status_report(
             if not isinstance(reason, str) or not reason.strip():
                 raise ReportIntegrityError("paper inconclusive reason is malformed")
             # A reason alone cannot independently re-derive the verdict.
-        elif stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization":
+        elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization"
+              and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value)):
+            # Historical non-PASS replay decisions are not reclassified by today's gate.
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
             if recomputed is not None:
                 integrity_checked = True
