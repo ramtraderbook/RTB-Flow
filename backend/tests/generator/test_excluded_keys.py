@@ -48,6 +48,19 @@ def test_optional_and_exit_conditions_are_checked_too():
     assert len(errors) == 2
 
 
+@pytest.mark.parametrize("where", ["top", "exit_config"])
+@pytest.mark.parametrize("name", ["stop_loss", "take_profit", "take_profit_2"])
+def test_structure_anchored_stops_and_targets_are_checked(where, name):
+    level = {"type": "structure", "indicator": "value_area_state_4h"}
+    s = _strategy(_cond("rsi", "15m", "technical"))
+    if where == "top":
+        s[name] = level
+    else:
+        s["exit_config"] = {name: level}
+    errors = validate_excluded_keys(s, ["value_area_state_*"])
+    assert len(errors) == 1 and name in errors[0]
+
+
 def test_dot_notation_uses_the_base_key():
     s = _strategy(_cond("oi_divergence.signal"))
     assert validate_excluded_keys(s, ["oi_divergence"])

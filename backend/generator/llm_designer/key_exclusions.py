@@ -29,6 +29,14 @@ def _conditions(strategy: dict):
         for cond in optional.get("conditions") or []:
             if isinstance(cond, dict):
                 yield "optional_conditions", cond
+    # Structure-anchored stops/targets reference a raw key (no timeframe),
+    # top-level or under exit_config, mirroring the strategy loader.
+    exit_config = strategy.get("exit_config") or {}
+    for name in ("stop_loss", "take_profit", "take_profit_2"):
+        for label, holder in ((name, strategy), (f"exit_config.{name}", exit_config)):
+            level = holder.get(name) if isinstance(holder, dict) else None
+            if isinstance(level, dict) and level.get("indicator"):
+                yield label, {"indicator": level["indicator"]}
 
 
 def is_excluded(key: str, patterns) -> bool:
