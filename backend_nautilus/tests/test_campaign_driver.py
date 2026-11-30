@@ -1308,6 +1308,8 @@ class TestOosNeverReSpentOnRestart:
 class TestAntiCacheGuardForReplay:
     def test_spawn_backtest_never_includes_cache_flag_for_replay(self, tmp_path):
         db_path, store = _make_store(tmp_path)
+        # Spawns read the persisted brief's economics; a campaign row is required.
+        _seed_campaign(db_path, "camp1")
         jobs = _FakeJobManager([lambda: (str(tmp_path / "replay_out"), "done", None)])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         _run(
@@ -1320,6 +1322,7 @@ class TestAntiCacheGuardForReplay:
 
     def test_spawn_backtest_includes_cache_flag_only_for_cribado(self, tmp_path):
         db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
         jobs = _FakeJobManager([lambda: (str(tmp_path / "cribado_out"), "done", None)])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         _run(

@@ -151,6 +151,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import uuid
 from dataclasses import asdict, dataclass, replace
@@ -238,6 +239,91 @@ class StageRunBusy(RuntimeError):
         self.run = run or {}
 
 _BACKTEST_CLI = PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
+
+# `run_wfo_nautilus.py` exposes no maker-fee flag; its fold replays use the
+# `run_backtest_nautilus.py` default (pinned by a contract test).
+_WFO_FOLD_MAKER_FEES_PCT = 0.02
+_CANONICAL_REPLAY_MODE = "nautilus_trade_fill"
+
+
+class _BriefExecutionError(ValueError):
+    """The brief declares execution economics that cannot be honored."""
+
+
+def _finite_number(value, field: str, *, positive: bool) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise _BriefExecutionError(f"{field}={value!r} must be a finite number")
+    if (value <= 0) if positive else (value < 0):
+        bound = "> 0" if positive else ">= 0"
+        raise _BriefExecutionError(f"{field}={value!r} must be {bound}")
+    return float(value)
+
+
+def brief_execution_argv(brief, *, stage: str) -> list[str]:
+    """Translate the brief's declared economics into CLI flags for `stage`.
+
+    Only declared fields are forwarded; an absent field keeps the CLI
+    default. Accepts `reference_capital` and the legacy `execution.capital`
+    (both declared must agree), `leverage`, `fees_pct`, `maker_fees_pct`,
+    `slippage_pct` and `execution_mode`/`mode` (must be the canonical Replay
+    mode; Cribado always screens in compat). Raises `_BriefExecutionError`
+    on anything invalid or unforwardable, before any process is spawned.
+    """
+    if not isinstance(brief, dict):
+        raise _BriefExecutionError("brief root must be an object")
+    if "execution" in brief and brief["execution"] is None:
+        raise _BriefExecutionError("execution is declared as null")
+    execution = brief.get("execution", {})
+    if not isinstance(execution, dict):
+        raise _BriefExecutionError("brief execution must be a mapping")
+    argv: list[str] = []
+    # A declared key with an explicit null is invalid, never "use the default".
+    for label, mapping, key in (("reference_capital", brief, "reference_capital"),
+                                *((f"execution.{k}", execution, k) for k in (
+                                    "capital", "leverage", "fees_pct", "maker_fees_pct",
+                                    "slippage_pct", "execution_mode", "mode"))):
+        if key in mapping and mapping[key] is None:
+            raise _BriefExecutionError(f"{label} is declared as null")
+    capitals = {}
+    for label, mapping, key in (("reference_capital", brief, "reference_capital"),
+                                ("execution.capital", execution, "capital")):
+        if key in mapping:
+            capitals[label] = _finite_number(mapping[key], label, positive=True)
+    if len(set(capitals.values())) > 1:
+        raise _BriefExecutionError(f"conflicting capital declarations: {capitals}")
+    if capitals:
+        argv += ["--capital", repr(next(iter(capitals.values())))]
+    if "leverage" in execution:
+        leverage = execution["leverage"]
+        if isinstance(leverage, bool) or not isinstance(leverage, int) or leverage < 1:
+            raise _BriefExecutionError(f"leverage={leverage!r} must be an integer >= 1")
+        argv += ["--leverage", str(leverage)]
+    for field, flag in (("fees_pct", "--fees-pct"), ("slippage_pct", "--slippage-pct")):
+        if field in execution:
+            argv += [flag, repr(_finite_number(execution[field], field, positive=False))]
+    if "maker_fees_pct" in execution:
+        maker = _finite_number(execution["maker_fees_pct"], "maker_fees_pct", positive=False)
+        if stage == "wfo":
+            if maker != _WFO_FOLD_MAKER_FEES_PCT:
+                raise _BriefExecutionError(
+                    f"maker_fees_pct={maker!r} cannot be forwarded to WFO (no CLI flag; "
+                    f"fold replays use {_WFO_FOLD_MAKER_FEES_PCT})")
+        elif stage != _CRIBADO_GATE_ID:
+            # The Cribado cache evaluator builds its own config without a maker
+            # fee, so maker fills there use the default 0.02%. The Cribado gate
+            # does not judge PnL; pre-mint optimization uses Cribado PnL only to
+            # shortlist points, and a fresh Replay (which gets this fee) decides.
+            argv += ["--maker-fees-pct", repr(maker)]
+    modes = []
+    for key in ("execution_mode", "mode"):
+        if key in execution:
+            if not isinstance(execution[key], str):
+                raise _BriefExecutionError(f"execution.{key}={execution[key]!r} must be a string")
+            modes.append(execution[key])
+    if any(mode != _CANONICAL_REPLAY_MODE for mode in modes):
+        raise _BriefExecutionError(
+            f"execution_mode={modes} must be {_CANONICAL_REPLAY_MODE!r}")
+    return argv
 _WFO_CLI = PROJECT_ROOT / "scripts" / "run_wfo_nautilus.py"
 _ROBUSTNESS_CLI = PROJECT_ROOT / "scripts" / "run_robustness.py"
 _SENSITIVITY_WRAPPER_CLI = PROJECT_ROOT / "scripts" / "run_campaign_sensitivity.py"
@@ -1611,6 +1697,17 @@ class CampaignDriver:
             output = _subprocess_job.PROJECT_ROOT / output
         return str(output)
 
+    def _brief_execution_argv(self, *, stage: str) -> list[str]:
+        """Read the persisted brief and translate its declared economics."""
+        campaign_row = self._store.get_campaign_full(self._campaign_id)
+        if campaign_row is None:
+            raise _BriefExecutionError(f"campaign_id={self._campaign_id!r}: campaign row missing")
+        try:
+            brief = json.loads(campaign_row["brief_json"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise _BriefExecutionError(f"brief_json is not valid JSON ({exc})") from exc
+        return brief_execution_argv(brief, stage=stage)
+
     async def _spawn_backtest(
         self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float
     ):
@@ -1665,6 +1762,10 @@ class CampaignDriver:
             "--from", date_from,
             "--to", date_to,
         ]
+        try:
+            cmd_args += self._brief_execution_argv(stage=gate_id)
+        except _BriefExecutionError as exc:
+            return None, f"brief execution cannot be honored for {gate_id}: {exc}"
         if gate_id == _CRIBADO_GATE_ID:
             # `--use-nautilus-cache` EXIGE `--execution-mode compat_fixed_slippage`:
             # el screening por cache no soporta `nautilus_trade_fill` (el default
@@ -1736,6 +1837,10 @@ class CampaignDriver:
             "--from", date_from,
             "--to", date_to,
         ]
+        try:
+            cmd_args += self._brief_execution_argv(stage="wfo")
+        except _BriefExecutionError as exc:
+            return None, f"brief execution cannot be honored for wfo: {exc}"
         if seconds_per_day is not None:
             cmd_args += ["--seconds-per-day", repr(float(seconds_per_day))]
         if fixed_overhead_s is not None:
