@@ -334,9 +334,20 @@ class LLMRunConfig:
     def excludes(self) -> list[str]:
         return list(self.indicator_filters.get("exclude", []))
 
+    @staticmethod
+    def validate_excludes(indicator_filters: dict) -> list[str]:
+        """`indicator_filters.exclude` must be a list of non-empty key patterns."""
+        if "exclude" not in (indicator_filters or {}):
+            return []
+        value = indicator_filters["exclude"]
+        if not isinstance(value, list) or not all(isinstance(p, str) and p.strip() for p in value):
+            return ["indicator_filters.exclude debe ser una lista de patrones de claves no vacíos"]
+        return []
+
     def validate(self) -> list[str]:
         """Valida la configuración para persistencia segura."""
         errors: list[str] = []
+        errors.extend(self.validate_excludes(self.indicator_filters))
         if not self.run_id:
             errors.append("run_id vacío")
         if self.run_type != "llm":
