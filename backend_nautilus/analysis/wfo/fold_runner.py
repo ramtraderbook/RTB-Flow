@@ -15,6 +15,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date
 
 from backend_nautilus.analysis.contracts import RobustnessInputError
@@ -25,6 +27,13 @@ from backend_nautilus.analysis.wfo.contracts import (
     SegmentMetrics,
     WfoError,
 )
+
+_admission_context = threading.local()
+
+
+class _AdmissionStopped(Exception):
+    pass
+
 
 _REPLAY_SCRIPT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
@@ -183,14 +192,36 @@ def run_segment(
     timeout_s = fixed_overhead_s + seg_days * seconds_per_day * timeout_safety
 
     try:
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            encoding="utf-8",
-            errors="replace",
-        )
+        admission = getattr(_admission_context, 'value', None)
+        if admission is None:
+            result = subprocess.run(
+                argv, capture_output=True, text=True, timeout=timeout_s,
+                encoding="utf-8", errors="replace",
+            )
+        else:
+            lock, stop = admission
+            with lock:
+                if stop.is_set():
+                    raise _AdmissionStopped()
+                try:
+                    process = subprocess.Popen(
+                        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, encoding="utf-8", errors="replace",
+                    )
+                except BaseException:
+                    stop.set()
+                    raise
+            with process:
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+                except BaseException:
+                    process.kill()
+                    raise
+                result = subprocess.CompletedProcess(argv, process.poll(), stdout, stderr)
     except subprocess.TimeoutExpired as exc:
         raise WfoError(
             f"fold {fold_id} {segment_label}: replay timed out after {timeout_s:.0f}s "
@@ -362,6 +393,116 @@ def run_segment(
     )
 
 
+def _fold_result(spec: FoldSpec, is_metrics: SegmentMetrics, oos_metrics: SegmentMetrics) -> FoldResult:
+    """`decay_pct` stays 0.0 here: `report.py::build_report` computes the real value."""
+    return FoldResult(
+        fold_id=spec.fold_id,
+        is_metrics=is_metrics,
+        oos_metrics=oos_metrics,
+        decay_pct=0.0,
+        is_window=[spec.is_from, spec.is_to],
+        oos_window=[spec.oos_from, spec.oos_to],
+        gap_days=int(spec.gap_days),
+    )
+
+
+def run_folds(
+    specs: list[FoldSpec],
+    *,
+    workers: int,
+    out_root: str,
+    seconds_per_day: float = 161.0,
+    timeout_safety: float = 3.0,
+    fixed_overhead_s: float = 600.0,
+    python_exe: str = sys.executable,
+    **replay_kwargs,
+) -> list[FoldResult]:
+    """Run every fold segment, at most `workers` at a time; return folds in order.
+
+    Each segment is an isolated replay subprocess with its own output
+    directory, so concurrency cannot change a result. With ``workers == 1``
+    this is exactly the sequential `run_fold` loop. With more workers, the
+    first error in (fold, IS then OOS) order is raised once the segments
+    already running have finished; segments not yet started are skipped.
+    """
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
+    timing = dict(
+        seconds_per_day=seconds_per_day,
+        timeout_safety=timeout_safety,
+        fixed_overhead_s=fixed_overhead_s,
+        python_exe=python_exe,
+    )
+    if workers == 1:
+        return [run_fold(spec, out_root=out_root, **timing, **replay_kwargs) for spec in specs]
+
+    if any(key.upper().startswith("RTB_FRESH_") for key in os.environ):
+        raise WfoError("parallel WFO refuses inherited RTB_FRESH_ environment")
+    from scripts.run_replays_parallel import available_memory_gib
+
+    _, available = available_memory_gib()
+    required = 3.0 * min(workers, 2 * len(specs)) + 2.0
+    if available is None or not (available >= required):
+        raise WfoError(f"parallel WFO: insufficient or unknown available memory (need {required:.1f} GiB)")
+
+    stop = threading.Event()
+    admission_lock = threading.Lock()
+
+    def stop_admission():
+        with admission_lock:
+            stop.set()
+
+    def run_one(spec: FoldSpec, label: str) -> SegmentMetrics | None:
+        if stop.is_set():
+            return None
+        _admission_context.value = (admission_lock, stop)
+        try:
+            return run_segment(
+                seg_from=getattr(spec, f"{label}_from"),
+                seg_to=getattr(spec, f"{label}_to"),
+                output_dir=os.path.join(out_root, f"fold_{spec.fold_id}_{label}"),
+                out_root=out_root,
+                fold_id=spec.fold_id,
+                segment_label=label,
+                **timing,
+                **replay_kwargs,
+            )
+        except _AdmissionStopped:
+            return None
+        except BaseException:
+            stop_admission()
+            raise
+        finally:
+            del _admission_context.value
+
+    segments = [(spec, label) for spec in specs for label in ("is", "oos")]
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = []
+    pending = set()
+    try:
+        while pending or (len(futures) < len(segments) and not stop.is_set()):
+            while len(pending) < workers and len(futures) < len(segments) and not stop.is_set():
+                spec, label = segments[len(futures)]
+                future = pool.submit(run_one, spec, label)
+                futures.append(future)
+                pending.add(future)
+            if pending:
+                _, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+    except BaseException:
+        stop_admission()
+        for future in futures:
+            future.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    for future in futures:
+        error = future.exception()
+        if error is not None:
+            raise error
+    metrics = [future.result() for future in futures]
+    return [_fold_result(spec, metrics[2 * i], metrics[2 * i + 1]) for i, spec in enumerate(specs)]
+
+
 def run_fold(
     spec: FoldSpec,
     *,
@@ -429,12 +570,4 @@ def run_fold(
         segment_label="oos",
     )
 
-    return FoldResult(
-        fold_id=spec.fold_id,
-        is_metrics=is_metrics,
-        oos_metrics=oos_metrics,
-        decay_pct=0.0,
-        is_window=[spec.is_from, spec.is_to],
-        oos_window=[spec.oos_from, spec.oos_to],
-        gap_days=int(spec.gap_days),
-    )
+    return _fold_result(spec, is_metrics, oos_metrics)

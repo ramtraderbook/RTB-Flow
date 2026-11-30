@@ -1585,6 +1585,19 @@ Purge/embargo rolling walk-forward over fresh Replay Nautilus segments
   the best-found params once on the untouched OOS window, and computes a real
   Deflated Sharpe from the honest completed-trial count.
 
+### WFO concurrency
+
+`--workers N` (integer >= 1, default 1) runs up to N independent fixed-param
+segments concurrently; fold order and run identity remain unchanged. The dry-run
+plan retains the sequential wall-time estimate and shows the concurrency limit.
+`--optimize` cannot be combined with `--workers` greater than 1.
+Before parallel work, WFO refuses an inherited `RTB_FRESH_*` environment and
+requires known available physical RAM of at least 3 GiB per concurrent segment
+plus a 2 GiB reserve. This is an estimate, not a guarantee against later memory
+pressure. On interruption or failure no further segments are admitted; already
+running segments drain under their existing replay timeouts, not a hard kill.
+The sequential path is unchanged.
+
 ### `--optimize` CLI flags
 
 | Flag | Default | Meaning |
