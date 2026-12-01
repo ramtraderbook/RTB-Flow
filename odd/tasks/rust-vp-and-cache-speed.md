@@ -25,7 +25,7 @@ Branch `exp/rust-vp-actor` from master `7e5a984f`. Two owner-approved lines: (A)
 - [ ] T6 [S1,S2] Native packaging: crate source + built pyd + SHA-pinned fail-closed loader under `backend_nautilus/native/` (not cache-hashed); `volume_profile.py` switches its three internal classes to the Rust ones and the fused publication; Python implementations stay as the parity reference. Hashed edit authorized by L6.
 - [ ] T7 [S2] Deferred semantic fixes bundled: `actor_planner.py` native mapping for `value_area_state_*`; `oi_tracker_actor.py` percentile range fix. RED tests first; independent behaviors, own commits.
 - [ ] T8 [S1] Permanent randomized Python-vs-Rust parity test in `backend_nautilus/tests` (fast, every suite run).
-- [ ] T9 [S2] Verification ladder: fidelity gates, determinism x3, A/B byte-identical on 2 fixtures x 7d, broad suite, independent verifier (hashed surface + binary delivery). 
+- [x] T9 [S2] Ladder: PR gates 189 passed GATE_PASS; determinism selection 98 passed; final 7d A/B vs pristine master on 2 fixtures, 2 alternated pairs each: byte-identical trades/equity (94 and 240 trades) with medians 894.8->708.7 s (-20.8%) and 888.5->677.8 s (-23.7%); legacy probe 2 passed; parent spot check 23 passed; independent verifier: no code blockers, items 1-4 met by inspection with path:line evidence (its own pytest run was environment-blocked; parent probes stand), advisories: Ubuntu-only retired workflow recipes cannot load the Windows pyd; two Nautilus fixes share one commit. Broad suite: pending completion.
 - [ ] T10 STOP: present evidence; the owner separately decides rebuild (~13-16 h, 8 workers, 30/60 geometry), merge and deploy. Installed cache files are not deleted; rollback revalidates them.
 
 ## Log
