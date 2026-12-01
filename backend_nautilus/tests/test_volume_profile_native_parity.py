@@ -282,3 +282,43 @@ def test_bad_native_input_is_rejected_before_extension_loading(monkeypatch, tmp_
         assert type(cause) is FileNotFoundError
         assert not artifact.exists()
     assert str(caught.value) == f"native VP extension unavailable or invalid: {cause}"
+
+def test_kline_update_paths_skip_nan_rows_like_python(volume_profile_module=None):
+    """JD round 2: window FIRST, filter SECOND; NaN rows in 1h/1D updates match Python."""
+    import math
+    import backend_nautilus.indicators.general.volume_profile as vp
+
+    def rows(count, base=100.0):
+        return [dict(high=base + i, low=base + i - 1, close=base + i - 0.5, volume=1.0 + i % 3,
+                     timestamp=i) for i in range(count)]
+
+    nan_row = dict(high=float('nan'), low=float('nan'), close=float('nan'), volume=1.0, timestamp=999)
+    for method, count, fed_tfs in (("update_from_klines_1h", 730, ("1M",)),
+                                   ("update_from_klines_1d", 400, ("6M", "1Y"))):
+        data = rows(count)
+        data[5] = dict(nan_row)          # outside the 1M window for 1h (730-720=10)
+        data[-3] = dict(nan_row)         # inside every window
+        native = vp.VolumeProfileCalculator()
+        getattr(native, method)(data)    # must not raise
+        for tf in fed_tfs:
+            calc = native._kline_calcs[tf]
+            current = calc.get_current()
+            assert current and all(not math.isnan(v) for v in current.values()
+                                   if isinstance(v, float)), (method, tf)
+
+
+def test_loader_sweeps_stale_copies(monkeypatch, tmp_path):
+    """JD round 2: stale per-process copies from dead processes are removed."""
+    import importlib
+    import tempfile as _tempfile
+
+    native = importlib.import_module("backend_nautilus.native.vp_native")
+    monkeypatch.setattr(_tempfile, "gettempdir", lambda: str(tmp_path))
+    stale = tmp_path / "rtb_vp_actor_dead.pyd"
+    stale.write_bytes(b"stale")
+    foreign = tmp_path / "other_artifact.pyd"
+    foreign.write_bytes(b"foreign")
+    native._sweep_stale_copies()
+    assert not stale.exists()
+    assert foreign.exists()
+

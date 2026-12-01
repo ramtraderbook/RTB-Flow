@@ -303,7 +303,10 @@ def run_segment(
     if result_class != "VALIDATED":
         raise WfoError(
             f"fold {fold_id} {segment_label}: result_class={result_class!r} "
-            "— only validated replay results may feed a WFO verdict"
+            "— only validated replay results may feed a WFO verdict. Common causes: "
+            "a missing/stale (>7 days) or environment-mismatched fidelity-gates "
+            "summary (regenerate with scripts/run_fidelity_gates.py --gate-scope pr) "
+            "or a non-promotable actor plan (depth SCREENING-tier indicators)"
         )
     days_missing = m.get("days_missing", [])
     if days_missing != []:

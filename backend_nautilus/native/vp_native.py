@@ -19,10 +19,25 @@ def _remove_copy(path):
         pass
 
 
+def _sweep_stale_copies():
+    """Bound temp growth (JD-B-R1-002): unlink copies left by dead processes.
+
+    Copies still loaded by living processes stay locked on Windows and are
+    skipped silently; the distinctive prefix guarantees the sweep can never
+    match a foreign file.
+    """
+    for stale in Path(tempfile.gettempdir()).glob('rtb_vp_actor_*.pyd'):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
 def load_native():
     """Verify the complete artifact before loading; never fall back to Python."""
     copy_path = None
     try:
+        _sweep_stale_copies()
         data = PYD_PATH.read_bytes()
         fd, name = tempfile.mkstemp(prefix='rtb_vp_actor_', suffix='.pyd')
         copy_path = Path(name)
