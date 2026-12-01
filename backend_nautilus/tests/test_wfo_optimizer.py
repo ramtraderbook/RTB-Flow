@@ -142,6 +142,8 @@ def _write_synthetic_for_argv(
         "date_to": date_to,
         "execution_mode": execution_mode,
         "validation_status": validation_status,
+        "result_class": ("VALIDATED" if validation_status == "VALIDATED" else "EXPERIMENTAL"),
+        "days_missing": [],
         "total_pnl_pct": total_pnl_pct,
         "total_pnl": total_pnl,
         "total_trades": total_trades,

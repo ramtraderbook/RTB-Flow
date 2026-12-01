@@ -37,6 +37,8 @@ def _write_synthetic_outputs_matching_argv(argv, **overrides):
         "date_to": date_to,
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "VALIDATED",
+        "result_class": "VALIDATED",
+        "days_missing": [],
         "total_pnl_pct": 1.0,
         "total_pnl": total_pnl,
         "total_trades": 3,

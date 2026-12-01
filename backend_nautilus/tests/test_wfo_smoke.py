@@ -48,6 +48,8 @@ def _write_synthetic_outputs(output_dir: str, total_pnl_pct: float, *, strategy=
         "date_to": date_to,
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "VALIDATED",
+        "result_class": "VALIDATED",
+        "days_missing": [],
         "total_pnl_pct": total_pnl_pct,
         "total_pnl": total_pnl,
         "total_trades": 4,
