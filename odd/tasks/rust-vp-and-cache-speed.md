@@ -37,4 +37,14 @@ Branch `exp/rust-vp-actor` from master `7e5a984f`. Two owner-approved lines: (A)
 - L4 (prior Rust campaign): only VP kernels were ported; phase B was bit-exact over 709M registry writes (needed CPython>=3.12 Neumaier `sum()` replication); fused C gave −28%/−33% on two windows; failures came from non-native inputs (numpy.float32, NaN) — closed by a typed fail-closed contract. NO_GO was insufficient gain vs cache invalidation, not fidelity.
 - L5 (owner): "Adoptarlo igual, con plan de integración (Recomendado)" — adoption approved subject to the integration plan.
 - L6 (owner, authorization): "Apruebo implementar, pero el rebuild lo decido yo después" — authorizes editing exactly `backend_nautilus/indicators/general/volume_profile.py`, `backend_nautilus/backtest/actor_planner.py`, `backend_nautilus/indicators/general/oi_tracker_actor.py` on this isolated branch, acknowledging the 300 installed cache days stop being reusable on deploy (recoverable by rollback; files not deleted). Rebuild, merge and deploy are a SEPARATE owner decision after evidence (T10).
+- L7 (owner, 2026-12-01): "dime que otra parte del motor de backtesting, indicadores o motor de cacheo podemos migrar a rust... la migración es valida solo cuando nos ayuda a disminuir el tiempo de backtesting y cacheo sin perder fidelidad ni determinismo... tenemos que migrar todo lo que me recomiende para luego realizar un solo cacheo." Phase 2 adoption wave authorized: BarStats, OHLCV, VWAP, Delta+CVD calculators, each gated by byte-identical real A/B; single rebuild at the end covers everything; Lab stays on 7e5a984f meanwhile. Judgment Day launched over the merged session range 74e1365c..e3f2b9f3 (judges A/B running).
+
+## Tasks (phase 2 wave)
+
+- [ ] T11 BarStats calculator to Rust (hashed: indicators/general/bar_stats.py + bar_stats_actor.py bindings), differential oracle, real A/B byte-identical and not slower.
+- [ ] T12 OHLCV calculator to Rust, same gates.
+- [ ] T13 VWAP to Rust, same gates.
+- [ ] T14 Delta + CVD to Rust, same gates.
+- [ ] T15 Revisit the VP per-tick batched crossing with a REAL A/B (synthetic said slower; decide on replay evidence).
+- [ ] T16 Final combined A/B + suite + Judgment Day for the wave; then STOP: single owner-ordered rebuild covering everything.
 
