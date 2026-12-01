@@ -22,3 +22,4 @@ Isolated Rust experiments for the two most expensive remaining Nautilus actors, 
 - L1 (owner, verbatim): "si vamos!! y luego peefil de loa demas paea confirmae na migración"
 - L2 (owner choice): "Sí, Footprint primero; Sweep después"
 - L3 Real-day ranking (2026-08-01, 399,219 ticks): Footprint 16.3%, Sweep 12.3%, Volume Profile glue 11.9%, PriceLevels 7.1%, Aggressive 6.2%, VWAP multiperiod 5.4%, OHLCV 5.2%, Imbalance 4.7%, BarStats (native) 4.6%. Engram #15633.
+- L4 (standing clarification, as in rust-vp-and-cache-speed.md L8): the CLAUDE.md rule "Nunca hacer build después de cambios" refers to the operational FRONTEND bundle (npm build) of the operational checkout. It does not apply to compiling the experimental Rust crate in this isolated worktree: `cargo build/test --offline --locked` under `experiments/footprint_rust/` (and later `experiments/sweep_rust/`) is authorized and REQUIRED by T1/T3. Do not stop for that rule.
