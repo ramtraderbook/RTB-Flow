@@ -447,9 +447,13 @@ class OITrackerActor(Actor):
         # Stats 24h
         oi_high_24h = max(day_vals) if day_vals else new_oi
         oi_low_24h = min(day_vals) if day_vals else new_oi
-        oi_range_24h = oi_high_24h - oi_low_24h
+        # The current observation belongs to the percentile range even between
+        # 30-minute history samples; retain sampled high/low publication semantics.
+        day_min = min(oi_low_24h, new_oi)
+        day_max = max(oi_high_24h, new_oi)
+        oi_range_24h = day_max - day_min
         oi_percentile_24h = (
-            round((new_oi - oi_low_24h) / oi_range_24h * 100, 1)
+            round((new_oi - day_min) / oi_range_24h * 100, 1)
             if oi_range_24h > 0 else 50.0
         )
 
@@ -457,8 +461,8 @@ class OITrackerActor(Actor):
         week_vals = list(self._oi_tracker._history_week)
         oi_percentile_week: float | None = None
         if len(week_vals) >= 10:
-            week_min = min(week_vals)
-            week_max = max(week_vals)
+            week_min = min(min(week_vals), new_oi)
+            week_max = max(max(week_vals), new_oi)
             week_range = week_max - week_min
             if week_range > 0:
                 oi_percentile_week = round((new_oi - week_min) / week_range * 100, 1)
