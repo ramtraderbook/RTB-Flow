@@ -131,3 +131,32 @@ def test_loader_missing_and_wrong_hash(monkeypatch, tmp_path):
     monkeypatch.setattr(native, 'PYD_PATH', bad)
     with pytest.raises(RuntimeError, match='native VP'):
         native.load_native()
+
+@pytest.mark.parametrize("present", [False, True])
+def test_bad_native_input_is_rejected_before_extension_loading(monkeypatch, tmp_path, present):
+    """An unverified artifact must never reach the extension loader (JD advisory probe)."""
+    import importlib
+
+    native = importlib.import_module("backend_nautilus.native.vp_native")
+    artifact = tmp_path / "rtb_vp_actor.pyd"
+    data = b"wrong bytes"
+    if present:
+        artifact.write_bytes(data)
+    monkeypatch.setattr(native, "PYD_PATH", artifact)
+
+    def unexpected_loader(*args):
+        pytest.fail("unverified artifact reached the extension loader")
+
+    monkeypatch.setattr(native, "ExtensionFileLoader", unexpected_loader)
+    with pytest.raises(RuntimeError) as caught:
+        native.load_native()
+
+    cause = caught.value.__cause__
+    if present:
+        assert type(cause) is ValueError
+        assert str(cause) == f"SHA-256 mismatch for {artifact}"
+        assert artifact.read_bytes() == data
+    else:
+        assert type(cause) is FileNotFoundError
+        assert not artifact.exists()
+    assert str(caught.value) == f"native VP extension unavailable or invalid: {cause}"
