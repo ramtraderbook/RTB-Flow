@@ -1,0 +1,1 @@
+{"kind": "synthetic_actor_stream_not_market_timing", "python": {"oi": {"covered": 279, "missing": 90}, "sha256": "6701d0769a32d8d689bd98b7f7b7937307ddd6623dd0697408e272826d3121af", "ticks": 12000, "writes": 552000}, "python_checkpoint_match": true, "seed": 316279}
