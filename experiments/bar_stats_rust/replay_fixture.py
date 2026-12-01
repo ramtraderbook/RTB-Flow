@@ -23,8 +23,18 @@ STRATEGY = 'barstats_diagnostic'
 CONDITIONS = ('bar_stats_5m_current.delta', 'bar_stats_5m_last.total_volume')
 
 
-def run(lane: str, output: Path, observe: bool) -> None:
+def run(lane: str, output: Path, observe: bool, *, market_day: str | None = None) -> None:
     run_dir = output.resolve()
+    pilot = ROOT / 'results/bar_stats/market-pilot-v1'
+    if market_day is None:
+        day, data_dir = DATE, INPUT
+    else:
+        run_dir.relative_to(pilot / 'replay')
+        if market_day not in {'2026-08-01', '2026-08-04'}:
+            raise ValueError(f'not an authorized Replay day: {market_day}')
+        day, data_dir = market_day, pilot / 'input'
+        if not (data_dir / 'btcusdt/aggTrades' / f'{day}.parquet').is_file():
+            raise FileNotFoundError(f'missing staged input for {day}')
     run_dir.relative_to(ROOT / 'results/bar_stats')
     if run_dir.exists():
         raise FileExistsError(run_dir)
@@ -32,7 +42,10 @@ def run(lane: str, output: Path, observe: bool) -> None:
     # The deliberate absence of a fidelity receipt prevents a diagnostic run
     # with a runtime-injected implementation from being labeled validated.
     os.environ['RTB_FIDELITY_GATES_SUMMARY'] = str(run_dir / 'no-fidelity-receipt.json')
-    os.environ['RTB_FLOW_FORCE_CI_FIXTURE_DATA'] = '1'
+    if market_day is None:
+        os.environ['RTB_FLOW_FORCE_CI_FIXTURE_DATA'] = '1'
+    else:
+        os.environ.pop('RTB_FLOW_FORCE_CI_FIXTURE_DATA', None)
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT))
     import yaml
@@ -95,7 +108,7 @@ def run(lane: str, output: Path, observe: bool) -> None:
         YAMLSignalStrategy.on_order_filled = observe_fill
 
     sys.argv = ['run_backtest_nautilus.py', '--strategy', STRATEGY,
-                '--from', DATE, '--to', DATE, '--data-dir', str(INPUT),
+                '--from', day, '--to', day, '--data-dir', str(data_dir),
                 '--strategies-dir', str(strategy_dir), '--output', str(run_dir / 'replay'),
                 '--execution-mode', 'nautilus_trade_fill', '--no-funding-settlement']
     wall_start, cpu_start = time.perf_counter(), time.process_time()

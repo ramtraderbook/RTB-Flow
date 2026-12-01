@@ -47,3 +47,7 @@ Wall time in seconds, three alternating pairs per check, shared host. The short 
 - Full-plan scratch profile (19.90 s instrumented): 50,000 calls each to OHLCV (1.601 s inclusive), VWAP (0.659 s), Delta (0.428 s), CVD (0.240 s). OHLCV is the most plausible next small probe; even completely removing its callback would only bound the saving at 8.0% of this instrumented run. These figures are not independent or production speed estimates.
 
 Decision: keep BarStats v2 as an isolated candidate. Require longer controlled A/B runs and a multiday checkpoint-resume comparison before proposing production adoption; do not combine this experiment with an installed-cache rebuild.
+
+## Owner-approved local market pilot
+
+Run `"$PYO3_PYTHON" -B "$M/market_pilot.py" pilot` only in the authorized isolated worktree. It requires the already-staged Campaign A inputs in the sibling research worktree, copies only the approved tapes and immediate kline/OI context by SHA-256, and refuses an existing output root. It runs observed and timed Replay pairs on August 1 and 4 and a serial scratch Cribado build over August 1–2. A second build in each lane exits at the first durable checkpoint, and a fresh process must report resume at August 2. Compare the saved state continuation against both uninterrupted lanes, including first-day artifact invariance. The whole run is serial; do not overlap its timing with other benchmark or suite workloads. No production changes are authorized by the pilot.
