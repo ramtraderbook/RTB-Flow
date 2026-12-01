@@ -20,9 +20,20 @@ Branch `exp/rust-vp-actor` from master `7e5a984f`. Two owner-approved lines: (A)
 - [ARCHIVED original text] T4 [S2] Measurement: alternated A/B replays (7d and 30d, quiet host) with the pre-declared >=30% threshold; report numbers to the owner. No adoption work in this program.
 - [x] T5 [S4] Done, decisive negative: same range (Aug 4-5, warmup 3) built with chunk-days 1 vs 2 gives day 1 IDENTICAL but day 2 different in 288/288 snapshots (adx/atr/bb/bar_stats/absorption/whale keys) — each chunk layout gives days a different continuous-history depth, so chunk geometry is part of output identity. Warmup overhead cannot be cut by enlarging chunks without changing cached values; any rebuild must keep the installed 30/60 geometry. Parallel workers remain safe (T1: identical payloads).
 
+## Tasks (adoption phase, owner-approved 2026-12-01)
+
+- [ ] T6 [S1,S2] Native packaging: crate source + built pyd + SHA-pinned fail-closed loader under `backend_nautilus/native/` (not cache-hashed); `volume_profile.py` switches its three internal classes to the Rust ones and the fused publication; Python implementations stay as the parity reference. Hashed edit authorized by L6.
+- [ ] T7 [S2] Deferred semantic fixes bundled: `actor_planner.py` native mapping for `value_area_state_*`; `oi_tracker_actor.py` percentile range fix. RED tests first; independent behaviors, own commits.
+- [ ] T8 [S1] Permanent randomized Python-vs-Rust parity test in `backend_nautilus/tests` (fast, every suite run).
+- [ ] T9 [S2] Verification ladder: fidelity gates, determinism x3, A/B byte-identical on 2 fixtures x 7d, broad suite, independent verifier (hashed surface + binary delivery). 
+- [ ] T10 STOP: present evidence; the owner separately decides rebuild (~13-16 h, 8 workers, 30/60 geometry), merge and deploy. Installed cache files are not deleted; rollback revalidates them.
+
 ## Log
 
 - L1 (owner, verbatim): "no importa si nos demoramos mucho tiempo. La cuestión es disminuir el tiempo, siendo eficientes, siendo óptimos, y sin perder ni olvidar los objetivos del programa... deberíamos optimizar el tiempo de cacheo, porque invertir cuatro días sin interrupción en un cacheo de datos es algo un poco inviable. Estos dos pendientes graves tenemos disminuir el tiempo del backtesting y disminuir el tiempo del cacheo."
 - L2 (owner): approved "Sí, las dos (Recomendado)": Rust VP stage A plus cache measurement, both isolated, rebuild only after approving numbers.
 - L3 (facts): installed `cache_build_report.json`: 39 days (2026-07-25..09-01) took 70,750 s ≈ 19.65 h ≈ 30.2 min/day, 135.6M ticks, with 60-day warmup per 30-day chunk. Historical 181 days ≈ 39 h ≈ 12.9 min/day (larger range amortizes warmup better). Build CLI already has `--workers` (default min(8, cpu)), atomic per-day saves, checkpoint/resume (loss bounded to ~1 day with a valid checkpoint), and serial-vs-parallel payload-equality tests. Host: i5-13500, 14 cores/20 threads, 64 GiB. Rust toolchain present at `~/.cargo/bin` (gnu target); PyO3 0.27.2 used by the prior PoC.
 - L4 (prior Rust campaign): only VP kernels were ported; phase B was bit-exact over 709M registry writes (needed CPython>=3.12 Neumaier `sum()` replication); fused C gave −28%/−33% on two windows; failures came from non-native inputs (numpy.float32, NaN) — closed by a typed fail-closed contract. NO_GO was insufficient gain vs cache invalidation, not fidelity.
+- L5 (owner): "Adoptarlo igual, con plan de integración (Recomendado)" — adoption approved subject to the integration plan.
+- L6 (owner, authorization): "Apruebo implementar, pero el rebuild lo decido yo después" — authorizes editing exactly `backend_nautilus/indicators/general/volume_profile.py`, `backend_nautilus/backtest/actor_planner.py`, `backend_nautilus/indicators/general/oi_tracker_actor.py` on this isolated branch, acknowledging the 300 installed cache days stop being reusable on deploy (recoverable by rollback; files not deleted). Rebuild, merge and deploy are a SEPARATE owner decision after evidence (T10).
+
