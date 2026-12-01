@@ -237,5 +237,4 @@ class VolumeProfileActor(Actor):
             self._last_publish_ts_ms = sim_ts_ms
             # _current_ts_ms > 0 → get_nearest uses sim-time → datetime.now() fallback dead
             all_ind = self._calc.get_indicators()
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)

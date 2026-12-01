@@ -322,8 +322,7 @@ class StackingActor(Actor):
             "sat_on_bid": sat_on_bid,
             "sat_on_offer": sat_on_offer,
         }
-        for key, value in aggregate.items():
-            self._registry.set(key, value)
+        self._registry.set_many(aggregate)
 
         # Default keeps the existing standalone contract. A coordinated
         # builder transfers only these keys to RefreshingActor when selected.

@@ -168,8 +168,7 @@ class VWAPActor(Actor):
         if sim_ts_ms - self._last_publish_ts_ms >= VWAP_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms = sim_ts_ms
             all_ind = self._calc.get_indicators()
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)
 
     # ------------------------------------------------------------------
     # Bar handler — 1D close only
@@ -192,8 +191,7 @@ class VWAPActor(Actor):
 
         # Publish final state after daily close
         all_ind = self._calc.get_indicators()
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         # Update publish throttle to bar close time
         sim_ts_ms = bar.ts_event // 1_000_000

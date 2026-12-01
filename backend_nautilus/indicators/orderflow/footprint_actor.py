@@ -318,12 +318,10 @@ class FootprintActor(Actor):
         # _build_profile per TF inside get_live_scalars, so they stay mutually
         # consistent (val <= vpoc <= vah) and byte-identical to the close values.
         for tf in _ALL_TFS:
-            for key, val in self._calc.get_live_scalars(tf).items():
-                self._registry.set(key, val)
+            self._registry.set_many(self._calc.get_live_scalars(tf))
 
         for tf in _LIVE_PROFILE_TFS:
-            for key, val in self._calc.get_live_indicators(tf).items():
-                self._registry.set(key, val)
+            self._registry.set_many(self._calc.get_live_indicators(tf))
 
     # ------------------------------------------------------------------
     # Bar handler
@@ -352,8 +350,7 @@ class FootprintActor(Actor):
         # Publish 8 closed keys to registry
         if closed:
             all_ind = self._calc.get_all_indicators(tf)
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)
 
             summary = self._calc.naked_vpoc_tracker.get_summary(float(bar.close))
             for sum_tf, tf_sum in summary.items():

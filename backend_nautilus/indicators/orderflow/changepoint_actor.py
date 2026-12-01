@@ -120,5 +120,4 @@ class ChangepointActor(BaseAccumulatorActor):
         if now_ts_ms - last_publish >= CHANGEPOINT_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms[tf] = now_ts_ms
             all_ind = self._calc.get_all_indicators(tf)
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)

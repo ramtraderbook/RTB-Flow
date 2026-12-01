@@ -262,8 +262,7 @@ class VwapMultiperiodActor(Actor):
             self._last_publish_ts_ms = sim_ts_ms
             # Always has _last_ts_s > 0 after first trade → line 471 fallback dead
             all_ind = self._calc.get_indicators()
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)
 
     # ------------------------------------------------------------------
     # 1D bar handler — drives semiannual/annual (forensic-audit fix)
@@ -293,7 +292,6 @@ class VwapMultiperiodActor(Actor):
 
         # Publish immediately after daily close (mirrors VWAPActor.on_bar)
         all_ind = self._calc.get_indicators()
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         self._last_publish_ts_ms = sim_ts_ms

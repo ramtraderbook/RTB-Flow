@@ -215,8 +215,7 @@ class DepthSnapshotActor(Actor):
             list(data.ask_qtys),
             float(data.mark_price),
         )
-        for key, value in aggregate.items():
-            self._registry.set(key, value)
+        self._registry.set_many(aggregate)
 
         for key in _UNRECOVERABLE_KEYS:
             self._registry.set(key, None)

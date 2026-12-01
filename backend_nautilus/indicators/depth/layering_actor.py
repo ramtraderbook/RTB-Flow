@@ -326,5 +326,4 @@ class LayeringActor(Actor):
             "layering_dynamic_moves": dyn_moves,
             "layering_signal": signal,
         }
-        for key, value in aggregate.items():
-            self._registry.set(key, value)
+        self._registry.set_many(aggregate)

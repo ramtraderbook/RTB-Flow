@@ -237,8 +237,7 @@ class SweepActor(Actor):
             self._last_publish_ts_ms = sim_ts_ms
             # Pass sim-time ms to fix sweep:298 (time.time()*1000 fallback → dead code)
             all_ind = self._calc.get_all_indicators(now_ts_ms=sim_ts_ms)
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)
 
     # ------------------------------------------------------------------
     # Bar handler
@@ -264,8 +263,7 @@ class SweepActor(Actor):
         # Publish final state at bar close (sim-time ms at bar close)
         sim_ts_ms = bar.ts_event // 1_000_000
         all_ind = self._calc.get_all_indicators(now_ts_ms=sim_ts_ms)
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         # Also update last publish time to bar close to avoid immediate re-publish after bar
         self._last_publish_ts_ms = sim_ts_ms

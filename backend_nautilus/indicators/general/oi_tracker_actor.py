@@ -332,8 +332,7 @@ class OITrackerActor(Actor):
         indicators = self._compute_indicators(oi_val, float(ts_ms))
 
         # Publish to registry
-        for key, value in indicators.items():
-            self._registry.set(key, value)
+        self._registry.set_many(indicators)
 
     # ------------------------------------------------------------------
     # Live OI injection (REST polling — Fase 6.1b+)
@@ -374,8 +373,7 @@ class OITrackerActor(Actor):
 
         # Recompute and publish all 12 OI indicators
         indicators = self._compute_indicators(oi_value, float(ts_ms))
-        for key, value in indicators.items():
-            self._registry.set(key, value)
+        self._registry.set_many(indicators)
 
         logger.debug(
             "OITrackerActor.inject_oi_live: oi=%.4f ts_ms=%d — indicators updated.",

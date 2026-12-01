@@ -185,8 +185,7 @@ class DeltaActor(BaseAccumulatorActor):
         all_ind[f"delta_current_{tf}"] = closed_bar["delta"]
 
         # Publish all 13 keys to registry
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         snapshot = DeltaSnapshot(
             instrument_id=INSTRUMENT_ID_STR,

@@ -171,8 +171,7 @@ class FundingActor(Actor):
 
         # Publish the current state after seeding
         indicators = self._calc.get_all_indicators()
-        for key, val in indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(indicators)
 
     # ------------------------------------------------------------------
     # Trade tick handler
@@ -190,8 +189,7 @@ class FundingActor(Actor):
         if sim_ts_ms - self._last_publish_ts_ms >= _FUNDING_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms = sim_ts_ms
             indicators = self._calc.get_all_indicators()
-            for key, val in indicators.items():
-                self._registry.set(key, val)
+            self._registry.set_many(indicators)
 
     # ------------------------------------------------------------------
     # Bar handler — publish on 1h bar close
@@ -207,8 +205,7 @@ class FundingActor(Actor):
 
         sim_ts_ms = bar.ts_event // 1_000_000
         indicators = self._calc.get_all_indicators()
-        for key, val in indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(indicators)
         self._last_publish_ts_ms = sim_ts_ms
 
     # ------------------------------------------------------------------
@@ -218,8 +215,7 @@ class FundingActor(Actor):
     def _publish_none(self) -> None:
         """Publish None for all funding_* keys — absent-data contract."""
         none_snap = self._calc.get_none_snapshot()
-        for key, val in none_snap.items():
-            self._registry.set(key, val)
+        self._registry.set_many(none_snap)
 
     def _get_current_indicators(self) -> dict[str, Any]:
         """Return current indicator snapshot from calculator.

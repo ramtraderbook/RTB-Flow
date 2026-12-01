@@ -191,5 +191,4 @@ class OISignalsActor(BaseAccumulatorActor):
 
         # Publish all indicator keys for this TF
         indicators = self._calc.get_all_indicators(tf)
-        for key, val in indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(indicators)

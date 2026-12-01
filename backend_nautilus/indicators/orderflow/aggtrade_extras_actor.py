@@ -120,8 +120,7 @@ class AggTradeOrderFlowExtrasActor(Actor):
         self._publish(tf_keys, bar.ts_event, bar.ts_init, source=tf)
 
     def _publish(self, indicators: dict, ts_event: int, ts_init: int, *, source: str) -> None:
-        for key, value in indicators.items():
-            self._registry.set(key, value)
+        self._registry.set_many(indicators)
 
         snapshot = AggTradeOrderFlowExtrasSnapshot(
             instrument_id=INSTRUMENT_ID_STR,

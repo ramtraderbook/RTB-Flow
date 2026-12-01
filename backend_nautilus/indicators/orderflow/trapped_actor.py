@@ -177,8 +177,7 @@ class TrappedActor(Actor):
         all_ind = self._calc.get_all_indicators(tf)
 
         # Publish flat keys to registry
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         snapshot = TrappedSnapshot(
             instrument_id=INSTRUMENT_ID_STR,

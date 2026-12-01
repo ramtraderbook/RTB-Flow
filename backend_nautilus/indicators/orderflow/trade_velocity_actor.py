@@ -48,5 +48,4 @@ class TradeVelocityActor(Actor):
         if result is None:
             return
 
-        for key, value in result.items():
-            self._registry.set(key, value)
+        self._registry.set_many(result)

@@ -14,6 +14,20 @@ class RegistryAdapter:
     def set(self, key: str, value: float | str | list) -> None:
         self._store[key] = value
 
+    def set_many(self, values) -> None:
+        """Write every (key, value) of a mapping, in its iteration order.
+
+        Equivalent to ``for k, v in values.items(): self.set(k, v)``: a single
+        ``dict.update`` gives the same final store and the same insertion order
+        for new keys, without one Python call per key. Subclasses that override
+        ``set`` (tracers, spies) keep receiving every individual call.
+        """
+        if type(self).set is RegistryAdapter.set:
+            self._store.update(values)
+        else:
+            for key, value in values.items():
+                self.set(key, value)
+
     def get(self, key: str) -> float | str | list | None:
         return self._store.get(key, None)
 

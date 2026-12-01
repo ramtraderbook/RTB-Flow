@@ -194,5 +194,4 @@ class ExhaustionActor(Actor):
             "exhaustion_nearest_below": nearest_below,
             "exhaustion_signal": signal,
         }
-        for key, value in aggregate.items():
-            self._registry.set(key, value)
+        self._registry.set_many(aggregate)

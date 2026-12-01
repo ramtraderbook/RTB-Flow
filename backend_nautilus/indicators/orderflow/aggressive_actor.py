@@ -186,8 +186,7 @@ class AggressiveOrderTrackerActor(Actor):
         if sim_ts_ms - self._last_publish_ts_ms >= AGG_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms = sim_ts_ms
             all_ind = self._agg_tracker.get_all_indicators(now_ts_s=sim_ts_s)
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            self._registry.set_many(all_ind)
 
     # ------------------------------------------------------------------
     # Bar handler
@@ -218,8 +217,7 @@ class AggressiveOrderTrackerActor(Actor):
         self._agg_tracker.snapshot_rolling_window(tf, now_ts_s=sim_ts_s)
 
         # Publish flat keys to registry
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         # Keep throttle state aligned to bar close (mirror SweepActor) so a
         # tick immediately after the bar does not double-publish redundantly.

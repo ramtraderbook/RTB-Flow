@@ -160,8 +160,7 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
         vol_indicators = self._volume.update_bar(tf, bar_volume)
 
         # Publish Volume keys to registry
-        for key, val in vol_indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(vol_indicators)
 
         # Get volume percentile for divergence (in-process, same on_bar call)
         volume_percentile = vol_indicators.get(f"volume_{tf}_percentile")
@@ -173,8 +172,7 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
         trades_indicators = self._trades.update_bar(tf, trade_count, volume_percentile=volume_percentile)
 
         # Publish TradeActivity keys to registry
-        for key, val in trades_indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(trades_indicators)
 
         # Publish TWO snapshots (design: separate message bus types)
         vol_snapshot = VolumeSnapshot(
@@ -222,14 +220,12 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
                 klines = [{"volume": r.get("volume", 0.0)} for r in rows]
                 if klines:
                     vol_indicators = self._volume.seed_from_klines(tf, klines)
-                    for key, val in vol_indicators.items():
-                        self._registry.set(key, val)
+                    self._registry.set_many(vol_indicators)
                     volume_seed_percentile = vol_indicators.get(f"volume_{tf}_percentile")
             trade_indicators = self._trades.seed_from_klines(
                 tf, counts.get(tf, []), volume_percentile=volume_seed_percentile
             )
-            for key, val in trade_indicators.items():
-                self._registry.set(key, val)
+            self._registry.set_many(trade_indicators)
             self._is_warmed_up[tf] = True
         self._seeded = True
 

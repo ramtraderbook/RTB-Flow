@@ -213,8 +213,7 @@ class ImbalanceActor(Actor):
         self._last_live_publish_ts_ms = sim_ts_ms
 
         for tf in _ALL_TFS:
-            for key, val in self._calc.get_current_indicators(tf).items():
-                self._registry.set(key, val)
+            self._registry.set_many(self._calc.get_current_indicators(tf))
 
     # ------------------------------------------------------------------
     # Bar handler
@@ -230,8 +229,7 @@ class ImbalanceActor(Actor):
         all_ind = self._calc.get_all_indicators(tf)
 
         # Publish flat keys to registry
-        for key, val in all_ind.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_ind)
 
         snapshot = ImbalanceSnapshot(
             instrument_id=INSTRUMENT_ID_STR,

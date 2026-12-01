@@ -194,15 +194,13 @@ class PriceLevelsActor(Actor):
 
         # update() returns base H/L/range/position indicators
         price_data = self._calc.update(price, float(sim_ts_ms))
-        for key, val in price_data.items():
-            self._registry.set(key, val)
+        self._registry.set_many(price_data)
 
         # Throttled publish of breakout indicators at 250ms sim-time
         if sim_ts_ms - self._last_publish_ts_ms >= PRICE_LEVELS_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms = sim_ts_ms
             breakout_data = self._calc.get_breakout_indicators(float(sim_ts_ms))
-            for key, val in breakout_data.items():
-                self._registry.set(key, val)
+            self._registry.set_many(breakout_data)
 
     # ------------------------------------------------------------------
     # Bar handler — confirmation TFs only
@@ -223,13 +221,11 @@ class PriceLevelsActor(Actor):
             low_price=float(bar.low),
             ts_ms=float(sim_ts_ms),
         )
-        for key, val in breakout_result.items():
-            self._registry.set(key, val)
+        self._registry.set_many(breakout_result)
 
         # Also publish full breakout indicator set after bar close
         all_breakout = self._calc.get_breakout_indicators(float(sim_ts_ms))
-        for key, val in all_breakout.items():
-            self._registry.set(key, val)
+        self._registry.set_many(all_breakout)
 
         self._last_publish_ts_ms = sim_ts_ms
 

@@ -164,8 +164,7 @@ class BarStatsActor(BaseAccumulatorActor):
 
         # Publish all 45 keys to registry
         for tf, indicators in result.items():
-            for key, value in indicators.items():
-                self._registry.set(key, value)
+            self._registry.set_many(indicators)
 
         # Publish bar_stats_4h_history (FIDELITY: master publishes this per-trade in
         # process_trade_sync:493 AND at bar close in on_period_close_sync:611).

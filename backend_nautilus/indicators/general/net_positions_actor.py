@@ -266,8 +266,7 @@ class NetPositionsActor(Actor):
 
         # Publish the current state after seeding
         indicators = self._calc.get_all_indicators()
-        for key, val in indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(indicators)
 
     # ------------------------------------------------------------------
     # Trade tick handler
@@ -292,8 +291,7 @@ class NetPositionsActor(Actor):
         if sim_ts_ms - self._last_publish_ts_ms >= _NET_PUBLISH_THROTTLE_MS:
             self._last_publish_ts_ms = sim_ts_ms
             indicators = self._calc.get_all_indicators()
-            for key, val in indicators.items():
-                self._registry.set(key, val)
+            self._registry.set_many(indicators)
 
     def _drain_up_to(self, sim_ts_ms: int) -> None:
         """Feed the calculator every loaded event whose timestamp has been reached.
@@ -341,8 +339,7 @@ class NetPositionsActor(Actor):
             return
 
         indicators = self._calc.get_all_indicators()
-        for key, val in indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(indicators)
         self._last_publish_ts_ms = sim_ts_ms
 
     # ------------------------------------------------------------------
@@ -366,8 +363,7 @@ class NetPositionsActor(Actor):
         self._has_data = True
 
         indicators = self._calc.get_all_indicators()
-        for key, val in indicators.items():
-            self._registry.set(key, val)
+        self._registry.set_many(indicators)
 
     # ------------------------------------------------------------------
     # Public API for external callers (tests, engine runner)
@@ -376,8 +372,7 @@ class NetPositionsActor(Actor):
     def _publish_none(self) -> None:
         """Publish None for all net_* keys — absent-data contract."""
         none_snap = self._calc.get_none_snapshot()
-        for key, val in none_snap.items():
-            self._registry.set(key, val)
+        self._registry.set_many(none_snap)
 
     def _get_current_indicators(self) -> dict[str, Any]:
         """Return current indicator snapshot from calculator.

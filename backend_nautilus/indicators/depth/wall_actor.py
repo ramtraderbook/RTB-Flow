@@ -272,8 +272,7 @@ class WallActor(Actor):
             "wall_total_bid_qty": wall_total_bid_qty,
             "wall_total_ask_qty": wall_total_ask_qty,
         }
-        for key, value in aggregate.items():
-            self._registry.set(key, value)
+        self._registry.set_many(aggregate)
 
     @staticmethod
     def _wall_entry(w: WallInfo) -> dict[str, Any]:

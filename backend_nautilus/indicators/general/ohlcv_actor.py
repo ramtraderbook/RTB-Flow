@@ -130,8 +130,7 @@ class OHLCVActor(BaseAccumulatorActor):
         # published separately from `bar.close` in `on_bar` (see the fidelity
         # comment there) — never from these per-tick keys.
         for tf, indicators in result.items():
-            for key, value in indicators.items():
-                self._registry.set(key, value)
+            self._registry.set_many(indicators)
 
         # Track history length per TF (used only to detect growth for diagnostics;
         # ohlcv_close itself is published in on_bar — see below).
