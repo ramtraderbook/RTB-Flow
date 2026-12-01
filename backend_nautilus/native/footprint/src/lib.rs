@@ -2,7 +2,7 @@
 //! live-scalar subset, bit-identical to backend_nautilus/indicators/orderflow/footprint.py.
 //! Returns None for the empty / zero-volume shapes, which stay in Python.
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyList, PyTuple};
 
 const TICK_SIZE: f64 = 10.0;
 
@@ -33,13 +33,28 @@ fn core(py: Python<'_>, fp: &Bound<'_, PyDict>) -> PyResult<Option<Core>> {
     if fp.is_empty() {
         return Ok(None);
     }
+    // Only exact, finite Python floats take the native path. Anything else
+    // (NaN/inf volumes, NaN or integer keys, integer volumes) returns None so
+    // the Python oracle computes it: identical bits and types by construction.
+    let finite_float = |v: &Bound<'_, PyAny>| -> Option<f64> {
+        if !v.is_exact_instance_of::<PyFloat>() {
+            return None;
+        }
+        let x: f64 = v.extract().ok()?;
+        x.is_finite().then_some(x)
+    };
     let mut levels = Vec::with_capacity(fp.len());
     for (key, data) in fp.iter() {
-        let data = data.cast::<PyDict>()?;
-        let buy: f64 = get(data, "buy_vol")?.extract()?;
-        let sell: f64 = get(data, "sell_vol")?.extract()?;
+        let Ok(data) = data.cast::<PyDict>() else { return Ok(None) };
+        let (Some(price), Some(buy), Some(sell)) = (
+            finite_float(&key),
+            finite_float(&get(data, "buy_vol")?),
+            finite_float(&get(data, "sell_vol")?),
+        ) else {
+            return Ok(None);
+        };
         levels.push(Level {
-            price: key.extract()?,
+            price,
             key: key.unbind(),
             buy,
             sell,
@@ -48,7 +63,7 @@ fn core(py: Python<'_>, fp: &Bound<'_, PyDict>) -> PyResult<Option<Core>> {
         });
     }
     // list.sort is stable; prices are distinct dict keys.
-    levels.sort_by(|a, b| a.price.partial_cmp(&b.price).expect("finite price levels"));
+    levels.sort_by(|a, b| a.price.total_cmp(&b.price));
     // CPython's float sum is compensated; call the builtin for identical bits.
     let sum = py.import("builtins")?.getattr("sum")?;
     let total = |f: fn(&Level) -> f64| -> PyResult<f64> {
@@ -58,7 +73,11 @@ fn core(py: Python<'_>, fp: &Bound<'_, PyDict>) -> PyResult<Option<Core>> {
     let total_buy = total(|l| l.buy)?;
     let total_sell = total(|l| l.sell)?;
     let total_vol = total(|l| l.total)?;
-    if total_vol == 0.0 {
+    // Zero volume keeps the Python shape; an overflowed total stays in Python
+    // so no native arithmetic ever produces a NaN.
+    if total_vol == 0.0 || !(total_vol.is_finite() && total_buy.is_finite() && total_sell.is_finite())
+        || levels.iter().any(|l| !l.total.is_finite())
+    {
         return Ok(None);
     }
     // max() keeps the first maximum in price order.

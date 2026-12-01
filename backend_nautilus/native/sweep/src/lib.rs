@@ -3,30 +3,43 @@
 //! `_get_window_stats`, `_get_percentile_stats`). CPython `sum` and `round`
 //! are called through the interpreter so float results keep identical bits.
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
+use std::collections::HashSet;
 
 const SWEEP_MIN_VOLUME: f64 = 0.05;
 const SWEEP_MIN_LEVELS: usize = 3;
 
-fn item<'py>(d: &Bound<'py, PyAny>, k: &Bound<'py, pyo3::types::PyString>) -> PyResult<Bound<'py, PyAny>> {
-    d.get_item(k)
+/// Exact finite Python float, else None (the caller falls back to Python).
+fn finite_float(v: &Bound<'_, PyAny>) -> Option<f64> {
+    if !v.is_exact_instance_of::<PyFloat>() {
+        return None;
+    }
+    let x: f64 = v.extract().ok()?;
+    x.is_finite().then_some(x)
 }
 
 #[pyfunction]
-fn analyze_window<'py>(py: Python<'py>, window: &Bound<'py, PyAny>, ts_ms: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+/// Returns the sweep dict, None, or NotImplemented when any row is irregular
+/// (missing key, non-str side, non-float or non-finite price/qty) so the
+/// Python oracle handles it with identical results and types.
+fn analyze_window<'py>(py: Python<'py>, window: &Bound<'py, PyAny>, ts_ms: &Bound<'py, PyAny>) -> PyResult<Py<PyAny>> {
+    let fallback = || Ok(py.NotImplemented());
     let (k_side, k_price, k_qty) = (pyo3::intern!(py, "side"), pyo3::intern!(py, "price"), pyo3::intern!(py, "qty"));
     let mut sides: [Vec<(f64, Bound<'py, PyAny>)>; 2] = [Vec::new(), Vec::new()];
     let mut any = false;
     for t in window.try_iter()? {
         let t = t?;
         any = true;
-        let side: String = item(&t, k_side)?.extract()?;
-        let idx = match side.as_str() { "BUY" => 0, "SELL" => 1, _ => continue };
-        let price: f64 = item(&t, k_price)?.extract()?;
-        sides[idx].push((price, item(&t, k_qty)?));
+        let (Ok(side), Ok(price), Ok(qty)) = (t.get_item(k_side), t.get_item(k_price), t.get_item(k_qty)) else {
+            return fallback();
+        };
+        let Ok(side) = side.cast_exact::<PyString>() else { return fallback() };
+        let (Some(price), Some(_)) = (finite_float(&price), finite_float(&qty)) else { return fallback() };
+        let idx = match side.to_str()? { "BUY" => 0, "SELL" => 1, _ => continue };
+        sides[idx].push((price, qty));
     }
     if !any {
-        return Ok(None);
+        return Ok(py.None());
     }
     let builtins = py.import("builtins")?;
     let (sum, round) = (builtins.getattr("sum")?, builtins.getattr("round")?);
@@ -41,9 +54,13 @@ fn analyze_window<'py>(py: Python<'py>, window: &Bound<'py, PyAny>, ts_ms: &Boun
         if total_vol < SWEEP_MIN_VOLUME {
             continue;
         }
+        // First-seen order, set membership like the oracle (finite floats;
+        // -0.0 and 0.0 are one key, as in a Python set).
+        let mut seen: HashSet<u64> = HashSet::with_capacity(trades.len());
         let mut unique: Vec<f64> = Vec::new();
         for (p, _) in trades {
-            if !unique.iter().any(|u| u == p) {
+            let bits = if *p == 0.0 { 0 } else { p.to_bits() };
+            if seen.insert(bits) {
                 unique.push(*p);
             }
         }
@@ -71,9 +88,9 @@ fn analyze_window<'py>(py: Python<'py>, window: &Bound<'py, PyAny>, ts_ms: &Boun
         out.set_item(pyo3::intern!(py, "levels"), levels)?;
         out.set_item(pyo3::intern!(py, "score"), round.call1((score, 4))?)?;
         out.set_item(pyo3::intern!(py, "intensity"), py.None())?;
-        return Ok(Some(out));
+        return Ok(out.into_any().unbind());
     }
-    Ok(None)
+    Ok(py.None())
 }
 
 fn counts<'py>(py: Python<'py>, win: &Bound<'py, PyAny>) -> PyResult<(usize, usize, usize)> {
@@ -125,13 +142,25 @@ fn classify(pct: f64) -> &'static str {
 }
 
 #[pyfunction]
-fn percentile_stats<'py>(py: Python<'py>, hist: &Bound<'py, PyAny>, win: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+/// Returns the stats dict or NotImplemented for irregular rows (missing or
+/// non-float score, non-int count, non-float max_score) handled by Python.
+fn percentile_stats<'py>(py: Python<'py>, hist: &Bound<'py, PyAny>, win: &Bound<'py, PyAny>) -> PyResult<Py<PyAny>> {
     let mut hist_counts: Vec<f64> = Vec::new();
     let mut hist_scores: Vec<f64> = Vec::new();
     for b in hist.try_iter()? {
         let b = b?;
-        hist_counts.push(b.get_item(pyo3::intern!(py, "count"))?.extract()?);
-        hist_scores.push(b.get_item(pyo3::intern!(py, "max_score"))?.extract()?);
+        let (Ok(count), Ok(max_score)) = (b.get_item(pyo3::intern!(py, "count")), b.get_item(pyo3::intern!(py, "max_score"))) else {
+            return Ok(py.NotImplemented());
+        };
+        let (true, Some(max_score)) = (count.is_exact_instance_of::<PyInt>(), finite_float(&max_score)) else {
+            return Ok(py.NotImplemented());
+        };
+        let Ok(count) = count.extract::<i64>() else { return Ok(py.NotImplemented()) };
+        if count.unsigned_abs() > 1 << 53 {
+            return Ok(py.NotImplemented());
+        }
+        hist_counts.push(count as f64);
+        hist_scores.push(max_score);
     }
     let out = PyDict::new(py);
     let n = hist_counts.len();
@@ -140,14 +169,15 @@ fn percentile_stats<'py>(py: Python<'py>, hist: &Bound<'py, PyAny>, win: &Bound<
         out.set_item(pyo3::intern!(py, "score_pct"), py.None())?;
         out.set_item(pyo3::intern!(py, "intensity"), py.None())?;
         out.set_item(pyo3::intern!(py, "bars_history"), n)?;
-        return Ok(out);
+        return Ok(out.into_any().unbind());
     }
-    // s.get("score", 0) is always present on registered entries.
     let (mut count, mut score, mut any) = (0usize, f64::NEG_INFINITY, false);
     for s in win.try_iter()? {
         let s = s?;
         count += 1;
-        let v: f64 = s.get_item(pyo3::intern!(py, "score"))?.extract()?;
+        let Some(v) = s.get_item(pyo3::intern!(py, "score")).ok().as_ref().and_then(finite_float) else {
+            return Ok(py.NotImplemented());
+        };
         if !any || v > score {
             score = v;
         }
@@ -162,7 +192,7 @@ fn percentile_stats<'py>(py: Python<'py>, hist: &Bound<'py, PyAny>, win: &Bound<
     out.set_item(pyo3::intern!(py, "score_pct"), round.call1((score_pct, 1))?)?;
     out.set_item(pyo3::intern!(py, "intensity"), classify(score_pct))?;
     out.set_item(pyo3::intern!(py, "bars_history"), n)?;
-    Ok(out)
+    Ok(out.into_any().unbind())
 }
 
 #[pymodule]

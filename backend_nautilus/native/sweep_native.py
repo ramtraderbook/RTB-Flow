@@ -11,7 +11,7 @@ from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
-PYD_PATH = ARTIFACTS / "acbc95ff1db5dc17" / "rtb_sweep.pyd"
+PYD_PATH = ARTIFACTS / "cde3b7d85fc4ced4" / "rtb_sweep.pyd"
 _loaded: dict[str, object] = {}
 
 

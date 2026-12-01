@@ -55,7 +55,7 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 
 # Pinned native profile builder. The digest lives in this Cribado-hashed file,
 # so a different binary always yields a new cache identity. No Python fallback.
-FOOTPRINT_NATIVE_SHA256 = "478ee5d32ad93503bd7e885bf572563cc9963b8cbcb322b2ba4ac67efe3d49c1"
+FOOTPRINT_NATIVE_SHA256 = "0a72873245e38fc8203a271291342a17e8dccf392681be2a1c2f696d5bd19f6c"
 _native = load_native(FOOTPRINT_NATIVE_SHA256)
 
 

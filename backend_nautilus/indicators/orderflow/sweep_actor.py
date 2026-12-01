@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 
 # Pinned native helpers. The digest lives in this Cribado-hashed file, so a
 # different binary always yields a new cache identity. No Python fallback.
-SWEEP_NATIVE_SHA256 = "acbc95ff1db5dc17f9346c746dbfe64cc508608cb164828a238c54ffc3df96dc"
+SWEEP_NATIVE_SHA256 = "cde3b7d85fc4ced476128cb17b6a05da54aaa72ea639a087e6b0409139f67774"
 _native = load_native(SWEEP_NATIVE_SHA256)
 _SWEEP_WINDOWS = {"5m": "_window_5m", "15m": "_window_15m", "1h": "_window_1h"}
 
@@ -83,6 +83,8 @@ class NativeSweepDetector(SweepDetector):
             self._window100.popleft()
         self._clean_windows(ts_ms)
         sweep = _native.analyze_window(self._window100, ts_ms)
+        if sweep is NotImplemented:  # irregular row: the Python oracle decides
+            sweep = super()._analyze_window(list(self._window100), ts_ms)
         if sweep:
             if ts_ms - self._last_sweep_ts >= SWEEP_DEBOUNCE_MS:
                 self._register_sweep(sweep, ts_ms)
@@ -91,13 +93,15 @@ class NativeSweepDetector(SweepDetector):
         return None
 
     def _analyze_window(self, window: list, ts_ms: float) -> dict | None:
-        return _native.analyze_window(window, ts_ms)
+        out = _native.analyze_window(window, ts_ms)
+        return super()._analyze_window(list(window), ts_ms) if out is NotImplemented else out
 
     def _get_window_stats(self, window_attr: str, now_ms: float, seconds: int) -> dict:
         return _native.window_stats(getattr(self, window_attr))
 
     def _get_percentile_stats(self, window: str) -> dict:
-        return _native.percentile_stats(self._snap_history[window], getattr(self, _SWEEP_WINDOWS[window]))
+        out = _native.percentile_stats(self._snap_history[window], getattr(self, _SWEEP_WINDOWS[window]))
+        return super()._get_percentile_stats(window) if out is NotImplemented else out
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 

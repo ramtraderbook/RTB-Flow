@@ -219,3 +219,83 @@ def test_loader_rejects_wrong_digest_before_loading(monkeypatch, tmp_path, modul
     monkeypatch.setattr(native, "ExtensionFileLoader", unexpected)
     with pytest.raises(ImportError, match="SHA-256 mismatch"):
         native.load_native("0" * 64)
+
+
+def test_footprint_nonfinite_seed_preserves_oracle_bits():
+    """Independent-verifier regression: NaN then +inf kline volumes via seeding."""
+    import struct
+
+    klines = [
+        dict(low=95000., high=95050., volume=float("nan"), taker_buy_base_vol=0.),
+        dict(low=95000., high=95050., volume=float("inf"), taker_buy_base_vol=0.25),
+    ]
+    outputs = []
+    for cls in (FootprintCalculator, fa.NativeFootprintCalculator):
+        calc = cls()
+        calc.open_period("1h", START_MS)
+        assert calc.seed_live_bar_from_klines("1h", klines) == 2
+        live = calc.get_live_indicators("1h")
+        outputs.append(struct.pack(">dd", live["footprint_live_total_vol_1h"],
+                                   live["footprint_live_profile_1h"][0]["total_vol"]))
+    assert outputs[0] == outputs[1]
+
+
+def _same(a, b):
+    """Exact equality including float bits and Python types."""
+    import struct
+
+    if isinstance(a, float) or isinstance(b, float):
+        return type(a) is type(b) and struct.pack(">d", a) == struct.pack(">d", b)
+    if isinstance(a, dict):
+        return type(b) is dict and list(a) == list(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(map(_same, a, b))
+    return type(a) is type(b) and a == b
+
+
+@pytest.mark.parametrize("fp", [
+    {float("nan"): {"buy_vol": 1.0, "sell_vol": 0.0, "trade_count": 1},
+     1.0: {"buy_vol": 1.0, "sell_vol": 0.0, "trade_count": 1}},
+    {2**53 + 1: {"buy_vol": 1.0, "sell_vol": 0.0, "trade_count": 1},
+     2**53: {"buy_vol": 1.0, "sell_vol": 0.0, "trade_count": 1}},
+    {95000.0: {"buy_vol": 1, "sell_vol": 2, "trade_count": 1},
+     95010.0: {"buy_vol": 0.5, "sell_vol": 0.0, "trade_count": 1}},
+    {95000.0: {"buy_vol": float("inf"), "sell_vol": float("-inf"), "trade_count": 1},
+     95010.0: {"buy_vol": 0.5, "sell_vol": float("nan"), "trade_count": 1}},
+])
+def test_footprint_irregular_buckets_use_python(fp):
+    assert _same(fa.NativeFootprintCalculator()._build_profile(dict(fp)),
+                 FootprintCalculator()._build_profile(dict(fp)))
+
+
+@pytest.mark.parametrize("window", [
+    [{"ts": 1, "qty": 0.001, "side": "BUY"}],
+    [{"ts": 1, "price": 1.0, "qty": 0.2, "side": None}, {"ts": 1, "price": 2.0, "qty": 0.2, "side": "BUY"}],
+    [{"ts": 1, "price": p, "qty": 0.2, "side": "BUY"} for p in (2**53, 2**53 + 1, 2**53 + 2)],
+    [{"ts": 1, "price": p, "qty": 0.2, "side": "BUY"} for p in (5, 6, 7)],
+    [{"ts": 1, "price": p, "qty": 0.2, "side": "BUY"} for p in (1.0, float("nan"), 2.0, 3.0)],
+])
+def test_sweep_irregular_windows_use_python(window):
+    expected = SweepDetector()._analyze_window(list(window), 123)
+    assert _same(sa.NativeSweepDetector()._analyze_window(deque(window), 123), expected)
+
+
+def test_sweep_percentiles_tolerate_missing_score():
+    ref, native = SweepDetector(), sa.NativeSweepDetector()
+    for calc in (ref, native):
+        for n in range(6):
+            calc._snap_history["5m"].append({"ts": n, "count": n, "buy_count": 0, "sell_count": 0,
+                                              "max_score": float(n), "avg_score": 0.0})
+        calc._window_5m.append({"ts": 1, "direction": "BUY"})
+    assert _same(native._get_percentile_stats("5m"), ref._get_percentile_stats("5m"))
+
+
+def test_sweep_dense_window_is_not_quadratic():
+    import time
+
+    window = deque({"ts": 1, "price": 95_000.0 + i * 0.5, "qty": 0.01, "side": "BUY"} for i in range(5_000))
+    ref, native = SweepDetector(), sa.NativeSweepDetector()
+    t = time.perf_counter(); expected = ref._analyze_window(list(window), 1); py = time.perf_counter() - t
+    t = time.perf_counter(); got = native._analyze_window(window, 1); nat = time.perf_counter() - t
+    assert _same(got, expected)
+    assert nat < py, (nat, py)

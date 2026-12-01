@@ -99,4 +99,10 @@ Each actor owns its expected SHA-256 (`FOOTPRINT_NATIVE_SHA256`,
 pinned artifact in place under the same deny-write lock as VP and BarStats,
 with no fallback. Rebuild and repin exactly as for BarStats, substituting the
 crate directory, artifact name (`rtb_footprint.pyd` / `rtb_sweep.pyd`) and the
-digest constant in the actor. Parity: `backend_nautilus/tests/test_orderflow_native.py`.
+digest constant in the actor. Only exact, finite Python floats take the native path. A bucket or window with
+any NaN/infinite value, integer price or volume, missing key, non-string side or
+missing score is computed by the Python parent instead (`None` /
+`NotImplemented` from the native function), so odd inputs keep identical bits
+and types by construction; an overflowed footprint total also stays in Python.
+Sweep price de-duplication uses a hash set, like the oracle, so dense windows
+stay linear. Parity: `backend_nautilus/tests/test_orderflow_native.py`.
