@@ -393,4 +393,3 @@ def test_fresh_native_imports_share_artifact_read_lock(tmp_path):
         assert (result.returncode, result.stdout, result.stderr) == (0, 'RustVPCalculator\n', '')
     assert list(tmp_path.iterdir()) == [sentinel]
     assert (sentinel.read_bytes(), sentinel.stat().st_mtime_ns) == before
-
