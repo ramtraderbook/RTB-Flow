@@ -238,17 +238,21 @@ def _drive_reference_tracker(
 
     oi_high_24h = max(day_vals) if day_vals else oi_val
     oi_low_24h = min(day_vals) if day_vals else oi_val
-    oi_range_24h = oi_high_24h - oi_low_24h
+    # T7 / S2, odd/tasks/rust-vp-and-cache-speed.md: include current OI
+    # in the range, even when it arrives between long-history samples.
+    day_min = min(oi_low_24h, oi_val)
+    day_max = max(oi_high_24h, oi_val)
+    oi_range_24h = day_max - day_min
     oi_percentile_24h = (
-        round((oi_val - oi_low_24h) / oi_range_24h * 100, 1)
+        round((oi_val - day_min) / oi_range_24h * 100, 1)
         if oi_range_24h > 0 else 50.0
     )
 
     week_vals = list(ref._history_week)
     oi_percentile_week = None
     if len(week_vals) >= 10:
-        week_min = min(week_vals)
-        week_max = max(week_vals)
+        week_min = min(min(week_vals), oi_val)
+        week_max = max(max(week_vals), oi_val)
         week_range = week_max - week_min
         if week_range > 0:
             oi_percentile_week = round((oi_val - week_min) / week_range * 100, 1)
@@ -445,6 +449,7 @@ def _run_real_day_parity(
                 if m_val != n_val:
                     failures.append(f"{key}: ref={m_val!r}, got={n_val!r}")
 
+            # Percentiles use the inclusive-current reference above (T7 / S2).
             # Optional float keys (may be None in both)
             for key in ["oi_change_1h_pct", "oi_change_4h_pct", "oi_change_day_pct", "oi_percentile_week"]:
                 m_val = ref_indicators.get(key)
@@ -463,6 +468,32 @@ def _run_real_day_parity(
     assert past_cutpoint, f"Cutpoint not reached (cutpoint_hours={cutpoint_hours})"
     if failures:
         pytest.fail(f"OI parity FAILED on {date_str} ({len(failures)} mismatches):\n" + "\n".join(failures[:10]))
+
+
+def test_oi_tracker_percentile_cross_engine_extremes():
+    """Both engines include the current OI between 30-minute samples."""
+    import asyncio
+    from backend.indicators.general.open_interest import OITracker as LegacyOITracker
+
+    class Client:
+        async def get_open_interest(self):
+            return {"oi": self.oi, "timestamp": self.ts}
+
+    client = Client()
+    legacy = LegacyOITracker(client)
+    with tempfile.TemporaryDirectory() as tmp:
+        registry = RegistryAdapter()
+        actor = OITrackerActor(registry=registry, data_dir=Path(tmp), date_from_ms=0)
+        base = 1_800_000_000_000
+        samples = [(100.0 + i, base + i * 1_800_000) for i in range(12)]
+        samples += [(200.0, base + 11 * 1_800_000 + 300_000),
+                    (50.0, base + 11 * 1_800_000 + 600_000)]
+        for value, ts in samples:
+            client.oi, client.ts = value, ts
+            result = asyncio.run(legacy.poll())
+            actor.inject_oi_live(value, ts)
+            for key in ("oi_percentile_24h", "oi_percentile_week"):
+                assert registry.get(key) == result[key]
 
 
 class TestOIRealDayParity:
