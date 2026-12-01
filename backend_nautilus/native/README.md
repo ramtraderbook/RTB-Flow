@@ -60,7 +60,7 @@ no-fallback loading as VP. Same platform: Windows, Nautilus CPython 3.14.
 Rebuild and repin (offline, from the repository root):
 
 ```bash
-export PYO3_PYTHON=<.venv-nautilus>/Scripts/python.exe
+export PYO3_PYTHON="$PWD/.venv-nautilus/Scripts/python.exe"  # your Nautilus venv
 cargo build --release --offline --locked --manifest-path backend_nautilus/native/barstats/Cargo.toml
 sha256sum backend_nautilus/native/barstats/target/release/rtb_barstats.dll
 # copy to artifacts/<first 16 hex>/rtb_barstats.pyd, then update PYD_PATH and

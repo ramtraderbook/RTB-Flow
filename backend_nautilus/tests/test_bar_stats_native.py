@@ -96,6 +96,23 @@ def test_native_actor_stream_matches_python_reference(restore):
     assert _stream(actor_module.BarStatsCalculator, restore=restore) == expected
 
 
+def test_daily_lookback_and_history_eviction_match_reference():
+    """1D lookback 14 and capacity 20 are duplicated in Rust: cross both."""
+    reference, candidate = Reference(), actor_module.BarStatsCalculator()
+    rng = random.Random(7)
+    for day in range(26):
+        for k in range(3):
+            oi = 60000.0 + day * 10 + k
+            reference.update_oi(oi)
+            candidate.update_oi(oi)
+            trade = {"timestamp": START_MS + day * 86_400_000 + k * 3_600_000,
+                     "price": 60000.0 + rng.randrange(-500, 500), "quantity": rng.choice((0.1, 0.5, 2.0)),
+                     "is_buyer_maker": bool(rng.randrange(2))}
+            assert repr(candidate.update_trade(trade)) == repr(reference.update_trade(trade))
+        assert candidate.get_history("1D", 100) == reference.get_history("1D", 100)
+    assert len(reference.get_history("1D", 100)) == 20
+
+
 def test_boundary_history_and_checkpoint_match_reference():
     reference, candidate = Reference(), actor_module.BarStatsCalculator()
     trades = [
