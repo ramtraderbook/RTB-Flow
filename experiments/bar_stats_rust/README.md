@@ -51,3 +51,19 @@ Decision: keep BarStats v2 as an isolated candidate. Require longer controlled A
 ## Owner-approved local market pilot
 
 Run `"$PYO3_PYTHON" -B "$M/market_pilot.py" pilot` only in the authorized isolated worktree. It requires the already-staged Campaign A inputs in the sibling research worktree, copies only the approved tapes and immediate kline/OI context by SHA-256, and refuses an existing output root. It runs observed and timed Replay pairs on August 1 and 4 and a serial scratch Cribado build over August 1–2. A second build in each lane exits at the first durable checkpoint, and a fresh process must report resume at August 2. Compare the saved state continuation against both uninterrupted lanes, including first-day artifact invariance. The whole run is serial; do not overlap its timing with other benchmark or suite workloads. No production changes are authorized by the pilot.
+
+### Observed market results
+
+Harness commit `03f4171a1b7e3955ad54ea0e76c2aeaaae202daf`, job 175. All 13 staged files matched the original manifest and were unchanged after the pilot. Source manifest SHA-256: `ad33223cd1095b0143b8838f4669ecc91ba4313961911044b3335cb5975e0673`. Both lanes use the same Rust VP code; the measured difference is incremental to it.
+
+| Workload | Python wall | Rust wall | Reduction | Parity |
+| --- | ---: | ---: | ---: | --- |
+| Aug 1 Replay, median of two alternating pairs | 43.382 s | 36.169 s | 16.6% | 399,219 ticks, 18,364,074 ordered writes, 50 entry signals/trades, 141 native fills |
+| Aug 4 Replay, median of two alternating pairs | 87.127 s | 69.318 s | 20.4% | 927,811 ticks, 42,679,306 ordered writes, 50 entry signals/trades, 126 native fills |
+| Aug 1–2 Cribado, one uninterrupted pair | 321.134 s | 301.476 s | 6.1% | 958,544 ticks and 576 snapshots, all payloads exact except `metadata.cache_dir` |
+
+The faster lane won all four timed Replay pairs. In a separate observed pair on each date, both BarStats conditions were evaluated, ordered publications and stable `OrderFilled` fields matched, and metrics, trade ledgers, equity, and execution evidence were byte-identical. The diagnostic strategy reached its trading cap on both days; this is fidelity evidence for the observed paths, not a result about edge, all strategy regimes, or paper/live.
+
+For checkpoint continuation, the controlled stop returned 75 **after** the durable day-1 checkpoint in each lane. Fresh processes returned 0 and logged `1/2 day(s) already replayed, next day 2026-08-02`; neither refused or replayed day 1. The first-day artifact bytes were unchanged, the checkpoint was retired on success, and resumed payloads matched the uninterrupted outputs on both days.
+
+Artifacts: `results/bar_stats/market-pilot-v1/{inputs,replay-evidence,cache-evidence}.json` and the per-process logs in the same directory. Separate from the Replay medians, the builder has only one timed market pair, cold chunk 0, and a single worker. No 60-day warmup or production rebuild speed was measured. Do not extrapolate to 300 days or add this percentage to the earlier VP gain. BarStats v2 is a candidate for an explicitly authorized integration and broader fidelity validation, not an installed or promoted change.
