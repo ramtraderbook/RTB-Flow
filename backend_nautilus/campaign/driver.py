@@ -849,7 +849,10 @@ class CampaignDriver:
                 field = {'cribado': 'cribado_results_dir', 'replay': 'replay_results_dir',
                          'oos': 'oos_results_dir', 'wfo': 'wfo_json_path',
                          'sensitivity': 'robustness_json_path'}[gate_id]
-                stage_inputs = replace(stage_inputs, **{field: claim.run['output_ref']})
+                recovered = {field: claim.run['output_ref']}
+                if gate_id == 'wfo':
+                    recovered['wfo_workers'] = None
+                stage_inputs = replace(stage_inputs, **recovered)
         try:
             if gate_id == "oos":
                 gate_result = await self._run_oos_gate(

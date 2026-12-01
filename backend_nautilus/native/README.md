@@ -1,12 +1,11 @@
 # Native Volume Profile
 
-This package contains the experimental Windows GNU CPython 3.14 extension,
-its Rust source, and a fail-closed SHA-256 loader. It does not provide a
+This package contains the Windows GNU CPython 3.14 extension used by the
+Nautilus Volume Profile actor, its Rust source, and a fail-closed SHA-256 loader. It does not provide a
 Python fallback. The active artifact is
 `artifacts/eb9988b9eb816d16/rtb_vp_actor.pyd`, SHA-256
 `eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954834d28`.
-This repin adds pickle state support; the previous `83b1ca769f87927a`
-artifact remains available but is not loaded. Checkpoint capture serializes
+The active artifact supports pickle state. Checkpoint capture serializes
 actor, snapper, and registry state in one pickle stream; pickle memoization
 preserves references to the same tracker across those structures. The native
 round-trip test verifies that identity and subsequent behavior.
@@ -37,7 +36,11 @@ Editing the hashed indicator requires the owner's cache-invalidation approval;
 this procedure does not authorize a cache rebuild, merge, or deployment.
 
 The extension is platform/interpreter-specific. A missing, incompatible or
-mismatched binary raises `RuntimeError`; no alternative runtime is selected.
+mismatched binary raises `ImportError`; no alternative runtime is selected.
+The loader holds a Windows read handle that denies writers and replacement
+from the digest computation through native initialization. It loads the pinned
+artifact in place in the trusted checkout; it does not create, reuse, or delete
+temporary DLLs.
 The inherited Stage 1 comment in `src/lib.rs` mentioning a Python fallback is
 historical and does not describe this loader or the production publication path.
 The tested Python-reference input domain is narrower at the native boundary:

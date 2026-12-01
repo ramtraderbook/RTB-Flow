@@ -40,6 +40,8 @@ def _write_metrics(argv, **overrides):
         "date_to": date_to,
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "VALIDATED",
+        "result_class": "VALIDATED",
+        "days_missing": [],
         "total_pnl_pct": 0.0,
         "total_pnl": total_pnl,
         "total_trades": 0,

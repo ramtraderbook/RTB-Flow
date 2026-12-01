@@ -1,0 +1,24 @@
+{
+  "target": "74e1365c..e3f2b9f3 + fix delta 1a9d05bb",
+  "round": 2,
+  "fixes": {
+    "JD-A-001": "verified (both)",
+    "JD-A-002": "verified/corroborated (campaign tree-kill remains out of scope)",
+    "JD-A-003": "verified (side effect JD-B-R1-001)",
+    "JD-A-004": "B verified with inherent path-load residual; A claimed regression WITHOUT proof (nonconforming shape) -> contradiction",
+    "JD-A-005": "verified (both)",
+    "JD-A-006": "corroborated; residual sibling path open (kline 1M/6M/1Y NaN rows still raise)"
+  },
+  "new_warnings": [
+    [
+      "JD-B-R1-001",
+      "result_class gate widening: stale/missing fidelity summary now hard-fails WFO/optimizer/scenarios with an unclear message"
+    ],
+    [
+      "JD-B-R1-002",
+      "per-process temp pyd copies leak on Windows; unbounded temp growth under parallel lanes"
+    ]
+  ],
+  "verdict": "pending owner decision: contradiction on JD-A-004 and optional round 2 for the warnings",
+  "fix_executor_note": "jd-fix-agent dispatch validator rejected well-formed IDs five times (tooling defect); fixes executed by a bounded ordinary worker with the same frozen ledger, surfaces and tests"
+}

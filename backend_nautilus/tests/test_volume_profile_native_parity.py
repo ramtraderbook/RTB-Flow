@@ -175,6 +175,91 @@ def test_pickle_roundtrip_and_shared_tracker_identity():
     assert bits(tracker.check_touched(100.0)) == bits(clone_tracker.check_touched(100.0)) == bits(py_tracker.check_touched(100.0))
 
 
+@pytest.mark.parametrize('method', ['seed_current_bar', 'seed_trade_based'])
+@pytest.mark.parametrize('field', ['high', 'low', 'close', 'volume'])
+def test_nan_kline_seed_matches_python_reference(monkeypatch, method, field):
+    vp = importlib.import_module('backend_nautilus.indicators.general.volume_profile')
+    bars = [dict(high=110.0, low=90.0, close=100.0, volume=5.0),
+            dict(high=120.0, low=100.0, close=110.0, volume=3.0)]
+    bars[1][field] = float('nan')
+    native = vp.VolumeProfileCalculator()
+    with monkeypatch.context() as patch:
+        patch.setattr(vp, '_VPCalculator', vp.PyVPCalculator)
+        patch.setattr(vp, '_KlineVPCalculator', vp.PyKlineVPCalculator)
+        patch.setattr(vp, 'NakedVPOCTracker', vp.PyNakedVPOCTracker)
+        reference = vp.VolumeProfileCalculator()
+    args = ('4h', 123, bars) if method == 'seed_current_bar' else ('4h', bars)
+    getattr(reference, method)(*args)
+    getattr(native, method)(*args)
+    assert bits(native._trade_calcs['4h'].compute()) == bits(reference._trade_calcs['4h'].compute())
+
+
+def test_broken_native_loader_is_import_error(monkeypatch, tmp_path):
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    monkeypatch.setattr(native, 'PYD_PATH', tmp_path / 'missing.pyd')
+    with pytest.raises(ImportError, match='native VP extension unavailable or invalid') as caught:
+        native.load_native()
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.parametrize('load_fails', [False, True])
+def test_loader_holds_artifact_during_native_import(monkeypatch, tmp_path, load_fails):
+    from hashlib import sha256
+    from pathlib import Path
+
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    source = tmp_path / 'rtb_vp_actor.pyd'
+    replacement = tmp_path / 'different.pyd'
+    data = b'verified extension bytes'
+    source.write_bytes(data)
+    replacement.write_bytes(b'not the verified extension')
+    monkeypatch.setattr(native, 'PYD_PATH', source)
+    monkeypatch.setattr(native, 'PINNED_SHA256', sha256(data).hexdigest())
+    expected = SimpleNamespace(RustVPCalculator=object, RustKlineVPCalculator=object,
+                               RustNakedVPOCTracker=object)
+    seen = []
+
+    def assert_locked(stage):
+        seen.append(stage)
+        with pytest.raises(PermissionError):
+            source.write_bytes(b'changed after verification')
+        with pytest.raises(PermissionError):
+            replacement.replace(source)
+        assert source.read_bytes() == data
+
+    class Loader:
+        name = 'rtb_vp_actor'
+
+        def __init__(self, name, path):
+            assert name == self.name
+            assert Path(path) == source.resolve()
+            assert_locked('loader')
+
+        def exec_module(self, module):
+            assert module is expected
+            assert_locked('exec')
+            if load_fails:
+                raise ImportError('synthetic extension refusal')
+
+    def create_module(spec):
+        assert_locked('create')
+        return expected
+
+    monkeypatch.setattr(native, 'ExtensionFileLoader', Loader)
+    monkeypatch.setattr(native, 'spec_from_loader', lambda *args: object())
+    monkeypatch.setattr(native, 'module_from_spec', create_module)
+    if load_fails:
+        with pytest.raises(ImportError, match='synthetic extension refusal') as caught:
+            native.load_native()
+        assert str(caught.value.__cause__) == 'synthetic extension refusal'
+    else:
+        assert native.load_native() is expected
+    assert seen == ['loader', 'create', 'exec']
+    # The guard is released on success and on extension-loader failure.
+    replacement.replace(source)
+    assert source.read_bytes() == b'not the verified extension'
+
+
 def test_integer_kline_and_compatibility_views():
     vp = importlib.import_module('backend_nautilus.indicators.general.volume_profile')
     calc = vp._KlineVPCalculator('1M', 'kline_1h', 3)
@@ -191,12 +276,12 @@ def test_integer_kline_and_compatibility_views():
 def test_loader_missing_and_wrong_hash(monkeypatch, tmp_path):
     native = importlib.import_module('backend_nautilus.native.vp_native')
     monkeypatch.setattr(native, 'PYD_PATH', tmp_path / 'missing.pyd')
-    with pytest.raises(RuntimeError, match='native VP'):
+    with pytest.raises(ImportError, match='native VP'):
         native.load_native()
     bad = tmp_path / 'wrong.pyd'
     bad.write_bytes(b'not a native module')
     monkeypatch.setattr(native, 'PYD_PATH', bad)
-    with pytest.raises(RuntimeError, match='native VP'):
+    with pytest.raises(ImportError, match='native VP'):
         native.load_native()
 
 @pytest.mark.parametrize("present", [False, True])
@@ -215,7 +300,7 @@ def test_bad_native_input_is_rejected_before_extension_loading(monkeypatch, tmp_
         pytest.fail("unverified artifact reached the extension loader")
 
     monkeypatch.setattr(native, "ExtensionFileLoader", unexpected_loader)
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(ImportError) as caught:
         native.load_native()
 
     cause = caught.value.__cause__
@@ -227,3 +312,84 @@ def test_bad_native_input_is_rejected_before_extension_loading(monkeypatch, tmp_
         assert type(cause) is FileNotFoundError
         assert not artifact.exists()
     assert str(caught.value) == f"native VP extension unavailable or invalid: {cause}"
+
+def test_kline_update_paths_skip_nan_rows_like_python(volume_profile_module=None):
+    """JD round 2: window FIRST, filter SECOND; NaN rows in 1h/1D updates match Python."""
+    import math
+    import backend_nautilus.indicators.general.volume_profile as vp
+
+    def rows(count, base=100.0):
+        return [dict(high=base + i, low=base + i - 1, close=base + i - 0.5, volume=1.0 + i % 3,
+                     timestamp=i) for i in range(count)]
+
+    nan_row = dict(high=float('nan'), low=float('nan'), close=float('nan'), volume=1.0, timestamp=999)
+    for method, count, fed_tfs in (("update_from_klines_1h", 730, ("1M",)),
+                                   ("update_from_klines_1d", 400, ("6M", "1Y"))):
+        data = rows(count)
+        data[5] = dict(nan_row)          # outside the 1M window for 1h (730-720=10)
+        data[-3] = dict(nan_row)         # inside every window
+        native = vp.VolumeProfileCalculator()
+        getattr(native, method)(data)    # must not raise
+        for tf in fed_tfs:
+            calc = native._kline_calcs[tf]
+            current = calc.get_current()
+            assert current and all(not math.isnan(v) for v in current.values()
+                                   if isinstance(v, float)), (method, tf)
+
+
+def test_native_import_does_not_create_or_remove_temp_files(monkeypatch, tmp_path):
+    """A filename prefix and age do not establish ownership of a temp file."""
+    import os
+    import tempfile
+    import time
+
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    unrelated = tmp_path / 'rtb_vp_actor_unrelated.pyd'
+    unrelated.write_bytes(b'not created by the loader')
+    oldest = time.time() - 3600
+    os.utime(unrelated, (oldest, oldest))
+    recent = tmp_path / 'rtb_vp_actor_recent.pyd'
+    recent.write_bytes(b'other process copy')
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+
+    module = native.load_native()
+
+    assert hasattr(module, 'RustVPCalculator')
+    assert {p.name for p in tmp_path.iterdir()} == set(before)
+    for name, (content, mtime_ns) in before.items():
+        path = tmp_path / name
+        assert path.read_bytes() == content
+        assert path.stat().st_mtime_ns == mtime_ns
+
+
+def test_fresh_native_imports_share_artifact_read_lock(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    sentinel = tmp_path / 'rtb_vp_actor_other_process.pyd'
+    sentinel.write_bytes(b'not owned by the loader')
+    before = (sentinel.read_bytes(), sentinel.stat().st_mtime_ns)
+    env = dict(os.environ, TEMP=str(tmp_path), TMP=str(tmp_path), TMPDIR=str(tmp_path))
+    root = Path(__file__).resolve().parents[2]
+    command = [sys.executable, '-B', '-c',
+               'from backend_nautilus.native.vp_native import RustVPCalculator; '
+               'print(RustVPCalculator.__name__)']
+
+    def fresh_import(_):
+        return subprocess.run(command, cwd=root, env=env, capture_output=True,
+                              text=True, timeout=15, check=False)
+
+    with native._open_locked_artifact(native.PYD_PATH):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(fresh_import, range(4)))
+
+    for result in results:
+        assert (result.returncode, result.stdout, result.stderr) == (0, 'RustVPCalculator\n', '')
+    assert list(tmp_path.iterdir()) == [sentinel]
+    assert (sentinel.read_bytes(), sentinel.stat().st_mtime_ns) == before

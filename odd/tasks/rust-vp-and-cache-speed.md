@@ -37,4 +37,22 @@ Branch `exp/rust-vp-actor` from master `7e5a984f`. Two owner-approved lines: (A)
 - L4 (prior Rust campaign): only VP kernels were ported; phase B was bit-exact over 709M registry writes (needed CPython>=3.12 Neumaier `sum()` replication); fused C gave −28%/−33% on two windows; failures came from non-native inputs (numpy.float32, NaN) — closed by a typed fail-closed contract. NO_GO was insufficient gain vs cache invalidation, not fidelity.
 - L5 (owner): "Adoptarlo igual, con plan de integración (Recomendado)" — adoption approved subject to the integration plan.
 - L6 (owner, authorization): "Apruebo implementar, pero el rebuild lo decido yo después" — authorizes editing exactly `backend_nautilus/indicators/general/volume_profile.py`, `backend_nautilus/backtest/actor_planner.py`, `backend_nautilus/indicators/general/oi_tracker_actor.py` on this isolated branch, acknowledging the 300 installed cache days stop being reusable on deploy (recoverable by rollback; files not deleted). Rebuild, merge and deploy are a SEPARATE owner decision after evidence (T10).
+- L8 (standing clarification for every worker): the CLAUDE.md rule "Nunca hacer build después de cambios" refers to the FRONTEND bundle (npm build) of the operational checkout. It has never applied to compiling the native crate in this isolated worktree: `cargo build/test` inside `backend_nautilus/native/` is authorized and REQUIRED for this program. Do not stop for that rule.
+- L7 (owner, 2026-12-01): "dime que otra parte del motor de backtesting, indicadores o motor de cacheo podemos migrar a rust... la migración es valida solo cuando nos ayuda a disminuir el tiempo de backtesting y cacheo sin perder fidelidad ni determinismo... tenemos que migrar todo lo que me recomiende para luego realizar un solo cacheo." Phase 2 adoption wave authorized: BarStats, OHLCV, VWAP, Delta+CVD calculators, each gated by byte-identical real A/B; single rebuild at the end covers everything; Lab stays on 7e5a984f meanwhile. Judgment Day launched over the merged session range 74e1365c..e3f2b9f3 (judges A/B running).
+
+## Tasks (phase 2 wave)
+
+- [ ] T11 BarStats calculator to Rust (hashed: indicators/general/bar_stats.py + bar_stats_actor.py bindings), differential oracle, real A/B byte-identical and not slower.
+- [ ] T12 OHLCV calculator to Rust, same gates.
+- [ ] T13 VWAP to Rust, same gates.
+- [ ] T14 Delta + CVD to Rust, same gates.
+- [ ] T15 Revisit the VP per-tick batched crossing with a REAL A/B (synthetic said slower; decide on replay evidence).
+- [ ] T16 Final combined A/B + suite + Judgment Day for the wave; then STOP: single owner-ordered rebuild covering everything.
+
+## Post-judgment delivery
+
+- [ ] T17 [S2,S5] Remove the native loader's global temporary-file sweep without weakening verified loading; verify PR #305 at the new exact head. Route: parent implementation and independent verifier. Risk: items 2, 4. Commits: `e25b2121` (loader), `3fe52337` (shared-runner fixtures); exact-SHA delivery pending.
+- L9 (owner, verbatim): "ok contijua resuelve y cumple los objetivos establecidos"
+- Delivery evidence: 307f0cf5 loaded in 12/12 fresh parallel imports, but in private test storage its prefix/age sweep deleted a file never created by the loader. The replacement holds a Windows read handle denying write and replacement from hashing through native module creation and execution. Focused RED: 3 failed. GREEN: 22 passed, including four fresh subprocesses importing the pinned artifact while another process holds the read handle; fixture-owned temporary paths unchanged. Independent static verification found no blocker; its linked-worktree runtime probes were unavailable. Artifact and candidate cache identity `71d97a5112bbd6be` are unchanged. Implementation slice is `backend_nautilus/native/vp_native.py`, its tests and usage README; this does not change the terminal Judgment Day verdict or authorize a cache rebuild.
+- Suite at `307f0cf5`: 8,205 passed, 32 failed, 57 skipped, 39 deselected. Ten WFO/scenario test modules emitted mocked replay artifacts without `result_class`; the shared guard correctly rejected them. `3fe52337` aligns positive and negative fixture payloads with the runner contract without relaxing production checks (84 focused passed, 1 skipped; exact-head gates: 189 passed, GATE_PASS). Full-suite evidence is bound to the exact candidate SHA; neither the loader test evidence nor the partial suite authorizes merge on its own.
 

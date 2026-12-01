@@ -661,7 +661,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
         return {"VWAPActor"}
     if _has_any_prefix(key, ("vwap_weekly", "vwap_monthly", "vwap_semiannual", "vwap_annual")):
         return {"VwapMultiperiodActor"}
-    if _has_any_prefix(key, ("vpoc_", "vah_", "val_", "naked_vpoc", "value_area_state_")):
+    if _has_any_prefix(key, ("vpoc_", "vah_", "val_", "naked_vpoc")) or key in {
+        f"value_area_state_{tf}" for tf in ("4h", "1D", "1W", "1M", "6M", "1Y")
+    }:
         return {"VolumeProfileActor"}
     if _has_any_prefix(key, ("price_high_", "price_low_", "price_range_", "price_daily_", "price_weekly_")):
         return {"PriceLevelsActor"}

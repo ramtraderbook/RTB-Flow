@@ -72,6 +72,8 @@ def test_fee_only_stress_with_zero_baseline_slippage_does_not_raise_guard(tmp_pa
             "date_to": "2026-02-22",
             "execution_mode": "nautilus_trade_fill",
             "validation_status": "VALIDATED",
+            "result_class": "VALIDATED",
+            "days_missing": [],
             "total_pnl_pct": 1.0,
             "total_pnl": total_pnl,
             "total_trades": 3,

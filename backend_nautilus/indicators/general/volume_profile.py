@@ -844,6 +844,22 @@ if _NATIVE_VP_PIN != "eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954
 
 # ─── VolumeProfileCalculator ───────────────────────────────────────────────────
 
+def _windowed_valid_kline_rows(klines: list, maxlen: int) -> list:
+    """Replicate deque(maxlen) windowing, THEN the Python build-profile skip.
+
+    Mirrors `_KlineVPCalculator`: rows enter the bounded window unfiltered and
+    `_build_profile` ignores rows whose typical price or volume is not > 0
+    (False for NaN). Order of operations matters for bit-identical output.
+    """
+    windowed = klines[-maxlen:] if len(klines) > maxlen else klines
+    kept = []
+    for k in windowed:
+        tp = (k.get("high", 0) + k.get("low", 0) + k.get("close", 0)) / 3
+        if tp > 0 and k.get("volume", 0) > 0:
+            kept.append(k)
+    return kept
+
+
 class VolumeProfileCalculator:
     """Coordinador principal del Volume Profile.
 
@@ -1082,6 +1098,11 @@ class VolumeProfileCalculator:
         return None
 
     # ─── Actualización con klines (kline-based TFs) ─────────────────────────
+    # JD round 2 (JD-A-006 residual): the Python `_KlineVPCalculator` kept every
+    # row inside its deque window and only skipped invalid rows in
+    # `_build_profile` (`tp > 0 and vol > 0`, False for NaN). To stay
+    # bit-identical, the native path must WINDOW FIRST and filter SECOND —
+    # filtering before the window would shift which rows the window holds.
 
     def update_from_klines_1h(self, klines: list[dict]) -> None:
         """Actualiza el perfil 1M (monthly) con klines 1h.
@@ -1092,7 +1113,7 @@ class VolumeProfileCalculator:
         """
         if not klines:
             return
-        self._kline_calcs["1M"].update_from_klines_1h(klines)
+        self._kline_calcs["1M"].update_from_klines_1h(_windowed_valid_kline_rows(klines, 720))
         self._kline_1h_loaded = True
         logger.debug("VP 1M actualizado con %d klines 1h", len(klines))
 
@@ -1105,8 +1126,8 @@ class VolumeProfileCalculator:
         """
         if not klines:
             return
-        self._kline_calcs["6M"].update_from_klines_1d(klines[-180:] if len(klines) > 180 else klines)
-        self._kline_calcs["1Y"].update_from_klines_1d(klines[-365:] if len(klines) > 365 else klines)
+        self._kline_calcs["6M"].update_from_klines_1d(_windowed_valid_kline_rows(klines, 180))
+        self._kline_calcs["1Y"].update_from_klines_1d(_windowed_valid_kline_rows(klines, 365))
         self._kline_1d_loaded = True
         logger.debug("VP 6M/1Y actualizado con %d klines 1D", len(klines))
 
@@ -1117,7 +1138,8 @@ class VolumeProfileCalculator:
         if tf not in self._trade_calcs:
             return
         calc = self._trade_calcs[tf]
-        calc.seed_from_klines(klines)
+        calc.seed_from_klines([k for k in klines if k.get('high', 0) > 0 and k.get('low', 0) > 0
+                               and k.get('close', 0) > 0 and k.get('volume', 0) > 0])
         self._bar_starts[tf] = int(bar_start_ms)
         calc._bar_start_ms = int(bar_start_ms)
 
@@ -1136,7 +1158,10 @@ class VolumeProfileCalculator:
             klines: Lista de klines con high, low, close, volume.
         """
         if tf in self._trade_calcs:
-            self._trade_calcs[tf].seed_from_klines(klines)
+            self._trade_calcs[tf].seed_from_klines(
+                [k for k in klines if k.get('high', 0) > 0 and k.get('low', 0) > 0
+                 and k.get('close', 0) > 0 and k.get('volume', 0) > 0]
+            )
             logger.info("VP %s pre-cargado con %d klines", tf, len(klines))
 
     # ─── Indicadores ─────────────────────────────────────────────────────────

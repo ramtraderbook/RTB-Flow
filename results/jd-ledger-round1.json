@@ -1,0 +1,70 @@
+{
+  "target": "74e1365c..e3f2b9f3 (frozen)",
+  "round": 1,
+  "confirmed_warning": [
+    [
+      "JD-A-005+JD-B-001",
+      "campaign resume with --wfo-workers crashes after a recovered WFO report; claim held until lease expiry"
+    ],
+    [
+      "JD-A-006+JD-B-007",
+      "klines_spine loses graceful degradation: loader raises RuntimeError where ImportError was handled; native seed rejects NaN kline rows Python silently skipped"
+    ]
+  ],
+  "suspects_single_judge": [
+    [
+      "JD-A-001",
+      "planner accepts value_area_state_{5m,15m,1h} never published"
+    ],
+    [
+      "JD-A-002/JD-B-002",
+      "deterministic WFO segment dirs shared across invocations; parallel path never terminates in-flight children on interrupt; campaign cancel has no tree kill"
+    ],
+    [
+      "JD-A-003",
+      "run_segment read-back ignores days_missing/result_class"
+    ],
+    [
+      "JD-A-004",
+      "TOCTOU between pyd hash and extension load"
+    ],
+    [
+      "JD-A-007",
+      "non-atomic rejection mutates state before raising"
+    ],
+    [
+      "JD-A-008",
+      "self-referential full-publication test"
+    ],
+    [
+      "JD-B-003",
+      "Popen admission branch untested"
+    ],
+    [
+      "JD-B-004",
+      "vp_native.py outside the hashed surface"
+    ],
+    [
+      "JD-B-005",
+      "A/B fixtures insensitive to VP keys; oracle ranges narrow"
+    ],
+    [
+      "JD-B-006",
+      "no reproducible-build binding of pyd to Rust source; dead exports"
+    ],
+    [
+      "JD-B-008",
+      "ODD ledger says STOP though merge happened (owner DID authorize merge-only in chat: recorded here)"
+    ],
+    [
+      "JD-B-009",
+      "single RAM probe; timeouts not scaled"
+    ],
+    [
+      "JD-B-010",
+      "README rollback artifact stale; sibling planner keys unmapped"
+    ]
+  ],
+  "contradictions": "severity only (A rates 4 CRITICAL that B reports as WARNING or omits); no factual contradiction",
+  "verdict_pending": "owner decision on correction round"
+}
