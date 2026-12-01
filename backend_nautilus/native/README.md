@@ -3,8 +3,13 @@
 This package contains the experimental Windows GNU CPython 3.14 extension,
 its Rust source, and a fail-closed SHA-256 loader. It does not provide a
 Python fallback. The active artifact is
-`artifacts/83b1ca769f87927a/rtb_vp_actor.pyd`, SHA-256
-`83b1ca769f87927aff690e12e58e202c74e1a9ff8e81c249a6b079a70a2b1fb1`.
+`artifacts/eb9988b9eb816d16/rtb_vp_actor.pyd`, SHA-256
+`eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954834d28`.
+This repin adds pickle state support; the previous `83b1ca769f87927a`
+artifact remains available but is not loaded. Checkpoint capture serializes
+actor, snapper, and registry state in one pickle stream; pickle memoization
+preserves references to the same tracker across those structures. The native
+round-trip test verifies that identity and subsequent behavior.
 The pure-Python calculator classes remain in `volume_profile.py` as
 `PyVPCalculator`, `PyKlineVPCalculator`, and `PyNakedVPOCTracker` for parity.
 

@@ -4,8 +4,8 @@ from importlib.machinery import ExtensionFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
-PYD_PATH = Path(__file__).resolve().parent / "artifacts" / "83b1ca769f87927a" / "rtb_vp_actor.pyd"
-PINNED_SHA256 = "83b1ca769f87927aff690e12e58e202c74e1a9ff8e81c249a6b079a70a2b1fb1"
+PYD_PATH = Path(__file__).resolve().parent / "artifacts" / "eb9988b9eb816d16" / "rtb_vp_actor.pyd"
+PINNED_SHA256 = "eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954834d28"
 
 
 def load_native():

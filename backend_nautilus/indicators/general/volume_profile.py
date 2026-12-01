@@ -839,7 +839,7 @@ from backend_nautilus.native.vp_native import (
     RustNakedVPOCTracker as NakedVPOCTracker,
 )
 
-if _NATIVE_VP_PIN != "83b1ca769f87927aff690e12e58e202c74e1a9ff8e81c249a6b079a70a2b1fb1":
+if _NATIVE_VP_PIN != "eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954834d28":
     raise RuntimeError("native VP pin differs from the cache-hashed indicator pin")
 
 # ─── VolumeProfileCalculator ───────────────────────────────────────────────────

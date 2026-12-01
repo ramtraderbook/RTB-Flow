@@ -5,7 +5,7 @@ use crate::exact_f64;
 #[derive(Clone)]
 struct Entry { price: f64, timeframe: String, date_formed: String, volume: f64 }
 
-#[pyclass]
+#[pyclass(module = "backend_nautilus.native.vp_native")]
 pub struct RustNakedVPOCTracker { categories: [Vec<Entry>; 4] }
 
 impl RustNakedVPOCTracker {
@@ -28,6 +28,32 @@ impl RustNakedVPOCTracker {
 impl RustNakedVPOCTracker {
     #[new]
     fn new() -> Self { Self { categories: std::array::from_fn(|_| Vec::new()) } }
+    fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let inner = slf.borrow();
+        let categories = PyList::empty(py);
+        for group in &inner.categories {
+            let rows = PyList::empty(py);
+            for e in group { rows.append((e.price, &e.timeframe, &e.date_formed, e.volume))?; }
+            categories.append(rows)?;
+        }
+        let state = PyDict::new(py);
+        state.set_item("categories", categories)?;
+        let args = PyTuple::empty(py);
+        PyTuple::new(py, [slf.get_type().into_any(), args.into_any(), state.into_any()])
+    }
+
+    fn __setstate__(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+        let value = state.get_item("categories")?.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing tracker categories"))?;
+        let groups: Vec<Vec<(f64, String, String, f64)>> = value.extract()?;
+        if groups.len() != 4 { return Err(pyo3::exceptions::PyValueError::new_err("invalid tracker categories")); }
+        let mut categories: [Vec<Entry>; 4] = std::array::from_fn(|_| Vec::new());
+        for (i, group) in groups.into_iter().enumerate() {
+            categories[i] = group.into_iter().map(|(price,timeframe,date_formed,volume)| Entry { price, timeframe, date_formed, volume }).collect();
+        }
+        self.categories = categories;
+        Ok(())
+    }
+
     fn _get_tolerance<'py>(&self, py: Python<'py>, timeframe: &str, price: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         // History supplies numpy.float64, a Python float subclass. Preserve its
         // multiplication semantics, but keep non-floats and nonfinite values closed.

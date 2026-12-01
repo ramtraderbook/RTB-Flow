@@ -1,7 +1,9 @@
 """Permanent fail-closed native VP and Python-oracle parity checks."""
 import importlib
+import pickle
 import inspect
 import textwrap
+from types import SimpleNamespace
 import random
 import struct
 
@@ -106,6 +108,71 @@ def test_full_wrapper_publication_against_python(monkeypatch):
                  'quantity': 0.1, 'is_buyer_maker': bool(i%2)}
         assert bits(reference.update_trade(trade)) == bits(native.update_trade(trade))
         assert bits(python_publish(reference)) == bits(native.get_indicators())
+
+
+def test_pickle_roundtrip_and_shared_tracker_identity():
+    vp = importlib.import_module('backend_nautilus.indicators.general.volume_profile')
+    trade = vp._VPCalculator('4h', max_bars=3)
+    kline = vp._KlineVPCalculator('1M', 'kline_1h', 3)
+    tracker = vp.NakedVPOCTracker()
+    py_trade = vp.PyVPCalculator('4h', max_bars=3)
+    py_kline = vp.PyKlineVPCalculator('1M', 'kline_1h', 3)
+    py_tracker = vp.PyNakedVPOCTracker()
+    bars = [{'high': p, 'low': p, 'close': p, 'volume': v}
+            for p, v in ((100.0, 1.0), (110.0, 4.0), (120.0, 1.0))]
+    for t in (trade, py_trade):
+        t._bar_start_ms = 123456
+        t.add_trade(100.0, 0.1, False)
+        t.on_bar_close()
+        t.add_trade(110.0, 0.2, True)
+    for k in (kline, py_kline): k.update_from_klines_1h(bars)
+    for t in (tracker, py_tracker): t.add(100.0, '4h', '2026-01-01', 1.0)
+    trade.extra = {'tracker': tracker, 'self': trade}
+    kline.extra = {'tracker': tracker}
+    from backend_nautilus.backtest.state_checkpoint import actor_names, capture_state, restore_state
+    actors = [SimpleNamespace(calc=trade, tracker=tracker), SimpleNamespace(calc=kline, tracker=tracker)]
+    registry = SimpleNamespace(_store={'tracker': tracker})
+    snapper = SimpleNamespace(tracker=tracker)
+    payload = capture_state(actors, registry, snapper)
+    fresh = [SimpleNamespace(), SimpleNamespace()]
+    new_registry = SimpleNamespace(_store={})
+    new_snapper = SimpleNamespace()
+    restore_state(payload, fresh, new_registry, new_snapper, expected_actor_names=actor_names(actors))
+    shared = fresh[0].tracker
+    assert shared is fresh[1].tracker is new_registry._store['tracker'] is new_snapper.tracker
+    assert fresh[0].calc.extra['tracker'] is shared
+    assert fresh[1].calc.extra['tracker'] is shared
+    assert bits(fresh[0].calc.compute()) == bits(trade.compute())
+    assert bits(fresh[1].calc.nearest_nodes(115.0)) == bits(kline.nearest_nodes(115.0))
+    bundle = (trade, kline, tracker, tracker, kline._klines, kline.get_current(), trade.__dict__, kline.__dict__)
+    serialized = pickle.dumps(bundle, protocol=pickle.HIGHEST_PROTOCOL)
+    assert serialized == pickle.dumps(bundle, protocol=pickle.HIGHEST_PROTOCOL)
+    clone_trade, clone_kline, clone_tracker, duplicate, klines_alias, current_alias, trade_dict, kline_dict = pickle.loads(serialized)
+    py_instance = SimpleNamespace(value=1)
+    py_clone, py_dict = pickle.loads(pickle.dumps((py_instance, py_instance.__dict__)))
+    assert (clone_trade.__dict__ is trade_dict) == (py_clone.__dict__ is py_dict)
+    assert (clone_kline.__dict__ is kline_dict) == (py_clone.__dict__ is py_dict)
+    assert clone_trade.__dict__ == trade_dict
+    assert clone_kline.__dict__ == kline_dict
+    assert clone_tracker is duplicate
+    assert clone_trade.extra['self'] is clone_trade
+    assert clone_kline._klines is klines_alias
+    assert clone_kline.get_current() is current_alias
+    assert clone_kline.rebuild_version == kline.rebuild_version
+    assert clone_kline.candidate_cache_version == kline.candidate_cache_version
+    assert bits(clone_kline.get_current()) == bits(kline.get_current()) == bits(py_kline.get_current())
+    assert bits(clone_kline.nearest_nodes(115.0)) == bits(kline.nearest_nodes(115.0)) == bits(py_kline.nearest_nodes(115.0))
+    assert bits(clone_trade.__reduce__()[2]['closed']) == bits(trade.__reduce__()[2]['closed']) == bits(list(py_trade._bar_profiles))
+    assert clone_trade.extra['tracker'] is clone_tracker
+    assert clone_kline.extra['tracker'] is clone_tracker
+    assert clone_trade._bar_start_ms == trade._bar_start_ms
+    for t in (trade, clone_trade, py_trade): t.add_trade(120.0, 0.3, False)
+    assert bits(trade.compute()) == bits(clone_trade.compute()) == bits(py_trade.compute())
+    assert bits(trade.on_bar_close()) == bits(clone_trade.on_bar_close()) == bits(py_trade.on_bar_close())
+    for k in (kline, clone_kline, py_kline): k.update_from_klines_1d(bars[1:])
+    assert bits(kline.get_current()) == bits(clone_kline.get_current()) == bits(py_kline.get_current())
+    assert bits(kline.nearest_nodes(115.0)) == bits(clone_kline.nearest_nodes(115.0)) == bits(py_kline.nearest_nodes(115.0))
+    assert bits(tracker.check_touched(100.0)) == bits(clone_tracker.check_touched(100.0)) == bits(py_tracker.check_touched(100.0))
 
 
 def test_integer_kline_and_compatibility_views():

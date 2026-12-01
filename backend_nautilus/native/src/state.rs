@@ -5,7 +5,7 @@ use crate::{exact_f64, vp_compute_core};
 #[derive(Clone)]
 struct Level { price: f64, vol: f64, buy: f64, sell: f64 }
 
-#[pyclass(dict)]
+#[pyclass(dict, module = "backend_nautilus.native.vp_native")]
 pub struct RustVPCalculator {
     #[pyo3(get)]
     timeframe: String,
@@ -18,6 +18,30 @@ pub struct RustVPCalculator {
 }
 
 impl RustVPCalculator {
+    fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let state = PyDict::new(py);
+        let levels = PyList::empty(py);
+        for l in &self.levels { levels.append((l.price, l.vol, l.buy, l.sell))?; }
+        let closed = PyList::empty(py);
+        for bar in &self.closed { closed.append(bar.bind(py))?; }
+        state.set_item("levels", levels)?;
+        state.set_item("bar_start_ms", self._bar_start_ms)?;
+        state.set_item("closed", closed)?;
+        Ok(state)
+    }
+
+    fn restore(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+        let field = |key| state.get_item(key)?.ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("missing VP state: {key}")));
+        let rows: Vec<(f64, f64, f64, f64)> = field("levels")?.extract()?;
+        let start = field("bar_start_ms")?.extract()?;
+        let bars = field("closed")?.cast_into::<PyList>()?;
+        let closed = bars.iter().map(|x| x.unbind()).collect();
+        self.levels = rows.into_iter().map(|(price, vol, buy, sell)| Level { price, vol, buy, sell }).collect();
+        self._bar_start_ms = start;
+        self.closed = closed;
+        Ok(())
+    }
+
     fn add(&mut self, price: f64, qty: f64, buy: f64, sell: f64) {
         let price = (price / 10.0).floor() * 10.0;
         let index = match self.levels.iter().position(|v| v.price == price) {
@@ -164,7 +188,7 @@ pub(crate) fn batch_trade<'py>(
     pyo3::types::PyTuple::new(py, output)
 }
 
-#[pyclass(dict)]
+#[pyclass(dict, module = "backend_nautilus.native.vp_native")]
 pub struct RustKlineVPCalculator {
     #[pyo3(get)] timeframe: String,
     #[pyo3(get)] kline_source: String,
@@ -187,6 +211,37 @@ impl RustKlineVPCalculator {
         let klines = py.import("collections")?.getattr("deque")?.call((), Some(&kwargs))?.unbind();
         Ok(Self { calc: RustVPCalculator::new(timeframe.clone(), 0), timeframe, kline_source,
                max_klines, rebuild_version: 0, candidate_cache_version: 0, peaks: Vec::new(), valleys: Vec::new(), _klines: klines, current: PyDict::new(py).unbind() })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let inner = slf.borrow();
+        let state = PyDict::new(py);
+        state.set_item("calc", inner.calc.snapshot(py)?)?;
+        state.set_item("klines", inner._klines.bind(py))?;
+        state.set_item("current", inner.current.bind(py))?;
+        state.set_item("rebuild_version", inner.rebuild_version)?;
+        state.set_item("candidate_cache_version", inner.candidate_cache_version)?;
+        state.set_item("peaks", inner.peaks.clone())?;
+        state.set_item("valleys", inner.valleys.clone())?;
+        state.set_item("dict", slf.as_any().getattr("__dict__")?)?;
+        let args = (inner.timeframe.clone(), inner.kline_source.clone(), inner.max_klines).into_pyobject(py)?;
+        pyo3::types::PyTuple::new(py, [slf.get_type().into_any(), args.into_any(), state.into_any()])
+    }
+
+    fn __setstate__(slf: &Bound<'_, Self>, state: &Bound<'_, PyDict>) -> PyResult<()> {
+        let field = |key| state.get_item(key)?.ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("missing kline state: {key}")));
+        {
+            let mut inner = slf.borrow_mut();
+            inner.calc.restore(&field("calc")?.cast_into::<PyDict>()?)?;
+            inner._klines = field("klines")?.unbind();
+            inner.current = field("current")?.cast_into::<PyDict>()?.unbind();
+            inner.rebuild_version = field("rebuild_version")?.extract()?;
+            inner.candidate_cache_version = field("candidate_cache_version")?.extract()?;
+            inner.peaks = field("peaks")?.extract()?;
+            inner.valleys = field("valleys")?.extract()?;
+        }
+        slf.as_any().getattr("__dict__")?.call_method1("update", (field("dict")?,))?;
+        Ok(())
     }
 
     fn update_from_klines_1h<'py>(&mut self, py: Python<'py>, klines: &Bound<'py, PyList>) -> PyResult<Bound<'py, PyDict>> {
@@ -273,6 +328,21 @@ impl RustVPCalculator {
     #[pyo3(signature=(timeframe, max_bars=50))]
     fn new(timeframe: String, max_bars: usize) -> Self {
         Self { timeframe, max_bars, _bar_start_ms: 0, levels: Vec::new(), closed: Vec::new() }
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let inner = slf.borrow();
+        let state = inner.snapshot(py)?;
+        state.set_item("dict", slf.as_any().getattr("__dict__")?)?;
+        let args = (inner.timeframe.clone(), inner.max_bars).into_pyobject(py)?;
+        pyo3::types::PyTuple::new(py, [slf.get_type().into_any(), args.into_any(), state.into_any()])
+    }
+
+    fn __setstate__(slf: &Bound<'_, Self>, state: &Bound<'_, PyDict>) -> PyResult<()> {
+        slf.borrow_mut().restore(state)?;
+        let attributes = state.get_item("dict")?.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing VP attribute state"))?;
+        slf.as_any().getattr("__dict__")?.call_method1("update", (attributes,))?;
+        Ok(())
     }
 
     fn add_trade(&mut self, price: &Bound<'_, PyAny>, qty: &Bound<'_, PyAny>, is_maker: bool) -> PyResult<()> {
