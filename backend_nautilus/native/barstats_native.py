@@ -11,7 +11,7 @@ from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 
 ARTIFACTS = Path(__file__).resolve().parent / "artifacts"
-PYD_PATH = ARTIFACTS / "6e0776e5d89b4b1d" / "rtb_barstats.pyd"
+PYD_PATH = ARTIFACTS / "04c4aa57a07278e0" / "rtb_barstats.pyd"
 _loaded: dict[str, object] = {}
 
 
@@ -75,3 +75,11 @@ def load_native(expected_sha256):
     globals().update(BarStatsCalculator=module.BarStatsCalculator, round_probe=module.round_probe)
     _loaded[expected_sha256] = module
     return module
+
+
+def __getattr__(name):
+    """Unpickling in a fresh process: load via the actor's pinned digest."""
+    if name in ('BarStatsCalculator', 'round_probe'):
+        import backend_nautilus.indicators.general.bar_stats_actor  # noqa: F401 (binds the digest)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

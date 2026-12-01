@@ -140,9 +140,65 @@ def test_non_float_inputs_are_rejected():
     with pytest.raises(TypeError):
         calc.update_oi(1)
     with pytest.raises(ValueError):
-        calc.update_oi(math.nan)
+        calc.update_trade({"timestamp": START_MS, "price": math.nan, "quantity": 1.0})
     with pytest.raises(KeyError):
         calc.update_trade({"timestamp": START_MS, "price": 1.0})
+
+
+def test_nan_oi_matches_reference():
+    """OILookup maps a null Parquet value to NaN; parity with Python, no abort."""
+    reference, candidate = Reference(), actor_module.BarStatsCalculator()
+    for calc in (reference, candidate):
+        calc.update_oi(60000.0)
+        calc.update_trade({"timestamp": START_MS, "price": 1.0, "quantity": 1.0, "is_buyer_maker": False})
+        calc.update_oi(math.nan)
+    for t in range(1, 12):
+        trade = {"timestamp": START_MS + t * WINDOW_MS, "price": 1.0, "quantity": 1.0, "is_buyer_maker": False}
+        assert repr(candidate.update_trade(trade)) == repr(reference.update_trade(trade))
+    assert math.isnan(candidate.get_history("5m")[0]["oi_change"])
+
+
+def test_nullable_oi_parquet_does_not_abort_boundary_tick(tmp_path):
+    import pandas as pd
+    from backend_nautilus.data.oi_lookup import OILookup
+
+    p = tmp_path / "btcusdt" / "oi_history" / "null.parquet"
+    p.parent.mkdir(parents=True)
+    pd.DataFrame({
+        "timestamp": [START_MS, START_MS + WINDOW_MS],
+        "sum_open_interest": [60000.0, None],
+    }).to_parquet(p)
+    before = p.read_bytes()
+    actor = SimpleNamespace(
+        _registry=RegistryAdapter(),
+        _bar_stats_calc=actor_module.BarStatsCalculator(),
+        _oi_lookup=OILookup(tmp_path),
+        _tfs_by_duration=sorted(actor_module.TIMEFRAMES.items(), key=lambda x: x[1]),
+        _last_ps_ms=dict.fromkeys(actor_module.TIMEFRAMES, 0),
+        _warned_missing_oi=False,
+    )
+    try:
+        for t in (START_MS, START_MS + WINDOW_MS):
+            actor_module.BarStatsActor.on_trade_tick(actor, SimpleNamespace(
+                ts_event=t * 1_000_000, price=60000.0, size=0.01,
+                aggressor_side=actor_module.AggressorSide.BUYER,
+            ))
+    finally:
+        assert p.read_bytes() == before
+    assert math.isnan(actor._bar_stats_calc.get_history("5m")[0]["oi_change"])
+
+
+def test_pickled_calculator_loads_in_a_fresh_process():
+    import subprocess
+    import sys
+
+    calc = actor_module.BarStatsCalculator()
+    calc.update_trade({"timestamp": START_MS, "price": 1.0, "quantity": 1.0, "is_buyer_maker": False})
+    code = ("import pickle,sys; c=pickle.loads(sys.stdin.buffer.read()); "
+            "print(type(c).__module__, type(c).__name__)")
+    out = subprocess.run([sys.executable, "-B", "-c", code], input=pickle.dumps(calc, protocol=5),
+                         capture_output=True, check=True)
+    assert out.stdout.decode().split() == ["backend_nautilus.native.barstats_native", "BarStatsCalculator"]
 
 
 @pytest.mark.parametrize("bad_digest", [False, True])

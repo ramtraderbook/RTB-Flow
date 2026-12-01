@@ -67,9 +67,12 @@ sha256sum backend_nautilus/native/barstats/target/release/rtb_barstats.dll
 # BAR_STATS_NATIVE_SHA256 together; this invalidates the Cribado cache.
 ```
 
-Native domain: price, quantity and OI must be finite Python `float`s
-(`int`, NumPy scalars and NaN are rejected), timestamps non-negative `int`
-milliseconds. Checkpoints pickle the full calculator state; derived window
+Native domain: price and quantity must be finite Python `float`s; OI must be
+a Python `float` and may be NaN (`OILookup` maps a null Parquet value to NaN,
+which propagates into `oi_change` exactly as in the Python oracle). `int`,
+NumPy scalars and non-finite prices are rejected; timestamps are non-negative
+`int` milliseconds. Unpickling in a fresh process loads the extension through
+the actor's pinned digest. Checkpoints pickle the full calculator state; derived window
 statistics are recomputed from the saved history. Window means use CPython
 `sum` and `bar_stats._stddev`; 2/4-decimal rounding is bit-exact with `round`.
 Parity: `backend_nautilus/tests/test_bar_stats_native.py` (12,000-tick,

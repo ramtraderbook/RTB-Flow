@@ -56,7 +56,7 @@ fn required<'py>(row: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyA
 fn finite(value: &Bound<'_, PyAny>) -> PyResult<f64> {
     let n: f64 = value.cast_exact::<PyFloat>()?.extract()?;
     if !n.is_finite() {
-        return Err(PyValueError::new_err("BarStats probe requires finite actor inputs"));
+        return Err(PyValueError::new_err("BarStats requires finite price and quantity"));
     }
     Ok(n)
 }
@@ -240,7 +240,9 @@ impl BarStatsCalculator {
     }
 
     fn update_oi(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.last_oi = finite(oi)?;
+        // OILookup maps a null Parquet value to NaN; the Python oracle stores
+        // it and propagates NaN into oi_change, so accept any float here.
+        self.last_oi = oi.cast_exact::<PyFloat>()?.extract()?;
         for period in &mut self.periods { period.saw_oi = true; }
         Ok(())
     }

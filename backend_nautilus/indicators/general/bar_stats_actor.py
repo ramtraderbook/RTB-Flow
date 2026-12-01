@@ -34,7 +34,7 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
 
-BAR_STATS_NATIVE_SHA256 = "6e0776e5d89b4b1d8465d9f52d437db4855642577d359abec275e22cbd4140b7"
+BAR_STATS_NATIVE_SHA256 = "04c4aa57a07278e0e955deda57c2473e9be7f2e5439149e8681157dbe927a2ba"
 BarStatsCalculator = load_native(BAR_STATS_NATIVE_SHA256).BarStatsCalculator
 
 
