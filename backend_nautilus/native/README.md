@@ -77,3 +77,32 @@ statistics are recomputed from the saved history. Window means use CPython
 `sum` and `bar_stats._stddev`; 2/4-decimal rounding is bit-exact with `round`.
 Parity: `backend_nautilus/tests/test_bar_stats_native.py` (12,000-tick,
 552,000-write ordered actor stream, with and without a mid-stream checkpoint).
+
+## Footprint and Sweep extensions (`footprint/`, `sweep/`)
+
+`FootprintActor` and `SweepActor` construct `NativeFootprintCalculator` and
+`NativeSweepDetector`, subclasses defined in the (Cribado-hashed) actor files.
+They keep all state, history, seeding, naked-VPOC tracking, debounce,
+snapshots, follow-through and checkpoint pickling in the Python parents, which
+remain the parity oracles. Only the hot pure functions are native:
+
+- `rtb_footprint.build_profile(fp)` / `build_scalars(fp)`: the per-publish
+  profile build (sorted levels, CPython `sum`, first maximum in price order,
+  the same value-area expansion, single prints and volume nodes). They return
+  `None` for empty or zero-volume buckets, which then use the Python code.
+- `rtb_sweep.analyze_window(window, ts_ms)`, `window_stats(win)` and
+  `percentile_stats(hist, win)`: the per-tick 100 ms window analysis and the
+  per-publish counts and percentiles (CPython `sum`/`round` for identical bits).
+
+Each actor owns its expected SHA-256 (`FOOTPRINT_NATIVE_SHA256`,
+`SWEEP_NATIVE_SHA256`); `footprint_native.py` / `sweep_native.py` load the
+pinned artifact in place under the same deny-write lock as VP and BarStats,
+with no fallback. Rebuild and repin exactly as for BarStats, substituting the
+crate directory, artifact name (`rtb_footprint.pyd` / `rtb_sweep.pyd`) and the
+digest constant in the actor. Only exact, finite Python floats take the native path. A bucket or window with
+any NaN/infinite value, integer price or volume, missing key, non-string side or
+missing score is computed by the Python parent instead (`None` /
+`NotImplemented` from the native function), so odd inputs keep identical bits
+and types by construction; an overflowed footprint total also stays in Python.
+Sweep price de-duplication uses a hash set, like the oracle, so dense windows
+stay linear. Parity: `backend_nautilus/tests/test_orderflow_native.py`.
