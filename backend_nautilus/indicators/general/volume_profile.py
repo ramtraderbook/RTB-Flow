@@ -825,6 +825,23 @@ class NakedVPOCTracker:
         return result
 
 
+# Keep the original calculators available as a parity oracle. The native
+# artifact identity is also recorded in this cache-hashed file so a repin
+# necessarily changes the Cribado code hash.
+PyVPCalculator = _VPCalculator
+PyKlineVPCalculator = _KlineVPCalculator
+PyNakedVPOCTracker = NakedVPOCTracker
+
+from backend_nautilus.native.vp_native import (
+    PINNED_SHA256 as _NATIVE_VP_PIN,
+    RustVPCalculator as _VPCalculator,
+    RustKlineVPCalculator as _KlineVPCalculator,
+    RustNakedVPOCTracker as NakedVPOCTracker,
+)
+
+if _NATIVE_VP_PIN != "83b1ca769f87927aff690e12e58e202c74e1a9ff8e81c249a6b079a70a2b1fb1":
+    raise RuntimeError("native VP pin differs from the cache-hashed indicator pin")
+
 # ─── VolumeProfileCalculator ───────────────────────────────────────────────────
 
 class VolumeProfileCalculator:
@@ -1137,7 +1154,7 @@ class VolumeProfileCalculator:
         # ── Trade-based timeframes (4h, 1D, 1W) ───────────────────────────────
         for tf in ("4h", "1D", "1W"):
             calc = self._trade_calcs[tf]
-            vp = calc.compute(include_profile=False)
+            vp, hvn, lvn, shape, bias = calc.publish(price)
             if vp:
                 result[f"vpoc_{tf}"] = round(vp["vpoc"], 2)
                 result[f"vah_{tf}"] = round(vp["vah"], 2)
@@ -1146,8 +1163,6 @@ class VolumeProfileCalculator:
                 # Distance-to-VPOC/VAH + nearest HVN/LVN (P1a enrichment)
                 result[f"price_vs_vpoc_{tf}_pct"] = _pct_diff(price, vp["vpoc"])
                 result[f"price_vs_vah_{tf}_pct"] = _pct_diff(price, vp["vah"])
-                levels = calc._sorted_levels()
-                hvn, lvn = _find_nearest_nodes(calc._profile, price, levels)
                 result[f"hvn_nearest_{tf}"] = hvn
                 result[f"lvn_nearest_{tf}"] = lvn
 
@@ -1160,7 +1175,6 @@ class VolumeProfileCalculator:
                 result[f"value_area_state_{tf}"] = self._value_area_state(price, vp["vah"], vp["val"])
 
                 # Profile shape + bias (p2c) — trade-TF-only, screening-tier.
-                shape, bias = _classify_shape(calc._profile, vp["vpoc"], levels)
                 result[f"profile_shape_{tf}"] = shape
                 result[f"profile_bias_{tf}"] = bias
 
@@ -1180,7 +1194,7 @@ class VolumeProfileCalculator:
         # ── Kline-based timeframes (1M, 6M, 1Y) ────────────────────────────────
         for tf in ("1M", "6M", "1Y"):
             calc = self._kline_calcs[tf]
-            vp = calc.get_current()
+            vp, hvn, lvn = calc.publish(price)
             if vp:
                 result[f"vpoc_{tf}"] = round(vp["vpoc"], 2)
                 result[f"vah_{tf}"] = round(vp["vah"], 2)
@@ -1189,7 +1203,6 @@ class VolumeProfileCalculator:
                 # Distance-to-VPOC/VAH + nearest HVN/LVN (P1a enrichment)
                 result[f"price_vs_vpoc_{tf}_pct"] = _pct_diff(price, vp["vpoc"])
                 result[f"price_vs_vah_{tf}_pct"] = _pct_diff(price, vp["vah"])
-                hvn, lvn = calc.nearest_nodes(price)
                 result[f"hvn_nearest_{tf}"] = hvn
                 result[f"lvn_nearest_{tf}"] = lvn
 
