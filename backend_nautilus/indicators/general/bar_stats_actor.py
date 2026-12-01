@@ -3,7 +3,9 @@
 Fase 2 Lote 2: ports BarStats from master to Nautilus Actor.
 
 Design:
-- BarStatsCalculator is the single source of truth (copied verbatim from master, 1 import edit).
+- The calculator is the pinned native port of ``bar_stats.BarStatsCalculator``
+  (the Python class stays the parity oracle). The digest below is part of the
+  Cribado code hash, so a different binary always yields a new cache identity.
 - BarStatsActor injects OI from OILookup before bar close (FIDELITY CRITICAL).
 - OI injection ordering: update_oi() BEFORE update_trade() at bar boundary
   (replicates module.py:606-610 — update_oi FIRST, push_period_bar AFTER).
@@ -26,10 +28,14 @@ from backend_nautilus.indicators.base_accumulator_actor import (
     TIMEFRAMES,
     INSTRUMENT_ID_STR,
 )
-from backend_nautilus.indicators.general.bar_stats import BarStatsCalculator, _period_start_ms
+from backend_nautilus.indicators.general.bar_stats import _period_start_ms
+from backend_nautilus.native.barstats_native import load_native
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
+
+BAR_STATS_NATIVE_SHA256 = "6e0776e5d89b4b1d8465d9f52d437db4855642577d359abec275e22cbd4140b7"
+BarStatsCalculator = load_native(BAR_STATS_NATIVE_SHA256).BarStatsCalculator
 
 
 class BarStatsActor(BaseAccumulatorActor):

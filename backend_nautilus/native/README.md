@@ -46,3 +46,31 @@ historical and does not describe this loader or the production publication path.
 The tested Python-reference input domain is narrower at the native boundary:
 non-native numeric types and nonfinite values are rejected, and integer
 inputs outside the exactly representable VP range are rejected.
+
+## BarStats extension (`barstats/`)
+
+`BarStatsActor` binds `rtb_barstats.pyd`, a port of
+`indicators/general/bar_stats.py::BarStatsCalculator`. The Python class stays
+the parity oracle. The actor (a Cribado-hashed file) owns the expected
+SHA-256 in `BAR_STATS_NATIVE_SHA256`, so replacing the binary without editing
+the actor fails closed, and editing it changes the cache code hash.
+`barstats_native.load_native(digest)` uses the same locked, in-place,
+no-fallback loading as VP. Same platform: Windows, Nautilus CPython 3.14.
+
+Rebuild and repin (offline, from the repository root):
+
+```bash
+export PYO3_PYTHON=<.venv-nautilus>/Scripts/python.exe
+cargo build --release --offline --locked --manifest-path backend_nautilus/native/barstats/Cargo.toml
+sha256sum backend_nautilus/native/barstats/target/release/rtb_barstats.dll
+# copy to artifacts/<first 16 hex>/rtb_barstats.pyd, then update PYD_PATH and
+# BAR_STATS_NATIVE_SHA256 together; this invalidates the Cribado cache.
+```
+
+Native domain: price, quantity and OI must be finite Python `float`s
+(`int`, NumPy scalars and NaN are rejected), timestamps non-negative `int`
+milliseconds. Checkpoints pickle the full calculator state; derived window
+statistics are recomputed from the saved history. Window means use CPython
+`sum` and `bar_stats._stddev`; 2/4-decimal rounding is bit-exact with `round`.
+Parity: `backend_nautilus/tests/test_bar_stats_native.py` (12,000-tick,
+552,000-write ordered actor stream, with and without a mid-stream checkpoint).
