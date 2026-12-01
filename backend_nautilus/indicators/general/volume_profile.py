@@ -1117,7 +1117,8 @@ class VolumeProfileCalculator:
         if tf not in self._trade_calcs:
             return
         calc = self._trade_calcs[tf]
-        calc.seed_from_klines(klines)
+        calc.seed_from_klines([k for k in klines if k.get('high', 0) > 0 and k.get('low', 0) > 0
+                               and k.get('close', 0) > 0 and k.get('volume', 0) > 0])
         self._bar_starts[tf] = int(bar_start_ms)
         calc._bar_start_ms = int(bar_start_ms)
 
@@ -1136,7 +1137,10 @@ class VolumeProfileCalculator:
             klines: Lista de klines con high, low, close, volume.
         """
         if tf in self._trade_calcs:
-            self._trade_calcs[tf].seed_from_klines(klines)
+            self._trade_calcs[tf].seed_from_klines(
+                [k for k in klines if k.get('high', 0) > 0 and k.get('low', 0) > 0
+                 and k.get('close', 0) > 0 and k.get('volume', 0) > 0]
+            )
             logger.info("VP %s pre-cargado con %d klines", tf, len(klines))
 
     # ─── Indicadores ─────────────────────────────────────────────────────────

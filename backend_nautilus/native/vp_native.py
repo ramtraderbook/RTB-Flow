@@ -1,4 +1,7 @@
 """Fail-closed loader for the pinned Windows CPython 3.14 VP extension."""
+import atexit
+import os
+import tempfile
 from hashlib import sha256
 from importlib.machinery import ExtensionFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -8,13 +11,27 @@ PYD_PATH = Path(__file__).resolve().parent / "artifacts" / "eb9988b9eb816d16" / 
 PINNED_SHA256 = "eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954834d28"
 
 
+def _remove_copy(path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        # Windows keeps loaded extension DLLs locked until process exit.
+        pass
+
+
 def load_native():
     """Verify the complete artifact before loading; never fall back to Python."""
+    copy_path = None
     try:
-        digest = sha256(PYD_PATH.read_bytes()).hexdigest()
+        data = PYD_PATH.read_bytes()
+        fd, name = tempfile.mkstemp(prefix='rtb_vp_actor_', suffix='.pyd')
+        copy_path = Path(name)
+        with os.fdopen(fd, 'wb') as copy:
+            copy.write(data)
+        digest = sha256(copy_path.read_bytes()).hexdigest()
         if digest != PINNED_SHA256:
             raise ValueError(f"SHA-256 mismatch for {PYD_PATH}")
-        loader = ExtensionFileLoader("rtb_vp_actor", str(PYD_PATH))
+        loader = ExtensionFileLoader("rtb_vp_actor", str(copy_path))
         spec = spec_from_loader(loader.name, loader)
         if spec is None:
             raise ImportError("extension loader did not produce a module spec")
@@ -22,9 +39,12 @@ def load_native():
         loader.exec_module(module)
         for name in ("RustVPCalculator", "RustKlineVPCalculator", "RustNakedVPOCTracker"):
             getattr(module, name)
+        atexit.register(_remove_copy, copy_path)
         return module
     except Exception as error:
-        raise RuntimeError(f"native VP extension unavailable or invalid: {error}") from error
+        if copy_path is not None:
+            _remove_copy(copy_path)
+        raise ImportError(f"native VP extension unavailable or invalid: {error}") from error
 
 
 _native = load_native()

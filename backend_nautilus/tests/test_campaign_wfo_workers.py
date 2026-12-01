@@ -8,6 +8,47 @@ from backend_nautilus.campaign.driver import StageInputs
 from backend_nautilus.tests.test_campaign_wfo_timeout_flags import _spawn
 
 
+def test_recovered_wfo_with_workers_completes_and_releases_claim(tmp_path):
+    from backend_nautilus.campaign.process_identity import ProcessIdentity
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.tests.test_campaign_driver import (
+        _FakeJobManager, _make_driver, _make_store, _seed_campaign,
+        _seed_candidate_at, _write_wfo, _NOW_MS,
+    )
+    class Probe:
+        dead = False
+        def current_identity(self):
+            return 10, ProcessIdentity(True, 1.0)
+        def identity(self, pid):
+            return ProcessIdentity(not self.dead, None if self.dead else 1.0)
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'REPLAY_PASSED')
+    probe = Probe()
+    runs = StageRunStore(db, lambda: 100, probe)
+    output = tmp_path / 'wfo.json'
+    _write_wfo(output)
+    jobs = _FakeJobManager([])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    driver._stage_runs = runs
+    original = driver._evaluate_stage
+    async def crash(gate_id, ctx, inputs, interval):
+        runs.mark_spawned(driver._active_run['run_id'], driver._owner_id, 11, 1.0)
+        runs.set_output(driver._active_run['run_id'], driver._owner_id, str(output))
+        raise asyncio.CancelledError()
+    driver._evaluate_stage = crash
+    inputs = StageInputs(wfo_workers=2)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs))
+    probe.dead = True
+    driver._evaluate_stage = original
+    result = asyncio.run(driver.resume(now_ms=_NOW_MS, stage_inputs=inputs))
+    assert result.verdict.value == 'PASS'
+    assert runs.list_runs()[0]['status'] == 'COMPLETE'
+    assert driver._active_run is None
+    assert not jobs.spawn_calls
+
+
 def test_default_argv_and_identity_are_unchanged(tmp_path):
     assert _spawn(tmp_path) == ['--strategy', 'momentum_long', '--strategies-dir',
                                 str(tmp_path / 'strategies'), '--from', '2026-01-01',

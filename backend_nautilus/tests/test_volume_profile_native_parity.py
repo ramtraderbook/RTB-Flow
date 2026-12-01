@@ -175,6 +175,61 @@ def test_pickle_roundtrip_and_shared_tracker_identity():
     assert bits(tracker.check_touched(100.0)) == bits(clone_tracker.check_touched(100.0)) == bits(py_tracker.check_touched(100.0))
 
 
+@pytest.mark.parametrize('method', ['seed_current_bar', 'seed_trade_based'])
+@pytest.mark.parametrize('field', ['high', 'low', 'close', 'volume'])
+def test_nan_kline_seed_matches_python_reference(monkeypatch, method, field):
+    vp = importlib.import_module('backend_nautilus.indicators.general.volume_profile')
+    bars = [dict(high=110.0, low=90.0, close=100.0, volume=5.0),
+            dict(high=120.0, low=100.0, close=110.0, volume=3.0)]
+    bars[1][field] = float('nan')
+    native = vp.VolumeProfileCalculator()
+    with monkeypatch.context() as patch:
+        patch.setattr(vp, '_VPCalculator', vp.PyVPCalculator)
+        patch.setattr(vp, '_KlineVPCalculator', vp.PyKlineVPCalculator)
+        patch.setattr(vp, 'NakedVPOCTracker', vp.PyNakedVPOCTracker)
+        reference = vp.VolumeProfileCalculator()
+    args = ('4h', 123, bars) if method == 'seed_current_bar' else ('4h', bars)
+    getattr(reference, method)(*args)
+    getattr(native, method)(*args)
+    assert bits(native._trade_calcs['4h'].compute()) == bits(reference._trade_calcs['4h'].compute())
+
+
+def test_broken_native_loader_is_import_error(monkeypatch, tmp_path):
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    monkeypatch.setattr(native, 'PYD_PATH', tmp_path / 'missing.pyd')
+    with pytest.raises(ImportError, match='native VP extension unavailable or invalid') as caught:
+        native.load_native()
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+
+
+def test_loader_hashes_and_loads_private_copy(monkeypatch, tmp_path):
+    from hashlib import sha256
+    from pathlib import Path
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    source = tmp_path / 'rtb_vp_actor.pyd'
+    data = b'verified extension bytes'
+    source.write_bytes(data)
+    monkeypatch.setattr(native, 'PYD_PATH', source)
+    monkeypatch.setattr(native, 'PINNED_SHA256', sha256(data).hexdigest())
+    seen = []
+    class Loader:
+        name = 'rtb_vp_actor'
+        def __init__(self, name, path):
+            copied = Path(path)
+            seen.append(copied)
+            source.write_bytes(b'changed after verification')
+            assert copied != source
+            assert copied.read_bytes() == data
+        def exec_module(self, module):
+            pass
+    monkeypatch.setattr(native, 'ExtensionFileLoader', Loader)
+    monkeypatch.setattr(native, 'spec_from_loader', lambda *args: object())
+    monkeypatch.setattr(native, 'module_from_spec', lambda spec: SimpleNamespace(
+        RustVPCalculator=object, RustKlineVPCalculator=object, RustNakedVPOCTracker=object))
+    native.load_native()
+    assert len(seen) == 1
+
+
 def test_integer_kline_and_compatibility_views():
     vp = importlib.import_module('backend_nautilus.indicators.general.volume_profile')
     calc = vp._KlineVPCalculator('1M', 'kline_1h', 3)
@@ -191,12 +246,12 @@ def test_integer_kline_and_compatibility_views():
 def test_loader_missing_and_wrong_hash(monkeypatch, tmp_path):
     native = importlib.import_module('backend_nautilus.native.vp_native')
     monkeypatch.setattr(native, 'PYD_PATH', tmp_path / 'missing.pyd')
-    with pytest.raises(RuntimeError, match='native VP'):
+    with pytest.raises(ImportError, match='native VP'):
         native.load_native()
     bad = tmp_path / 'wrong.pyd'
     bad.write_bytes(b'not a native module')
     monkeypatch.setattr(native, 'PYD_PATH', bad)
-    with pytest.raises(RuntimeError, match='native VP'):
+    with pytest.raises(ImportError, match='native VP'):
         native.load_native()
 
 @pytest.mark.parametrize("present", [False, True])
@@ -215,7 +270,7 @@ def test_bad_native_input_is_rejected_before_extension_loading(monkeypatch, tmp_
         pytest.fail("unverified artifact reached the extension loader")
 
     monkeypatch.setattr(native, "ExtensionFileLoader", unexpected_loader)
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(ImportError) as caught:
         native.load_native()
 
     cause = caught.value.__cause__

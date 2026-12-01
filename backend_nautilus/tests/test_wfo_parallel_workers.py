@@ -91,6 +91,44 @@ def test_no_late_popen_after_interrupt_during_argv_preparation(monkeypatch, tmp_
     assert launches == []
 
 
+def test_parallel_interrupt_terminates_and_kills_running_children(monkeypatch, tmp_path):
+    started = threading.Event()
+    released = threading.Event()
+    children = []
+    class Child:
+        def __init__(self, *args, **kwargs):
+            self.terminated = False
+            self.killed = False
+            children.append(self)
+            started.set()
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def communicate(self, timeout=None):
+            released.wait(2)
+            return '', ''
+        def poll(self):
+            return -9 if self.killed else None
+        def terminate(self):
+            self.terminated = True
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise runner.subprocess.TimeoutExpired('fake', timeout)
+            return -9
+        def kill(self):
+            self.killed = True
+            released.set()
+    def interrupt(*args, **kwargs):
+        assert started.wait(5)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(runner.subprocess, 'Popen', Child)
+    monkeypatch.setattr(runner, 'wait', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_folds(folds(), workers=2, **dict(KW, out_root=str(tmp_path)))
+    assert children and all(child.terminated and child.killed for child in children)
+
+
 def test_parallel_interrupt_stops_admission(monkeypatch):
     started = []
     release = threading.Event()

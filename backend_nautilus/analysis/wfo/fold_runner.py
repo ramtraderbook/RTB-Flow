@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date
 
@@ -199,7 +200,7 @@ def run_segment(
                 encoding="utf-8", errors="replace",
             )
         else:
-            lock, stop = admission
+            lock, stop, children = admission
             with lock:
                 if stop.is_set():
                     raise _AdmissionStopped()
@@ -208,20 +209,25 @@ def run_segment(
                         argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         text=True, encoding="utf-8", errors="replace",
                     )
+                    children.add(process)
                 except BaseException:
                     stop.set()
                     raise
-            with process:
-                try:
-                    stdout, stderr = process.communicate(timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-                    raise
-                except BaseException:
-                    process.kill()
-                    raise
-                result = subprocess.CompletedProcess(argv, process.poll(), stdout, stderr)
+            try:
+                with process:
+                    try:
+                        stdout, stderr = process.communicate(timeout=timeout_s)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                        raise
+                    except BaseException:
+                        process.kill()
+                        raise
+                    result = subprocess.CompletedProcess(argv, process.poll(), stdout, stderr)
+            finally:
+                with lock:
+                    children.discard(process)
     except subprocess.TimeoutExpired as exc:
         raise WfoError(
             f"fold {fold_id} {segment_label}: replay timed out after {timeout_s:.0f}s "
@@ -291,6 +297,19 @@ def run_segment(
         raise WfoError(
             f"fold {fold_id} {segment_label}: validation_status={validation_status!r} "
             "— warn/blocked run must not feed a WFO verdict"
+        )
+
+    result_class = m.get("result_class")
+    if result_class != "VALIDATED":
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: result_class={result_class!r} "
+            "— only validated replay results may feed a WFO verdict"
+        )
+    days_missing = m.get("days_missing", [])
+    if days_missing != []:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: days_missing={days_missing!r} "
+            "— incomplete replay must not feed a WFO verdict"
         )
 
     # WU2 (C1/H4/H5/M1/M5 fidelity fix) — Guardrail de fidelidad #3: cada
@@ -447,6 +466,7 @@ def run_folds(
 
     stop = threading.Event()
     admission_lock = threading.Lock()
+    children = set()
 
     def stop_admission():
         with admission_lock:
@@ -455,7 +475,7 @@ def run_folds(
     def run_one(spec: FoldSpec, label: str) -> SegmentMetrics | None:
         if stop.is_set():
             return None
-        _admission_context.value = (admission_lock, stop)
+        _admission_context.value = (admission_lock, stop, children)
         try:
             return run_segment(
                 seg_from=getattr(spec, f"{label}_from"),
@@ -489,9 +509,27 @@ def run_folds(
             if pending:
                 _, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
     except BaseException:
-        stop_admission()
+        with admission_lock:
+            stop.set()
+            active = list(children)
         for future in futures:
             future.cancel()
+        for process in active:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 5.0
+        for process in active:
+            try:
+                process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+            except OSError:
+                pass
         raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)

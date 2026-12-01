@@ -32,6 +32,7 @@ def _write_synthetic_outputs(output_dir: str, *, execution_mode="nautilus_trade_
         "date_to": date_to,
         "execution_mode": execution_mode,
         "validation_status": validation_status,
+        "result_class": "VALIDATED",
         "total_pnl_pct": total_pnl_pct,
         "total_pnl": total_pnl,
         "total_trades": 3,
@@ -301,6 +302,20 @@ def _run_segment_kwargs(tmp_path, **overrides):
     )
     kwargs.update(overrides)
     return kwargs
+
+
+@pytest.mark.parametrize('bad', [
+    {'result_class': 'SCREENING'},
+    {'result_class': None},
+    {'days_missing': ['2026-02-14']},
+])
+def test_run_segment_rejects_unvalidated_or_incomplete_metrics(tmp_path, monkeypatch, bad):
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(argv, extra_metrics=bad)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout='', stderr='')
+    monkeypatch.setattr('backend_nautilus.analysis.wfo.fold_runner.subprocess.run', fake_run)
+    with pytest.raises(WfoError, match='result_class|days_missing'):
+        run_segment(**_run_segment_kwargs(tmp_path))
 
 
 def test_run_segment_populates_familia_b_fields_when_present(tmp_path, monkeypatch):
