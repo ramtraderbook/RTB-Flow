@@ -49,3 +49,9 @@ Branch `exp/rust-vp-actor` from master `7e5a984f`. Two owner-approved lines: (A)
 - [ ] T15 Revisit the VP per-tick batched crossing with a REAL A/B (synthetic said slower; decide on replay evidence).
 - [ ] T16 Final combined A/B + suite + Judgment Day for the wave; then STOP: single owner-ordered rebuild covering everything.
 
+## Post-judgment delivery
+
+- [ ] T17 [S2,S5] Remove the native loader's global temporary-file sweep without weakening verified loading; verify PR #305 at the new exact head. Route: parent implementation and independent verifier. Risk: items 2, 4. Commit: pending.
+- L9 (owner, verbatim): "ok contijua resuelve y cumple los objetivos establecidos"
+- Delivery evidence: 307f0cf5 loaded in 12/12 fresh parallel imports, but in private test storage its prefix/age sweep deleted a file never created by the loader. The replacement holds a Windows read handle denying write and replacement from hashing through native module creation and execution. Focused RED: 3 failed. GREEN: 22 passed, including four fresh subprocesses importing the pinned artifact while another process holds the read handle; fixture-owned temporary paths unchanged. Independent static verification found no blocker; its linked-worktree runtime probes were unavailable. Artifact and candidate cache identity `71d97a5112bbd6be` are unchanged. Implementation slice is `backend_nautilus/native/vp_native.py`, its tests and usage README; this does not change the terminal Judgment Day verdict or authorize a cache rebuild.
+

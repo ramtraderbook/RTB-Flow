@@ -1,8 +1,7 @@
 """Fail-closed loader for the pinned Windows CPython 3.14 VP extension."""
-import atexit
 import os
-import tempfile
-from hashlib import sha256
+from contextlib import contextmanager
+from hashlib import file_digest
 from importlib.machinery import ExtensionFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -11,60 +10,62 @@ PYD_PATH = Path(__file__).resolve().parent / "artifacts" / "eb9988b9eb816d16" / 
 PINNED_SHA256 = "eb9988b9eb816d16d2836838b5922a111e38d402f95513341d455c6954834d28"
 
 
-def _remove_copy(path):
+@contextmanager
+def _open_locked_artifact(path):
+    """Share reads, but deny writers and replacement while loading the artifact."""
+    if os.name != 'nt':
+        raise OSError('the pinned VP extension requires Windows')
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    generic_read, file_share_read = 0x80000000, 0x00000001
+    open_existing, file_attribute_normal = 3, 0x00000080
+    handle = create(str(path), generic_read, file_share_read, None,
+                    open_existing, file_attribute_normal, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        # Windows keeps loaded extension DLLs locked until process exit.
-        pass
-
-
-def _sweep_stale_copies():
-    """Bound temp growth (JD-B-R1-002): unlink copies left by dead processes.
-
-    Copies still loaded by living processes stay locked on Windows and are
-    skipped silently; the distinctive prefix guarantees the sweep can never
-    match a foreign file.
-    """
-    # JD-B-R2-001: never touch a sibling's just-written copy that is not yet
-    # locked by LoadLibrary — only copies old enough that no healthy start can
-    # still be between write and load (10 minutes) are candidates.
-    import time
-    cutoff = time.time() - 600
-    for stale in Path(tempfile.gettempdir()).glob('rtb_vp_actor_*.pyd'):
-        try:
-            if stale.stat().st_mtime < cutoff:
-                stale.unlink()
-        except OSError:
-            pass
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    # The descriptor owns the Win32 handle after open_osfhandle succeeds.
+    try:
+        with os.fdopen(fd, 'rb', closefd=False) as artifact:
+            yield artifact
+    finally:
+        os.close(fd)
 
 
 def load_native():
-    """Verify the complete artifact before loading; never fall back to Python."""
-    copy_path = None
+    """Hash the locked artifact and load it in place, without a fallback."""
     try:
-        _sweep_stale_copies()
-        data = PYD_PATH.read_bytes()
-        fd, name = tempfile.mkstemp(prefix='rtb_vp_actor_', suffix='.pyd')
-        copy_path = Path(name)
-        with os.fdopen(fd, 'wb') as copy:
-            copy.write(data)
-        digest = sha256(copy_path.read_bytes()).hexdigest()
-        if digest != PINNED_SHA256:
-            raise ValueError(f"SHA-256 mismatch for {PYD_PATH}")
-        loader = ExtensionFileLoader("rtb_vp_actor", str(copy_path))
-        spec = spec_from_loader(loader.name, loader)
-        if spec is None:
-            raise ImportError("extension loader did not produce a module spec")
-        module = module_from_spec(spec)
-        loader.exec_module(module)
-        for name in ("RustVPCalculator", "RustKlineVPCalculator", "RustNakedVPOCTracker"):
-            getattr(module, name)
-        atexit.register(_remove_copy, copy_path)
+        path = PYD_PATH.resolve(strict=True)
+        with _open_locked_artifact(path) as artifact:
+            if file_digest(artifact, 'sha256').hexdigest() != PINNED_SHA256:
+                raise ValueError(f"SHA-256 mismatch for {PYD_PATH}")
+            loader = ExtensionFileLoader('rtb_vp_actor', str(path))
+            spec = spec_from_loader(loader.name, loader)
+            if spec is None:
+                raise ImportError('extension loader did not produce a module spec')
+            # Native initialization can run in either of these import steps.
+            module = module_from_spec(spec)
+            loader.exec_module(module)
+            for name in ('RustVPCalculator', 'RustKlineVPCalculator', 'RustNakedVPOCTracker'):
+                getattr(module, name)
         return module
     except Exception as error:
-        if copy_path is not None:
-            _remove_copy(copy_path)
         raise ImportError(f"native VP extension unavailable or invalid: {error}") from error
 
 

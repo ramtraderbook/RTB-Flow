@@ -202,32 +202,62 @@ def test_broken_native_loader_is_import_error(monkeypatch, tmp_path):
     assert isinstance(caught.value.__cause__, FileNotFoundError)
 
 
-def test_loader_hashes_and_loads_private_copy(monkeypatch, tmp_path):
+@pytest.mark.parametrize('load_fails', [False, True])
+def test_loader_holds_artifact_during_native_import(monkeypatch, tmp_path, load_fails):
     from hashlib import sha256
     from pathlib import Path
+
     native = importlib.import_module('backend_nautilus.native.vp_native')
     source = tmp_path / 'rtb_vp_actor.pyd'
+    replacement = tmp_path / 'different.pyd'
     data = b'verified extension bytes'
     source.write_bytes(data)
+    replacement.write_bytes(b'not the verified extension')
     monkeypatch.setattr(native, 'PYD_PATH', source)
     monkeypatch.setattr(native, 'PINNED_SHA256', sha256(data).hexdigest())
+    expected = SimpleNamespace(RustVPCalculator=object, RustKlineVPCalculator=object,
+                               RustNakedVPOCTracker=object)
     seen = []
+
+    def assert_locked(stage):
+        seen.append(stage)
+        with pytest.raises(PermissionError):
+            source.write_bytes(b'changed after verification')
+        with pytest.raises(PermissionError):
+            replacement.replace(source)
+        assert source.read_bytes() == data
+
     class Loader:
         name = 'rtb_vp_actor'
+
         def __init__(self, name, path):
-            copied = Path(path)
-            seen.append(copied)
-            source.write_bytes(b'changed after verification')
-            assert copied != source
-            assert copied.read_bytes() == data
+            assert name == self.name
+            assert Path(path) == source.resolve()
+            assert_locked('loader')
+
         def exec_module(self, module):
-            pass
+            assert module is expected
+            assert_locked('exec')
+            if load_fails:
+                raise ImportError('synthetic extension refusal')
+
+    def create_module(spec):
+        assert_locked('create')
+        return expected
+
     monkeypatch.setattr(native, 'ExtensionFileLoader', Loader)
     monkeypatch.setattr(native, 'spec_from_loader', lambda *args: object())
-    monkeypatch.setattr(native, 'module_from_spec', lambda spec: SimpleNamespace(
-        RustVPCalculator=object, RustKlineVPCalculator=object, RustNakedVPOCTracker=object))
-    native.load_native()
-    assert len(seen) == 1
+    monkeypatch.setattr(native, 'module_from_spec', create_module)
+    if load_fails:
+        with pytest.raises(ImportError, match='synthetic extension refusal') as caught:
+            native.load_native()
+        assert str(caught.value.__cause__) == 'synthetic extension refusal'
+    else:
+        assert native.load_native() is expected
+    assert seen == ['loader', 'create', 'exec']
+    # The guard is released on success and on extension-loader failure.
+    replacement.replace(source)
+    assert source.read_bytes() == b'not the verified extension'
 
 
 def test_integer_kline_and_compatibility_views():
@@ -307,24 +337,60 @@ def test_kline_update_paths_skip_nan_rows_like_python(volume_profile_module=None
                                    if isinstance(v, float)), (method, tf)
 
 
-def test_loader_sweeps_stale_copies(monkeypatch, tmp_path):
-    """JD round 2: stale per-process copies from dead processes are removed."""
-    import importlib
-    import tempfile as _tempfile
-
-    native = importlib.import_module("backend_nautilus.native.vp_native")
-    monkeypatch.setattr(_tempfile, "gettempdir", lambda: str(tmp_path))
+def test_native_import_does_not_create_or_remove_temp_files(monkeypatch, tmp_path):
+    """A filename prefix and age do not establish ownership of a temp file."""
     import os
+    import tempfile
     import time
-    stale = tmp_path / "rtb_vp_actor_dead.pyd"
-    stale.write_bytes(b"stale")
-    os.utime(stale, (time.time() - 3600, time.time() - 3600))
-    fresh = tmp_path / "rtb_vp_actor_sibling.pyd"
-    fresh.write_bytes(b"just written by a concurrent start")
-    foreign = tmp_path / "other_artifact.pyd"
-    foreign.write_bytes(b"foreign")
-    native._sweep_stale_copies()
-    assert not stale.exists()
-    assert fresh.exists()  # JD-B-R2-001: in-flight sibling copies survive
-    assert foreign.exists()
+
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    unrelated = tmp_path / 'rtb_vp_actor_unrelated.pyd'
+    unrelated.write_bytes(b'not created by the loader')
+    oldest = time.time() - 3600
+    os.utime(unrelated, (oldest, oldest))
+    recent = tmp_path / 'rtb_vp_actor_recent.pyd'
+    recent.write_bytes(b'other process copy')
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+
+    module = native.load_native()
+
+    assert hasattr(module, 'RustVPCalculator')
+    assert {p.name for p in tmp_path.iterdir()} == set(before)
+    for name, (content, mtime_ns) in before.items():
+        path = tmp_path / name
+        assert path.read_bytes() == content
+        assert path.stat().st_mtime_ns == mtime_ns
+
+
+def test_fresh_native_imports_share_artifact_read_lock(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    native = importlib.import_module('backend_nautilus.native.vp_native')
+    sentinel = tmp_path / 'rtb_vp_actor_other_process.pyd'
+    sentinel.write_bytes(b'not owned by the loader')
+    before = (sentinel.read_bytes(), sentinel.stat().st_mtime_ns)
+    env = dict(os.environ, TEMP=str(tmp_path), TMP=str(tmp_path), TMPDIR=str(tmp_path))
+    root = Path(__file__).resolve().parents[2]
+    command = [sys.executable, '-B', '-c',
+               'from backend_nautilus.native.vp_native import RustVPCalculator; '
+               'print(RustVPCalculator.__name__)']
+
+    def fresh_import(_):
+        return subprocess.run(command, cwd=root, env=env, capture_output=True,
+                              text=True, timeout=15, check=False)
+
+    with native._open_locked_artifact(native.PYD_PATH):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(fresh_import, range(4)))
+
+    for result in results:
+        assert (result.returncode, result.stdout, result.stderr) == (0, 'RustVPCalculator\n', '')
+    assert list(tmp_path.iterdir()) == [sentinel]
+    assert (sentinel.read_bytes(), sentinel.stat().st_mtime_ns) == before
 
