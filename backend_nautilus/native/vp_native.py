@@ -26,9 +26,15 @@ def _sweep_stale_copies():
     skipped silently; the distinctive prefix guarantees the sweep can never
     match a foreign file.
     """
+    # JD-B-R2-001: never touch a sibling's just-written copy that is not yet
+    # locked by LoadLibrary — only copies old enough that no healthy start can
+    # still be between write and load (10 minutes) are candidates.
+    import time
+    cutoff = time.time() - 600
     for stale in Path(tempfile.gettempdir()).glob('rtb_vp_actor_*.pyd'):
         try:
-            stale.unlink()
+            if stale.stat().st_mtime < cutoff:
+                stale.unlink()
         except OSError:
             pass
 

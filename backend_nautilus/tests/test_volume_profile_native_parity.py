@@ -314,11 +314,17 @@ def test_loader_sweeps_stale_copies(monkeypatch, tmp_path):
 
     native = importlib.import_module("backend_nautilus.native.vp_native")
     monkeypatch.setattr(_tempfile, "gettempdir", lambda: str(tmp_path))
+    import os
+    import time
     stale = tmp_path / "rtb_vp_actor_dead.pyd"
     stale.write_bytes(b"stale")
+    os.utime(stale, (time.time() - 3600, time.time() - 3600))
+    fresh = tmp_path / "rtb_vp_actor_sibling.pyd"
+    fresh.write_bytes(b"just written by a concurrent start")
     foreign = tmp_path / "other_artifact.pyd"
     foreign.write_bytes(b"foreign")
     native._sweep_stale_copies()
     assert not stale.exists()
+    assert fresh.exists()  # JD-B-R2-001: in-flight sibling copies survive
     assert foreign.exists()
 
