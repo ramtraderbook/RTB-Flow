@@ -50,7 +50,45 @@ from nautilus_trader.model.identifiers import InstrumentId
 from backend_nautilus.data.klines import load_klines_1m_df
 from backend_nautilus.indicators.orderflow.footprint import TICK_SIZE, FootprintCalculator, TIMEFRAMES
 from backend_nautilus.indicators.orderflow.footprint_history import seed_footprint_naked
+from backend_nautilus.native.footprint_native import load_native
 from backend_nautilus.registry.adapter import RegistryAdapter
+
+# Pinned native profile builder. The digest lives in this Cribado-hashed file,
+# so a different binary always yields a new cache identity. No Python fallback.
+FOOTPRINT_NATIVE_SHA256 = "478ee5d32ad93503bd7e885bf572563cc9963b8cbcb322b2ba4ac67efe3d49c1"
+_native = load_native(FOOTPRINT_NATIVE_SHA256)
+
+
+class NativeFootprintCalculator(FootprintCalculator):
+    """FootprintCalculator with the profile build in Rust.
+
+    State, history, kline seeding, naked-VPOC tracking and checkpoint pickling
+    stay in the Python parent (the parity oracle). Empty and zero-volume
+    buckets fall back to the parent so every published value is identical.
+    """
+
+    def _build_profile(self, fp: dict) -> dict:
+        out = _native.build_profile(fp)
+        return super()._build_profile(fp) if out is None else out
+
+    def get_live_scalars(self, timeframe: str) -> dict:
+        bar = self._active.get(timeframe)
+        fp = dict(bar.fp) if bar and bar.fp else {}
+        if len(fp) < 5:
+            return super().get_live_scalars(timeframe)
+        scalars = _native.build_scalars(fp)
+        if scalars is None:
+            return super().get_live_scalars(timeframe)
+        vpoc, poc_delta, vah, val, singles, high, low = scalars
+        return {
+            f"footprint_vpoc_live_{timeframe}": vpoc,
+            f"footprint_poc_delta_live_{timeframe}": poc_delta,
+            f"footprint_vah_live_{timeframe}": vah,
+            f"footprint_val_live_{timeframe}": val,
+            f"footprint_single_prints_live_{timeframe}": singles,
+            f"footprint_high_vol_nodes_live_{timeframe}": high,
+            f"footprint_low_vol_nodes_live_{timeframe}": low,
+        }
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +188,7 @@ class FootprintActor(Actor):
         self._replay_start_ms = replay_start_ms
         self._symbol = symbol.lower()
 
-        self._calc = FootprintCalculator()
+        self._calc = NativeFootprintCalculator()
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
         self._bar_types: dict[str, BarType] = {}
         self._last_live_publish_ts_ms = -FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS

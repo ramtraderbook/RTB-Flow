@@ -48,10 +48,56 @@ from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
 
-from backend_nautilus.indicators.orderflow.sweep import SweepDetector
+from backend_nautilus.indicators.orderflow.sweep import SWEEP_DEBOUNCE_MS, SWEEP_WINDOW_MS, SweepDetector
+from backend_nautilus.native.sweep_native import load_native
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
+
+# Pinned native helpers. The digest lives in this Cribado-hashed file, so a
+# different binary always yields a new cache identity. No Python fallback.
+SWEEP_NATIVE_SHA256 = "acbc95ff1db5dc17f9346c746dbfe64cc508608cb164828a238c54ffc3df96dc"
+_native = load_native(SWEEP_NATIVE_SHA256)
+_SWEEP_WINDOWS = {"5m": "_window_5m", "15m": "_window_15m", "1h": "_window_1h"}
+
+
+class NativeSweepDetector(SweepDetector):
+    """SweepDetector with the 100 ms window analysis and stats in Rust.
+
+    Detection state, debounce, snapshots, follow-through and checkpoint
+    pickling stay in the Python parent (the parity oracle).
+    """
+
+    def add_trade(self, trade: dict) -> dict | None:
+        # Parent logic, but the native analysis reads the deque directly
+        # instead of a per-tick list copy.
+        ts_ms = trade["timestamp"]
+        self._window100.append({
+            "ts": ts_ms,
+            "price": trade["price"],
+            "qty": trade["quantity"],
+            "side": "BUY" if not trade["is_buyer_maker"] else "SELL",
+        })
+        window_cutoff = ts_ms - SWEEP_WINDOW_MS
+        while self._window100 and self._window100[0]["ts"] < window_cutoff:
+            self._window100.popleft()
+        self._clean_windows(ts_ms)
+        sweep = _native.analyze_window(self._window100, ts_ms)
+        if sweep:
+            if ts_ms - self._last_sweep_ts >= SWEEP_DEBOUNCE_MS:
+                self._register_sweep(sweep, ts_ms)
+                return sweep
+            return None
+        return None
+
+    def _analyze_window(self, window: list, ts_ms: float) -> dict | None:
+        return _native.analyze_window(window, ts_ms)
+
+    def _get_window_stats(self, window_attr: str, now_ms: float, seconds: int) -> dict:
+        return _native.window_stats(getattr(self, window_attr))
+
+    def _get_percentile_stats(self, window: str) -> dict:
+        return _native.percentile_stats(self._snap_history[window], getattr(self, _SWEEP_WINDOWS[window]))
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
@@ -143,7 +189,7 @@ class SweepActor(Actor):
         self._registry = registry
         self._data_dir = Path(data_dir)
 
-        self._calc = SweepDetector()
+        self._calc = NativeSweepDetector()
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
         self._bar_types: dict[str, BarType] = {}
 
