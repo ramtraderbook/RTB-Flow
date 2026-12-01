@@ -42,11 +42,11 @@ Branch `exp/rust-vp-actor` from master `7e5a984f`. Two owner-approved lines: (A)
 
 ## Tasks (phase 2 wave)
 
-- [ ] T11 BarStats calculator to Rust (hashed: indicators/general/bar_stats.py + bar_stats_actor.py bindings), differential oracle, real A/B byte-identical and not slower.
-- [ ] T12 OHLCV calculator to Rust, same gates.
-- [ ] T13 VWAP to Rust, same gates.
-- [ ] T14 Delta + CVD to Rust, same gates.
-- [ ] T15 Revisit the VP per-tick batched crossing with a REAL A/B (synthetic said slower; decide on replay evidence).
+- [ ] T11 [S1,S2,S4,S5] Isolated BarStats calculator experiment on `exp/barstats-isolated` (`experiments/bar_stats_rust/` only). Match the unchanged Python actor stream and checkpoint continuity (12,000 ticks, 552,000 writes, 279 present and 90 missing OI lookups; oracle digest `6701d0769a32d8d689bd98b7f7b7937307ddd6623dd0697408e272826d3121af`). A prototype earns consideration only after repeatable end-to-end improvements to Replay and a scratch cache build, bit-exact indicator streams, ledgers and resume, without reducing publication frequency. No production binding, pin, cache-hashed file, merge, or rebuild authorized by this experiment. Route: parent after bounded native-experiment writer returned only RED. Fixture milestone passed: `experiments/bar_stats_rust/README.md` records ordered publications, native fills, ledgers and scratch snapshots, plus three alternating uninstrumented pairs per mode. Longer controlled A/B and true multiday builder resume remain open.
+- [ ] T12 OHLCV calculator to Rust, same gates. First candidate to consider: 1.601 s inclusive / 50,000 callbacks in the full-plan instrumented fixture (~8.0% upper bound in that profile, not a speed estimate).
+- [ ] T13 VWAP to Rust, same gates. Lower measured cost than OHLCV: 0.659 s inclusive in the same fixture.
+- [ ] T14 Delta + CVD to Rust, same gates. Lower measured individual callback costs: 0.428 s / 0.240 s inclusive in the same fixture.
+- [ ] T15 Revisit VP per-tick batching only if an incremental Replay experiment is warranted; prior slower synthetic variant is not the measured publication-fusion win. No favorable real A/B of the batched variant is on record.
 - [ ] T16 Final combined A/B + suite + Judgment Day for the wave; then STOP: single owner-ordered rebuild covering everything.
 
 ## Post-judgment delivery
