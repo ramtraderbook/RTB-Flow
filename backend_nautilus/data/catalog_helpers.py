@@ -153,9 +153,14 @@ BAR_SPECS: dict[str, tuple[int, int, BarAggregation]] = {
 
 
 def canonical_sort_bars(bars: list[Bar]) -> list[Bar]:
-    """Canonicalize equal-ts_init bars before Nautilus's stable engine sort."""
-    ranks = {(step, agg): rank for rank, (_, step, agg) in enumerate(BAR_SPECS.values())}
-    return sorted(bars, key=lambda bar: (bar.ts_init, ranks[(bar.bar_type.spec.step, bar.bar_type.spec.aggregation)]))
+    """Sort time bars by interval, with a deterministic fallback for other bars."""
+    def key(bar: Bar) -> tuple:
+        spec = bar.bar_type.spec
+        if spec.is_time_aggregated():
+            return (bar.ts_init, 0, spec.get_interval_ns(), str(bar.bar_type))
+        return (bar.ts_init, 1, 0, str(bar.bar_type))
+
+    return sorted(bars, key=key)
 
 
 def trade_ticks_from_df(df, instrument) -> list[TradeTick]:

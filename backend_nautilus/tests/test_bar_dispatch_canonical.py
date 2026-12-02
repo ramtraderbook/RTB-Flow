@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 from nautilus_trader.persistence.catalog import ParquetDataCatalog
+from nautilus_trader.model.data import Bar, BarSpecification, BarType
+from nautilus_trader.model.enums import BarAggregation, PriceType
 
 from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, make_instrument, trade_ticks_from_df
 
@@ -142,6 +144,89 @@ print('TRACE '+json.dumps(events))
             assert proc.returncode == 0, (mode, proc.stdout, proc.stderr)
             results.append(json.loads(next(line[6:] for line in proc.stdout.splitlines() if line.startswith('TRACE '))))
     assert results == [EXPECTED] * 12
+
+
+def test_canonical_sort_supports_additional_bar_aggregations():
+    from backend_nautilus.data.catalog_helpers import canonical_sort_bars
+    instrument = make_instrument()
+    template = bars_from_df(_tape().iloc[:1], instrument)[0]
+    def make(step, aggregation, price_type=PriceType.LAST):
+        kind = BarType(instrument.id, BarSpecification(step, aggregation, price_type))
+        return Bar(kind, template.open, template.high, template.low, template.close,
+                   template.volume, template.ts_event, template.ts_init)
+    bars = [make(1, BarAggregation.HOUR), make(1, BarAggregation.HOUR, PriceType.MID),
+            make(1, BarAggregation.MINUTE), make(5, BarAggregation.MINUTE),
+            make(100, BarAggregation.TICK), make(10, BarAggregation.TICK)]
+    ordered = canonical_sort_bars(list(reversed(bars)))
+    types = [str(b.bar_type.spec) for b in ordered]
+    assert types[:2] == ['1-MINUTE-LAST', '5-MINUTE-LAST']
+    assert types[2:4] == sorted(['1-HOUR-LAST', '1-HOUR-MID'])
+    assert types[4:] == sorted(['10-TICK-LAST', '100-TICK-LAST'])
+    assert [b.ts_init for b in ordered] == [template.ts_init]*len(bars)
+
+
+def test_nonbar_ticks_keep_same_timestamp_input_order():
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.backtest.config import BacktestEngineConfig
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.common.actor import Actor
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import OmsType, AccountType
+    from nautilus_trader.model.objects import Money
+    from backend_nautilus.data.catalog_helpers import canonical_sort_bars
+    instrument = make_instrument()
+    tick_time = START+DAY
+    data = pd.DataFrame({'timestamp': [START+1, tick_time, tick_time, tick_time],
+                         'price': [95000., 96000., 96001., 96002.], 'quantity': [.001]*4,
+                         'is_buyer_maker': [False]*4})
+    ticks = trade_ticks_from_df(data, instrument)
+    observed = []
+    class Sink(Actor):
+        def on_start(self): self.subscribe_trade_ticks(instrument.id)
+        def on_trade_tick(self, tick):
+            if tick.ts_event == tick_time*1_000_000: observed.append(str(tick.trade_id))
+    engine = BacktestEngine(BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    try:
+        engine.add_venue(instrument.id.venue, OmsType.NETTING, AccountType.MARGIN, [Money(1000, USDT)], base_currency=USDT)
+        engine.add_instrument(instrument)
+        engine.add_actor(Sink())
+        engine.add_data(ticks, sort=False)
+        engine.add_data(canonical_sort_bars(bars_from_df(data, instrument, window_end_ms=tick_time+300_000)), sort=False)
+        engine.sort_data()
+        engine.run(streaming=True)
+    finally:
+        engine.dispose()
+    assert observed == [str(t.trade_id) for t in ticks[1:]]
+
+
+def test_catalog_replay_accepts_extra_1m_partition(tmp_path):
+    data, catalog = tmp_path / 'input', tmp_path / 'catalog'
+    agg = data / 'btcusdt' / 'aggTrades'
+    agg.mkdir(parents=True)
+    _tape().iloc[:1].to_parquet(agg / '2026-08-01.parquet', index=False)
+    shared = ['--from', '2026-08-01', '--to', '2026-08-01', '--data-dir', str(data), '--catalog-dir', str(catalog)]
+    converted = subprocess.run([sys.executable, '-B', 'scripts/convert_aggTrades_to_catalog.py', *shared],
+                               cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert converted.returncode == 0, (converted.stdout, converted.stderr)
+    cat = ParquetDataCatalog(str(catalog))
+    instrument = make_instrument()
+    original = cat.bars(instrument_ids=[str(instrument.id)])
+    source = next(b for b in original if str(b.bar_type.spec) == '5-MINUTE-LAST')
+    extra_type = BarType(instrument.id, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST))
+    extra = Bar(extra_type, source.open, source.high, source.low, source.close, source.volume,
+                source.ts_event, source.ts_init)
+    cat.write_data([extra])
+    import hashlib
+    def snapshot():
+        return {str(p.relative_to(catalog)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in catalog.rglob('*') if p.is_file()}
+    before = snapshot()
+    command = [sys.executable, '-B', 'scripts/run_backtest_nautilus.py', *shared, '--use-catalog',
+               '--strategy', '05152026_diagnostic_vwap_tap_fidelity', '--execution-mode', 'compat_fixed_slippage',
+               '--output', str(tmp_path / 'replay')]
+    proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, (proc.stdout[-2000:], proc.stderr[-2000:])
+    assert snapshot() == before
 
 
 def test_actual_replay_cli_raw_and_catalog_order_across_processes(tmp_path):
