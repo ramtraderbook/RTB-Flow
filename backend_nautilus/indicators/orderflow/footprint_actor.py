@@ -97,7 +97,6 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 _ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
 _LIVE_PROFILE_TFS = ("1h", "4h", "1D")
 FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS = 1000
-
 _BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
     "15m": (15, BarAggregation.MINUTE),
@@ -386,3 +385,7 @@ class FootprintActor(Actor):
         # next_period_start = period_start + duration (canonical boundary).
         next_period_start_ms = period_start_ms + duration_ms
         self._calc.open_period(tf, next_period_start_ms)
+        if self._calc._pending_by_tf:
+            self._calc._ingest_pending(tf)
+            if tf == '5m' and self._calc._pending_by_tf:
+                self._calc._expire_pending(next_period_start_ms)
