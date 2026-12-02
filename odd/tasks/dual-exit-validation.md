@@ -16,11 +16,12 @@ promotes only if it passes the fresh Replay AND the WFO with BOTH exit models: n
 
 ## Tasks
 
-- T1 S3 — Campaign Replay dual run + gate + evidence separation; tests (worker). commit: —
-- T2 S4 — WFO `--legacy-bar-exits` plumbing (CLI, fold_runner) + Campaign WFO dual run + gate; tests (worker, same unit as T1). commit: —
+- T1 S3 — Campaign Replay dual run + gate + evidence separation; tests (worker). commit: 09c9c863
+- T2 S4 — WFO `--legacy-bar-exits` plumbing (CLI, fold_runner) + Campaign WFO dual run + gate; tests (worker, same unit as T1). commit: ce87dd84
 - T3 S5–S7 — docs, hash check, related suites, PR gates, full suite (parent). commit: —
 
 ## Log
 
 - L1 Owner: «ok continúa tienes mi aprobación» after the recommendation to keep live on native brackets behind a flag and require dual validation meanwhile; then chose "Replay + WFO con los dos modelos (Recomendado)".
 - L2 Live native brackets merged as PR #308 (master f2177850). Explorer map: Campaign Replay via driver.py `_evaluate_backtest_family` / `ReplayGate` (backtest_gates.py:469–487, 576–618), spawn argv driver.py:1722–1798 (no `--legacy-bar-exits`), argv contract test test_campaign_driver_argv_contract.py:140–156; WFO `_spawn_wfo` driver.py:1837+, fold argv analysis/wfo/fold_runner.py:63–85 (hardcodes nautilus_trade_fill, no legacy flag); backtest CLI parses `--legacy-bar-exits` (run_backtest_nautilus.py:481–483, 2955–2977). None of these are in the hashed surface.
+- L3 Implementation: dual Replay 09c9c863, dual WFO ce87dd84; campaign+WFO suites 2018 passed, 0 failed; code hash 731a0019e82e3ea8. Contract changes: nonwinner OOS denial reason funnel_not_winner → dual_replay_required; missing Replay evidence companion now ENGINE_ERROR (fail-closed); search cost one trial per candidate.
