@@ -71,7 +71,8 @@ and treats the fee divergence as an intentional warning, not a failure.
 This decision applies **only to BACKTEST**. The **LIVE path (paper/testnet/real) stays pinned to
 the legacy bar-close heuristic** (`native_bracket_exits=False`) regardless of
 `BacktestConfig.native_bracket_exits`. `YAMLSignalStrategy` pins `_native_bracket_exits=False` when
-`config.live_mode=True`, without exception, until the owner explicitly validates in paper that the
+`config.live_mode=True` unless the paper/testnet opt-in `--native-brackets` is passed (see
+"Live opt-in" below; mainnet refuses it), until the owner explicitly validates in paper that the
 native bracket fills replicate real paper fills within tolerance. This is "Default B": ship the
 native brackets in backtest where they are deterministic and reviewable, keep live on the known
 legacy behavior until validated against real fills.

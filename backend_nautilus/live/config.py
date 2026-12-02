@@ -88,10 +88,6 @@ class LiveConfig:
     # live_mode=True signals live/paper context to strategy (vs backtest defaults).
     execution_mode: str = "nautilus_trade_fill"
     live_mode: bool = True
-    # Paper/testnet opt-in (live-native-brackets S3): manage SL/TP as native
-    # reduce-only exchange orders like the backtest default (ADR-0009). Default
-    # OFF keeps the bar-close exit heuristic; the mainnet lane refuses it.
-    native_bracket_exits: bool = False
 
     # Binance connection
     environment: str = "LIVE"          # "LIVE" | "TESTNET"
@@ -141,3 +137,8 @@ class LiveConfig:
     heartbeat_every: int = 60          # seconds; 0 = disabled
     log_level: str = "INFO"
     verbose: bool = False
+    # Paper/testnet opt-in (live-native-brackets S3): manage SL/TP as native
+    # reduce-only exchange orders like the backtest default (ADR-0009). Default
+    # OFF keeps the bar-close exit heuristic; the mainnet lane refuses it. Last
+    # field on purpose: positional LiveConfig(...) callers keep their meaning.
+    native_bracket_exits: bool = False

@@ -592,8 +592,8 @@ NOTE: Must be run with .venv-nautilus Python:
             "Maker fee percentage for the paper instrument. Default: 0.02 "
             "(Binance futures maker). Distinct from --fees-pct (taker) so a "
             "native LIMIT bracket exit in paper matches backtest fee fidelity "
-            "(ADR-0009). Entries are always taker; latent today since paper "
-            "pins native_bracket_exits=False (all exits MARKET/taker)."
+            "(ADR-0009). Entries are always taker; LIMIT exits use it only with "
+            "--native-brackets (otherwise all exits are MARKET/taker)."
         ),
     )
     parser.add_argument(

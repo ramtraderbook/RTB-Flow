@@ -1476,7 +1476,7 @@ API cache-mode smoke tests live in `backend_nautilus/tests/test_api_backtest.py`
 
 ```bash
 python scripts/run_live_nautilus.py --strategy <name> --native-brackets            # paper
-python scripts/run_live_nautilus.py --strategy <name> --testnet-exec --native-brackets
+python scripts/run_live_nautilus.py --strategy <name> --testnet-exec --session-id <id> --native-brackets
 ```
 
 `--native-brackets` (default OFF) makes live submit SL/TP as native reduce-only
@@ -1486,7 +1486,19 @@ backtest default (ADR-0009). Without the flag, live keeps the bar-close exit
 heuristic. The runner refuses the flag with `--real`/`--mainnet-exec` (exit 2).
 If the reconciled venue state has an open order or position when the strategy
 starts, the session latches fail-closed: entries are blocked (CRITICAL log),
-exits still work. Flatten, cancel all orders and restart. Validate with
+exits still work. Flatten, cancel all orders and restart.
+
+Safety rules in force with the flag (testnet/paper):
+- Testnet refuses the flag when `TESTNET_USE_REDUCE_ONLY=false` (exit 2).
+- Before the node is built, testnet reads open orders, open conditional (algo)
+  orders and positions directly from Binance; any read error, open order or
+  non-zero position refuses the start (exit 2).
+- The SL level is also enforced at bar close (as legacy live does), covering a
+  rejected/cancelled venue stop and Binance refusing to modify a STOP_MARKET
+  (trailing raise, post-TP1 resize); such a venue fill is booked `stop_loss`.
+- A failed cancel keeps its order id; when flat, leftover reduce-only orders are
+  cancelled at bar close, and a flatten is confirmed only with no protective
+  order open. Stopping during a partial TP fill cancels and closes the rest. Validate with
 `scripts/compare_fills_vs_backtest.py` against a Replay of the captured session.
 
 ## Testnet Execution (WU 4.5 / SDD-4)

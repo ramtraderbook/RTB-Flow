@@ -366,6 +366,8 @@ class YAMLSignalStrategy(Strategy):
         # False whenever config.live_mode is True, regardless of what the passed
         # BacktestConfig-shaped object carries (e.g. scripts/run_live_nautilus.py's
         # sim_config, which is only built for TradeSimulator compat regression).
+        # The ONLY way to enable it live is the runner's paper/testnet opt-in
+        # (--native-brackets → enable_live_native_bracket_exits); mainnet refuses it.
         self._native_bracket_exits: bool = bool(
             (not config.live_mode) and getattr(_bt_cfg, "native_bracket_exits", False)
         )

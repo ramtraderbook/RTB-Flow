@@ -34,7 +34,7 @@ def test_mainnet_refuses_native_brackets_before_any_work(monkeypatch, capsys, ma
     def boom(*a, **k):
         raise AssertionError("no node/strategy may be built when the flag is refused")
 
-    monkeypatch.setattr(rl, "_build_raw_actors_and_strategy_live", boom, raising=False)
+    monkeypatch.setattr(rl, "_build_actors_and_strategy", boom)  # real builder; must never run
     with pytest.raises(SystemExit) as exc:
         rl.main()
     assert exc.value.code == 2
@@ -410,3 +410,9 @@ def test_partial_bracket_stop_helper_only_for_live_bracket_fills(override):
         setattr(stub, k, v)
     assert yss.YAMLSignalStrategy._live_partial_bracket_stop(stub) is False
     assert actions == []
+
+
+def test_live_config_flag_is_the_last_field_for_positional_callers():
+    import dataclasses
+
+    assert [f.name for f in dataclasses.fields(LiveConfig)][-1] == "native_bracket_exits"
