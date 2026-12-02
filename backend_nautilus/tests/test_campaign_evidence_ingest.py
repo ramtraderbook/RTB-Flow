@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -15,9 +16,11 @@ def evidence(inputs, tmp_path, monkeypatch):
     from backend_nautilus.campaign.store import CampaignStore
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         digest = get_strategy_config(store, inputs['config_id'])['version_id']
-    with sqlite3.connect(inputs['db_path']) as conn:
-        conn.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER', yaml_sha256=? WHERE candidate_id='d'", (digest,))
-        conn.execute("INSERT INTO campaign_transitions(campaign_id,candidate_id,from_state,to_state,ts_ms,actor) VALUES ('c','d','OOS_PASSED','APPROVED_FOR_PAPER',1000,'test')")
+    with closing(sqlite3.connect(inputs['db_path'])) as conn:
+        with conn:
+            conn.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER', yaml_sha256=? WHERE candidate_id='d'", (digest,))
+            conn.execute("INSERT INTO campaign_transitions(campaign_id,candidate_id,from_state,to_state,ts_ms,actor) VALUES ('c','d','OOS_PASSED','APPROVED_FOR_PAPER',1000,'test')")
+        assert conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
     strategy = 'campaign_' + hashlib.sha256(json.dumps([inputs['config_id'], 'c', 'd'], ensure_ascii=True).encode()).hexdigest()
     session = tmp_path / 'session'
     session.mkdir()
@@ -83,13 +86,16 @@ def test_unreadable_diagnostic_is_ignored(evidence, monkeypatch, diagnostic):
     assert db.read_bytes() == before
 
 
-def test_deep_diagnostic_and_key_error_are_safe(evidence):
+def test_deep_diagnostic_and_key_error_are_safe(evidence, monkeypatch):
     from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore, EvidenceRejected
     db, session, replay, snapshot, root = evidence
     snapshot['evidence_signing'] = {'enabled': False, 'key_id': None, 'last_error': 'secret raw error'}
     (session / 'snapshot.json').write_text(json.dumps(snapshot))
     (session / 'snapshot.json.signing_error.json').write_text('[' * 2000 + ']' * 2000)
     before = db.read_bytes()
+    def no_connection(*args, **kwargs):
+        pytest.fail('unsigned rejection must not open a database connection')
+    monkeypatch.setattr(sqlite3, 'connect', no_connection)
     with pytest.raises(EvidenceRejected) as caught:
         EvidenceIngestStore(db).ingest('paper', 'c', 'd', session, 1, replay_dir=replay, evidence_root=root)
     assert caught.value.reason == 'unsigned'
