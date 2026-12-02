@@ -367,3 +367,46 @@ def test_flatten_confirmation_requires_no_open_protective_orders():
 
     src = inspect.getsource(_run_live_module()._FlattenFileWatcherThread._check_pending_confirmation)
     assert "has_open_protective_orders" in src
+
+
+# ── T7: stopping during a partially filled bracket leg ──────────────────────
+
+
+def test_on_stop_closes_remainder_after_a_partial_bracket_fill_in_live():
+    import inspect
+
+    src = inspect.getsource(yss.YAMLSignalStrategy.on_stop).replace("\r\n", "\n")
+    live_case = src.index("self._pending_native_exit is not None and self._live_partial_bracket_stop()")
+    assert live_case < src.index("on_stop preserving existing pending native exit")
+
+
+def test_partial_bracket_stop_helper_cancels_and_closes(caplog):
+    actions = []
+    stub = SimpleNamespace(
+        _config=SimpleNamespace(live_mode=True), _native_bracket_exits=True,
+        _pending_native_exit={"source": "bracket_fill", "reason": "take_profit_1"},
+        _instrument_id="BTCUSDT-PERP.BINANCE",
+        _cancel_bracket_orders=lambda **k: actions.append("cancel"),
+        close_all_positions=lambda inst: actions.append(("close", inst)),
+    )
+    assert yss.YAMLSignalStrategy._live_partial_bracket_stop(stub) is True
+    assert actions == ["cancel", ("close", "BTCUSDT-PERP.BINANCE")]
+
+
+@pytest.mark.parametrize("override", [
+    {"_config": SimpleNamespace(live_mode=False)},
+    {"_native_bracket_exits": False},
+    {"_pending_native_exit": {"source": "condition_exit", "reason": "max_hold_time"}},
+])
+def test_partial_bracket_stop_helper_only_for_live_bracket_fills(override):
+    actions = []
+    stub = SimpleNamespace(
+        _config=SimpleNamespace(live_mode=True), _native_bracket_exits=True,
+        _pending_native_exit={"source": "bracket_fill", "reason": "take_profit_1"},
+        _instrument_id="X", _cancel_bracket_orders=lambda **k: actions.append("cancel"),
+        close_all_positions=lambda inst: actions.append("close"),
+    )
+    for k, v in override.items():
+        setattr(stub, k, v)
+    assert yss.YAMLSignalStrategy._live_partial_bracket_stop(stub) is False
+    assert actions == []

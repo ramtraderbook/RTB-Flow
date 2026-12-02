@@ -766,7 +766,9 @@ class YAMLSignalStrategy(Strategy):
             and self._current_position is not None
             and self._instrument_id is not None
         ):
-            if self._pending_native_exit is not None:
+            if self._pending_native_exit is not None and self._live_partial_bracket_stop():
+                pass  # live T7: a partial bracket leg is not a full close
+            elif self._pending_native_exit is not None:
                 logger.warning(
                     "[native] on_stop preserving existing pending native exit (%s); "
                     "force-close submit skipped to avoid corrupting pending intent.",
@@ -2346,6 +2348,30 @@ class YAMLSignalStrategy(Strategy):
             seg_low if pos.direction == "LONG" else seg_high, sl, reason,
         )
         return bool(self._submit_native_exit(exit_sig, seg_close, ts))
+
+    def _live_partial_bracket_stop(self) -> bool:
+        """Live T7: on stop, a pending exit that came from a bracket fill (e.g. a
+        partially filled TP1) does not close the whole position. Cancel the
+        remaining protective orders and close the remainder (reduce-only market);
+        on an already-flat venue the close is a no-op. Backtest is unchanged.
+        """
+        pending = self._pending_native_exit or {}
+        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)
+                and pending.get("source") == "bracket_fill"):
+            return False
+        logger.warning(
+            "[native] on_stop during a bracket fill (%s): cancelling protective orders "
+            "and closing the remainder.", pending.get("reason"),
+        )
+        self._cancel_bracket_orders()
+        try:
+            self.close_all_positions(self._instrument_id)
+        except Exception as exc:
+            logger.critical(
+                "[native] on_stop remainder close failed: %s: %s. Manual intervention required.",
+                type(exc).__name__, exc,
+            )
+        return True
 
     def _native_entry_blocked_at_start(self, sig) -> bool:
         """S4 latch enforcement: refuse an entry and release its tentative locks."""
