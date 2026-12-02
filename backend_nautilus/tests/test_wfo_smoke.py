@@ -47,6 +47,7 @@ def _write_synthetic_outputs(output_dir: str, total_pnl_pct: float, *, strategy=
         "date_from": date_from,
         "date_to": date_to,
         "execution_mode": "nautilus_trade_fill",
+        "exit_model": "native_bracket",
         "validation_status": "VALIDATED",
         "result_class": "VALIDATED",
         "days_missing": [],

@@ -3,7 +3,29 @@ import pytest
 
 from backend_nautilus.campaign import machine
 from backend_nautilus.campaign.contracts import GateResult, Verdict
-from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+from backend_nautilus.tests.test_campaign_driver import (
+    _make_store, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof, _seed_dual_wfo_proof,
+    _FakeJobManager, _write_metrics, _write_replay_companions,
+)
+
+
+def _seed_wfo_fixture(db, store, tmp_path):
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    _seed_dual_replay_proof(store, tmp_path)
+    _seed_dual_wfo_proof(store, tmp_path)
+
+
+def _replay_jobs(tmp_path, native):
+    payload = json.loads((native / 'metrics.json').read_text())
+    payload['exit_model'] = 'native_bracket'
+    _write_metrics(native, payload)
+    _write_replay_companions(native)
+    def legacy():
+        path = tmp_path / 'legacy'
+        _write_metrics(path, {**payload, 'exit_model': 'bar_close_heuristic'})
+        _write_replay_companions(path)
+        return path, 'done', None
+    return _FakeJobManager([legacy])
 
 
 def test_optimization_dispatches_count_each_phase_and_point(tmp_path):
@@ -77,7 +99,7 @@ def test_fill_model_changes_count_as_distinct_trials(tmp_path):
             'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000,
             'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05,
             'fill_model': {'prob_fill_on_limit': probability}})
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), campaign_id=campaign, candidate_id=candidate)
+        driver = _make_driver(store, tmp_path, job_manager=_replay_jobs(tmp_path / candidate, results), campaign_id=campaign, candidate_id=candidate)
         assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results)))).verdict == Verdict.PASS
     assert SearchCostStore(db).count_trials('camp1') == 3
 
@@ -176,7 +198,8 @@ def test_driver_records_outcomes(tmp_path, stage, verdict):
     result_class = ('SCREENING' if stage == 'cribado' else 'VALIDATED') if verdict == 'PASS' else 'BLOCKED'
     _write_metrics(results, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': result_class, 'total_trades': 1,
                              'validation_status': 'WARNING' if stage == 'replay' and verdict == 'FAIL' else 'OK'})
-    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    jobs = _replay_jobs(tmp_path, results) if stage == 'replay' else _FakeJobManager([])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
     inputs = StageInputs(**{stage + '_results_dir': str(results)})
     assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=inputs)).verdict.value == verdict
     assert SearchCostStore(db).count_trials('camp1') == 1
@@ -197,7 +220,7 @@ def test_cribado_then_replay_same_config_differing_only_in_mode_is_one_trial(tmp
     replay = tmp_path / 'replay'
     _write_metrics(replay, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED',
                             'total_trades': 1, 'execution_mode': 'nautilus_trade_fill', **economics})
-    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    driver = _make_driver(store, tmp_path, job_manager=_replay_jobs(tmp_path, replay))
     assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(cribado_results_dir=str(cribado)))).verdict.value == 'PASS'
     assert _run(driver.advance(now_ms=_NOW_MS + 1, stage_inputs=StageInputs(replay_results_dir=str(replay)))).verdict.value == 'PASS'
     assert SearchCostStore(db).count_trials('camp1') == 1
@@ -211,8 +234,8 @@ def test_driver_override_refuses_and_accepts(tmp_path):
     import pytest
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
-    for i in range(3):
+    _seed_wfo_fixture(db, store, tmp_path)
+    for i in range(2):
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado',
             verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None,
             details_json=json.dumps({'search_cost': {'window_from': f'2026-02-0{i+1}', 'window_to': '2026-02-28'}}), produced_at_ms=i)
@@ -269,8 +292,8 @@ def test_ledger_count_above_floor_used_for_spawn(tmp_path):
     from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
-    for i in range(3):
+    _seed_wfo_fixture(db, store, tmp_path)
+    for i in range(2):
         details = {'search_cost': {'window_from': f'2026-02-0{i+1}', 'window_to': '2026-02-28'}}
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado',
             verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json=json.dumps(details), produced_at_ms=i)
@@ -331,7 +354,7 @@ def test_jd_a002_latency_configuration_distinct(tmp_path):
         _seed_candidate_at(db, campaign, candidate, 'CRIBADO_PASSED')
         output = tmp_path / candidate
         _write_metrics(output, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED', 'total_trades': 1, 'capital': 1000, 'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05, 'latency_model_ms': {'base': i * 10}})
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), campaign_id=campaign, candidate_id=candidate)
+        driver = _make_driver(store, tmp_path, job_manager=_replay_jobs(tmp_path / candidate, output), campaign_id=campaign, candidate_id=candidate)
         assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(output)))).verdict.value == 'PASS'
     assert SearchCostStore(db).count_trials('camp1') == 3
 
@@ -345,7 +368,7 @@ def test_jd_a008_changed_artifact_still_counts(tmp_path, monkeypatch):
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     output = tmp_path / 'output'
     _write_metrics(output, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED', 'total_trades': 1})
-    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    driver = _make_driver(store, tmp_path, job_manager=_replay_jobs(tmp_path, output))
     original = driver._evaluate_stage
     async def swap(*args):
         result = await original(*args)
@@ -374,7 +397,7 @@ def test_jd_a004_supplied_report_rejects_undercount(tmp_path, count):
     from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_robustness, _NOW_MS
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
+    _seed_wfo_fixture(db, store, tmp_path)
     for i in range(3):
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado', verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json=json.dumps({'search_cost': {'window_from': f'2026-02-0{i+1}', 'window_to': '2026-02-28'}}), produced_at_ms=i)
     output = tmp_path / 'robustness.json'
@@ -401,7 +424,7 @@ def test_override_echo_uses_planned_count(tmp_path, origin, echo):
     from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
+    _seed_wfo_fixture(db, store, tmp_path)
     output = tmp_path / 'robustness.json'
     _write_robustness(output, overfit_stats={'dsr': 0.7, 'pbo': 0.2, 'n_trials': echo})
     inputs = StageInputs(sensitivity_n_trials=99, replay_results_dir=str(tmp_path),
@@ -443,7 +466,7 @@ def test_jd_a003_recovery_rechecks_current_ledger(tmp_path, plan_count):
     from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED')
+    _seed_wfo_fixture(db, store, tmp_path)
     inputs = StageInputs(replay_results_dir=str(tmp_path), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))
     probe = Probe()
     runs = StageRunStore(db, lambda: 100, probe)
@@ -455,7 +478,7 @@ def test_jd_a003_recovery_rechecks_current_ledger(tmp_path, plan_count):
     _write_robustness(output, overfit_stats={'dsr': 0.7, 'pbo': 0.2, 'n_trials': 2})
     runs.set_output(first.run['run_id'], 'old', str(output))
     probe.states[10] = ProcessIdentity(False, None)
-    for i in range(3):
+    for i in range(2):
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='cribado', verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None, details_json=json.dumps({'search_cost': {'window_from': f'2026-02-0{i+1}', 'window_to': '2026-02-28'}}), produced_at_ms=i)
     def produce():
         new = tmp_path / 'new.json'

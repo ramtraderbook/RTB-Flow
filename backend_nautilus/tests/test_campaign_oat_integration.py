@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -15,7 +16,7 @@ from backend_nautilus.analysis.sensitivity_oat import evaluate_oat
 from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _IS_FROM, _IS_TO, _NOW_MS, _OOS_FROM, _OOS_TO, _STRATEGY, _make_driver,
-    _make_store, _read_candidate, _run, _seed_campaign, _seed_candidate_at, _write_robustness,
+    _make_store, _read_candidate, _run, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof, _seed_dual_wfo_proof, _write_robustness,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,7 +34,10 @@ def test_oat_threshold_default_and_override():
 def _setup(tmp_path, *, declare=True):
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED', yaml_sha256=YAML_SHA)
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED', yaml_sha256=YAML_SHA)
+    with patch('backend_nautilus.tests.test_campaign_driver._MINTED_HASH', YAML_SHA):
+        _seed_dual_replay_proof(store, tmp_path)
+        _seed_dual_wfo_proof(store, tmp_path)
     params = json.dumps({'oat': DECLARATION} if declare else {})
     store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, '
                         'owner_approval_ts_ms=1 WHERE candidate_id=?',

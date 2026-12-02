@@ -537,6 +537,15 @@ def test_library_refuses_paper_evidence_superseded_before_claim(evidence, inputs
     from backend_nautilus.approval.library_execution import execute_library
     from backend_nautilus.campaign.evidence_ingest import EvidenceIngestStore
     from backend_nautilus.campaign.store import CampaignStore
+    from backend_nautilus.tests.test_campaign_driver import _seed_dual_replay_proof, _seed_dual_wfo_proof
+    with sqlite3.connect(inputs['db_path']) as conn:
+        conn.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='d'")
+    with CampaignStore(str(inputs['db_path'])) as store:
+        _seed_dual_replay_proof(store, evidence[1].parent, campaign_id='c', candidate_id='d')
+        _seed_dual_wfo_proof(store, evidence[1].parent, campaign_id='c', candidate_id='d')
+        gates_before = [row['id'] for row in store.list_gate_results('d')]
+    with sqlite3.connect(inputs['db_path']) as conn:
+        conn.execute("UPDATE campaign_candidates SET state='APPROVED_FOR_PAPER' WHERE candidate_id='d'")
     first = ingest(evidence)
     original = EvidenceIngestStore.verified_paper_inputs
     def interleave(self, campaign, candidate):
@@ -552,4 +561,4 @@ def test_library_refuses_paper_evidence_superseded_before_claim(evidence, inputs
     assert result['error'] == 'evidence superseded during evaluation'
     with CampaignStore(str(evidence[0]), read_only=True) as store:
         assert store.get_candidate('d')['state'] == 'APPROVED_FOR_PAPER'
-        assert not store.list_gate_results('d')
+        assert [row['id'] for row in store.list_gate_results('d')] == gates_before

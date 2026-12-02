@@ -226,13 +226,13 @@ def test_relative_output_is_bound_at_record_time(setup, tmp_path, monkeypatch):
     output = tmp_path / 'report'
     output.mkdir()
     (output / 'metrics.json').write_text('{}', encoding='utf-8')
-    first = store.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 5)
+    first = store.claim('campaign', 'candidate', 'cribado', 'plan', 'input', 'owner', 5)
     store.mark_spawned(first.run['run_id'], 'owner', 20, 2.0)
     store.set_output(first.run['run_id'], 'owner', 'report')
     probe.states[10] = ProcessIdentity(False, None)
     elsewhere = tmp_path / 'elsewhere'
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
-    result = store.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'new', 5)
+    result = store.claim('campaign', 'candidate', 'cribado', 'plan', 'input', 'new', 5)
     assert result.reason == 'recovered_output'
     assert result.run['output_ref'] == str(output)
