@@ -4,9 +4,37 @@ import logging
 import pytest
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
-from backend_nautilus.indicators.orderflow import footprint_actor as fa
+from backend_nautilus.indicators.orderflow import footprint, footprint_actor as fa
 from backend_nautilus.indicators.orderflow.footprint import FootprintCalculator
 from backend_nautilus.registry.adapter import RegistryAdapter
+
+@pytest.fixture
+def hostile_parent_logging():
+    parent = logging.getLogger('backend_nautilus')
+    level, propagate = parent.level, parent.propagate
+    parent.setLevel(logging.CRITICAL)
+    parent.propagate = False
+    try:
+        yield
+    finally:
+        parent.setLevel(level)
+        parent.propagate = propagate
+
+@pytest.fixture
+def footprint_logs(caplog, hostile_parent_logging):
+    logger = footprint.logger
+    level, propagate, disabled = logger.level, logger.propagate, logging.root.manager.disable
+    logging.disable(logging.NOTSET)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logging.disable(disabled)
 
 START = 1767312000000
 END = START + 300000
@@ -94,7 +122,8 @@ def test_delayed_long_timeframe_does_not_discard_short_timeframe(cls, caplog):
         assert actor._calc.get_live_indicators(tf)[f'footprint_live_trade_count_{tf}'] == 1
 
 
-def test_backtest_empty_period_discards_next_trade(caplog):
+def test_backtest_empty_period_discards_next_trade(footprint_logs):
+    caplog = footprint_logs
     actor = Actor(FootprintCalculator)
     actor.on_trade_tick(tick(START + 1))
     actor.on_bar(bar(END))
@@ -112,7 +141,8 @@ def test_backtest_empty_period_discards_next_trade(caplog):
 
 
 @pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
-def test_missing_long_bar_flushes_before_next_short_bar(cls, caplog):
+def test_missing_long_bar_flushes_before_next_short_bar(cls, footprint_logs):
+    caplog = footprint_logs
     live, replay = Actor(cls), Actor(cls)
     ts = START + 900001
     live.on_trade_tick(tick(ts))
@@ -157,7 +187,8 @@ def test_held_trades_order_and_multiframe_registry_parity(cls):
 
 
 @pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
-def test_overflow_discards_oldest_and_warns_once(cls, caplog):
+def test_overflow_discards_oldest_and_warns_once(cls, footprint_logs):
+    caplog = footprint_logs
     actor = Actor(cls)
     for i in range(50_000):
         actor.on_trade_tick(tick(END + 1 + i))

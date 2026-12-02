@@ -6,11 +6,24 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 from nautilus_trader.model.enums import AggressorSide
 from backend_nautilus.backtest import state_checkpoint as ck
 from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
-from backend_nautilus.indicators.orderflow import footprint_actor as fa
+from backend_nautilus.indicators.orderflow import footprint, footprint_actor as fa
 from backend_nautilus.registry.adapter import RegistryAdapter
+
+@pytest.fixture
+def hostile_parent_logging():
+    parent = logging.getLogger('backend_nautilus')
+    level, propagate = parent.level, parent.propagate
+    parent.setLevel(logging.CRITICAL)
+    parent.propagate = False
+    try:
+        yield
+    finally:
+        parent.setLevel(level)
+        parent.propagate = propagate
 
 S, P = 1767312000000, 300000
 I = make_instrument()
@@ -79,13 +92,18 @@ def records():
     class Capture(logging.Handler):
         def emit(self,r):
             gathered.append((r.levelno,r.getMessage()))
-    log = logging.getLogger()
+    log = footprint.logger
+    level, disabled = log.level, logging.root.manager.disable
     h = Capture(logging.WARNING)
+    logging.disable(logging.NOTSET)
+    log.setLevel(logging.DEBUG)
     log.addHandler(h)
     try:
         yield gathered
     finally:
         log.removeHandler(h)
+        log.setLevel(level)
+        logging.disable(disabled)
 
 def discard(t, tf, low, high):
     return (logging.ERROR, f'Trade ts {t} fuera del periodo activo [{tf}] ({low}-{high}) — descartado')
@@ -205,7 +223,7 @@ def judge(calc, producer):
     vpoc = [v for k,v in a._registry.trace if k=='footprint_vpoc_5m']
     return vpoc,a._registry.get('footprint_vpoc_5m'),digest(encode(a.publications)),digest(state(a))
 
-def test_fifo_and_normalization():
+def test_fifo_and_normalization(hostile_parent_logging):
     for calc in CALCS:
         e=S+3*P
         with records() as seen:
