@@ -70,12 +70,12 @@ def test_skipped_bar_and_checkpoint(cls):
     buf.seek(0)
     live._calc = ckpt._Unpickler(buf, registry=live._registry, actors=[], snapper=None).load()
     live.on_bar(bar(END))
-    assert len(live._calc._pending_trades) == 1
+    assert live._calc._pending_count == 1
     live.on_bar(bar(END + 300000))
     replay.on_bar(bar(END))
     replay.on_bar(bar(END + 300000))
     replay.on_trade_tick(tick(END + 300001))
-    assert not live._calc._pending_trades
+    assert not live._calc._pending_count
     assert live._registry._store == replay._registry._store
     assert live._calc.get_live_indicators('5m') == replay._calc.get_live_indicators('5m')
 
@@ -101,13 +101,14 @@ def test_backtest_empty_period_discards_next_trade(caplog):
     # No bar is generated for the empty [END, END+300000] period.
     with caplog.at_level(logging.ERROR):
         actor.on_trade_tick(tick(END + 300001))
-    # The current partial actor queue defers it; exercising the calculator
-    # directly documents the unmodified backtest add_trade behavior.
-    actor._calc.add_trade({'timestamp': END + 300001, 'price': 95000,
-                           'quantity': 1, 'is_buyer_maker': False})
+    assert actor._calc._pending_count == 1
+    assert actor._calc.get_live_indicators('5m')['footprint_live_trade_count_5m'] == 0
+    assert actor._calc.get_live_indicators('1h')['footprint_live_trade_count_1h'] == 2
+    with caplog.at_level(logging.ERROR):
+        actor.on_bar(bar(END + 600000))
     assert any('descartado' in record.message and '[5m]' in record.message
                for record in caplog.records)
-    assert actor._calc.get_live_indicators('5m')['footprint_live_trade_count_5m'] == 0
+    assert actor._calc._pending_count == 0
 
 
 @pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
@@ -126,7 +127,9 @@ def test_missing_long_bar_flushes_before_next_short_bar(cls, caplog):
         replay.on_trade_tick(tick(ts))
         replay.on_bar(bar(START + 1200000))
     assert live_logs == [r.message for r in caplog.records]
-    assert len(live_logs) == 1 and '[15m]' in live_logs[0] and 'descartado' in live_logs[0]
+    assert live_logs == []
+    assert live._calc._pending_count == replay._calc._pending_count == 1
+    assert len(live._calc._pending_by_tf['15m']) == 1
     assert live._calc.get_all_indicators('5m')['footprint_profile_5m'][0]['trade_count'] == 1
     assert live._registry._store == replay._registry._store
 
@@ -144,10 +147,13 @@ def test_held_trades_order_and_multiframe_registry_parity(cls):
     replay.on_bar(bar(START + 900000, '15m'))
     for trade in trades:
         replay.on_trade_tick(trade)
-    assert not live._calc._pending_trades
+    assert not live._calc._pending_count
     assert live._calc._check_counter == replay._calc._check_counter
     for tf in fa._ALL_TFS:
         assert live._calc.get_live_indicators(tf) == replay._calc.get_live_indicators(tf)
+    # Publication occurs at arrival; a later tick publishes the recovered buckets.
+    for actor in (live, replay):
+        actor.on_trade_tick(tick(START + 922000))
     assert live._registry._store == replay._registry._store
 
 
@@ -156,6 +162,8 @@ def test_overflow_fails_closed(cls):
     actor = Actor(cls)
     for _ in range(50_000):
         actor.on_trade_tick(tick(END + 1))
-    with pytest.raises(RuntimeError, match=r'FootprintActor.*5m.*buffer size 50000'):
+    counter = actor._calc._check_counter
+    with pytest.raises(RuntimeError, match=r'FootprintActor.*buffer size 50000'):
         actor.on_trade_tick(tick(END + 1))
-    assert len(actor._calc._pending_trades) == 50_000
+    assert actor._calc._pending_count == 50_000
+    assert actor._calc._check_counter == counter

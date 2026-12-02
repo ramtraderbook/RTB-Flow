@@ -180,8 +180,9 @@ class FootprintCalculator:
     def __init__(self):
         # Barra viva por timeframe, controlada por el agregador.
         self._active: dict[str, _ActiveBar | None] = {tf: None for tf in TIMEFRAMES}
-        # Shared actor queue: checkpointed with calculator state, in arrival order.
-        self._pending_trades: deque = deque()
+        # Per-timeframe deferred trades; included in calculator checkpoints.
+        self._pending_by_tf: dict[str, deque] = {}
+        self._pending_count = 0
         # Historial de footprints cerrados
         self._history: dict[str, deque] = {tf: deque(maxlen=20) for tf in TIMEFRAMES}
         self._live_state: dict[str, str] = {tf: "AWAITING_TRADES" for tf in TIMEFRAMES}
@@ -382,6 +383,42 @@ class FootprintCalculator:
 
         bar.last_trade_ts_ms = trade_ts_ms
 
+    def _ingest_pending(self, timeframe: str) -> None:
+        pending = self._pending_by_tf.get(timeframe)
+        if not pending:
+            return
+        bar = self._active[timeframe]
+        remaining = deque()
+        for trade in pending:
+            ts = trade['timestamp']
+            if ts > bar.period_end_ms:
+                remaining.append(trade)
+                continue
+            self._pending_count -= 1
+            if ts < bar.period_start_ms:
+                logger.error(
+                    "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
+                    ts, timeframe, bar.period_start_ms, bar.period_end_ms,
+                )
+                continue
+            self._ingest_bar(timeframe, bar, ts, self._price_level(trade['price']),
+                             trade['quantity'], trade['is_buyer_maker'])
+        if remaining:
+            self._pending_by_tf[timeframe] = remaining
+        else:
+            del self._pending_by_tf[timeframe]
+
+    def _ingest_bar(self, tf, bar, trade_ts_ms, level, qty, is_buyer_maker):
+        slot = bar.fp[level]
+        if not is_buyer_maker:
+            slot['buy_vol'] += qty
+        else:
+            slot['sell_vol'] += qty
+        slot['trade_count'] += 1
+        bar.last_trade_ts_ms = trade_ts_ms
+        bar.awaiting = False
+        self._live_state[tf] = 'ACTIVE'
+
     def add_trade(self, trade: dict) -> None:
         try:
             raw_ts_ms = float(trade.get("timestamp", 0.0) or 0.0)
@@ -394,33 +431,31 @@ class FootprintCalculator:
         trade_ts_ms = int(raw_ts_ms)
         level = self._price_level(price)
         is_buyer_maker = bool(trade.get("is_buyer_maker", False))
+        # Check the total cap before mutating any timeframe or shared state.
+        needed = 0
+        for bar in self._active.values():
+            if bar is not None and trade_ts_ms > bar.period_end_ms:
+                needed += 1
+        if self._pending_count + needed > 50_000:
+            raise RuntimeError(f"FootprintActor pending trade buffer overflow: buffer size {self._pending_count}")
         for tf in TIMEFRAMES:
             bar = self._active.get(tf)
             if bar is None:
                 logger.error("Trade recibido sin periodo abierto [%s] ts=%d", tf, trade_ts_ms)
                 continue
-            # Tolerancia de 1ms en el boundary superior: Nautilus live puede entregar
-            # ticks con timestamp == period_end_ms (boundary exacto). En ese caso
-            # el tick pertenece conceptualmente a esta barra (último trade antes del cierre).
-            if not (bar.period_start_ms <= trade_ts_ms <= bar.period_end_ms):
+            if trade_ts_ms > bar.period_end_ms:
+                if tf not in self._pending_by_tf:
+                    self._pending_by_tf[tf] = deque()
+                self._pending_by_tf[tf].append(trade)
+                self._pending_count += 1
+                continue
+            if trade_ts_ms < bar.period_start_ms:
                 logger.error(
                     "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
-                    trade_ts_ms,
-                    tf,
-                    bar.period_start_ms,
-                    bar.period_end_ms,
+                    trade_ts_ms, tf, bar.period_start_ms, bar.period_end_ms,
                 )
                 continue
-
-            slot = bar.fp[level]
-            if not is_buyer_maker:
-                slot["buy_vol"] += qty
-            else:
-                slot["sell_vol"] += qty
-            slot["trade_count"] += 1
-            bar.last_trade_ts_ms = trade_ts_ms
-            bar.awaiting = False
-            self._live_state[tf] = "ACTIVE"
+            self._ingest_bar(tf, bar, trade_ts_ms, level, qty, is_buyer_maker)
 
         # Verificar si el precio toca algún VPOC naked (throttled: cada 10 trades)
         self._check_counter += 1
