@@ -216,19 +216,43 @@ def test_cribado_then_replay_same_config_differing_only_in_mode_is_one_trial(tmp
     economics = {'capital': 1000, 'leverage': 5, 'slippage_pct': 0.02, 'fees_pct': 0.05}
     cribado = tmp_path / 'cribado'
     _write_metrics(cribado, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'SCREENING',
-                             'total_trades': 1, 'execution_mode': 'nautilus_cache',
+                             'total_trades': 1, 'execution_mode': 'compat_fixed_slippage',
                              'fill_model': 'n/a_compat_mode', 'funding_modeled': False,
-                             'liquidation_modeled': False, **economics})
+                             'liquidation_modeled': False, 'dropped_values': 0,
+                             'eval_clean': 10, 'eval_errors': 0, 'new_producer_field': 'screen', **economics})
     replay = tmp_path / 'replay'
     _write_metrics(replay, {'date_from': _IS_FROM, 'date_to': _IS_TO, 'result_class': 'VALIDATED',
                             'total_trades': 1, 'execution_mode': 'nautilus_trade_fill',
                             'latency_model_ms': {'base': 0}, 'maker_fees_pct': 0.02,
                             'fill_model': {'prob_fill_on_limit': 1.0}, 'funding_modeled': True,
                             'liquidation_modeled': True, 'mmr_table_version': 'v1',
-                            'mmr_table_unverified': False, 'total_funding': 4.0, **economics})
+                            'mmr_table_unverified': False, 'total_funding': 4.0,
+                            '_source': 'replay', 'historical_feed_coverage': {},
+                            'historical_feed_coverage_validation_status': 'OK',
+                            'liquidations_required': False, 'mtm_liquidation_breach': False,
+                            'parity_warnings': [], 'new_producer_field': 'replay', **economics})
     driver = _make_driver(store, tmp_path, job_manager=_replay_jobs(tmp_path, replay))
     assert _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(cribado_results_dir=str(cribado)))).verdict.value == 'PASS'
     assert _run(driver.advance(now_ms=_NOW_MS + 1, stage_inputs=StageInputs(replay_results_dir=str(replay)))).verdict.value == 'PASS'
+    assert SearchCostStore(db).count_trials('camp1') == 1
+    from backend_nautilus.approval.optimization_checkpoint import _dispatches
+    import hashlib
+    entries = {}
+    for phase, path in [('cribado', cribado), ('replay', replay)]:
+        data = (path / 'metrics.json').read_bytes()
+        entries[phase] = {'result_dir': str(path), 'metrics_sha256': hashlib.sha256(data).hexdigest()}
+    yaml_sha = store.get_candidate('cand1')['yaml_sha256']
+    # Optimization producer verifies the YAML binding in the report.
+    for path in (cribado, replay):
+        data = json.loads((path / 'metrics.json').read_bytes())
+        data['strategy_yaml_sha256'] = yaml_sha
+        (path / 'metrics.json').write_text(json.dumps(data))
+    for phase, path in [('cribado', cribado), ('replay', replay)]:
+        entries[phase]['metrics_sha256'] = hashlib.sha256((path / 'metrics.json').read_bytes()).hexdigest()
+    dispatches = _dispatches({'points': [{'point_id': 'p0000', 'yaml_sha256': yaml_sha, **entries}]}, (_IS_FROM, _IS_TO))
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='optimization',
+        verdict='PASS', artifact_path=None, artifact_sha256=None,
+        details_json=json.dumps({'dispatches': dispatches}), produced_at_ms=3)
     assert SearchCostStore(db).count_trials('camp1') == 1
 
 
