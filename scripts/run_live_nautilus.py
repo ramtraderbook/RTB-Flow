@@ -612,6 +612,15 @@ NOTE: Must be run with .venv-nautilus Python:
         ),
     )
     parser.add_argument(
+        "--native-brackets", action="store_true", dest="native_brackets",
+        help=(
+            "Paper/testnet only (default OFF): manage SL/TP as native reduce-only "
+            "exchange orders (STOP_MARKET on last price + LIMIT take-profits), the "
+            "same model as the backtest default (ADR-0009), instead of the bar-close "
+            "market-exit heuristic. Refused with --real/--mainnet-exec."
+        ),
+    )
+    parser.add_argument(
         "--real", "--mainnet-exec", action="store_true", dest="mainnet_exec",
         help=(
             "Enable REAL order submission to Binance USD-M Futures MAINNET (real capital). "
@@ -4790,6 +4799,18 @@ def main() -> None:
         )
         sys.exit(1)
 
+    # ── --native-brackets is paper/testnet only (live-native-brackets S3) ────
+    # Refused before any node, network or order work: the mainnet lane keeps the
+    # legacy bar-close exits and its 5-gate chain until paper/testnet validation.
+    if getattr(args, "native_brackets", False) and getattr(args, "mainnet_exec", False):
+        print(
+            "ERROR: --native-brackets is only allowed for paper or --testnet-exec.\n"
+            "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits until native "
+            "brackets are validated on testnet. Remove --native-brackets.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # --testnet-exec implies --testnet (ADR-3)
     if getattr(args, "testnet_exec", False):
         args.testnet = True
@@ -5107,6 +5128,7 @@ def main() -> None:
         # silently overcharge vs backtest's distinct maker fee.
         paper_maker_fee_rate=args.maker_fees_pct / 100.0,
         paper_slippage_bps=0.0,  # native paper: adverse slippage=0; fills at market via Sandbox (per LiveConfig doc)
+        native_bracket_exits=bool(getattr(args, "native_brackets", False)),
     )
     if getattr(args, "testnet_exec", False):
         from backend_nautilus.live.execution_gate import ExecutionGate, assert_testnet_safe
@@ -5578,6 +5600,14 @@ def main() -> None:
             exec_gate.max_position_usdt,
             exec_gate.max_daily_loss_usdt,
             exec_gate.max_leverage,
+        )
+
+    # ── Opt-in native brackets (paper/testnet only; mainnet refused in main) ──
+    if live_config.native_bracket_exits:
+        strategy_inst.enable_live_native_bracket_exits()
+        log.warning(
+            "Native bracket exits ENABLED (paper/testnet opt-in): SL/TP are native "
+            "reduce-only exchange orders, as in the backtest default (ADR-0009)."
         )
 
     # ── Register actors and strategy with the trader ───────────────────────────

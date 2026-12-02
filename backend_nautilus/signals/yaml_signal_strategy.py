@@ -2260,6 +2260,19 @@ class YAMLSignalStrategy(Strategy):
         )
         return True
 
+    def enable_live_native_bracket_exits(self) -> None:
+        """Paper/testnet opt-in: use the backtest's native bracket exits live.
+
+        Called by scripts/run_live_nautilus.py before the strategy is added to the
+        TradingNode (never by the backtest). The __init__ pin keeps live OFF by
+        default; the runner refuses this opt-in for the mainnet lane.
+        """
+        if not self._config.live_mode:
+            raise RuntimeError("enable_live_native_bracket_exits() is a live-only opt-in")
+        if self._sim is not None:
+            raise RuntimeError("native bracket exits require the native execution path (no TradeSimulator)")
+        self._native_bracket_exits = True
+
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
         orders so the SimulatedExchange fills them intrabar in true tick order:
