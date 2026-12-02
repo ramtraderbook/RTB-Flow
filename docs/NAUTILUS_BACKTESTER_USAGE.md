@@ -1493,12 +1493,16 @@ Safety rules in force with the flag (testnet/paper):
 - Before the node is built, testnet reads open orders, open conditional (algo)
   orders and positions directly from Binance; any read error, open order or
   non-zero position refuses the start (exit 2).
-- The SL level is also enforced at bar close (as legacy live does), covering a
-  rejected/cancelled venue stop and Binance refusing to modify a STOP_MARKET
-  (trailing raise, post-TP1 resize); such a venue fill is booked `stop_loss`.
-- A failed cancel keeps its order id; when flat, leftover reduce-only orders are
-  cancelled at bar close, and a flatten is confirmed only with no protective
-  order open. Stopping during a partial TP fill cancels and closes the rest. Validate with
+- Binance rejects any modify of a STOP_MARKET, so live never sends one: a
+  trailing raise or post-TP1 resize keeps the venue stop at its last accepted
+  trigger (a fill there is booked `stop_loss`), and the moved level is enforced
+  at bar close (as legacy live does). The bar-close SL check also covers a
+  rejected/cancelled venue stop and a stuck partial TP fill.
+- A bracket order id is kept until the venue confirms the order closed; when
+  flat, leftover reduce-only orders are cancelled at bar close, and no new entry
+  is sent while any protective order is still open. A flatten is confirmed only
+  with no protective order open. Stopping during a partial TP fill cancels and
+  closes the rest. Validate with
 `scripts/compare_fills_vs_backtest.py` against a Replay of the captured session.
 
 ## Testnet Execution (WU 4.5 / SDD-4)

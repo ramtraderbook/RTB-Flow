@@ -131,7 +131,8 @@ def test_latched_session_blocks_entries_and_releases_locks():
                            _pending_native_entry={"x": 1}, _open_native_position_id="P-1")
     assert yss.YAMLSignalStrategy._native_entry_blocked_at_start(stub, SimpleNamespace(strategy_name="d")) is True
     assert (stub._current_position, stub._pending_native_entry, stub._open_native_position_id) == (None, None, None)
-    clean = SimpleNamespace(_native_brackets_start_blocked=False, _current_position="tentative")
+    clean = _with_live_helper(SimpleNamespace(_native_brackets_start_blocked=False, _current_position="tentative",
+                                              _config=SimpleNamespace(live_mode=False)))
     assert yss.YAMLSignalStrategy._native_entry_blocked_at_start(clean, SimpleNamespace(strategy_name="d")) is False
     assert clean._current_position == "tentative"
 
@@ -338,10 +339,19 @@ def _cancel_stub(orders, fail=()):
     ), calls
 
 
+_cancel_stub_raw = _cancel_stub
+
+
+def _cancel_stub(orders, fail=()):
+    stub, calls = _cancel_stub_raw(orders, fail)
+    stub._live_native_brackets_active = lambda: yss.YAMLSignalStrategy._live_native_brackets_active(stub)
+    return stub, calls
+
+
 def test_failed_cancel_keeps_the_id_for_a_retry():
-    stub, calls = _cancel_stub([_Order("SL"), _Order("TP1")], fail={"SL"})
+    stub, calls = _cancel_stub([_Order("SL"), _Order("TP1", closed=True)], fail={"SL"})
     yss.YAMLSignalStrategy._cancel_bracket_orders(stub)
-    assert calls == ["SL", "TP1"]
+    assert calls == ["SL"]  # TP1 already terminal on the venue
     assert stub._bracket_sl_id == "SL" and stub._bracket_tp1_id is None
 
 
@@ -437,3 +447,54 @@ def test_orphan_sweep_is_reachable_when_flat():
     indent = lambda l: len(l) - len(l.lstrip())
     assert "if self._current_position is None" in lines[call - 1]
     assert indent(lines[call - 1]) == indent(lines[block])
+
+
+def _with_live_helper(stub):
+    stub._live_native_brackets_active = lambda: yss.YAMLSignalStrategy._live_native_brackets_active(stub)
+    return stub
+
+
+# ── Verifier recheck (d50bc42e): T6 ack retention/entry wait, T9 no STOP modify, S3 code ─
+
+
+def test_mainnet_with_compat_mode_still_refuses_brackets_with_exit_2(monkeypatch, capsys):
+    rl = _run_live_module()
+    monkeypatch.setattr(sys, "argv", ["run_live_nautilus.py", "--strategy", "x", "--native-brackets", "--real",
+                                      "--execution-mode", "compat_fixed_slippage"])
+    monkeypatch.setattr(rl, "_load_dotenv", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as exc:
+        rl.main()
+    assert exc.value.code == 2
+    assert "--native-brackets is only allowed for paper or --testnet-exec" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("method,arg", [("_modify_bracket_sl", 101.0), ("_resize_bracket_sl_to_remaining", 0.003)])
+def test_live_never_sends_a_stop_market_modify(method, arg):
+    calls = []
+    stub = SimpleNamespace(_config=SimpleNamespace(live_mode=True), _native_bracket_exits=True,
+                           _bracket_sl_id="SL", _bracket_sl_venue_stale=False,
+                           cache=SimpleNamespace(order=lambda cid: SimpleNamespace(is_closed=False)),
+                           modify_order=lambda *a, **k: calls.append(a))
+    getattr(yss.YAMLSignalStrategy, method)(_with_live_helper(stub), arg)
+    assert calls == [] and stub._bracket_sl_venue_stale is True
+
+
+def test_entry_waits_while_a_protective_order_is_still_open():
+    stub = SimpleNamespace(_native_brackets_start_blocked=False, _config=SimpleNamespace(live_mode=True),
+                           _native_bracket_exits=True, has_open_protective_orders=lambda: True,
+                           _current_position="t", _pending_native_entry={"x": 1}, _open_native_position_id="P")
+    assert yss.YAMLSignalStrategy._native_entry_blocked_at_start(_with_live_helper(stub), SimpleNamespace(strategy_name="d")) is True
+    assert stub._current_position is None
+    stub2 = SimpleNamespace(_native_brackets_start_blocked=False, _config=SimpleNamespace(live_mode=True),
+                            _native_bracket_exits=True, has_open_protective_orders=lambda: False)
+    assert yss.YAMLSignalStrategy._native_entry_blocked_at_start(_with_live_helper(stub2), SimpleNamespace(strategy_name="d")) is False
+
+
+def test_live_keeps_ids_until_terminal_and_backtest_clears_as_before():
+    stub, _ = _cancel_stub([_Order("SL"), _Order("TP1")])
+    yss.YAMLSignalStrategy._cancel_bracket_orders(stub)
+    assert (stub._bracket_sl_id, stub._bracket_tp1_id) == ("SL", "TP1")  # cancels enqueued, not confirmed
+    bt, _ = _cancel_stub([_Order("SL"), _Order("TP1")], fail={"SL"})
+    bt._config = SimpleNamespace(live_mode=False)
+    yss.YAMLSignalStrategy._cancel_bracket_orders(bt)
+    assert (bt._bracket_sl_id, bt._bracket_tp1_id) == (None, None)

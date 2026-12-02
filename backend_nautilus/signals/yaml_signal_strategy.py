@@ -2383,6 +2383,15 @@ class YAMLSignalStrategy(Strategy):
     def _native_entry_blocked_at_start(self, sig) -> bool:
         """S4 latch enforcement: refuse an entry and release its tentative locks."""
         if not getattr(self, "_native_brackets_start_blocked", False):
+            # Live T6: never open a position while a previous protective order is
+            # still open on the venue (its cancel is not confirmed yet).
+            if self._live_native_brackets_active() and self.has_open_protective_orders():
+                logger.warning("[native][%s] Entry deferred: a protective order is still open on the venue.",
+                               sig.strategy_name)
+                self._current_position = None
+                self._pending_native_entry = None
+                self._open_native_position_id = None
+                return True
             return False
         logger.critical(
             "[native][%s] Entry blocked: native brackets latched fail-closed at "
@@ -2627,6 +2636,12 @@ class YAMLSignalStrategy(Strategy):
         else:
             self._modify_bracket_sl(pos.current_sl)
 
+    def _live_native_brackets_active(self) -> bool:
+        """True only in a live session that opted into native brackets. Tolerates
+        `__new__`-built harnesses without `_config` (treated as backtest)."""
+        cfg = getattr(self, "_config", None)
+        return bool(getattr(cfg, "live_mode", False)) and bool(getattr(self, "_native_bracket_exits", False))
+
     def _modify_bracket_sl(self, new_sl) -> None:
         """Modify the working native SL STOP order's trigger to the new trailing level.
         No-op if the SL order is missing/closed; failures logged, never raised.
@@ -2635,6 +2650,13 @@ class YAMLSignalStrategy(Strategy):
         synchronously. In BacktestEngine it does (the SimulatedExchange mutates the
         Order before enqueuing the event). In LIVE the order state travels a network
         round-trip, so a modify racing an in-transit fill may raise — caught/logged."""
+        # Live T9: Binance rejects any modify of a STOP_MARKET (trigger or
+        # quantity). Never send one live; the venue stop keeps its last accepted
+        # trigger (booked as stop_loss) and the strategy level is enforced by the
+        # bar-close backstop. reduce-only caps an oversized SL quantity.
+        if self._live_native_brackets_active():
+            self._bracket_sl_venue_stale = True
+            return
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
             return
@@ -2680,6 +2702,13 @@ class YAMLSignalStrategy(Strategy):
         on each confirmed partial-close event; only ever shrinks, never enlarges,
         and no-ops when the SL order is missing/closed. Deterministic: driven
         solely by sim-time position events (no wall-clock/random)."""
+        # Live T9: Binance rejects any modify of a STOP_MARKET (trigger or
+        # quantity). Never send one live; the venue stop keeps its last accepted
+        # trigger (booked as stop_loss) and the strategy level is enforced by the
+        # bar-close backstop. reduce-only caps an oversized SL quantity.
+        if self._live_native_brackets_active():
+            self._bracket_sl_venue_stale = True
+            return
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
             return
@@ -2808,9 +2837,20 @@ class YAMLSignalStrategy(Strategy):
                     self._native_routine_cancel_ids.discard(str(cid))
                     logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
                     _failed.add(_attr)
+        _live = self._live_native_brackets_active()
         for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
-            if _attr not in _failed:
-                setattr(self, _attr, None)
+            if not _live:
+                setattr(self, _attr, None)  # backtest: unchanged (always cleared)
+                continue
+            _cid = getattr(self, _attr, None)
+            if _attr in _failed:
+                continue
+            try:
+                _o = self.cache.order(ClientOrderId(str(_cid))) if _cid is not None else None
+            except Exception:
+                _o = None
+            if _o is None or _o.is_closed:
+                setattr(self, _attr, None)  # live: clear only once terminal
 
     def has_open_protective_orders(self) -> bool:
         """Live T6: True while any reduce-only order for the instrument is open."""

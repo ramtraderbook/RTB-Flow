@@ -4839,20 +4839,6 @@ def main() -> None:
     # If user passes --execution-mode compat_fixed_slippage for ANY live lane: hard error + sys.exit(1).
     # Every invocation of this script is a live lane (paper by default, --testnet-exec, or
     # --real/--mainnet-exec) — the guard applies unconditionally, not just to the paper lane.
-    exec_mode = getattr(args, "execution_mode", "nautilus_trade_fill")
-    if exec_mode != "nautilus_trade_fill":
-        print(
-            "ERROR: --execution-mode compat_fixed_slippage is not permitted for any live lane\n"
-            "(paper, --testnet-exec, or --real/--mainnet-exec).\n"
-            "Every live lane MUST use native nautilus_trade_fill (SandboxExecutionClient/native "
-            "execution client + SimulatedExchange/live events)\n"
-            "to preserve bit-for-bit fidelity with the backtest nautilus_trade_fill path.\n"
-            "TradeSimulator (compat_fixed_slippage) is the legacy compat bridge for backtest regression ONLY.\n"
-            "Omit --execution-mode or use --execution-mode nautilus_trade_fill (the default).",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
     # ── --native-brackets is paper/testnet only (live-native-brackets S3) ────
     # Refused before any node, network or order work: the mainnet lane keeps the
     # legacy bar-close exits and its 5-gate chain until paper/testnet validation.
@@ -4878,6 +4864,20 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+
+    exec_mode = getattr(args, "execution_mode", "nautilus_trade_fill")
+    if exec_mode != "nautilus_trade_fill":
+        print(
+            "ERROR: --execution-mode compat_fixed_slippage is not permitted for any live lane\n"
+            "(paper, --testnet-exec, or --real/--mainnet-exec).\n"
+            "Every live lane MUST use native nautilus_trade_fill (SandboxExecutionClient/native "
+            "execution client + SimulatedExchange/live events)\n"
+            "to preserve bit-for-bit fidelity with the backtest nautilus_trade_fill path.\n"
+            "TradeSimulator (compat_fixed_slippage) is the legacy compat bridge for backtest regression ONLY.\n"
+            "Omit --execution-mode or use --execution-mode nautilus_trade_fill (the default).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # --testnet-exec implies --testnet (ADR-3)
     if getattr(args, "testnet_exec", False):
