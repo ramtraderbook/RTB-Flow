@@ -345,12 +345,24 @@ class FootprintActor(Actor):
         duration_ms = TIMEFRAMES[tf] * 1000
         period_start_ms = math.ceil(sim_ts_ms / duration_ms) * duration_ms - duration_ms
 
-        # close_period closes the just-completed bar and publishes its profile
-        closed = self._calc.close_period(tf, float(period_start_ms))
+        # Reconstruct missing bar periods before closing the one named by this
+        # event. Deferred trades are consumed at their matching boundary.
+        active = self._calc._active.get(tf)
+        while active is not None and active.period_start_ms < period_start_ms:
+            end = active.period_end_ms
+            self._calc._rolled_closed[tf][active.period_start_ms] = self._calc.close_period(tf, active.period_start_ms)
+            self._calc.open_period(tf, end)
+            self._calc._ingest_pending(tf)
+            active = self._calc._active[tf]
+        stale = active is not None and active.period_start_ms > period_start_ms
+        if stale:
+            closed = self._calc._rolled_closed[tf].pop(period_start_ms, {})
+        else:
+            closed = self._calc.close_period(tf, float(period_start_ms))
 
         # Publish 8 closed keys to registry
         if closed:
-            all_ind = self._calc.get_all_indicators(tf)
+            all_ind = self._calc.get_all_indicators(tf, closed)
             for key, val in all_ind.items():
                 self._registry.set(key, val)
 
@@ -384,8 +396,15 @@ class FootprintActor(Actor):
         # I-B: open next period immediately after close.
         # next_period_start = period_start + duration (canonical boundary).
         next_period_start_ms = period_start_ms + duration_ms
-        self._calc.open_period(tf, next_period_start_ms)
-        if self._calc._pending_by_tf:
-            self._calc._ingest_pending(tf)
-            if tf == '5m' and self._calc._pending_by_tf:
+        if not stale:
+            self._calc.open_period(tf, next_period_start_ms)
+            if self._calc._pending_by_tf:
+                self._calc._ingest_pending(tf)
+        if tf == '5m':
+            if self._calc._pending_by_tf:
                 self._calc._expire_pending(next_period_start_ms)
+            for closed_tf, profiles in self._calc._rolled_closed.items():
+                duration = TIMEFRAMES[closed_tf] * 1000
+                for start in list(profiles):
+                    if start + duration < next_period_start_ms - 300_000:
+                        del profiles[start]

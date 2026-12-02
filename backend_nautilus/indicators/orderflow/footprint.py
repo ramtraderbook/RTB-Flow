@@ -185,6 +185,7 @@ class FootprintCalculator:
         self._pending_count = 0
         self._pending_sequence = 0
         self._pending_cap_warned = False
+        self._rolled_closed: dict[str, dict[int, dict]] = {tf: {} for tf in TIMEFRAMES}
         # Historial de footprints cerrados
         self._history: dict[str, deque] = {tf: deque(maxlen=20) for tf in TIMEFRAMES}
         self._live_state: dict[str, str] = {tf: "AWAITING_TRADES" for tf in TIMEFRAMES}
@@ -385,10 +386,27 @@ class FootprintCalculator:
 
         bar.last_trade_ts_ms = trade_ts_ms
 
+    def _roll_to(self, tf: str, target: int) -> None:
+        """Close overdue periods without publication and retain their results."""
+        bar = self._active.get(tf)
+        while bar is not None and bar.period_start_ms < target:
+            start, end = bar.period_start_ms, bar.period_end_ms
+            self._rolled_closed[tf][start] = self.close_period(tf, start)
+            self.open_period(tf, end)
+            self._ingest_pending(tf)
+            bar = self._active[tf]
+
     def _expire_pending(self, end_ms: int) -> None:
         """Discard copies whose covering timeframe bar missed the 5m deadline."""
         for tf in list(self._pending_by_tf):
             pending = self._pending_by_tf[tf]
+            eligible = [trade for trade in pending if trade['timestamp'] <= end_ms]
+            if eligible:
+                duration = TIMEFRAMES[tf] * 1000
+                self._roll_to(tf, max((trade['timestamp'] - 1) // duration * duration for trade in eligible))
+            pending = self._pending_by_tf.get(tf)
+            if not pending:
+                continue
             remaining = deque()
             bar = self._active[tf]
             for trade in pending:
@@ -451,6 +469,11 @@ class FootprintCalculator:
         if raw_ts_ms <= 0 or price <= 0 or qty <= 0:
             return
         trade_ts_ms = int(raw_ts_ms)
+        for tf, duration_s in TIMEFRAMES.items():
+            bar = self._active.get(tf)
+            duration_ms = duration_s * 1000
+            if bar is not None and trade_ts_ms > bar.period_end_ms + duration_ms + 300_000:
+                self._roll_to(tf, (trade_ts_ms - 1) // duration_ms * duration_ms)
         level = self._price_level(price)
         is_buyer_maker = bool(trade.get("is_buyer_maker", False))
         normalized = None
@@ -714,9 +737,9 @@ class FootprintCalculator:
             f"footprint_live_seeded_{timeframe}": bool(self._seeded_from_klines.get(timeframe, False)),
         }
 
-    def get_all_indicators(self, timeframe: str) -> dict:
+    def get_all_indicators(self, timeframe: str, closed: dict | None = None) -> dict:
         hist = list(self._history[timeframe])
-        last = hist[-1] if hist else {}
+        last = closed if closed is not None else (hist[-1] if hist else {})
         return {
             f"footprint_vpoc_{timeframe}": last.get("vpoc", 0.0),
             f"footprint_vah_{timeframe}": last.get("vah", 0.0),

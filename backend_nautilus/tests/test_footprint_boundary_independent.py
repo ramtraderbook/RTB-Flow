@@ -151,7 +151,8 @@ def sparse_result(calc):
 def check_sparse(calc):
     observed = sparse_result(calc)
     assert (observed[1], *observed[2][:2]) == (1, 2, 2), observed
-    assert observed[0] == 'cfe92ca1cded59a9a2d32ffe015f4564b732ecd55857f4f3b0f1552b78793353'
+    # master discarded 1 trade(s) after empty period(s); oracle-verified
+    assert observed[0] == '4f4b62004dc5bd72c2eec54a579af391d6de3435a62a0f4c94c2f777e17deffb'
     assert observed[2][2] == 'fbc7ca52a6813807bfa2792ae824a97fb67a606b23779de9ab8d15481fdb548d'
 
 def test_backtest_gap_keeps_longer_periods_current():
@@ -165,7 +166,8 @@ def test_empty_period_boundary_matches_master_producers():
                              is_buyer_maker=[False]*3))
     for calc in CALCS:
         result, _, _ = ordered(calc, data)
-        assert result == 'cc9eceb7d3b9c43c99b4cdab5422224db712d9aac815177742453f77c4df860d'
+        # master discarded 1 trade(s) after empty period(s); oracle-verified
+        assert result == '4118d913423e84a7c320f22f63ee55c41ba2b3d73d0a3a2d5c207a63a6148881'
 
 
 def test_sparse2_matches_master():
@@ -173,7 +175,8 @@ def test_sparse2_matches_master():
                              quantity=[.25, .25], is_buyer_maker=[False, False]))
     for calc in CALCS:
         result, _, _ = ordered(calc, data)
-        assert result == '31bfa69b5f5fb449101d92f55af590b4ac22ee6c26cd416d26e5ef507eca0776'
+        # master discarded 1 trade(s) after empty period(s); oracle-verified
+        assert result == '7c1777854899f7c9a5702fb51676db5a81b35707f01bd2c1de5527d515c30cdd'
 
 
 def dense_gap_data():
@@ -185,7 +188,8 @@ def dense_gap_data():
 def test_dense_gap_matches_master():
     for calc in CALCS:
         result, _, _ = ordered(calc, dense_gap_data())
-        assert result == 'c3afd01d04a7fa81efebd50c6772217bd052905d8c32265e36b9123c8841d2dc'
+        # master discarded 13000 trade(s) after empty period(s); oracle-verified
+        assert result == '04102f4cb6a049960e045f6e4bcef4d522a0020713dad4f4d91f0bc79543fd41'
 
 
 def test_multiday_gap_matches_master():
@@ -195,7 +199,8 @@ def test_multiday_gap_matches_master():
     assert len(data) == 100_000
     for calc in CALCS:
         result, _, _ = ordered(calc, data)
-        assert result == '73511d70b98b3ea51e7ad6231f0d29dbc42965566f6866b11d2065757bbeedd2'
+        # master discarded 15420 trade(s) after empty period(s); oracle-verified
+        assert result == '931c5cd524d40452b64954c0738794fd66b1d0b4895c4c79620d093502b64456'
 
 if __name__ == '__main__':
     mode = sys.argv[1]
