@@ -97,6 +97,25 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 _ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
 _LIVE_PROFILE_TFS = ("1h", "4h", "1D")
 FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS = 1000
+FOOTPRINT_PENDING_LIMIT = 50_000
+
+
+def _blocked_period(calc, ts_ms):
+    return next((bar for bar in calc._active.values()
+                 if bar is not None and ts_ms > bar.period_end_ms), None)
+
+
+def _apply_trade(actor, trade):
+    actor._calc.add_trade(trade)
+    actor._publish_live_indicators(trade["timestamp"])
+
+
+def _drain_pending(actor):
+    pending = getattr(actor._calc, "_pending_trades", None)
+    if not pending:
+        return
+    while pending and _blocked_period(actor._calc, pending[0]["timestamp"]) is None:
+        _apply_trade(actor, pending.popleft())
 
 _BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
@@ -305,8 +324,19 @@ class FootprintActor(Actor):
             "quantity": float(tick.size),
             "is_buyer_maker": is_buyer_maker,
         }
-        self._calc.add_trade(trade_dict)
-        self._publish_live_indicators(sim_ts_ms)
+        pending = self._calc._pending_trades
+        blocked = _blocked_period(self._calc, sim_ts_ms)
+        if pending or blocked:
+            if len(pending) >= FOOTPRINT_PENDING_LIMIT:
+                bar = blocked or _blocked_period(self._calc, pending[0]["timestamp"])
+                raise RuntimeError(
+                    f"FootprintActor pending trade buffer overflow: active period "
+                    f"{bar.tf} [{bar.period_start_ms}-{bar.period_end_ms}], "
+                    f"buffer size {len(pending)}"
+                )
+            pending.append(trade_dict)
+            return
+        _apply_trade(self, trade_dict)
 
     def _publish_live_indicators(self, sim_ts_ms: int) -> None:
         """Publish intrabar live footprint keys using sim-time throttling."""
@@ -345,6 +375,13 @@ class FootprintActor(Actor):
         #   ts_event=1779804000000 → ceil(1779804000000/300000)=5932680 → period_start=1779803700000 ✓
         duration_ms = TIMEFRAMES[tf] * 1000
         period_start_ms = math.ceil(sim_ts_ms / duration_ms) * duration_ms - duration_ms
+
+        # Trades preceding this bar in replay must run before it, even if an
+        # unrelated timeframe never supplied its earlier (empty) bar.
+        pending = self._calc._pending_trades
+        period_end_ms = period_start_ms + duration_ms
+        while pending and pending[0]["timestamp"] <= period_end_ms:
+            _apply_trade(self, pending.popleft())
 
         # close_period closes the just-completed bar and publishes its profile
         closed = self._calc.close_period(tf, float(period_start_ms))
@@ -386,3 +423,4 @@ class FootprintActor(Actor):
         # next_period_start = period_start + duration (canonical boundary).
         next_period_start_ms = period_start_ms + duration_ms
         self._calc.open_period(tf, next_period_start_ms)
+        _drain_pending(self)

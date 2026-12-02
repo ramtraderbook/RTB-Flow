@@ -180,6 +180,8 @@ class FootprintCalculator:
     def __init__(self):
         # Barra viva por timeframe, controlada por el agregador.
         self._active: dict[str, _ActiveBar | None] = {tf: None for tf in TIMEFRAMES}
+        # Shared actor queue: checkpointed with calculator state, in arrival order.
+        self._pending_trades: deque = deque()
         # Historial de footprints cerrados
         self._history: dict[str, deque] = {tf: deque(maxlen=20) for tf in TIMEFRAMES}
         self._live_state: dict[str, str] = {tf: "AWAITING_TRADES" for tf in TIMEFRAMES}
