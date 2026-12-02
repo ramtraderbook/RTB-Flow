@@ -41,6 +41,8 @@ Each gate is a hard stop, not a recommendation.
 
 ## Step 1 — Backtest (Fresh Nautilus Replay)
 
+**Campaign dual exit gate:** Until native bracket parity is proven on testnet, live defaults to bar-close exits. Campaign candidates must pass both fresh Replay and WFO under native brackets and `--legacy-bar-exits`, with separately sealed, verified evidence. Each stage therefore runs twice per candidate; later stages refuse without dual proof. Other lanes retain their own gates. See [Campaign pipeline](CAMPAIGN_PIPELINE.md#dual-exit-model-validation).
+
 **Purpose:** Prove the strategy has edge on real historical aggTrades data via
 the canonical Nautilus execution path.
 

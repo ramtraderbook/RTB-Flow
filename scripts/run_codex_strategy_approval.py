@@ -13,7 +13,7 @@ if str(ROOT) not in sys.path:
 
 from backend_nautilus.approval.bridge import validate_staging_input
 from backend_nautilus.approval.contracts import UnsafeArtifact
-from backend_nautilus.approval.service import ApprovalService, CandidateAdmissionError
+from backend_nautilus.approval.service import ApprovalService, CandidateAdmissionError, validate_candidate_admission
 from backend_nautilus.approval.store import ApprovalStore
 
 
@@ -63,6 +63,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if not Path(args.db).is_file():
             print('campaign candidate missing or YAML hash mismatch', file=sys.stderr)
+            return 2
+        try:
+            validate_candidate_admission(args.db, args.candidate_id, args.yaml_sha256)
+        except CandidateAdmissionError as exc:
+            print(str(exc), file=sys.stderr)
             return 2
     service = ApprovalService(ApprovalStore(args.db), args.results_root)
     if args.command == "release-screening":

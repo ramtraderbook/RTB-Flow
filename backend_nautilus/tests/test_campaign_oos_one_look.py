@@ -103,14 +103,17 @@ def _seed_winner(tmp_path, db_path, store):
         details_json="{}", produced_at_ms=1)
     funnel.discard("camp1", "candB", "fixture non-finalist", 1)
     funnel.freeze("camp1", 2)
-    member = funnel.next_decisive("camp1")
-    boundary = funnel._boundary(store._conn, "camp1", member["position"])
-    marker = {"funnel_decisive": {"position": member["position"], "frozen_after_gate_id": boundary}}
-    gate = store.record_gate_evidence_only(campaign_id="camp1", candidate_id="candA", gate_id="replay",
-        verdict="PASS", artifact_path=None, artifact_sha256="replay-hash", details_json=json.dumps(marker), produced_at_ms=3)
-    store._conn.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,gate_result_id) VALUES (?,?,?,?,?,?,?)",
-        ("camp1", "candA", "CRIBADO_PASSED", "REPLAY_PASSED", 3, "test", gate))
-    funnel.record_attempt("camp1", gate, 3)
+    from backend_nautilus.tests import test_campaign_driver as d
+    store.compare_and_swap_transition(campaign_id='camp1', candidate_id='candA',
+        from_state='MINTED', to_state='CRIBADO_PASSED', ts_ms=2, actor='fixture',
+        reason='Synthetic prerequisite')
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(d, '_MINTED_HASH', store.get_candidate('candA')['yaml_sha256'])
+        write_metrics = d._write_metrics
+        def write_funnel_metrics(path, payload):
+            write_metrics(path, {**payload, 'execution_mode': 'nautilus_trade_fill'})
+        patch.setattr(d, '_write_metrics', write_funnel_metrics)
+        d._seed_dual_replay_proof(store, tmp_path, candidate_id='candA')
     assert funnel.status("camp1")["funnel"]["winner_candidate_id"] == "candA"
 
 

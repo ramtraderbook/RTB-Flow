@@ -16,6 +16,18 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 def set_fixture_state(inputs, before, after):
     """Seed prerequisites through public CAS; never assert these gates were run."""
     with CampaignStore(str(inputs['db_path']), create=False) as store:
+        if before == 'MINTED' and after in ('LATENCY_PASSED', 'SENSITIVITY_PASSED', 'SCENARIOS_PASSED'):
+            from backend_nautilus.tests import test_campaign_driver as d
+            store.compare_and_swap_transition(campaign_id='c', candidate_id='d',
+                from_state=before, to_state='CRIBADO_PASSED', ts_ms=0, actor='fixture',
+                reason='Synthetic prerequisite; not financial evidence')
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(d, '_MINTED_HASH', store.get_candidate('d')['yaml_sha256'])
+                patch.setattr(d, '_IS_FROM', '2024-01-01')
+                patch.setattr(d, '_IS_TO', '2024-02-01')
+                d._seed_dual_replay_proof(store, inputs['db_path'].parent, campaign_id='c', candidate_id='d')
+                d._seed_dual_wfo_proof(store, inputs['db_path'].parent, campaign_id='c', candidate_id='d')
+            before = 'WFO_PASSED'
         store.compare_and_swap_transition(campaign_id='c', candidate_id='d',
             from_state=before, to_state=after, ts_ms=0, actor='fixture',
             reason='Synthetic prerequisite; not financial evidence')
@@ -101,7 +113,7 @@ def test_missing_external_evidence_stops_real_driver(inputs, monkeypatch, state,
     assert asyncio.run(execution.execute_library(**inputs)) == {
         'status': 'BLOCKED', 'state': state, 'steps': 1}
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
-        result, = store.list_gate_results('d')
+        result, = [r for r in store.list_gate_results('d') if r['gate_id'] == gate]
         assert (result['gate_id'], result['verdict']) == (gate, 'INCONCLUSIVE')
         assert store.get_oos_status('c') == (False, False)
 
