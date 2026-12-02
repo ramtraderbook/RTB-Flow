@@ -168,3 +168,72 @@ def test_reduce_only_guard_runs_with_the_mainnet_guard_before_node_work():
     src = inspect.getsource(rl.main)
     guard = src.index("--native-brackets requires reduce-only protective orders")
     assert guard < src.index("--testnet-exec implies --testnet")
+
+
+# ── T8/T9: live bar-close stop backstop (rejected SL, refused trailing modify) ─
+
+
+def _backstop(direction="LONG", sl=100.0, low=101.0, high=105.0, live=True, brackets=True,
+              pending=None, raised=False):
+    submitted = []
+    stub = SimpleNamespace(
+        _config=SimpleNamespace(live_mode=live), _native_bracket_exits=brackets,
+        _current_position=SimpleNamespace(direction=direction, current_sl=sl),
+        _pending_native_exit=pending, _bracket_sl_trailing_raised=raised,
+        _submit_native_exit=lambda sig, price, ts: submitted.append((sig, price, ts)) or True,
+    )
+    fired = yss.YAMLSignalStrategy._live_bracket_sl_backstop(stub, low, high, 103.0, 42)
+    return fired, submitted
+
+
+def test_backstop_closes_long_when_bar_low_breaches_stop():
+    fired, sub = _backstop(low=99.5)
+    assert fired is True and len(sub) == 1
+    sig, price, ts = sub[0]
+    assert (sig.reason, sig.exit_price, sig.close_pct, price, ts) == ("stop_loss", 100.0, 100.0, 103.0, 42)
+
+
+def test_backstop_closes_short_when_bar_high_breaches_stop():
+    fired, sub = _backstop(direction="SHORT", sl=110.0, low=100.0, high=110.0)
+    assert fired is True and sub[0][0].reason == "stop_loss"
+
+
+def test_backstop_labels_a_raised_stop_as_trailing():
+    fired, sub = _backstop(low=99.0, raised=True)
+    assert fired is True and sub[0][0].reason == "trailing_stop"
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"low": 100.01},                         # not breached
+    {"low": 99.0, "live": False},            # backtest: venue SL owns price levels
+    {"low": 99.0, "brackets": False},        # legacy live already polls SL
+    {"low": 99.0, "pending": {"source": "bracket_fill"}},  # venue SL fill already in flight
+    {"low": 99.0, "sl": None},
+])
+def test_backstop_does_nothing_outside_its_case(kwargs):
+    fired, sub = _backstop(**kwargs)
+    assert fired is False and sub == []
+
+
+def test_backstop_runs_before_the_trailing_recompute():
+    import inspect
+
+    src = inspect.getsource(yss.YAMLSignalStrategy.on_bar)
+    assert src.index("self._live_bracket_sl_backstop(") < src.index("self._recompute_bracket_trailing(")
+
+
+def test_modify_rejection_of_the_stop_marks_the_venue_stop_stale():
+    stub = SimpleNamespace(_bracket_sl_id="SL-1", _bracket_sl_venue_stale=False)
+    yss.YAMLSignalStrategy.on_order_modify_rejected(stub, SimpleNamespace(client_order_id="SL-1", reason="only LIMIT"))
+    assert stub._bracket_sl_venue_stale is True
+    other = SimpleNamespace(_bracket_sl_id="SL-1", _bracket_sl_venue_stale=False)
+    yss.YAMLSignalStrategy.on_order_modify_rejected(other, SimpleNamespace(client_order_id="TP-1", reason="x"))
+    assert other._bracket_sl_venue_stale is False
+
+
+def test_stale_venue_stop_fill_is_labelled_stop_loss():
+    import inspect
+
+    src = inspect.getsource(yss.YAMLSignalStrategy.on_order_filled)
+    assert 'getattr(self, "_bracket_sl_trailing_raised", False)\n' in src.replace("\r\n", "\n")
+    assert 'and not getattr(self, "_bracket_sl_venue_stale", False)' in src
