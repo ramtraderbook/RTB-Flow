@@ -9,7 +9,7 @@ from backend_nautilus.tests import test_campaign_driver as d
 
 @pytest.mark.parametrize('state,method,expected', [
     ('MINTED', '_spawn_backtest', 'Backtest run failed'),
-    ('REPLAY_PASSED', '_spawn_wfo', 'WFO run failed'),
+    ('REPLAY_PASSED', '_spawn_wfo', 'native exit model failed: WFO run failed'),
     ('WFO_PASSED', '_spawn_robustness', 'Sensitivity run failed'),
 ])
 def test_child_failure_reason_is_fixed_in_persistence(tmp_path, monkeypatch, caplog, state, method, expected):
@@ -21,6 +21,8 @@ def test_child_failure_reason_is_fixed_in_persistence(tmp_path, monkeypatch, cap
         else:
             d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
             d._seed_dual_replay_proof(store, tmp_path)
+            if state == 'WFO_PASSED':
+                d._seed_dual_wfo_proof(store, tmp_path)
             with sqlite3.connect(db) as con:
                 con.execute('UPDATE campaign_candidates SET state=? WHERE candidate_id=?', (state, 'cand1'))
         with sqlite3.connect(db) as con:

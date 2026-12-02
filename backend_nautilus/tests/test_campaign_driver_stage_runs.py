@@ -7,7 +7,7 @@ from backend_nautilus.campaign.process_identity import ProcessIdentity
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _make_driver, _make_store, _seed_campaign,
-    _seed_candidate_at, _seed_dual_replay_proof, _count_rows, _NOW_MS,
+    _seed_candidate_at, _seed_dual_replay_proof, _seed_dual_wfo_proof, _count_rows, _NOW_MS,
 )
 
 
@@ -115,6 +115,7 @@ def test_evidence_only_gate_does_not_claim(tmp_path):
     _seed_campaign(db, 'camp1')
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
+    _seed_dual_wfo_proof(store, tmp_path)
     with sqlite3.connect(db) as con:
         con.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='cand1'")
     runs = StageRunStore(db, lambda: 100, Probe())

@@ -9,7 +9,7 @@ from backend_nautilus.campaign.funnel import FunnelStore
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _IS_FROM, _IS_TO, _NOW_MS, _OOS_FROM, _OOS_TO,
     _count_rows, _make_driver, _make_store, _run, _seed_campaign,
-    _seed_candidate_at, _seed_dual_replay_proof, _write_metrics, _write_replay_companions,
+    _seed_candidate_at, _seed_dual_replay_proof, _seed_dual_wfo_proof, _write_metrics, _write_replay_companions,
 )
 
 
@@ -145,6 +145,7 @@ def test_funnel_sequence_and_oos(tmp_path):
     # A nonwinner cannot obtain dual PASS proof; that guard denies first.
     _busy(c, 'dual_replay_required', db)
     assert _count_rows(db, 'campaign_oos_looks') == before
+    _seed_dual_wfo_proof(store, tmp_path, candidate_id='b')
     _state(db, 'b', 'LATENCY_PASSED')
     assert _advance(b, tmp_path, 'b', 'oos', 'VALIDATED').verdict == Verdict.PASS
     assert _count_rows(db, 'campaign_oos_looks') == before + 1
@@ -199,6 +200,7 @@ def test_reconcile_after_winning_replay_crash(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match='crash'):
             _fresh_replay(a, tmp_path, 'a', 'VALIDATED')
     assert funnel.status('camp1')['attempts'] == []
+    _seed_dual_wfo_proof(store, tmp_path, candidate_id='a')
     _state(db, 'a', 'LATENCY_PASSED')
     assert _advance(a, tmp_path, 'a', 'oos', 'VALIDATED').verdict == Verdict.PASS
     assert funnel.status('camp1')['funnel']['winner_candidate_id'] == 'a'
@@ -262,6 +264,7 @@ def test_open_rejected_during_claimed_stage(tmp_path, monkeypatch, stage, suppli
     _advance(driver, tmp_path, 'a', 'cribado', 'SCREENING')
     if stage == 'oos':
         _seed_dual_replay_proof(store, tmp_path, candidate_id='a')
+        _seed_dual_wfo_proof(store, tmp_path, candidate_id='a')
         _state(db, 'a', 'LATENCY_PASSED')
     funnel = FunnelStore(db)
     original = driver._stage_runs.claim

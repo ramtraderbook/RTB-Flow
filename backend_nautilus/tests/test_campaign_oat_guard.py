@@ -6,7 +6,7 @@ from backend_nautilus.campaign.driver import StageInputs
 from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _NOW_MS, _make_driver, _make_store, _read_candidate,
-    _run, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof, _write_robustness,
+    _run, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof, _seed_dual_wfo_proof, _write_robustness,
 )
 
 
@@ -15,8 +15,7 @@ def test_oat_declaration_never_passes_on_dsr_alone(tmp_path):
     _seed_campaign(db, 'camp1')
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
-    store._conn.execute("UPDATE campaign_candidates SET state='WFO_PASSED' WHERE candidate_id='cand1'")
-    store._conn.commit()
+    _seed_dual_wfo_proof(store, tmp_path)
     params = json.dumps({'oat': {'parameters': {'cooldown_seconds': {'step': 1, 'n_steps': 1}}}})
     store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1 WHERE candidate_id=?', (params, authoring.compute_params_sha256(params), 'cand1'))
     store._conn.commit()

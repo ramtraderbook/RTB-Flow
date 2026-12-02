@@ -430,8 +430,9 @@ def test_owner_opt_in_bound_to_initial_state_even_on_race(inputs, monkeypatch):
             patch.setattr(d, '_IS_FROM', '2024-01-01')
             patch.setattr(d, '_IS_TO', '2024-02-01')
             d._seed_dual_replay_proof(store, inputs['db_path'].parent, campaign_id='c', candidate_id='d')
+            d._seed_dual_wfo_proof(store, inputs['db_path'].parent, campaign_id='c', candidate_id='d')
         store.compare_and_swap_transition(campaign_id='c', candidate_id='d',
-            from_state='REPLAY_PASSED', to_state='PAPER_PASSED', ts_ms=0,
+            from_state='WFO_PASSED', to_state='PAPER_PASSED', ts_ms=0,
             actor='fixture', reason='Synthetic prerequisite')
     monkeypatch.setattr(execution.EvidenceIngestStore, 'records', lambda *a: [{}])
     monkeypatch.setattr(execution.EvidenceIngestStore, 'testnet_evidence_file', lambda *a: ('x', 'y'))
@@ -447,7 +448,7 @@ def test_owner_opt_in_bound_to_initial_state_even_on_race(inputs, monkeypatch):
     assert result['status'] == 'AWAITING_OWNER'
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         assert store.get_candidate('d')['state'] == 'TESTNET_PASSED'
-        assert [r['gate_id'] for r in store.list_gate_results('d')] == ['replay']
+        assert [r['gate_id'] for r in store.list_gate_results('d')] == ['replay', 'wfo']
 
 
 def test_paper_rejects_unverified_ingested_copy(inputs, tmp_path, monkeypatch):

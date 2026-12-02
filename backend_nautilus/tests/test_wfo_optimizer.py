@@ -141,6 +141,7 @@ def _write_synthetic_for_argv(
         "date_from": date_from,
         "date_to": date_to,
         "execution_mode": execution_mode,
+        "exit_model": "bar_close_heuristic" if "--legacy-bar-exits" in argv else "native_bracket",
         "validation_status": validation_status,
         "result_class": ("VALIDATED" if validation_status == "VALIDATED" else "EXPERIMENTAL"),
         "days_missing": [],

@@ -76,6 +76,86 @@ def verified_dual_replay(store, campaign_id, candidate_id, gate_id=None):
         return False
 
 
+def dual_wfo_evidence_ref(gate_result_id, models):
+    encoded = json.dumps(models, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return f'dual-wfo-v1:{gate_result_id}:{hashlib.sha256(encoded).hexdigest()}'
+
+
+def wfo_exit_model_matches(payload, expected):
+    folds = payload.get('folds') if isinstance(payload, dict) else None
+    return (isinstance(folds, list) and bool(folds) and
+            all(isinstance(fold, dict) and all(
+                isinstance(fold.get(key), dict) and fold[key].get('exit_model') == expected
+                for key in ('is_metrics', 'oos_metrics')) for fold in folds))
+
+
+def verified_dual_wfo(store, campaign_id, candidate_id):
+    try:
+        row = store._conn.execute("""SELECT g.* FROM campaign_gate_results g
+            JOIN campaign_transitions t ON t.gate_result_id=g.id
+            AND t.campaign_id=g.campaign_id AND t.candidate_id=g.candidate_id
+            WHERE g.campaign_id=? AND g.candidate_id=? AND g.gate_id='wfo'
+            AND g.verdict='PASS' AND t.to_state='WFO_PASSED'
+            ORDER BY g.id DESC LIMIT 1""", (campaign_id, candidate_id)).fetchone()
+        if row is None:
+            return False
+        models = json.loads(row['details_json'])['exit_models']
+        if not isinstance(models, dict) or set(models) != {'native', 'legacy'}:
+            return False
+        seal = dual_wfo_evidence_ref(row['id'], models)
+        if not store._conn.execute("""SELECT 1 FROM campaign_stage_runs WHERE campaign_id=?
+            AND candidate_id=? AND stage='wfo' AND status='COMPLETE' AND evidence_ref=?""",
+            (campaign_id, candidate_id, seal)).fetchone():
+            return False
+        candidate = store.get_candidate(candidate_id)
+        payloads = []
+        for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
+            model = models[name]
+            if model.get('verdict') != 'PASS':
+                return False
+            raw = Path(model['artifact_path']).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != model['artifact_sha256']:
+                return False
+            payload = json.loads(raw)
+            if payload.get('strategy_yaml_sha256') != candidate['yaml_sha256'] or not wfo_exit_model_matches(payload, tag):
+                return False
+            payloads.append(payload)
+        native, legacy = models['native'], models['legacy']
+        if (native['artifact_path'] != row['artifact_path'] or native['artifact_sha256'] != row['artifact_sha256']
+                or native['source_path'] == legacy['source_path']):
+            return False
+        return payloads[0].get('run') == payloads[1].get('run')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def _verified_wfo_recovery(ref, input_sha256):
+    """Validate both sealed model snapshots before reusing an interrupted run."""
+    try:
+        if not ref.startswith('dual-wfo-recovery-v1:'):
+            return None
+        models = json.loads(ref[len('dual-wfo-recovery-v1:'):])
+        if set(models) != {'native', 'legacy'}:
+            return None
+        payloads = []
+        for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
+            item = models[name]
+            raw = Path(item['artifact_path']).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != item['artifact_sha256']:
+                return None
+            payload = json.loads(raw)
+            if payload.get('strategy_yaml_sha256') != input_sha256 or not wfo_exit_model_matches(payload, tag):
+                return None
+            payloads.append(payload)
+        if (models['native']['source_path'] == models['legacy']['source_path'] or
+                models['native']['artifact_path'] == models['legacy']['artifact_path'] or
+                payloads[0].get('run') != payloads[1].get('run')):
+            return None
+        return models
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 class StageRunError(RuntimeError):
     """The requested transition is not authorized or cannot be proven safe."""
 
@@ -169,9 +249,16 @@ class StageRunStore:
                     raise ProbeError('current process identity unavailable')
             except ProbeError:
                 return ClaimResult(dict(row) if row else None, False, 'identity_unknown')
+            if (row and stage == 'wfo' and row['plan_sha256'] == plan_sha256 and
+                    row['input_sha256'] == input_sha256 and row['output_ref'] and
+                    _verified_wfo_recovery(row['output_ref'], input_sha256)):
+                proof['reused_output'] = row['output_ref']
+                conn.execute("UPDATE campaign_stage_runs SET owner_id=?, owner_pid=?, owner_created_at=?, heartbeat_at_ms=?, lease_expires_at_ms=?, deadline_at_ms=?, recovery_proof_json=? WHERE run_id=?", (owner_id, pid, identity.created_at, now, now + lease_ms, deadline_ms, json.dumps(proof, sort_keys=True), row['run_id']))
+                result = conn.execute('SELECT * FROM campaign_stage_runs WHERE run_id=?', (row['run_id'],)).fetchone()
+                return ClaimResult(dict(result), True, 'recovered_dual_wfo')
             # A single Replay output cannot prove a dual-model stage. After
             # proving both old processes gone, abandon it and rerun both models.
-            if row and stage != 'replay' and row['plan_sha256'] == plan_sha256 and row['input_sha256'] == input_sha256 and row['output_ref']:
+            if row and stage not in ('replay', 'wfo') and row['plan_sha256'] == plan_sha256 and row['input_sha256'] == input_sha256 and row['output_ref']:
                 path = Path(row['output_ref'])
                 artifact = path / 'metrics.json' if row['stage'] in ('cribado', 'replay', 'oos') else path
                 try:
@@ -229,6 +316,14 @@ class StageRunStore:
         with self._transaction() as conn:
             self._owned(conn, run_id, owner_id)
             conn.execute('UPDATE campaign_stage_runs SET output_ref=? WHERE run_id=?', (str(Path(output_ref).resolve()), run_id))
+
+    def set_dual_wfo_output(self, run_id, owner_id, models):
+        ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+        with self._transaction() as conn:
+            row = self._owned(conn, run_id, owner_id)
+            if row['stage'] != 'wfo' or not _verified_wfo_recovery(ref, row['input_sha256']):
+                raise StageRunError('invalid dual WFO recovery evidence')
+            conn.execute('UPDATE campaign_stage_runs SET output_ref=? WHERE run_id=?', (ref, run_id))
 
     def mark_cleanup_unconfirmed(self, run_id, owner_id):
         with self._transaction() as conn:

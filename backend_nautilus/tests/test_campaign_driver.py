@@ -192,6 +192,24 @@ def _write_wfo(path, *, verdict: str = "PASS", folds: list | None = None) -> Non
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _write_native_wfo(path):
+    _write_wfo(path, folds=[{'is_window': [_IS_FROM, _IS_FROM],
+                             'oos_window': [_IS_TO, _IS_TO],
+                             'is_metrics': {'exit_model': 'native_bracket'},
+                             'oos_metrics': {'exit_model': 'native_bracket'}}])
+
+
+def _legacy_wfo_jobs(tmp_path):
+    path = tmp_path / 'legacy_wfo.json'
+    def produce():
+        _write_wfo(path, folds=[{'is_window': [_IS_FROM, _IS_FROM],
+                                 'oos_window': [_IS_TO, _IS_TO],
+                                 'is_metrics': {'exit_model': 'bar_close_heuristic'},
+                                 'oos_metrics': {'exit_model': 'bar_close_heuristic'}}])
+        return str(path), 'done', None
+    return _FakeJobManager([produce])
+
+
 def _write_robustness(path, **overrides) -> None:
     # `"run"` (Finding A, judgment day round 1 de fix -- WARNING):
     # `SensitivityGate` now validates `run.date_from`/`run.date_to` against
@@ -339,14 +357,36 @@ def _seed_dual_replay_proof(store, tmp_path, *, campaign_id='camp1', candidate_i
     assert len(jobs.spawn_calls) == 2
 
 
+def _seed_dual_wfo_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='cand1'):
+    date_from, date_to = store.get_in_sample_window(campaign_id)
+    candidate = store.get_candidate(candidate_id)
+    def output(model):
+        def produce():
+            path = tmp_path / f'dual-wfo-{candidate_id}-{model}.json'
+            payload = {'run': {'strategy': _STRATEGY, 'date_from': date_from, 'date_to': date_to},
+                       'strategy_yaml_sha256': candidate['yaml_sha256'], 'verdict': 'PASS',
+                       'folds': [{'is_window': [date_from, date_from], 'oos_window': [date_to, date_to],
+                                  'is_metrics': {'exit_model': model}, 'oos_metrics': {'exit_model': model}}]}
+            path.write_text(json.dumps(payload), encoding='utf-8')
+            return str(path), 'done', None
+        return produce
+    jobs = _FakeJobManager([output('native_bracket'), output('bar_close_heuristic')])
+    driver = _make_driver(store, tmp_path, job_manager=jobs, campaign_id=campaign_id, candidate_id=candidate_id)
+    result = _run(driver.advance(now_ms=_NOW_MS, poll_interval_s=0))
+    assert result.verdict == Verdict.PASS
+    assert len(jobs.spawn_calls) == 2
+
+
 # ---------------------------------------------------------------------
 def _seed_post_replay(store, tmp_path, db_path, campaign_id, candidate_id, state, **kwargs):
     """Produce verified Replay proof before restoring a later fixture state."""
     _seed_candidate_at(db_path, campaign_id, candidate_id, "CRIBADO_PASSED", **kwargs)
     _seed_dual_replay_proof(store, tmp_path, campaign_id=campaign_id, candidate_id=candidate_id)
     if state != "REPLAY_PASSED":
-        with sqlite3.connect(db_path) as con:
-            con.execute("UPDATE campaign_candidates SET state=? WHERE candidate_id=?", (state, candidate_id))
+        _seed_dual_wfo_proof(store, tmp_path, campaign_id=campaign_id, candidate_id=candidate_id)
+        if state != "WFO_PASSED":
+            with sqlite3.connect(db_path) as con:
+                con.execute("UPDATE campaign_candidates SET state=? WHERE candidate_id=?", (state, candidate_id))
 
 
 # Pure guards -- no I/O, no CampaignDriver instance needed.
@@ -690,8 +730,8 @@ class TestAdvanceViaProvidedArtifacts:
         _seed_campaign(db_path, "camp1")
         _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "REPLAY_PASSED")
         wfo_path = tmp_path / "wfo.json"
-        _write_wfo(wfo_path)
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        _write_native_wfo(wfo_path)
+        driver = _make_driver(store, tmp_path, job_manager=_legacy_wfo_jobs(tmp_path))
         result = _run(
             driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(wfo_json_path=str(wfo_path)))
         )
@@ -1105,7 +1145,7 @@ def _seeded_metrics(tmp_path, subdir: str, *, date_from=_IS_FROM, date_to=_IS_TO
 
 def _seeded_wfo(tmp_path, name: str):
     path = tmp_path / f"{name}_{next(_UNIQUE_SUFFIX)}.json"
-    _write_wfo(path)
+    _write_native_wfo(path)
     return path
 
 
@@ -1284,14 +1324,14 @@ class TestResumabilityAcrossFreshDriverInstances:
         gates_before = _count_rows(db_path, "campaign_gate_results", candidate_id="cand1")
         transitions_before = _count_rows(db_path, "campaign_transitions", candidate_id="cand1")
 
-        driver1 = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path) if gate_id_1 == 'replay' else _FakeJobManager([]))
+        driver1 = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path) if gate_id_1 == 'replay' else _legacy_wfo_jobs(tmp_path) if gate_id_1 == 'wfo' else _FakeJobManager([]))
         r1 = _run(driver1.advance(now_ms=_NOW_MS, stage_inputs=fixture_1(tmp_path)))
         assert r1.verdict == Verdict.PASS
         assert r1.gate_id == gate_id_1
 
         # "crash": driver1 discarded. driver2 is a totally independent
         # instance over the SAME store -- no shared Python object state.
-        driver2 = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path) if gate_id_2 == 'replay' else _FakeJobManager([]))
+        driver2 = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path) if gate_id_2 == 'replay' else _legacy_wfo_jobs(tmp_path) if gate_id_2 == 'wfo' else _FakeJobManager([]))
         r2 = _run(driver2.resume(now_ms=_NOW_MS + 1, stage_inputs=fixture_2(tmp_path)))
         assert r2.verdict == Verdict.PASS
         assert r2.gate_id == gate_id_2  # never re-runs gate_id_1
@@ -1684,4 +1724,4 @@ class TestOSErrorFromJobManagerNeverLeaksOutOfDriver:
         assert result.verdict == Verdict.ENGINE_ERROR
         assert result.gate_id == "sensitivity"
         assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
-        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 2
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 3

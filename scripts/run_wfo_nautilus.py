@@ -95,6 +95,7 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     parser.add_argument("--to", dest="date_to", required=True, help="Overall window end, YYYY-MM-DD inclusive.")
     parser.add_argument("--k-folds", type=int, default=3, help="Number of rolling folds. Default: 3.")
     parser.add_argument("--workers", type=int, default=1, help="Maximum concurrent fixed-param segments. Default: 1; incompatible with --optimize when greater than 1.")
+    parser.add_argument("--legacy-bar-exits", action="store_true", help="Use legacy bar-close exits in every fold replay.")
     parser.add_argument("--is-days", type=int, default=10, help="In-sample window days (pre-purge). Default: 10.")
     parser.add_argument("--oos-days", type=int, default=5, help="Out-of-sample window days; also the fold stride. Default: 5.")
     parser.add_argument("--purge-days", type=int, default=1, help="Days trimmed off the tail of IS. Default: 1.")
@@ -198,6 +199,7 @@ def _run_id(
     symbol: str,
     data_dir: str,
     strategies_dir: str,
+    legacy_bar_exits: bool = False,
 ) -> str:
     """Run id for `results/wfo_<id>/`. G6 (judgment-day round 1, hardened in
     round 2): two materially different runs (fixed-param vs `--optimize`, or
@@ -247,6 +249,8 @@ def _run_id(
             strategies_dir,
         )
     )
+    if legacy_bar_exits:
+        config_key += "|legacy_bar_exits"
     config_hash = hashlib.sha256(config_key.encode("utf-8")).hexdigest()[:8]
     return f"{safe_strategy}_{date_from}_{date_to}_k{k_folds}_{config_hash}"
 
@@ -589,6 +593,7 @@ def _run(args: argparse.Namespace) -> int:
         symbol=args.symbol,
         data_dir=args.data_dir,
         strategies_dir=args.strategies_dir,
+        legacy_bar_exits=args.legacy_bar_exits,
     )
     out_root = os.path.join(PROJECT_ROOT, "results", f"wfo_{run_id}")
     os.makedirs(out_root, exist_ok=True)
@@ -612,6 +617,7 @@ def _run(args: argparse.Namespace) -> int:
             fold_results = run_folds(
                 folds,
                 workers=args.workers,
+                legacy_bar_exits=args.legacy_bar_exits,
                 strategy=args.strategy,
                 capital=args.capital,
                 leverage=args.leverage,
@@ -643,6 +649,7 @@ def _run(args: argparse.Namespace) -> int:
                         seed=args.seed,
                         out_root=out_root,
                         tmp_root=tmp_root,
+                        legacy_bar_exits=args.legacy_bar_exits,
                         capital=args.capital,
                         leverage=args.leverage,
                         slippage_pct=args.slippage_pct,
@@ -659,6 +666,7 @@ def _run(args: argparse.Namespace) -> int:
                 fold_results.append(
                     run_fold(
                         spec,
+                        legacy_bar_exits=args.legacy_bar_exits,
                         strategy=args.strategy,
                         capital=args.capital,
                         leverage=args.leverage,

@@ -9,7 +9,7 @@ from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.driver import StageInputs
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _make_driver, _make_store, _seed_campaign,
-    _seed_candidate_at, _write_metrics, _IS_FROM, _IS_TO, _NOW_MS,
+    _seed_candidate_at, _write_metrics, _legacy_wfo_jobs, _IS_FROM, _IS_TO, _NOW_MS,
 )
 
 
@@ -77,32 +77,33 @@ def test_missing_dual_proof_never_authorizes_following_stage(tmp_path):
 
 def test_valid_dual_replay_allows_wfo_advancement(tmp_path):
     from backend_nautilus.campaign.store import CampaignStore
-    from backend_nautilus.tests.test_campaign_driver import _write_wfo
+    from backend_nautilus.tests.test_campaign_driver import _write_native_wfo
     result, _, _ = run_replay(tmp_path)
     assert result.verdict == Verdict.PASS
     store = CampaignStore(str(tmp_path / 'campaign.db'))
     output = tmp_path / 'wfo.json'
-    _write_wfo(output)
-    jobs = _FakeJobManager([])
+    _write_native_wfo(output)
+    jobs = _legacy_wfo_jobs(tmp_path)
     driver = _make_driver(store, tmp_path, job_manager=jobs)
     result = asyncio.run(driver.advance(now_ms=_NOW_MS + 1,
         stage_inputs=StageInputs(wfo_json_path=str(output)), poll_interval_s=0))
     assert result.verdict == Verdict.PASS
     assert store.get_candidate('cand1')['state'] == 'WFO_PASSED'
-    assert not jobs.spawn_calls
+    assert len(jobs.spawn_calls) == 1
+    assert '--legacy-bar-exits' in jobs.spawn_calls[0]['cmd_args']
 
 
 def test_unrelated_bad_historical_evidence_does_not_block_advancement(tmp_path):
     from backend_nautilus.campaign.store import CampaignStore
-    from backend_nautilus.tests.test_campaign_driver import _write_wfo
+    from backend_nautilus.tests.test_campaign_driver import _write_native_wfo
     run_replay(tmp_path)
     store = CampaignStore(str(tmp_path / 'campaign.db'))
     store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1',
         gate_id='cribado', verdict='PASS', artifact_path=None, artifact_sha256=None,
         details_json='{}', produced_at_ms=1)
     output = tmp_path / 'wfo.json'
-    _write_wfo(output)
-    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+    _write_native_wfo(output)
+    driver = _make_driver(store, tmp_path, job_manager=_legacy_wfo_jobs(tmp_path))
     result = asyncio.run(driver.advance(now_ms=_NOW_MS + 1,
         stage_inputs=StageInputs(wfo_json_path=str(output)), poll_interval_s=0))
     assert result.verdict == Verdict.PASS

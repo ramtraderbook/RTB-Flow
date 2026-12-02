@@ -4,7 +4,7 @@ import pytest
 from backend_nautilus.campaign import machine
 from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.tests.test_campaign_driver import (
-    _make_store, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof,
+    _make_store, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof, _seed_dual_wfo_proof,
     _FakeJobManager, _write_metrics, _write_replay_companions,
 )
 
@@ -12,8 +12,7 @@ from backend_nautilus.tests.test_campaign_driver import (
 def _seed_wfo_fixture(db, store, tmp_path):
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
-    store._conn.execute("UPDATE campaign_candidates SET state='WFO_PASSED' WHERE candidate_id='cand1'")
-    store._conn.commit()
+    _seed_dual_wfo_proof(store, tmp_path)
 
 
 def _replay_jobs(tmp_path, native):

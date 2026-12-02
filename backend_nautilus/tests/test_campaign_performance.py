@@ -179,6 +179,7 @@ def test_driver_companions_and_report(tmp_path, stage, monkeypatch):
     d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     if stage == 'oos':
         d._seed_dual_replay_proof(store, tmp_path)
+        d._seed_dual_wfo_proof(store, tmp_path)
         store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
         store._conn.commit()
     directory = tmp_path / ('run' if stage == 'replay' else '2026-05-01_2026-05-31')
@@ -434,6 +435,7 @@ def test_oos_snapshot_failure_refuses_gate_result(tmp_path, monkeypatch):
     d._seed_campaign(db, 'camp1')
     d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     d._seed_dual_replay_proof(store, tmp_path)
+    d._seed_dual_wfo_proof(store, tmp_path)
     store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
     store._conn.commit()
     directory = tmp_path / 'run'
@@ -558,6 +560,7 @@ def test_jd006_oos_snapshot_failure_does_not_publish_source(tmp_path, monkeypatc
         d._seed_campaign(db, 'camp1')
         d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
         d._seed_dual_replay_proof(store, tmp_path)
+        d._seed_dual_wfo_proof(store, tmp_path)
         store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
         store._conn.commit()
         gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})

@@ -29,7 +29,16 @@ def test_recovered_wfo_with_workers_completes_and_releases_claim(tmp_path):
     runs = StageRunStore(db, lambda: 100, probe)
     output = tmp_path / 'wfo.json'
     _write_wfo(output)
-    jobs = _FakeJobManager([])
+    def produce(model):
+        def output_wfo():
+            path = tmp_path / (model + '.json')
+            _write_wfo(path, folds=[{'is_window': ['2026-01-01', '2026-01-01'],
+                                     'oos_window': ['2026-04-30', '2026-04-30'],
+                                     'is_metrics': {'exit_model': model},
+                                     'oos_metrics': {'exit_model': model}}])
+            return str(path), 'done', None
+        return output_wfo
+    jobs = _FakeJobManager([produce('native_bracket'), produce('bar_close_heuristic')])
     driver = _make_driver(store, tmp_path, job_manager=jobs)
     driver._stage_runs = runs
     original = driver._evaluate_stage
@@ -45,9 +54,15 @@ def test_recovered_wfo_with_workers_completes_and_releases_claim(tmp_path):
     driver._evaluate_stage = original
     result = asyncio.run(driver.resume(now_ms=_NOW_MS, stage_inputs=inputs))
     assert result.verdict.value == 'PASS'
-    assert next(run for run in runs.list_runs() if run['stage'] == 'wfo')['status'] == 'COMPLETE'
+    # This is pre-dual output: its original claim cannot prove both models.
+    wfo_runs = [run for run in runs.list_runs() if run['stage'] == 'wfo']
+    assert [run['status'] for run in wfo_runs] == ['ABANDONED', 'COMPLETE']
     assert driver._active_run is None
-    assert not jobs.spawn_calls
+    assert len(jobs.spawn_calls) == 2
+    assert all(call['cmd_args'][-2:] == ['--workers', '2'] or
+               call['cmd_args'][-3:-1] == ['--workers', '2'] for call in jobs.spawn_calls)
+    assert '--legacy-bar-exits' not in jobs.spawn_calls[0]['cmd_args']
+    assert '--legacy-bar-exits' in jobs.spawn_calls[1]['cmd_args']
 
 
 def test_default_argv_and_identity_are_unchanged(tmp_path):
@@ -124,7 +139,7 @@ def test_stage_inputs_reject_invalid_workers(value):
         StageInputs(wfo_workers=value)
 
 
-def test_wfo_evaluation_forwards_stage_workers(monkeypatch):
+def test_wfo_evaluation_forwards_stage_workers(monkeypatch, tmp_path):
     from backend_nautilus.campaign import driver as module
     class Store:
         def get_in_sample_window(self, campaign_id):
@@ -133,17 +148,26 @@ def test_wfo_evaluation_forwards_stage_workers(monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
         def evaluate(self, ctx, *, wfo_json_path):
-            return wfo_json_path
+            from backend_nautilus.campaign.contracts import GateResult, Verdict
+            return GateResult(gate_id='wfo', campaign_id='camp1', candidate_id='cand1',
+                              verdict=Verdict.PASS, artifact_path=wfo_json_path,
+                              artifact_sha256=None, details={}, produced_at_ms=0)
     instance = object.__new__(module.CampaignDriver)
     instance._store = Store()
     instance._campaign_id = 'camp1'
     received = {}
+    from backend_nautilus.tests.test_campaign_driver import _write_wfo
+    path = tmp_path / 'wfo.json'
+    _write_wfo(path, folds=[{'is_metrics': {'exit_model': 'native_bracket'},
+                             'oos_metrics': {'exit_model': 'native_bracket'}}])
     async def spawn(**kwargs):
         received.update(kwargs)
-        return 'wfo.json', None
+        return str(path), None
     instance._spawn_wfo = spawn
+    instance._snapshot_artifact = lambda source: (source, path.read_bytes())
     monkeypatch.setattr(module, 'WfoGate', Gate)
-    assert asyncio.run(instance._evaluate_wfo(None, StageInputs(wfo_workers=3), 0)) == 'wfo.json'
+    result = asyncio.run(instance._evaluate_wfo(None, StageInputs(wfo_workers=3), 0))
+    assert result.artifact_path == str(path)
     assert received['workers'] == 3
 
 

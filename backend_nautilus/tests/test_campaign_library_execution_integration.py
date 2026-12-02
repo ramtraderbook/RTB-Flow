@@ -26,7 +26,8 @@ def set_fixture_state(inputs, before, after):
                 patch.setattr(d, '_IS_FROM', '2024-01-01')
                 patch.setattr(d, '_IS_TO', '2024-02-01')
                 d._seed_dual_replay_proof(store, inputs['db_path'].parent, campaign_id='c', candidate_id='d')
-            before = 'REPLAY_PASSED'
+                d._seed_dual_wfo_proof(store, inputs['db_path'].parent, campaign_id='c', candidate_id='d')
+            before = 'WFO_PASSED'
         store.compare_and_swap_transition(campaign_id='c', candidate_id='d',
             from_state=before, to_state=after, ts_ms=0, actor='fixture',
             reason='Synthetic prerequisite; not financial evidence')

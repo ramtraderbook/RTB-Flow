@@ -212,7 +212,8 @@ def _load_strategy_dict(data):
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
-from backend_nautilus.campaign.stage_runs import StageRunStore, dual_replay_evidence_ref, verified_dual_replay
+from backend_nautilus.campaign.stage_runs import (StageRunStore, dual_replay_evidence_ref, verified_dual_replay,
+    dual_wfo_evidence_ref, verified_dual_wfo, wfo_exit_model_matches)
 from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
@@ -797,6 +798,9 @@ class CampaignDriver:
         if gate_id not in ('cribado', 'replay') and not verified_dual_replay(
                 self._store, self._campaign_id, self._candidate_id):
             raise StageRunBusy('dual_replay_required', None)
+        if gate_id not in ('cribado', 'replay', 'wfo') and not verified_dual_wfo(
+                self._store, self._campaign_id, self._candidate_id):
+            raise StageRunBusy('dual_wfo_required', None)
         if gate_id == 'approved_for_real' and not allow_approved_for_real:
             raise StageRunBusy('owner_opt_in_required', None)
 
@@ -813,6 +817,7 @@ class CampaignDriver:
         ctx = GateContext(**ctx_base)
 
         self._sensitivity_recovered = False
+        self._recovered_wfo = None
         if gate_id in SPAWNING_GATES:
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
                     "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS[gate_id]}}
@@ -847,6 +852,8 @@ class CampaignDriver:
                     self._stage_runs.release(claim.run['run_id'], self._owner_id)
                     self._active_run = None
                     raise
+            if claim.reason == 'recovered_dual_wfo':
+                self._recovered_wfo = json.loads(claim.run['output_ref'].split(':', 1)[1])
             if claim.reason == 'recovered_output':
                 self._sensitivity_recovered = gate_id == 'sensitivity'
                 field = {'cribado': 'cribado_results_dir', 'replay': 'replay_results_dir',
@@ -948,6 +955,8 @@ class CampaignDriver:
                     evidence_ref = str(gate_result_id)
                     if gate_id == 'replay':
                         evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
+                    elif gate_id == 'wfo':
+                        evidence_ref = dual_wfo_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
                     self._stage_runs.complete(self._active_run["run_id"], self._owner_id, evidence_ref=evidence_ref)
                 else:
                     self._fail_run_if_safe()
@@ -1100,7 +1109,39 @@ class CampaignDriver:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "wfo":
-            return await self._evaluate_wfo(ctx, stage_inputs, poll_interval_s)
+            recovered = getattr(self, '_recovered_wfo', None)
+            native_inputs = replace(stage_inputs, wfo_json_path=recovered['native']['artifact_path'], wfo_workers=None) if recovered else stage_inputs
+            native = await self._evaluate_wfo(ctx, native_inputs, poll_interval_s)
+            if recovered:
+                native = replace(native, details={**native.to_plain_dict(), 'source_path': recovered['native']['source_path']})
+            if self._active_run and not recovered and stage_inputs.wfo_json_path is None:
+                self._stage_runs.prepare_next_child(self._active_run['run_id'], self._owner_id)
+                self._active_job = None
+                self._job_started = False
+            legacy_inputs = replace(stage_inputs, wfo_json_path=recovered['legacy']['artifact_path'], wfo_workers=None) if recovered else replace(stage_inputs, wfo_json_path=None)
+            legacy = await self._evaluate_wfo(ctx, legacy_inputs, poll_interval_s, legacy_bar_exits=True)
+            if recovered:
+                legacy = replace(legacy, details={**legacy.to_plain_dict(), 'source_path': recovered['legacy']['source_path']})
+            if self._active_run and not recovered and all(result.artifact_path and result.artifact_sha256 and result.details.get('source_path') for result in (native, legacy)):
+                from backend_nautilus.campaign.stage_runs import _verified_wfo_recovery
+                refs = {name: {'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256,
+                               'source_path': result.details['source_path']}
+                        for name, result in (('native', native), ('legacy', legacy))}
+                ref = 'dual-wfo-recovery-v1:' + json.dumps(refs, sort_keys=True, separators=(',', ':'))
+                if _verified_wfo_recovery(ref, self._active_run['input_sha256']):
+                    self._stage_runs.set_dual_wfo_output(self._active_run['run_id'], self._owner_id, refs)
+            models = {name: {**result.to_plain_dict(), 'verdict': result.verdict.value,
+                             'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256}
+                      for name, result in (('native', native), ('legacy', legacy))}
+            failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                           if result.verdict != Verdict.PASS), None)
+            if native.details.get('source_path') and native.details.get('source_path') == legacy.details.get('source_path'):
+                failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
+                                                       artifact_sha256=None, reason='exit model outputs share a path'))
+            details = {**native.to_plain_dict(), 'exit_models': models}
+            if failed:
+                details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
+            return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "sensitivity":
             return await self._evaluate_sensitivity(ctx, stage_inputs, poll_interval_s)
         if gate_id == "scenarios":
@@ -1353,7 +1394,8 @@ class CampaignDriver:
                                              'digests': {name: ref['sha256'] for name, ref in companions.items()}}})
 
     async def _evaluate_wfo(
-        self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
+        self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float,
+        legacy_bar_exits: bool = False,
     ) -> GateResult:
         gate = WfoGate(self._store, accept_warning=stage_inputs.accept_wfo_warning,
                        max_fold_profit_share=stage_inputs.wfo_max_fold_profit_share)
@@ -1364,7 +1406,7 @@ class CampaignDriver:
                 date_from=is_from, date_to=is_to, poll_interval_s=poll_interval_s,
                 seconds_per_day=stage_inputs.wfo_seconds_per_day,
                 fixed_overhead_s=stage_inputs.wfo_fixed_overhead_s,
-                workers=stage_inputs.wfo_workers,
+                workers=stage_inputs.wfo_workers, legacy_bar_exits=legacy_bar_exits,
             )
             if wfo_json_path is None:
                 logging.getLogger(__name__).warning('WFO child failed: %s', spawn_error)
@@ -1372,7 +1414,18 @@ class CampaignDriver:
                     gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
                     artifact_sha256=None, reason='WFO run failed',
                 )
-        return gate.evaluate(ctx, wfo_json_path=wfo_json_path)
+        source_path = str(Path(wfo_json_path).resolve())
+        try:
+            snapshot, raw = self._snapshot_artifact(wfo_json_path)
+            payload = json.loads(raw)
+            expected = 'bar_close_heuristic' if legacy_bar_exits else 'native_bracket'
+            if not wfo_exit_model_matches(payload, expected):
+                raise ValueError(f'fold exit_model does not match {expected}')
+        except (OSError, ValueError, TypeError) as exc:
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason=f'WFO read-back failed: {exc}')
+        result = gate.evaluate(ctx, wfo_json_path=snapshot)
+        return replace(result, details={**result.to_plain_dict(), 'source_path': source_path})
 
     async def _evaluate_sensitivity(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
@@ -1894,7 +1947,7 @@ class CampaignDriver:
     async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float,
                          seconds_per_day: Optional[float] = None,
                          fixed_overhead_s: Optional[float] = None,
-                         workers: Optional[int] = None):
+                         workers: Optional[int] = None, legacy_bar_exits: bool = False):
         """Spawnea `run_wfo_nautilus.py` sobre `[date_from, date_to]`
         (NUNCA un flag de cache -- `run_wfo_nautilus.py` no expone ninguno,
         ver `wfo_routes.py`'s propia nota de fidelidad), espera su
@@ -1918,6 +1971,8 @@ class CampaignDriver:
             cmd_args += ["--fixed-overhead-s", repr(float(fixed_overhead_s))]
         if workers is not None:
             cmd_args += ["--workers", str(workers)]
+        if legacy_bar_exits:
+            cmd_args.append('--legacy-bar-exits')
         _assert_no_cache_flag_for_stage("wfo", cmd_args)
         try:
             job = await self._jobs.spawn(

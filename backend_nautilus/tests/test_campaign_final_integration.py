@@ -12,7 +12,7 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 from backend_nautilus.tests.test_campaign_driver import (
     _make_store, _seed_campaign, _seed_candidate_at, _make_driver,
     _FakeJobManager, _write_metrics, _run, _NOW_MS, _OOS_FROM, _OOS_TO,
-    _seed_dual_replay_proof,
+    _seed_dual_replay_proof, _seed_dual_wfo_proof,
 )
 
 
@@ -21,6 +21,7 @@ def test_oos_recovers_after_bind_crash(tmp_path, monkeypatch):
     _seed_campaign(db, 'camp1')
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
+    _seed_dual_wfo_proof(store, tmp_path)
     store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
     output = tmp_path / 'oos'
     _write_metrics(output, {'date_from': _OOS_FROM, 'date_to': _OOS_TO, 'result_class': 'VALIDATED'})
@@ -51,7 +52,9 @@ def _seed_approval_replay(store, tmp_path, yaml_digest, strategy):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(helpers, '_write_metrics', write_metrics)
         patch.setattr(helpers, '_make_driver', make_driver)
+        patch.setattr(helpers, '_STRATEGY', strategy)
         _seed_dual_replay_proof(store, tmp_path, campaign_id='c', candidate_id='d')
+        _seed_dual_wfo_proof(store, tmp_path, campaign_id='c', candidate_id='d')
 
 
 @pytest.mark.parametrize('damage', ['none', 'missing_snapshot', 'changed_replay', 'changed_paper', 'changed_testnet'])
