@@ -366,6 +366,8 @@ class YAMLSignalStrategy(Strategy):
         # False whenever config.live_mode is True, regardless of what the passed
         # BacktestConfig-shaped object carries (e.g. scripts/run_live_nautilus.py's
         # sim_config, which is only built for TradeSimulator compat regression).
+        # The ONLY way to enable it live is the runner's paper/testnet opt-in
+        # (--native-brackets → enable_live_native_bracket_exits); mainnet refuses it.
         self._native_bracket_exits: bool = bool(
             (not config.live_mode) and getattr(_bt_cfg, "native_bracket_exits", False)
         )
@@ -380,6 +382,9 @@ class YAMLSignalStrategy(Strategy):
         # current_sl != initial_sl). Deterministic sim-time flag; reset on every
         # new bracket arming. Label-only — never touches fill price/qty/pnl.
         self._bracket_sl_trailing_raised: bool = False
+        # Live T9: True once the venue refused to modify the native SL (Binance
+        # rejects STOP_MARKET modifies), so its trigger is still the original one.
+        self._bracket_sl_venue_stale: bool = False
         # Position-identity guard (FIX A1): tracks which Nautilus position_id is
         # currently open so on_position_closed does not wipe _current_position for
         # a brand-new position opened on the same bar as a just-closed one.
@@ -651,6 +656,7 @@ class YAMLSignalStrategy(Strategy):
         self._validate_exit_condition_modules()
 
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+        self._check_native_bracket_start_state()
 
         # Subscribe to 4H bars for context refresh
         spec_4h = BarSpecification(_4H_STEP, _4H_AGG, PriceType.LAST)
@@ -762,7 +768,9 @@ class YAMLSignalStrategy(Strategy):
             and self._current_position is not None
             and self._instrument_id is not None
         ):
-            if self._pending_native_exit is not None:
+            if self._pending_native_exit is not None and self._live_partial_bracket_stop():
+                pass  # live T7: a partial bracket leg is not a full close
+            elif self._pending_native_exit is not None:
                 logger.warning(
                     "[native] on_stop preserving existing pending native exit (%s); "
                     "force-close submit skipped to avoid corrupting pending intent.",
@@ -1294,6 +1302,11 @@ class YAMLSignalStrategy(Strategy):
                 getattr(self, "_pending_native_entry", None) is not None
                 and getattr(self, "_native_open_trade", None) is None
             )
+            # Live only (T6): when flat with nothing in flight, cancel leftover
+            # reduce-only orders (failed/rejected cancels). The helper checks
+            # live mode, the opt-in and in-flight entries/exits itself.
+            if self._current_position is None:
+                self._live_sweep_orphan_protective_orders()
             if self._current_position is not None and not _entry_in_flight:
                 seg_low   = float(bar.low)
                 seg_high  = float(bar.high)
@@ -1324,6 +1337,12 @@ class YAMLSignalStrategy(Strategy):
                 # None-guard needed, unlike the old registry-key read which could
                 # be unset before the first bar).
                 if _bracket_mode:
+                    # Live only (T8/T9): bar-close backstop for the stop level as it
+                    # stood at bar start — covers a rejected/cancelled venue SL and a
+                    # trailing modify the venue refused. Before the trailing recompute
+                    # so the same bar never both raises and hits the stop.
+                    if self._current_position is not None:
+                        self._live_bracket_sl_backstop(seg_low, seg_high, seg_close, ts_last)
                     # Phase 4: recompute the trailing stop off the bar's favorable
                     # extreme and modify the native SL order, BEFORE the condition
                     # check (a condition close just cancels the SL anyway).
@@ -2004,6 +2023,10 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_entry = None
             self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
             return False
+        # Live native brackets S4: a session that started on top of venue open
+        # orders/positions never submits entries (exits stay allowed).
+        if self._native_entry_blocked_at_start(sig):
+            return False
         # ExecutionGate check (WU 4.5): before order creation and submit, on the
         # quantized notional. None default → backtest/paper paths unchanged.
         gate = getattr(self._config, "execution_gate", None)
@@ -2260,6 +2283,139 @@ class YAMLSignalStrategy(Strategy):
         )
         return True
 
+    def _check_native_bracket_start_state(self) -> None:
+        """Live native brackets S4 (layer A): latch fail-closed on a dirty start.
+
+        Bracket orders are not persisted across restarts, so a live session with
+        native brackets must not arm on top of venue state it cannot manage.
+        Evidence (parent-verified, nautilus_trader 1.227.0): TradingNodeConfig()
+        defaults to LiveExecEngineConfig(reconciliation=True), and
+        NautilusKernel.start_async awaits execution reconciliation (returning
+        without starting the trader on failure) BEFORE trader.start() runs
+        strategy on_start. The cache therefore holds the reconciled venue orders
+        and positions here. Entries stay blocked for the whole session; exits
+        and ExecutionGate.allow_exit are untouched.
+        """
+        self._native_brackets_start_blocked = False
+        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)):
+            return
+        inst = self._instrument_id
+        try:
+            open_orders = self.cache.orders_open(instrument_id=inst)
+            open_positions = self.cache.positions_open(instrument_id=inst)
+        except Exception as exc:  # unknown venue state: fail closed
+            logger.critical(
+                "[native] native brackets: venue state unknown at start (%s: %s); entries blocked.",
+                type(exc).__name__, exc,
+            )
+            self._native_brackets_start_blocked = True
+            return
+        if open_orders or open_positions:
+            self._native_brackets_start_blocked = True
+            logger.critical(
+                "[native] native brackets: venue has %d open order(s) and %d open position(s) at start; "
+                "entries blocked for this session. Flatten and cancel all orders, then restart.",
+                len(open_orders), len(open_positions),
+            )
+
+    def _live_bracket_sl_backstop(self, seg_low, seg_high, seg_close, ts) -> bool:
+        """Live native brackets T8/T9: enforce the SL level at bar close.
+
+        The venue STOP_MARKET can be missing (rejected, cancelled, expired) or
+        stale (Binance rejects modifying a STOP_MARKET, so a trailing raise or a
+        post-TP1 resize may never reach the venue). In live, the strategy's
+        ``current_sl`` is therefore also enforced at bar close, exactly as the
+        legacy live path does. Backtest is untouched (the SimulatedExchange owns
+        the price levels). Skipped when an exit is already in flight (e.g. the
+        venue SL already filled). The close goes through ``_submit_native_exit``,
+        which cancels the bracket orders; reduce-only is mandatory (T4).
+        """
+        pos = self._current_position
+        if pos is None or not self._config.live_mode or not getattr(self, "_native_bracket_exits", False):
+            return False
+        # Same rule as the trailing/condition paths: only a dispatched FULL close
+        # suppresses the backstop; a stuck partial bracket leg (source bracket_fill)
+        # must not leave the remainder without stop enforcement (JD round 2).
+        if self._pending_native_exit_blocks_conditions():
+            return False
+        sl = getattr(pos, "current_sl", None)
+        if not sl:
+            return False
+        breached = seg_low <= sl if pos.direction == "LONG" else seg_high >= sl
+        if not breached:
+            return False
+        reason = "trailing_stop" if getattr(self, "_bracket_sl_trailing_raised", False) else "stop_loss"
+        exit_sig = ExitSignal(
+            reason=reason, exit_price=sl, close_pct=100.0,
+            details=f"bar-close SL backstop at {sl:.2f} (live native brackets)",
+        )
+        logger.warning(
+            "[native] live SL backstop: bar %s %.2f breached stop %.2f with no venue fill; closing (%s).",
+            "low" if pos.direction == "LONG" else "high",
+            seg_low if pos.direction == "LONG" else seg_high, sl, reason,
+        )
+        return bool(self._submit_native_exit(exit_sig, seg_close, ts))
+
+    def _live_partial_bracket_stop(self) -> bool:
+        """Live T7: on stop, a pending exit that came from a bracket fill (e.g. a
+        partially filled TP1) does not close the whole position. Cancel the
+        remaining protective orders and close the remainder (reduce-only market);
+        on an already-flat venue the close is a no-op. Backtest is unchanged.
+        """
+        pending = self._pending_native_exit or {}
+        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)
+                and pending.get("source") == "bracket_fill"):
+            return False
+        logger.warning(
+            "[native] on_stop during a bracket fill (%s): cancelling protective orders "
+            "and closing the remainder.", pending.get("reason"),
+        )
+        self._cancel_bracket_orders()
+        try:
+            self.close_all_positions(self._instrument_id)
+        except Exception as exc:
+            logger.critical(
+                "[native] on_stop remainder close failed: %s: %s. Manual intervention required.",
+                type(exc).__name__, exc,
+            )
+        return True
+
+    def _native_entry_blocked_at_start(self, sig) -> bool:
+        """S4 latch enforcement: refuse an entry and release its tentative locks."""
+        if not getattr(self, "_native_brackets_start_blocked", False):
+            # Live T6: never open a position while a previous protective order is
+            # still open on the venue (its cancel is not confirmed yet).
+            if self._live_native_brackets_active() and self.has_open_protective_orders():
+                logger.warning("[native][%s] Entry deferred: a protective order is still open on the venue.",
+                               sig.strategy_name)
+                self._current_position = None
+                self._pending_native_entry = None
+                self._open_native_position_id = None
+                return True
+            return False
+        logger.critical(
+            "[native][%s] Entry blocked: native brackets latched fail-closed at "
+            "start (venue had open orders/positions). Flatten, cancel all orders, restart.",
+            sig.strategy_name,
+        )
+        self._current_position = None
+        self._pending_native_entry = None
+        self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
+        return True
+
+    def enable_live_native_bracket_exits(self) -> None:
+        """Paper/testnet opt-in: use the backtest's native bracket exits live.
+
+        Called by scripts/run_live_nautilus.py before the strategy is added to the
+        TradingNode (never by the backtest). The __init__ pin keeps live OFF by
+        default; the runner refuses this opt-in for the mainnet lane.
+        """
+        if not self._config.live_mode:
+            raise RuntimeError("enable_live_native_bracket_exits() is a live-only opt-in")
+        if self._sim is not None:
+            raise RuntimeError("native bracket exits require the native execution path (no TradeSimulator)")
+        self._native_bracket_exits = True
+
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
         orders so the SimulatedExchange fills them intrabar in true tick order:
@@ -2326,6 +2482,7 @@ class YAMLSignalStrategy(Strategy):
         # any prior trailing-raise flag must not leak into this position's on-fill
         # labeling (FIX G R2).
         self._bracket_sl_trailing_raised = False
+        self._bracket_sl_venue_stale = False
 
         # SL — submitted at FULL qty (protects the whole position pre-TP1). It is
         # RESIZED down to the confirmed remainder after a TP1 partial close
@@ -2461,6 +2618,11 @@ class YAMLSignalStrategy(Strategy):
         # ExitManager step-1. Covers BOTH branches below (in-place modify AND the
         # same-bar breach exit, which already labels trailing_stop directly).
         self._bracket_sl_trailing_raised = True
+        if self._live_native_brackets_active():
+            # Live T9: the venue stop is never moved, so a venue fill still happens
+            # at the ORIGINAL trigger and must book `stop_loss` (also on the
+            # same-bar breach branch, where no modify is attempted).
+            self._bracket_sl_venue_stale = True
         # NOTE: the trailing level is computed off the bar's EXTREME, so it can
         # land between seg_close and the extreme — meaning the price already came back
         # THROUGH the new SL within this bar. The non-bracket poll catches that at its
@@ -2479,6 +2641,12 @@ class YAMLSignalStrategy(Strategy):
         else:
             self._modify_bracket_sl(pos.current_sl)
 
+    def _live_native_brackets_active(self) -> bool:
+        """True only in a live session that opted into native brackets. Tolerates
+        `__new__`-built harnesses without `_config` (treated as backtest)."""
+        cfg = getattr(self, "_config", None)
+        return bool(getattr(cfg, "live_mode", False)) and bool(getattr(self, "_native_bracket_exits", False))
+
     def _modify_bracket_sl(self, new_sl) -> None:
         """Modify the working native SL STOP order's trigger to the new trailing level.
         No-op if the SL order is missing/closed; failures logged, never raised.
@@ -2487,6 +2655,13 @@ class YAMLSignalStrategy(Strategy):
         synchronously. In BacktestEngine it does (the SimulatedExchange mutates the
         Order before enqueuing the event). In LIVE the order state travels a network
         round-trip, so a modify racing an in-transit fill may raise — caught/logged."""
+        # Live T9: Binance rejects any modify of a STOP_MARKET (trigger or
+        # quantity). Never send one live; the venue stop keeps its last accepted
+        # trigger (booked as stop_loss) and the strategy level is enforced by the
+        # bar-close backstop. reduce-only caps an oversized SL quantity.
+        if self._live_native_brackets_active():
+            self._bracket_sl_venue_stale = True
+            return
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
             return
@@ -2532,6 +2707,13 @@ class YAMLSignalStrategy(Strategy):
         on each confirmed partial-close event; only ever shrinks, never enlarges,
         and no-ops when the SL order is missing/closed. Deterministic: driven
         solely by sim-time position events (no wall-clock/random)."""
+        # Live T9: Binance rejects any modify of a STOP_MARKET (trigger or
+        # quantity). Never send one live; the venue stop keeps its last accepted
+        # trigger (booked as stop_loss) and the strategy level is enforced by the
+        # bar-close backstop. reduce-only caps an oversized SL quantity.
+        if self._live_native_brackets_active():
+            self._bracket_sl_venue_stale = True
+            return
         cid = getattr(self, "_bracket_sl_id", None)
         if cid is None or self._instrument_id is None:
             return
@@ -2608,11 +2790,11 @@ class YAMLSignalStrategy(Strategy):
         lets the cancel win the race against the fill. The filling leg finalizes on
         its own and closes the position; its id is cleared below regardless."""
         _exclude = str(exclude_cid) if exclude_cid is not None else None
-        for cid in (
-            getattr(self, "_bracket_sl_id", None),
-            getattr(self, "_bracket_tp1_id", None),
-            getattr(self, "_bracket_tp2_id", None),
-        ):
+        # Live T6: an id whose cancel FAILED is kept so a later pass retries it
+        # (forgetting it left a resting order the strategy no longer tracked).
+        _failed: set = set()
+        for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+            cid = getattr(self, _attr, None)
             if cid is None:
                 continue
             if _exclude is not None and str(cid) == _exclude:
@@ -2659,9 +2841,57 @@ class YAMLSignalStrategy(Strategy):
                     # now so the routine-cancel set cannot leak on a cancel failure.
                     self._native_routine_cancel_ids.discard(str(cid))
                     logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
-        self._bracket_sl_id = None
-        self._bracket_tp1_id = None
-        self._bracket_tp2_id = None
+                    _failed.add(_attr)
+        _live = self._live_native_brackets_active()
+        for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+            if not _live:
+                setattr(self, _attr, None)  # backtest: unchanged (always cleared)
+                continue
+            _cid = getattr(self, _attr, None)
+            if _attr in _failed:
+                continue
+            if _cid is None:
+                continue
+            try:
+                _o = self.cache.order(ClientOrderId(str(_cid)))
+            except Exception:
+                continue  # unknown state: keep the id (fail closed)
+            if _o is not None and _o.is_closed:
+                setattr(self, _attr, None)  # live: clear only once observed terminal
+
+    def has_open_protective_orders(self) -> bool:
+        """Live T6: True while any reduce-only order for the instrument is open."""
+        try:
+            return any(o.is_reduce_only for o in self.cache.orders_open(instrument_id=self._instrument_id))
+        except Exception:
+            return True  # unknown: never confirm a flatten on it
+
+    def _live_sweep_orphan_protective_orders(self) -> None:
+        """Live T6: when flat with nothing in flight, cancel leftover reduce-only orders.
+
+        Covers cancels that failed or were rejected by the venue: the cache (fed by
+        venue events) is the source of truth, not the strategy's bracket ids.
+        """
+        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)):
+            return
+        if (self._current_position is not None or self._pending_native_exit is not None
+                or self._pending_native_entry is not None):
+            return
+        try:
+            orphans = [o for o in self.cache.orders_open(instrument_id=self._instrument_id) if o.is_reduce_only]
+        except Exception as exc:
+            logger.warning("[native][bracket] orphan sweep could not read open orders: %s", exc)
+            return
+        for order in orphans:
+            if not hasattr(self, "_native_routine_cancel_ids"):
+                self._native_routine_cancel_ids = set()
+            self._native_routine_cancel_ids.add(str(order.client_order_id))
+            try:
+                self.cancel_order(order)
+                logger.warning("[native][bracket] cancelling orphan protective order %s", order.client_order_id)
+            except Exception as exc:
+                self._native_routine_cancel_ids.discard(str(order.client_order_id))
+                logger.warning("[native][bracket] orphan cancel %s failed: %s", order.client_order_id, exc)
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""
@@ -3119,6 +3349,7 @@ class YAMLSignalStrategy(Strategy):
                     _bracket_reason = (
                         "trailing_stop"
                         if getattr(self, "_bracket_sl_trailing_raised", False)
+                        and not getattr(self, "_bracket_sl_venue_stale", False)
                         else "stop_loss"
                     )
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp1_id", None)):
@@ -4131,6 +4362,21 @@ class YAMLSignalStrategy(Strategy):
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
         self._handle_exit_rejection("denied", reason, client_order_id=client_order_id)
+
+    def on_order_modify_rejected(self, event: Any) -> None:
+        """Live T9: the venue refused to move the native SL (Binance rejects
+        STOP_MARKET modifies). Its trigger stays at the last accepted level, so a
+        later venue fill is a plain stop_loss; the trailed level is enforced by
+        the bar-close backstop (``_live_bracket_sl_backstop``).
+        """
+        cid = getattr(event, "client_order_id", None)
+        if cid is None or str(cid) != str(getattr(self, "_bracket_sl_id", None)):
+            return
+        self._bracket_sl_venue_stale = True
+        logger.warning(
+            "[native] venue refused to modify SL %s (%s); trailed/resized level is enforced at bar close.",
+            cid, getattr(event, "reason", ""),
+        )
 
     def on_order_canceled(self, event: Any) -> None:
         """Maneja OrderCanceled de Nautilus para órdenes en vuelo (entrada o salida).

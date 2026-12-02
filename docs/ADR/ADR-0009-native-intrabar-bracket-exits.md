@@ -71,7 +71,8 @@ and treats the fee divergence as an intentional warning, not a failure.
 This decision applies **only to BACKTEST**. The **LIVE path (paper/testnet/real) stays pinned to
 the legacy bar-close heuristic** (`native_bracket_exits=False`) regardless of
 `BacktestConfig.native_bracket_exits`. `YAMLSignalStrategy` pins `_native_bracket_exits=False` when
-`config.live_mode=True`, without exception, until the owner explicitly validates in paper that the
+`config.live_mode=True` unless the paper/testnet opt-in `--native-brackets` is passed (see
+"Live opt-in" below; mainnet refuses it), until the owner explicitly validates in paper that the
 native bracket fills replicate real paper fills within tolerance. This is "Default B": ship the
 native brackets in backtest where they are deterministic and reviewable, keep live on the known
 legacy behavior until validated against real fills.
@@ -79,6 +80,19 @@ legacy behavior until validated against real fills.
 Zero impact on Cribado (screening) — cache screening only answers "does it signal?", never PnL.
 
 ---
+
+### Live opt-in for paper/testnet (`--native-brackets`, default OFF)
+
+`scripts/run_live_nautilus.py --native-brackets` enables these native bracket
+exits in a live **paper** or **`--testnet-exec`** session, so live manages SL/TP
+the same way the backtest does. The flag is off by default, so live keeps the
+bar-close heuristic unless it is passed. With `--real`/`--mainnet-exec` the
+runner exits with code 2 before building the node; mainnet keeps the bar-close
+exits and its gate chain. Bracket orders are not persisted, so at `on_start`
+(after Nautilus reconciles venue state) any open order or position latches the
+session fail-closed: no entries, exits still allowed. Promotion to the live
+default requires testnet sessions compared trade by trade with
+`scripts/compare_fills_vs_backtest.py` against a Replay of the same capture.
 
 ## Consequences
 

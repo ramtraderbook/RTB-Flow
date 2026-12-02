@@ -137,3 +137,8 @@ class LiveConfig:
     heartbeat_every: int = 60          # seconds; 0 = disabled
     log_level: str = "INFO"
     verbose: bool = False
+    # Paper/testnet opt-in (live-native-brackets S3): manage SL/TP as native
+    # reduce-only exchange orders like the backtest default (ADR-0009). Default
+    # OFF keeps the bar-close exit heuristic; the mainnet lane refuses it. Last
+    # field on purpose: positional LiveConfig(...) callers keep their meaning.
+    native_bracket_exits: bool = False

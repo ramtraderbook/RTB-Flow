@@ -1472,6 +1472,39 @@ API cache-mode smoke tests live in `backend_nautilus/tests/test_api_backtest.py`
 
 ---
 
+## Live native bracket exits (paper/testnet opt-in)
+
+```bash
+python scripts/run_live_nautilus.py --strategy <name> --native-brackets            # paper
+python scripts/run_live_nautilus.py --strategy <name> --testnet-exec --session-id <id> --native-brackets
+```
+
+`--native-brackets` (default OFF) makes live submit SL/TP as native reduce-only
+exchange orders: SL as `STOP_MARKET` on the last price (Binance
+`workingType=CONTRACT_PRICE`), TP1/TP2 as LIMIT. This is the same model as the
+backtest default (ADR-0009). Without the flag, live keeps the bar-close exit
+heuristic. The runner refuses the flag with `--real`/`--mainnet-exec` (exit 2).
+If the reconciled venue state has an open order or position when the strategy
+starts, the session latches fail-closed: entries are blocked (CRITICAL log),
+exits still work. Flatten, cancel all orders and restart.
+
+Safety rules in force with the flag (testnet/paper):
+- Testnet refuses the flag when `TESTNET_USE_REDUCE_ONLY=false` (exit 2).
+- Before the node is built, testnet reads open orders, open conditional (algo)
+  orders and positions directly from Binance; any read error, open order or
+  non-zero position refuses the start (exit 2).
+- Binance rejects any modify of a STOP_MARKET, so live never sends one: a
+  trailing raise or post-TP1 resize keeps the venue stop at its last accepted
+  trigger (a fill there is booked `stop_loss`), and the moved level is enforced
+  at bar close (as legacy live does). The bar-close SL check also covers a
+  rejected/cancelled venue stop and a stuck partial TP fill.
+- A bracket order id is kept until the venue confirms the order closed; when
+  flat, leftover reduce-only orders are cancelled at bar close, and no new entry
+  is sent while any protective order is still open. A flatten is confirmed only
+  with no protective order open. Stopping during a partial TP fill cancels and
+  closes the rest. Validate with
+`scripts/compare_fills_vs_backtest.py` against a Replay of the captured session.
+
 ## Testnet Execution (WU 4.5 / SDD-4)
 
 Route the YAML signal strategy to Binance USD-M Futures TESTNET for real order fills.

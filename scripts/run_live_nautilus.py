@@ -592,8 +592,8 @@ NOTE: Must be run with .venv-nautilus Python:
             "Maker fee percentage for the paper instrument. Default: 0.02 "
             "(Binance futures maker). Distinct from --fees-pct (taker) so a "
             "native LIMIT bracket exit in paper matches backtest fee fidelity "
-            "(ADR-0009). Entries are always taker; latent today since paper "
-            "pins native_bracket_exits=False (all exits MARKET/taker)."
+            "(ADR-0009). Entries are always taker; LIMIT exits use it only with "
+            "--native-brackets (otherwise all exits are MARKET/taker)."
         ),
     )
     parser.add_argument(
@@ -609,6 +609,15 @@ NOTE: Must be run with .venv-nautilus Python:
             "Gate defaults to enabled=False + dry_run=True (scaffold mode). "
             "Set TESTNET_EXEC_ENABLED=true + TESTNET_EXEC_DRY_RUN=false to "
             "allow actual order submission."
+        ),
+    )
+    parser.add_argument(
+        "--native-brackets", action="store_true", dest="native_brackets",
+        help=(
+            "Paper/testnet only (default OFF): manage SL/TP as native reduce-only "
+            "exchange orders (STOP_MARKET on last price + LIMIT take-profits), the "
+            "same model as the backtest default (ADR-0009), instead of the bar-close "
+            "market-exit heuristic. Refused with --real/--mainnet-exec."
         ),
     )
     parser.add_argument(
@@ -4123,6 +4132,11 @@ class _FlattenFileWatcherThread(threading.Thread):
         if not self._pending_confirmation:
             return
         is_flat = getattr(self._strategy, "_current_position", None) is None
+        # Live T6: a flatten is confirmed only when no protective (reduce-only)
+        # order remains open; the strategy's bar-close sweep cancels leftovers.
+        _has_open = getattr(self._strategy, "has_open_protective_orders", None)
+        if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
+            is_flat = not _has_open()
         if is_flat:
             self.last_result = "ok"
             self.last_error = None
@@ -4489,6 +4503,11 @@ class _StalePositionWatchdogThread(threading.Thread):
         if not self._pending_confirmation:
             return
         is_flat = getattr(self._strategy, "_current_position", None) is None
+        # Live T6: a flatten is confirmed only when no protective (reduce-only)
+        # order remains open; the strategy's bar-close sweep cancels leftovers.
+        _has_open = getattr(self._strategy, "has_open_protective_orders", None)
+        if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
+            is_flat = not _has_open()
         if is_flat:
             self.last_result = "ok"
             self.last_error = None
@@ -4748,6 +4767,50 @@ def _should_delete_stale_stop_file(stop_file_path: str, cutoff: float) -> Option
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
+def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="BTCUSDT", api_factory=None):
+    """Fail-closed venue truth for --native-brackets before arming (T5).
+
+    Nautilus reconciliation cannot prove a flat start: the Binance adapter turns
+    report errors (e.g. HTTP 503 on the algo-order query) into empty lists, which
+    the engine accepts. So read open orders, open algo (conditional) orders and
+    position risk directly from the venue. Returns None only when all three reads
+    succeed, are well-formed and show no open order and no non-zero position for
+    ``symbol``; otherwise returns the refusal reason.
+    """
+    import asyncio
+
+    def _build_api():
+        from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+        from nautilus_trader.adapters.binance.common.urls import get_http_base_url
+        from nautilus_trader.adapters.binance.futures.http.account import BinanceFuturesAccountHttpAPI
+        from nautilus_trader.adapters.binance.http.client import BinanceHttpClient
+        from nautilus_trader.common.component import LiveClock
+
+        clock = LiveClock()
+        base_url = get_http_base_url(BinanceAccountType.USDT_FUTURES, environment, False)
+        client = BinanceHttpClient(clock=clock, api_key=api_key, api_secret=api_secret, base_url=base_url)
+        return BinanceFuturesAccountHttpAPI(client, clock)
+
+    async def _read():
+        api = (api_factory or _build_api)()
+        orders = await api.query_open_orders(symbol=symbol)
+        algos = await api.query_open_algo_orders(symbol=symbol)
+        risks = await api.query_futures_position_risk(symbol=symbol)
+        if not all(isinstance(x, list) for x in (orders, algos, risks)):
+            raise TypeError("unexpected response shape")
+        positions = [r for r in risks if r.symbol == symbol and float(r.positionAmt) != 0.0]
+        return orders, algos, positions
+
+    try:
+        orders, algos, positions = asyncio.run(_read())
+    except Exception as exc:  # any read/parse failure: venue truth unknown
+        return f"venue state could not be read ({type(exc).__name__}: {exc})"
+    if orders or algos or positions:
+        return (f"venue has {len(orders)} open order(s), {len(algos)} open algo order(s) "
+                f"and {len(positions)} open position(s) for {symbol}")
+    return None
+
+
 def main() -> None:
     # ── Process-start timestamp — captured as early as possible ──────────────
     # Used for stale stop-file cleanup when no parent-provided cutoff is available
@@ -4776,6 +4839,32 @@ def main() -> None:
     # If user passes --execution-mode compat_fixed_slippage for ANY live lane: hard error + sys.exit(1).
     # Every invocation of this script is a live lane (paper by default, --testnet-exec, or
     # --real/--mainnet-exec) — the guard applies unconditionally, not just to the paper lane.
+    # ── --native-brackets is paper/testnet only (live-native-brackets S3) ────
+    # Refused before any node, network or order work: the mainnet lane keeps the
+    # legacy bar-close exits and its 5-gate chain until paper/testnet validation.
+    if getattr(args, "native_brackets", False) and getattr(args, "mainnet_exec", False):
+        print(
+            "ERROR: --native-brackets is only allowed for paper or --testnet-exec.\n"
+            "The mainnet lane (--real/--mainnet-exec) keeps bar-close exits until native "
+            "brackets are validated on testnet. Remove --native-brackets.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    # Native brackets rely on reduce-only so a leftover SL/TP leg can only shrink
+    # exposure, never open a reverse position (JD-A-001). Testnet can disable
+    # reduce-only via TESTNET_USE_REDUCE_ONLY=false; refuse that combination.
+    if (
+        getattr(args, "native_brackets", False)
+        and getattr(args, "testnet_exec", False)
+        and os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() == "false"
+    ):
+        print(
+            "ERROR: --native-brackets requires reduce-only protective orders, but "
+            "TESTNET_USE_REDUCE_ONLY=false disables them. Unset it or remove --native-brackets.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     exec_mode = getattr(args, "execution_mode", "nautilus_trade_fill")
     if exec_mode != "nautilus_trade_fill":
         print(
@@ -5107,6 +5196,7 @@ def main() -> None:
         # silently overcharge vs backtest's distinct maker fee.
         paper_maker_fee_rate=args.maker_fees_pct / 100.0,
         paper_slippage_bps=0.0,  # native paper: adverse slippage=0; fills at market via Sandbox (per LiveConfig doc)
+        native_bracket_exits=bool(getattr(args, "native_brackets", False)),
     )
     if getattr(args, "testnet_exec", False):
         from backend_nautilus.live.execution_gate import ExecutionGate, assert_testnet_safe
@@ -5127,6 +5217,20 @@ def main() -> None:
             sys.exit(1)
 
         live_config.testnet_exec = True
+        if live_config.native_bracket_exits:
+            from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment as _BEnv
+
+            _venue_problem = _native_bracket_venue_precheck(
+                testnet_exec_api_key, testnet_exec_api_secret, _BEnv.TESTNET,
+            )
+            if _venue_problem is not None:
+                print(
+                    f"ERROR: --native-brackets refused: {_venue_problem}. Native bracket orders are not "
+                    "persisted across restarts; flatten and cancel all orders (including conditional "
+                    "orders), then restart.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         live_config.exec_enabled = os.getenv("TESTNET_EXEC_ENABLED", "false").lower() == "true"
         live_config.exec_dry_run = os.getenv("TESTNET_EXEC_DRY_RUN", "true").lower() != "false"
         # G14 (defensive/consistency fix, fix/live-order-lifecycle-r1): use the
@@ -5578,6 +5682,14 @@ def main() -> None:
             exec_gate.max_position_usdt,
             exec_gate.max_daily_loss_usdt,
             exec_gate.max_leverage,
+        )
+
+    # ── Opt-in native brackets (paper/testnet only; mainnet refused in main) ──
+    if live_config.native_bracket_exits:
+        strategy_inst.enable_live_native_bracket_exits()
+        log.warning(
+            "Native bracket exits ENABLED (paper/testnet opt-in): SL/TP are native "
+            "reduce-only exchange orders, as in the backtest default (ADR-0009)."
         )
 
     # ── Register actors and strategy with the trader ───────────────────────────
