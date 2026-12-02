@@ -1,5 +1,22 @@
 # Rust Volume Profile y velocidad del cacheo — resultados
 
+## Program closure (2026-12-02)
+
+Final comparison: master `2c8f1f17` versus pre-Rust `7e5a984f`, manifest-verified pilot inputs, diagnostic Footprint+Sweep strategy, two alternating pairs per day.
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| Replay 2026-08-01 | 112.80 s | 62.98 s | −44.2% |
+| Replay 2026-08-04 | 215.48 s | 127.15 s | −41.0% |
+| Full-plan Cribado cache build 2026-08-01 | 159.98 s | 110.87 s | −30.7% |
+
+Replay metrics, trades, equity and execution evidence were identical. Each cache lane was deterministic; only `oi_percentile_24h` differed in 11/288 snapshots, due to the approved #304 OI-percentile fix.
+
+**Closed migration decisions.** Native Rust ports of Volume Profile (#304), BarStats (#306; Replay −15/−19%) and Footprint + Sweep (#307; Replay −21/−23%) merged with outputs identical to Python. Further candidates were measured and closed: VP publication glue saved −3/−4%; batched registry writes were within noise; Parquet-to-tick conversion was <1% of a day; PriceLevels, Aggressive, VWAP multiperiod, OHLCV and Imbalance each had a 1–3% ceiling. The remainder is NautilusTrader's own Rust event dispatch. Hybrid cache/native mode and larger cache chunks were rejected for fidelity: chunk geometry is part of cache identity; retain 30/60. Parallel Cribado, WFO `--workers` (459→282 s, −39%) and parallel Replays also merged.
+
+**Projection, not a range measurement.** A 300-day fresh Replay historically around 40 h is estimated at 22–24 h for strategies using Rust-ported actors. Strategies using none of VP, BarStats, Footprint or Sweep gain little: Replay plans only required actors. A real-day profile on `d9d5beb9` attributed 16.3% to Footprint, 12.3% to Sweep, 11.9% to VP glue and 4.6% to native BarStats; these shares are workload-specific.
+
+
 Programa aprobado por el owner (2026-11-30): prototipo Rust del Volume Profile con oráculo de paridad, y medición del build del caché Cribado. Todo corrió aislado en la rama `exp/rust-vp-actor` (base `7e5a984f`): ni el caché instalado (300/300 días, `ccbd18b643bcba36`), ni Lab, ni ningún archivo hasheado fueron modificados. Nada de esto es evidencia de promoción de estrategias.
 
 ## Línea Rust

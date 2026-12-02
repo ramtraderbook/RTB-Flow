@@ -11,6 +11,16 @@
 
 ## 1. Respuesta corta
 
+### Speed and live parity — 2026-12-02
+
+The Rust ports and final pilot results are summarized in [program closure](research/RUST_VP_AND_CACHE_SPEED_2026_12.md). Master after #313 has cache `code_hash=2eea193efb6342c2`, with no days built at that hash. Lab remains on `7e5a984f` with its own valid `ccbd18b643bcba36` cache. One owner-ordered rebuild is pending, using 30/60 geometry and eight workers; ~9–11 h is an estimate derived from the earlier 13–16 h estimate and measured −31%, not a measured rebuild.
+
+- #308 adds opt-in `--native-brackets` for paper/testnet: native exchange SL/TP like backtest, default OFF; mainnet refuses it. #311 requires Campaign Replay and WFO to pass both native and `--legacy-bar-exits`; the dual pair adds no search-cost trials. Pre-existing Cribado/Replay double counting remains tracked.
+- #309 adds testnet market data support (TRADING_HALT shim and BTCUSDT precheck, exit 2), real USDT equity, cache-based venue position reads and snapshot signature retry. #312 loads the traded instrument in execution clients so fills carry real commission and trade_id, and records every partial fill. #313 retains live Footprint trades arriving before their bar; backtest remains byte-identical to master. #310 makes approval rejection free of SQLite side effects.
+- First real native-bracket testnet trade, session `diag-forced110-902a3ea7-05`: entry 0.0018 BTC at 59,703; native STOP_MARKET SL filled at 59,669.9 in two partials, TPs expired, price loss −0.06 USDT.
+- Bit-exact backtest/live equality is not achievable given latency and real tick order; the goal is the same exit model with a measured, bounded residual. Still pending: one authorized 0.002 BTC testnet session (valid on both testnet's 0.0001 and backtest's 0.001 step) and trade-by-trade Replay comparison of its captured tape. A fill update lacking commission fields still records zero (ledger change deferred); FlowEma DeltaSnapshot subscription is routed to the venue client in live; backtest discards a trade after an empty period (pre-existing, ~0 on mainnet).
+
+
 ### L2 experimental: respuesta operativa
 
 `nautilus_l2_fill` está implementado **solo para backtest-only sensitivity-only** mediante el replay explícito y autoridad-bound de L2. Siempre resulta `EXPERIMENTAL`, es **non-promotable** y su autoridad exige `self_approved=false`; no habilita paper, testnet, live ni mainnet. El **bucketed depth actor tier** y el carril L2 son independientes: queda pendiente la **calibrated book/queue/fill fidelity** y **neither grants promotion**. La captura de mercado prueba que se usaron inputs capturados, **does NOT imply queue/FIFO fidelity**, paper/live parity, edge, PnL certification, or mainnet readiness. El modelo conserva dos motores: **Motor Legacy** (`backend/`) y **Motor Nautilus** (`backend_nautilus/`, canónico); L2 no cambia sus carriles existentes.

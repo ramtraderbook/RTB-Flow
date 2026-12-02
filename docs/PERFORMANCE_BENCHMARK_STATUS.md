@@ -1,5 +1,10 @@
 # Rendimiento de Cribado: 100 estrategias × 30 días medido
 
+## Program closure — 2026-12-02
+
+Native Rust Volume Profile, BarStats, Footprint and Sweep and parallel Cribado, WFO and Replays have merged. The final manifest-verified pilot measured Replay −44.2% and −41.0% on two days with identical metrics, trades, equity and execution evidence; full-plan cache build was −30.7%, with only the approved OI-percentile fix differing. These are pilot measurements, not a range-wide SLA. See [measurements, closed candidates and projection](research/RUST_VP_AND_CACHE_SPEED_2026_12.md). The earlier benchmarks below are historical.
+
+
 **Mediana serial: 283,67 s (4 min 44 s)** para BTCUSDT, del 2026-08-03 al 2026-09-01
 inclusive. La medición cerró el bloqueo de cobertura del ítem 6. No fija un SLA:
 los 90 s mencionados antes eran una estimación, no un resultado previo.
