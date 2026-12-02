@@ -143,3 +143,28 @@ def test_entry_guard_runs_before_any_order_submission():
     guard = src.index("self._native_entry_blocked_at_start(sig)")
     assert guard < src.index('gate = getattr(self._config, "execution_gate", None)')
     assert "self.submit_order(" not in src[:guard] and "self.order_factory." not in src[:guard]
+
+
+# ── T4: reduce-only is mandatory for native brackets on testnet ──────────────
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "False"])
+def test_testnet_refuses_native_brackets_without_reduce_only(monkeypatch, capsys, value):
+    rl = _run_live_module()
+    monkeypatch.setattr(sys, "argv", ["run_live_nautilus.py", "--strategy", "x", "--testnet-exec",
+                                      "--session-id", "s1", "--native-brackets"])
+    monkeypatch.setattr(rl, "_load_dotenv", lambda *a, **k: None)
+    monkeypatch.setenv("TESTNET_USE_REDUCE_ONLY", value)
+    with pytest.raises(SystemExit) as exc:
+        rl.main()
+    assert exc.value.code == 2
+    assert "--native-brackets requires reduce-only protective orders" in capsys.readouterr().err
+
+
+def test_reduce_only_guard_runs_with_the_mainnet_guard_before_node_work():
+    import inspect
+
+    rl = _run_live_module()
+    src = inspect.getsource(rl.main)
+    guard = src.index("--native-brackets requires reduce-only protective orders")
+    assert guard < src.index("--testnet-exec implies --testnet")

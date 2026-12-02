@@ -4810,6 +4810,20 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+    # Native brackets rely on reduce-only so a leftover SL/TP leg can only shrink
+    # exposure, never open a reverse position (JD-A-001). Testnet can disable
+    # reduce-only via TESTNET_USE_REDUCE_ONLY=false; refuse that combination.
+    if (
+        getattr(args, "native_brackets", False)
+        and getattr(args, "testnet_exec", False)
+        and os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() == "false"
+    ):
+        print(
+            "ERROR: --native-brackets requires reduce-only protective orders, but "
+            "TESTNET_USE_REDUCE_ONLY=false disables them. Unset it or remove --native-brackets.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     # --testnet-exec implies --testnet (ADR-3)
     if getattr(args, "testnet_exec", False):
