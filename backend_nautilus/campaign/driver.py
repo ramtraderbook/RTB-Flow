@@ -214,7 +214,7 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
 from backend_nautilus.campaign.stage_runs import (StageRunStore, dual_replay_evidence_ref, verified_dual_replay,
     dual_wfo_evidence_ref, verified_dual_wfo, wfo_exit_model_matches)
-from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore
+from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore, execution_config_from_metrics
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
@@ -889,44 +889,7 @@ class CampaignDriver:
                     if funnel is not None and gate_id == 'cribado':
                         gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                             'total_trades': payload.get('total_trades')})
-                    # Exclude run metadata and results, not execution settings. Unknown
-                    # fields are retained conservatively rather than silently merged.
-                    excluded = {'execution_mode', 'exit_model', 'strategy', 'strategy_yaml_sha256',
-                                'date_from', 'date_to', 'result_class', 'total_trades',
-                                'entry_signal_count', 'entry_signal_observations',
-                                'cache_source', 'cache_stats', 'gate_status', 'gate_metadata',
-                                'initial_capital', 'final_capital', 'total_pnl', 'total_pnl_pct',
-                                'winners', 'losers', 'win_rate', 'gross_profit', 'gross_loss',
-                                'profit_factor', 'avg_win', 'avg_loss', 'avg_trade', 'expectancy',
-                                'avg_rr', 'max_consecutive_wins', 'max_consecutive_losses',
-                                'max_drawdown_pct', 'max_drawdown_abs', 'max_drawdown_abs_peak',
-                                'liquidated', 'equity_floor_masked', 'avg_duration_seconds',
-                                'avg_winner_duration_seconds', 'avg_loser_duration_seconds',
-                                'median_duration_seconds', 'median_winner_duration_seconds',
-                                'median_loser_duration_seconds', 'sharpe_ratio', 'sortino_ratio',
-                                'sqn', 'sharpe_ratio_compound', 'sortino_ratio_compound',
-                                'sqn_compound', 'calmar_ratio', 'total_fees', 'max_stagnation_days',
-                                'by_convergence_score', 'by_exit_reason', 'by_market_mode',
-                                'macro_trade_entry_decision_counts', 'liquidation_halts',
-                                'macro_evaluation_decision_counts', 'last_macro_evaluation_decision',
-                                'funding_table_retrieved_at', 'funding_windows_charged',
-                                'funding_windows_missing', 'funding_windows_skipped_inflight',
-                                'funding_windows_skipped_no_qty', 'funding_ambiguous_charged',
-                                'funding_total', 'funding_recon_delta', 'funding_reconciled',
-                                'funding_table_error', 'funding_coverage', 'liq_guard_skips_funding_depleted',
-                                'native_fill_model', 'native_fee_model', 'native_avg_entry_fill_delta',
-                                'native_avg_exit_fill_delta', 'execution_quality', 'native_total_trades_exported',
-                                'native_closed_trades_for_metrics', 'native_open_trades', 'max_drawdown_pct_mtm',
-                                'max_drawdown_abs_mtm', 'same_bar_sl_tp', 'same_bar_reentries',
-                                'breach_but_escaped', 'liquidation_flatten_failed', 'liq_table_error',
-                                'native_fills_count', 'commission_events_total', 'zero_latency_baseline',
-                                'execution_haircut', 'total_pnl_haircut',
-                                'total_pnl_pct_haircut', 'profit_factor_haircut', 'win_rate_haircut',
-                                'sharpe_ratio_haircut', 'sortino_ratio_haircut', 'parity_report',
-                                'reconciliation', 'actor_plan', 'indicator_coverage', 'validation_status',
-                                'is_promotable', 'days_requested', 'days_covered', 'days_missing'}
-                    config = {key: value for key, value in payload.items()
-                              if key not in excluded}
+                    config = execution_config_from_metrics(payload)
                     fields = ('capital', 'leverage', 'slippage_pct', 'fees_pct')
                     data = {'identity_version': SEARCH_IDENTITY_VERSION,
                             'yaml_sha256': candidate_row['yaml_sha256'],

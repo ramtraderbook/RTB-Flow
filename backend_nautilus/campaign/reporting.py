@@ -1215,7 +1215,8 @@ def build_candidate_status_report(
                 params = json.loads(candidate_row['params_json'])
                 window = tuple(store.get_in_sample_window(campaign_id))
                 verdict, summary, reason = verify_optimization_artifact(row['artifact_path'], version['yaml_bytes'], params['optimization'], _load_strategy, window, details['replay_identity'], artifact_bytes=raw_artifact)
-                dispatches = _dispatches(artifact, window)
+                legacy_dispatches = not any(d.get('identity_version') == 2 for d in details['dispatches'])
+                dispatches = _dispatches(artifact, window, legacy=legacy_dispatches)
                 if (reason is not None or verdict.value != stored_verdict or details['verdict'] != stored_verdict
                         or details['summary'] != summary or details['dispatches'] != dispatches
                         or details['plan_sha256'] != artifact['plan_sha256']
