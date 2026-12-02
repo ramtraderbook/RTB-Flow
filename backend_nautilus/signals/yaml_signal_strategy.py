@@ -2618,6 +2618,11 @@ class YAMLSignalStrategy(Strategy):
         # ExitManager step-1. Covers BOTH branches below (in-place modify AND the
         # same-bar breach exit, which already labels trailing_stop directly).
         self._bracket_sl_trailing_raised = True
+        if self._live_native_brackets_active():
+            # Live T9: the venue stop is never moved, so a venue fill still happens
+            # at the ORIGINAL trigger and must book `stop_loss` (also on the
+            # same-bar breach branch, where no modify is attempted).
+            self._bracket_sl_venue_stale = True
         # NOTE: the trailing level is computed off the bar's EXTREME, so it can
         # land between seg_close and the extreme — meaning the price already came back
         # THROUGH the new SL within this bar. The non-bracket poll catches that at its
@@ -2845,12 +2850,14 @@ class YAMLSignalStrategy(Strategy):
             _cid = getattr(self, _attr, None)
             if _attr in _failed:
                 continue
+            if _cid is None:
+                continue
             try:
-                _o = self.cache.order(ClientOrderId(str(_cid))) if _cid is not None else None
+                _o = self.cache.order(ClientOrderId(str(_cid)))
             except Exception:
-                _o = None
-            if _o is None or _o.is_closed:
-                setattr(self, _attr, None)  # live: clear only once terminal
+                continue  # unknown state: keep the id (fail closed)
+            if _o is not None and _o.is_closed:
+                setattr(self, _attr, None)  # live: clear only once observed terminal
 
     def has_open_protective_orders(self) -> bool:
         """Live T6: True while any reduce-only order for the instrument is open."""

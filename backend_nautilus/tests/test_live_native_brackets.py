@@ -498,3 +498,15 @@ def test_live_keeps_ids_until_terminal_and_backtest_clears_as_before():
     bt._config = SimpleNamespace(live_mode=False)
     yss.YAMLSignalStrategy._cancel_bracket_orders(bt)
     assert (bt._bracket_sl_id, bt._bracket_tp1_id) == (None, None)
+
+
+@pytest.mark.parametrize("cache_order", ["missing", "raises"])
+def test_live_keeps_ids_when_the_cancel_state_is_unknown(cache_order):
+    stub, _ = _cancel_stub([_Order("SL"), _Order("TP1")])
+    if cache_order == "missing":
+        stub.cache._orders.pop("SL")  # cancel_order skips it; id state unknown
+    else:
+        real = stub.cache.order
+        stub.cache.order = lambda cid: (_ for _ in ()).throw(RuntimeError("cache")) if str(cid) == "SL" else real(cid)
+    yss.YAMLSignalStrategy._cancel_bracket_orders(stub)
+    assert stub._bracket_sl_id == "SL"
