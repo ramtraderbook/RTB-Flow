@@ -5234,7 +5234,7 @@ def main() -> None:
     try:
         from nautilus_trader.adapters.binance.config import BinanceInstrumentProviderConfig
         instrument_provider_config = BinanceInstrumentProviderConfig(
-            load_ids=frozenset({"BTCUSDT-PERP.BINANCE"}),
+            load_ids=frozenset({str(INSTRUMENT_ID)}),
         )
     except ImportError:
         instrument_provider_config = None
@@ -5480,6 +5480,7 @@ def main() -> None:
             api_secret=testnet_exec_api_secret,
             futures_leverages={"BTCUSDT": args.leverage},
             use_reduce_only=live_config.use_reduce_only,
+            instrument_provider=instrument_provider_config,
         )
 
         risk_engine_cfg = LiveRiskEngineConfig(
@@ -5614,6 +5615,7 @@ def main() -> None:
             api_secret=mainnet_exec_api_secret,
             futures_leverages={"BTCUSDT": args.leverage},
             use_reduce_only=live_config.mainnet_use_reduce_only,
+            instrument_provider=instrument_provider_config,
         )
 
         # LiveRiskEngineConfig configured INDEPENDENTLY from the testnet instance
