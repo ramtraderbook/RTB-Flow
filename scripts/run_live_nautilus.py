@@ -4132,6 +4132,11 @@ class _FlattenFileWatcherThread(threading.Thread):
         if not self._pending_confirmation:
             return
         is_flat = getattr(self._strategy, "_current_position", None) is None
+        # Live T6: a flatten is confirmed only when no protective (reduce-only)
+        # order remains open; the strategy's bar-close sweep cancels leftovers.
+        _has_open = getattr(self._strategy, "has_open_protective_orders", None)
+        if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
+            is_flat = not _has_open()
         if is_flat:
             self.last_result = "ok"
             self.last_error = None
@@ -4498,6 +4503,11 @@ class _StalePositionWatchdogThread(threading.Thread):
         if not self._pending_confirmation:
             return
         is_flat = getattr(self._strategy, "_current_position", None) is None
+        # Live T6: a flatten is confirmed only when no protective (reduce-only)
+        # order remains open; the strategy's bar-close sweep cancels leftovers.
+        _has_open = getattr(self._strategy, "has_open_protective_orders", None)
+        if is_flat and callable(_has_open) and getattr(self._strategy, "_native_bracket_exits", False):
+            is_flat = not _has_open()
         if is_flat:
             self.last_result = "ok"
             self.last_error = None

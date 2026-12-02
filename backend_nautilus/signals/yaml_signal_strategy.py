@@ -1327,6 +1327,9 @@ class YAMLSignalStrategy(Strategy):
                 # bar.low/high/close are always set on a Nautilus Bar event (no
                 # None-guard needed, unlike the old registry-key read which could
                 # be unset before the first bar).
+                if _bracket_mode and self._current_position is None:
+                    # Live only (T6): flat with nothing in flight -> cancel leftovers.
+                    self._live_sweep_orphan_protective_orders()
                 if _bracket_mode:
                     # Live only (T8/T9): bar-close backstop for the stop level as it
                     # stood at bar start — covers a rejected/cancelled venue SL and a
@@ -2720,11 +2723,11 @@ class YAMLSignalStrategy(Strategy):
         lets the cancel win the race against the fill. The filling leg finalizes on
         its own and closes the position; its id is cleared below regardless."""
         _exclude = str(exclude_cid) if exclude_cid is not None else None
-        for cid in (
-            getattr(self, "_bracket_sl_id", None),
-            getattr(self, "_bracket_tp1_id", None),
-            getattr(self, "_bracket_tp2_id", None),
-        ):
+        # Live T6: an id whose cancel FAILED is kept so a later pass retries it
+        # (forgetting it left a resting order the strategy no longer tracked).
+        _failed: set = set()
+        for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+            cid = getattr(self, _attr, None)
             if cid is None:
                 continue
             if _exclude is not None and str(cid) == _exclude:
@@ -2771,9 +2774,44 @@ class YAMLSignalStrategy(Strategy):
                     # now so the routine-cancel set cannot leak on a cancel failure.
                     self._native_routine_cancel_ids.discard(str(cid))
                     logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
-        self._bracket_sl_id = None
-        self._bracket_tp1_id = None
-        self._bracket_tp2_id = None
+                    _failed.add(_attr)
+        for _attr in ("_bracket_sl_id", "_bracket_tp1_id", "_bracket_tp2_id"):
+            if _attr not in _failed:
+                setattr(self, _attr, None)
+
+    def has_open_protective_orders(self) -> bool:
+        """Live T6: True while any reduce-only order for the instrument is open."""
+        try:
+            return any(o.is_reduce_only for o in self.cache.orders_open(instrument_id=self._instrument_id))
+        except Exception:
+            return True  # unknown: never confirm a flatten on it
+
+    def _live_sweep_orphan_protective_orders(self) -> None:
+        """Live T6: when flat with nothing in flight, cancel leftover reduce-only orders.
+
+        Covers cancels that failed or were rejected by the venue: the cache (fed by
+        venue events) is the source of truth, not the strategy's bracket ids.
+        """
+        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)):
+            return
+        if (self._current_position is not None or self._pending_native_exit is not None
+                or self._pending_native_entry is not None):
+            return
+        try:
+            orphans = [o for o in self.cache.orders_open(instrument_id=self._instrument_id) if o.is_reduce_only]
+        except Exception as exc:
+            logger.warning("[native][bracket] orphan sweep could not read open orders: %s", exc)
+            return
+        for order in orphans:
+            if not hasattr(self, "_native_routine_cancel_ids"):
+                self._native_routine_cancel_ids = set()
+            self._native_routine_cancel_ids.add(str(order.client_order_id))
+            try:
+                self.cancel_order(order)
+                logger.warning("[native][bracket] cancelling orphan protective order %s", order.client_order_id)
+            except Exception as exc:
+                self._native_routine_cancel_ids.discard(str(order.client_order_id))
+                logger.warning("[native][bracket] orphan cancel %s failed: %s", order.client_order_id, exc)
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""

@@ -299,3 +299,71 @@ def test_precheck_is_wired_into_the_testnet_lane_before_the_node():
     src = inspect.getsource(_run_live_module().main)
     call = src.index("_native_bracket_venue_precheck(")
     assert src.index("live_config.testnet_exec = True") < call < src.index("TradingNode(")
+
+
+# ── T6: cancel lifecycle and honest flatten confirmation ────────────────────
+
+
+class _Order:
+    def __init__(self, cid, reduce_only=True, closed=False):
+        self.client_order_id, self.is_reduce_only, self.is_closed = cid, reduce_only, closed
+
+
+class _OrderCache:
+    def __init__(self, orders):
+        self._orders = {o.client_order_id: o for o in orders}
+
+    def order(self, cid):
+        return self._orders.get(str(cid))
+
+    def orders_open(self, instrument_id=None):
+        return [o for o in self._orders.values() if not o.is_closed]
+
+
+def _cancel_stub(orders, fail=()):
+    calls = []
+
+    def cancel_order(order):
+        calls.append(order.client_order_id)
+        if order.client_order_id in fail:
+            raise TimeoutError("cancel timed out")
+
+    return SimpleNamespace(
+        cache=_OrderCache(orders), cancel_order=cancel_order, _instrument_id="BTCUSDT-PERP.BINANCE",
+        _bracket_sl_id="SL", _bracket_tp1_id="TP1", _bracket_tp2_id=None,
+        _config=SimpleNamespace(live_mode=True), _native_bracket_exits=True,
+        _current_position=None, _pending_native_exit=None, _pending_native_entry=None,
+    ), calls
+
+
+def test_failed_cancel_keeps_the_id_for_a_retry():
+    stub, calls = _cancel_stub([_Order("SL"), _Order("TP1")], fail={"SL"})
+    yss.YAMLSignalStrategy._cancel_bracket_orders(stub)
+    assert calls == ["SL", "TP1"]
+    assert stub._bracket_sl_id == "SL" and stub._bracket_tp1_id is None
+
+
+def test_flat_live_session_sweeps_orphan_protective_orders():
+    stub, calls = _cancel_stub([_Order("SL"), _Order("ENTRY", reduce_only=False), _Order("OLD", closed=True)])
+    assert yss.YAMLSignalStrategy.has_open_protective_orders(stub) is True
+    yss.YAMLSignalStrategy._live_sweep_orphan_protective_orders(stub)
+    assert calls == ["SL"]
+
+
+@pytest.mark.parametrize("override", [
+    {"_current_position": "open"}, {"_pending_native_exit": {"x": 1}}, {"_pending_native_entry": {"x": 1}},
+    {"_native_bracket_exits": False},
+])
+def test_sweep_never_touches_orders_while_a_position_or_order_is_in_flight(override):
+    stub, calls = _cancel_stub([_Order("SL")])
+    for k, v in override.items():
+        setattr(stub, k, v)
+    yss.YAMLSignalStrategy._live_sweep_orphan_protective_orders(stub)
+    assert calls == []
+
+
+def test_flatten_confirmation_requires_no_open_protective_orders():
+    import inspect
+
+    src = inspect.getsource(_run_live_module()._FlattenFileWatcherThread._check_pending_confirmation)
+    assert "has_open_protective_orders" in src
