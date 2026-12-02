@@ -160,10 +160,9 @@ class LiveFillRecorder(Actor):
         self._order_tags: dict[str, Optional[list]] = {}
         self._order_tags_order: deque[str] = deque()
 
-        # Dedup by (client_order_id, venue_order_id, ts_event) -- bounded
-        # set + FIFO deque, same pattern as LiveTradeRecorder's trade_id dedup.
-        self._seen_fills: set[tuple[str, str, int]] = set()
-        self._seen_fills_deque: deque[tuple[str, str, int]] = deque()
+        # Dedup by venue trade identity, falling back to the legacy key.
+        self._seen_fills: set[tuple] = set()
+        self._seen_fills_deque: deque[tuple] = deque()
 
         # Wall-clock reference for periodic flush scheduling (I/O timing
         # only -- never enters the recorded data, same as LiveTradeRecorder).
@@ -319,13 +318,11 @@ class LiveFillRecorder(Actor):
     def _buffer_fill(self, event: OrderFilled) -> None:
         client_order_id = str(event.client_order_id)
         venue_order_id = str(event.venue_order_id) if event.venue_order_id is not None else ""
-        # Dedup key keeps the raw ns ts_event (higher precision than the ms
-        # value stored in the row) so two genuinely distinct partial fills
-        # that round to the same ms are never conflated.
         ts_event_ns = int(event.ts_event)
         ts_event_ms = ts_event_ns // 1_000_000
-
-        dedup_key = (client_order_id, venue_order_id, ts_event_ns)
+        trade_id = getattr(event, "trade_id", None)
+        dedup_key = ((client_order_id, str(trade_id)) if trade_id is not None and str(trade_id)
+                     else (client_order_id, venue_order_id, ts_event_ns))
         if dedup_key in self._seen_fills:
             return
         self._seen_fills.add(dedup_key)
