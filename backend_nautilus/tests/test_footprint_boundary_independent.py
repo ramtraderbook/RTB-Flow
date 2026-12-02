@@ -97,7 +97,7 @@ def live(calc, frames, count, missing=False, resume=False):
     if not missing:
         for dest in [a, r] + ([q] if q else []):
             dest.on_trade_tick(tick(e+22000))
-    assert a._calc._pending_count == (count if missing else 0)
+    assert a._calc._pending_count == 0
     assert not q or q._calc._pending_count == a._calc._pending_count and state(q) == state(a)
     for tf in fa._ALL_TFS:
         assert a._calc.get_live_indicators(tf) == r._calc.get_live_indicators(tf)
@@ -158,6 +158,36 @@ def test_backtest_gap_keeps_longer_periods_current():
     for calc in CALCS:
         check_sparse(calc)
 
+
+def test_sparse2_matches_master():
+    data = pd.DataFrame(dict(timestamp=[S+1, S+7*P+1], price=[95000., 95500.],
+                             quantity=[.25, .25], is_buyer_maker=[False, False]))
+    for calc in CALCS:
+        result, _, _ = ordered(calc, data)
+        assert result == '31bfa69b5f5fb449101d92f55af590b4ac22ee6c26cd416d26e5ef507eca0776'
+
+
+def dense_gap_data():
+    timestamps = [S + 1] + [S + 86_400_001 + 10*i for i in range(13_000)]
+    return pd.DataFrame(dict(timestamp=timestamps, price=[95000.] * len(timestamps),
+                             quantity=[.25] * len(timestamps), is_buyer_maker=[False] * len(timestamps)))
+
+
+def test_dense_gap_matches_master():
+    for calc in CALCS:
+        result, _, _ = ordered(calc, dense_gap_data())
+        assert result == 'c3afd01d04a7fa81efebd50c6772217bd052905d8c32265e36b9123c8841d2dc'
+
+
+def test_multiday_gap_matches_master():
+    base = Path('backend_nautilus/tests/fixtures/data/btcusdt/aggTrades')
+    data = pd.concat([pd.read_parquet(base / f'2026-03-{day}.parquet')
+                      for day in ('04', '10')], ignore_index=True)
+    assert len(data) == 100_000
+    for calc in CALCS:
+        result, _, _ = ordered(calc, data)
+        assert result == '73511d70b98b3ea51e7ad6231f0d29dbc42965566f6866b11d2065757bbeedd2'
+
 if __name__ == '__main__':
     mode = sys.argv[1]
     for calc in CALCS if len(sys.argv) == 2 else [CALCS[int(sys.argv[2])]]:
@@ -172,19 +202,15 @@ if __name__ == '__main__':
                 finally:
                     root.removeHandler(h)
                 lines = logs.getvalue().splitlines()
-                assert lines == [], lines  # Missing 15m copies remain pending until its bar.
+                expected = [f'Trade ts {S+3*P+1+1300*i} fuera del periodo activo [15m] ({S}-{S+3*P}) — descartado' for i in range(12)]
+                assert lines == (expected * 2 if len(opts) == 3 else []), lines
             a = Actor(calc)
             for i in range(50_000):
                 a.on_trade_tick(tick(S+P+i+1))
-            q = a._calc._pending_by_tf
-            before = digest(pickle.dumps(q))
-            try:
-                a.on_trade_tick(tick(S+P+50_001))
-                raise AssertionError('missing overflow')
-            except RuntimeError as err:
-                assert str(err) == 'FootprintActor pending trade buffer overflow: buffer size 50000'
-            assert a._calc._pending_count == 50_000 and digest(pickle.dumps(q)) == before
-            print('overflow 50000 preserved')
+            a.on_trade_tick(tick(S+P+50_001))
+            assert a._calc._pending_count == 50_000
+            assert a._calc._pending_by_tf['5m'][0]['timestamp'] == S+P+2
+            print('overflow 50000 oldest discarded')
         elif mode == 'ordered':
             data = pd.read_parquet('backend_nautilus/tests/fixtures/data/btcusdt/aggTrades/2026-03-10.parquet')
             a = ordered(calc, data)

@@ -127,9 +127,8 @@ def test_missing_long_bar_flushes_before_next_short_bar(cls, caplog):
         replay.on_trade_tick(tick(ts))
         replay.on_bar(bar(START + 1200000))
     assert live_logs == [r.message for r in caplog.records]
-    assert live_logs == []
-    assert live._calc._pending_count == replay._calc._pending_count == 1
-    assert len(live._calc._pending_by_tf['15m']) == 1
+    assert live_logs == [f'Trade ts {ts} fuera del periodo activo [15m] ({START}-{START + 900000}) — descartado']
+    assert live._calc._pending_count == replay._calc._pending_count == 0
     assert live._calc.get_all_indicators('5m')['footprint_profile_5m'][0]['trade_count'] == 1
     assert live._registry._store == replay._registry._store
 
@@ -158,12 +157,18 @@ def test_held_trades_order_and_multiframe_registry_parity(cls):
 
 
 @pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
-def test_overflow_fails_closed(cls):
+def test_overflow_discards_oldest_and_warns_once(cls, caplog):
     actor = Actor(cls)
-    for _ in range(50_000):
-        actor.on_trade_tick(tick(END + 1))
-    counter = actor._calc._check_counter
-    with pytest.raises(RuntimeError, match=r'FootprintActor.*buffer size 50000'):
-        actor.on_trade_tick(tick(END + 1))
+    for i in range(50_000):
+        actor.on_trade_tick(tick(END + 1 + i))
+    with caplog.at_level(logging.WARNING):
+        actor.on_trade_tick(tick(END + 50_001))
+        actor.on_trade_tick(tick(END + 50_002))
     assert actor._calc._pending_count == 50_000
-    assert actor._calc._check_counter == counter
+    assert actor._calc._pending_by_tf['5m'][0]['timestamp'] == END + 3
+    assert [r.message for r in caplog.records if r.levelno == logging.ERROR] == [
+        f'Trade ts {END + i} fuera del periodo activo [5m] ({START}-{END}) — descartado'
+        for i in (1, 2)
+    ]
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+    assert actor._calc._check_counter == 2

@@ -183,6 +183,7 @@ class FootprintCalculator:
         # Per-timeframe deferred trades; included in calculator checkpoints.
         self._pending_by_tf: dict[str, deque] = {}
         self._pending_count = 0
+        self._pending_cap_warned = False
         # Historial de footprints cerrados
         self._history: dict[str, deque] = {tf: deque(maxlen=20) for tf in TIMEFRAMES}
         self._live_state: dict[str, str] = {tf: "AWAITING_TRADES" for tf in TIMEFRAMES}
@@ -383,6 +384,26 @@ class FootprintCalculator:
 
         bar.last_trade_ts_ms = trade_ts_ms
 
+    def _expire_pending(self, end_ms: int) -> None:
+        """Discard copies whose covering timeframe bar missed the 5m deadline."""
+        for tf in list(self._pending_by_tf):
+            pending = self._pending_by_tf[tf]
+            remaining = deque()
+            bar = self._active[tf]
+            for trade in pending:
+                if trade['timestamp'] <= end_ms:
+                    self._pending_count -= 1
+                    logger.error(
+                        "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
+                        trade['timestamp'], tf, bar.period_start_ms, bar.period_end_ms,
+                    )
+                else:
+                    remaining.append(trade)
+            if remaining:
+                self._pending_by_tf[tf] = remaining
+            else:
+                del self._pending_by_tf[tf]
+
     def _ingest_pending(self, timeframe: str) -> None:
         pending = self._pending_by_tf.get(timeframe)
         if not pending:
@@ -431,13 +452,25 @@ class FootprintCalculator:
         trade_ts_ms = int(raw_ts_ms)
         level = self._price_level(price)
         is_buyer_maker = bool(trade.get("is_buyer_maker", False))
-        # Check the total cap before mutating any timeframe or shared state.
         needed = 0
         for bar in self._active.values():
             if bar is not None and trade_ts_ms > bar.period_end_ms:
                 needed += 1
-        if self._pending_count + needed > 50_000:
-            raise RuntimeError(f"FootprintActor pending trade buffer overflow: buffer size {self._pending_count}")
+        while self._pending_count + needed > 50_000:
+            if not self._pending_cap_warned:
+                logger.warning("Footprint pending trade cap reached; discarding oldest copies")
+                self._pending_cap_warned = True
+            tf = min(self._pending_by_tf, key=lambda key: self._pending_by_tf[key][0]['timestamp'])
+            pending = self._pending_by_tf[tf]
+            oldest = pending.popleft()
+            self._pending_count -= 1
+            bar = self._active[tf]
+            logger.error(
+                "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
+                oldest['timestamp'], tf, bar.period_start_ms, bar.period_end_ms,
+            )
+            if not pending:
+                del self._pending_by_tf[tf]
         for tf in TIMEFRAMES:
             bar = self._active.get(tf)
             if bar is None:

@@ -387,3 +387,5 @@ class FootprintActor(Actor):
         self._calc.open_period(tf, next_period_start_ms)
         if self._calc._pending_by_tf:
             self._calc._ingest_pending(tf)
+            if tf == '5m' and self._calc._pending_by_tf:
+                self._calc._expire_pending(next_period_start_ms)
