@@ -234,7 +234,8 @@ def bar_types_for(instrument) -> list[BarType]:
 class BoundBarAccumulator:
     """One open source-derived bucket per bound timeframe, without batch replay.
 
-    Experimental L2 trailing segment-end bars are deferred to anchor-driven advancement.
+    All experimental L2 empty bars are deferred pending anchor-driven advancement
+    and correct boundary dispatch ordering.
     """
     def __init__(self, *, start_ms: int, end_ms: int, timeframes: tuple[str, ...] = tuple(BAR_SPECS)) -> None:
         if not isinstance(start_ms, int) or not isinstance(end_ms, int) or start_ms > end_ms:
@@ -263,14 +264,6 @@ class BoundBarAccumulator:
                                     "open": current["open"], "high": current["high"], "low": current["low"],
                                     "close": current["close"], "quantity": current["quantity"],
                                     "source_order": trade.get("source_order"), "row_order": trade.get("row_order")})
-                for gap_start in range(current["start"] + duration, start, duration):
-                    end = gap_start + duration
-                    if self.start_ms <= gap_start and end <= self.end_ms:
-                        close = current["close"]
-                        emitted.append({"kind": "bar", "timeframe": timeframe, "timestamp": end,
-                                        "open": close, "high": close, "low": close, "close": close,
-                                        "quantity": 0.0, "source_order": trade.get("source_order"),
-                                        "row_order": trade.get("row_order")})
                 current = None
             if current is None:
                 self._open[timeframe] = {"start": start, "open": float(trade["price"]), "high": float(trade["price"]),
@@ -300,13 +293,14 @@ def bars_from_df(df, instrument, *, carry: BarCarry | None = None, window_end_ms
 
     Nautilus fills empty OHLC from previous close (aggregation.pyx:256-260)
     after initialization (aggregation.pyx:1729-1731). Live timer ordering is
-    arrival-dependent rather than reproducible from exchange timestamps.
+    arrival-dependent rather than reproducible from exchange timestamps. This
+    does not apply to experimental L2, where all empty bars are deferred.
     """
     bars = []
     src = df[["timestamp", "price", "quantity"]].copy()
     next_carry = dict(carry.last) if carry is not None else {}
     next_pending = dict(carry.pending) if carry is not None else {}
-    for tf, (dur_ms, step, agg) in BAR_SPECS.items():
+    for rank, (tf, (dur_ms, step, agg)) in enumerate(BAR_SPECS.items()):
         work = src.copy()
         work["period_start"] = (work["timestamp"] // dur_ms) * dur_ms
         grouped = work.groupby("period_start", sort=True).agg(
@@ -378,10 +372,10 @@ def bars_from_df(df, instrument, *, carry: BarCarry | None = None, window_end_ms
                     close=instrument.make_price(float(row.close)),
                     volume=instrument.make_qty(float(row.volume)),
                     ts_event=ts_ns,
-                    # aggTrades have millisecond precision and buckets are
-                    # half-open. Dispatch the completed bar just before any
-                    # tick at its close, regardless of add_data tie order.
-                    ts_init=ts_ns - 1,
+                    # Distinct nanoseconds enforce canonical timeframe order
+                    # before any millisecond-precision boundary trade, even
+                    # when the catalog returns partitions in arbitrary order.
+                    ts_init=ts_ns - len(BAR_SPECS) + rank,
                 )
             )
     if carry is not None:

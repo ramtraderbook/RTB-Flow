@@ -42,6 +42,43 @@ def test_warmup_and_requested_day_equal_continuous_bar_stream():
     assert [shape(x) for x in sorted(captured, key=lambda x:x.ts_init)] == [shape(x) for x in sorted(whole, key=lambda x:x.ts_init)]
 
 
+def test_empty_day_replays_carried_bars_without_empty_add():
+    from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
+    day = 86_400_000
+    start = 1_800_057_600_000 // day * day
+    source = pd.DataFrame({'timestamp': [start+1000], 'price': [100000.],
+                           'quantity': [1.], 'is_buyer_maker': [False]})
+    instrument, carry = make_instrument(), BarCarry()
+    bars_from_df(source, instrument, carry=carry, window_end_ms=start+day)
+    captured = []
+    def add(data, **kwargs):
+        assert data, 'engine cannot accept empty data'
+        captured.extend(data)
+    engine = SimpleNamespace(add_data=add, sort_data=lambda: None, run=lambda **k: None,
+                             clear_data=lambda: None)
+    result = replay_one_day(engine=engine, snapper=SimpleNamespace(clear=lambda: None),
+                            instrument=instrument, df=source.iloc[:0], trade_ticks_from_df=trade_ticks_from_df,
+                            bars_from_df=bars_from_df, bar_carry=carry, window_end_ms=start+2*day)
+    assert result.ok, result.error
+    full = bars_from_df(source, instrument, window_end_ms=start+2*day)
+    shape = lambda b: (str(b.bar_type), b.ts_event, str(b.close), str(b.volume))
+    assert sorted(map(shape, captured)) == sorted(shape(b) for b in full if b.ts_event > (start+day)*1_000_000)
+
+
+def test_empty_day_without_carry_is_successful_and_not_dispatched():
+    from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
+    empty = pd.DataFrame({'timestamp': pd.Series(dtype='int64'), 'price': pd.Series(dtype='float64'),
+                          'quantity': pd.Series(dtype='float64'), 'is_buyer_maker': pd.Series(dtype='bool')})
+    def forbidden(*args, **kwargs):
+        raise AssertionError('no data should be dispatched')
+    engine = SimpleNamespace(add_data=forbidden, sort_data=forbidden, run=forbidden, clear_data=lambda: None)
+    result = replay_one_day(engine=engine, snapper=SimpleNamespace(clear=lambda: None),
+                            instrument=make_instrument(), df=empty, trade_ticks_from_df=trade_ticks_from_df,
+                            bars_from_df=bars_from_df, bar_carry=BarCarry(), window_end_ms=300000)
+    assert result.ok, result.error
+    assert result.ticks == 0
+
+
 def test_catalog_marker_from_sparse_bar_version_cannot_skip_conversion(monkeypatch):
     from pathlib import Path
     from scripts import convert_aggTrades_to_catalog as converter

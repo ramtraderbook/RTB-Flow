@@ -12,7 +12,8 @@ Usage:
         --from 2026-01-01 --to 2026-03-31 --force
 
 Incremental: skips days already converted (marker files in
-<catalog-dir>/_rtb_markers/). Use --force to re-convert.
+<catalog-dir>/_rtb_markers/). Changed source or carry fails closed. Use
+--force to re-convert the affected range and later catalog days.
 """
 
 from __future__ import annotations
@@ -67,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--force", action="store_true",
-        help="Re-convert days even if marker files exist.",
+        help="Re-convert the requested range and later catalog days, including stale dependencies.",
     )
     parser.add_argument(
         "--verbose", "-v", action="store_true",
@@ -90,13 +91,39 @@ def _parquet_signature(parquet_path: Path) -> dict[str, str | int]:
     }
 
 
-def _build_marker_payload(*, day: str, symbol: str, parquet_path: Path) -> dict[str, object]:
+def _build_marker_payload(*, day: str, symbol: str, parquet_path: Path, carry_source: dict | None = None) -> dict[str, object]:
     return {
         "schema": 2,
         "day": day,
         "symbol": symbol.lower(),
         "source": _parquet_signature(parquet_path),
+        "carry_source": carry_source,
+        "bar_order": "canonical-ts-init-v1",
     }
+
+
+def _previous_source(data_dir: Path, symbol: str, day: str) -> dict | None:
+    """Find the nearest previous non-empty source day, independently of catalog state."""
+    import pandas as pd
+
+    source_dir = data_dir / symbol / "aggTrades"
+    for path in sorted(source_dir.glob("????-??-??.parquet"), reverse=True):
+        if path.stem >= day:
+            continue
+        try:
+            datetime.strptime(path.stem, "%Y-%m-%d")
+        except ValueError:
+            continue
+        df = pd.read_parquet(path, columns=["timestamp", "price"])
+        if df.empty:
+            continue
+        start_ms = int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+        df = df[df["timestamp"] < start_ms].sort_values("timestamp", kind="mergesort")
+        if not df.empty:
+            row = df.iloc[-1]
+            return {"day": path.stem, "source": _parquet_signature(path),
+                    "timestamp": int(row["timestamp"]), "close": float(row["price"])}
+    return None
 
 
 def _marker_matches(*, marker: dict[str, object], expected: dict[str, object]) -> bool:
@@ -105,6 +132,9 @@ def _marker_matches(*, marker: dict[str, object], expected: dict[str, object]) -
         and marker.get("day") == expected.get("day")
         and marker.get("symbol") == expected.get("symbol")
         and marker.get("source") == expected.get("source")
+        and marker.get("bar_order") == expected.get("bar_order")
+        and "carry_source" in marker
+        and marker.get("carry_source") == expected.get("carry_source")
     )
 
 
@@ -113,7 +143,8 @@ def _read_marker(catalog_dir: str, day_str: str) -> dict[str, object] | None:
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
     except Exception:
         return None
 
@@ -125,7 +156,12 @@ def assert_catalog_current(catalog_dir: str, date_from: str, date_to: str, symbo
         marker = _read_marker(catalog_dir, day)
         if marker is None and allow_missing and not os.path.exists(_marker_path(catalog_dir, day)):
             continue
-        if marker is None or marker.get("schema") != 2 or marker.get("day") != day or marker.get("symbol") != symbol.lower():
+        source = marker.get("source") if marker is not None else None
+        if (marker is None or marker.get("schema") != 2 or marker.get("day") != day
+                or marker.get("symbol") != symbol.lower() or marker.get("bar_order") != "canonical-ts-init-v1"
+                or "carry_source" not in marker or not isinstance(source, dict)
+                or not isinstance(source.get("path"), str)
+                or type(source.get("size")) is not int or type(source.get("mtime_ns")) is not int):
             invalid.append(day)
     if invalid:
         command = " ".join(shlex.quote(x) for x in ["python", "scripts/convert_aggTrades_to_catalog.py", "--from", date_from, "--to", date_to, "--symbol", symbol, "--data-dir", str(data_dir), "--catalog-dir", str(catalog_dir), "--force"])
@@ -152,14 +188,14 @@ def _date_range(date_from: str, date_to: str) -> list[str]:
     return days
 
 
-def _should_skip_day(*, catalog_dir: str, day_str: str, symbol: str, parquet_path: Path, force: bool) -> bool:
+def _should_skip_day(*, catalog_dir: str, day_str: str, symbol: str, parquet_path: Path, force: bool, carry_source: dict | None = None) -> bool:
     """True when this day is already converted and source parquet is unchanged."""
     if force or not parquet_path.exists() or not _is_converted(catalog_dir, day_str):
         return False
     marker = _read_marker(catalog_dir, day_str)
     if marker is None:
         return False
-    expected = _build_marker_payload(day=day_str, symbol=symbol, parquet_path=parquet_path)
+    expected = _build_marker_payload(day=day_str, symbol=symbol, parquet_path=parquet_path, carry_source=carry_source)
     return _marker_matches(marker=marker, expected=expected)
 
 
@@ -193,12 +229,43 @@ def main() -> int:
         )
         sys.exit(1)
 
-    if not args.force:
-        try:
+    data_dir = Path(args.data_dir)
+    requested_days = _date_range(args.date_from, args.date_to)
+    marker_dir = Path(args.catalog_dir) / "_rtb_markers"
+    existing_days = sorted(p.stem for p in marker_dir.glob("????-??-??.json")) if marker_dir.exists() else []
+    relevant_days = sorted(set(requested_days) | set(existing_days))
+    try:
+        if not args.force:
             assert_catalog_current(args.catalog_dir, args.date_from, args.date_to, args.symbol, args.data_dir, allow_missing=True)
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
+        carry_sources = {day: _previous_source(data_dir, args.symbol, day) for day in relevant_days}
+        stale = []
+        for day in relevant_days:
+            if day not in existing_days:
+                continue
+            source = data_dir / args.symbol / "aggTrades" / f"{day}.parquet"
+            marker = _read_marker(args.catalog_dir, day)
+            if not source.exists() or marker is None or not _marker_matches(
+                marker=marker, expected=_build_marker_payload(day=day, symbol=args.symbol,
+                    parquet_path=source, carry_source=carry_sources[day])
+            ):
+                stale.append(day)
+        if stale and not args.force:
+            first = min(stale)
+            last = max([d for d in existing_days if d >= first] + [first])
+            command = " ".join(shlex.quote(x) for x in ["python", "scripts/convert_aggTrades_to_catalog.py", "--from", first, "--to", last, "--symbol", args.symbol, "--data-dir", str(args.data_dir), "--catalog-dir", str(args.catalog_dir), "--force"])
+            raise ValueError(f"catalog range {first}..{last} has changed source or carry; reconvert: {command}")
+        if args.force and existing_days:
+            first = min([args.date_from] + stale)
+            last = max([args.date_to] + [d for d in existing_days if d >= first])
+            requested_days = _date_range(first, last)
+            for day in requested_days:
+                if day not in carry_sources:
+                    carry_sources[day] = _previous_source(data_dir, args.symbol, day)
+                if not (data_dir / args.symbol / "aggTrades" / f"{day}.parquet").exists():
+                    raise ValueError(f"source missing for forced catalog range {first}..{last}: {day}")
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     instrument = make_instrument()
     # Static set of this instrument's bar types (5m/15m/1h/4h/1D), used to scope
     # the catalog Bar prune. Derived from BAR_SPECS (not from a day's produced
@@ -206,8 +273,7 @@ def main() -> int:
     # the day's OLD bars instead of leaving them stale.
     all_bar_types = bar_types_for(instrument)
     catalog = ParquetDataCatalog(args.catalog_dir)
-    data_dir = Path(args.data_dir)
-    days = _date_range(args.date_from, args.date_to)
+    days = requested_days
 
     # ── Filter already-converted days (unless --force) ─────────────────────────
     to_convert: list[str] = []
@@ -220,6 +286,7 @@ def main() -> int:
             symbol=args.symbol,
             parquet_path=parquet_path,
             force=args.force,
+            carry_source=carry_sources[d],
         ):
             skipped.append(d)
         else:
@@ -243,14 +310,16 @@ def main() -> int:
 
     instrument_identifier = str(instrument.id)
 
-    bar_carry = BarCarry()
+    from backend_nautilus.data.catalog_helpers import BAR_SPECS
     for idx, day_str in enumerate(days):
         if day_str in skipped:
-            source = data_dir / args.symbol / "aggTrades" / f"{day_str}.parquet"
-            df = pd.read_parquet(str(source)).sort_values("timestamp", kind="mergesort").reset_index(drop=True)
-            window_end_ms = int((pd.Timestamp(day_str, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000)
-            bars_from_df(df, instrument, carry=bar_carry, window_end_ms=window_end_ms)
             continue
+        bar_carry = BarCarry()
+        prior = carry_sources[day_str]
+        if prior is not None:
+            start_ms = int(pd.Timestamp(day_str, tz="UTC").value // 1_000_000)
+            bar_carry.last = {tf: (start_ms - duration, prior["close"])
+                              for tf, (duration, _, _) in BAR_SPECS.items()}
         parquet_path = data_dir / args.symbol / "aggTrades" / f"{day_str}.parquet"
         if not parquet_path.exists():
             print(f"[SKIP] {day_str} — parquet not found: {parquet_path}")
@@ -370,7 +439,7 @@ def main() -> int:
             failed_days.append(day_str)
             continue
 
-        marker_payload = _build_marker_payload(day=day_str, symbol=args.symbol, parquet_path=parquet_path)
+        marker_payload = _build_marker_payload(day=day_str, symbol=args.symbol, parquet_path=parquet_path, carry_source=carry_sources[day_str])
         _mark_converted(args.catalog_dir, day_str, marker_payload)
 
         n_t = len(ticks)

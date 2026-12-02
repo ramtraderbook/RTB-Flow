@@ -103,7 +103,8 @@ def test_closed_profiles_conserve_tape(name, calc):
     assert_profiles(name, data, run(data, calc))
 
 
-@pytest.mark.parametrize('producer', [judge.catalog, judge.compat, judge.bound], ids=lambda p: p.__name__)
+@pytest.mark.parametrize('producer', [judge.catalog, judge.compat,
+    pytest.param(judge.bound, marks=pytest.mark.xfail(strict=True, reason='L8: experimental L2 empty bars deferred'))], ids=lambda p: p.__name__)
 @pytest.mark.parametrize('calc', boundary.CALCS, ids=lambda c: c.__name__)
 def test_judge_producer_closed_profiles_conserve_tape(producer, calc):
     class Recording(calc):

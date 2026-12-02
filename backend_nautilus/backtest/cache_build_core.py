@@ -224,13 +224,17 @@ def replay_one_day(
     """
     ticks_n = len(df)
     try:
-        engine.add_data(trade_ticks_from_df(df, instrument), sort=False)
+        ticks = trade_ticks_from_df(df, instrument)
+        if ticks:
+            engine.add_data(ticks, sort=False)
         bars = (bars_from_df(df, instrument, carry=bar_carry, window_end_ms=window_end_ms)
                 if window_end_ms is not None else bars_from_df(df, instrument))
-        engine.add_data(bars, sort=False)
-        engine.sort_data()
+        if bars:
+            engine.add_data(bars, sort=False)
         snapper.clear()
-        engine.run(streaming=True)
+        if ticks or bars:
+            engine.sort_data()
+            engine.run(streaming=True)
         return ReplayDayOutcome(ok=True, ticks=ticks_n)
     except Exception as exc:
         return ReplayDayOutcome(ok=False, ticks=ticks_n, error=exc)
