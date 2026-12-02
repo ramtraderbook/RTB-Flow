@@ -122,9 +122,8 @@ def test_venue_usdt_account_balance():
         def balance_total(self, currency):
             assert str(currency) == 'USDT'
             return SimpleNamespace(as_double=lambda: 123.0)
-    from nautilus_trader.model.objects import Currency
-    portfolio = SimpleNamespace(account=lambda venue: Account(), equity=lambda venue: {
-        Currency.from_str('USDT'): SimpleNamespace(as_double=lambda: 125.0)})
+    portfolio = SimpleNamespace(account=lambda venue: Account(),
+                                equity=lambda venue: SimpleNamespace(as_double=lambda: 125.0))
     result = live._read_real_account_status(SimpleNamespace(portfolio=portfolio), SimpleNamespace(venue='BINANCE'))
     assert result == {'balance': 123.0, 'equity': 125.0}
 
@@ -140,18 +139,85 @@ def test_account_error_warning_once_per_distinct_error(caplog):
     assert caplog.text.count('account unavailable') == 1
 
 
+def test_venue_equity_currency_dict():
+    from nautilus_trader.model.objects import Currency, Money
+    from scripts import run_live_nautilus as live
+    usdt = Currency.from_str('USDT')
+    btc = Currency.from_str('BTC')
+    account = SimpleNamespace(base_currency=None, balance_total=lambda currency: Money(123, currency))
+    portfolio = SimpleNamespace(account=lambda venue: account,
+        equity=lambda venue: {btc: Money(9, btc), usdt: Money(125, usdt)})
+    assert live._read_real_account_status(SimpleNamespace(portfolio=portfolio), SimpleNamespace(venue='BINANCE')) == {'balance': 123.0, 'equity': 125.0}
+
+
+def _real_position(side=None):
+    from nautilus_trader.test_kit.providers import TestInstrumentProvider
+    from nautilus_trader.test_kit.stubs.execution import TestExecStubs
+    from nautilus_trader.test_kit.stubs.events import TestEventStubs
+    from nautilus_trader.model.identifiers import PositionId
+    from nautilus_trader.model.position import Position
+    instrument = TestInstrumentProvider.btcusdt_perp_binance()
+    order = TestExecStubs.market_order(instrument=instrument, order_side=side)
+    fill = TestEventStubs.order_filled(order=order, instrument=instrument, position_id=PositionId('P-001'))
+    return Position(instrument, fill)
+
+
 def test_venue_position_uses_cache():
     from scripts import run_live_nautilus as live
-    position = SimpleNamespace(side='LONG', quantity=2, avg_px_open=100)
+    position = _real_position()
     node = SimpleNamespace(cache=SimpleNamespace(positions_open=lambda instrument_id: [position]))
-    assert live._read_real_portfolio_position(node, 'BTC', raise_on_error=True) == {'side': 'LONG', 'qty': 2.0, 'avg_price': 100.0}
+    assert live._read_real_portfolio_position(node, position.instrument_id, raise_on_error=True) == {
+        'side': 'LONG', 'qty': float(position.quantity), 'avg_price': float(position.avg_px_open)}
 
 
-def test_missing_cache_is_read_failure():
-    import pytest
+@pytest.mark.parametrize('side_name', ['BUY', 'SELL'])
+def test_real_cache_position_side(side_name):
+    from nautilus_trader.cache.cache import Cache
+    from nautilus_trader.model.enums import OmsType, OrderSide
     from scripts import run_live_nautilus as live
-    with pytest.raises(RuntimeError, match='cache unavailable'):
-        live._read_real_portfolio_position(SimpleNamespace(), 'BTC', raise_on_error=True)
+    position = _real_position(getattr(OrderSide, side_name))
+    cache = Cache()
+    cache.add_position(position, OmsType.NETTING)
+    result = live._read_real_portfolio_position(SimpleNamespace(cache=cache), position.instrument_id, raise_on_error=True)
+    assert result == {'side': 'LONG' if side_name == 'BUY' else 'SHORT', 'qty': abs(float(position.signed_qty)), 'avg_price': float(position.avg_px_open)}
+
+
+def test_missing_cache_is_unknown():
+    from scripts import run_live_nautilus as live
+    assert live._read_real_portfolio_position(SimpleNamespace(), 'BTC') is None
+
+
+@pytest.mark.parametrize('bad', [None, 42, 'not positions', pytest.param('mock', id='mock')])
+def test_invalid_position_results_are_unknown(bad):
+    from unittest.mock import MagicMock
+    from scripts import run_live_nautilus as live
+    result = MagicMock() if bad == 'mock' else bad
+    node = SimpleNamespace(cache=SimpleNamespace(positions_open=lambda **kwargs: result))
+    assert live._read_real_portfolio_position(node, 'BTC') is None
+
+
+def test_mock_position_is_unknown():
+    from unittest.mock import MagicMock
+    from scripts import run_live_nautilus as live
+    node = SimpleNamespace(cache=SimpleNamespace(positions_open=lambda **kwargs: [MagicMock()]))
+    assert live._read_real_portfolio_position(node, 'BTC') is None
+
+
+def test_cache_exception_is_unknown():
+    from scripts import run_live_nautilus as live
+    def fail(**kwargs):
+        raise RuntimeError('cache failure')
+    node = SimpleNamespace(cache=SimpleNamespace(positions_open=fail))
+    assert live._read_real_portfolio_position(node, 'BTC') is None
+    with pytest.raises(RuntimeError, match='cache failure'):
+        live._read_real_portfolio_position(node, 'BTC', raise_on_error=True)
+
+
+def test_other_instrument_position_is_unknown():
+    from scripts import run_live_nautilus as live
+    position = _real_position()
+    node = SimpleNamespace(cache=SimpleNamespace(positions_open=lambda **kwargs: [position]))
+    assert live._read_real_portfolio_position(node, 'OTHER') is None
 
 
 def test_signature_retries_permission_error(tmp_path, monkeypatch):

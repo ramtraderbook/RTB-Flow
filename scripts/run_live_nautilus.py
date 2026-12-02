@@ -2024,16 +2024,18 @@ def _read_real_portfolio_position(
         cache = getattr(node, "cache", None)
         if cache is None:
             raise RuntimeError("venue position cache unavailable")
+        from nautilus_trader.model.position import Position
         positions = cache.positions_open(instrument_id=instrument_id)
-        if not positions:
-            return None
-        pos = positions[0]
-        side = "LONG" if str(getattr(pos, "side", "")).upper().endswith("LONG") else "SHORT"
-        qty = float(getattr(pos, "quantity", 0) or 0)
-        avg_price = float(getattr(pos, "avg_px_open", 0) or 0)
-        if qty == 0:
-            return None
-        return {"side": side, "qty": qty, "avg_price": avg_price}
+        for pos in positions:
+            if type(pos) is not Position or pos.instrument_id != instrument_id:
+                raise TypeError("invalid venue position returned by cache")
+            signed_qty = float(pos.signed_qty)
+            if not math.isfinite(signed_qty):
+                raise ValueError("non-finite venue position quantity")
+            if signed_qty != 0:
+                return {"side": "LONG" if signed_qty > 0 else "SHORT",
+                        "qty": abs(signed_qty), "avg_price": float(pos.avg_px_open)}
+        return None
     except Exception as exc:
         if raise_on_error:
             # G2 post-connect path: propagate so the caller can report a READ
@@ -2076,18 +2078,21 @@ def _read_real_account_status(strategy: Any, instrument_id: Any) -> Optional[dic
         account = portfolio.account(venue)
         if account is None:
             return None
-        from nautilus_trader.model.objects import Currency
-        currency = Currency.from_str("USDT")
+        currency = getattr(account, "base_currency", None)
+        if currency is None:
+            from nautilus_trader.model.objects import Currency
+            currency = Currency.from_str("USDT")
         balance_money = account.balance_total(currency)
         if balance_money is None:
             return None
         balance = float(balance_money.as_double())
         equity_money = None
         try:
-            equities = portfolio.equity(venue)
-            equity_money = equities.get(currency) if equities is not None else None
+            equity_money = portfolio.equity(venue)
         except Exception:
             equity_money = None
+        if isinstance(equity_money, dict):
+            equity_money = equity_money.get(currency)
         equity = float(equity_money.as_double()) if equity_money is not None else balance
         if not (math.isfinite(balance) and math.isfinite(equity)):
             return None

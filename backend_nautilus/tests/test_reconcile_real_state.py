@@ -199,20 +199,24 @@ class TestHandleMainnetReconciliation:
     def test_anomaly_refusal_also_exits_2(self, tmp_path):
         strategy = _make_strategy()
         node = MagicMock()
-        # Portfolio read (mocked) reports an open position; no persisted state.
-        node.portfolio = MagicMock()
-        pos = MagicMock()
-        pos.side = "LONG"
-        pos.quantity = 0.01
-        pos.avg_px_open = 50000.0
-        node.portfolio.positions_open.return_value = [pos]
+        # Cache read reports a real open position for the requested instrument.
+        from nautilus_trader.model.identifiers import PositionId
+        from nautilus_trader.model.position import Position
+        from nautilus_trader.test_kit.providers import TestInstrumentProvider
+        from nautilus_trader.test_kit.stubs.events import TestEventStubs
+        from nautilus_trader.test_kit.stubs.execution import TestExecStubs
+        instrument = TestInstrumentProvider.btcusdt_perp_binance()
+        order = TestExecStubs.market_order(instrument=instrument)
+        fill = TestEventStubs.order_filled(order=order, instrument=instrument, position_id=PositionId('P-001'))
+        pos = Position(instrument, fill)
+        node.cache.positions_open.return_value = [pos]
         paper_state = {"position": None, "capital": 500.0}
         args = SimpleNamespace(strategy="momentum_long", session_id="test-session-2")
         snapshot_file = str(tmp_path / "snapshot.json")
 
         with pytest.raises(SystemExit) as exc_info:
             runner._handle_mainnet_reconciliation(
-                node, strategy, paper_state, "BTCUSDT-PERP.BINANCE", args, snapshot_file,
+                node, strategy, paper_state, pos.instrument_id, args, snapshot_file,
             )
 
         assert exc_info.value.code == 2
