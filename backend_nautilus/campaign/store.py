@@ -638,6 +638,7 @@ class CampaignStore:
         reason: str | None = None,
         expected_approved_params_sha256: str | None = None,
         expected_config_id: str | None = None,
+        before_commit=None,
     ) -> int:
         """Entrypoint fusionado de `machine.apply_gate_result` (design.md
         D-3): INSERT de evidencia + CAS del estado + INSERT del log de
@@ -702,6 +703,8 @@ class CampaignStore:
                     actor, reason, gate_result_id,
                 ),
             )
+            if before_commit is not None:
+                before_commit(self._conn, gate_result_id)
             self._conn.execute("COMMIT;")
             return gate_result_id
         except BaseException as exc:

@@ -18,7 +18,10 @@ def test_spawned_oos_failure_persists_fixed_reason(tmp_path, monkeypatch, caplog
     db, store = d._make_store(tmp_path)
     try:
         d._seed_campaign(db, 'camp1')
-        d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+        d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+        d._seed_dual_replay_proof(store, tmp_path)
+        d._seed_dual_wfo_proof(store, tmp_path)
+        store.compare_and_swap_transition(campaign_id='camp1', candidate_id='cand1', from_state='WFO_PASSED', to_state='LATENCY_PASSED', ts_ms=0, actor='fixture', reason='Synthetic prerequisite')
         gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})
         with sqlite3.connect(db) as con:
             con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,actor,ts_ms,gate_result_id) VALUES ('camp1','cand1','SCENARIOS_PASSED','LATENCY_PASSED','driver',0,?)", (gid,))
@@ -235,7 +238,10 @@ def test_oos_gate_untrusted_fields_do_not_escape(tmp_path, monkeypatch, case):
     db, store = d._make_store(tmp_path)
     try:
         d._seed_campaign(db, 'camp1')
-        d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+        d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+        d._seed_dual_replay_proof(store, tmp_path)
+        d._seed_dual_wfo_proof(store, tmp_path)
+        store.compare_and_swap_transition(campaign_id='camp1', candidate_id='cand1', from_state='WFO_PASSED', to_state='LATENCY_PASSED', ts_ms=0, actor='fixture', reason='Synthetic prerequisite')
         gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})
         with sqlite3.connect(db) as con:
             con.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,actor,ts_ms,gate_result_id) VALUES ('camp1','cand1','SCENARIOS_PASSED','LATENCY_PASSED','driver',0,?)", (gid,))

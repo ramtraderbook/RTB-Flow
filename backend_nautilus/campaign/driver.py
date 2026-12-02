@@ -202,7 +202,7 @@ from backend_nautilus.campaign.gates.live_gates import (
     PaperParityGate,
     TestnetEvidenceGate,
 )
-from backend_nautilus.campaign.machine import apply_gate_result, mint
+from backend_nautilus.campaign.machine import apply_gate_result, mint, SnapshotVerificationError
 from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_binding, replay_identity, verify_oat_artifact
 
 
@@ -212,7 +212,8 @@ def _load_strategy_dict(data):
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
-from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.campaign.stage_runs import (StageRunStore, dual_replay_evidence_ref, verified_dual_replay,
+    dual_wfo_evidence_ref, verified_dual_wfo, wfo_exit_model_matches)
 from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
@@ -794,6 +795,18 @@ class CampaignDriver:
                     candidate_id=self._candidate_id, verdict=row['verdict'], gate_result_id=row['id'])
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
+        if current_state.value == 'REPLAY_PASSED' and not verified_dual_replay(
+                self._store, self._campaign_id, self._candidate_id):
+            self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'replay')
+        if current_state.value == 'WFO_PASSED' and not verified_dual_wfo(
+                self._store, self._campaign_id, self._candidate_id):
+            self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'wfo')
+        if gate_id not in ('cribado', 'replay') and not verified_dual_replay(
+                self._store, self._campaign_id, self._candidate_id):
+            raise StageRunBusy('dual_replay_required', None)
+        if gate_id not in ('cribado', 'replay', 'wfo') and not verified_dual_wfo(
+                self._store, self._campaign_id, self._candidate_id):
+            raise StageRunBusy('dual_wfo_required', None)
         if gate_id == 'approved_for_real' and not allow_approved_for_real:
             raise StageRunBusy('owner_opt_in_required', None)
 
@@ -810,6 +823,7 @@ class CampaignDriver:
         ctx = GateContext(**ctx_base)
 
         self._sensitivity_recovered = False
+        self._recovered_wfo = None
         if gate_id in SPAWNING_GATES:
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
                     "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS[gate_id]}}
@@ -844,6 +858,8 @@ class CampaignDriver:
                     self._stage_runs.release(claim.run['run_id'], self._owner_id)
                     self._active_run = None
                     raise
+            if claim.reason == 'recovered_dual_wfo':
+                self._recovered_wfo = json.loads(claim.run['output_ref'].split(':', 1)[1])
             if claim.reason == 'recovered_output':
                 self._sensitivity_recovered = gate_id == 'sensitivity'
                 field = {'cribado': 'cribado_results_dir', 'replay': 'replay_results_dir',
@@ -875,7 +891,7 @@ class CampaignDriver:
                             'total_trades': payload.get('total_trades')})
                     # Exclude run metadata and results, not execution settings. Unknown
                     # fields are retained conservatively rather than silently merged.
-                    excluded = {'execution_mode', 'strategy', 'strategy_yaml_sha256',
+                    excluded = {'execution_mode', 'exit_model', 'strategy', 'strategy_yaml_sha256',
                                 'date_from', 'date_to', 'result_class', 'total_trades',
                                 'entry_signal_count', 'entry_signal_observations',
                                 'cache_source', 'cache_stats', 'gate_status', 'gate_metadata',
@@ -925,7 +941,52 @@ class CampaignDriver:
             if decisive_marker is not None:
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'funnel_decisive': decisive_marker})
-            gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+            if self._active_run and gate_id in ('replay', 'wfo'):
+                gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
+                                                             'stage_run_id': self._active_run['run_id']})
+            before_commit = None
+            atomic_dual = (self._active_run and gate_id in ('replay', 'wfo')
+                           and gate_result.verdict == Verdict.PASS)
+            if atomic_dual:
+                models = gate_result.to_plain_dict()['exit_models']
+                def before_commit(conn, result_id):
+                    from backend_nautilus.campaign.stage_runs import (
+                        verify_replay_snapshots, wfo_pair_matches, wfo_exit_model_matches,
+                    )
+                    try:
+                        if gate_id == 'replay':
+                            verify_replay_snapshots(models)
+                        else:
+                            payloads = []
+                            for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
+                                item = models[name]
+                                raw = Path(item['artifact_path']).read_bytes()
+                                if hashlib.sha256(raw).hexdigest() != item['artifact_sha256']:
+                                    raise ValueError(f'{name} snapshot digest mismatch')
+                                payload = json.loads(raw)
+                                if not wfo_exit_model_matches(payload, tag):
+                                    raise ValueError(f'{name} snapshot exit model mismatch')
+                                payloads.append(payload)
+                            if not wfo_pair_matches(*payloads):
+                                raise ValueError('WFO snapshot pair mismatch')
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                        raise SnapshotVerificationError(f'{gate_id} snapshot verification failed: {exc}') from exc
+                    self._stage_runs._owned(conn, self._active_run['run_id'], self._owner_id)
+                    seal = (dual_replay_evidence_ref if gate_id == 'replay' else dual_wfo_evidence_ref)(result_id, models)
+                    conn.execute("UPDATE campaign_stage_runs SET status='COMPLETE', completed_at_ms=?, evidence_ref=? WHERE run_id=?",
+                                 (self._clock(), seal, self._active_run['run_id']))
+            gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms, before_commit=before_commit)
+            stored_result = self._store._conn.execute(
+                'SELECT verdict, details_json FROM campaign_gate_results WHERE id=?', (gate_result_id,)).fetchone()
+            if stored_result['verdict'] != gate_result.verdict.value:
+                gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
+                                      details=json.loads(stored_result['details_json']))
+            if atomic_dual and gate_result.verdict == Verdict.PASS:
+                self._active_run = None
+            if self._active_run and gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
+                evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
+                self._stage_runs.complete(self._active_run['run_id'], self._owner_id, evidence_ref=evidence_ref)
+                self._active_run = None
             if funnel is not None and gate_id == 'cribado':
                 try:
                     funnel.freeze(self._campaign_id, now_ms)
@@ -938,7 +999,12 @@ class CampaignDriver:
             self._bind_oos_verdict_if_consuming(gate_id, gate_result, gate_result_id)
             if self._active_run:
                 if gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
-                    self._stage_runs.complete(self._active_run["run_id"], self._owner_id, evidence_ref=str(gate_result_id))
+                    evidence_ref = str(gate_result_id)
+                    if gate_id == 'replay':
+                        evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
+                    elif gate_id == 'wfo':
+                        evidence_ref = dual_wfo_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
+                    self._stage_runs.complete(self._active_run["run_id"], self._owner_id, evidence_ref=evidence_ref)
                 else:
                     self._fail_run_if_safe()
             return gate_result
@@ -1058,13 +1124,100 @@ class CampaignDriver:
             # (su PnL/WR/conteo de trades es explicitamente NO confiable,
             # CLAUDE.md "Cribado NUNCA para PnL/WR"), asi que este parametro
             # extra se pasa UNICAMENTE por este call site.
-            return await self._evaluate_backtest_family(
-                ReplayGate(self._store), gate_id, ctx, stage_inputs.replay_results_dir,
-                stage_inputs, poll_interval_s,
-                extra_evaluate_kwargs={"min_trades": self._resolve_min_trades()},
+            gate = ReplayGate(self._store)
+            kwargs = {"min_trades": self._resolve_min_trades()}
+            native = await self._evaluate_backtest_family(
+                gate, gate_id, ctx, stage_inputs.replay_results_dir,
+                stage_inputs, poll_interval_s, extra_evaluate_kwargs=kwargs,
+                expected_exit_model='native_bracket',
             )
+            if self._active_run and stage_inputs.replay_results_dir is None:
+                self._stage_runs.prepare_next_child(self._active_run['run_id'], self._owner_id)
+                self._active_job = None
+                self._job_started = False
+            legacy = await self._evaluate_backtest_family(
+                gate, gate_id, ctx, None, stage_inputs, poll_interval_s,
+                extra_evaluate_kwargs=kwargs, expected_exit_model='bar_close_heuristic',
+                legacy_bar_exits=True,
+            )
+            models = {}
+            for name, result in (('native', native), ('legacy', legacy)):
+                models[name] = {**result.to_plain_dict(), 'verdict': result.verdict.value,
+                                'artifact_path': result.artifact_path,
+                                'artifact_sha256': result.artifact_sha256}
+            failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                           if result.verdict != Verdict.PASS), None)
+            if (native.details.get('source_results_dir') is not None and
+                    native.details.get('source_results_dir') == legacy.details.get('source_results_dir')):
+                failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
+                          artifact_path=None, artifact_sha256=None, reason='exit model outputs share a directory'))
+            if not failed:
+                try:
+                    payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
+                    keys = ('strategy', 'strategy_yaml_sha256', 'date_from', 'date_to',
+                            'execution_mode', 'capital', 'leverage', 'slippage_pct', 'fees_pct')
+                    mismatch = [key for key in keys if payloads[0].get(key) != payloads[1].get(key)]
+                    if mismatch:
+                        raise ValueError(f'replay identity mismatch: {", ".join(mismatch)}')
+                    from backend_nautilus.campaign.stage_runs import verify_replay_snapshots
+                    try:
+                        verify_replay_snapshots(models)
+                    except ValueError as exc:
+                        if str(exc).startswith('legacy exit model failed:'):
+                            failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
+                                artifact_path=None, artifact_sha256=None, reason=str(exc)))
+                        else:
+                            raise
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
+                        artifact_path=None, artifact_sha256=None, reason=str(exc)))
+            details = {**native.to_plain_dict(), 'exit_models': models}
+            if failed:
+                details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
+            return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "wfo":
-            return await self._evaluate_wfo(ctx, stage_inputs, poll_interval_s)
+            recovered = getattr(self, '_recovered_wfo', None)
+            native_inputs = replace(stage_inputs, wfo_json_path=recovered['native']['artifact_path'], wfo_workers=None) if recovered else stage_inputs
+            native = await self._evaluate_wfo(ctx, native_inputs, poll_interval_s)
+            if recovered:
+                native = replace(native, details={**native.to_plain_dict(), 'source_path': recovered['native']['source_path']})
+            if self._active_run and not recovered and stage_inputs.wfo_json_path is None:
+                self._stage_runs.prepare_next_child(self._active_run['run_id'], self._owner_id)
+                self._active_job = None
+                self._job_started = False
+            legacy_inputs = replace(stage_inputs, wfo_json_path=recovered['legacy']['artifact_path'], wfo_workers=None) if recovered else replace(stage_inputs, wfo_json_path=None)
+            legacy = await self._evaluate_wfo(ctx, legacy_inputs, poll_interval_s, legacy_bar_exits=True)
+            if recovered:
+                legacy = replace(legacy, details={**legacy.to_plain_dict(), 'source_path': recovered['legacy']['source_path']})
+            if self._active_run and not recovered and all(result.artifact_path and result.artifact_sha256 and result.details.get('source_path') for result in (native, legacy)):
+                from backend_nautilus.campaign.stage_runs import _verified_wfo_recovery
+                refs = {name: {'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256,
+                               'source_path': result.details['source_path']}
+                        for name, result in (('native', native), ('legacy', legacy))}
+                ref = 'dual-wfo-recovery-v1:' + json.dumps(refs, sort_keys=True, separators=(',', ':'))
+                if _verified_wfo_recovery(ref, self._active_run['input_sha256']):
+                    self._stage_runs.set_dual_wfo_output(self._active_run['run_id'], self._owner_id, refs)
+            models = {name: {**result.to_plain_dict(), 'verdict': result.verdict.value,
+                             'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256}
+                      for name, result in (('native', native), ('legacy', legacy))}
+            failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
+                           if result.verdict != Verdict.PASS), None)
+            if native.details.get('source_path') and native.details.get('source_path') == legacy.details.get('source_path'):
+                failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
+                                                       artifact_sha256=None, reason='exit model outputs share a path'))
+            if not failed:
+                try:
+                    payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
+                    from backend_nautilus.campaign.stage_runs import wfo_pair_matches
+                    if not wfo_pair_matches(*payloads):
+                        raise ValueError('WFO run identity or fold windows mismatch')
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
+                        artifact_path=None, artifact_sha256=None, reason=str(exc)))
+            details = {**native.to_plain_dict(), 'exit_models': models}
+            if failed:
+                details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
+            return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "sensitivity":
             return await self._evaluate_sensitivity(ctx, stage_inputs, poll_interval_s)
         if gate_id == "scenarios":
@@ -1131,12 +1284,15 @@ class CampaignDriver:
         poll_interval_s: float,
         *,
         extra_evaluate_kwargs: Optional[dict] = None,
+        expected_exit_model: Optional[str] = None,
+        legacy_bar_exits: bool = False,
     ) -> GateResult:
         if results_dir is None:
             is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
             results_dir, spawn_error = await self._spawn_backtest(
                 gate_id=gate_id, date_from=is_from, date_to=is_to,
                 poll_interval_s=poll_interval_s,
+                **({'legacy_bar_exits': True} if legacy_bar_exits else {}),
             )
             if results_dir is None:
                 logging.getLogger(__name__).warning('%s child failed: %s', gate_id, spawn_error)
@@ -1149,6 +1305,15 @@ class CampaignDriver:
         except (OSError, ValueError) as exc:
             return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
                                        artifact_sha256=None, reason=f'metrics snapshot failed: {exc}')
+        if expected_exit_model is not None:
+            try:
+                actual_model = json.loads(artifact).get('exit_model')
+            except (ValueError, AttributeError):
+                actual_model = None
+            if actual_model != expected_exit_model:
+                return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=snapshot,
+                    artifact_sha256=hashlib.sha256(artifact).hexdigest(),
+                    reason=f'expected exit_model {expected_exit_model!r}, got {actual_model!r}')
         result = gate.evaluate(ctx, results_dir=results_dir, metrics_path=snapshot,
                                artifact_bytes=artifact, **(extra_evaluate_kwargs or {}))
         details = {**result.to_plain_dict(), 'source_results_dir': str(results_dir)}
@@ -1157,9 +1322,24 @@ class CampaignDriver:
             for name in ('equity', 'trades'):
                 try:
                     path, data = self._snapshot_artifact(str(Path(results_dir) / f'{name}.json'))
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    if expected_exit_model is not None:
+                        return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=snapshot,
+                            artifact_sha256=result.artifact_sha256,
+                            reason=f'{expected_exit_model} {name} snapshot failed: {exc}')
                     continue
                 companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
+                if expected_exit_model is not None:
+                    from backend_nautilus.campaign.performance import _check_sealed_ref
+                    try:
+                        payload = json.loads(artifact)
+                        if 'companion_sha256' not in payload:
+                            raise ValueError('producer companion seals missing')
+                        _check_sealed_ref(payload, name, companions[name])
+                    except Exception as exc:
+                        return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=snapshot,
+                            artifact_sha256=result.artifact_sha256,
+                            reason=f'{expected_exit_model} {name} companion mismatch: {exc}')
             details['companion_artifacts'] = companions
             details['companion_binding'] = {'candidate_id': ctx.candidate_id, 'gate_id': gate_id,
                                             'metrics_sha256': result.artifact_sha256,
@@ -1301,7 +1481,8 @@ class CampaignDriver:
                                              'digests': {name: ref['sha256'] for name, ref in companions.items()}}})
 
     async def _evaluate_wfo(
-        self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
+        self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float,
+        legacy_bar_exits: bool = False,
     ) -> GateResult:
         gate = WfoGate(self._store, accept_warning=stage_inputs.accept_wfo_warning,
                        max_fold_profit_share=stage_inputs.wfo_max_fold_profit_share)
@@ -1312,7 +1493,7 @@ class CampaignDriver:
                 date_from=is_from, date_to=is_to, poll_interval_s=poll_interval_s,
                 seconds_per_day=stage_inputs.wfo_seconds_per_day,
                 fixed_overhead_s=stage_inputs.wfo_fixed_overhead_s,
-                workers=stage_inputs.wfo_workers,
+                workers=stage_inputs.wfo_workers, legacy_bar_exits=legacy_bar_exits,
             )
             if wfo_json_path is None:
                 logging.getLogger(__name__).warning('WFO child failed: %s', spawn_error)
@@ -1320,7 +1501,18 @@ class CampaignDriver:
                     gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
                     artifact_sha256=None, reason='WFO run failed',
                 )
-        return gate.evaluate(ctx, wfo_json_path=wfo_json_path)
+        source_path = str(Path(wfo_json_path).resolve())
+        try:
+            snapshot, raw = self._snapshot_artifact(wfo_json_path)
+            payload = json.loads(raw)
+            expected = 'bar_close_heuristic' if legacy_bar_exits else 'native_bracket'
+            if not wfo_exit_model_matches(payload, expected):
+                raise ValueError(f'fold exit_model does not match {expected}')
+        except (OSError, ValueError, TypeError) as exc:
+            return engine_error_result(gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                                       artifact_sha256=None, reason=f'WFO read-back failed: {exc}')
+        result = gate.evaluate(ctx, wfo_json_path=snapshot)
+        return replace(result, details={**result.to_plain_dict(), 'source_path': source_path})
 
     async def _evaluate_sensitivity(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
@@ -1720,7 +1912,8 @@ class CampaignDriver:
         return brief_execution_argv(brief, stage=stage)
 
     async def _spawn_backtest(
-        self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float
+        self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float,
+        legacy_bar_exits: bool = False,
     ):
         """Spawnea `run_backtest_nautilus.py` (Replay Nautilus por default;
         `--use-nautilus-cache` SOLO cuando `gate_id == 'cribado'`) sobre
@@ -1790,6 +1983,10 @@ class CampaignDriver:
             cmd_args.extend(
                 ["--use-nautilus-cache", "--execution-mode", "compat_fixed_slippage"]
             )
+        if legacy_bar_exits:
+            if gate_id != 'replay':
+                raise ValueError('legacy exit model is only supported for replay')
+            cmd_args.append('--legacy-bar-exits')
         _assert_no_cache_flag_for_stage(gate_id, cmd_args)
 
         try:
@@ -1837,7 +2034,7 @@ class CampaignDriver:
     async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float,
                          seconds_per_day: Optional[float] = None,
                          fixed_overhead_s: Optional[float] = None,
-                         workers: Optional[int] = None):
+                         workers: Optional[int] = None, legacy_bar_exits: bool = False):
         """Spawnea `run_wfo_nautilus.py` sobre `[date_from, date_to]`
         (NUNCA un flag de cache -- `run_wfo_nautilus.py` no expone ninguno,
         ver `wfo_routes.py`'s propia nota de fidelidad), espera su
@@ -1861,6 +2058,8 @@ class CampaignDriver:
             cmd_args += ["--fixed-overhead-s", repr(float(fixed_overhead_s))]
         if workers is not None:
             cmd_args += ["--workers", str(workers)]
+        if legacy_bar_exits:
+            cmd_args.append('--legacy-bar-exits')
         _assert_no_cache_flag_for_stage("wfo", cmd_args)
         try:
             job = await self._jobs.spawn(

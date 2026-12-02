@@ -65,6 +65,9 @@ def _write_synthetic_outputs_matching_argv(argv, **overrides):
     # guard #4 passes, unless the caller overrides them explicitly.
     overrides.setdefault("slippage_pct", float(argv[argv.index("--slippage-pct") + 1]))
     overrides.setdefault("fees_pct", float(argv[argv.index("--fees-pct") + 1]))
+    overrides.setdefault("extra_metrics", {}).setdefault(
+        "exit_model", "bar_close_heuristic" if "--legacy-bar-exits" in argv else "native_bracket"
+    )
     _write_synthetic_outputs(
         output_dir, strategy=strategy, date_from=date_from, date_to=date_to, **overrides
     )
@@ -367,7 +370,13 @@ def test_run_segment_echoes_exit_model(tmp_path, monkeypatch):
 
 def test_run_segment_defaults_exit_model_when_absent(tmp_path, monkeypatch):
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
-        _write_synthetic_outputs_matching_argv(argv)
+        output_dir = _write_synthetic_outputs_matching_argv(argv)
+        metrics_path = os.path.join(output_dir, 'metrics.json')
+        with open(metrics_path, encoding='utf-8') as fh:
+            metrics = json.load(fh)
+        del metrics['exit_model']
+        with open(metrics_path, 'w', encoding='utf-8') as fh:
+            json.dump(metrics, fh)
         return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)

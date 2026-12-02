@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 
 from backend_nautilus.campaign.contracts import GATE_TARGETS, GateResult, Verdict
 from backend_nautilus.campaign.errors import (
@@ -187,6 +188,7 @@ def apply_gate_result(
     gate_result: GateResult,
     *,
     ts_ms: int,
+    before_commit=None,
 ) -> int:
     """Entrypoint fusionado (design.md D-3): la UNICA via publica hacia los
     14 estados gate-owned de la cadena (todo salvo `IDEA`, `GENERATED`,
@@ -233,6 +235,15 @@ def apply_gate_result(
     """
     _guard_verdict_recognized(gate_result.verdict)
     _guard_identity(store, gate_result.campaign_id, gate_result.candidate_id)
+    if (gate_result.gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL)
+            and 'exit_models' in gate_result.details):
+        from backend_nautilus.campaign.stage_runs import verify_replay_snapshots
+        try:
+            verify_replay_snapshots(gate_result.to_plain_dict()['exit_models'])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                                  details={**gate_result.to_plain_dict(),
+                                           'reason': f'replay snapshot verification failed: {exc}'})
     details_json = json.dumps(gate_result.to_plain_dict())
 
     if gate_result.verdict in (Verdict.INCONCLUSIVE, Verdict.ENGINE_ERROR):
@@ -290,6 +301,19 @@ def apply_gate_result(
 
     _guard_legal_edge(from_state, to_state)
 
+    try:
+        return _apply_gate_transition(store, gate_result, details_json, from_state, to_state, ts_ms, before_commit)
+    except SnapshotVerificationError as exc:
+        error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                        details={**gate_result.to_plain_dict(), 'reason': str(exc)})
+        return apply_gate_result(store, error, ts_ms=ts_ms)
+
+
+class SnapshotVerificationError(ValueError):
+    """The stage evidence changed before its transaction committed."""
+
+
+def _apply_gate_transition(store, gate_result, details_json, from_state, to_state, ts_ms, before_commit):
     return store.apply_gate_evidence_and_transition(
         campaign_id=gate_result.campaign_id,
         candidate_id=gate_result.candidate_id,
@@ -304,6 +328,7 @@ def apply_gate_result(
         ts_ms=ts_ms,
         actor=f"gate:{gate_result.gate_id}",
         reason=None,
+        before_commit=before_commit,
     )
 
 

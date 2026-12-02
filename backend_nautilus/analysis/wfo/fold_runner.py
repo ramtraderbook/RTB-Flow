@@ -58,6 +58,7 @@ def _build_replay_argv(
     data_dir: str,
     strategies_dir: str,
     output_dir: str,
+    legacy_bar_exits: bool = False,
 ) -> list[str]:
     """Construye el argv de un Replay Nautilus canonico para un segmento.
 
@@ -83,6 +84,8 @@ def _build_replay_argv(
         "--output", output_dir,
         "--execution-mode", "nautilus_trade_fill",
     ]
+    if legacy_bar_exits:
+        argv.append("--legacy-bar-exits")
     # Guardrail de fidelidad #1 — belt-and-suspenders explicit raise (nunca
     # bare assert): el argv jamas puede llevar el flag de cache ni faltarle
     # el modo canonico.
@@ -101,8 +104,20 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     round 1: harden `run_segment` itself, the shared seam both scenarios
     and WFO folds funnel through, instead of relying on each caller to
     pre-clean)."""
-    resolved_root = os.path.realpath(allowed_root)
-    resolved_path = os.path.realpath(path)
+    def canonical(value):
+        resolved = os.path.realpath(value)
+        # Windows realpath can add the extended prefix only to the path that
+        # happens to exist while parallel folds are creating the output root.
+        if os.name == 'nt':
+            if resolved.startswith('\\\\?\\UNC\\'):
+                resolved = '\\\\' + resolved[8:]
+            elif resolved.startswith('\\\\?\\'):
+                resolved = resolved[4:]
+            resolved = os.path.normcase(resolved)
+        return resolved
+
+    resolved_root = canonical(allowed_root)
+    resolved_path = canonical(path)
     # judgment-day round 3 re-judge (FIX 4): require STRICT containment —
     # the previous `and resolved_path != resolved_root` allowance let
     # `_scoped_rmtree(root, root)` delete the ENTIRE allowed root without
@@ -147,6 +162,8 @@ def run_segment(
     python_exe: str,
     fold_id: int,
     segment_label: str,
+    legacy_bar_exits: bool = False,
+    verify_exit_model: bool = False,
 ) -> SegmentMetrics:
     # G5 (judgment-day round 1, hardened in round 2) — pre-clean, mirroring
     # `scenarios/runner.py`'s `_scoped_rmtree`. `os.makedirs(..., exist_ok=True)`
@@ -182,6 +199,7 @@ def run_segment(
         data_dir=data_dir,
         strategies_dir=strategies_dir,
         output_dir=output_dir,
+        legacy_bar_exits=legacy_bar_exits,
     )
 
     seg_days = (date.fromisoformat(seg_to) - date.fromisoformat(seg_from)).days + 1
@@ -284,6 +302,13 @@ def run_segment(
             f"requested strategy={strategy!r} date_from={seg_from!r} date_to={seg_to!r}, "
             f"but read back strategy={metrics_strategy!r} date_from={metrics_date_from!r} "
             f"date_to={metrics_date_to!r} — refusing a possibly-stale fresh replay read-back"
+        )
+
+    expected_exit_model = "bar_close_heuristic" if legacy_bar_exits else "native_bracket"
+    if verify_exit_model and m.get("exit_model") != expected_exit_model:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: exit_model={m.get('exit_model')!r} "
+            f"does not match requested {expected_exit_model!r}"
         )
 
     execution_mode = m.get("execution_mode")
@@ -487,6 +512,7 @@ def run_folds(
                 out_root=out_root,
                 fold_id=spec.fold_id,
                 segment_label=label,
+                verify_exit_model=True,
                 **timing,
                 **replay_kwargs,
             )
@@ -560,6 +586,7 @@ def run_fold(
     timeout_safety: float = 3.0,
     fixed_overhead_s: float = 600.0,
     python_exe: str = sys.executable,
+    legacy_bar_exits: bool = False,
 ) -> FoldResult:
     """Corre IS y luego OOS de un fold via subprocess, arma el `FoldResult`.
 
@@ -589,6 +616,8 @@ def run_fold(
         python_exe=python_exe,
         fold_id=spec.fold_id,
         segment_label="is",
+        verify_exit_model=True,
+        legacy_bar_exits=legacy_bar_exits,
     )
     oos_metrics = run_segment(
         seg_from=spec.oos_from,
@@ -609,6 +638,8 @@ def run_fold(
         python_exe=python_exe,
         fold_id=spec.fold_id,
         segment_label="oos",
+        verify_exit_model=True,
+        legacy_bar_exits=legacy_bar_exits,
     )
 
     return _fold_result(spec, is_metrics, oos_metrics)

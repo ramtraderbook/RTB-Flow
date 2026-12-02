@@ -184,6 +184,7 @@ def optimize_fold(
             out_root=out_root,
             fold_id=spec.fold_id,
             segment_label=f"trial_{trial.number}_is",
+            verify_exit_model=True,
             **replay_kwargs,
         )
 
@@ -246,6 +247,7 @@ def optimize_fold(
         out_root=out_root,
         fold_id=spec.fold_id,
         segment_label="best_oos",
+        verify_exit_model=True,
         **replay_kwargs,
     )
 
