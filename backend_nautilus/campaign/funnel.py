@@ -3,7 +3,8 @@ import json
 import hashlib
 from pathlib import Path
 
-from backend_nautilus.campaign.store import _open_db
+from backend_nautilus.campaign.store import CampaignStore, _open_db
+from backend_nautilus.campaign.stage_runs import verified_dual_replay
 
 
 class FunnelConflict(ValueError):
@@ -272,6 +273,14 @@ class FunnelStore:
         if (not _has_marker(gate, member['position'], boundary) or not artifact_sha256 or replay_gate_result_id <= boundary
                 or not conn.execute('SELECT 1 FROM campaign_transitions WHERE gate_result_id=? AND campaign_id=? AND candidate_id=?', (replay_gate_result_id, campaign_id, candidate_id)).fetchone()):
             raise NonDecisive('Replay lacks fresh transition-backed artifact')
+        if verdict == 'PASS':
+            # Use this transaction's connection: winner selection must not race
+            # an absent or altered durable Replay receipt.
+            view = object.__new__(CampaignStore)
+            view._conn = conn
+            view._db_path = self.db_path
+            if not verified_dual_replay(view, campaign_id, candidate_id, replay_gate_result_id):
+                raise NonDecisive('dual replay proof required')
         conn.execute('INSERT INTO campaign_funnel_attempts VALUES (?,?,?,?,?,?,?)',
                      (campaign_id, member['position'], candidate_id, replay_gate_result_id, verdict, artifact_sha256, now_ms))
         if verdict == 'PASS':

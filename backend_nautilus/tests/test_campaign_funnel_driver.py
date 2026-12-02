@@ -9,7 +9,7 @@ from backend_nautilus.campaign.funnel import FunnelStore
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _IS_FROM, _IS_TO, _NOW_MS, _OOS_FROM, _OOS_TO,
     _count_rows, _make_driver, _make_store, _run, _seed_campaign,
-    _seed_candidate_at, _write_metrics,
+    _seed_candidate_at, _seed_dual_replay_proof, _write_metrics, _write_replay_companions,
 )
 
 
@@ -22,21 +22,36 @@ def _advance(driver, tmp_path, candidate, stage, result_class, trades=1):
     path = tmp_path / (candidate + stage + result_class)
     dates = (_OOS_FROM, _OOS_TO) if stage == 'oos' else (_IS_FROM, _IS_TO)
     _write_metrics(path, {'date_from': dates[0], 'date_to': dates[1],
-                          'result_class': result_class, 'total_trades': trades})
+                          'result_class': result_class, 'total_trades': trades,
+                          **({'exit_model': 'native_bracket'} if stage == 'replay' else {})})
+    if stage == 'replay':
+        _write_replay_companions(path)
+        legacy = tmp_path / (candidate + stage + 'legacy')
+        def produce():
+            _write_metrics(legacy, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+                                    'result_class': result_class, 'total_trades': trades,
+                                    'exit_model': 'bar_close_heuristic'})
+            _write_replay_companions(legacy)
+            return str(legacy), 'done', None
+        driver._jobs._plan.append(produce)
     return _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(**{stage + '_results_dir': str(path)})))
 
 
 def _fresh_replay(driver, tmp_path, candidate, result_class):
-    path = tmp_path / (candidate + 'fresh' + result_class)
-    def produce():
-        _write_metrics(path, {'date_from': _IS_FROM, 'date_to': _IS_TO,
-                              'result_class': result_class, 'total_trades': 1,
-                              'validation_status': 'WARNING' if result_class == 'BLOCKED' else 'OK',
-                              'execution_mode': 'nautilus_trade_fill'})
-        return str(path), 'done', None
-    driver._jobs._plan.append(produce)
+    def produce(model):
+        def output():
+            path = tmp_path / (candidate + 'fresh' + result_class + model)
+            _write_metrics(path, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+                                  'result_class': result_class, 'total_trades': 1,
+                                  'validation_status': 'WARNING' if result_class == 'BLOCKED' else 'OK',
+                                  'execution_mode': 'nautilus_trade_fill', 'exit_model': model})
+            _write_replay_companions(path)
+            return str(path), 'done', None
+        return output
+    before = len(driver._jobs.spawn_calls)
+    driver._jobs._plan.extend([produce('native_bracket'), produce('bar_close_heuristic')])
     result = _run(driver.advance(now_ms=_NOW_MS))
-    assert len(driver._jobs.spawn_calls) == 1
+    assert len(driver._jobs.spawn_calls) == before + 2
     return result
 
 
@@ -100,10 +115,10 @@ def test_funnel_fresh_replay_requires_native_mode(tmp_path, mode):
             payload['execution_mode'] = mode
         _write_metrics(path, payload)
         return str(path), 'done', None
-    jobs._plan.append(produce)
+    jobs._plan.extend([produce, produce])
     result = _run(driver.advance(now_ms=_NOW_MS))
     assert result.verdict == Verdict.ENGINE_ERROR
-    assert len(jobs.spawn_calls) == 1
+    assert len(jobs.spawn_calls) == 2
     assert funnel.status('camp1')['attempts'] == []
     assert funnel.status('camp1')['funnel']['winner_candidate_id'] is None
 
@@ -127,7 +142,8 @@ def test_funnel_sequence_and_oos(tmp_path):
     assert funnel.status('camp1')['funnel']['winner_candidate_id'] == 'b'
     _state(db, 'c', 'LATENCY_PASSED')
     before = _count_rows(db, 'campaign_oos_looks')
-    _busy(c, 'funnel_not_winner', db)
+    # A nonwinner cannot obtain dual PASS proof; that guard denies first.
+    _busy(c, 'dual_replay_required', db)
     assert _count_rows(db, 'campaign_oos_looks') == before
     _state(db, 'b', 'LATENCY_PASSED')
     assert _advance(b, tmp_path, 'b', 'oos', 'VALIDATED').verdict == Verdict.PASS
@@ -245,6 +261,7 @@ def test_open_rejected_during_claimed_stage(tmp_path, monkeypatch, stage, suppli
     driver, jobs = _driver(store, tmp_path, 'a')
     _advance(driver, tmp_path, 'a', 'cribado', 'SCREENING')
     if stage == 'oos':
+        _seed_dual_replay_proof(store, tmp_path, candidate_id='a')
         _state(db, 'a', 'LATENCY_PASSED')
     funnel = FunnelStore(db)
     original = driver._stage_runs.claim
@@ -263,7 +280,8 @@ def test_open_rejected_during_claimed_stage(tmp_path, monkeypatch, stage, suppli
     assert not jobs.spawn_calls
 
 
-@pytest.mark.parametrize('stage,supplied,reason', [('replay', False, 'funnel_not_frozen'), ('replay', True, 'funnel_requires_fresh_replay'), ('oos', False, 'funnel_not_winner'), ('oos', True, 'funnel_not_winner')])
+# A nonwinner cannot obtain dual PASS proof; that guard denies before claiming OOS.
+@pytest.mark.parametrize('stage,supplied,reason', [('replay', False, 'funnel_not_frozen'), ('replay', True, 'funnel_requires_fresh_replay'), ('oos', False, 'dual_replay_required'), ('oos', True, 'dual_replay_required')])
 def test_funnel_opened_before_claim_rechecks_admission(tmp_path, monkeypatch, stage, supplied, reason):
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
@@ -275,6 +293,7 @@ def test_funnel_opened_before_claim_rechecks_admission(tmp_path, monkeypatch, st
     funnel = FunnelStore(db)
     original = driver._stage_runs.claim
     before = _count_rows(db, 'campaign_gate_results')
+    oos_runs_before = sum(run['stage'] == 'oos' for run in driver._stage_runs.list_runs('a'))
     def claim(*args, **kwargs):
         funnel.open_funnel('camp1')
         if stage == 'replay' and not supplied:
@@ -287,7 +306,10 @@ def test_funnel_opened_before_claim_rechecks_admission(tmp_path, monkeypatch, st
     assert exc.value.reason == reason
     assert _count_rows(db, 'campaign_gate_results') == before
     assert not jobs.spawn_calls
-    assert driver._stage_runs.list_runs('a')[-1]['status'] == 'RELEASED'
+    if stage == 'oos':
+        assert sum(run['stage'] == 'oos' for run in driver._stage_runs.list_runs('a')) == oos_runs_before
+    else:
+        assert driver._stage_runs.list_runs('a')[-1]['status'] == 'RELEASED'
 
 
 @pytest.mark.parametrize('reserved,last', [(False, False), (True, False), (False, True)])

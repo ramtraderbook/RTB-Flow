@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 
 import pytest
 
@@ -6,7 +7,7 @@ from backend_nautilus.campaign.process_identity import ProcessIdentity
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _make_driver, _make_store, _seed_campaign,
-    _seed_candidate_at, _count_rows, _NOW_MS,
+    _seed_candidate_at, _seed_dual_replay_proof, _count_rows, _NOW_MS,
 )
 
 
@@ -112,12 +113,16 @@ def test_acquired_completes_with_evidence(tmp_path):
 def test_evidence_only_gate_does_not_claim(tmp_path):
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'SENSITIVITY_PASSED')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    _seed_dual_replay_proof(store, tmp_path)
+    with sqlite3.connect(db) as con:
+        con.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='cand1'")
     runs = StageRunStore(db, lambda: 100, Probe())
+    before = runs.list_runs()
     driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
     driver._stage_runs = runs
     asyncio.run(driver.advance(now_ms=_NOW_MS))
-    assert runs.list_runs() == []
+    assert runs.list_runs() == before
 
 
 @pytest.mark.parametrize('has_pid', [True, False])

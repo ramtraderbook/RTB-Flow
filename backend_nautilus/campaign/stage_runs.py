@@ -1,6 +1,7 @@
 """Durable campaign stage ownership with conservative process recovery."""
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from contextlib import contextmanager
@@ -11,6 +12,68 @@ from backend_nautilus.campaign.schema import CREATE_CAMPAIGN_STAGE_RUNS, CREATE_
 
 from backend_nautilus.campaign.process_identity import ProbeError
 from backend_nautilus.campaign.store import CampaignStore, _open_db
+
+
+def dual_replay_evidence_ref(gate_result_id, models):
+    """Seal the model-indexed receipt independently of its mutable details."""
+    encoded = json.dumps(models, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return f'dual-replay-v1:{gate_result_id}:{hashlib.sha256(encoded).hexdigest()}'
+
+
+def verified_dual_replay(store, campaign_id, candidate_id, gate_id=None):
+    """Require a sealed, transition-backed PASS and revalidate its evidence."""
+    conn = store._conn
+    try:
+        row = conn.execute("""SELECT g.* FROM campaign_gate_results g
+            JOIN campaign_transitions t ON t.gate_result_id=g.id
+            AND t.campaign_id=g.campaign_id AND t.candidate_id=g.candidate_id
+            WHERE g.campaign_id=? AND g.candidate_id=? AND g.gate_id='replay'
+            AND g.verdict='PASS' AND t.to_state='REPLAY_PASSED'
+            ORDER BY g.id DESC LIMIT 1""", (campaign_id, candidate_id)).fetchone()
+        if row is None or (gate_id is not None and row['id'] != gate_id):
+            return False
+        models = json.loads(row['details_json'])['exit_models']
+        seal = dual_replay_evidence_ref(row['id'], models)
+        if not conn.execute("""SELECT 1 FROM campaign_stage_runs WHERE campaign_id=?
+            AND candidate_id=? AND stage='replay' AND status='COMPLETE' AND evidence_ref=?""",
+            (campaign_id, candidate_id, seal)).fetchone():
+            return False
+        from backend_nautilus.campaign.reporting import _verify_artifact_hash, _verify_artifact_refs
+        from backend_nautilus.campaign.performance import _companion_binding, _check_sealed_ref
+        if not isinstance(models, dict) or set(models) != {'native', 'legacy'}:
+            return False
+        candidate = store.get_candidate(candidate_id)
+        payloads = []
+        for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
+            model = models[name]
+            if not isinstance(model, dict) or model.get('verdict') != 'PASS':
+                return False
+            metric_row = {'artifact_path': model['artifact_path'],
+                          'artifact_sha256': model['artifact_sha256'], 'gate_id': 'replay'}
+            raw = _verify_artifact_hash(candidate_id=candidate_id, gate_id='replay', row=metric_row)
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or payload.get('exit_model') != tag:
+                return False
+            if payload.get('strategy_yaml_sha256') != candidate['yaml_sha256']:
+                return False
+            refs = model['companion_artifacts']
+            if not isinstance(refs, dict) or set(refs) != {'equity', 'trades'}:
+                return False
+            if not _companion_binding(metric_row, model, refs, candidate_id):
+                return False
+            _verify_artifact_refs(candidate_id=candidate_id, gate_id='replay', refs=refs,
+                                  required=('equity', 'trades'))
+            for key, ref in refs.items():
+                _check_sealed_ref(payload, key, ref)
+            payloads.append(payload)
+        native, legacy = models['native'], models['legacy']
+        if (native['artifact_path'] != row['artifact_path'] or native['artifact_sha256'] != row['artifact_sha256']
+                or native['source_results_dir'] == legacy['source_results_dir']):
+            return False
+        return all(payloads[0].get(key) == payloads[1].get(key)
+                   for key in ('strategy', 'date_from', 'date_to'))
+    except Exception:
+        return False
 
 
 class StageRunError(RuntimeError):
@@ -106,7 +169,9 @@ class StageRunStore:
                     raise ProbeError('current process identity unavailable')
             except ProbeError:
                 return ClaimResult(dict(row) if row else None, False, 'identity_unknown')
-            if row and row['plan_sha256'] == plan_sha256 and row['input_sha256'] == input_sha256 and row['output_ref']:
+            # A single Replay output cannot prove a dual-model stage. After
+            # proving both old processes gone, abandon it and rerun both models.
+            if row and stage != 'replay' and row['plan_sha256'] == plan_sha256 and row['input_sha256'] == input_sha256 and row['output_ref']:
                 path = Path(row['output_ref'])
                 artifact = path / 'metrics.json' if row['stage'] in ('cribado', 'replay', 'oos') else path
                 try:
@@ -147,6 +212,18 @@ class StageRunStore:
             if row['status'] != 'SPAWNING':
                 raise StageRunError('run already spawned')
             conn.execute("UPDATE campaign_stage_runs SET status='RUNNING', child_pid=?, child_created_at=? WHERE run_id=?", (child_pid, child_created_at, run_id))
+
+    def prepare_next_child(self, run_id, owner_id):
+        """Rearm only after proving the previous child is gone."""
+        with self._transaction() as conn:
+            row = self._owned(conn, run_id, owner_id)
+            if row['child_pid'] is not None:
+                try:
+                    if self._observed(row['child_pid'], row['child_created_at']) != 'gone':
+                        raise StageRunError('previous child still alive')
+                except ProbeError as exc:
+                    raise StageRunError('previous child identity unknown') from exc
+            conn.execute("UPDATE campaign_stage_runs SET status='SPAWNING', child_pid=NULL, child_created_at=NULL, output_ref=NULL WHERE run_id=?", (run_id,))
 
     def set_output(self, run_id, owner_id, output_ref):
         with self._transaction() as conn:

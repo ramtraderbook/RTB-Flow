@@ -1262,12 +1262,71 @@ def build_candidate_status_report(
                             raise ValueError('minimum trades differs')
                         if verdict is Verdict.PASS and count < threshold:
                             verdict = Verdict.FAIL
+                    models = details.get('exit_models')
+                    table = store._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaign_stage_runs'").fetchone()
+                    seal = None
+                    if table:
+                        seal = store._conn.execute(
+                            "SELECT evidence_ref FROM campaign_stage_runs WHERE candidate_id=? AND stage='replay' AND status='COMPLETE' AND evidence_ref LIKE ?",
+                            (candidate_id, f'dual-replay-v1:{row["id"]}:%'),
+                        ).fetchone()
+                    if seal:
+                        from backend_nautilus.campaign.stage_runs import dual_replay_evidence_ref
+                        if models is None or seal['evidence_ref'] != dual_replay_evidence_ref(row['id'], models):
+                            raise ValueError('dual replay receipt seal differs')
+                    elif models is not None:
+                        raise ValueError('dual replay receipt lacks independent seal')
+                    if models is not None:
+                        if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
+                            raise ValueError('invalid dual replay evidence')
+                        native, legacy = models['native'], models['legacy']
+                        if (not isinstance(native, Mapping) or not isinstance(legacy, Mapping)
+                                or native.get('artifact_path') != row['artifact_path']
+                                or native.get('artifact_sha256') != row['artifact_sha256']
+                                or payload.get('exit_model') != 'native_bracket'):
+                            raise ValueError('native replay identity differs')
+                        legacy_path = legacy['artifact_path']
+                        legacy_raw = Path(legacy_path).read_bytes()
+                        refs = legacy.get('companion_artifacts', {})
+                        binding = legacy.get('companion_binding', {})
+                        if (not isinstance(refs, Mapping) or not isinstance(binding, Mapping)
+                                or binding.get('metrics_sha256') != legacy.get('artifact_sha256')
+                                or binding.get('candidate_id') != candidate_id
+                                or binding.get('gate_id') != 'replay'
+                                or binding.get('digests') != {name: ref['sha256'] for name, ref in refs.items()}):
+                            raise ValueError('legacy companion binding differs')
+                        for ref in refs.values():
+                            if hashlib.sha256(Path(ref['path']).read_bytes()).hexdigest() != ref['sha256']:
+                                raise ValueError('legacy companion digest differs')
+                        if hashlib.sha256(legacy_raw).hexdigest() != legacy['artifact_sha256']:
+                            raise ValueError('legacy replay digest differs')
+                        other = json.loads(legacy_raw)
+                        if (not isinstance(other, Mapping) or other.get('exit_model') != 'bar_close_heuristic'
+                                or other.get('strategy') != payload.get('strategy')
+                                or other.get('date_from') != payload.get('date_from')
+                                or other.get('date_to') != payload.get('date_to')
+                                or legacy_path == row['artifact_path']):
+                            raise ValueError('legacy replay identity differs')
+                        assert_content_bound(artifact_path=legacy_path, stored_hash=other.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                        legacy_verdict, _ = _replay_verdict(other)
+                        legacy_minimum = legacy.get('min_trades_check')
+                        if isinstance(minimum, Mapping):
+                            count, threshold = other.get('total_trades'), minimum.get('min_trades')
+                            if (not _is_integer_count(count) or not isinstance(legacy_minimum, Mapping)
+                                    or legacy_minimum.get('min_trades') != threshold
+                                    or legacy_minimum.get('total_trades') != count
+                                    or legacy_minimum.get('below_min') is not (count < threshold)):
+                                raise ValueError('legacy minimum trades differs')
+                            if count < threshold and legacy_verdict is Verdict.PASS:
+                                legacy_verdict = Verdict.FAIL
+                        if stored_verdict == Verdict.PASS.value and (legacy_verdict is not Verdict.PASS or legacy.get('verdict') != 'PASS'):
+                            raise ValueError('legacy replay verdict differs')
                     # Only a PASS grants anything. The classifier reads this checkout's
                     # fidelity status, so historical non-PASS verdicts recorded under an
                     # earlier policy stay as stored; an unsupported PASS is refused.
                     if stored_verdict == Verdict.PASS.value and verdict is not Verdict.PASS:
                         raise ValueError('replay verdict differs')
-                except (ValueError, TypeError, UnicodeError, ContentMismatchError) as exc:
+                except (ValueError, TypeError, UnicodeError, ContentMismatchError, OSError, KeyError) as exc:
                     raise ReportIntegrityError('replay artifact evidence disagrees') from exc
             except ReportIntegrityError as exc:
                 exc.public_gate_id = gate_id

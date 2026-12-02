@@ -6,7 +6,7 @@ import pytest
 
 from backend_nautilus.campaign import machine
 from backend_nautilus.campaign.contracts import GateResult, Verdict
-from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at, _seed_dual_replay_proof
 
 
 def setup_funnel(tmp_path, entries, k=2):
@@ -28,13 +28,39 @@ def setup_funnel(tmp_path, entries, k=2):
     return db, store, funnel
 
 
-def test_attempt_binds_persisted_replay_evidence(tmp_path):
+def test_missing_dual_proof_cannot_select_funnel_winner(tmp_path):
+    from backend_nautilus.campaign.funnel import NonDecisive
     db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0)])
     funnel.freeze('camp', 1)
     gate_id = _replay(store, 'a', 'PASS')
+    with pytest.raises(NonDecisive, match='dual replay proof required'):
+        funnel.record_attempt('camp', gate_id, 3)
+    state = funnel.status('camp')
+    assert state['funnel']['status'] == 'FROZEN'
+    assert state['funnel']['winner_candidate_id'] is None
+    assert state['attempts'] == []
+    assert not funnel.is_oos_eligible('camp', 'a')
+
+
+def _driver_replay(store, tmp_path, candidate):
+    from backend_nautilus.tests import test_campaign_driver as helpers
+    original = helpers._write_metrics
+    def write_metrics(path, payload):
+        original(path, {**payload, 'execution_mode': 'nautilus_trade_fill'})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(helpers, '_write_metrics', write_metrics)
+        _seed_dual_replay_proof(store, tmp_path, campaign_id='camp', candidate_id=candidate)
+    return store._conn.execute("SELECT id FROM campaign_gate_results WHERE campaign_id='camp' AND candidate_id=? AND gate_id='replay' ORDER BY id DESC LIMIT 1", (candidate,)).fetchone()[0]
+
+
+def test_attempt_binds_persisted_replay_evidence(tmp_path):
+    db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0)])
+    funnel.freeze('camp', 1)
+    gate_id = _driver_replay(store, tmp_path, 'a')
     funnel.record_attempt('camp', gate_id, 3)
     attempt = funnel.status('camp')['attempts'][0]
-    assert (attempt['candidate_id'], attempt['verdict'], attempt['artifact_sha256']) == ('a', 'PASS', 'hash')
+    gate = store._conn.execute('SELECT artifact_sha256 FROM campaign_gate_results WHERE id=?', (gate_id,)).fetchone()
+    assert (attempt['candidate_id'], attempt['verdict'], attempt['artifact_sha256']) == ('a', 'PASS', gate['artifact_sha256'])
     assert funnel.is_oos_eligible('camp', 'a')
 
 
@@ -103,7 +129,7 @@ def test_attempts_and_oos(tmp_path):
     assert funnel.next_decisive('camp')['candidate_id'] == 'a'
     funnel.record_attempt('camp', _replay(store, 'a', 'FAIL'), 2)
     assert funnel.next_decisive('camp')['candidate_id'] == 'b'
-    funnel.record_attempt('camp', _replay(store, 'b', 'PASS'), 3)
+    funnel.record_attempt('camp', _driver_replay(store, tmp_path, 'b'), 3)
     assert funnel.status('camp')['funnel']['status'] == 'WINNER'
     assert not funnel.is_oos_eligible('camp', 'a')
     assert funnel.is_oos_eligible('camp', 'b')
@@ -116,7 +142,7 @@ def test_recording_the_same_replay_result_twice_is_a_noop(tmp_path):
     result already recorded must not raise nor add a second attempt."""
     db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0), ('b', 'PASS', 1, 0)])
     funnel.freeze('camp', 1)
-    winner = _replay(store, 'a', 'PASS')
+    winner = _driver_replay(store, tmp_path, 'a')
     funnel.record_attempt('camp', winner, 2)
     funnel.record_attempt('camp', winner, 3)
     state = funnel.status('camp')
@@ -188,7 +214,7 @@ def test_downstream_rejection_invalidates_prior_next_member_replay(tmp_path):
     from backend_nautilus.campaign.funnel import NonDecisive
     db, store, funnel = setup_funnel(tmp_path, [('a', 'PASS', 2, 0), ('b', 'PASS', 1, 0)])
     funnel.freeze('camp', 1)
-    funnel.record_attempt('camp', _replay(store, 'a', 'PASS'), 2)
+    funnel.record_attempt('camp', _driver_replay(store, tmp_path, 'a'), 2)
     old = _replay(store, 'b', 'PASS')
     store._conn.execute("UPDATE campaign_candidates SET state='REPLAY_PASSED' WHERE candidate_id='a'")
     machine.apply_gate_result(store, GateResult(gate_id='wfo', campaign_id='camp', candidate_id='a',
@@ -198,7 +224,7 @@ def test_downstream_rejection_invalidates_prior_next_member_replay(tmp_path):
     assert not [a for a in funnel.status('camp')['attempts'] if a['candidate_id'] == 'b']
     with pytest.raises(NonDecisive):
         funnel.record_attempt('camp', old, 4)
-    fresh = _replay(store, 'b', 'PASS')
+    fresh = _driver_replay(store, tmp_path, 'b')
     funnel.record_attempt('camp', fresh, 5)
     assert funnel.status('camp')['funnel']['winner_candidate_id'] == 'b'
     assert funnel.is_oos_eligible('camp', 'b')

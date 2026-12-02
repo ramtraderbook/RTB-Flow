@@ -176,12 +176,17 @@ def test_driver_companions_and_report(tmp_path, stage, monkeypatch):
     from backend_nautilus.campaign.reporting import build_candidate_status_report
     db, store = d._make_store(tmp_path)
     d._seed_campaign(db, 'camp1')
-    d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED' if stage == 'replay' else 'LATENCY_PASSED')
+    d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    if stage == 'oos':
+        d._seed_dual_replay_proof(store, tmp_path)
+        store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
+        store._conn.commit()
     directory = tmp_path / ('run' if stage == 'replay' else '2026-05-01_2026-05-31')
-    d._write_metrics(directory, {'date_from': d._IS_FROM if stage == 'replay' else d._OOS_FROM, 'date_to': d._IS_TO if stage == 'replay' else d._OOS_TO, 'result_class': 'VALIDATED'})
+    d._write_metrics(directory, {'date_from': d._IS_FROM if stage == 'replay' else d._OOS_FROM, 'date_to': d._IS_TO if stage == 'replay' else d._OOS_TO, 'result_class': 'VALIDATED', 'exit_model': 'native_bracket'})
     (directory / 'equity.json').write_text('[]')
     (directory / 'trades.json').write_text('[]')
-    driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+    jobs = d._legacy_replay_jobs(tmp_path) if stage == 'replay' else d._FakeJobManager([])
+    driver = d._make_driver(store, tmp_path, job_manager=jobs)
     kwargs = {stage + '_results_dir': str(directory)}
     result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(**kwargs)))
     assert result.verdict.value == 'PASS'
@@ -200,15 +205,18 @@ def test_driver_companions_and_report(tmp_path, stage, monkeypatch):
     store.close()
 
 
-def test_driver_snapshot_error_is_fail_soft(tmp_path, monkeypatch):
+def test_replay_companion_snapshot_error_is_fail_closed(tmp_path, monkeypatch):
+    """Replay evidence failure cannot advance or change the candidate state."""
     from backend_nautilus.tests import test_campaign_driver as d
     db, store = d._make_store(tmp_path)
     d._seed_campaign(db, 'camp1')
     d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     directory = tmp_path / 'run'
-    d._write_metrics(directory, {'date_from': d._IS_FROM, 'date_to': d._IS_TO, 'result_class': 'VALIDATED'})
+    d._write_metrics(directory, {'date_from': d._IS_FROM, 'date_to': d._IS_TO, 'result_class': 'VALIDATED', 'exit_model': 'native_bracket'})
     (directory / 'equity.json').write_text('[]')
-    driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
+    driver = d._make_driver(store, tmp_path, job_manager=d._legacy_replay_jobs(tmp_path))
+    candidate_before = d._read_candidate(db, 'cand1')
+    transitions_before = d._count_rows(db, 'campaign_transitions', candidate_id='cand1')
     original = driver._snapshot_artifact
     def snapshot(path):
         if path.endswith('equity.json'):
@@ -216,7 +224,10 @@ def test_driver_snapshot_error_is_fail_soft(tmp_path, monkeypatch):
         return original(path)
     monkeypatch.setattr(driver, '_snapshot_artifact', snapshot)
     result = d._run(driver.advance(now_ms=d._NOW_MS, stage_inputs=d.StageInputs(replay_results_dir=str(directory))))
-    assert result.verdict.value == 'PASS' and result.details['companion_artifacts'] == {}
+    assert result.verdict.value == 'ENGINE_ERROR'
+    assert result.gate_id == 'replay'
+    assert d._read_candidate(db, 'cand1') == candidate_before
+    assert d._count_rows(db, 'campaign_transitions', candidate_id='cand1') == transitions_before
     store.close()
 
 
@@ -421,7 +432,10 @@ def test_oos_snapshot_failure_refuses_gate_result(tmp_path, monkeypatch):
     from backend_nautilus.tests import test_campaign_driver as d
     db, store = d._make_store(tmp_path)
     d._seed_campaign(db, 'camp1')
-    d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+    d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    d._seed_dual_replay_proof(store, tmp_path)
+    store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
+    store._conn.commit()
     directory = tmp_path / 'run'
     d._write_metrics(directory, {'date_from': d._OOS_FROM, 'date_to': d._OOS_TO, 'result_class': 'VALIDATED'})
     driver = d._make_driver(store, tmp_path, job_manager=d._FakeJobManager([]))
@@ -542,7 +556,10 @@ def test_jd006_oos_snapshot_failure_does_not_publish_source(tmp_path, monkeypatc
     db, store = d._make_store(tmp_path)
     try:
         d._seed_campaign(db, 'camp1')
-        d._seed_candidate_at(db, 'camp1', 'cand1', 'LATENCY_PASSED')
+        d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+        d._seed_dual_replay_proof(store, tmp_path)
+        store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
+        store._conn.commit()
         gid = gate(db, 'latency', artifact(tmp_path / 'latency.json', {}), {'age_days': 0})
         with sqlite3.connect(db) as con:
             con.execute(

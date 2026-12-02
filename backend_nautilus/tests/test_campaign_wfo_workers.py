@@ -13,7 +13,7 @@ def test_recovered_wfo_with_workers_completes_and_releases_claim(tmp_path):
     from backend_nautilus.campaign.stage_runs import StageRunStore
     from backend_nautilus.tests.test_campaign_driver import (
         _FakeJobManager, _make_driver, _make_store, _seed_campaign,
-        _seed_candidate_at, _write_wfo, _NOW_MS,
+        _seed_candidate_at, _seed_dual_replay_proof, _write_wfo, _NOW_MS,
     )
     class Probe:
         dead = False
@@ -23,7 +23,8 @@ def test_recovered_wfo_with_workers_completes_and_releases_claim(tmp_path):
             return ProcessIdentity(not self.dead, None if self.dead else 1.0)
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'REPLAY_PASSED')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
+    _seed_dual_replay_proof(store, tmp_path)
     probe = Probe()
     runs = StageRunStore(db, lambda: 100, probe)
     output = tmp_path / 'wfo.json'
@@ -44,7 +45,7 @@ def test_recovered_wfo_with_workers_completes_and_releases_claim(tmp_path):
     driver._evaluate_stage = original
     result = asyncio.run(driver.resume(now_ms=_NOW_MS, stage_inputs=inputs))
     assert result.verdict.value == 'PASS'
-    assert runs.list_runs()[0]['status'] == 'COMPLETE'
+    assert next(run for run in runs.list_runs() if run['stage'] == 'wfo')['status'] == 'COMPLETE'
     assert driver._active_run is None
     assert not jobs.spawn_calls
 

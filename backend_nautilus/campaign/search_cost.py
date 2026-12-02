@@ -87,6 +87,10 @@ def _attempts(conn, campaign_id):
         # fusionar trials; payloads sin version pueden omitir settings que los
         # distinguen, asi que cuentan solos (keyed por gate_result_id).
         config = data.get('execution_config') if data.get('identity_version') == IDENTITY_VERSION else None
+        # Earlier dual-Replay receipts included the exit model in v2 identity;
+        # it is validation evidence, not an additional search configuration.
+        if isinstance(config, dict):
+            config = {key: value for key, value in config.items() if key != 'exit_model'}
         yaml_sha = data.get('yaml_sha256') or row['yaml_sha256']
         complete = (data.get('config_complete') is True and isinstance(config, dict)
                     and bool(config) and isinstance(yaml_sha, str) and bool(yaml_sha)
