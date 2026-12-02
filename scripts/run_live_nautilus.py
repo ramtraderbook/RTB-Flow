@@ -4757,6 +4757,50 @@ def _should_delete_stale_stop_file(stop_file_path: str, cutoff: float) -> Option
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
+def _native_bracket_venue_precheck(api_key, api_secret, environment, *, symbol="BTCUSDT", api_factory=None):
+    """Fail-closed venue truth for --native-brackets before arming (T5).
+
+    Nautilus reconciliation cannot prove a flat start: the Binance adapter turns
+    report errors (e.g. HTTP 503 on the algo-order query) into empty lists, which
+    the engine accepts. So read open orders, open algo (conditional) orders and
+    position risk directly from the venue. Returns None only when all three reads
+    succeed, are well-formed and show no open order and no non-zero position for
+    ``symbol``; otherwise returns the refusal reason.
+    """
+    import asyncio
+
+    def _build_api():
+        from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+        from nautilus_trader.adapters.binance.common.urls import get_http_base_url
+        from nautilus_trader.adapters.binance.futures.http.account import BinanceFuturesAccountHttpAPI
+        from nautilus_trader.adapters.binance.http.client import BinanceHttpClient
+        from nautilus_trader.common.component import LiveClock
+
+        clock = LiveClock()
+        base_url = get_http_base_url(BinanceAccountType.USDT_FUTURES, environment, False)
+        client = BinanceHttpClient(clock=clock, api_key=api_key, api_secret=api_secret, base_url=base_url)
+        return BinanceFuturesAccountHttpAPI(client, clock)
+
+    async def _read():
+        api = (api_factory or _build_api)()
+        orders = await api.query_open_orders(symbol=symbol)
+        algos = await api.query_open_algo_orders(symbol=symbol)
+        risks = await api.query_futures_position_risk(symbol=symbol)
+        if not all(isinstance(x, list) for x in (orders, algos, risks)):
+            raise TypeError("unexpected response shape")
+        positions = [r for r in risks if r.symbol == symbol and float(r.positionAmt) != 0.0]
+        return orders, algos, positions
+
+    try:
+        orders, algos, positions = asyncio.run(_read())
+    except Exception as exc:  # any read/parse failure: venue truth unknown
+        return f"venue state could not be read ({type(exc).__name__}: {exc})"
+    if orders or algos or positions:
+        return (f"venue has {len(orders)} open order(s), {len(algos)} open algo order(s) "
+                f"and {len(positions)} open position(s) for {symbol}")
+    return None
+
+
 def main() -> None:
     # ── Process-start timestamp — captured as early as possible ──────────────
     # Used for stale stop-file cleanup when no parent-provided cutoff is available
@@ -5163,6 +5207,20 @@ def main() -> None:
             sys.exit(1)
 
         live_config.testnet_exec = True
+        if live_config.native_bracket_exits:
+            from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment as _BEnv
+
+            _venue_problem = _native_bracket_venue_precheck(
+                testnet_exec_api_key, testnet_exec_api_secret, _BEnv.TESTNET,
+            )
+            if _venue_problem is not None:
+                print(
+                    f"ERROR: --native-brackets refused: {_venue_problem}. Native bracket orders are not "
+                    "persisted across restarts; flatten and cancel all orders (including conditional "
+                    "orders), then restart.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         live_config.exec_enabled = os.getenv("TESTNET_EXEC_ENABLED", "false").lower() == "true"
         live_config.exec_dry_run = os.getenv("TESTNET_EXEC_DRY_RUN", "true").lower() != "false"
         # G14 (defensive/consistency fix, fix/live-order-lifecycle-r1): use the

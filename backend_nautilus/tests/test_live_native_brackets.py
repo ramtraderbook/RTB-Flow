@@ -237,3 +237,65 @@ def test_stale_venue_stop_fill_is_labelled_stop_loss():
     src = inspect.getsource(yss.YAMLSignalStrategy.on_order_filled)
     assert 'getattr(self, "_bracket_sl_trailing_raised", False)\n' in src.replace("\r\n", "\n")
     assert 'and not getattr(self, "_bracket_sl_venue_stale", False)' in src
+
+
+# ── T5: fail-closed venue truth before arming (testnet) ─────────────────────
+
+
+class _FakeApi:
+    def __init__(self, orders=(), algos=(), risks=(), boom=None):
+        self.orders, self.algos, self.boom = list(orders), list(algos), boom
+        self.risks = list(risks) if risks is not None else None
+        self.calls = []
+
+    async def query_open_orders(self, symbol=None):
+        self.calls.append(("orders", symbol))
+        return self.orders
+
+    async def query_open_algo_orders(self, symbol=None):
+        self.calls.append(("algos", symbol))
+        if self.boom:
+            raise self.boom
+        return self.algos
+
+    async def query_futures_position_risk(self, symbol=None):
+        self.calls.append(("risk", symbol))
+        return self.risks
+
+
+def _risk(amt, symbol="BTCUSDT"):
+    return SimpleNamespace(symbol=symbol, positionAmt=amt)
+
+
+def _precheck(api):
+    rl = _run_live_module()
+    return rl._native_bracket_venue_precheck("k", "s", None, symbol="BTCUSDT", api_factory=lambda: api)
+
+
+def test_precheck_passes_only_when_venue_is_verifiably_flat():
+    api = _FakeApi(risks=[_risk("0.000"), _risk("1.5", symbol="ETHUSDT")])
+    assert _precheck(api) is None
+    assert api.calls == [("orders", "BTCUSDT"), ("algos", "BTCUSDT"), ("risk", "BTCUSDT")]
+
+
+@pytest.mark.parametrize("api,needle", [
+    (_FakeApi(orders=["o"]), "1 open order(s)"),
+    (_FakeApi(algos=["a"]), "1 open algo order(s)"),
+    (_FakeApi(risks=[_risk("-0.002")]), "1 open position(s)"),
+    (_FakeApi(boom=RuntimeError("HTTP 503")), "venue state could not be read (RuntimeError: HTTP 503)"),
+    (_FakeApi(risks=[_risk("not-a-number")]), "venue state could not be read"),
+    (_FakeApi(risks=None), "venue state could not be read"),
+])
+def test_precheck_refuses_dirty_or_unknown_venue_state(api, needle):
+    if api.risks is None:
+        api.risks = "malformed"
+    problem = _precheck(api)
+    assert problem is not None and needle in problem
+
+
+def test_precheck_is_wired_into_the_testnet_lane_before_the_node():
+    import inspect
+
+    src = inspect.getsource(_run_live_module().main)
+    call = src.index("_native_bracket_venue_precheck(")
+    assert src.index("live_config.testnet_exec = True") < call < src.index("TradingNode(")
