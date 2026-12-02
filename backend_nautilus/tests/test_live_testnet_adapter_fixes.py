@@ -182,6 +182,27 @@ def test_real_cache_position_side(side_name):
     assert result == {'side': 'LONG' if side_name == 'BUY' else 'SHORT', 'qty': abs(float(position.signed_qty)), 'avg_price': float(position.avg_px_open)}
 
 
+def test_mainnet_post_connect_preserves_tracked_position():
+    from nautilus_trader.cache.cache import Cache
+    from nautilus_trader.model.enums import OmsType
+    from backend_nautilus.live.execution_gate import ExecutionGate
+    from scripts import run_live_nautilus as live
+
+    position = _real_position()
+    cache = Cache()
+    cache.add_position(position, OmsType.NETTING)
+    venue_position = live._read_real_portfolio_position(
+        SimpleNamespace(cache=cache), position.instrument_id, raise_on_error=True)
+    gate = ExecutionGate(enabled=True, dry_run=False)
+    strategy = SimpleNamespace(_config=SimpleNamespace(execution_gate=gate),
+                               _current_position=venue_position)
+    live._run_post_connect_position_check(
+        SimpleNamespace(cache=cache), strategy, position.instrument_id, {'outcome': 'fresh_start'})
+    assert gate.enabled is True
+    assert gate._tripped is False
+    assert strategy._post_connect_position_alert == {'action': 'noop', 'reason': 'position_tracked'}
+
+
 def test_missing_cache_is_unknown():
     from scripts import run_live_nautilus as live
     assert live._read_real_portfolio_position(SimpleNamespace(), 'BTC') is None
