@@ -286,26 +286,50 @@ def test_search_cost_with_producer_metadata(tmp_path):
     assert summary == {'trials':1, 'by_stage_family':{'cribado':1,'replay':1}}
 
 
-@pytest.mark.parametrize('stage', ['replay','wfo'])
-def test_crash_between_transition_and_stage_seal(tmp_path, monkeypatch, stage):
-    from backend_nautilus.campaign.stage_runs import StageRunStore
-    _, store = setup(tmp_path)
-    reps = [lambda tag=tag: replay(tmp_path/tag, tag) for tag in TAGS[:2 if DUAL else 1]]
-    wfos = [lambda i=i: wfo(tmp_path/f'W{i}.json', i, 'none') for i in range(2 if DUAL else 1)]
+@pytest.mark.parametrize('stage', ['replay', 'wfo'])
+@pytest.mark.parametrize('boundary', ['before_commit', 'after_commit'])
+def test_crash_at_atomic_verdict_boundaries(tmp_path, monkeypatch, stage, boundary):
+    db, store = setup(tmp_path)
+    reps = [lambda tag=tag: replay(tmp_path/tag, tag) for tag in TAGS]
+    wfos = [lambda i=i: wfo(tmp_path/f'W{i}.json', i, 'none') for i in range(2)]
     if stage == 'wfo':
         assert advance(tmp_path, store, reps)[0].verdict.value == 'PASS'
-    def interrupted(*a, **k):
-        raise KeyboardInterrupt('crash before seal')
+    pre, post = (('CRIBADO_PASSED', 'REPLAY_PASSED') if stage == 'replay'
+                 else ('REPLAY_PASSED', 'WFO_PASSED'))
+    apply = store.apply_gate_evidence_and_transition
+    def interrupted(**kwargs):
+        if boundary == 'before_commit':
+            callback = kwargs['before_commit']
+            def crash_in_transaction(conn, result_id):
+                callback(conn, result_id)
+                raise KeyboardInterrupt('simulated crash')
+            kwargs['before_commit'] = crash_in_transaction
+        result = apply(**kwargs)
+        raise KeyboardInterrupt('simulated crash')
     with monkeypatch.context() as mp:
-        mp.setattr(StageRunStore,'complete',interrupted)
-        with pytest.raises(KeyboardInterrupt, match='crash before seal'):
+        mp.setattr(store, 'apply_gate_evidence_and_transition', interrupted)
+        with pytest.raises(KeyboardInterrupt, match='simulated crash'):
             advance(tmp_path, store, reps if stage == 'replay' else wfos)
+    with sqlite3.connect(db) as con:
+        verdicts = con.execute('SELECT verdict FROM campaign_gate_results WHERE candidate_id=? AND gate_id=?', ('cand1', stage)).fetchall()
+        statuses = con.execute('SELECT status FROM campaign_stage_runs WHERE candidate_id=? AND stage=?', ('cand1', stage)).fetchall()
+    assert statuses
+    assert store.get_candidate('cand1')['state'] == (pre if boundary == 'before_commit' else post)
+    assert verdicts == ([] if boundary == 'before_commit' else [('PASS',)])
+    assert (statuses[-1][0] == 'COMPLETE') == (boundary == 'after_commit')
+    if boundary == 'before_commit':
+        r, calls = advance(tmp_path, store, reps if stage == 'replay' else wfos)
+        assert r.verdict.value == 'PASS' and r.gate_id == stage
+        assert len(calls) in (0, 2)
+        assert store.get_candidate('cand1')['state'] == post
     if stage == 'replay':
-        r, _ = advance(tmp_path, store, wfos)
+        r, calls = advance(tmp_path, store, wfos)
+        assert r.gate_id == 'wfo' and len(calls) == 2
     else:
         path = tmp_path/'sensitivity.json'; h._write_robustness(path)
-        r, _ = advance(tmp_path, store, [], stage_inputs=StageInputs(robustness_json_path=str(path),
+        r, calls = advance(tmp_path, store, [], stage_inputs=StageInputs(robustness_json_path=str(path),
             sensitivity_thresholds=h.SensitivityThresholds(dsr_min=h.DSR_MIN)))
+        assert r.gate_id == 'sensitivity' and calls == []
     assert r.verdict.value == 'PASS'
 
 

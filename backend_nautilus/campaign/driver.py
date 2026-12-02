@@ -202,7 +202,7 @@ from backend_nautilus.campaign.gates.live_gates import (
     PaperParityGate,
     TestnetEvidenceGate,
 )
-from backend_nautilus.campaign.machine import apply_gate_result, mint
+from backend_nautilus.campaign.machine import apply_gate_result, mint, SnapshotVerificationError
 from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_binding, replay_identity, verify_oat_artifact
 
 
@@ -944,12 +944,45 @@ class CampaignDriver:
             if self._active_run and gate_id in ('replay', 'wfo'):
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'stage_run_id': self._active_run['run_id']})
-            gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+            before_commit = None
+            atomic_dual = (self._active_run and gate_id in ('replay', 'wfo')
+                           and gate_result.verdict == Verdict.PASS)
+            if atomic_dual:
+                models = gate_result.to_plain_dict()['exit_models']
+                def before_commit(conn, result_id):
+                    from backend_nautilus.campaign.stage_runs import (
+                        verify_replay_snapshots, wfo_pair_matches, wfo_exit_model_matches,
+                    )
+                    try:
+                        if gate_id == 'replay':
+                            verify_replay_snapshots(models)
+                        else:
+                            payloads = []
+                            for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
+                                item = models[name]
+                                raw = Path(item['artifact_path']).read_bytes()
+                                if hashlib.sha256(raw).hexdigest() != item['artifact_sha256']:
+                                    raise ValueError(f'{name} snapshot digest mismatch')
+                                payload = json.loads(raw)
+                                if not wfo_exit_model_matches(payload, tag):
+                                    raise ValueError(f'{name} snapshot exit model mismatch')
+                                payloads.append(payload)
+                            if not wfo_pair_matches(*payloads):
+                                raise ValueError('WFO snapshot pair mismatch')
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                        raise SnapshotVerificationError(f'{gate_id} snapshot verification failed: {exc}') from exc
+                    self._stage_runs._owned(conn, self._active_run['run_id'], self._owner_id)
+                    seal = (dual_replay_evidence_ref if gate_id == 'replay' else dual_wfo_evidence_ref)(result_id, models)
+                    conn.execute("UPDATE campaign_stage_runs SET status='COMPLETE', completed_at_ms=?, evidence_ref=? WHERE run_id=?",
+                                 (self._clock(), seal, self._active_run['run_id']))
+            gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms, before_commit=before_commit)
             stored_result = self._store._conn.execute(
                 'SELECT verdict, details_json FROM campaign_gate_results WHERE id=?', (gate_result_id,)).fetchone()
             if stored_result['verdict'] != gate_result.verdict.value:
                 gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
                                       details=json.loads(stored_result['details_json']))
+            if atomic_dual and gate_result.verdict == Verdict.PASS:
+                self._active_run = None
             if self._active_run and gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                 evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
                 self._stage_runs.complete(self._active_run['run_id'], self._owner_id, evidence_ref=evidence_ref)
