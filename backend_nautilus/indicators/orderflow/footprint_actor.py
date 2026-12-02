@@ -357,9 +357,9 @@ class FootprintActor(Actor):
         pending = self._calc._pending_by_tf.get(tf, ())
         if (active is not None and period_start_ms > active.period_start_ms and tf not in seen
                 and active.awaiting and not active.fp
-                and any(period_start_ms < t['timestamp'] <= period_start_ms + duration_ms for t in pending)):
+                and any(period_start_ms <= t['timestamp'] < period_start_ms + duration_ms for t in pending)):
             self._calc.open_period(tf, period_start_ms, allow_cold_skip=True)
-            self._calc._ingest_pending(tf)
+            self._calc._ingest_pending(tf, include_start=True)
         seen.add(tf)
         self._bar_seen_tfs = seen
 

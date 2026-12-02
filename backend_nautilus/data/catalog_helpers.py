@@ -152,6 +152,12 @@ BAR_SPECS: dict[str, tuple[int, int, BarAggregation]] = {
 }
 
 
+def canonical_sort_bars(bars: list[Bar]) -> list[Bar]:
+    """Canonicalize equal-ts_init bars before Nautilus's stable engine sort."""
+    ranks = {(step, agg): rank for rank, (_, step, agg) in enumerate(BAR_SPECS.values())}
+    return sorted(bars, key=lambda bar: (bar.ts_init, ranks[(bar.bar_type.spec.step, bar.bar_type.spec.aggregation)]))
+
+
 def trade_ticks_from_df(df, instrument) -> list[TradeTick]:
     ticks = []
     for i, row in enumerate(df.itertuples(index=False)):
@@ -300,7 +306,7 @@ def bars_from_df(df, instrument, *, carry: BarCarry | None = None, window_end_ms
     src = df[["timestamp", "price", "quantity"]].copy()
     next_carry = dict(carry.last) if carry is not None else {}
     next_pending = dict(carry.pending) if carry is not None else {}
-    for rank, (tf, (dur_ms, step, agg)) in enumerate(BAR_SPECS.items()):
+    for tf, (dur_ms, step, agg) in BAR_SPECS.items():
         work = src.copy()
         work["period_start"] = (work["timestamp"] // dur_ms) * dur_ms
         grouped = work.groupby("period_start", sort=True).agg(
@@ -372,10 +378,8 @@ def bars_from_df(df, instrument, *, carry: BarCarry | None = None, window_end_ms
                     close=instrument.make_price(float(row.close)),
                     volume=instrument.make_qty(float(row.volume)),
                     ts_event=ts_ns,
-                    # Distinct nanoseconds enforce canonical timeframe order
-                    # before any millisecond-precision boundary trade, even
-                    # when the catalog returns partitions in arbitrary order.
-                    ts_init=ts_ns - len(BAR_SPECS) + rank,
+                    # Preserve the master's timestamp while preceding boundary ticks.
+                    ts_init=ts_ns - 1,
                 )
             )
     if carry is not None:

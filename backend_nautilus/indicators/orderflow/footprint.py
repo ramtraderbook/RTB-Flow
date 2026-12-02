@@ -407,7 +407,7 @@ class FootprintCalculator:
             else:
                 del self._pending_by_tf[tf]
 
-    def _ingest_pending(self, timeframe: str, *, on_ingested=None) -> int:
+    def _ingest_pending(self, timeframe: str, *, on_ingested=None, include_start: bool = False) -> int:
         pending = self._pending_by_tf.get(timeframe)
         if not pending:
             return 0
@@ -420,7 +420,7 @@ class FootprintCalculator:
                 remaining.append(trade)
                 continue
             self._pending_count -= 1
-            if ts <= bar.period_start_ms:
+            if ts < bar.period_start_ms or (ts == bar.period_start_ms and not include_start):
                 logger.error(
                     "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
                     ts, timeframe, bar.period_start_ms, bar.period_end_ms,

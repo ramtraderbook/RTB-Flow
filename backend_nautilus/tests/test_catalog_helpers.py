@@ -96,9 +96,7 @@ class TestBarConversion:
         df = _make_synthetic_df()
         instrument = make_instrument()
         bars = bars_from_df(df, instrument)
-        offsets = {'5-MINUTE-LAST': 5, '15-MINUTE-LAST': 4, '1-HOUR-LAST': 3,
-                   '4-HOUR-LAST': 2, '1-DAY-LAST': 1}
-        assert all(b.ts_init == b.ts_event - offsets[str(b.bar_type.spec)] for b in bars)
+        assert all(b.ts_init == b.ts_event - 1 for b in bars)
 
         bars_5m = [b for b in bars if "-5-MINUTE-" in str(b.bar_type)]
         # live emits a bar per period (Nautilus time_bars_build_with_no_updates=True); see test_bar_semantics_live_parity.py
@@ -136,7 +134,7 @@ def _bars_from_df_reference(df, instrument) -> list:
 
     bars = []
     src = df[["timestamp", "price", "quantity"]].copy()
-    for rank, (_, (dur_ms, step, agg)) in enumerate(BAR_SPECS.items()):
+    for _, (dur_ms, step, agg) in BAR_SPECS.items():
         work = src.copy()
         work["period_start"] = (work["timestamp"] // dur_ms) * dur_ms
         grouped = work.groupby("period_start", sort=True).agg(
@@ -168,7 +166,7 @@ def _bars_from_df_reference(df, instrument) -> list:
                     close=instrument.make_price(float(row.close)),
                     volume=instrument.make_qty(float(row.volume)),
                     ts_event=ts_ns,
-                    ts_init=ts_ns - 5 + rank,
+                    ts_init=ts_ns - 1,
                 )
             )
     return bars

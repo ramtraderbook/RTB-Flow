@@ -3182,6 +3182,7 @@ def main() -> None:
         BAR_SPECS,
         BarCarry,
         make_instrument,
+        canonical_sort_bars,
         trade_ticks_from_df,
         bars_from_df,
         quotes_from_trade_ticks,
@@ -3350,7 +3351,7 @@ def main() -> None:
             ticks = _filter_catalog_day_boundary(
                 ticks, end_ns, is_last_day, keep_final_day_boundary=False
             )
-            bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True)
+            bars = canonical_sort_bars(_filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True))
 
             if not ticks and not bars:
                 print(f"  [{day_str}] No data in catalog. Run:")

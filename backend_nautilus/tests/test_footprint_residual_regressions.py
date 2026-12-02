@@ -9,12 +9,13 @@ CALCULATORS = [FootprintCalculator, NativeFootprintCalculator]
 
 
 @pytest.mark.parametrize('cls', CALCULATORS)
-def test_cold_leading_gap_preserves_first_occupied_profile(cls):
+@pytest.mark.parametrize('offset', [0, 1])
+def test_cold_leading_gap_preserves_first_occupied_profile(cls, offset):
     cold, warm = Actor(cls), Actor(cls)
     warm.on_bar(bar(START+P))
     warm.on_bar(bar(START+2*P))
     for actor in (cold, warm):
-        actor.on_trade_tick(tick(START+2*P+1, 97000))
+        actor.on_trade_tick(tick(START+2*P+offset, 97000))
         actor.on_bar(bar(START+3*P))
     expected = warm._registry.get('footprint_profile_5m')
     assert sum(x['trade_count'] for x in expected) == 1
