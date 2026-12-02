@@ -1302,6 +1302,11 @@ class YAMLSignalStrategy(Strategy):
                 getattr(self, "_pending_native_entry", None) is not None
                 and getattr(self, "_native_open_trade", None) is None
             )
+            # Live only (T6): when flat with nothing in flight, cancel leftover
+            # reduce-only orders (failed/rejected cancels). The helper checks
+            # live mode, the opt-in and in-flight entries/exits itself.
+            if self._current_position is None:
+                self._live_sweep_orphan_protective_orders()
             if self._current_position is not None and not _entry_in_flight:
                 seg_low   = float(bar.low)
                 seg_high  = float(bar.high)
@@ -1331,9 +1336,6 @@ class YAMLSignalStrategy(Strategy):
                 # bar.low/high/close are always set on a Nautilus Bar event (no
                 # None-guard needed, unlike the old registry-key read which could
                 # be unset before the first bar).
-                if _bracket_mode and self._current_position is None:
-                    # Live only (T6): flat with nothing in flight -> cancel leftovers.
-                    self._live_sweep_orphan_protective_orders()
                 if _bracket_mode:
                     # Live only (T8/T9): bar-close backstop for the stop level as it
                     # stood at bar start — covers a rejected/cancelled venue SL and a
@@ -2331,7 +2333,10 @@ class YAMLSignalStrategy(Strategy):
         pos = self._current_position
         if pos is None or not self._config.live_mode or not getattr(self, "_native_bracket_exits", False):
             return False
-        if self._pending_native_exit is not None:
+        # Same rule as the trailing/condition paths: only a dispatched FULL close
+        # suppresses the backstop; a stuck partial bracket leg (source bracket_fill)
+        # must not leave the remainder without stop enforcement (JD round 2).
+        if self._pending_native_exit_blocks_conditions():
             return False
         sl = getattr(pos, "current_sl", None)
         if not sl:
