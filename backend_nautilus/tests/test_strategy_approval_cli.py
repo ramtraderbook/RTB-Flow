@@ -49,6 +49,37 @@ def _start_args(source, name, digest, key="key"):
             "--strategy-name", name, "--yaml-path", str(source), "--yaml-sha256", digest]
 
 
+def test_rejected_candidate_does_not_initialize_store(tmp_path):
+    source = tmp_path / 'source.yaml'
+    source.write_bytes(b'name: alpha\n')
+    db = tmp_path / 'approval.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE marker (value INTEGER)')
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = _cli(tmp_path, *_start_args(source, 'alpha', sha256_bytes(source.read_bytes())))
+    assert (result.returncode, result.stdout, result.stderr) == (2, '', 'campaign candidate missing or YAML hash mismatch\n')
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert not (tmp_path / 'staging').exists()
+
+
+def test_approval_store_closes_connections(tmp_path, monkeypatch):
+    original = sqlite3.connect
+    opened = []
+    class TrackingConnection(sqlite3.Connection):
+        closed = False
+        def close(self):
+            self.closed = True
+            return super().close()
+    def connect(*args, **kwargs):
+        connection = original(*args, factory=TrackingConnection, **kwargs)
+        opened.append(connection)
+        return connection
+    monkeypatch.setattr(sqlite3, 'connect', connect)
+    store = ApprovalStore(tmp_path / 'approval.db')
+    store.start('key', 'candidate', 'a' * 64)
+    assert opened and all(conn.closed for conn in opened)
+
+
 def test_missing_database_start_does_not_create_file(tmp_path):
     source = tmp_path / 'source.yaml'
     source.write_bytes(b'name: alpha\n')

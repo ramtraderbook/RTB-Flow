@@ -1618,6 +1618,10 @@ Purge/embargo rolling walk-forward over fresh Replay Nautilus segments
   the best-found params once on the untouched OOS window, and computes a real
   Deflated Sharpe from the honest completed-trial count.
 
+### Exit model
+
+`--legacy-bar-exits` selects legacy bar-close exits instead of the default native brackets. It is forwarded to every fold replay, including optimization trials; each fold segment's reported exit model is verified on read-back. Campaign runs WFO under both models and requires both to pass; this doubles WFO cost per candidate. See [Campaign pipeline](CAMPAIGN_PIPELINE.md#dual-exit-model-validation).
+
 ### WFO concurrency
 
 `--workers N` (integer >= 1, default 1) runs up to N independent fixed-param

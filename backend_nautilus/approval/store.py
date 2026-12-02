@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager, closing
 import sqlite3
 import time
 import uuid
@@ -111,10 +112,12 @@ class ApprovalStore:
                 if name not in columns:
                     db.execute(f"ALTER TABLE strategy_approval_operations ADD COLUMN {name} {ddl}")
 
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path)
-        db.row_factory = sqlite3.Row
-        return db
+    @contextmanager
+    def _connect(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            with db:
+                yield db
 
     @staticmethod
     def _operation(row: sqlite3.Row) -> Operation:

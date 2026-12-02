@@ -33,6 +33,7 @@ from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.driver import (
     CampaignDriver,
     StageInputs,
+    StageRunBusy,
     _assert_no_cache_flag_for_stage,
     _next_gate_id,
 )
@@ -160,9 +161,32 @@ def _count_rows(db_path: str, table: str, **where) -> int:
 
 
 def _write_metrics(path, payload: dict) -> None:
+    import hashlib
     merged = {"strategy": _STRATEGY, "strategy_yaml_sha256": _MINTED_HASH, **payload}
+    if merged.get('exit_model') and 'companion_sha256' not in merged:
+        merged['companion_sha256'] = {
+            name: hashlib.sha256(('[]' if merged['exit_model'] == 'native_bracket' else '[ ]').encode()).hexdigest()
+            for name in ('equity', 'trades')}
     path.mkdir(parents=True, exist_ok=True)
     (path / "metrics.json").write_text(json.dumps(merged), encoding="utf-8")
+
+
+def _write_replay_companions(path):
+    metrics = json.loads((path / 'metrics.json').read_text(encoding='utf-8'))
+    model = metrics.get('exit_model')
+    for name in ('equity', 'trades'):
+        (path / f'{name}.json').write_text('[]' if model != 'bar_close_heuristic' else '[ ]', encoding='utf-8')
+
+
+def _legacy_replay_jobs(tmp_path):
+    path = tmp_path / 'legacy_replay'
+    def make():
+        _write_metrics(path, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+                              'result_class': 'VALIDATED', 'total_trades': 25,
+                              'exit_model': 'bar_close_heuristic'})
+        _write_replay_companions(path)
+        return str(path), 'done', None
+    return _FakeJobManager([make])
 
 
 def _write_wfo(path, *, verdict: str = "PASS", folds: list | None = None) -> None:
@@ -173,6 +197,24 @@ def _write_wfo(path, *, verdict: str = "PASS", folds: list | None = None) -> Non
         "strategy_yaml_sha256": _MINTED_HASH,
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_native_wfo(path):
+    _write_wfo(path, folds=[{'is_window': [_IS_FROM, _IS_FROM],
+                             'oos_window': [_IS_TO, _IS_TO],
+                             'is_metrics': {'exit_model': 'native_bracket'},
+                             'oos_metrics': {'exit_model': 'native_bracket'}}])
+
+
+def _legacy_wfo_jobs(tmp_path):
+    path = tmp_path / 'legacy_wfo.json'
+    def produce():
+        _write_wfo(path, folds=[{'is_window': [_IS_FROM, _IS_FROM],
+                                 'oos_window': [_IS_TO, _IS_TO],
+                                 'is_metrics': {'exit_model': 'bar_close_heuristic'},
+                                 'oos_metrics': {'exit_model': 'bar_close_heuristic'}}])
+        return str(path), 'done', None
+    return _FakeJobManager([produce])
 
 
 def _write_robustness(path, **overrides) -> None:
@@ -300,7 +342,67 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _seed_dual_replay_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='cand1', consistent=False):
+    """Produce both Replay receipts through the driver for a pre-Replay fixture."""
+    date_from, date_to = store.get_in_sample_window(campaign_id)
+    candidate = store.get_candidate(candidate_id)
+    def output(model):
+        def produce():
+            path = tmp_path / f'dual-{candidate_id}-{model}'
+            _write_metrics(path, {'date_from': date_from, 'date_to': date_to,
+                                  'strategy_yaml_sha256': candidate['yaml_sha256'],
+                                  'result_class': 'VALIDATED', 'total_trades': 25,
+                                  'execution_mode': 'nautilus_trade_fill', 'exit_model': model})
+            _write_replay_companions(path)
+            if consistent:
+                import hashlib
+                raw = json.dumps([{} for _ in range(25)], separators=(',', ':') if model == 'native_bracket' else (', ', ': ')).encode()
+                (path / 'trades.json').write_bytes(raw)
+                metrics = json.loads((path / 'metrics.json').read_text(encoding='utf-8'))
+                metrics['companion_sha256']['trades'] = hashlib.sha256(raw).hexdigest()
+                (path / 'metrics.json').write_text(json.dumps(metrics), encoding='utf-8')
+            return str(path), 'done', None
+        return produce
+    jobs = _FakeJobManager([output('native_bracket'), output('bar_close_heuristic')])
+    driver = _make_driver(store, tmp_path, job_manager=jobs,
+                          campaign_id=campaign_id, candidate_id=candidate_id)
+    result = _run(driver.advance(now_ms=_NOW_MS, poll_interval_s=0))
+    assert result.verdict == Verdict.PASS
+    assert len(jobs.spawn_calls) == 2
+
+
+def _seed_dual_wfo_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='cand1'):
+    date_from, date_to = store.get_in_sample_window(campaign_id)
+    candidate = store.get_candidate(candidate_id)
+    def output(model):
+        def produce():
+            path = tmp_path / f'dual-wfo-{candidate_id}-{model}.json'
+            payload = {'run': {'strategy': _STRATEGY, 'date_from': date_from, 'date_to': date_to},
+                       'strategy_yaml_sha256': candidate['yaml_sha256'], 'verdict': 'PASS',
+                       'folds': [{'is_window': [date_from, date_from], 'oos_window': [date_to, date_to],
+                                  'is_metrics': {'exit_model': model}, 'oos_metrics': {'exit_model': model}}]}
+            path.write_text(json.dumps(payload), encoding='utf-8')
+            return str(path), 'done', None
+        return produce
+    jobs = _FakeJobManager([output('native_bracket'), output('bar_close_heuristic')])
+    driver = _make_driver(store, tmp_path, job_manager=jobs, campaign_id=campaign_id, candidate_id=candidate_id)
+    result = _run(driver.advance(now_ms=_NOW_MS, poll_interval_s=0))
+    assert result.verdict == Verdict.PASS
+    assert len(jobs.spawn_calls) == 2
+
+
 # ---------------------------------------------------------------------
+def _seed_post_replay(store, tmp_path, db_path, campaign_id, candidate_id, state, **kwargs):
+    """Produce verified Replay proof before restoring a later fixture state."""
+    _seed_candidate_at(db_path, campaign_id, candidate_id, "CRIBADO_PASSED", **kwargs)
+    _seed_dual_replay_proof(store, tmp_path, campaign_id=campaign_id, candidate_id=candidate_id)
+    if state != "REPLAY_PASSED":
+        _seed_dual_wfo_proof(store, tmp_path, campaign_id=campaign_id, candidate_id=candidate_id)
+        if state != "WFO_PASSED":
+            with sqlite3.connect(db_path) as con:
+                con.execute("UPDATE campaign_candidates SET state=? WHERE candidate_id=?", (state, candidate_id))
+
+
 # Pure guards -- no I/O, no CampaignDriver instance needed.
 # ---------------------------------------------------------------------
 
@@ -535,8 +637,9 @@ class TestAdvanceViaProvidedArtifacts:
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
         results_dir = tmp_path / "replay_run"
-        _write_metrics(results_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED"})
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        _write_metrics(results_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "exit_model": "native_bracket"})
+        _write_replay_companions(results_dir)
+        driver = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path))
         result = _run(
             driver.advance(
                 now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))
@@ -552,14 +655,19 @@ class TestAdvanceViaProvidedArtifacts:
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
         results_dir = tmp_path / "replay_run"
-        _write_metrics(results_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED"})
+        _write_metrics(results_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "exit_model": "native_bracket"})
         equity = b'[{"equity": 1000}]'
+        _write_replay_companions(results_dir)
         (results_dir / "equity.json").write_bytes(equity)
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        metrics_path = results_dir / 'metrics.json'
+        metrics = json.loads(metrics_path.read_text(encoding='utf-8'))
+        metrics['companion_sha256']['equity'] = hashlib.sha256(equity).hexdigest()
+        metrics_path.write_text(json.dumps(metrics), encoding='utf-8')
+        driver = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path))
         result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))))
         assert result.verdict == Verdict.PASS
         companions = result.details["companion_artifacts"]
-        assert set(companions) == {"equity"}
+        assert set(companions) == {"equity", "trades"}
         assert companions["equity"]["sha256"] == hashlib.sha256(equity).hexdigest()
         assert Path(companions["equity"]["path"]).read_bytes() == equity
 
@@ -638,10 +746,10 @@ class TestAdvanceViaProvidedArtifacts:
     def test_wfo_pass_via_provided_wfo_json_path(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "REPLAY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "REPLAY_PASSED")
         wfo_path = tmp_path / "wfo.json"
-        _write_wfo(wfo_path)
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        _write_native_wfo(wfo_path)
+        driver = _make_driver(store, tmp_path, job_manager=_legacy_wfo_jobs(tmp_path))
         result = _run(
             driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(wfo_json_path=str(wfo_path)))
         )
@@ -651,7 +759,7 @@ class TestAdvanceViaProvidedArtifacts:
     def test_sensitivity_pass_via_provided_robustness_json_path(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
         robustness_path = tmp_path / "robustness.json"
         _write_robustness(robustness_path)
         thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
@@ -672,7 +780,7 @@ class TestAdvanceViaProvidedArtifacts:
         """Sin override, el driver usa el ledger con piso de dos trials."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
         output = tmp_path / 'robustness.json'
         def produce():
             _write_robustness(output)
@@ -696,7 +804,8 @@ class TestAdvanceViaProvidedArtifacts:
         _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
         jobs = _FakeJobManager([])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
-        with pytest.raises(SensitivityReplayResultsDirUnavailableError):
+        # The dual-proof guard denies absence before sensitivity resolves a Replay directory.
+        with pytest.raises(StageRunBusy, match='dual_replay_required'):
             _run(
                 driver.advance(
                     now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=25)
@@ -704,6 +813,8 @@ class TestAdvanceViaProvidedArtifacts:
             )
         assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
         assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 0
+        assert _count_rows(db_path, "campaign_transitions", candidate_id="cand1") == 0
+        assert _count_rows(db_path, "campaign_stage_runs", candidate_id="cand1") == 0
         assert jobs.spawn_calls == []
 
     def test_sensitivity_ignores_non_pass_persisted_replay_rows(self, tmp_path):
@@ -723,12 +834,17 @@ class TestAdvanceViaProvidedArtifacts:
         )
         jobs = _FakeJobManager([])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
-        with pytest.raises(SensitivityReplayResultsDirUnavailableError):
+        # A non-PASS Replay row cannot satisfy the earlier dual-proof guard.
+        with pytest.raises(StageRunBusy, match='dual_replay_required'):
             _run(
                 driver.advance(
                     now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=25)
                 )
             )
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+        assert _count_rows(db_path, "campaign_transitions", candidate_id="cand1") == 0
+        assert _count_rows(db_path, "campaign_stage_runs", candidate_id="cand1") == 0
         assert jobs.spawn_calls == []
 
     def test_sensitivity_spawns_robustness_using_stage_inputs_replay_dir(self, tmp_path):
@@ -738,7 +854,7 @@ class TestAdvanceViaProvidedArtifacts:
         `--use-nautilus-cache`) y consume el artefacto que "produce"."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
         replay_dir = tmp_path / "replay_run"
         robustness_path = tmp_path / "robustness.json"
 
@@ -775,7 +891,7 @@ class TestAdvanceViaProvidedArtifacts:
         realista de "proceso reiniciado" / caller sin memoria del path)."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
         replay_dir = tmp_path / "replay_run"
         _seed_gate_result(
             db_path,
@@ -814,7 +930,7 @@ class TestAdvanceViaProvidedArtifacts:
         mismo contrato que `_spawn_backtest`/`_spawn_wfo` ya cumplen."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
 
         def _make_failure():
             return None, "error", "simulated subprocess crash"
@@ -839,7 +955,7 @@ class TestAdvanceViaProvidedArtifacts:
     def test_scenarios_pass_scans_results_root_no_spawn(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "SENSITIVITY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "SENSITIVITY_PASSED")
         results_root = tmp_path / "results"
         _write_scenarios(results_root, promotion_gate="ROBUST")
         jobs = _FakeJobManager([])
@@ -854,7 +970,7 @@ class TestAdvanceViaProvidedArtifacts:
     def test_latency_pass_scans_results_root_no_spawn(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "SCENARIOS_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "SCENARIOS_PASSED")
         latency_root = tmp_path / "latency_stress"
         _write_latency(latency_root, passes=True)
         jobs = _FakeJobManager([])
@@ -871,7 +987,7 @@ class TestAdvanceViaProvidedArtifacts:
     def test_oos_pass_via_provided_oos_results_dir_reveals_and_consumes(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "LATENCY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "LATENCY_PASSED")
         oos_dir = tmp_path / "oos_run"
         _write_metrics(oos_dir, {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED"})
         driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
@@ -893,7 +1009,7 @@ class TestAdvanceViaProvidedArtifacts:
         evidencia NULL/incorrecta en `campaign_oos_looks`."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "LATENCY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "LATENCY_PASSED")
         oos_dir = tmp_path / "oos_run"
         _write_metrics(oos_dir, {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED"})
         driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
@@ -917,7 +1033,7 @@ class TestAdvanceViaProvidedArtifacts:
     def test_approved_for_paper_pass_composes_scenarios_and_latency(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "OOS_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "OOS_PASSED")
         results_root = tmp_path / "results"
         _write_scenarios(results_root, promotion_gate="ROBUST")
         latency_root = results_root / "latency_stress"
@@ -1037,13 +1153,17 @@ _UNIQUE_SUFFIX = itertools.count()
 
 def _seeded_metrics(tmp_path, subdir: str, *, date_from=_IS_FROM, date_to=_IS_TO, **extra):
     path = tmp_path / f"{subdir}_{next(_UNIQUE_SUFFIX)}"
+    if subdir == 'replay_run':
+        extra.setdefault('exit_model', 'native_bracket')
     _write_metrics(path, {"date_from": date_from, "date_to": date_to, **extra})
+    if subdir == 'replay_run':
+        _write_replay_companions(path)
     return path
 
 
 def _seeded_wfo(tmp_path, name: str):
     path = tmp_path / f"{name}_{next(_UNIQUE_SUFFIX)}.json"
-    _write_wfo(path)
+    _write_native_wfo(path)
     return path
 
 
@@ -1142,9 +1262,10 @@ class TestMinTradesEnforcement:
         results_dir = tmp_path / "replay_run"
         _write_metrics(
             results_dir,
-            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "total_trades": 2},
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "total_trades": 2, "exit_model": "native_bracket"},
         )
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        _write_replay_companions(results_dir)
+        driver = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path))
         result = _run(
             driver.advance(
                 now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))
@@ -1163,9 +1284,10 @@ class TestMinTradesEnforcement:
         results_dir = tmp_path / "replay_run"
         _write_metrics(
             results_dir,
-            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "total_trades": 25},
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "total_trades": 25, "exit_model": "native_bracket"},
         )
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        _write_replay_companions(results_dir)
+        driver = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path))
         result = _run(
             driver.advance(
                 now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))
@@ -1213,22 +1335,27 @@ class TestResumabilityAcrossFreshDriverInstances:
 
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", seed_state.value)
+        if seed_state.value in ("MINTED", "CRIBADO_PASSED"):
+            _seed_candidate_at(db_path, "camp1", "cand1", seed_state.value)
+        else:
+            _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", seed_state.value)
+        gates_before = _count_rows(db_path, "campaign_gate_results", candidate_id="cand1")
+        transitions_before = _count_rows(db_path, "campaign_transitions", candidate_id="cand1")
 
-        driver1 = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        driver1 = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path) if gate_id_1 == 'replay' else _legacy_wfo_jobs(tmp_path) if gate_id_1 == 'wfo' else _FakeJobManager([]))
         r1 = _run(driver1.advance(now_ms=_NOW_MS, stage_inputs=fixture_1(tmp_path)))
         assert r1.verdict == Verdict.PASS
         assert r1.gate_id == gate_id_1
 
         # "crash": driver1 discarded. driver2 is a totally independent
         # instance over the SAME store -- no shared Python object state.
-        driver2 = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        driver2 = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path) if gate_id_2 == 'replay' else _legacy_wfo_jobs(tmp_path) if gate_id_2 == 'wfo' else _FakeJobManager([]))
         r2 = _run(driver2.resume(now_ms=_NOW_MS + 1, stage_inputs=fixture_2(tmp_path)))
         assert r2.verdict == Verdict.PASS
         assert r2.gate_id == gate_id_2  # never re-runs gate_id_1
         assert _read_candidate(db_path, "cand1")["state"] == next_state_2.value
-        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 2
-        assert _count_rows(db_path, "campaign_transitions", candidate_id="cand1") == 2
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == gates_before + 2
+        assert _count_rows(db_path, "campaign_transitions", candidate_id="cand1") == transitions_before + 2
 
 
 # ---------------------------------------------------------------------
@@ -1241,7 +1368,7 @@ class TestOosNeverReSpentOnRestart:
     def test_second_candidate_in_same_campaign_refused_after_first_consumed(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "candA", "LATENCY_PASSED", yaml_sha256="hashA")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "candA", "LATENCY_PASSED", yaml_sha256="hashA")
         oos_dir = tmp_path / "oos_run_a"
         _write_metrics(
             oos_dir,
@@ -1257,9 +1384,10 @@ class TestOosNeverReSpentOnRestart:
         assert result_a.verdict == Verdict.PASS
         assert store.get_oos_status("camp1") == (True, True)
 
+        # A second candidate cannot run Replay without a funnel after A consumed OOS.
         _seed_candidate_at(db_path, "camp1", "candB", "LATENCY_PASSED", yaml_sha256="hashB")
         driver_b = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id="candB")
-        with pytest.raises(OosAlreadySpentError):
+        with pytest.raises(StageRunBusy, match='dual_replay_required'):
             _run(
                 driver_b.advance(
                     now_ms=_NOW_MS + 1,
@@ -1269,11 +1397,13 @@ class TestOosNeverReSpentOnRestart:
         # refused BEFORE any evidence/transition for candidate B.
         assert _read_candidate(db_path, "candB")["state"] == "LATENCY_PASSED"
         assert _count_rows(db_path, "campaign_gate_results", candidate_id="candB") == 0
+        assert _count_rows(db_path, "campaign_transitions", candidate_id="candB") == 0
+        assert _count_rows(db_path, "campaign_stage_runs", candidate_id="candB") == 0
 
     def test_engine_error_leaves_look_revealed_but_unconsumed_and_retryable(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "LATENCY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "LATENCY_PASSED")
 
         # Primer intento: el job spawneado "crashea" (status=error) -- no
         # hay artefacto que leer.
@@ -1491,7 +1621,7 @@ class TestHttpExceptionFromJobManagerNeverLeaksOutOfDriver:
         result = _run(driver.advance(now_ms=_NOW_MS))
         assert result.verdict == Verdict.ENGINE_ERROR
         assert result.gate_id == "replay"
-        assert jobs.spawn_calls == 1
+        assert jobs.spawn_calls == 2
         assert _read_candidate(db_path, "cand1")["state"] == "CRIBADO_PASSED"
         assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
 
@@ -1500,7 +1630,7 @@ class TestHttpExceptionFromJobManagerNeverLeaksOutOfDriver:
         site, no solo `_spawn_backtest`."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "REPLAY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "REPLAY_PASSED")
         jobs = _FakeJobManagerRaisingHTTPException(500, "Failed to launch subprocess: boom")
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         result = _run(driver.advance(now_ms=_NOW_MS))
@@ -1513,7 +1643,7 @@ class TestHttpExceptionFromJobManagerNeverLeaksOutOfDriver:
         tercer call site, no solo `_spawn_backtest`/`_spawn_wfo`."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
         jobs = _FakeJobManagerRaisingHTTPException(500, "Failed to launch subprocess: boom")
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         result = _run(
@@ -1582,21 +1712,21 @@ class TestOSErrorFromJobManagerNeverLeaksOutOfDriver:
         site, no solo `_spawn_backtest`."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "REPLAY_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "REPLAY_PASSED")
         jobs = _FakeJobManagerRaisingOSError("[Errno 13] Permission denied")
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         result = _run(driver.advance(now_ms=_NOW_MS))
         assert result.verdict == Verdict.ENGINE_ERROR
         assert result.gate_id == "wfo"
         assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
-        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 2
 
     def test_sensitivity_stage_also_converts_os_error_to_engine_error(self, tmp_path):
         """Phase 8: mismo catch existe en `_spawn_robustness` -- prueba el
         tercer call site, no solo `_spawn_backtest`/`_spawn_wfo`."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
-        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_post_replay(store, tmp_path, db_path, "camp1", "cand1", "WFO_PASSED")
         jobs = _FakeJobManagerRaisingOSError("[Errno 28] No space left on device")
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         result = _run(
@@ -1612,4 +1742,4 @@ class TestOSErrorFromJobManagerNeverLeaksOutOfDriver:
         assert result.verdict == Verdict.ENGINE_ERROR
         assert result.gate_id == "sensitivity"
         assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
-        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 3

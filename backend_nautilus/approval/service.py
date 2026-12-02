@@ -23,6 +23,24 @@ class CandidateAdmissionError(ValueError):
     """The candidate is not bound to the supplied campaign YAML."""
 
 
+def validate_candidate_admission(db_path: str | Path, candidate_id: str, yaml_sha256: str) -> None:
+    from backend_nautilus.campaign.store import CampaignStore
+    try:
+        # A read-only WAL connection can leave newly created sidecars behind on
+        # close. An existing-only writable handle cleans them on its last close;
+        # admission itself still performs only a SELECT.
+        with CampaignStore(str(db_path), create=False) as campaign:
+            candidate = campaign.get_candidate(candidate_id)
+    except sqlite3.OperationalError as exc:
+        if 'no such table: campaign_candidates' not in str(exc):
+            raise
+        candidate = None
+    if candidate is None or candidate['yaml_sha256'] != yaml_sha256:
+        raise CandidateAdmissionError('campaign candidate missing or YAML hash mismatch')
+    if candidate['state'] not in _ADMISSIBLE_STATES:
+        raise CandidateAdmissionError('campaign candidate state is not admissible')
+
+
 class ApprovalService:
     """Restart-safe application service; each call performs at most one transition."""
 
@@ -32,18 +50,7 @@ class ApprovalService:
 
     def start(self, idempotency_key: str, candidate_id: str, name: str, yaml_bytes: bytes, yaml_sha256: str) -> dict[str, Any]:
         validate_staging_input(self.results_root, name, yaml_bytes, yaml_sha256)
-        from backend_nautilus.campaign.store import CampaignStore
-        try:
-            with CampaignStore(self.store.path, read_only=True, create=False) as campaign:
-                candidate = campaign.get_candidate(candidate_id)
-        except sqlite3.OperationalError as exc:
-            if 'no such table: campaign_candidates' not in str(exc):
-                raise
-            candidate = None
-        if candidate is None or candidate['yaml_sha256'] != yaml_sha256:
-            raise CandidateAdmissionError('campaign candidate missing or YAML hash mismatch')
-        if candidate['state'] not in _ADMISSIBLE_STATES:
-            raise CandidateAdmissionError('campaign candidate state is not admissible')
+        validate_candidate_admission(self.store.path, candidate_id, yaml_sha256)
         operation = self.store.start(idempotency_key, candidate_id, yaml_sha256)
         staged = stage_validated_yaml(self.results_root, name, yaml_bytes, yaml_sha256)
         verify_staged_yaml(staged, yaml_sha256)
