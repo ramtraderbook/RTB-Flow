@@ -5430,6 +5430,7 @@ def main() -> None:
             live_mode=live_config.live_mode,
             force_layering_actor=_layering_needed,
             preloaded_strategies=loaded_strategy.strategies,
+            live_config=live_config,
         )
     except Exception as exc:
         log.error("Failed to build actors/strategy: %s", exc, exc_info=True)
@@ -6329,6 +6330,12 @@ def main() -> None:
 
 # ── Actor factory (no TestClock) ───────────────────────────────────────────────
 
+def _configure_live_commission_fees(strategy: Any, live_config: Any) -> None:
+    """Forward configured live fallback rates without changing BacktestConfig."""
+    strategy._config.live_maker_fee = live_config.paper_maker_fee_rate
+    strategy._config.live_taker_fee = live_config.paper_fee_rate
+
+
 def _build_actors_and_strategy(
     registry: Any,
     data_dir: Path,
@@ -6341,6 +6348,7 @@ def _build_actors_and_strategy(
     live_mode: bool = True,
     force_layering_actor: bool = False,
     preloaded_strategies: Any = None,
+    live_config: Any = None,
 ) -> tuple:
     """Thin wrapper: delegate actor/strategy construction to the canonical builder.
 
@@ -6369,7 +6377,7 @@ def _build_actors_and_strategy(
     """
     from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 
-    return build_raw_actors_and_strategy(
+    actors, strategy = build_raw_actors_and_strategy(
         registry=registry,
         data_dir=data_dir,
         instrument_id=instrument_id,
@@ -6383,6 +6391,9 @@ def _build_actors_and_strategy(
         force_layering_actor=force_layering_actor,
         preloaded_strategies=preloaded_strategies,
     )
+    if live_config is not None:
+        _configure_live_commission_fees(strategy, live_config)
+    return actors, strategy
 
 
 # ── Signal handler factory (testable, module-level) ────────────────────────────
