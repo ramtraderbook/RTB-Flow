@@ -80,6 +80,19 @@ Zero impact on Cribado (screening) — cache screening only answers "does it sig
 
 ---
 
+### Live opt-in for paper/testnet (`--native-brackets`, default OFF)
+
+`scripts/run_live_nautilus.py --native-brackets` enables these native bracket
+exits in a live **paper** or **`--testnet-exec`** session, so live manages SL/TP
+the same way the backtest does. The flag is off by default, so live keeps the
+bar-close heuristic unless it is passed. With `--real`/`--mainnet-exec` the
+runner exits with code 2 before building the node; mainnet keeps the bar-close
+exits and its gate chain. Bracket orders are not persisted, so at `on_start`
+(after Nautilus reconciles venue state) any open order or position latches the
+session fail-closed: no entries, exits still allowed. Promotion to the live
+default requires testnet sessions compared trade by trade with
+`scripts/compare_fills_vs_backtest.py` against a Replay of the same capture.
+
 ## Consequences
 
 - Backtest exit fills now match the real intrabar tick order — the "exits no-tick" debt is closed

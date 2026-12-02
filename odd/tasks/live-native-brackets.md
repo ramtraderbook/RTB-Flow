@@ -13,7 +13,7 @@ Make live paper/testnet manage SL/TP like the backtest default (ADR-0009): nativ
 
 ## Tasks
 
-- [ ] T1 [S3,S4,S5] Flag plumbing (CLI → LiveConfig → YAMLSignalStrategy), mainnet refusal, flat-start guard, flatten/kill-switch with brackets; tests first. Route: parent.
+- [x] T1 [S3,S4,S5] Flag plumbing (CLI → LiveConfig → YAMLSignalStrategy), mainnet refusal, flat-start guard, flatten/kill-switch with brackets; tests first. Route: parent (after four bounded-worker stalls). Commits `a8177c0a` (S3) and the S4 latch commit.
 - [ ] T2 [S3] Verification: gates, live/paper test suites, full suite, independent verifier, Judgment Day.
 - [ ] T3 [S6] Testnet validation session(s) — blocked on owner authorization.
 
@@ -22,3 +22,6 @@ Make live paper/testnet manage SL/TP like the backtest default (ADR-0009): nativ
 - L1 (owner, verbatim): "resolverías y cuál es tu recomendación para lo siguiente, y con mi aprobación te pones a trabajar según tu recomendación"
 - L2 Audit (explorer, read-only): backtest path `yaml_signal_strategy.py:356–370` pins `_native_bracket_exits=False` when `live_mode`; brackets via `_submit_protective_orders` (`:2263–2420`), fill ledger `:2923–3265`; restart state `run_live_nautilus.py:1532–1731`, bracket orders not serialized (`:1434+`); kill-switch `live/execution_gate.py` allows exits; files to change are outside the Cribado hashed surface (do not add a `BacktestConfig` field).
 - L3 Adapter capability (nautilus_trader 1.227.0, introspected): Binance Futures accepts LIMIT, MARKET, STOP_MARKET, STOP_LIMIT, MARKET_IF_TOUCHED, LIMIT_IF_TOUCHED, TRAILING_STOP_MARKET; STOP_MARKET with LAST_PRICE is sent as `workingType=CONTRACT_PRICE` through the algo-order endpoint, with reduceOnly — same trigger semantics as the backtest SL.
+- L4 Worker route: four stalls (S4 policy question, blocked site-packages read, Lab-stop rule misread for an isolated worktree, broken test fixture); a fifth found that `YAMLSignalStrategyConfig` is built in the hashed `engine_runner.py`. Parent route avoids hashed files: the runner calls `YAMLSignalStrategy.enable_live_native_bracket_exits()` on the built strategy before `add_strategy`.
+- L5 Evidence (parent-verified, nautilus_trader 1.227.0): `TradingNodeConfig()` defaults to `LiveExecEngineConfig(reconciliation=True)`; `NautilusKernel.start_async` awaits execution reconciliation and returns without starting the trader on failure, before `trader.start()` (strategy `on_start`).
+- L6 S3: RED 8 failing → GREEN 9; related live/bracket/reconcile/gate/testnet/mainnet suites 706 passed, 6 skipped. S4 layer A (`_check_native_bracket_start_state` after `_instrument_id`, enforced by `_native_entry_blocked_at_start` before the ExecutionGate entry check; unknown cache state fails closed): RED 10 failing → GREEN 19. Layer B (persisted-snapshot refusal) not added: the snapshot is not venue truth and each lane's existing reconciliation already handles a stale persisted position; layer A reads the reconciled venue state. S5: no code change needed — `on_stop` and condition exits already cancel brackets when `_native_bracket_exits`, and `ExecutionGate.allow_exit` is untouched by the latch.

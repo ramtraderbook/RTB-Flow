@@ -81,3 +81,65 @@ def test_init_pin_unchanged_without_opt_in():
 
     src = inspect.getsource(yss.YAMLSignalStrategy.__init__)
     assert "(not config.live_mode) and getattr(_bt_cfg, \"native_bracket_exits\", False)" in src
+
+
+# ── S4 layer A: post-reconciliation start latch ─────────────────────────────
+
+
+class _Cache:
+    def __init__(self, orders=(), positions=(), boom=False):
+        self._orders, self._positions, self._boom = list(orders), list(positions), boom
+
+    def orders_open(self, instrument_id=None):
+        if self._boom:
+            raise RuntimeError("cache unavailable")
+        return self._orders
+
+    def positions_open(self, instrument_id=None):
+        return self._positions
+
+
+def _latch(cache, *, live=True, brackets=True):
+    stub = SimpleNamespace(_config=SimpleNamespace(live_mode=live), _native_bracket_exits=brackets,
+                           _instrument_id="BTCUSDT-PERP.BINANCE", cache=cache)
+    yss.YAMLSignalStrategy._check_native_bracket_start_state(stub)
+    return stub._native_brackets_start_blocked
+
+
+@pytest.mark.parametrize("orders,positions,blocked", [
+    ((), (), False),
+    (("order",), (), True),
+    ((), ("position",), True),
+    (("order",), ("position",), True),
+])
+def test_start_latch_follows_reconciled_venue_state(orders, positions, blocked):
+    assert _latch(_Cache(orders, positions)) is blocked
+
+
+def test_start_latch_fails_closed_when_venue_state_unknown():
+    assert _latch(_Cache(boom=True)) is True
+
+
+@pytest.mark.parametrize("live,brackets", [(True, False), (False, True), (False, False)])
+def test_start_latch_inactive_without_live_opt_in(live, brackets):
+    # Default live (no opt-in) and every backtest never latch, even with open state.
+    assert _latch(_Cache(("order",), ("position",)), live=live, brackets=brackets) is False
+
+
+def test_latched_session_blocks_entries_and_releases_locks():
+    stub = SimpleNamespace(_native_brackets_start_blocked=True, _current_position="tentative",
+                           _pending_native_entry={"x": 1}, _open_native_position_id="P-1")
+    assert yss.YAMLSignalStrategy._native_entry_blocked_at_start(stub, SimpleNamespace(strategy_name="d")) is True
+    assert (stub._current_position, stub._pending_native_entry, stub._open_native_position_id) == (None, None, None)
+    clean = SimpleNamespace(_native_brackets_start_blocked=False, _current_position="tentative")
+    assert yss.YAMLSignalStrategy._native_entry_blocked_at_start(clean, SimpleNamespace(strategy_name="d")) is False
+    assert clean._current_position == "tentative"
+
+
+def test_entry_guard_runs_before_any_order_submission():
+    import inspect
+
+    src = inspect.getsource(yss.YAMLSignalStrategy._submit_native_entry)
+    guard = src.index("self._native_entry_blocked_at_start(sig)")
+    assert guard < src.index('gate = getattr(self._config, "execution_gate", None)')
+    assert "self.submit_order(" not in src[:guard] and "self.order_factory." not in src[:guard]

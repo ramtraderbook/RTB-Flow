@@ -1472,6 +1472,23 @@ API cache-mode smoke tests live in `backend_nautilus/tests/test_api_backtest.py`
 
 ---
 
+## Live native bracket exits (paper/testnet opt-in)
+
+```bash
+python scripts/run_live_nautilus.py --strategy <name> --native-brackets            # paper
+python scripts/run_live_nautilus.py --strategy <name> --testnet-exec --native-brackets
+```
+
+`--native-brackets` (default OFF) makes live submit SL/TP as native reduce-only
+exchange orders: SL as `STOP_MARKET` on the last price (Binance
+`workingType=CONTRACT_PRICE`), TP1/TP2 as LIMIT. This is the same model as the
+backtest default (ADR-0009). Without the flag, live keeps the bar-close exit
+heuristic. The runner refuses the flag with `--real`/`--mainnet-exec` (exit 2).
+If the reconciled venue state has an open order or position when the strategy
+starts, the session latches fail-closed: entries are blocked (CRITICAL log),
+exits still work. Flatten, cancel all orders and restart. Validate with
+`scripts/compare_fills_vs_backtest.py` against a Replay of the captured session.
+
 ## Testnet Execution (WU 4.5 / SDD-4)
 
 Route the YAML signal strategy to Binance USD-M Futures TESTNET for real order fills.

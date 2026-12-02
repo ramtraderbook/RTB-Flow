@@ -651,6 +651,7 @@ class YAMLSignalStrategy(Strategy):
         self._validate_exit_condition_modules()
 
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
+        self._check_native_bracket_start_state()
 
         # Subscribe to 4H bars for context refresh
         spec_4h = BarSpecification(_4H_STEP, _4H_AGG, PriceType.LAST)
@@ -2004,6 +2005,10 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_entry = None
             self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
             return False
+        # Live native brackets S4: a session that started on top of venue open
+        # orders/positions never submits entries (exits stay allowed).
+        if self._native_entry_blocked_at_start(sig):
+            return False
         # ExecutionGate check (WU 4.5): before order creation and submit, on the
         # quantized notional. None default → backtest/paper paths unchanged.
         gate = getattr(self._config, "execution_gate", None)
@@ -2258,6 +2263,55 @@ class YAMLSignalStrategy(Strategy):
             "is best-effort, not guaranteed.",
             cid,
         )
+        return True
+
+    def _check_native_bracket_start_state(self) -> None:
+        """Live native brackets S4 (layer A): latch fail-closed on a dirty start.
+
+        Bracket orders are not persisted across restarts, so a live session with
+        native brackets must not arm on top of venue state it cannot manage.
+        Evidence (parent-verified, nautilus_trader 1.227.0): TradingNodeConfig()
+        defaults to LiveExecEngineConfig(reconciliation=True), and
+        NautilusKernel.start_async awaits execution reconciliation (returning
+        without starting the trader on failure) BEFORE trader.start() runs
+        strategy on_start. The cache therefore holds the reconciled venue orders
+        and positions here. Entries stay blocked for the whole session; exits
+        and ExecutionGate.allow_exit are untouched.
+        """
+        self._native_brackets_start_blocked = False
+        if not (self._config.live_mode and getattr(self, "_native_bracket_exits", False)):
+            return
+        inst = self._instrument_id
+        try:
+            open_orders = self.cache.orders_open(instrument_id=inst)
+            open_positions = self.cache.positions_open(instrument_id=inst)
+        except Exception as exc:  # unknown venue state: fail closed
+            logger.critical(
+                "[native] native brackets: venue state unknown at start (%s: %s); entries blocked.",
+                type(exc).__name__, exc,
+            )
+            self._native_brackets_start_blocked = True
+            return
+        if open_orders or open_positions:
+            self._native_brackets_start_blocked = True
+            logger.critical(
+                "[native] native brackets: venue has %d open order(s) and %d open position(s) at start; "
+                "entries blocked for this session. Flatten and cancel all orders, then restart.",
+                len(open_orders), len(open_positions),
+            )
+
+    def _native_entry_blocked_at_start(self, sig) -> bool:
+        """S4 latch enforcement: refuse an entry and release its tentative locks."""
+        if not getattr(self, "_native_brackets_start_blocked", False):
+            return False
+        logger.critical(
+            "[native][%s] Entry blocked: native brackets latched fail-closed at "
+            "start (venue had open orders/positions). Flatten, cancel all orders, restart.",
+            sig.strategy_name,
+        )
+        self._current_position = None
+        self._pending_native_entry = None
+        self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
         return True
 
     def enable_live_native_bracket_exits(self) -> None:
