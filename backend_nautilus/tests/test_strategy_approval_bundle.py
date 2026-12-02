@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import sqlite3
 
@@ -57,12 +58,27 @@ def test_cli_refuses_unbound_candidate_without_side_effects(tmp_path, capsys, ca
     args = ['--db', str(db), '--results-root', str(tmp_path / 'staging'), 'start',
             '--idempotency-key', 'key', '--candidate-id', candidate, '--strategy-name', 'alpha',
             '--yaml-path', str(source), '--yaml-sha256', digest]
+
+    def files():
+        return {path.relative_to(tmp_path): path.read_bytes()
+                for path in tmp_path.rglob('*') if path.is_file()}
+
+    def campaign_state():
+        with CampaignStore(str(db)) as store:
+            return (dict(store.get_campaign_full('campaign')),
+                    dict(store.get_candidate_full('candidate')))
+
+    before_state = campaign_state()
+    before_files = files()
+    assert db.relative_to(tmp_path) in before_files
     assert main(args) == 2
     out = capsys.readouterr()
     assert out.out == '' and out.err == 'campaign candidate missing or YAML hash mismatch\n'
-    with sqlite3.connect(db) as conn:
-        assert conn.execute('SELECT count(*) FROM strategy_approval_operations').fetchone()[0] == 0
-        assert conn.execute('SELECT count(*) FROM strategy_approval_receipts').fetchone()[0] == 0
+    assert files() == before_files
+    assert campaign_state() == before_state
+    with closing(sqlite3.connect(f'{db.as_uri()}?mode=ro', uri=True)) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                            "AND name LIKE 'strategy_approval_%'").fetchall() == []
     assert not (tmp_path / 'staging').exists()
 
 

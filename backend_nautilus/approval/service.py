@@ -26,7 +26,10 @@ class CandidateAdmissionError(ValueError):
 def validate_candidate_admission(db_path: str | Path, candidate_id: str, yaml_sha256: str) -> None:
     from backend_nautilus.campaign.store import CampaignStore
     try:
-        with CampaignStore(str(db_path), read_only=True, create=False) as campaign:
+        # A read-only WAL connection can leave newly created sidecars behind on
+        # close. An existing-only writable handle cleans them on its last close;
+        # admission itself still performs only a SELECT.
+        with CampaignStore(str(db_path), create=False) as campaign:
             candidate = campaign.get_candidate(candidate_id)
     except sqlite3.OperationalError as exc:
         if 'no such table: campaign_candidates' not in str(exc):
