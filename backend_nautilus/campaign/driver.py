@@ -795,6 +795,12 @@ class CampaignDriver:
                     candidate_id=self._candidate_id, verdict=row['verdict'], gate_result_id=row['id'])
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
+        if current_state.value == 'REPLAY_PASSED' and not verified_dual_replay(
+                self._store, self._campaign_id, self._candidate_id):
+            self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'replay')
+        if current_state.value == 'WFO_PASSED' and not verified_dual_wfo(
+                self._store, self._campaign_id, self._candidate_id):
+            self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'wfo')
         if gate_id not in ('cribado', 'replay') and not verified_dual_replay(
                 self._store, self._campaign_id, self._candidate_id):
             raise StageRunBusy('dual_replay_required', None)
@@ -935,7 +941,15 @@ class CampaignDriver:
             if decisive_marker is not None:
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'funnel_decisive': decisive_marker})
+            if self._active_run and gate_id in ('replay', 'wfo'):
+                gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
+                                                             'stage_run_id': self._active_run['run_id']})
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+            stored_result = self._store._conn.execute(
+                'SELECT verdict, details_json FROM campaign_gate_results WHERE id=?', (gate_result_id,)).fetchone()
+            if stored_result['verdict'] != gate_result.verdict.value:
+                gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
+                                      details=json.loads(stored_result['details_json']))
             if self._active_run and gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                 evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])
                 self._stage_runs.complete(self._active_run['run_id'], self._owner_id, evidence_ref=evidence_ref)
@@ -1112,6 +1126,15 @@ class CampaignDriver:
                     mismatch = [key for key in keys if payloads[0].get(key) != payloads[1].get(key)]
                     if mismatch:
                         raise ValueError(f'replay identity mismatch: {", ".join(mismatch)}')
+                    from backend_nautilus.campaign.stage_runs import verify_replay_snapshots
+                    try:
+                        verify_replay_snapshots(models)
+                    except ValueError as exc:
+                        if str(exc).startswith('legacy exit model failed:'):
+                            failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
+                                artifact_path=None, artifact_sha256=None, reason=str(exc)))
+                        else:
+                            raise
                 except (OSError, ValueError, TypeError, AttributeError) as exc:
                     failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
                         artifact_path=None, artifact_sha256=None, reason=str(exc)))
@@ -1152,12 +1175,9 @@ class CampaignDriver:
             if not failed:
                 try:
                     payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
-                    if payloads[0].get('run') != payloads[1].get('run'):
-                        raise ValueError('WFO run identity mismatch')
-                    windows = [[(fold.get('is_window'), fold.get('oos_window'))
-                                for fold in payload['folds']] for payload in payloads]
-                    if windows[0] != windows[1]:
-                        raise ValueError('WFO fold windows mismatch')
+                    from backend_nautilus.campaign.stage_runs import wfo_pair_matches
+                    if not wfo_pair_matches(*payloads):
+                        raise ValueError('WFO run identity or fold windows mismatch')
                 except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                     failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
                         artifact_path=None, artifact_sha256=None, reason=str(exc)))
@@ -1279,7 +1299,10 @@ class CampaignDriver:
                 if expected_exit_model is not None:
                     from backend_nautilus.campaign.performance import _check_sealed_ref
                     try:
-                        _check_sealed_ref(json.loads(artifact), name, companions[name])
+                        payload = json.loads(artifact)
+                        if 'companion_sha256' not in payload:
+                            raise ValueError('producer companion seals missing')
+                        _check_sealed_ref(payload, name, companions[name])
                     except Exception as exc:
                         return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=snapshot,
                             artifact_sha256=result.artifact_sha256,

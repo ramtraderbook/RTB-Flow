@@ -366,6 +366,19 @@ def _recompute_verdict(
         return verdict
 
     if gate_id == "wfo":
+        models = details.get('exit_models')
+        if models is not None:
+            if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
+                raise ReportIntegrityError('invalid dual WFO evidence')
+            verdicts = []
+            for model in models.values():
+                if not isinstance(model, Mapping):
+                    raise ReportIntegrityError('invalid dual WFO model')
+                verdict = _recompute_verdict('wfo', model, candidate_id=candidate_id)
+                if model.get('verdict') != verdict.value:
+                    raise ReportIntegrityError('dual WFO model verdict disagrees')
+                verdicts.append(verdict)
+            return next((v for v in verdicts if v is not Verdict.PASS), Verdict.PASS)
         # WfoGate.evaluate(): PASS si wfo_verdict=="PASS"; WARNING mapea a
         # PASS SOLO con accept_warning_opt_in (estampado en la MISMA fila);
         # FAIL mapea a FAIL. Cualquier otro valor de wfo_verdict nunca

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 
 from backend_nautilus.campaign.contracts import GATE_TARGETS, GateResult, Verdict
 from backend_nautilus.campaign.errors import (
@@ -233,6 +234,15 @@ def apply_gate_result(
     """
     _guard_verdict_recognized(gate_result.verdict)
     _guard_identity(store, gate_result.campaign_id, gate_result.candidate_id)
+    if (gate_result.gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL)
+            and 'exit_models' in gate_result.details):
+        from backend_nautilus.campaign.stage_runs import verify_replay_snapshots
+        try:
+            verify_replay_snapshots(gate_result.to_plain_dict()['exit_models'])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                                  details={**gate_result.to_plain_dict(),
+                                           'reason': f'replay snapshot verification failed: {exc}'})
     details_json = json.dumps(gate_result.to_plain_dict())
 
     if gate_result.verdict in (Verdict.INCONCLUSIVE, Verdict.ENGINE_ERROR):

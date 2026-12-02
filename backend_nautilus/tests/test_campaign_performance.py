@@ -552,14 +552,15 @@ def test_jd004_summary_refuses_contradicted_cribado_pass(setup):  # C3
 
 
 def test_jd006_oos_snapshot_failure_does_not_publish_source(tmp_path, monkeypatch):  # C1/C2
-    from backend_nautilus.api import campaign_routes
+    from backend_nautilus.api import campaign_routes, campaign_actions
+    monkeypatch.setattr(campaign_actions, '_RESULTS_ROOT', tmp_path / 'results')
     from backend_nautilus.tests import test_campaign_driver as d
 
     db, store = d._make_store(tmp_path)
     try:
         d._seed_campaign(db, 'camp1')
         d._seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
-        d._seed_dual_replay_proof(store, tmp_path)
+        d._seed_dual_replay_proof(store, tmp_path, consistent=True)
         d._seed_dual_wfo_proof(store, tmp_path)
         store._conn.execute("UPDATE campaign_candidates SET state='LATENCY_PASSED' WHERE candidate_id='cand1'")
         store._conn.commit()

@@ -8,7 +8,7 @@ from backend_nautilus.campaign.driver import StageInputs
 from backend_nautilus.tests.test_campaign_driver import (
     _FakeJobManager, _make_driver, _make_store, _seed_campaign,
     _seed_candidate_at, _seed_post_replay, _write_metrics, _write_wfo, _IS_FROM, _IS_TO,
-    _NOW_MS,
+    _NOW_MS, _write_replay_companions,
 )
 
 
@@ -27,8 +27,7 @@ def test_stage_runs_both_exit_models(tmp_path, stage, state):
                 _write_metrics(path, {'date_from': _IS_FROM, 'date_to': _IS_TO,
                                       'result_class': 'VALIDATED', 'total_trades': 20,
                                       'exit_model': 'native_bracket' if path == paths[0] else 'bar_close_heuristic'})
-                for name in ('equity', 'trades'):
-                    (path / f'{name}.json').write_text('[]', encoding='utf-8')
+                _write_replay_companions(path)
             else:
                 model = 'native_bracket' if path == paths[0] else 'bar_close_heuristic'
                 _write_wfo(path, folds=[{'is_window': [_IS_FROM, _IS_FROM],

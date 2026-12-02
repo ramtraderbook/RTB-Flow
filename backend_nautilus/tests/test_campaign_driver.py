@@ -161,14 +161,21 @@ def _count_rows(db_path: str, table: str, **where) -> int:
 
 
 def _write_metrics(path, payload: dict) -> None:
+    import hashlib
     merged = {"strategy": _STRATEGY, "strategy_yaml_sha256": _MINTED_HASH, **payload}
+    if merged.get('exit_model') and 'companion_sha256' not in merged:
+        merged['companion_sha256'] = {
+            name: hashlib.sha256(('[]' if merged['exit_model'] == 'native_bracket' else '[ ]').encode()).hexdigest()
+            for name in ('equity', 'trades')}
     path.mkdir(parents=True, exist_ok=True)
     (path / "metrics.json").write_text(json.dumps(merged), encoding="utf-8")
 
 
 def _write_replay_companions(path):
-    (path / 'equity.json').write_text('[]', encoding='utf-8')
-    (path / 'trades.json').write_text('[]', encoding='utf-8')
+    metrics = json.loads((path / 'metrics.json').read_text(encoding='utf-8'))
+    model = metrics.get('exit_model')
+    for name in ('equity', 'trades'):
+        (path / f'{name}.json').write_text('[]' if model != 'bar_close_heuristic' else '[ ]', encoding='utf-8')
 
 
 def _legacy_replay_jobs(tmp_path):
@@ -335,7 +342,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def _seed_dual_replay_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='cand1'):
+def _seed_dual_replay_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='cand1', consistent=False):
     """Produce both Replay receipts through the driver for a pre-Replay fixture."""
     date_from, date_to = store.get_in_sample_window(campaign_id)
     candidate = store.get_candidate(candidate_id)
@@ -347,6 +354,13 @@ def _seed_dual_replay_proof(store, tmp_path, *, campaign_id='camp1', candidate_i
                                   'result_class': 'VALIDATED', 'total_trades': 25,
                                   'execution_mode': 'nautilus_trade_fill', 'exit_model': model})
             _write_replay_companions(path)
+            if consistent:
+                import hashlib
+                raw = json.dumps([{} for _ in range(25)], separators=(',', ':') if model == 'native_bracket' else (', ', ': ')).encode()
+                (path / 'trades.json').write_bytes(raw)
+                metrics = json.loads((path / 'metrics.json').read_text(encoding='utf-8'))
+                metrics['companion_sha256']['trades'] = hashlib.sha256(raw).hexdigest()
+                (path / 'metrics.json').write_text(json.dumps(metrics), encoding='utf-8')
             return str(path), 'done', None
         return produce
     jobs = _FakeJobManager([output('native_bracket'), output('bar_close_heuristic')])
@@ -645,6 +659,10 @@ class TestAdvanceViaProvidedArtifacts:
         equity = b'[{"equity": 1000}]'
         _write_replay_companions(results_dir)
         (results_dir / "equity.json").write_bytes(equity)
+        metrics_path = results_dir / 'metrics.json'
+        metrics = json.loads(metrics_path.read_text(encoding='utf-8'))
+        metrics['companion_sha256']['equity'] = hashlib.sha256(equity).hexdigest()
+        metrics_path.write_text(json.dumps(metrics), encoding='utf-8')
         driver = _make_driver(store, tmp_path, job_manager=_legacy_replay_jobs(tmp_path))
         result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))))
         assert result.verdict == Verdict.PASS

@@ -23,9 +23,12 @@ def run_replay(tmp_path, models=('native_bracket', 'bar_close_heuristic'), trade
     paths = [tmp_path / 'native', tmp_path / 'legacy']
     def make(index):
         def output():
+            import hashlib
+            seals = {name: hashlib.sha256(json.dumps({'model': models[index], 'kind': name}).encode()).hexdigest()
+                     for name in ('equity', 'trades')}
             _write_metrics(paths[index], {'date_from': _IS_FROM, 'date_to': _IS_TO,
                                          'result_class': 'VALIDATED', 'total_trades': trades[index],
-                                         'exit_model': models[index]})
+                                         'exit_model': models[index], 'companion_sha256': seals})
             for name in ('equity', 'trades'):
                 if omit_companion != (index, name):
                     (paths[index] / f'{name}.json').write_text(json.dumps({'model': models[index], 'kind': name}), encoding='utf-8')
@@ -35,6 +38,27 @@ def run_replay(tmp_path, models=('native_bracket', 'bar_close_heuristic'), trade
     driver = _make_driver(store, tmp_path, job_manager=jobs)
     result = asyncio.run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(), poll_interval_s=0))
     return result, jobs, paths
+
+
+def test_producer_sealed_cross_model_companion_is_rejected(tmp_path):
+    import hashlib
+    from backend_nautilus.tests.test_dual_contract_probe import setup, advance, replay, TAGS
+
+    _, store = setup(tmp_path)
+    native, legacy = tmp_path / 'native', tmp_path / 'legacy'
+    def copied():
+        output = replay(legacy, TAGS[1])
+        data = (native / 'equity.json').read_bytes()
+        (legacy / 'equity.json').write_bytes(data)
+        path = legacy / 'metrics.json'
+        metrics = json.loads(path.read_bytes())
+        metrics['companion_sha256']['equity'] = hashlib.sha256(data).hexdigest()
+        path.write_text(json.dumps(metrics), encoding='utf-8')
+        return output
+    result, _ = advance(tmp_path, store, [lambda: replay(native, TAGS[0]), copied])
+    assert result.verdict is Verdict.ENGINE_ERROR
+    assert result.details['reason'].startswith('legacy exit model failed:')
+    assert store.get_candidate('cand1')['state'] == 'CRIBADO_PASSED'
 
 
 def test_replay_requires_two_model_bound_outputs(tmp_path):

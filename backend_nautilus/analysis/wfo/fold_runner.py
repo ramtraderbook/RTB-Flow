@@ -104,8 +104,20 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     round 1: harden `run_segment` itself, the shared seam both scenarios
     and WFO folds funnel through, instead of relying on each caller to
     pre-clean)."""
-    resolved_root = os.path.realpath(allowed_root)
-    resolved_path = os.path.realpath(path)
+    def canonical(value):
+        resolved = os.path.realpath(value)
+        # Windows realpath can add the extended prefix only to the path that
+        # happens to exist while parallel folds are creating the output root.
+        if os.name == 'nt':
+            if resolved.startswith('\\\\?\\UNC\\'):
+                resolved = '\\\\' + resolved[8:]
+            elif resolved.startswith('\\\\?\\'):
+                resolved = resolved[4:]
+            resolved = os.path.normcase(resolved)
+        return resolved
+
+    resolved_root = canonical(allowed_root)
+    resolved_path = canonical(path)
     # judgment-day round 3 re-judge (FIX 4): require STRICT containment —
     # the previous `and resolved_path != resolved_root` allowance let
     # `_scoped_rmtree(root, root)` delete the ENTIRE allowed root without

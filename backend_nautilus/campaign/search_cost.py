@@ -90,7 +90,7 @@ def _attempts(conn, campaign_id):
         # Earlier dual-Replay receipts included the exit model in v2 identity;
         # it is validation evidence, not an additional search configuration.
         if isinstance(config, dict):
-            config = {key: value for key, value in config.items() if key != 'exit_model'}
+            config = {key: value for key, value in config.items() if key not in ('exit_model', 'companion_sha256')}
         yaml_sha = data.get('yaml_sha256') or row['yaml_sha256']
         complete = (data.get('config_complete') is True and isinstance(config, dict)
                     and bool(config) and isinstance(yaml_sha, str) and bool(yaml_sha)

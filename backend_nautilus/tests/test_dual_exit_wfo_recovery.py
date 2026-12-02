@@ -80,7 +80,9 @@ def test_changed_sealed_output_abandons_claim(tmp_path, bad_model):
     refs = {}
     for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
         path = tmp_path / (name + '.json')
-        _write_wfo(path, folds=[{'is_metrics': {'exit_model': tag}, 'oos_metrics': {'exit_model': tag}}])
+        _write_wfo(path, folds=[{'is_window': ['2026-01-01', '2026-01-02'],
+                                 'oos_window': ['2026-01-03', '2026-01-04'],
+                                 'is_metrics': {'exit_model': tag}, 'oos_metrics': {'exit_model': tag}}])
         refs[name] = {'artifact_path': str(path), 'artifact_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                       'source_path': str(path)}
     runs.set_dual_wfo_output(first.run['run_id'], 'owner', refs)
