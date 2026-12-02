@@ -266,12 +266,8 @@ class TestTickBarAccountingCompleteness:
         assert last_price == float(df.iloc[-1]["price"])
         assert last_ts == int(df.iloc[-1]["timestamp"]) * 1_000_000
 
-        # Every non-empty sub-window ran its own run()/clear_data() cycle —
-        # since ticks span sub-windows 0, 0, 1, 36, 71 (5 distinct
-        # sub-windows out of 72), expect exactly that many cycles (bars may
-        # add a couple more windows for e.g. the 1D close, but never all 72
-        # given how sparse this fixture is).
-        assert 0 < run_count < 72
+        # live emits a bar per period (Nautilus time_bars_build_with_no_updates=True); see test_bar_semantics_live_parity.py
+        assert run_count == 72
         assert mock_engine.clear_data.call_count == run_count
 
 

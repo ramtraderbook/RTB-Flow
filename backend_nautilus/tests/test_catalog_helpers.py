@@ -99,7 +99,8 @@ class TestBarConversion:
         assert all(b.ts_init == b.ts_event - 1 for b in bars)
 
         bars_5m = [b for b in bars if "-5-MINUTE-" in str(b.bar_type)]
-        assert len(bars_5m) == 4
+        # live emits a bar per period (Nautilus time_bars_build_with_no_updates=True); see test_bar_semantics_live_parity.py
+        assert len(bars_5m) == 13
 
     def test_bar_ohlcv_5m_first_bucket(self):
         df = _make_synthetic_df()
@@ -147,7 +148,14 @@ def _bars_from_df_reference(df, instrument) -> list:
             instrument.id,
             BarSpecification(step, agg, PriceType.LAST),
         )
-        for period_start, row in grouped.iterrows():
+        # live emits a bar per period (Nautilus time_bars_build_with_no_updates=True); see test_bar_semantics_live_parity.py
+        previous_close = None
+        for period_start in range(int(grouped.index[0]), int(grouped.index[-1]) + dur_ms, dur_ms):
+            if period_start in grouped.index:
+                row = grouped.loc[period_start]
+                previous_close = row.close
+            else:
+                row = pd.Series(dict(open=previous_close, high=previous_close, low=previous_close, close=previous_close, volume=0.0))
             ts_ns = int(period_start + dur_ms) * 1_000_000
             bars.append(
                 Bar(

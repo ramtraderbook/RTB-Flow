@@ -197,6 +197,8 @@ def replay_one_day(
     df: Any,
     trade_ticks_from_df: Callable[[Any, Any], Any],
     bars_from_df: Callable[[Any, Any], Any],
+    bar_carry: Any = None,
+    window_end_ms: int | None = None,
 ) -> ReplayDayOutcome:
     """Reproduce UN dia en el engine ya construido (design D5/D6 — PR3 seam).
 
@@ -223,7 +225,9 @@ def replay_one_day(
     ticks_n = len(df)
     try:
         engine.add_data(trade_ticks_from_df(df, instrument), sort=False)
-        engine.add_data(bars_from_df(df, instrument), sort=False)
+        bars = (bars_from_df(df, instrument, carry=bar_carry, window_end_ms=window_end_ms)
+                if window_end_ms is not None else bars_from_df(df, instrument))
+        engine.add_data(bars, sort=False)
         engine.sort_data()
         snapper.clear()
         engine.run(streaming=True)

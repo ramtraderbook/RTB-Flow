@@ -242,16 +242,14 @@ def test_fifo_and_normalization(hostile_parent_logging):
         assert active.fp[95010.]['sell_vol'] == .5 and active.fp[95010.]['trade_count'] == 1
 
 def test_judge_real_producers_match_baseline():
+    # empty-period bars (live parity); oracle-verified
     expected = {
-        # master discarded 1 trade(s) after empty period(s); oracle-verified
-        catalog: ([95010.,95220.,95430.],95430.,'4bdebb433e35806a8dd4db9427b4542065e3568d5c5e4fab56821e245b2d2cb9',
-                  '518749ecf295ce9ba5fd0aa235d4b28f6c30f0cbd556dae9918df30d6ebfe25a'),
-        # master discarded 1 trade(s) after empty period(s); oracle-verified
-        compat: ([0.,95220.,95430.],95430.,'7d77e6aa78a2187248665f8edffdaabf835f1993dcb1362b4d7d0d6ff71547c2',
-                 '983842e92be8e149142790eabf85434901e3e38c40ad225ca4ffd12a410d3c84'),
-        # master discarded 2 trade(s) after empty period(s); oracle-verified
-        bound: ([95010.,95220.],95220.,'a958ce8f8db3a8e2ef55595aa7b359129169d51c1fa0601daa8bba897fc9b55b',
-                '3455026db25a4a10b9c78f298fc21dfa200bf725bbcf836d23efcdc75847d569'),
+        catalog: ([95010.,0.,95220.,95430.],95430.,'d166b46b8641d083c97910dc53965562b2c45426cf469d9b1ff2fad73e76ecb9',
+                  'c75e05c886e57dc57d375a4784919c9b6e560e7cdac6c02e6320344a3859029f'),
+        compat: ([95010.,0.,95220.,95430.],95430.,'d166b46b8641d083c97910dc53965562b2c45426cf469d9b1ff2fad73e76ecb9',
+                 'c75e05c886e57dc57d375a4784919c9b6e560e7cdac6c02e6320344a3859029f'),
+        bound: ([95010.,0.,95220.],95220.,'ee6336bbad74c52cb7f29ca5c8427635645d4ae65842cade45c0bb8f2e4cb91f',
+                '6130e7db7bdfb5558e4815385409629607f7467b338a7fbfffbafc7efa59a128'),
     }
     for calc in CALCS:
         for producer, baseline in expected.items():

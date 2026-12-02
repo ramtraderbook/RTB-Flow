@@ -232,7 +232,10 @@ def bar_types_for(instrument) -> list[BarType]:
 
 
 class BoundBarAccumulator:
-    """One open source-derived bucket per bound timeframe, without batch replay."""
+    """One open source-derived bucket per bound timeframe, without batch replay.
+
+    Experimental L2 trailing segment-end bars are deferred to anchor-driven advancement.
+    """
     def __init__(self, *, start_ms: int, end_ms: int, timeframes: tuple[str, ...] = tuple(BAR_SPECS)) -> None:
         if not isinstance(start_ms, int) or not isinstance(end_ms, int) or start_ms > end_ms:
             raise ValueError("bound bar range is invalid")
@@ -260,6 +263,14 @@ class BoundBarAccumulator:
                                     "open": current["open"], "high": current["high"], "low": current["low"],
                                     "close": current["close"], "quantity": current["quantity"],
                                     "source_order": trade.get("source_order"), "row_order": trade.get("row_order")})
+                for gap_start in range(current["start"] + duration, start, duration):
+                    end = gap_start + duration
+                    if self.start_ms <= gap_start and end <= self.end_ms:
+                        close = current["close"]
+                        emitted.append({"kind": "bar", "timeframe": timeframe, "timestamp": end,
+                                        "open": close, "high": close, "low": close, "close": close,
+                                        "quantity": 0.0, "source_order": trade.get("source_order"),
+                                        "row_order": trade.get("row_order")})
                 current = None
             if current is None:
                 self._open[timeframe] = {"start": start, "open": float(trade["price"]), "high": float(trade["price"]),
@@ -276,10 +287,26 @@ class BoundBarAccumulator:
         """Never emit an open bucket: no source trade proved it complete."""
         return []
 
-def bars_from_df(df, instrument) -> list[Bar]:
+class BarCarry:
+    """Last completed source bucket and close for consecutive aligned chunks."""
+
+    def __init__(self) -> None:
+        self.last: dict[str, tuple[int, float]] = {}
+        self.pending: dict[str, tuple[int, dict[str, float]]] = {}
+
+
+def bars_from_df(df, instrument, *, carry: BarCarry | None = None, window_end_ms: int | None = None) -> list[Bar]:
+    """Use deterministic exchange-time buckets; live arrival latency can cross a timer.
+
+    Nautilus fills empty OHLC from previous close (aggregation.pyx:256-260)
+    after initialization (aggregation.pyx:1729-1731). Live timer ordering is
+    arrival-dependent rather than reproducible from exchange timestamps.
+    """
     bars = []
     src = df[["timestamp", "price", "quantity"]].copy()
-    for _, (dur_ms, step, agg) in BAR_SPECS.items():
+    next_carry = dict(carry.last) if carry is not None else {}
+    next_pending = dict(carry.pending) if carry is not None else {}
+    for tf, (dur_ms, step, agg) in BAR_SPECS.items():
         work = src.copy()
         work["period_start"] = (work["timestamp"] // dur_ms) * dur_ms
         grouped = work.groupby("period_start", sort=True).agg(
@@ -289,6 +316,52 @@ def bars_from_df(df, instrument) -> list[Bar]:
             close=("price", "last"),
             volume=("quantity", "sum"),
         )
+        pending = next_pending.pop(tf, None)
+        if pending is not None:
+            pending_start, pending_values = pending
+            if pending_start in grouped.index:
+                current = grouped.loc[pending_start]
+                pending_values = {"open": pending_values["open"], "high": max(pending_values["high"], current.high),
+                                  "low": min(pending_values["low"], current.low), "close": current.close,
+                                  "volume": pending_values["volume"] + current.volume}
+                grouped = grouped.drop(index=pending_start)
+            grouped = pd.concat([pd.DataFrame([pending_values], index=[pending_start]), grouped]).sort_index()
+        if window_end_ms is not None and not grouped.empty:
+            if int(src["timestamp"].max()) >= window_end_ms if not src.empty else False:
+                raise ValueError("trade timestamp is at or beyond window end")
+            incomplete = grouped[grouped.index + dur_ms > window_end_ms]
+            if len(incomplete) > 1:
+                raise ValueError(f"multiple incomplete {tf} buckets")
+            if not incomplete.empty:
+                row = incomplete.iloc[0]
+                next_pending[tf] = (int(incomplete.index[0]), {key: float(row[key]) for key in ("open", "high", "low", "close", "volume")})
+                grouped = grouped.drop(index=incomplete.index)
+        prior = next_carry.get(tf)
+        if grouped.empty and prior is not None and window_end_ms is not None:
+            prior_start, prior_close = prior
+            starts = range(prior_start + dur_ms, (window_end_ms // dur_ms) * dur_ms, dur_ms)
+            grouped = pd.DataFrame({"open": prior_close, "high": prior_close, "low": prior_close,
+                                    "close": prior_close, "volume": 0.0}, index=starts)
+        if not grouped.empty:
+            first = int(grouped.index[0])
+            if prior is not None:
+                prior_start, prior_close = prior
+                if first <= prior_start:
+                    raise ValueError(f"overlapping bar chunks for {tf}")
+                gap = range(prior_start + dur_ms, first, dur_ms)
+                if gap:
+                    prefix = pd.DataFrame({"open": prior_close, "high": prior_close, "low": prior_close,
+                                           "close": prior_close, "volume": 0.0}, index=gap)
+                    grouped = pd.concat([prefix, grouped])
+            last = int(grouped.index[-1])
+            if window_end_ms is not None:
+                last = (window_end_ms // dur_ms) * dur_ms - dur_ms
+            grouped = grouped.reindex(range(int(grouped.index[0]), last + dur_ms, dur_ms))
+            previous_close = grouped["close"].ffill()
+            for column in ("open", "high", "low", "close"):
+                grouped[column] = grouped[column].fillna(previous_close)
+            grouped["volume"] = grouped["volume"].fillna(0.0)
+            next_carry[tf] = (int(grouped.index[-1]), float(grouped["close"].iloc[-1]))
         bar_type = BarType(
             instrument.id,
             BarSpecification(step, agg, PriceType.LAST),
@@ -311,6 +384,9 @@ def bars_from_df(df, instrument) -> list[Bar]:
                     ts_init=ts_ns - 1,
                 )
             )
+    if carry is not None:
+        carry.last = next_carry
+        carry.pending = next_pending
     return bars
 
 

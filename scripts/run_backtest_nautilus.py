@@ -1022,6 +1022,7 @@ def _run_day_chunked_by_subwindow(
     symbol: str,
     last_tick_price: Optional[float],
     last_tick_ts_ns: Optional[int],
+    bar_carry: Any = None,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1097,7 +1098,8 @@ def _run_day_chunked_by_subwindow(
 
     # Bars need the FULL day to aggregate correctly (see docstring) — computed
     # once, sliced by close ts_event below.
-    bars_day = bars_from_df(df, instrument)
+    bars_day = (bars_from_df(df, instrument, carry=bar_carry, window_end_ms=day_end_ms)
+                if bar_carry is not None else bars_from_df(df, instrument))
     depths_day = (
         DataLoader(data_dir=str(data_dir)).load_depth(day_str, day_str, symbol=symbol)
         if depth_active
@@ -3176,6 +3178,7 @@ def main() -> None:
 
     from backend_nautilus.data.catalog_helpers import (
         BAR_SPECS,
+        BarCarry,
         make_instrument,
         trade_ticks_from_df,
         bars_from_df,
@@ -3304,6 +3307,12 @@ def main() -> None:
             print("Run: python scripts/convert_aggTrades_to_catalog.py --from <date> --to <date>")
             sys.exit(1)
 
+        from scripts.convert_aggTrades_to_catalog import assert_catalog_current
+        try:
+            assert_catalog_current(str(catalog_dir), days[0][0], days[-1][0], args.symbol, args.data_dir)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
         catalog = ParquetDataCatalog(str(catalog_dir))
 
         for day_idx, (day_str, _replay_start_ms) in enumerate(days):
@@ -3416,6 +3425,7 @@ def main() -> None:
         # per-day code path below — untouched, byte-identical — so this fix
         # carries zero behavior risk for the vast majority of backtests.
         _chunk_heavy_feed_active = _depth_actor_active or _raw_l2_actor_active
+        bar_carry = BarCarry()
 
         for day_idx, (day_str, replay_start_ms) in enumerate(days):
             agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
@@ -3437,7 +3447,7 @@ def main() -> None:
                 if not _chunk_heavy_feed_active:
                     # ── Unchanged path: single run()/clear_data() per day ──
                     ticks = trade_ticks_from_df(df, instrument)
-                    bars = bars_from_df(df, instrument)
+                    bars = bars_from_df(df, instrument, carry=bar_carry, window_end_ms=replay_start_ms + 86_400_000)
                     if ticks:
                         last_tick_price = float(ticks[-1].price)
                         last_tick_ts_ns = int(ticks[-1].ts_event)
@@ -3476,6 +3486,7 @@ def main() -> None:
                         symbol=args.symbol,
                         last_tick_price=last_tick_price,
                         last_tick_ts_ns=last_tick_ts_ns,
+                        bar_carry=bar_carry,
                     )
 
             except Exception as exc:

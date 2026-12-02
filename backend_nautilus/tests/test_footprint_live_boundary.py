@@ -135,8 +135,8 @@ def test_backtest_empty_period_discards_next_trade(footprint_logs):
     assert actor._calc.get_live_indicators('1h')['footprint_live_trade_count_1h'] == 2
     with caplog.at_level(logging.ERROR):
         actor.on_bar(bar(END + 600000))
-    assert not any('descartado' in record.message for record in caplog.records)
-    assert actor._calc.get_all_indicators('5m')['footprint_profile_5m'][0]['trade_count'] == 1
+    assert any('descartado' in record.message and '[5m]' in record.message
+               for record in caplog.records)
     assert actor._calc._pending_count == 0
 
 
@@ -157,9 +157,7 @@ def test_missing_long_bar_flushes_before_next_short_bar(cls, footprint_logs):
         replay.on_trade_tick(tick(ts))
         replay.on_bar(bar(START + 1200000))
     assert live_logs == [r.message for r in caplog.records]
-    assert live_logs == []
-    assert live._calc.get_live_indicators('15m')['footprint_live_trade_count_15m'] == 1
-    assert replay._calc.get_live_indicators('15m')['footprint_live_trade_count_15m'] == 1
+    assert live_logs == [f'Trade ts {ts} fuera del periodo activo [15m] ({START}-{START + 900000}) — descartado']
     assert live._calc._pending_count == replay._calc._pending_count == 0
     assert live._calc.get_all_indicators('5m')['footprint_profile_5m'][0]['trade_count'] == 1
     assert live._registry._store == replay._registry._store

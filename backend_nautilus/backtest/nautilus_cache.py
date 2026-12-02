@@ -302,7 +302,7 @@ def build_nautilus_cache(
     from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
     from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
-    from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
+    from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, make_instrument, trade_ticks_from_df
     from backend_nautilus.registry.adapter import RegistryAdapter
     from nautilus_trader.backtest.config import BacktestEngineConfig
     from nautilus_trader.backtest.engine import BacktestEngine
@@ -450,6 +450,7 @@ def build_nautilus_cache(
         # day. Reset per chunk (mirrors chunk_warmup_count scope in
         # scripts/build_cache_nautilus.py).
         warmup_days_achieved = 0
+        bar_carry = BarCarry()
 
         # WU2 (F2): wrap the day loop so finalize_engine ALWAYS runs (even on an
         # early exception), and route engine.end() failures into report.errors
@@ -490,6 +491,8 @@ def build_nautilus_cache(
                     df=df,
                     trade_ticks_from_df=trade_ticks_from_df,
                     bars_from_df=bars_from_df,
+                    bar_carry=bar_carry,
+                    window_end_ms=int((pd.Timestamp(day_str, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000),
                 )
                 if not outcome.ok:
                     exc = outcome.error

@@ -21,6 +21,7 @@ import argparse
 import json
 import logging
 import os
+import shlex
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -91,7 +92,7 @@ def _parquet_signature(parquet_path: Path) -> dict[str, str | int]:
 
 def _build_marker_payload(*, day: str, symbol: str, parquet_path: Path) -> dict[str, object]:
     return {
-        "schema": 1,
+        "schema": 2,
         "day": day,
         "symbol": symbol.lower(),
         "source": _parquet_signature(parquet_path),
@@ -115,6 +116,20 @@ def _read_marker(catalog_dir: str, day_str: str) -> dict[str, object] | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def assert_catalog_current(catalog_dir: str, date_from: str, date_to: str, symbol: str, data_dir: str, *, allow_missing: bool = False) -> None:
+    """Reject sparse or unknown markers before accessing catalog data."""
+    invalid = []
+    for day in _date_range(date_from, date_to):
+        marker = _read_marker(catalog_dir, day)
+        if marker is None and allow_missing and not os.path.exists(_marker_path(catalog_dir, day)):
+            continue
+        if marker is None or marker.get("schema") != 2 or marker.get("day") != day or marker.get("symbol") != symbol.lower():
+            invalid.append(day)
+    if invalid:
+        command = " ".join(shlex.quote(x) for x in ["python", "scripts/convert_aggTrades_to_catalog.py", "--from", date_from, "--to", date_to, "--symbol", symbol, "--data-dir", str(data_dir), "--catalog-dir", str(catalog_dir), "--force"])
+        raise ValueError(f"catalog range {date_from}..{date_to} has stale or missing markers: {', '.join(invalid)}; reconvert: {command}")
 
 
 def _is_converted(catalog_dir: str, day_str: str) -> bool:
@@ -163,6 +178,7 @@ def main() -> int:
         from nautilus_trader.persistence.catalog import ParquetDataCatalog
         from nautilus_trader.model.data import Bar, TradeTick
         from backend_nautilus.data.catalog_helpers import (
+            BarCarry,
             make_instrument,
             trade_ticks_from_df,
             bars_from_df,
@@ -177,6 +193,12 @@ def main() -> int:
         )
         sys.exit(1)
 
+    if not args.force:
+        try:
+            assert_catalog_current(args.catalog_dir, args.date_from, args.date_to, args.symbol, args.data_dir, allow_missing=True)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     instrument = make_instrument()
     # Static set of this instrument's bar types (5m/15m/1h/4h/1D), used to scope
     # the catalog Bar prune. Derived from BAR_SPECS (not from a day's produced
@@ -221,7 +243,14 @@ def main() -> int:
 
     instrument_identifier = str(instrument.id)
 
-    for idx, day_str in enumerate(to_convert):
+    bar_carry = BarCarry()
+    for idx, day_str in enumerate(days):
+        if day_str in skipped:
+            source = data_dir / args.symbol / "aggTrades" / f"{day_str}.parquet"
+            df = pd.read_parquet(str(source)).sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+            window_end_ms = int((pd.Timestamp(day_str, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000)
+            bars_from_df(df, instrument, carry=bar_carry, window_end_ms=window_end_ms)
+            continue
         parquet_path = data_dir / args.symbol / "aggTrades" / f"{day_str}.parquet"
         if not parquet_path.exists():
             print(f"[SKIP] {day_str} — parquet not found: {parquet_path}")
@@ -240,7 +269,8 @@ def main() -> int:
 
         try:
             ticks = trade_ticks_from_df(df, instrument)
-            bars = bars_from_df(df, instrument)
+            window_end_ms = int((pd.Timestamp(day_str, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000)
+            bars = bars_from_df(df, instrument, carry=bar_carry, window_end_ms=window_end_ms)
         except Exception as exc:
             print(f"ERROR converting: {exc}")
             failed_days.append(day_str)

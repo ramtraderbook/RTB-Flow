@@ -662,7 +662,7 @@ class PeriodBoundaryTracker:
         # Snapshot of the accumulator for the JUST-CLOSED period, populated
         # by feed() on boundary crossing and consumed by emit_bars() — this
         # is what makes emit_bars real instead of a synthetic flat bar.
-        self._closed_accum: Dict[str, Dict[str, float]] = {}
+        self._closed_accum: Dict[str, list[tuple[int, Dict[str, float]]]] = {}
         # Set True by flush_open_bars() once the terminal bar has been
         # emitted. `flush_open_bars()` is meant to run exactly once, at
         # true end-of-replay — a trade fed AFTER that point would be
@@ -683,33 +683,9 @@ class PeriodBoundaryTracker:
         list of TFs whose period just closed (boundary crossed by this
         trade's timestamp).
 
-        Combined with the terminal flush (`flush_open_bars()`, called once
-        by `run_replay_loop` after the last trade of the replay), this
-        matches `catalog_helpers.bars_from_df`'s offline aggregation
-        exactly: open=first, high=max, low=min, close=last, volume=sum —
-        same period bucketing `(ts_ms // dur_ms) * dur_ms`. `feed()` ALONE
-        only closes a period when a SUBSEQUENT trade crosses the boundary —
-        it never materializes the final in-progress period at end-of-replay
-        on its own (there is no subsequent trade left to cross that
-        boundary). That terminal period is what `flush_open_bars()` covers;
-        without calling it, compat replay silently drops the last partial
-        bar that `bars_from_df`'s groupby DOES produce — one bar short at
-        EOD. On a (non-terminal) boundary crossing, the just-closed
-        period's accumulator is snapshotted into `self._closed_accum[tf]`
-        for `emit_bars()`, then the accumulator is RESET and re-seeded with
-        the CURRENT (boundary) trade — i.e. the boundary trade opens the
-        new period, it is never folded into the closed one.
-
-        Multi-period gaps: only ONE boundary close fires per `feed()` call
-        even if `new_period` jumps ahead by more than one TF duration (e.g. a
-        real trading gap with zero trades for an entire period) — the
-        skipped-over period(s) in between never appear in `closed_tfs` and
-        never get an emitted bar (sparse, matching `bars_from_df`'s groupby,
-        which also has no row for a period with zero trades). Because the
-        boundary trade always re-seeds `_accum[tf]` on close, `_accum[tf]`
-        is never `None` again once the first trade has been fed — the
-        `acc is None` fallback in `emit_bars()` is defensive-only and not
-        reachable through this normal feed()->emit_bars() flow.
+        Queue each closed period, including flat zero-volume gap bars.
+        The current trade seeds its start-inclusive bucket after those bars;
+        flush_open_bars() emits the terminal partial period.
         """
         if self._flushed:
             raise RuntimeError(
@@ -731,9 +707,14 @@ class PeriodBoundaryTracker:
                 # Boundary crossed: snapshot the closed period's OHLCV, then
                 # reset + seed the new period's accumulator with this trade.
                 closed.append(tf)
+                old_start = self._period_start[tf]
                 self._period_start[tf] = new_period
                 if acc is not None:
-                    self._closed_accum[tf] = acc
+                    queue = [(old_start + dur_ms, acc)]
+                    for end in range(old_start + 2 * dur_ms, new_period + 1, dur_ms):
+                        close = acc["close"]
+                        queue.append((end, {"open": close, "high": close, "low": close, "close": close, "volume": 0.0}))
+                    self._closed_accum[tf] = queue
                 self._accum[tf] = {
                     "open": price, "high": price, "low": price,
                     "close": price, "volume": qty,
@@ -745,13 +726,41 @@ class PeriodBoundaryTracker:
                     "close": price, "volume": qty,
                 }
             else:
-                if price > acc["high"]:
-                    acc["high"] = price
-                if price < acc["low"]:
-                    acc["low"] = price
-                acc["close"] = price
-                acc["volume"] += qty
+                if acc["volume"] == 0:
+                    acc.update(open=price, high=price, low=price, close=price, volume=qty)
+                else:
+                    if price > acc["high"]:
+                        acc["high"] = price
+                    if price < acc["low"]:
+                        acc["low"] = price
+                    acc["close"] = price
+                    acc["volume"] += qty
         return closed
+
+    def advance_window(self, window_end_ms: int) -> None:
+        """Dispatch completed periods through the window end without finalizing."""
+        if self._flushed:
+            raise RuntimeError("cannot advance a finalized tracker")
+        closed = []
+        for tf in _ALL_TFS:
+            acc = self._accum.get(tf)
+            if acc is None:
+                continue
+            duration = _TF_MS[tf]
+            end = self._period_start[tf] + duration
+            queue = []
+            while end <= window_end_ms:
+                queue.append((end, acc))
+                price = acc["close"]
+                acc = {"open": price, "high": price, "low": price, "close": price, "volume": 0.0}
+                self._period_start[tf] = end
+                end += duration
+            if queue:
+                self._accum[tf] = acc
+                self._closed_accum[tf] = queue
+                closed.append(tf)
+        if closed:
+            self.emit_bars(closed, window_end_ms)
 
     def emit_bars(self, closed_tfs: List[str], ts_ms: int) -> None:
         from nautilus_trader.model.data import Bar, BarSpecification, BarType
@@ -765,39 +774,17 @@ class PeriodBoundaryTracker:
             "4h":  (4,  BarAggregation.HOUR),
             "1D":  (1,  BarAggregation.DAY),
         }
+        pending = []
         for tf in closed_tfs:
-            # `self._period_start[tf]` already holds the NEW period's start
-            # here, not the just-closed one's — `feed()` mutates it forward
-            # BEFORE returning `closed_tfs`, and `emit_bars()` is only ever
-            # called with that already-mutated state. In the contiguous case
-            # (no gap) this equals closed_period_start + duration, which is
-            # why it coincidentally matches `bars_from_df`'s
-            # `period_start + dur_ms` ts_event convention despite the two
-            # being computed differently; across a multi-period gap the two
-            # can diverge (only ONE close fires per `feed()` call even if the
-            # gap spans several periods — see `feed()`'s docstring).
-            bar_ts_ns = self._period_start[tf] * 1_000_000
+            queue = self._closed_accum.pop(tf, None)
+            if not queue:
+                raise RuntimeError(f"emit_bars(tf={tf!r}) called with no closed accumulator")
+            pending.extend((end, _ALL_TFS.index(tf), tf, acc) for end, acc in queue)
+        for end, _, tf, acc in sorted(pending):
+            bar_ts_ns = end * 1_000_000
             step, agg = _spec_map[tf]
             spec = BarSpecification(step, agg, PriceType.LAST)
             bar_type = BarType(self._instrument_id, spec)
-
-            acc = self._closed_accum.pop(tf, None)
-            if acc is None:
-                # Per feed()'s docstring, this is UNREACHABLE through the
-                # normal feed()->emit_bars() flow: a boundary trade always
-                # re-seeds `_accum[tf]` before a close is reported, so
-                # `_closed_accum[tf]` is always populated by the time
-                # emit_bars() runs. Minting a flat bar at a hard-coded
-                # fallback price here would silently fabricate a fake
-                # $95k-ish bar for every downstream consumer (VWAP,
-                # TechnicalActor, PriceLevels, ...) instead of surfacing the
-                # caller-misuse bug loudly.
-                raise RuntimeError(
-                    f"emit_bars(tf={tf!r}) called with no closed accumulator "
-                    "(_closed_accum[tf] missing) — this should be unreachable "
-                    "via the normal feed()->emit_bars() flow; see "
-                    "PeriodBoundaryTracker.feed()'s docstring."
-                )
             o, h, l, c, v = acc["open"], acc["high"], acc["low"], acc["close"], acc["volume"]
 
             bar = Bar(
@@ -858,11 +845,8 @@ class PeriodBoundaryTracker:
         `bars_from_df`'s `period_start + dur_ms` convention), NOT
         `self._period_start[tf]` taken as-is the way `emit_bars()` does.
 
-        Iterates TFs in the fixed `_ALL_TFS` order for determinism. Only
-        flushes TFs with an actual open accumulator (>= 1 trade landed in
-        the period) — a period with zero trades never gets an emitted bar
-        in either lane (sparse, matching `bars_from_df`'s groupby, which
-        also has no row for an empty period).
+        Iterates TFs in the fixed `_ALL_TFS` order for determinism; empty
+        intermediate periods are emitted during boundary crossing.
         """
         from nautilus_trader.model.data import Bar, BarSpecification, BarType
         from nautilus_trader.model.enums import BarAggregation, PriceType
@@ -2167,6 +2151,7 @@ def run_replay_loop(
     progress_every: int = 500_000,
     replay_state: Optional[ReplayState] = None,
     finalize: bool = True,
+    window_end_ms: Optional[int] = None,
 ) -> NautilusRunResult:
     """Execute the tick-by-tick replay loop over a pre-loaded aggTrades DataFrame.
 
@@ -2242,6 +2227,9 @@ def run_replay_loop(
 
     replay_state.trade_offset += total
 
+    if window_end_ms is not None and replay_state.initialized:
+        replay_state.boundary.advance_window(window_end_ms)
+
     # Force-close any open position only at the end of the full replay.
     if finalize:
         # Terminal-bar flush: emit the final in-progress period's bar for
@@ -2251,7 +2239,10 @@ def run_replay_loop(
         # close (and any entry it triggers) that the native lane sees via
         # `bars_from_df` + `BacktestEngine`, before positions are
         # force-closed.
-        replay_state.boundary.flush_open_bars()
+        if window_end_ms is None:
+            replay_state.boundary.flush_open_bars()
+        else:
+            replay_state.boundary._flushed = True
         strategy.on_stop()
 
     # Clear shared klines cache after replay completes.

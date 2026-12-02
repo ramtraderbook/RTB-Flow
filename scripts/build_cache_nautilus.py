@@ -762,7 +762,7 @@ def _build_chunk(
 
     import pandas as pd
 
-    from backend_nautilus.data.catalog_helpers import make_instrument, trade_ticks_from_df, bars_from_df
+    from backend_nautilus.data.catalog_helpers import BarCarry, make_instrument, trade_ticks_from_df, bars_from_df
     from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
     from backend_nautilus.backtest.cache_verify import _pin_log_guard
 
@@ -835,6 +835,7 @@ def _build_chunk(
     # that day — downstream consumers had no way to tell. Incremented only
     # AFTER a warmup day's replay_one_day() succeeds (below).
     warmup_days_achieved = 0
+    bar_carry = BarCarry()
 
     # ── Durable state checkpoint (odd/tasks/cache-state-checkpoint.md S1-S3) ──
     # After every replayed day (warmup included) the Python state of actors +
@@ -852,6 +853,7 @@ def _build_chunk(
         capture_state,
         quarantine_checkpoint,
         read_checkpoint,
+        restore_bar_carry,
         restore_state,
         write_checkpoint,
     )
@@ -894,6 +896,7 @@ def _build_chunk(
                     raise CheckpointRefused(
                         f"earlier saved day {day_str} has no valid cache artifact"
                     )
+            restore_bar_carry(ckpt.state, actors, registry, snapper, bar_carry=bar_carry)
         except CheckpointRefused as exc:
             stale = quarantine_checkpoint(ckpt_path)
             msg = (
@@ -946,7 +949,7 @@ def _build_chunk(
                 "errors": list(result.errors),
                 "warmup_days_missing_parquet": list(result.warmup_days_missing_parquet),
             },
-            state=capture_state(actors, registry, snapper),
+            state=capture_state(actors, registry, snapper, bar_carry=bar_carry),
             actor_names_=actor_names(actors),
             input_fingerprint=_input_fingerprint(args, chunk_days, next_index),
         )
@@ -1007,6 +1010,8 @@ def _build_chunk(
                 df=df,
                 trade_ticks_from_df=trade_ticks_from_df,
                 bars_from_df=bars_from_df,
+                bar_carry=bar_carry,
+                window_end_ms=int((pd.Timestamp(day_str, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000),
             )
             if not outcome.ok:
                 err_msg = f"[{day_str}] Replay failed: {outcome.error}"
