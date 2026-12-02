@@ -159,6 +159,15 @@ def test_backtest_gap_keeps_longer_periods_current():
         check_sparse(calc)
 
 
+def test_empty_period_boundary_matches_master_producers():
+    data = pd.DataFrame(dict(timestamp=[S+1, S+2*P+1, S+3*P],
+                             price=[95000., 95100., 95200.], quantity=[.25]*3,
+                             is_buyer_maker=[False]*3))
+    for calc in CALCS:
+        result, _, _ = ordered(calc, data)
+        assert result == 'cc9eceb7d3b9c43c99b4cdab5422224db712d9aac815177742453f77c4df860d'
+
+
 def test_sparse2_matches_master():
     data = pd.DataFrame(dict(timestamp=[S+1, S+7*P+1], price=[95000., 95500.],
                              quantity=[.25, .25], is_buyer_maker=[False, False]))

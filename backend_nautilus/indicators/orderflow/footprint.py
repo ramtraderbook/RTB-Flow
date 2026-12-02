@@ -183,6 +183,7 @@ class FootprintCalculator:
         # Per-timeframe deferred trades; included in calculator checkpoints.
         self._pending_by_tf: dict[str, deque] = {}
         self._pending_count = 0
+        self._pending_sequence = 0
         self._pending_cap_warned = False
         # Historial de footprints cerrados
         self._history: dict[str, deque] = {tf: deque(maxlen=20) for tf in TIMEFRAMES}
@@ -416,7 +417,7 @@ class FootprintCalculator:
                 remaining.append(trade)
                 continue
             self._pending_count -= 1
-            if ts < bar.period_start_ms:
+            if ts <= bar.period_start_ms:
                 logger.error(
                     "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
                     ts, timeframe, bar.period_start_ms, bar.period_end_ms,
@@ -452,34 +453,39 @@ class FootprintCalculator:
         trade_ts_ms = int(raw_ts_ms)
         level = self._price_level(price)
         is_buyer_maker = bool(trade.get("is_buyer_maker", False))
-        needed = 0
-        for bar in self._active.values():
-            if bar is not None and trade_ts_ms > bar.period_end_ms:
-                needed += 1
-        while self._pending_count + needed > 50_000:
-            if not self._pending_cap_warned:
-                logger.warning("Footprint pending trade cap reached; discarding oldest copies")
-                self._pending_cap_warned = True
-            tf = min(self._pending_by_tf, key=lambda key: self._pending_by_tf[key][0]['timestamp'])
-            pending = self._pending_by_tf[tf]
-            oldest = pending.popleft()
-            self._pending_count -= 1
-            bar = self._active[tf]
-            logger.error(
-                "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
-                oldest['timestamp'], tf, bar.period_start_ms, bar.period_end_ms,
-            )
-            if not pending:
-                del self._pending_by_tf[tf]
+        normalized = None
         for tf in TIMEFRAMES:
             bar = self._active.get(tf)
             if bar is None:
                 logger.error("Trade recibido sin periodo abierto [%s] ts=%d", tf, trade_ts_ms)
                 continue
             if trade_ts_ms > bar.period_end_ms:
+                if normalized is None:
+                    needed = sum(1 for active in self._active.values()
+                                 if active is not None and trade_ts_ms > active.period_end_ms)
+                    while self._pending_count + needed > 50_000:
+                        if not self._pending_cap_warned:
+                            logger.warning("Footprint pending trade cap reached; discarding oldest copies")
+                            self._pending_cap_warned = True
+                        sequence = min(q[0]['_sequence'] for q in self._pending_by_tf.values())
+                        for old_tf in list(self._pending_by_tf):
+                            q = self._pending_by_tf[old_tf]
+                            if q[0]['_sequence'] == sequence:
+                                oldest = q.popleft()
+                                self._pending_count -= 1
+                                old_bar = self._active[old_tf]
+                                logger.error(
+                                    "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
+                                    oldest['timestamp'], old_tf, old_bar.period_start_ms, old_bar.period_end_ms,
+                                )
+                                if not q:
+                                    del self._pending_by_tf[old_tf]
+                    self._pending_sequence += 1
+                    normalized = {'timestamp': trade_ts_ms, 'price': price, 'quantity': qty,
+                                  'is_buyer_maker': is_buyer_maker, '_sequence': self._pending_sequence}
                 if tf not in self._pending_by_tf:
                     self._pending_by_tf[tf] = deque()
-                self._pending_by_tf[tf].append(trade)
+                self._pending_by_tf[tf].append(normalized)
                 self._pending_count += 1
                 continue
             if trade_ts_ms < bar.period_start_ms:

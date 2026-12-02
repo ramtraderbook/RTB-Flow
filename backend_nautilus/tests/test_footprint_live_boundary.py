@@ -172,3 +172,45 @@ def test_overflow_discards_oldest_and_warns_once(cls, caplog):
     ]
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
     assert actor._calc._check_counter == 2
+
+
+@pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
+def test_pending_equal_new_period_start_is_discarded(cls):
+    actor = Actor(cls)
+    actor.on_trade_tick(tick(START + 1))
+    actor.on_bar(bar(END))
+    actor.on_trade_tick(tick(START + 600001))
+    actor.on_trade_tick(tick(START + 900000, 95200))
+    actor.on_bar(bar(START + 900000))
+    assert actor._calc.get_live_indicators('5m')['footprint_live_trade_count_5m'] == 0
+
+
+@pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
+@pytest.mark.parametrize('trade', [
+    {'timestamp': END + 1, 'price': 95000, 'quantity': 1},
+    {'timestamp': str(END + 1), 'price': '95000', 'quantity': '1'},
+])
+def test_pending_normalizes_inputs(cls, trade):
+    actor = Actor(cls)
+    actor._calc.add_trade(trade)
+    actor.on_bar(bar(END))
+    assert actor._calc.get_live_indicators('5m')['footprint_live_trade_count_5m'] == 1
+
+
+@pytest.mark.parametrize('cls', [FootprintCalculator, fa.NativeFootprintCalculator])
+@pytest.mark.parametrize('same_timestamp', [False, True])
+def test_overflow_evicts_global_arrival_group(cls, same_timestamp):
+    actor = Actor(cls)
+    for e in (END, END + 300000):
+        actor.on_bar(bar(e))
+    e = START + 900000
+    actor.on_trade_tick(tick(e + 2))
+    actor.on_trade_tick(tick(e + (2 if same_timestamp else 1)))
+    for i in range(24998):
+        actor.on_trade_tick(tick(e + (2 if same_timestamp else 3 + i)))
+    actor.on_trade_tick(tick(e + 25100))
+    for tf in ('5m', '15m'):
+        q = actor._calc._pending_by_tf[tf]
+        assert len(q) == 25000
+        assert q[0]['timestamp'] == e + (2 if same_timestamp else 1)
+        assert q[0]['_sequence'] == 2
