@@ -23,6 +23,7 @@ from backend_nautilus.campaign.library import get_strategy_config, promote_optim
 from backend_nautilus.campaign.oat_policy import replay_identity
 from backend_nautilus.campaign.optimization_policy import validate_declaration, verify_optimization_artifact
 from backend_nautilus.campaign.states import CampaignState
+from backend_nautilus.campaign.search_cost import IDENTITY_VERSION, execution_config_from_metrics
 
 GATE_ID = 'optimization'
 _PRE_MINT = {CampaignState.IDEA.value, CampaignState.GENERATED.value}
@@ -71,16 +72,36 @@ def work_dir(results_root: Path, campaign_id: str, candidate_id: str, digest: st
     return path
 
 
-def _dispatches(artifact: dict, is_window: tuple[str, str]) -> list[dict]:
+def _dispatches(artifact: dict, is_window: tuple[str, str], *, legacy=False) -> list[dict]:
     out = []
     for point in artifact['points']:
         for phase, mode in (('cribado', 'compat_fixed_slippage'), ('replay', 'nautilus_trade_fill')):
             if point.get(phase) is None:
                 continue
-            out.append({'point_id': point['point_id'], 'phase': phase, 'yaml_sha256': point['yaml_sha256'],
+            dispatch = {'point_id': point['point_id'], 'phase': phase, 'yaml_sha256': point['yaml_sha256'],
                         'window_from': is_window[0], 'window_to': is_window[1],
-                        'execution_config': {'execution_mode': mode}})
+                        'execution_config': {'execution_mode': mode}}
+            if not legacy:
+                _attach_verified_config(dispatch, point[phase], is_window, mode)
+            out.append(dispatch)
     return out
+
+
+def _attach_verified_config(dispatch, entry, is_window, mode):
+    """Use only hash-bound metrics; incomplete or interrupted runs remain conservative."""
+    try:
+        raw = (Path(entry['result_dir']) / 'metrics.json').read_bytes()
+        metrics = json.loads(raw)
+        if (hashlib.sha256(raw).hexdigest() != entry['metrics_sha256']
+                or metrics.get('strategy_yaml_sha256') != dispatch['yaml_sha256']
+                or (metrics.get('date_from'), metrics.get('date_to')) != is_window
+                or metrics.get('execution_mode') != mode):
+            return
+        config = execution_config_from_metrics(metrics)
+        if all(config.get(key) is not None for key in ('capital', 'leverage', 'slippage_pct', 'fees_pct')):
+            dispatch.update(identity_version=IDENTITY_VERSION, execution_config=config, config_complete=True)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return
 
 
 def _progress_dispatches(out: Path, is_window: tuple[str, str]) -> list[dict]:
@@ -105,9 +126,14 @@ def _progress_dispatches(out: Path, is_window: tuple[str, str]) -> list[dict]:
             continue
         value = {'yaml_sha256': yaml_sha}
         mode = 'compat_fixed_slippage' if phase == 'cribado' else 'nautilus_trade_fill'
-        rows.append({'point_id': point_id, 'phase': phase, 'yaml_sha256': value['yaml_sha256'],
+        dispatch = {'point_id': point_id, 'phase': phase, 'yaml_sha256': value['yaml_sha256'],
                      'window_from': is_window[0], 'window_to': is_window[1],
-                     'execution_config': {'execution_mode': mode}})
+                     'execution_config': {'execution_mode': mode}}
+        previous = (points or {}).get(key)
+        if isinstance(previous, dict):
+            _attach_verified_config(dispatch, {'result_dir': str(out / phase / point_id),
+                                               'metrics_sha256': previous.get('metrics_sha256')}, is_window, mode)
+        rows.append(dispatch)
     return rows
 
 

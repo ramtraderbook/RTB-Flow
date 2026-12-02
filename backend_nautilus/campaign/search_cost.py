@@ -10,6 +10,10 @@ from backend_nautilus.campaign.store import _open_db
 # Version of the persisted `search_cost` identity payload written by the driver.
 IDENTITY_VERSION = 2
 
+# The YAML digest covers strategy parameters; campaign symbol scopes the query.
+# Economics are candidate settings, not execution-producer metadata.
+_CANDIDATE_ECONOMICS = ('capital', 'leverage', 'fees_pct', 'slippage_pct')
+
 _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
     attempt_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
     config_sha256 TEXT NOT NULL, stage_family TEXT NOT NULL, window_kind TEXT NOT NULL,
@@ -17,6 +21,10 @@ _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
     recorded_at_ms INTEGER NOT NULL, config_complete INTEGER NOT NULL,
     UNIQUE(campaign_id, config_sha256, stage_family, window_digest))'''
 
+
+def execution_config_from_metrics(payload):
+    """Project only candidate-defining economics, never producer metadata."""
+    return {key: payload[key] for key in _CANDIDATE_ECONOMICS if key in payload}
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
@@ -48,9 +56,15 @@ def _optimization_attempts(row):
             # Same configuration tested again (an identical retry) is the same trial,
             # so the identity excludes the gate row and dispatch position (post-JD
             # follow-up to JD-A-106/B-104).
-            identity = {'optimization_dispatch': True,
-                        'point_id': point_id, 'phase': phase, 'yaml_sha256': yaml_sha,
-                        'window_from': start, 'window_to': end, 'execution_config': config}
+            if (point.get('identity_version') == IDENTITY_VERSION
+                    and point.get('config_complete') is True
+                    and all(config.get(key) is not None for key in ('capital', 'leverage', 'slippage_pct', 'fees_pct'))):
+                identity = {'yaml_sha256': yaml_sha, 'window_from': start, 'window_to': end,
+                            'execution_config': execution_config_from_metrics(config)}
+            else:
+                identity = {'optimization_dispatch': True,
+                            'point_id': point_id, 'phase': phase, 'yaml_sha256': yaml_sha,
+                            'window_from': start, 'window_to': end, 'execution_config': config}
             yield (uuid.uuid4().hex, row['campaign_id'], row['candidate_id'], _digest(identity),
                    phase, 'IS', _digest([start, end]), row['id'], row['verdict'],
                    row['produced_at_ms'], 1)
@@ -90,7 +104,7 @@ def _attempts(conn, campaign_id):
         # Earlier dual-Replay receipts included the exit model in v2 identity;
         # it is validation evidence, not an additional search configuration.
         if isinstance(config, dict):
-            config = {key: value for key, value in config.items() if key not in ('exit_model', 'companion_sha256')}
+            config = execution_config_from_metrics(config)
         yaml_sha = data.get('yaml_sha256') or row['yaml_sha256']
         complete = (data.get('config_complete') is True and isinstance(config, dict)
                     and bool(config) and isinstance(yaml_sha, str) and bool(yaml_sha)

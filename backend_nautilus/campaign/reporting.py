@@ -1215,9 +1215,16 @@ def build_candidate_status_report(
                 params = json.loads(candidate_row['params_json'])
                 window = tuple(store.get_in_sample_window(campaign_id))
                 verdict, summary, reason = verify_optimization_artifact(row['artifact_path'], version['yaml_bytes'], params['optimization'], _load_strategy, window, details['replay_identity'], artifact_bytes=raw_artifact)
-                dispatches = _dispatches(artifact, window)
+                legacy_dispatches = not any(d.get('identity_version') == 2 for d in details['dispatches'])
+                dispatches = _dispatches(artifact, window, legacy=legacy_dispatches)
+                recorded_dispatches = details['dispatches']
+                if not legacy_dispatches:
+                    from backend_nautilus.campaign.search_cost import execution_config_from_metrics
+                    recorded_dispatches = [
+                        {**d, 'execution_config': execution_config_from_metrics(d['execution_config'])}
+                        if d.get('identity_version') == 2 else d for d in recorded_dispatches]
                 if (reason is not None or verdict.value != stored_verdict or details['verdict'] != stored_verdict
-                        or details['summary'] != summary or details['dispatches'] != dispatches
+                        or details['summary'] != summary or recorded_dispatches != dispatches
                         or details['plan_sha256'] != artifact['plan_sha256']
                         or details['plan_digest'] not in (plan_digest(artifact['plan_sha256'], window, details['replay_identity']),
                                                           plan_digest(artifact['plan_sha256'], window, details['replay_identity'],

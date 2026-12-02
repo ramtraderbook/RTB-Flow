@@ -4,6 +4,7 @@ verification (finding H3: no independent real-fill evidence exists today).
 
 Writes to: {capture_root}/{session_id}/fills/fills.jsonl
 NEVER to any canonical trading-history path.
+Fills remain raw; commission imputation lives in the strategy ledger.
 
 OBSERVE-ONLY. This actor never submits, modifies, or cancels an order. It only
 listens to events already published by the ExecutionEngine and appends them to
