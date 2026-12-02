@@ -1104,6 +1104,17 @@ class CampaignDriver:
                     native.details.get('source_results_dir') == legacy.details.get('source_results_dir')):
                 failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
                           artifact_path=None, artifact_sha256=None, reason='exit model outputs share a directory'))
+            if not failed:
+                try:
+                    payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
+                    keys = ('strategy', 'strategy_yaml_sha256', 'date_from', 'date_to',
+                            'execution_mode', 'capital', 'leverage', 'slippage_pct', 'fees_pct')
+                    mismatch = [key for key in keys if payloads[0].get(key) != payloads[1].get(key)]
+                    if mismatch:
+                        raise ValueError(f'replay identity mismatch: {", ".join(mismatch)}')
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
+                        artifact_path=None, artifact_sha256=None, reason=str(exc)))
             details = {**native.to_plain_dict(), 'exit_models': models}
             if failed:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
@@ -1138,6 +1149,18 @@ class CampaignDriver:
             if native.details.get('source_path') and native.details.get('source_path') == legacy.details.get('source_path'):
                 failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
                                                        artifact_sha256=None, reason='exit model outputs share a path'))
+            if not failed:
+                try:
+                    payloads = [json.loads(Path(result.artifact_path).read_bytes()) for result in (native, legacy)]
+                    if payloads[0].get('run') != payloads[1].get('run'):
+                        raise ValueError('WFO run identity mismatch')
+                    windows = [[(fold.get('is_window'), fold.get('oos_window'))
+                                for fold in payload['folds']] for payload in payloads]
+                    if windows[0] != windows[1]:
+                        raise ValueError('WFO fold windows mismatch')
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    failed = ('pair', engine_error_result(gate_id=gate_id, ctx=ctx,
+                        artifact_path=None, artifact_sha256=None, reason=str(exc)))
             details = {**native.to_plain_dict(), 'exit_models': models}
             if failed:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
@@ -1253,6 +1276,14 @@ class CampaignDriver:
                             reason=f'{expected_exit_model} {name} snapshot failed: {exc}')
                     continue
                 companions[name] = {'path': path, 'sha256': hashlib.sha256(data).hexdigest()}
+                if expected_exit_model is not None:
+                    from backend_nautilus.campaign.performance import _check_sealed_ref
+                    try:
+                        _check_sealed_ref(json.loads(artifact), name, companions[name])
+                    except Exception as exc:
+                        return engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=snapshot,
+                            artifact_sha256=result.artifact_sha256,
+                            reason=f'{expected_exit_model} {name} companion mismatch: {exc}')
             details['companion_artifacts'] = companions
             details['companion_binding'] = {'candidate_id': ctx.candidate_id, 'gate_id': gate_id,
                                             'metrics_sha256': result.artifact_sha256,
