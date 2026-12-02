@@ -71,6 +71,73 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from backend_nautilus.signals.models import MacroEntryDecision
 
+def _install_exchange_info_status_shim() -> None:
+    """Tolerate new statuses only in Binance futures exchangeInfo responses."""
+    from nautilus_trader.adapters.binance.futures.http.market import BinanceFuturesExchangeInfoHttp, HttpMethod
+    from nautilus_trader.adapters.binance.futures.enums import BinanceFuturesContractStatus
+
+    cls = BinanceFuturesExchangeInfoHttp
+    if getattr(cls, '_rtb_status_shim', False):
+        return
+    known = {item.value for item in BinanceFuturesContractStatus}
+    logged_normalization = False
+
+    async def get(self):
+        nonlocal logged_normalization
+        raw = await self._method(HttpMethod.GET, None)
+        payload = json.loads(raw)
+        count = 0
+        for symbol in payload['symbols']:
+            status = symbol.get('status')
+            if symbol.get('symbol') == 'BTCUSDT' and status != 'TRADING':
+                raise ValueError(f'BTCUSDT exchangeInfo status is not TRADING: {status!r}')
+            if status is not None and status not in known:
+                symbol['status'] = 'CLOSE'
+                count += 1
+        if count and not logged_normalization:
+            logging.getLogger(__name__).info('Normalized %d unknown futures exchangeInfo statuses', count)
+            logged_normalization = True
+        return self._get_resp_decoder.decode(json.dumps(payload).encode())
+
+    cls.get = get
+    cls._rtb_status_shim = True
+
+
+def _precheck_market_data_or_exit(environment, *, api_factory=None) -> None:
+    """Rechaza el arranque si no se puede confirmar BTCUSDT en TRADING."""
+    _install_exchange_info_status_shim()
+
+    def _build_api():
+        from nautilus_trader.adapters.binance.common.enums import BinanceAccountType
+        from nautilus_trader.adapters.binance.common.urls import get_http_base_url
+        from nautilus_trader.adapters.binance.futures.http.market import BinanceFuturesMarketHttpAPI
+        from nautilus_trader.adapters.binance.http.client import BinanceHttpClient
+        from nautilus_trader.common.component import LiveClock
+
+        account_type = BinanceAccountType.USDT_FUTURES
+        base_url = get_http_base_url(account_type, environment, False)
+        client = BinanceHttpClient(clock=LiveClock(), api_key=None, api_secret=None, base_url=base_url)
+        return BinanceFuturesMarketHttpAPI(client, account_type)
+
+    async def _read():
+        api = (api_factory or _build_api)()
+        result = await asyncio.wait_for(api.query_futures_exchange_info(), timeout=15)
+        matches = [item for item in result.symbols if item.symbol == 'BTCUSDT']
+        if len(matches) != 1 or getattr(matches[0].status, 'value', None) != 'TRADING':
+            raise ValueError('BTCUSDT missing, duplicated, or not TRADING in exchangeInfo')
+
+    try:
+        asyncio.run(_read())
+    except Exception as exc:
+        print(f'ERROR: Binance market-data precheck failed: {type(exc).__name__}: {exc}', file=sys.stderr)
+        raise SystemExit(2) from exc
+
+
+def _log_market_data_credentials(log, api_key, api_secret) -> None:
+    if not api_key or not api_secret:
+        log.info("Connecting to public Binance market data anonymously; no credentials required.")
+
+
 # ── .env loader ────────────────────────────────────────────────────────────────
 
 def _load_dotenv(project_root: str) -> None:
@@ -1954,19 +2021,21 @@ def _read_real_portfolio_position(
     """
     log = logging.getLogger(__name__)
     try:
-        portfolio = getattr(node, "portfolio", None)
-        if portfolio is None:
-            return None
-        positions = portfolio.positions_open(instrument_id=instrument_id)
-        if not positions:
-            return None
-        pos = positions[0]
-        side = "LONG" if str(getattr(pos, "side", "")).upper().endswith("LONG") else "SHORT"
-        qty = float(getattr(pos, "quantity", 0) or 0)
-        avg_price = float(getattr(pos, "avg_px_open", 0) or 0)
-        if qty == 0:
-            return None
-        return {"side": side, "qty": qty, "avg_price": avg_price}
+        cache = getattr(node, "cache", None)
+        if cache is None:
+            raise RuntimeError("venue position cache unavailable")
+        from nautilus_trader.model.position import Position
+        positions = cache.positions_open(instrument_id=instrument_id)
+        for pos in positions:
+            if type(pos) is not Position or pos.instrument_id != instrument_id:
+                raise TypeError("invalid venue position returned by cache")
+            signed_qty = float(pos.signed_qty)
+            if not math.isfinite(signed_qty):
+                raise ValueError("non-finite venue position quantity")
+            if signed_qty != 0:
+                return {"side": "LONG" if signed_qty > 0 else "SHORT",
+                        "qty": abs(signed_qty), "avg_price": float(pos.avg_px_open)}
+        return None
     except Exception as exc:
         if raise_on_error:
             # G2 post-connect path: propagate so the caller can report a READ
@@ -1974,6 +2043,9 @@ def _read_real_portfolio_position(
             raise
         log.warning("Could not read real portfolio position: %s — treating as unknown/flat", exc)
         return None
+
+
+_account_status_errors: set[tuple[type, str]] = set()
 
 
 def _read_real_account_status(strategy: Any, instrument_id: Any) -> Optional[dict]:
@@ -2007,6 +2079,9 @@ def _read_real_account_status(strategy: Any, instrument_id: Any) -> Optional[dic
         if account is None:
             return None
         currency = getattr(account, "base_currency", None)
+        if currency is None:
+            from nautilus_trader.model.objects import Currency
+            currency = Currency.from_str("USDT")
         balance_money = account.balance_total(currency)
         if balance_money is None:
             return None
@@ -2016,15 +2091,20 @@ def _read_real_account_status(strategy: Any, instrument_id: Any) -> Optional[dic
             equity_money = portfolio.equity(venue)
         except Exception:
             equity_money = None
+        if isinstance(equity_money, dict):
+            equity_money = equity_money.get(currency)
         equity = float(equity_money.as_double()) if equity_money is not None else balance
         if not (math.isfinite(balance) and math.isfinite(equity)):
             return None
         return {"balance": balance, "equity": equity}
     except Exception as exc:
-        log.warning(
-            "Could not read REAL venue account status: %s — falling back to internal ledger",
-            exc,
-        )
+        error = (type(exc), str(exc))
+        if error not in _account_status_errors:
+            _account_status_errors.add(error)
+            log.warning(
+                "Could not read REAL venue account status: %s — falling back to internal ledger",
+                exc,
+            )
         return None
 
 
@@ -2841,7 +2921,14 @@ def _write_signed_session_snapshot(path, snapshot, log, signing_key, *, final=Fa
             if state[0] is None:
                 raise RuntimeError(state.last_error or 'signing key unavailable')
             from backend_nautilus.campaign.evidence_signing import sign_bytes
-            sign_bytes(path, payload, state)
+            for attempt in range(3):
+                try:
+                    sign_bytes(path, payload, state)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         except Exception as exc:
             state.last_error = str(exc)
             try:
@@ -5008,6 +5095,10 @@ def main() -> None:
 
     log = logging.getLogger("live.main")
 
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+    binance_env = BinanceEnvironment.TESTNET if args.testnet else BinanceEnvironment.LIVE
+    _precheck_market_data_or_exit(binance_env)
+
     # (G7 defensive fix supersedes the old warn-only JD round-2 W-N1 block that
     # used to live here: --testnet-exec without --session-id is now a hard
     # exit(2) above, before logging setup — see the guard next to the mainnet
@@ -5048,14 +5139,7 @@ def main() -> None:
         api_secret = os.getenv("BINANCE_API_SECRET") or None
         environment_str = "LIVE"
 
-    if not api_key or not api_secret:
-        log.warning(
-            "No Binance API key/secret found — connecting for market data only "
-            "(lower rate limits). Set BINANCE_%sAPI_KEY / BINANCE_%sAPI_SECRET in .env "
-            "for better performance.",
-            "TESTNET_" if args.testnet else "",
-            "TESTNET_" if args.testnet else "",
-        )
+    _log_market_data_credentials(log, api_key, api_secret)
 
     # ── Per-session IO path resolution (PSA-0) ─────────────────────────────────
     # Resolves per-session or legacy singleton file paths based on --session-id.
