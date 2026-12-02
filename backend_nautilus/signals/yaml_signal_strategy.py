@@ -215,6 +215,8 @@ class YAMLSignalStrategyConfig:
     # reconcile race. None in backtest/Cribado (never set there) — a no-op,
     # zero behavior change.
     live_snapshot_flush_callback: Optional[Callable[[], None]] = None
+    live_maker_fee: float = 0.0002
+    live_taker_fee: Optional[float] = None
 
 
 def _l2_binding(config: YAMLSignalStrategyConfig) -> tuple[object, tuple[Any, ...]] | None:
@@ -1125,6 +1127,7 @@ class YAMLSignalStrategy(Strategy):
                         self._native_float(trade.get("realized_pnl"))
                         if trade.get("realized_pnl") is not None else None
                     ),
+                    **({"commission_imputed": True} if trade.get("commission_imputed") else {}),
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
                     "accrued_funding": self._native_float(trade.get("accrued_funding")),
@@ -3157,12 +3160,32 @@ class YAMLSignalStrategy(Strategy):
         metrics yet; it only captures fills without involving TradeSimulator.
         """
         fill = self._native_event_dict(event, "order_filled")
+        if getattr(getattr(self, "_config", None), "live_mode", False) and not self._native_float(fill.get("commission")):
+            side = getattr(event, "liquidity_side", None)
+            maker = str(getattr(side, "name", side)).upper().endswith("MAKER")
+            rate_name = "maker_fee" if maker else "taker_fee"
+            try:
+                instrument = self.cache.instrument(getattr(event, "instrument_id", None) or self._instrument_id)
+            except (AttributeError, TypeError):
+                instrument = None
+            rate = getattr(instrument, rate_name, None)
+            if rate is None:
+                rate = getattr(self._config, "live_maker_fee", 0.0002) if maker else getattr(self._config, "live_taker_fee", None)
+                if rate is None:
+                    rate = getattr(getattr(self._config, "backtest_config", None), "taker_fee", 0.00055)
+            fill["commission"] = self._native_float(fill.get("quantity")) * self._native_float(fill.get("price")) * float(rate)
+            fill["commission_imputed"] = True
+            if not getattr(self, "_commission_imputation_warned", False):
+                logger.warning("[live] missing or zero fill commission; imputing instrument fees in strategy ledger")
+                self._commission_imputation_warned = True
         cid = fill.get("client_order_id")
         if cid and str(cid) not in self._native_submitted_client_ids:
             self.native_orphan_fills.append(fill)
         self._native_ledger.record_order_event(fill)
         if fill.get("commission") is not None:
-            self._native_ledger.record_commission(fill)
+            record_commission = getattr(self._native_ledger, "record_commission", None)
+            if record_commission is not None:
+                record_commission(fill)
 
         # Finding A: a DEFENSIVE flatten fill (see `_guard_bracket_overfill_flip`)
         # unwinds a naked reverse the stale reduce_only clamp opened under latency.
@@ -3287,6 +3310,7 @@ class YAMLSignalStrategy(Strategy):
                 # PRIMARY entry-construction site.
                 "accrued_funding": 0.0,
             }
+            YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
             # entry-fill slice. Additional slices fold into it in
             # _aggregate_native_entry_fill, which recomputes
@@ -3318,6 +3342,7 @@ class YAMLSignalStrategy(Strategy):
             if getattr(self, "_native_bracket_exits", False) and self._sim is None:
                 self._submit_protective_orders(fill, intended_qty=_intended_qty)
         elif self._is_native_entry_partial_fill(fill):
+            YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             self._aggregate_native_entry_fill(fill)
         elif self._native_open_trade is not None:
             # C1 hardening (position-identity guard): apply this exit fill ONLY to the
@@ -3540,6 +3565,7 @@ class YAMLSignalStrategy(Strategy):
                                 _bracket_intended = getattr(_pos_for_price, "tp2_price", None)
                         self._pending_native_exit["intended_price"] = _bracket_intended
                         self._pending_native_exit["exit_price"] = _bracket_intended
+            YAMLSignalStrategy._record_imputed_fee(self, self._native_open_trade, fill)
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
             self._native_open_trade.update(
@@ -3944,6 +3970,7 @@ class YAMLSignalStrategy(Strategy):
             # so on_position_closed can subtract it and store only the remainder's
             # share (preventing TP1 PnL from being counted twice in per-trade metrics).
             "_partial_pnl_baseline": self._native_float(position.get("realized_pnl")),
+            **self._imputed_fee_carry(open_trade),
             # Funding-settlement carry (JD-005/JA-005): COPY the accrued
             # funding off the original row onto the remainder leg — the
             # remainder is built from a field WHITELIST, so this must be
@@ -3971,7 +3998,7 @@ class YAMLSignalStrategy(Strategy):
                 "entry_fee": partial_entry_fee,
                 "exit_time": self._native_exit_time(position),
                 "exit_price": position.get("price") or position.get("avg_px_close"),
-                "realized_pnl": _cum_pnl - _leg_baseline,
+                "realized_pnl": self._net_imputed_pnl(_cum_pnl - _leg_baseline, open_trade),
                 "exit_reason": self._pending_native_exit_reason,
                 "is_partial": True,
                 "status": "CLOSED",
@@ -3987,6 +4014,8 @@ class YAMLSignalStrategy(Strategy):
         # not wait for the next entry's `allow_entry` check.
         self._maybe_trip_gate_on_daily_loss()
 
+        if "imputed_fees_total" in remaining_trade:
+            remaining_trade["imputed_fees_charged"] = open_trade.get("imputed_fees_charged", 0.0)
         self._native_ledger.record_trade(remaining_trade)
         self._native_open_trade = remaining_trade
         self._apply_confirmed_native_partial_exit_to_position()
@@ -4153,6 +4182,7 @@ class YAMLSignalStrategy(Strategy):
             # (prevents TP1 PnL being counted twice) — same contract as
             # _record_native_partial_close's remainder leg.
             "_partial_pnl_baseline": _cum_pnl,
+            **self._imputed_fee_carry(open_trade),
             # Funding-settlement carry (JD-005/JA-005) — same contract as the
             # sibling split site above: copy off the original row, zero the
             # closed leg below.
@@ -4167,7 +4197,7 @@ class YAMLSignalStrategy(Strategy):
                 "entry_fee": partial_entry_fee,
                 "exit_time": open_trade.get("exit_fill_time"),
                 "exit_price": open_trade.get("exit_fill_price"),
-                "realized_pnl": _cum_pnl - _leg_baseline,
+                "realized_pnl": self._net_imputed_pnl(_cum_pnl - _leg_baseline, open_trade),
                 "exit_reason": partial_reason,
                 "is_partial": True,
                 "status": "CLOSED",
@@ -4252,7 +4282,7 @@ class YAMLSignalStrategy(Strategy):
                     "exit_time": exit_time,
                     "exit_price": position.get("price") or position.get("avg_px_close"),
                     "position_id": closing_pid or trade_to_close.get("position_id"),
-                    "realized_pnl": _cum_pnl - _baseline,
+                    "realized_pnl": self._net_imputed_pnl(_cum_pnl - _baseline, trade_to_close),
                     "exit_reason": self._pending_native_exit_reason or "nautilus_position_closed",
                     "status": "CLOSED",
                     "exit_source": "nautilus_position_closed",
@@ -4990,6 +5020,25 @@ class YAMLSignalStrategy(Strategy):
                 self._native_entry_notional_accum / total_qty
             )
 
+    def _record_imputed_fee(self, trade: dict, fill: dict) -> None:
+        if fill.get("commission_imputed"):
+            trade["commission_imputed"] = True
+            trade["imputed_fees_total"] = trade.get("imputed_fees_total", 0.0) + fill["commission"]
+
+    @staticmethod
+    def _net_imputed_pnl(pnl: float, trade: dict) -> float:
+        if "imputed_fees_total" not in trade:
+            return pnl
+        return pnl - (trade["imputed_fees_total"] - trade.get("_imputed_fee_baseline", 0.0))
+
+    @staticmethod
+    def _imputed_fee_carry(trade: dict) -> dict:
+        if "imputed_fees_total" not in trade:
+            return {}
+        return {"commission_imputed": True, "imputed_fees_total": trade["imputed_fees_total"],
+                "imputed_fees_charged": trade.get("imputed_fees_charged", 0.0),
+                "_imputed_fee_baseline": trade["imputed_fees_total"]}
+
     # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
     # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
     # pnl_gross reconstructs pre-fee = realized_pnl + entry_fee + exit_fee.
@@ -5000,6 +5049,12 @@ class YAMLSignalStrategy(Strategy):
     def _record_native_equity_snapshot(self, position: dict) -> None:
         cumulative_pnl = self._native_float(position.get("realized_pnl"))
         delta = cumulative_pnl - self._native_last_realized_pnl
+        trade = getattr(self, "_native_open_trade", None)
+        if trade is not None and getattr(getattr(self, "_config", None), "live_mode", False):
+            total = trade.get("imputed_fees_total", 0.0)
+            delta -= total - trade.get("imputed_fees_charged", 0.0)
+            if "imputed_fees_total" in trade:
+                trade["imputed_fees_charged"] = total
         self._native_last_realized_pnl = cumulative_pnl
         # RONDA 3: mark that this position's PnL/fees have now been reflected in
         # equity, so the EOD synthetic close won't re-book the entry fee.
