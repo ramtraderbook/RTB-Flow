@@ -247,3 +247,18 @@ def test_mainnet_gate_still_blocks_after_trading_precheck(exchange, monkeypatch,
     assert exc.value.code == 2
     assert exchange.urls == ['https://fapi.binance.com/fapi/v1/exchangeInfo']
     assert "MAINNET BLOCK: MAINNET_EXEC_ENABLED is not 'true'." in caplog.text
+
+
+def test_flat_after_native_close(populated_venue_node):
+    from nautilus_trader.model.enums import OrderSide
+    node = populated_venue_node
+    pos, = node.cache.positions_open(instrument_id=ID)
+    instrument = TestInstrumentProvider.btcusdt_perp_binance()
+    order = TestExecStubs.market_order(
+        instrument=instrument, order_side=OrderSide.SELL, quantity=pos.quantity)
+    pos.apply(TestEventStubs.order_filled(
+        order, instrument, last_px=instrument.make_price(60001),
+        commission=Money(0, USDT), position_id=pos.id))
+    node.cache.update_position(pos)
+    assert pos.is_closed
+    assert live._read_real_portfolio_position(node, ID, raise_on_error=True) is None
