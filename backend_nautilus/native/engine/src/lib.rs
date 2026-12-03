@@ -135,8 +135,8 @@ impl IndicatorEngine {
     fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_bar(py, tf, ts_ns, close) }
     fn footprint_state(&self) -> footprint::FootprintState { self.footprint.state() }
     fn sweep_seed(&mut self, start_ms: i64) { self.sweep.seed(start_ms); }
-    fn sweep_on_trade(&mut self, ts_ns: i64, price: f64, qty: f64, maker: bool) -> Vec<(String, Py<PyAny>)> { self.sweep.on_trade(ts_ns, price, qty, maker) }
-    fn sweep_on_bar(&mut self, tf: &str, ts_ns: i64, close: f64) -> Vec<(String, Py<PyAny>)> { self.sweep.on_bar(tf, ts_ns, close) }
+    fn sweep_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_trade(py, ts_ns, price, qty, maker) }
+    fn sweep_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_bar(py, tf, ts_ns, close) }
     fn sweep_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.sweep.snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
