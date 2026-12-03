@@ -2,6 +2,7 @@
 import pickle
 
 import pytest
+from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
 from nautilus_trader.model.enums import AggressorSide
 
 from backend_nautilus.indicators.orderflow.footprint import FootprintCalculator
@@ -24,10 +25,26 @@ def test_unseeded_first_trade_opens_periods_before_validation(stamp, size, tmp_p
     value.size = size
     reference.on_trade_tick(value)
     native.on_trade_tick(value)
-    assert registry.writes == reference._registry.writes
+    assert_writes_equal(registry.writes, reference._registry.writes)
     assert len(registry.writes) == 86
     if stamp:
         assert dict(registry.writes)['footprint_live_end_ts_1h'] == START + 3_600_000
+
+
+def test_unseeded_bar_before_first_trade_matches_actor(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    reference = Actor(FootprintCalculator)
+    reference._calc = FootprintCalculator()
+    reference._replay_start_ms = 0
+    reference._registry = RecordingRegistry()
+    registry = RecordingRegistry()
+    native = NativeEngineActor(registry, data_dir=tmp_path, slot='footprint')
+    for value in (bar(START + P), tick(START + P + 1)):
+        method = 'on_trade_tick' if hasattr(value, 'trade_id') else 'on_bar'
+        getattr(reference, method)(value)
+        getattr(native, method)(value)
+    assert_writes_equal(registry.writes, reference._registry.writes)
+    assert dict(registry.writes)['footprint_live_profile_1h'] == []
 
 
 def test_unseeded_empty_bars_open_and_publish(tmp_path):
@@ -48,7 +65,7 @@ def test_unseeded_empty_bars_open_and_publish(tmp_path):
         value = bar(START + offset)
         reference.on_bar(value)
         native.on_bar(value)
-        assert registry.writes == reference._registry.writes
+        assert_writes_equal(registry.writes, reference._registry.writes)
         assert len(native.published) == len(snapshots)
     assert len(registry.writes) == 43
     assert len(snapshots) == 1
@@ -71,7 +88,7 @@ def test_naked_distance_threshold_uses_unrounded_value(vpoc, close, key, expecte
     closing.close = close
     reference.on_bar(closing)
     writes = native.footprint_on_bar('5m', closing.ts_event, close)
-    assert writes == reference._registry.writes
+    assert_writes_equal(writes, reference._registry.writes)
     assert dict(writes)[key] == expected
 
 
@@ -110,7 +127,7 @@ def test_ordered_actor_writes_and_checkpoint(events):
             value = bar(START + event[1], event[2])
             reference.on_bar(value)
             writes = native.footprint_on_bar(event[2], value.ts_event, float(value.close))
-        assert writes == reference._registry.writes
+        assert_writes_equal(writes, reference._registry.writes)
         if i == 1:
             native = pickle.loads(pickle.dumps(native))
 
@@ -122,7 +139,7 @@ def test_zero_timestamp_writes_match_actor():
     native.footprint_seed(START)
     value = tick(0)
     reference.on_trade_tick(value)
-    assert native.footprint_on_trade(0, float(value.price), float(value.size), False) == reference._registry.writes
+    assert_writes_equal(native.footprint_on_trade(0, float(value.price), float(value.size), False), reference._registry.writes)
 
 
 def test_publication_throttle_matches_actor():
@@ -134,7 +151,7 @@ def test_publication_throttle_matches_actor():
         value = tick(START + offset)
         reference._registry.writes.clear()
         reference.on_trade_tick(value)
-        assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
+        assert_writes_equal(native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False), reference._registry.writes)
 
 
 def test_live_rounding_matches_cpython():
@@ -145,7 +162,7 @@ def test_live_rounding_matches_cpython():
     value = tick(START + 1234)
     value.size = 0.1234565
     reference.on_trade_tick(value)
-    assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
+    assert_writes_equal(native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False), reference._registry.writes)
 
 
 def test_host_seed_matches_python_actor(monkeypatch, tmp_path):
@@ -169,13 +186,13 @@ def test_host_seed_matches_python_actor(monkeypatch, tmp_path):
     value = tick(start + 1)
     reference.on_trade_tick(value)
     native.on_trade_tick(value)
-    assert native_registry.writes == ref_registry.writes
+    assert_writes_equal(native_registry.writes, ref_registry.writes)
     monkeypatch.setattr(source.FootprintActor, 'publish_data', lambda *args: None)
     monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *args: None)
     value = bar(START + P)
     ref_registry.writes.clear(); native_registry.writes.clear()
     reference.on_bar(value); native.on_bar(value)
-    assert native_registry.writes == ref_registry.writes
+    assert_writes_equal(native_registry.writes, ref_registry.writes)
 
 
 def test_dispatch_preserves_level_rejection_reads(monkeypatch, tmp_path):
@@ -244,7 +261,7 @@ def test_host_publishes_same_footprint_snapshot(monkeypatch, tmp_path):
     value = bar(START + P)
     reference.on_bar(value)
     native.on_bar(value)
-    assert registry.writes == reference._registry.writes
+    assert_writes_equal(registry.writes, reference._registry.writes)
     assert len(reference.published) == len(native.published) == 1
     assert len(captured) == 2 and captured[0] == captured[1]
     assert captured[0]['ts_event'] == value.ts_event and captured[0]['ts_init'] == value.ts_init
@@ -291,13 +308,13 @@ def test_pending_copies_survive_midperiod_checkpoint():
     for value in (tick(START + 1), tick(START + 3*P + 1)):
         reference._registry.writes.clear()
         reference.on_trade_tick(value)
-        assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
+        assert_writes_equal(native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False), reference._registry.writes)
     native = pickle.loads(pickle.dumps(native))
     for offset in (P, 2*P, 3*P, 4*P):
         value = bar(START + offset)
         reference._registry.writes.clear()
         reference.on_bar(value)
-        assert native.footprint_on_bar('5m', value.ts_event, float(value.close)) == reference._registry.writes
+        assert_writes_equal(native.footprint_on_bar('5m', value.ts_event, float(value.close)), reference._registry.writes)
 
 
 def test_naked_vpoc_visit_and_aging_matches_actor():
@@ -309,16 +326,16 @@ def test_naked_vpoc_visit_and_aging_matches_actor():
         value = tick(START + offset, price)
         reference._registry.writes.clear()
         reference.on_trade_tick(value)
-        assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
+        assert_writes_equal(native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False), reference._registry.writes)
         if offset == 1:
             value = bar(START + P)
             reference._registry.writes.clear()
             reference.on_bar(value)
-            assert native.footprint_on_bar('5m', value.ts_event, float(value.close)) == reference._registry.writes
+            assert_writes_equal(native.footprint_on_bar('5m', value.ts_event, float(value.close)), reference._registry.writes)
     value = bar(START + 2*P)
     reference._registry.writes.clear()
     reference.on_bar(value)
-    assert native.footprint_on_bar('5m', value.ts_event, float(value.close)) == reference._registry.writes
+    assert_writes_equal(native.footprint_on_bar('5m', value.ts_event, float(value.close)), reference._registry.writes)
 
 
 def test_nan_quantity_is_ingested_like_actor():
@@ -438,5 +455,5 @@ def test_snapshot_observes_registry_before_recovered_writes(tmp_path):
     assert len(observed) == 1
     assert len(observed[0]) == 43
     assert len(registry.writes) == 50
-    assert native.snapshot_writes == observed[0]
-    assert registry.writes == reference._registry.writes
+    assert_writes_equal(native.snapshot_writes, observed[0])
+    assert_writes_equal(registry.writes, reference._registry.writes)

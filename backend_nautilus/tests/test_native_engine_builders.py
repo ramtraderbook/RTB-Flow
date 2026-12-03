@@ -1,0 +1,37 @@
+"""Both actor builders share one engine for partial native selections."""
+from types import SimpleNamespace
+
+import pytest
+from nautilus_trader.model.identifiers import InstrumentId
+
+from backend_nautilus.backtest import engine_runner
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.indicators import native_engine_actor as host
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+
+@pytest.mark.parametrize('selection', ['bar_stats,vwap_multiperiod', 'volume_profile,sweep', 'aggressive,footprint', 'ohlcv,bar_stats'])
+@pytest.mark.parametrize('builder', ['registered', 'raw'])
+def test_builder_shares_one_engine(monkeypatch, tmp_path, selection, builder):
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', selection)
+    real_load = host.load_native
+    created = []
+    def load(*args):
+        module = real_load(*args)
+        def make():
+            value = module.IndicatorEngine()
+            created.append(value)
+            return value
+        return SimpleNamespace(IndicatorEngine=make)
+    monkeypatch.setattr(host, 'load_native', load)
+    instrument_id = InstrumentId.from_str('BTCUSDT-PERP.BINANCE')
+    if builder == 'registered':
+        _, bars, ticks = engine_runner.build_registry_and_actors(tmp_path, 1785542400000, instrument_id)
+        actors = bars + ticks
+    else:
+        actors, _ = engine_runner.build_raw_actors_and_strategy(
+            RegistryAdapter(), tmp_path, instrument_id, 1785542400000, str(tmp_path), BacktestConfig(strategy_file=''))
+    native = [a for a in actors if isinstance(a, host.NativeEngineActor)]
+    assert {a._native_slot for a in native} == set(selection.split(','))
+    assert len(created) == 1
+    assert all(a._engine is created[0] for a in native)

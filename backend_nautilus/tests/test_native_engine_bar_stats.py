@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import pickle
 import pytest
+from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
 
 from backend_nautilus.native.engine_native import IndicatorEngine
 
@@ -78,7 +79,7 @@ def test_shared_engine_ordered_actor_parity_and_checkpoint(tmp_path):
         actor.on_trade_tick(tick)
         writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, False,
                                           lambda timestamp: lookup(native_calls, timestamp))
-        assert writes == registry.writes
+        assert_writes_equal(writes, registry.writes)
         assert native_calls == oracle_calls
         actor.on_bar(None)
         assert engine.bar_stats_on_bar() is None
@@ -120,11 +121,11 @@ def test_bar_stats_host_matches_actor_across_boundaries(tmp_path):
                                aggressor_side=AggressorSide.SELLER)
         reference.on_trade_tick(tick)
         host.on_trade_tick(tick)
-        assert right.writes == left.writes
+        assert_writes_equal(right.writes, left.writes)
         assert host.get_history('4h') == reference.get_history('4h')
         reference.on_bar(None)
         host.on_bar(None)
-        assert right.writes == left.writes
+        assert_writes_equal(right.writes, left.writes)
 
 
 def test_shared_engine_missing_and_nan_oi_matches_actor(tmp_path):
@@ -140,4 +141,4 @@ def test_shared_engine_missing_and_nan_oi_matches_actor(tmp_path):
                                aggressor_side=AggressorSide.SELLER)
         actor.on_trade_tick(tick)
         writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, True, lookup)
-        assert repr(writes) == repr(registry.writes)
+        assert_writes_equal(writes, registry.writes)

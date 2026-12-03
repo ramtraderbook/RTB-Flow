@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pickle
 import sys
 import pytest
+from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
 
 from backend_nautilus.indicators.general import volume_profile as vp
 from backend_nautilus.native.engine_native import IndicatorEngine
@@ -24,7 +25,7 @@ def test_seeded_naked_vpoc_age_and_missing_time(stamp):
     else:
         expected = list(oracle.get_indicators().items())
         actual = engine.volume_profile_on_trade(stamp * 1_000_000, 100000.0, 1.0, False)
-        assert actual == expected
+        assert_writes_equal(actual, expected)
         assert dict(actual)['naked_vpoc_nearest']['age_days'] == 33
         assert dict(actual)['naked_vpocs_daily'][0]['age_days'] == 33
 
@@ -60,7 +61,7 @@ def test_publication_matches_python_throttle_and_taps():
             expected = list(oracle.get_indicators().items())
             last_publish = stamp
         actual = engine.volume_profile_on_trade(stamp * 1_000_000, price, 0.1, False)
-        assert actual == expected
+        assert_writes_equal(actual, expected)
         if delta == 0:
             assert dict(actual)["vpoc_4h_tap"] is False
         if delta == 250:
@@ -112,7 +113,7 @@ def test_host_seed_and_daily_refresh_match_python(monkeypatch, tmp_path):
     for delta, price in ((0, 100.0), (59_000, 110.0), (60_000, 120.0), (60_250, 121.0)):
         tick = SimpleNamespace(ts_event=(start + delta)*1_000_000, price=price, size=1.0, aggressor_side=AggressorSide.BUYER)
         oracle.on_trade_tick(tick); actor.on_trade_tick(tick)
-        assert right.writes == left.writes
+        assert_writes_equal(right.writes, left.writes)
 
 
 def test_trade_profiles_and_naked_vpocs_across_calendar_boundaries(monkeypatch):

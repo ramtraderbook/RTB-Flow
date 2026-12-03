@@ -1168,7 +1168,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding VwapMultiperiodActor...", flush=True)
     vwap_mp_actor = reg(_make_vwap_multiperiod_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(bar_stats_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None),
     ))
     try:
         vwap_mp_actor._seed()

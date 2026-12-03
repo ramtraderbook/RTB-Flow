@@ -2,6 +2,7 @@
 import pickle
 
 import pytest
+from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
 from nautilus_trader.model.enums import AggressorSide
 
 from backend_nautilus.indicators.orderflow.sweep import SweepDetector
@@ -23,7 +24,6 @@ class Registry:
 def pair():
     registry = Registry()
     actor = SweepActor(registry)
-    actor._calc = SweepDetector()
     actor.publish_data = lambda *args: None
     engine = IndicatorEngine()
     engine.sweep_seed(START)
@@ -36,15 +36,23 @@ def trade(actor, registry, engine, timestamp, price, seller=False):
     value.aggressor_side = AggressorSide.SELLER if seller else AggressorSide.BUYER
     registry.writes.clear()
     actor.on_trade_tick(value)
-    assert engine.sweep_on_trade(value.ts_event, float(value.price), float(value.size), seller) == registry.writes
+    assert_writes_equal(engine.sweep_on_trade(value.ts_event, float(value.price), float(value.size), seller), registry.writes)
 
 
 def close(actor, registry, engine, timestamp, tf='5m'):
     value = bar(timestamp, tf)
     registry.writes.clear()
     actor.on_bar(value)
-    assert engine.sweep_on_bar(tf, value.ts_event, float(value.close)) == registry.writes
+    assert_writes_equal(engine.sweep_on_bar(tf, value.ts_event, float(value.close)), registry.writes)
     return value
+
+
+def test_strict_comparison_rejects_types_and_signed_zero():
+    assert_writes_equal([('x', {'a': [float('nan')]})], [('x', {'a': [float('nan')]})])
+    with pytest.raises(AssertionError):
+        assert_writes_equal([('x', [True])], [('x', [1])])
+    with pytest.raises(AssertionError):
+        assert_writes_equal([('x', [-0.0])], [('x', [0.0])])
 
 
 def test_ordered_writes_at_throttle_boundary():
@@ -161,7 +169,7 @@ def test_host_snapshot_matches_python_constructor(monkeypatch, tmp_path):
     value = bar(START + P, '5m')
     python_actor.on_bar(value)
     native_actor.on_bar(value)
-    assert native_registry.writes == py_registry.writes
+    assert_writes_equal(native_registry.writes, py_registry.writes)
     assert len(captured) == 2
     assert captured[0] == captured[1]
 
