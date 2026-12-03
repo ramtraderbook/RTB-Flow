@@ -113,6 +113,15 @@ def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=Non
     return VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_sweep_actor(registry, data_dir, engine=None, replay_start_ms=0):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "sweep" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="sweep", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
+    return SweepActor(registry=registry, data_dir=data_dir)
+
+
 def _make_footprint_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "footprint" in native_engine_selection():
@@ -143,9 +152,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "sweep" and "sweep" in selection:
+                return "SweepActor"
             if actor._native_slot == "footprint" and "footprint" in selection:
                 return "FootprintActor"
             if actor._native_slot == "bar_stats" and "bar_stats" in selection:
@@ -1291,7 +1302,9 @@ def build_registry_and_actors(
     # ── 15. SweepActor ────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding SweepActor...", flush=True)
-    sweep_actor = reg(SweepActor(registry=registry, data_dir=data_dir))
+    shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None)
+    sweep_actor = reg(_make_sweep_actor(registry, data_dir, engine=shared_engine, replay_start_ms=replay_start_ms))
+    shared_engine = shared_engine or getattr(sweep_actor, "_engine", None)
     for tf in _AGG_TFS:
         sweep_actor._bar_types[tf] = _sweep_bar(instrument_id, tf)
 
@@ -1723,6 +1736,8 @@ def build_raw_actors_and_strategy(
     shared_engine = shared_engine or getattr(bar_stats_actor, "_engine", None)
     vol_profile_actor = _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     shared_engine = shared_engine or getattr(vol_profile_actor, "_engine", None)
+    sweep_actor = _make_sweep_actor(registry, data_dir, engine=shared_engine, replay_start_ms=replay_start_ms)
+    shared_engine = shared_engine or getattr(sweep_actor, "_engine", None)
     footprint_actor = _make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
@@ -1753,7 +1768,7 @@ def build_raw_actors_and_strategy(
             replay_start_ms=replay_start_ms,
         )),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
-        ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
+        ("SweepActor", sweep_actor),
         ("FootprintActor", footprint_actor),
         ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
         ("TradeVelocityActor", TradeVelocityActor(registry=registry)),

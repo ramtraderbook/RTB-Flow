@@ -100,6 +100,40 @@ def test_checkpoint_mid_window():
     close(actor, registry, engine, START + P)
 
 
+def test_host_snapshot_matches_python_constructor(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.engine_runner import _make_sweep_actor
+    from backend_nautilus.indicators.orderflow import sweep_actor as source
+    from backend_nautilus.indicators import native_engine_actor as host
+
+    captured = []
+    class CaptureSnapshot(SweepSnapshot):
+        def __new__(cls, **kwargs):
+            captured.append(kwargs.copy())
+            return super().__new__(cls, **kwargs)
+
+    monkeypatch.setattr(source, 'SweepSnapshot', CaptureSnapshot)
+    monkeypatch.setattr(host, 'SweepSnapshot', CaptureSnapshot)
+    py_registry, native_registry = Registry(), Registry()
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', '')
+    python_actor = _make_sweep_actor(py_registry, tmp_path)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'sweep')
+    native_actor = _make_sweep_actor(native_registry, tmp_path)
+    python_actor.publish_data = lambda *args: None
+    native_actor.publish_data = lambda *args: None
+    for offset, price in [(1, 95000), (2, 95010), (3, 95020), (251, 95020)]:
+        value = tick(START + offset, price)
+        value.size = 0.02
+        value.aggressor_side = AggressorSide.BUYER
+        python_actor.on_trade_tick(value)
+        native_actor.on_trade_tick(value)
+    value = bar(START + P, '5m')
+    python_actor.on_bar(value)
+    native_actor.on_bar(value)
+    assert native_registry.writes == py_registry.writes
+    assert len(captured) == 2
+    assert captured[0] == captured[1]
+
+
 @pytest.mark.parametrize('timestamp,price', [(0, 95000), (START + 1, float('nan'))])
 def test_edge_trade_matches_python(timestamp, price):
     actor, registry, engine = pair()

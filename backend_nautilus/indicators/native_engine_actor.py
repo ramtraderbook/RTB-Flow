@@ -20,6 +20,7 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
 )
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
+from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
 from backend_nautilus.native.engine_native import load_native
 
 NATIVE_ENGINE_SHA256 = "a2c7bcef2ad1ca85bd40b88741677d07a95617185c8f96434a4b01cfa3bbe784"
@@ -29,7 +30,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -50,7 +51,10 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "footprint":
+        if self._native_slot == "sweep":
+            self._engine.sweep_seed(self._replay_start_ms)
+            SweepActor.on_start(self)
+        elif self._native_slot == "footprint":
             self._setup_bar_types()
             self._seed_footprint()
             self._subscribe_all()
@@ -121,6 +125,10 @@ class NativeEngineActor(OHLCVActor):
         return value
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "sweep":
+            for key, value in self._engine.sweep_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "footprint":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -161,6 +169,16 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "sweep":
+            tf = _sweep_tf(bar.bar_type)
+            if tf is None:
+                return
+            writes = self._engine.sweep_on_bar(tf, bar.ts_event, float(bar.close))
+            for key, value in writes:
+                self._registry.set(key, value)
+            snapshot = SweepSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=dict(writes), tf=tf)
+            self.publish_data(DataType(SweepSnapshot, metadata={"tf": tf}), snapshot)
+            return
         if self._native_slot == "footprint":
             tf = _footprint_tf(bar.bar_type)
             if tf is None:
