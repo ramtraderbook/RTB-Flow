@@ -81,6 +81,9 @@ def test_native_hash_binds_artifact_and_host(monkeypatch, tmp_path):
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / name, target)
+    shutil.copytree(root / "backend_nautilus/native/engine/src", tmp_path / "backend_nautilus/native/engine/src")
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copyfile(root / "backend_nautilus/native/engine" / name, tmp_path / "backend_nautilus/native/engine" / name)
     monkeypatch.setenv("RTB_NATIVE_ENGINE", "ohlcv")
     initial = _compute_hash_for_backend_nautilus(tmp_path)
     host = tmp_path / relative[0]

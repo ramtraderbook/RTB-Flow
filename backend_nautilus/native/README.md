@@ -52,7 +52,7 @@ inputs outside the exactly representable VP range are rejected.
 `rtb_indicator_engine` contains OHLCV, PriceLevels and Aggressive calculators
 with ordered registry-write output. Calendar and seed operations reuse the Python tracker
 helpers, and decimal rounding calls CPython `round` for exactness.
-`RTB_NATIVE_ENGINE=ohlcv,price_levels,aggressive` selects the native hosts in
+`RTB_NATIVE_ENGINE=ohlcv,price_levels,aggressive,vwap_multiperiod` selects the native hosts in
 their canonical actor slots; each name can be selected independently and unset
 selects Python. The selected hosts share one engine. The loader pins the artifact
 SHA-256 and holds the same deny-write lock as the other extensions. When enabled,
@@ -69,7 +69,10 @@ CARGO_TARGET_DIR='<TEMP_TARGET>' cargo build --release --offline --locked --mani
 ```
 
 Copy `rtb_indicator_engine.dll` to `artifacts/<first 16 SHA-256 hex>/rtb_indicator_engine.pyd`
-and update the loader pin. This is not authorization to rebuild Cribado.
+and update the loader and actor artifact pins. Record the source digest from
+`engine_provenance.source_sha256()` in `engine_native.SOURCE_SHA256` at the
+same time; cache identity checks this pin against `engine/src/**`, `Cargo.toml`
+and `Cargo.lock` and fails closed on drift. This is not authorization to rebuild Cribado.
 
 ## BarStats extension (`barstats/`)
 

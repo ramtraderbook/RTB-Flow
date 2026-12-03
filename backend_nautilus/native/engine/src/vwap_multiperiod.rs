@@ -64,6 +64,8 @@ pub(crate) struct VwapMultiperiod {
     monthly: Accumulator,
     semiannual: Vec<(f64, f64)>,
     annual: Vec<(f64, f64)>,
+    semiannual_stats: (Option<f64>, f64),
+    annual_stats: (Option<f64>, f64),
     anchor_ms: i64,
     week: Option<(i32, u32)>,
     month: Option<(i32, u32)>,
@@ -105,20 +107,28 @@ impl Accumulator {
 }
 
 impl VwapMultiperiod {
+    pub(crate) fn new() -> Self { Self { last_publish_ms: -250, ..Self::default() } }
+
+    fn refresh_daily_stats(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.semiannual_stats = daily_stats(py, &self.semiannual)?;
+        self.annual_stats = daily_stats(py, &self.annual)?;
+        Ok(())
+    }
+
     pub(crate) fn state(&self) -> VwapState {
         ((self.weekly.state(), self.monthly.state(), self.semiannual.clone(), self.annual.clone()),
          (self.anchor_ms, self.week, self.month, self.daily_year, self.daily_half),
          (self.reclaim.iter().map(|r| (r.last, r.fire, r.fire_s)).collect(), self.slopes.to_vec(), self.taps.iter().map(|t| t.to_vec()).collect(), self.last_publish_ms, self.current_price))
     }
-    pub(crate) fn restore(&mut self, s: VwapState) -> PyResult<()> {
+    pub(crate) fn restore(&mut self, py: Python<'_>, s: VwapState) -> PyResult<()> {
         let ((weekly, monthly, semiannual, annual), (anchor_ms, week, month, daily_year, daily_half), (reclaim, slopes, taps, last_publish_ms, current_price)) = s;
         if reclaim.len() != 4 || slopes.len() != 4 || taps.len() != 4 || taps.iter().any(|t| t.len() != 5) || slopes.iter().any(|s| s.len() > 4) || semiannual.len() > 180 || annual.len() > 365 {
             return Err(pyo3::exceptions::PyValueError::new_err("invalid vwap multiperiod state"));
         }
-        *self = Self { weekly: Accumulator::from_state(weekly), monthly: Accumulator::from_state(monthly), semiannual, annual, anchor_ms, week, month, daily_year, daily_half,
+        *self = Self { weekly: Accumulator::from_state(weekly), monthly: Accumulator::from_state(monthly), semiannual, annual, semiannual_stats: (None, 0.0), annual_stats: (None, 0.0), anchor_ms, week, month, daily_year, daily_half,
             reclaim: std::array::from_fn(|i| Reclaim { last: reclaim[i].0, fire: reclaim[i].1, fire_s: reclaim[i].2 }),
             slopes: std::array::from_fn(|i| slopes[i].clone()), taps: std::array::from_fn(|i| std::array::from_fn(|j| taps[i][j])), last_publish_ms, current_price };
-        Ok(())
+        self.refresh_daily_stats(py)
     }
     pub(crate) fn seed(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
         if anchor_ms <= 0 { return Ok(()); }
@@ -181,12 +191,17 @@ impl VwapMultiperiod {
         }
         if next.annual.len() > 365 { next.annual.drain(..next.annual.len() - 365); }
         if next.semiannual.len() > 180 { next.semiannual.drain(..next.semiannual.len() - 180); }
+        next.refresh_daily_stats(py)?;
         *self = next;
         Ok(())
     }
 
     pub(crate) fn tick(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let ms = ts_ns.div_euclid(1_000_000);
+        if ms < 1 {
+            let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
+            return Err(PyErr::from_value(error.call1(("MultiPeriodVWAPCalculator.update_with_trade() requiere trade_timestamp_ms (sim-time) o un _last_ts_s previo. El Actor siempre lo inyecta — recibir 0/None en el primer trade indica un wiring bug, no una condición de runtime válida.",))?));
+        }
         self.current_price = price;
         self.advance_trade(py, ms, price, qty)?;
         if ms - self.last_publish_ms < 250 { return Ok(Vec::new()); }
@@ -197,8 +212,8 @@ impl VwapMultiperiod {
     fn indicators(&self, py: Python<'_>, ms: i64, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let round = py.import("builtins")?.getattr("round")?;
         let rounded = |x: f64, n: u8| -> PyResult<f64> { round.call1((x, n))?.extract() };
-        let (sv, ss) = daily_stats(py, &self.semiannual)?;
-        let (av, asd) = daily_stats(py, &self.annual)?;
+        let (sv, ss) = self.semiannual_stats;
+        let (av, asd) = self.annual_stats;
         let values = [self.weekly.vwap, self.monthly.vwap, sv, av];
         let trade_sd = |a: &Accumulator| -> PyResult<f64> {
             let var = if a.volume > 0.0 { a.m2 / a.volume } else { 0.0 };
@@ -231,7 +246,7 @@ impl VwapMultiperiod {
             let reclaim = if now-r.fire_s < cooldown { r.fire.map(|side| if side { "LONG_RECLAIM" } else { "SHORT_RECLAIM" }) } else { None };
             push(reclaim.into_pyobject(py)?.into_any().unbind());
             let stretch = match values[i] {
-                Some(v) if price > 0.0 && v != 0.0 && sd[i] > 0.0 => Some(if price > v+2.0*sd[i] { "STRETCHED_ABOVE_2SD" } else if price > v+sd[i] { "STRETCHED_ABOVE_1SD" } else if price < v-2.0*sd[i] { "STRETCHED_BELOW_2SD" } else if price < v-sd[i] { "STRETCHED_BELOW_1SD" } else { "NORMAL" }),
+                Some(v) if !(price <= 0.0) && v != 0.0 && !(sd[i] <= 0.0) => Some(if price > v+2.0*sd[i] { "STRETCHED_ABOVE_2SD" } else if price > v+sd[i] { "STRETCHED_ABOVE_1SD" } else if price < v-2.0*sd[i] { "STRETCHED_BELOW_2SD" } else if price < v-sd[i] { "STRETCHED_BELOW_1SD" } else { "NORMAL" }),
                 _ => None,
             };
             push(stretch.into_pyobject(py)?.into_any().unbind());
@@ -259,6 +274,7 @@ impl VwapMultiperiod {
         let value = ((high + low + close) / 3.0, qty);
         self.annual.push(value); if self.annual.len() > 365 { self.annual.remove(0); }
         self.semiannual.push(value); if self.semiannual.len() > 180 { self.semiannual.remove(0); }
+        self.refresh_daily_stats(py)?;
         let new = self.indicators(py, ms, self.current_price)?;
         let now = ms as f64 / 1000.0;
         for i in 2..4 {
@@ -266,7 +282,7 @@ impl VwapMultiperiod {
             let previous: Option<f64> = old[i].1.extract(py)?;
             if let Some(v) = vwap {
                 if previous.is_some() {
-                    let (_, sd) = daily_stats(py, if i == 2 { &self.semiannual } else { &self.annual })?;
+                    let (_, sd) = if i == 2 { self.semiannual_stats } else { self.annual_stats };
                     let levels = [v, v + sd, v - sd, v + 2.0 * sd, v - 2.0 * sd];
                     for j in 0..5 { if (j == 0 || sd > 0.0) && (self.current_price-levels[j]).abs() <= 5.0 && now-self.taps[i][j] >= 300.0 { self.taps[i][j] = now; } }
                 }

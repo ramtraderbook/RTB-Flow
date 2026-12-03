@@ -10,6 +10,81 @@ def ns(value):
     return int(datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp() * 1_000_000_000)
 
 
+def test_fresh_vwap_requires_sim_time_and_publishes_at_one_ms():
+    import pytest
+    from backend_nautilus.indicators.errors import MissingSimTimeError
+
+    for timestamp in (0, 999_999):
+        engine = IndicatorEngine()
+        engine.seed_vwap_multiperiod(1, [], [])
+        with pytest.raises(MissingSimTimeError):
+            engine.vwap_multiperiod_on_trade(timestamp, 100.0, 1.0)
+    engine = IndicatorEngine()
+    engine.seed_vwap_multiperiod(1, [], [])
+    assert len(engine.vwap_multiperiod_on_trade(1_000_000, 100.0, 1.0)) == 60
+
+
+def test_vwap_reseed_preserves_publication_throttle(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from nautilus_trader.model.enums import AggressorSide
+    import backend_nautilus.indicators.general.vwap_multiperiod_actor as module
+
+    monkeypatch.setattr(module, "aggregate_klines_1h", lambda *a, **k: [])
+    monkeypatch.setattr(module, "aggregate_klines_1d", lambda *a, **k: [])
+    class Registry:
+        def __init__(self): self.writes = []
+        def set(self, key, value): self.writes.append((key, value))
+    registry = Registry()
+    oracle = module.VwapMultiperiodActor(registry, data_dir=tmp_path, replay_start_ms=1)
+    engine = IndicatorEngine()
+    oracle._seed()
+    engine.seed_vwap_multiperiod(1, [], [])
+    for ms in (1, 2, 251):
+        if ms == 2:
+            oracle._seed()
+            engine.seed_vwap_multiperiod(1, [], [])
+        registry.writes.clear()
+        oracle.on_trade_tick(SimpleNamespace(ts_event=ms * 1_000_000, price=100.0, size=1.0, aggressor_side=AggressorSide.BUYER))
+        writes = engine.vwap_multiperiod_on_trade(ms * 1_000_000, 100.0, 1.0)
+        assert [(engine.key_table()[key], value) for key, value in writes] == registry.writes
+        assert len(writes) == (0 if ms == 2 else 60)
+
+
+def test_vwap_nan_stretch_matches_reference():
+    from backend_nautilus.indicators.general.vwap_multiperiod import _stretch
+    anchor = ns("2026-03-30T12:00:00") // 1_000_000
+    daily = [{"timestamp": anchor - 86400000 * i, "high": p, "low": p, "close": p, "volume": 1.0} for i, p in ((1, 90.0), (2, 110.0))]
+    engine = IndicatorEngine()
+    engine.seed_vwap_multiperiod(anchor, [], daily)
+    values = {engine.key_table()[k]: v for k, v in engine.vwap_multiperiod_on_trade(anchor * 1_000_000, float("nan"), 1.0)}
+    assert values["vwap_semiannual_stretch"] == _stretch(float("nan"), 100.0, 10.0)
+
+
+def test_vwap_daily_statistics_recomputed_only_at_daily_close(monkeypatch):
+    import builtins
+
+    anchor = ns("2026-12-30T12:00:00") // 1_000_000
+    original_pow = builtins.pow
+    calls = []
+    def count_pow(base, exponent):
+        calls.append((base, exponent))
+        return original_pow(base, exponent)
+    monkeypatch.setattr(builtins, "pow", count_pow)
+    for days in (2, 180, 364):
+        daily = [{"timestamp": anchor - 86400000 * i, "high": 90.0 + i % 2 * 20, "low": 90.0 + i % 2 * 20, "close": 90.0 + i % 2 * 20, "volume": 1.0} for i in range(1, days + 1)]
+        engine = IndicatorEngine()
+        engine.seed_vwap_multiperiod(anchor, [], daily)
+        calls.clear()
+        for i in range(100):
+            engine.vwap_multiperiod_on_trade((anchor + i * 250) * 1_000_000, 100.0, 0.0)
+        assert calls == []
+        for day in (1, 2):
+            calls.clear()
+            engine.vwap_multiperiod_on_bar((anchor + day * 86400000) * 1_000_000, 101.0, 99.0, 100.0, 1.0)
+            assert len(calls) == 2
+
+
+
 def test_vwap_actor_selection_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.engine_runner import _make_vwap_multiperiod_actor, _canonical_actor_name
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus

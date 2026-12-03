@@ -47,7 +47,7 @@ struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, pr
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new() -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::default() } }
+    fn new() -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new() } }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
@@ -120,7 +120,7 @@ impl IndicatorEngine {
         let (bars, hist, levels, aggressive, vwap): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
         self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(vwap)?; Ok(())
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;

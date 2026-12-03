@@ -108,7 +108,7 @@ impl PriceLevels {
                 let prev = if s == 0 { self.prev_high[i] } else { self.prev_low[i] };
                 if prev > 0.0 && (s == 0 || prev != f64::INFINITY) {
                     let now = ts as f64 / 1000.0;
-                    if (price - prev).abs() <= prev * 0.0005 && now - self.taps[i][s] >= 300.0 { self.taps[i][s] = now; }
+                    if !((price - prev).abs() > prev * 0.0005) && now - self.taps[i][s] >= 300.0 { self.taps[i][s] = now; }
                     if self.breakout[i][s].state == 0 && ((s == 0 && price > prev) || (s == 1 && price < prev)) {
                         self.breakout[i][s].state = 1; self.breakout[i][s].reference = prev;
                     }

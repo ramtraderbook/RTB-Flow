@@ -482,8 +482,13 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
     native_selection = native_engine_selection()
     if native_selection:
         from backend_nautilus.indicators.native_engine_actor import NATIVE_ENGINE_SHA256
-        from backend_nautilus.native.engine_native import load_native
+        from backend_nautilus.native.engine_native import SOURCE_SHA256, load_native
+        from backend_nautilus.native.engine_provenance import source_sha256
         load_native(NATIVE_ENGINE_SHA256)
+        actual_source = source_sha256(project_root / "backend_nautilus/native/engine")
+        if actual_source != SOURCE_SHA256:
+            raise CacheContractError("native indicator engine source digest mismatch; rebuild and repin")
+        hasher.update(("native_engine_source_sha256=" + actual_source + "\0").encode("utf-8"))
         hasher.update(("RTB_NATIVE_ENGINE=" + ",".join(sorted(native_selection)) + "\0").encode("utf-8"))
         for relative in (
             "backend_nautilus/indicators/native_engine_actor.py",

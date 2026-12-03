@@ -10,6 +10,21 @@ def ms(text):
     return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
+def test_nan_price_taps_match_reference():
+    stamp = 1785542400000
+    daily = [{"timestamp": stamp - 86400000, "high": 100.0, "low": 90.0}]
+    oracle = PriceLevelTracker()
+    oracle.seed_from_daily_klines(daily)
+    oracle.update(float("nan"), float(stamp))
+    expected = oracle.get_breakout_indicators(float(stamp))
+    engine = IndicatorEngine()
+    engine.seed_price_levels(daily)
+    actual = {engine.key_table()[k]: v for k, v in engine.price_levels_on_trade(stamp * 1_000_000, float("nan"))}
+    for key in ("price_high_daily_tap", "price_low_daily_tap"):
+        assert expected[key] is True
+        assert actual[key] == expected[key]
+
+
 def test_two_native_hosts_have_distinct_ids():
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     from backend_nautilus.registry.adapter import RegistryAdapter
@@ -17,6 +32,21 @@ def test_two_native_hosts_have_distinct_ids():
     second = NativeEngineActor(registry=RegistryAdapter(), slot="price_levels")
     assert str(first.id) == "NativeEngine-OHLCVActor"
     assert str(second.id) == "NativeEngine-PriceLevelsActor"
+
+
+def test_checkpoint_rejects_restoring_a_different_native_slot():
+    import pytest
+    from backend_nautilus.backtest.state_checkpoint import CheckpointRefused, actor_names, capture_state, restore_state
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    registry = RegistryAdapter()
+    snapper = type("Snapper", (), {})()
+    source = NativeEngineActor(registry=registry, slot="price_levels")
+    state = capture_state([source], registry, snapper)
+    target = NativeEngineActor(registry=registry, slot="aggressive")
+    with pytest.raises(CheckpointRefused):
+        restore_state(state, [target], registry, snapper, expected_actor_names=actor_names([source]))
 
 
 def test_shared_native_slots_and_selection(monkeypatch, tmp_path):
