@@ -86,6 +86,15 @@ def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
     return PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "volume_profile" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="volume_profile", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
+    return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "vwap_multiperiod" in native_engine_selection():
@@ -116,7 +125,7 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
             if actor._native_slot == "price_levels" and "price_levels" in selection:
@@ -125,6 +134,8 @@ def _canonical_actor_name(actor):
                 return "AggressiveOrderTrackerActor"
             if actor._native_slot == "vwap_multiperiod" and "vwap_multiperiod" in selection:
                 return "VwapMultiperiodActor"
+            if actor._native_slot == "volume_profile" and "volume_profile" in selection:
+                return "VolumeProfileActor"
     if _is_selected_ohlcv_actor(actor):
         return "OHLCVActor"
     return type(actor).__name__
@@ -1111,8 +1122,8 @@ def build_registry_and_actors(
     # ── 6. VolumeProfileActor ─────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding VolumeProfileActor...", flush=True)
-    vol_profile_actor = reg(VolumeProfileActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    vol_profile_actor = reg(_make_volume_profile_actor(
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None),
     ))
     try:
         vol_profile_actor._seed()
@@ -1124,7 +1135,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding VwapMultiperiodActor...", flush=True)
     vwap_mp_actor = reg(_make_vwap_multiperiod_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None),
     ))
     try:
         vwap_mp_actor._seed()
@@ -1137,7 +1148,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding PriceLevelsActor...", flush=True)
     price_levels_actor = reg(_make_price_levels_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None),
     ))
     try:
         price_levels_actor._seed_from_klines()
@@ -1683,6 +1694,8 @@ def build_raw_actors_and_strategy(
     aggressive_actor = _make_aggressive_actor(registry, data_dir, engine=shared_engine)
     shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None)
     vwap_mp_actor = _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
+    shared_engine = shared_engine or getattr(vwap_mp_actor, "_engine", None)
+    vol_profile_actor = _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("OHLCVActor", ohlcv_actor),
@@ -1692,7 +1705,7 @@ def build_raw_actors_and_strategy(
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.
         ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
-        ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("VolumeProfileActor", vol_profile_actor),
         ("VwapMultiperiodActor", vwap_mp_actor),
         ("PriceLevelsActor", price_levels_actor),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),

@@ -12,6 +12,7 @@ import pandas as pd
 from backend_nautilus.tests.rust_engine_oracle.tapes import CASES, generate_tape
 
 from backend_nautilus.tests.rust_engine_oracle.recorder import Recorder, RecordingDict
+from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
 
 
 def test_v2_conversion_and_mismatch_diagnostics():
@@ -42,10 +43,18 @@ def test_v2_conversion_and_mismatch_diagnostics():
     assert compare_golden(changed, golden) is not None
 
 
-@pytest.fixture(params=["", "ohlcv,price_levels,aggressive,vwap_multiperiod"], ids=["python", "native"])
+@pytest.fixture(params=["", ",".join(sorted(SUPPORTED_NATIVE_SLOTS))], ids=["python", "native"])
 def engine_selection(request, monkeypatch):
     monkeypatch.setenv("RTB_NATIVE_ENGINE", request.param)
     return request.param
+
+
+def test_fixture_selection_covers_all_supported_slots(engine_selection):
+    from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+    if engine_selection:
+        assert frozenset(engine_selection.split(",")) == SUPPORTED_NATIVE_SLOTS
+    else:
+        assert engine_selection == ""
 
 
 @pytest.mark.oracle_real_day

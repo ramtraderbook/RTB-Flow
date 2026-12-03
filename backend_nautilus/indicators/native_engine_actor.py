@@ -12,19 +12,21 @@ from backend_nautilus.indicators.general.price_levels_actor import (
 from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
+from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
+from backend_nautilus.indicators.general.volume_profile_history import daily_refresh_windows
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
 )
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "6272cd2b5b08d25cdafad7b9b690d76859eb6891031339a296dc316f7d88fd19"
+NATIVE_ENGINE_SHA256 = "b8e52e4dd457289397a94469b7e3488cc49b1b7af225aaaedf53e66903e66821"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -35,9 +37,17 @@ class NativeEngineActor(OHLCVActor):
         self._replay_start_ms = replay_start_ms
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
+        self._vp_bars_1h = None
+        self._vp_bars_1d = None
+        self._vp_hour_bar = None
+        self._vp_day_bar = None
+        self._vp_refreshed_day_ms = 0
 
     def on_start(self):
-        if self._native_slot == "vwap_multiperiod":
+        if self._native_slot == "volume_profile":
+            self._seed()
+            self.subscribe_trade_ticks(self._instrument_id)
+        elif self._native_slot == "vwap_multiperiod":
             self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
             self._seed()
             self.subscribe_trade_ticks(self._instrument_id)
@@ -50,6 +60,19 @@ class NativeEngineActor(OHLCVActor):
             super().on_start()
 
     def _seed(self):
+        if self._native_slot == "volume_profile":
+            if self._replay_start_ms <= 0:
+                return
+            reference = VolumeProfileActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
+            reference._seed()
+            calc = reference._calc
+            self._engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts, calc._naked.get_all_by_category())
+            self._vp_bars_1h, self._vp_bars_1d = reference._bars_1h, reference._bars_1d
+            self._vp_hour_bar, self._vp_day_bar = reference._hour_bar, reference._day_bar
+            self._vp_refreshed_day_ms = reference._refreshed_day_ms
+            hourly, daily = daily_refresh_windows(self._vp_bars_1h or [], self._vp_bars_1d or [], self._vp_refreshed_day_ms)
+            self._engine.volume_profile_seed_klines(hourly, daily)
+            return
         if self._replay_start_ms > 0:
             hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
             daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
@@ -66,6 +89,19 @@ class NativeEngineActor(OHLCVActor):
             self._registry.set(self._keys[key_id], value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "volume_profile":
+            ms, price, qty = tick.ts_event // 1_000_000, float(tick.price), float(tick.size)
+            if self._vp_bars_1d is not None:
+                hour_ms, day_ms = ms - ms % 3_600_000, ms - ms % 86_400_000
+                self._vp_hour_bar = VolumeProfileActor._roll_bar(self._vp_hour_bar, hour_ms, price, qty, self._vp_bars_1h)
+                self._vp_day_bar = VolumeProfileActor._roll_bar(self._vp_day_bar, day_ms, price, qty, self._vp_bars_1d)
+                if day_ms > self._vp_refreshed_day_ms:
+                    hourly, daily = daily_refresh_windows(self._vp_bars_1h or [], self._vp_bars_1d or [], day_ms)
+                    self._engine.volume_profile_seed_klines(hourly, daily)
+                    self._vp_refreshed_day_ms = day_ms
+            for key, value in self._engine.volume_profile_on_trade(tick.ts_event, price, qty, tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "vwap_multiperiod":
             self._apply(self._engine.vwap_multiperiod_on_trade(tick.ts_event, float(tick.price), float(tick.size)))
             return
@@ -80,6 +116,8 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "volume_profile":
+            return
         if self._native_slot == "vwap_multiperiod":
             if self._bar_type_1d is not None and bar.bar_type == self._bar_type_1d:
                 self._apply(self._engine.vwap_multiperiod_on_bar(bar.ts_event, float(bar.high), float(bar.low), float(bar.close), float(bar.volume)))
