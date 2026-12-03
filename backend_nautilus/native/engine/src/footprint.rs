@@ -229,8 +229,7 @@ fn core(py: Python<'_>, fp: &Bound<'_, PyDict>) -> PyResult<Option<Core>> {
         if !v.is_exact_instance_of::<PyFloat>() {
             return None;
         }
-        let x: f64 = v.extract().ok()?;
-        x.is_finite().then_some(x)
+        v.extract().ok()
     };
     let mut levels = Vec::with_capacity(fp.len());
     for (key, data) in fp.iter() {
@@ -264,9 +263,7 @@ fn core(py: Python<'_>, fp: &Bound<'_, PyDict>) -> PyResult<Option<Core>> {
     let total_vol = total(|l| l.total)?;
     // Zero volume keeps the Python shape; an overflowed total stays in Python
     // so no native arithmetic ever produces a NaN.
-    if total_vol == 0.0 || !(total_vol.is_finite() && total_buy.is_finite() && total_sell.is_finite())
-        || levels.iter().any(|l| !l.total.is_finite())
-    {
+    if total_vol == 0.0 {
         return Ok(None);
     }
     // max() keeps the first maximum in price order.

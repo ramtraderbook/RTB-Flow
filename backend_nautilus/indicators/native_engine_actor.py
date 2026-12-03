@@ -21,7 +21,7 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
 )
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "959898987f82b08c2e9042563c1b04e924f92aae201cc119f963cb6caa695910"
+NATIVE_ENGINE_SHA256 = "a57c91360e33d912612eaaada0a8c66645a21b610459a406de351c5fcc1e8e4e"
 
 
 class NativeEngineActor(OHLCVActor):
