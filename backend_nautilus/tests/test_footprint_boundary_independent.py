@@ -122,7 +122,7 @@ def ordered(calc, data, sparse=False):
         else:
             a.on_trade_tick(ev)
             if sparse and ev.ts_event//10**6 == S+2*P+1:
-                assert a._calc._pending_count == 1
+                assert a._calc._pending_count == 0
                 after_gap = (a._registry.get('footprint_live_trade_count_1h'), a._calc._check_counter, digest(state(a)))
         held += getattr(a._calc, '_pending_count', 0) != 0
     if sparse:
@@ -150,9 +150,10 @@ def sparse_result(calc):
 
 def check_sparse(calc):
     observed = sparse_result(calc)
-    assert (observed[1], *observed[2][:2]) == (1, 2, 2), observed
-    assert observed[0] == 'cfe92ca1cded59a9a2d32ffe015f4564b732ecd55857f4f3b0f1552b78793353'
-    assert observed[2][2] == 'fbc7ca52a6813807bfa2792ae824a97fb67a606b23779de9ab8d15481fdb548d'
+    assert (observed[1], *observed[2][:2]) == (0, 2, 2), observed
+    # empty-period bars (live parity); oracle-verified
+    assert observed[0] == 'e34edbb3e35a4ba0491a8dbb262f29858e1bf1a89d9085ac910c1276c45ff803'
+    assert observed[2][2] == '5f122c84757da22b66d0a610482b4e49d370c6e20b486b8e51466e4caacb7b81'
 
 def test_backtest_gap_keeps_longer_periods_current():
     for calc in CALCS:
@@ -165,7 +166,8 @@ def test_empty_period_boundary_matches_master_producers():
                              is_buyer_maker=[False]*3))
     for calc in CALCS:
         result, _, _ = ordered(calc, data)
-        assert result == 'cc9eceb7d3b9c43c99b4cdab5422224db712d9aac815177742453f77c4df860d'
+        # empty-period bars (live parity); oracle-verified
+        assert result == '21fc0e1bdd655c8c497460a25125a6e45d0f097e7e2cb0a46852162e8fd2d81a'
 
 
 def test_sparse2_matches_master():
@@ -173,7 +175,8 @@ def test_sparse2_matches_master():
                              quantity=[.25, .25], is_buyer_maker=[False, False]))
     for calc in CALCS:
         result, _, _ = ordered(calc, data)
-        assert result == '31bfa69b5f5fb449101d92f55af590b4ac22ee6c26cd416d26e5ef507eca0776'
+        # empty-period bars (live parity); oracle-verified
+        assert result == 'e69d4053c31529ef8935e0f35744cafefdae8fe61fce12f129b56e3b676f3602'
 
 
 def dense_gap_data():
@@ -185,7 +188,8 @@ def dense_gap_data():
 def test_dense_gap_matches_master():
     for calc in CALCS:
         result, _, _ = ordered(calc, dense_gap_data())
-        assert result == 'c3afd01d04a7fa81efebd50c6772217bd052905d8c32265e36b9123c8841d2dc'
+        # empty-period bars (live parity); oracle-verified
+        assert result == '77a0f3c9a8f9131837bd3820e2909d2d54d75a789faf3772ffb2ba931ccfb971'
 
 
 def test_multiday_gap_matches_master():
@@ -195,7 +199,8 @@ def test_multiday_gap_matches_master():
     assert len(data) == 100_000
     for calc in CALCS:
         result, _, _ = ordered(calc, data)
-        assert result == '73511d70b98b3ea51e7ad6231f0d29dbc42965566f6866b11d2065757bbeedd2'
+        # empty-period bars (live parity); oracle-verified
+        assert result == '697c844ec4ca17d1741b63019d34423d23aee2ebbe98731b576e5ccb401b5968'
 
 if __name__ == '__main__':
     mode = sys.argv[1]

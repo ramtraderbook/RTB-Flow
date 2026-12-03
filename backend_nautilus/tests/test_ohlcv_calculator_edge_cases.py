@@ -123,18 +123,8 @@ class TestEmptyPeriodProducesNoBar:
           tick B: ts=601_000      -> period_start = 600_000  (period 2)
         Period 1 = [300_000, 600_000)ms never receives a tick.
 
-        Expected (documented contract, pinned here): NEITHER code path
-        synthesizes a bar for period 1.
-          - OHLCVCalculator: tick-driven, only rolls a NEW bar into
-            existence when a tick arrives for it (ohlcv.py:67-72) — there is
-            no timer/scheduler creating bars for periods with no ticks.
-            History after both ticks == [bar for period 0] (period 1 never
-            existed, period 2's bar is still open/in-progress).
-          - bars_from_df: groups by `period_start` via pandas groupby
-            (catalog_helpers.py:140-141) — a period with 0 rows produces 0
-            groups, hence 0 Bar rows. Output bars jump from period_start=0
-            directly to period_start=600_000, with no period_start=300_000
-            entry.
+        OHLCVCalculator remains tick-driven and skips the empty period;
+        bars_from_df instead emits a flat zero-volume bar for that period.
         """
         # --- OHLCVCalculator side ---
         calc = OHLCVCalculator()
@@ -193,19 +183,12 @@ class TestEmptyPeriodProducesNoBar:
             int(b.ts_event // 1_000_000) - dur_ms_5m
             for b in bars_5m
         })
-        assert 300_000 not in period_starts_bfd, (
-            "bars_from_df synthesized a bar for the EMPTY period 1 "
-            "(period_start=300_000) — periods with zero trades must produce "
-            "zero groups/rows, never a forward-filled empty bar."
-        )
-        assert period_starts_bfd == [0, 600_000], (
-            f"Expected bars_from_df to emit exactly period_start in "
-            f"{{0, 600_000}} for 5m (period 1 = 300_000 skipped, no "
-            f"synthetic empty bar), got {period_starts_bfd}"
-        )
+        # live emits a bar per period (Nautilus time_bars_build_with_no_updates=True); see test_bar_semantics_live_parity.py
+        assert period_starts_bfd == [0, 300_000, 600_000]
+        empty = next(b for b in bars_5m if b.ts_event // 1_000_000 == 600_000)
+        assert (float(empty.open), float(empty.high), float(empty.low), float(empty.close), float(empty.volume)) == (100., 100., 100., 100., 0.)
 
-        # Cross-check: calculator's closed history and bars_from_df AGREE on
-        # which periods produced a bar (both skip period 1).
+        # Cross-check the calculator's occupied closed period against the bars.
         assert period_starts_calc == [
             ps for ps in period_starts_bfd if ps == 0
         ], "Calculator history and bars_from_df disagree on which periods closed"

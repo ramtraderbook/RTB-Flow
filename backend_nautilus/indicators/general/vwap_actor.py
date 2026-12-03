@@ -189,6 +189,10 @@ class VWAPActor(Actor):
             "volume": float(bar.volume),
         }
         self._calc.on_daily_close(kline)
+        # A carried zero-volume bar can precede this engine's first trade.
+        # Keep the real daily bar but publish no synthetic price or sim-time.
+        if self._calc._last_ts_s <= 0 and kline["volume"] == 0:
+            return
 
         # Publish final state after daily close
         all_ind = self._calc.get_indicators()

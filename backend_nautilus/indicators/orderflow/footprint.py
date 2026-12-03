@@ -207,7 +207,7 @@ class FootprintCalculator:
         start_s = math.floor(ts_s / duration_s) * duration_s
         return start_s, start_s + duration_s
 
-    def open_period(self, timeframe: str, period_start_ms: int) -> None:
+    def open_period(self, timeframe: str, period_start_ms: int, *, allow_cold_skip: bool = False) -> None:
         """Abre explícitamente la barra viva del timeframe.
 
         El agregador es la autoridad del cambio de periodo; esta clase solo
@@ -224,7 +224,9 @@ class FootprintCalculator:
         if current and current.period_start_ms == period_start_ms:
             return
 
-        if current and current.period_start_ms != period_start_ms:
+        if current and current.period_start_ms != period_start_ms and not (
+            allow_cold_skip and period_start_ms > current.period_start_ms and current.awaiting and not current.fp
+        ):
             logger.error(
                 "Footprint open_period desalineado [%s]: actual=%d nuevo=%d",
                 timeframe,
@@ -405,10 +407,11 @@ class FootprintCalculator:
             else:
                 del self._pending_by_tf[tf]
 
-    def _ingest_pending(self, timeframe: str) -> None:
+    def _ingest_pending(self, timeframe: str, *, on_ingested=None, include_start: bool = False) -> int:
         pending = self._pending_by_tf.get(timeframe)
         if not pending:
-            return
+            return 0
+        recovered = 0
         bar = self._active[timeframe]
         remaining = deque()
         for trade in pending:
@@ -417,7 +420,7 @@ class FootprintCalculator:
                 remaining.append(trade)
                 continue
             self._pending_count -= 1
-            if ts <= bar.period_start_ms:
+            if ts < bar.period_start_ms or (ts == bar.period_start_ms and not include_start):
                 logger.error(
                     "Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado",
                     ts, timeframe, bar.period_start_ms, bar.period_end_ms,
@@ -425,10 +428,14 @@ class FootprintCalculator:
                 continue
             self._ingest_bar(timeframe, bar, ts, self._price_level(trade['price']),
                              trade['quantity'], trade['is_buyer_maker'])
+            recovered += 1
+            if on_ingested is not None:
+                on_ingested(ts)
         if remaining:
             self._pending_by_tf[timeframe] = remaining
         else:
             del self._pending_by_tf[timeframe]
+        return recovered
 
     def _ingest_bar(self, tf, bar, trade_ts_ms, level, qty, is_buyer_maker):
         slot = bar.fp[level]

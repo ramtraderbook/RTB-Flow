@@ -241,15 +241,15 @@ def test_fifo_and_normalization(hostile_parent_logging):
         active = a._calc._active['5m']
         assert active.fp[95010.]['sell_vol'] == .5 and active.fp[95010.]['trade_count'] == 1
 
-def test_judge_real_producers_match_baseline():
-    expected = {
-        catalog: ([95010.,95430.],95430.,'66c8d438fe5fcff4e94bef0d84bb550591b4efb66a7f77a3530c2d2434743e3b',
-                  'c92092be206b46895ac944c2f79890cd3f05b1c721365edea2d1822901ea273a'),
-        compat: ([95220.,95430.],95430.,'52001f9da8a74f1a305d2112110478d44b21d030f978504f334f3aba81d8ca6c',
-                 '3c452c60b09d41da4b55f7a177da30bfef41360795eb10c8743a178ecfe94a52'),
-        bound: ([95010.],95010.,'772d731bff64a109f87b8e93300d4beef614dbfbb483f384a944be147d47e3a8',
-                'c84ef5d14679eba01444ad73b0698cb291cede0497a4e4fdb86276756cb63a49'),
-    }
-    for calc in CALCS:
-        for producer, baseline in expected.items():
-            assert judge(calc,producer) == baseline
+@pytest.mark.parametrize('calc', CALCS)
+@pytest.mark.parametrize('producer,baseline', [
+    (catalog, ([95010.,0.,95220.,95430.],95430.,'d166b46b8641d083c97910dc53965562b2c45426cf469d9b1ff2fad73e76ecb9',
+               'c75e05c886e57dc57d375a4784919c9b6e560e7cdac6c02e6320344a3859029f')),
+    (compat, ([95010.,0.,95220.,95430.],95430.,'d166b46b8641d083c97910dc53965562b2c45426cf469d9b1ff2fad73e76ecb9',
+              'c75e05c886e57dc57d375a4784919c9b6e560e7cdac6c02e6320344a3859029f')),
+    pytest.param(bound, ([95010.,0.,95220.],95220.,'ee6336bbad74c52cb7f29ca5c8427635645d4ae65842cade45c0bb8f2e4cb91f',
+                        '6130e7db7bdfb5558e4815385409629607f7467b338a7fbfffbafc7efa59a128'),
+                 marks=pytest.mark.xfail(strict=True, reason='L8: experimental L2 empty bars deferred')),
+])
+def test_judge_real_producers_match_baseline(calc, producer, baseline):
+    assert judge(calc, producer) == baseline

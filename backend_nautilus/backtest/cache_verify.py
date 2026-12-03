@@ -613,7 +613,7 @@ def spot_check_day_against_fresh(
     from datetime import datetime, timedelta, timezone
 
     from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
-    from backend_nautilus.data.catalog_helpers import bars_from_df, trade_ticks_from_df
+    from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, trade_ticks_from_df
 
     data_dir = Path(data_dir)
     _strats = strategies_dir or str(data_dir.parent / "backend" / "signals" / "strategies")
@@ -686,6 +686,7 @@ def spot_check_day_against_fresh(
         # finally — the warmup snapshots are discarded; only the target-day
         # snapshots survive for the comparison. For a cold chunk-0 day
         # (chunk_start == day) this loop is empty.
+        bar_carry = BarCarry()
         warmup_d = chunk_start_d
         while warmup_d < target_d:
             warmup_day_str = warmup_d.isoformat()
@@ -718,6 +719,8 @@ def spot_check_day_against_fresh(
                 df=w_df,
                 trade_ticks_from_df=trade_ticks_from_df,
                 bars_from_df=bars_from_df,
+                bar_carry=bar_carry,
+                window_end_ms=int((pd.Timestamp(warmup_day_str, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000),
             )
             _log.debug("spot_check warmup replayed %s (%d rows)", warmup_day_str, len(w_df))
 
@@ -733,6 +736,8 @@ def spot_check_day_against_fresh(
             df=df,
             trade_ticks_from_df=trade_ticks_from_df,
             bars_from_df=bars_from_df,
+            bar_carry=bar_carry,
+            window_end_ms=int((pd.Timestamp(day, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000),
         )
         if not outcome.ok:
             raise SpotCheckError(
@@ -1356,7 +1361,7 @@ def _run_fresh_replay_via_engine(
 
     from backend_nautilus.backtest.cache_build_core import finalize_engine, replay_one_day
     from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
-    from backend_nautilus.data.catalog_helpers import bars_from_df, trade_ticks_from_df
+    from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, trade_ticks_from_df
 
     data_dir = Path(data_dir)
 
@@ -1416,6 +1421,7 @@ def _run_fresh_replay_via_engine(
             pass
 
     noop_snapper = _NoopSnapper()
+    bar_carry = BarCarry()
 
     try:
         for day in warmup_dates:
@@ -1441,6 +1447,8 @@ def _run_fresh_replay_via_engine(
                 df=df,
                 trade_ticks_from_df=trade_ticks_from_df,
                 bars_from_df=bars_from_df,
+                bar_carry=bar_carry,
+                window_end_ms=int((pd.Timestamp(day, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000),
             )
             if not outcome.ok:
                 raise SpotCheckError(f"Fresh engine warmup replay failed for {day}: {outcome.error}", day=day)
@@ -1461,6 +1469,8 @@ def _run_fresh_replay_via_engine(
                 df=df,
                 trade_ticks_from_df=trade_ticks_from_df,
                 bars_from_df=bars_from_df,
+                bar_carry=bar_carry,
+                window_end_ms=int((pd.Timestamp(day, tz="UTC") + pd.Timedelta(days=1)).value // 1_000_000),
             )
             if not outcome.ok:
                 raise SpotCheckError(f"Fresh engine replay failed for {day}: {outcome.error}", day=day)

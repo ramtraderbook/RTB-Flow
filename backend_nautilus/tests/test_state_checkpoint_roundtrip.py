@@ -11,6 +11,27 @@ real state across days: 2 warmup days + 2 saved days.
 """
 from __future__ import annotations
 
+
+def test_bar_carry_restored_before_first_resumed_day():
+    from types import SimpleNamespace
+    import pandas as pd
+    from backend_nautilus.backtest.state_checkpoint import capture_state, restore_bar_carry
+    from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, make_instrument
+    day = 86_400_000
+    start = 1_800_057_600_000 // day * day
+    instrument = make_instrument()
+    frame = pd.DataFrame({'timestamp': [start+1000, start+day+600001], 'price': [100000., 100100.], 'quantity': [1., 2.]})
+    carry = BarCarry()
+    first = bars_from_df(frame.iloc[:1], instrument, carry=carry, window_end_ms=start+day)
+    registry, snapper = SimpleNamespace(_store={}), SimpleNamespace()
+    raw = capture_state([], registry, snapper, bar_carry=carry)
+    resumed = BarCarry()
+    restore_bar_carry(raw, [], registry, snapper, bar_carry=resumed)
+    second = bars_from_df(frame.iloc[1:], instrument, carry=resumed, window_end_ms=start+2*day)
+    whole = bars_from_df(frame, instrument, window_end_ms=start+2*day)
+    def shape(b): return (str(b.bar_type), b.ts_event, str(b.open), str(b.high), str(b.low), str(b.close), str(b.volume))
+    assert [shape(x) for x in sorted(first+second, key=lambda x:x.ts_init)] == [shape(x) for x in sorted(whole, key=lambda x:x.ts_init)]
+
 import argparse
 import os
 import sys

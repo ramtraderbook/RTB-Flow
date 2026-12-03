@@ -191,6 +191,7 @@ class FootprintActor(Actor):
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
         self._bar_types: dict[str, BarType] = {}
         self._last_live_publish_ts_ms = -FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS
+        self._bar_seen_tfs: set[str] = set()
 
     # ------------------------------------------------------------------
     # Seed helpers
@@ -307,20 +308,25 @@ class FootprintActor(Actor):
         self._calc.add_trade(trade_dict)
         self._publish_live_indicators(sim_ts_ms)
 
-    def _publish_live_indicators(self, sim_ts_ms: int) -> None:
-        """Publish intrabar live footprint keys using sim-time throttling."""
-        if sim_ts_ms - self._last_live_publish_ts_ms < FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS:
-            return
-        self._last_live_publish_ts_ms = sim_ts_ms
+    def _publish_live_indicators(self, sim_ts_ms: int, *, timeframe: str | None = None, recovered: bool = False) -> None:
+        """Publish intrabar keys; recovered TFs replay the last published tick."""
+        if not recovered:
+            if sim_ts_ms - self._last_live_publish_ts_ms < FOOTPRINT_LIVE_PUBLISH_THROTTLE_MS:
+                return
+            self._last_live_publish_ts_ms = sim_ts_ms
 
         # All live scalars (VPOC, POC-delta, VAH/VAL, nodes) come from a single
         # _build_profile per TF inside get_live_scalars, so they stay mutually
         # consistent (val <= vpoc <= vah) and byte-identical to the close values.
         for tf in _ALL_TFS:
+            if timeframe is not None and tf != timeframe:
+                continue
             for key, val in self._calc.get_live_scalars(tf).items():
                 self._registry.set(key, val)
 
         for tf in _LIVE_PROFILE_TFS:
+            if timeframe is not None and tf != timeframe:
+                continue
             for key, val in self._calc.get_live_indicators(tf).items():
                 self._registry.set(key, val)
 
@@ -344,6 +350,18 @@ class FootprintActor(Actor):
         #   ts_event=1779804000000 → ceil(1779804000000/300000)=5932680 → period_start=1779803700000 ✓
         duration_ms = TIMEFRAMES[tf] * 1000
         period_start_ms = math.ceil(sim_ts_ms / duration_ms) * duration_ms - duration_ms
+        active = self._calc._active.get(tf)
+        if active is not None and period_start_ms < active.period_start_ms:
+            return
+        seen = getattr(self, '_bar_seen_tfs', set())
+        pending = self._calc._pending_by_tf.get(tf, ())
+        if (active is not None and period_start_ms > active.period_start_ms and tf not in seen
+                and active.awaiting and not active.fp
+                and any(period_start_ms <= t['timestamp'] < period_start_ms + duration_ms for t in pending)):
+            self._calc.open_period(tf, period_start_ms, allow_cold_skip=True)
+            self._calc._ingest_pending(tf, include_start=True)
+        seen.add(tf)
+        self._bar_seen_tfs = seen
 
         # close_period closes the just-completed bar and publishes its profile
         closed = self._calc.close_period(tf, float(period_start_ms))
@@ -386,6 +404,15 @@ class FootprintActor(Actor):
         next_period_start_ms = period_start_ms + duration_ms
         self._calc.open_period(tf, next_period_start_ms)
         if self._calc._pending_by_tf:
-            self._calc._ingest_pending(tf)
+            # Reconstruct the affected TF at the most recently published tick,
+            # without changing other TFs or the normal sim-time throttle.
+            published_ts = self._last_live_publish_ts_ms
+            at_published_timestamp = False
+            def publish_recovered(ts):
+                nonlocal at_published_timestamp
+                if ts <= published_ts and not at_published_timestamp:
+                    self._publish_live_indicators(ts, timeframe=tf, recovered=True)
+                    at_published_timestamp = ts == published_ts
+            self._calc._ingest_pending(tf, on_ingested=publish_recovered)
             if tf == '5m' and self._calc._pending_by_tf:
                 self._calc._expire_pending(next_period_start_ms)

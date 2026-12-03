@@ -3,9 +3,9 @@
 Thin Nautilus seam mirroring `AggTradeOrderFlowExtrasActor`'s structure:
 extends `Actor` directly (NOT `BaseAccumulatorActor` — no klines warmup of
 its own, no bar/tick subscriptions). Consumes `DeltaSnapshot` events on the
-message bus (FR-CF-1 pub/sub), one subscription per timeframe via
-`subscribe_data(..., instrument_id=instrument_id)`, matching
+message bus (FR-CF-1 pub/sub), one local subscription per timeframe matching
 `DeltaActor`'s publish-side `DataType(DeltaSnapshot, metadata={"tf": tf})`.
+No venue data subscription is requested.
 
 Does NOT read the registry for its input — reads `delta_{tf}` straight off
 each `DeltaSnapshot.indicators` dict on bar close. Sim-time only, from
@@ -53,10 +53,8 @@ class FlowEmaActor(Actor):
 
     def on_start(self) -> None:
         for tf in TIMEFRAMES:
-            self.subscribe_data(
-                DataType(DeltaSnapshot, metadata={"tf": tf}),
-                instrument_id=self._instrument_id,
-            )
+            data_type = DataType(DeltaSnapshot, metadata={"tf": tf})
+            self.msgbus.subscribe(topic=f"data.{data_type.topic}", handler=self.handle_data)
 
     # ------------------------------------------------------------------
     # Data handler

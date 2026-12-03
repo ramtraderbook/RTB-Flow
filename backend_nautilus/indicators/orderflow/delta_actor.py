@@ -102,6 +102,7 @@ class DeltaActor(BaseAccumulatorActor):
 
         # Day-crossing fallback
         self._last_date: datetime | None = None
+        self._daily_alert_seq = 0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -113,12 +114,25 @@ class DeltaActor(BaseAccumulatorActor):
         self._schedule_daily_reset()
         self._seed_all(self._replay_start_ms)
 
+    def _schedule_daily_reset(self) -> None:
+        """Schedule the next UTC boundary, independent of engine start time."""
+        from backend_nautilus.indicators.orderflow.cvd_actor import _next_utc_midnight_ns
+        self._daily_alert_seq = 0
+        self._schedule_delta_alert(_next_utc_midnight_ns(self.clock.timestamp_ns()))
+
+    def _schedule_delta_alert(self, alert_ns: int) -> None:
+        self._daily_alert_seq += 1
+        self.clock.set_time_alert_ns(name=f'delta_daily_reset_{self._daily_alert_seq}',
+                                     alert_time_ns=alert_ns, callback=self._on_daily_reset)
+
     def _on_daily_reset(self, event) -> None:
-        """Reset session delta (NOT history — I-4)."""
-        self._delta_calc.reset_daily()
-        event_dt = datetime.fromtimestamp(event.ts_event / 1e9, tz=timezone.utc)
-        self._last_date = event_dt.date()
-        logger.debug("Delta daily reset fired")
+        """Reset session delta once per UTC day (NOT history — I-4)."""
+        event_date = datetime.fromtimestamp(event.ts_event / 1e9, tz=timezone.utc).date()
+        if self._last_date is None or self._last_date < event_date:
+            self._delta_calc.reset_daily()
+            self._last_date = event_date
+            logger.debug("Delta daily reset fired")
+        self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     # ------------------------------------------------------------------
     # Trade tick handler
@@ -165,6 +179,10 @@ class DeltaActor(BaseAccumulatorActor):
 
         bar_close_ms = bar.ts_event // 1_000_000
         period_start_ms = bar_close_ms - TIMEFRAMES[tf] * 1000
+        period_date = datetime.fromtimestamp(period_start_ms / 1000, tz=timezone.utc).date()
+        if self._last_date is not None and period_date > self._last_date:
+            self._delta_calc.reset_daily()
+            self._last_date = period_date
 
         # Issue #268: history timestamps are MILLISECONDS end to end. The warm-up
         # seed (_seed_all) stores the klines `open_time` in ms; closing with

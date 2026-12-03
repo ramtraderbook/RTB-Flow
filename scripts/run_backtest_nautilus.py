@@ -1022,6 +1022,8 @@ def _run_day_chunked_by_subwindow(
     symbol: str,
     last_tick_price: Optional[float],
     last_tick_ts_ns: Optional[int],
+    bar_carry: Any = None,
+    truncated: bool = False,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1097,7 +1099,9 @@ def _run_day_chunked_by_subwindow(
 
     # Bars need the FULL day to aggregate correctly (see docstring) — computed
     # once, sliced by close ts_event below.
-    bars_day = bars_from_df(df, instrument)
+    bars_day = (bars_from_df(df, instrument, carry=bar_carry,
+                             window_end_ms=None if truncated else day_end_ms)
+                if bar_carry is not None else bars_from_df(df, instrument))
     depths_day = (
         DataLoader(data_dir=str(data_dir)).load_depth(day_str, day_str, symbol=symbol)
         if depth_active
@@ -3176,7 +3180,9 @@ def main() -> None:
 
     from backend_nautilus.data.catalog_helpers import (
         BAR_SPECS,
+        BarCarry,
         make_instrument,
+        canonical_sort_bars,
         trade_ticks_from_df,
         bars_from_df,
         quotes_from_trade_ticks,
@@ -3304,6 +3310,12 @@ def main() -> None:
             print("Run: python scripts/convert_aggTrades_to_catalog.py --from <date> --to <date>")
             sys.exit(1)
 
+        from scripts.convert_aggTrades_to_catalog import assert_catalog_current
+        try:
+            assert_catalog_current(str(catalog_dir), days[0][0], days[-1][0], args.symbol, args.data_dir)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
         catalog = ParquetDataCatalog(str(catalog_dir))
 
         for day_idx, (day_str, _replay_start_ms) in enumerate(days):
@@ -3339,7 +3351,7 @@ def main() -> None:
             ticks = _filter_catalog_day_boundary(
                 ticks, end_ns, is_last_day, keep_final_day_boundary=False
             )
-            bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True)
+            bars = canonical_sort_bars(_filter_catalog_day_boundary(bars, end_ns, is_last_day, use_init_timestamp=True))
 
             if not ticks and not bars:
                 print(f"  [{day_str}] No data in catalog. Run:")
@@ -3416,6 +3428,7 @@ def main() -> None:
         # per-day code path below — untouched, byte-identical — so this fix
         # carries zero behavior risk for the vast majority of backtests.
         _chunk_heavy_feed_active = _depth_actor_active or _raw_l2_actor_active
+        bar_carry = BarCarry()
 
         for day_idx, (day_str, replay_start_ms) in enumerate(days):
             agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
@@ -3425,6 +3438,7 @@ def main() -> None:
 
             df = pd.read_parquet(str(agg_path))
             df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+            truncated = bool(args.max_ticks and args.max_ticks > 0 and len(df) > args.max_ticks)
             if args.max_ticks and args.max_ticks > 0:
                 df = df.head(args.max_ticks).copy()
 
@@ -3437,14 +3451,19 @@ def main() -> None:
                 if not _chunk_heavy_feed_active:
                     # ── Unchanged path: single run()/clear_data() per day ──
                     ticks = trade_ticks_from_df(df, instrument)
-                    bars = bars_from_df(df, instrument)
+                    # A prefix ends at each timeframe's last observed bucket;
+                    # filling to midnight would invent unobserved market inactivity.
+                    bars = bars_from_df(df, instrument, carry=bar_carry,
+                                        window_end_ms=None if truncated else replay_start_ms + 86_400_000)
                     if ticks:
                         last_tick_price = float(ticks[-1].price)
                         last_tick_ts_ns = int(ticks[-1].ts_event)
-                    engine.add_data(ticks, sort=False)
+                    if ticks:
+                        engine.add_data(ticks, sort=False)
                     if _feed_bracket_quotes and ticks:
                         engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
-                    engine.add_data(bars, sort=False)
+                    if bars:
+                        engine.add_data(bars, sort=False)
                     feed_depth_for_day_if_active(
                         engine=engine,
                         depth_active=_depth_actor_active,
@@ -3459,9 +3478,10 @@ def main() -> None:
                         symbol=args.symbol,
                         day_str=day_str,
                     )
-                    engine.sort_data()
-                    engine.run(streaming=True)
-                    engine.clear_data()
+                    if ticks or bars:
+                        engine.sort_data()
+                        engine.run(streaming=True)
+                        engine.clear_data()
                 else:
                     last_tick_price, last_tick_ts_ns = _run_day_chunked_by_subwindow(
                         engine=engine,
@@ -3476,7 +3496,12 @@ def main() -> None:
                         symbol=args.symbol,
                         last_tick_price=last_tick_price,
                         last_tick_ts_ns=last_tick_ts_ns,
+                        bar_carry=bar_carry,
+                        truncated=truncated,
                     )
+                if truncated:
+                    # The unobserved remainder cannot seed a later day's empty bars.
+                    bar_carry = BarCarry()
 
             except Exception as exc:
                 print(f"[Nautilus] ERROR on day {day_str}: {exc}")

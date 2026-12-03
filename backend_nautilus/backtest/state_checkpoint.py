@@ -243,7 +243,7 @@ class _Unpickler(pickle.Unpickler):
         raise CheckpointRefused(f"unknown persistent id in checkpoint: {pid!r}")
 
 
-def capture_state(actors: list[Any], registry: Any, snapper: Any) -> bytes:
+def capture_state(actors: list[Any], registry: Any, snapper: Any, *, bar_carry: Any = None) -> bytes:
     """Serialize the Python state of actors + snapper + registry store (one stream)."""
     payload = {
         "actors": {name: dict(vars(a)) for a, name in zip(actors, actor_names(actors))},
@@ -253,10 +253,21 @@ def capture_state(actors: list[Any], registry: Any, snapper: Any) -> bytes:
         # so it is excluded from the checkpoint by design.
         "snapper": {k: v for k, v in vars(snapper).items() if k != "snapshots"},
         "registry_store": dict(registry._store),
+        "bar_carry": None if bar_carry is None else {"last": dict(bar_carry.last), "pending": dict(bar_carry.pending)},
     }
     buf = io.BytesIO()
     _Pickler(buf, registry=registry, actors=actors, snapper=snapper).dump(payload)
     return buf.getvalue()
+
+
+def restore_bar_carry(state: bytes, actors: list[Any], registry: Any, snapper: Any, *, bar_carry: Any) -> None:
+    """Restore bar carry before the resumed day's data is generated."""
+    payload = _Unpickler(io.BytesIO(state), registry=registry, actors=actors, snapper=snapper).load()
+    saved = payload.get("bar_carry")
+    if not isinstance(saved, dict) or not isinstance(saved.get("last"), dict) or not isinstance(saved.get("pending"), dict):
+        raise CheckpointRefused("checkpoint missing bar carry")
+    bar_carry.last = saved["last"]
+    bar_carry.pending = saved["pending"]
 
 
 def restore_state(state: bytes, actors: list[Any], registry: Any, snapper: Any, *, expected_actor_names: tuple[str, ...]) -> None:

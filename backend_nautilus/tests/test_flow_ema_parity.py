@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from nautilus_trader.common.component import TestClock, MessageBus
-from nautilus_trader.model.data import Bar, BarSpecification
+from nautilus_trader.model.data import Bar, BarSpecification, DataType
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
@@ -23,7 +23,7 @@ from backend_nautilus.indicators.orderflow.delta import (
     DELTA_ACCUM_BARS_BY_TF,
     TIMEFRAMES,
 )
-from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.indicators.orderflow.flow_ema import FlowEmaCalculator
 from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
 from backend_nautilus.indicators.base_accumulator_actor import _make_bar_type
@@ -67,7 +67,7 @@ def _start_no_warmup(delta_actor: DeltaActor, flow_ema_actor: FlowEmaActor) -> N
     for tf in TIMEFRAMES:
         delta_actor._is_warmed_up[tf] = True
 
-    # NOTE: FlowEmaActor consumes DeltaSnapshot via subscribe_data/on_data, and
+    # NOTE: FlowEmaActor consumes DeltaSnapshot via the message bus and on_data, and
     # Actor.handle_data() only forwards to on_data() when the FSM state is
     # RUNNING. DeltaActor's own on_bar/on_trade_tick are called directly by
     # this harness (bypassing handle_bar/handle_trade_tick), so FSM state is
@@ -78,21 +78,12 @@ def _start_no_warmup(delta_actor: DeltaActor, flow_ema_actor: FlowEmaActor) -> N
 
 
 def test_subscriptions_are_scoped_to_instrument() -> None:
-    """Every custom-data subscription must target the snapshot instrument."""
-
-    class RecordingFlowEmaActor(FlowEmaActor):
-        def __init__(self) -> None:
-            super().__init__(registry=RegistryAdapter(), instrument_id=INSTRUMENT_ID)
-            self.subscriptions = []
-
-        def subscribe_data(self, data_type, client_id=None, instrument_id=None) -> None:
-            self.subscriptions.append((data_type, instrument_id))
-
-    actor = RecordingFlowEmaActor()
-    actor.on_start()
-
-    assert len(actor.subscriptions) == len(TIMEFRAMES)
-    assert all(instrument_id == INSTRUMENT_ID for _, instrument_id in actor.subscriptions)
+    """The bus topics match Nautilus custom-data subscription topics."""
+    _, actor, _, _ = _make_actors()
+    actor.start()
+    for tf in TIMEFRAMES:
+        data_type = DataType(DeltaSnapshot, metadata={"tf": tf})
+        assert actor.msgbus.is_subscribed(f"data.{data_type.topic}", actor.handle_data)
 
 
 def _make_tick(

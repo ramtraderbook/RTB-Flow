@@ -261,6 +261,8 @@ class CVDActor(BaseAccumulatorActor):
 
         # Day-crossing fallback — date of last processed tick (UTC)
         self._last_date: datetime | None = None
+        self._last_weekly_reset = None
+        self._last_quarterly_reset = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -359,13 +361,19 @@ class CVDActor(BaseAccumulatorActor):
         self._schedule_next_daily_alert(event.ts_event + 86_400 * 1_000_000_000)
 
     def _on_weekly_reset_timer(self, event) -> None:
-        self._cvd_calc.reset_weekly()
-        logger.debug("CVD weekly reset fired (UTC-aligned): 1h")
+        event_date = datetime.fromtimestamp(event.ts_event / 1e9, tz=timezone.utc).date()
+        if self._last_weekly_reset is None or self._last_weekly_reset < event_date:
+            self._cvd_calc.reset_weekly()
+            self._last_weekly_reset = event_date
+            logger.debug("CVD weekly reset fired (UTC-aligned): 1h")
         self._schedule_next_weekly_alert(event.ts_event + 7 * 86_400 * 1_000_000_000)
 
     def _on_quarterly_reset_timer(self, event) -> None:
-        self._cvd_calc.reset_quarterly()
-        logger.debug("CVD quarterly reset fired (UTC-aligned): 4h + 1D")
+        event_date = datetime.fromtimestamp(event.ts_event / 1e9, tz=timezone.utc).date()
+        if self._last_quarterly_reset is None or self._last_quarterly_reset < event_date:
+            self._cvd_calc.reset_quarterly()
+            self._last_quarterly_reset = event_date
+            logger.debug("CVD quarterly reset fired (UTC-aligned): 4h + 1D")
         # Quarters have variable length (90/91/92 days) — recompute via the
         # boundary helper, seeded 1 SECOND past the boundary that just fired
         # (not 1ns: `datetime.fromtimestamp(ns / 1e9)` loses sub-second
@@ -382,6 +390,22 @@ class CVDActor(BaseAccumulatorActor):
     # Trade tick handler
     # ------------------------------------------------------------------
 
+    def _advance_calendar(self, current_date) -> None:
+        previous = self._last_date
+        if previous is not None and current_date > previous:
+            self._cvd_calc.reset_daily()
+            week_start = current_date - timedelta(days=current_date.weekday())
+            previous_week = previous - timedelta(days=previous.weekday())
+            if week_start > previous_week and (self._last_weekly_reset is None or self._last_weekly_reset < week_start):
+                self._cvd_calc.reset_weekly()
+                self._last_weekly_reset = week_start
+            quarter_start = current_date.replace(month=((current_date.month - 1) // 3) * 3 + 1, day=1)
+            if quarter_start > previous and (self._last_quarterly_reset is None or self._last_quarterly_reset < quarter_start):
+                self._cvd_calc.reset_quarterly()
+                self._last_quarterly_reset = quarter_start
+        if previous is None or current_date > previous:
+            self._last_date = current_date
+
     def on_trade_tick(self, tick: TradeTick) -> None:
         # Synthetic close ticks are injected only to let Nautilus match a
         # reduce-only native smoke close. They are execution plumbing, not market
@@ -393,10 +417,7 @@ class CVDActor(BaseAccumulatorActor):
         # Day-crossing fallback for daily reset (safety net)
         tick_dt = datetime.fromtimestamp(tick.ts_event / 1e9, tz=timezone.utc)
         tick_date = tick_dt.date()
-        if self._last_date is not None and tick_date > self._last_date:
-            self._cvd_calc.reset_daily()
-            logger.debug("CVD daily reset via day-crossing fallback (date changed)")
-        self._last_date = tick_date
+        self._advance_calendar(tick_date)
 
         # Convert Nautilus TradeTick to legacy dict
         # AggressorSide.SELLER means buyer is maker -> is_buyer_maker=True -> delta -qty
@@ -421,6 +442,12 @@ class CVDActor(BaseAccumulatorActor):
         # Derive period_start_ms: bar.ts_event is bar close (ns), offset by TF duration
         bar_close_ms = bar.ts_event // 1_000_000
         period_start_ms = bar_close_ms - TIMEFRAMES[tf] * 1000
+
+        # Empty bars can precede the first trade after a calendar boundary.
+        # Use the bar's period start so a midnight closing bar remains in the
+        # preceding day; the timer and tick fallback share the same date guard.
+        period_date = datetime.fromtimestamp(period_start_ms / 1000, tz=timezone.utc).date()
+        self._advance_calendar(period_date)
 
         # Close the period in the calculator. Issue #268: MILLISECONDS end to
         # end — the warm-up seed stores klines `open_time` in ms, so the live

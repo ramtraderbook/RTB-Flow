@@ -395,8 +395,9 @@ class TestSpotCheckNonVacuityGuard:
         path.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(rows).to_parquet(path)
 
+    # live emits a bar per period (Nautilus time_bars_build_with_no_updates=True); see test_bar_semantics_live_parity.py
     @staticmethod
-    def _fake_bars_15m_only(df, instrument):
+    def _fake_bars_15m_only(df, instrument, *, carry=None, window_end_ms=None):
         """Feed exactly ONE bar of a bar_type BarSnapshotActor never
         subscribes to (it only subscribes to 5m/4h/1D — see
         bar_snapshot_actor.py::on_start). engine.add_data() rejects an
