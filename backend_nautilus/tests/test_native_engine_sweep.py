@@ -1,0 +1,106 @@
+"""Sweep engine parity against the production actor on synthetic tapes."""
+import pickle
+
+import pytest
+from nautilus_trader.model.enums import AggressorSide
+
+from backend_nautilus.indicators.orderflow.sweep import SweepDetector
+from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, INSTRUMENT_ID_STR
+from backend_nautilus.native.engine_native import IndicatorEngine
+from backend_nautilus.tests.test_footprint_live_boundary import START, bar, tick
+
+P = 300_000
+
+
+class Registry:
+    def __init__(self):
+        self.writes = []
+
+    def set(self, key, value):
+        self.writes.append((key, value))
+
+
+def pair():
+    registry = Registry()
+    actor = SweepActor(registry)
+    actor._calc = SweepDetector()
+    actor.publish_data = lambda *args: None
+    engine = IndicatorEngine()
+    engine.sweep_seed(START)
+    return actor, registry, engine
+
+
+def trade(actor, registry, engine, timestamp, price, seller=False):
+    value = tick(timestamp, price)
+    value.size = 0.02
+    value.aggressor_side = AggressorSide.SELLER if seller else AggressorSide.BUYER
+    registry.writes.clear()
+    actor.on_trade_tick(value)
+    assert engine.sweep_on_trade(value.ts_event, float(value.price), float(value.size), seller) == registry.writes
+
+
+def close(actor, registry, engine, timestamp, tf='5m'):
+    value = bar(timestamp, tf)
+    registry.writes.clear()
+    actor.on_bar(value)
+    assert engine.sweep_on_bar(tf, value.ts_event, float(value.close)) == registry.writes
+    return value
+
+
+def test_ordered_writes_at_throttle_boundary():
+    actor, registry, engine = pair()
+    for offset in (0, 249, 250, 251, 499, 500):
+        trade(actor, registry, engine, START + offset, 95000)
+
+
+def test_bidirectional_sweeps_and_follow_through():
+    actor, registry, engine = pair()
+    for offset, price, seller in [(1, 95000, False), (2, 95010, False), (3, 95020, False),
+                                  (2001, 95020, True), (2002, 95010, True), (2003, 95000, True)]:
+        trade(actor, registry, engine, START + offset, price, seller)
+    assert [s['direction'] for s in actor._calc._recent_sweeps] == ['BUY', 'SELL']
+    for i in range(1, 5):
+        close(actor, registry, engine, START + i * P)
+    assert actor._calc._ft_last['5m'] is not None
+
+
+@pytest.mark.parametrize('tf,period', [('5m', P), ('15m', 3*P), ('1h', 12*P)])
+def test_window_histories(tf, period):
+    actor, registry, engine = pair()
+    for offset, price in [(1, 95000), (2, 95010), (3, 95020)]:
+        trade(actor, registry, engine, START + offset, price)
+    for i in range(1, 7):
+        close(actor, registry, engine, START + i * period, tf)
+    assert len(actor._calc._snap_history[tf]) == 6
+
+
+def test_bar_snapshot_constructor_arguments(monkeypatch):
+    from backend_nautilus.indicators.orderflow import sweep_actor as source
+    actor, registry, engine = pair()
+    captured = []
+    class CaptureSnapshot(SweepSnapshot):
+        def __new__(cls, **kwargs):
+            captured.append(kwargs.copy())
+            return super().__new__(cls, **kwargs)
+    monkeypatch.setattr(source, 'SweepSnapshot', CaptureSnapshot)
+    trade(actor, registry, engine, START + 1, 95000)
+    value = close(actor, registry, engine, START + P)
+    state = engine.sweep_state()
+    expected = dict(instrument_id=INSTRUMENT_ID_STR, ts_event=value.ts_event,
+                    ts_init=value.ts_init, indicators=state, tf='5m')
+    assert captured == [expected]
+
+
+def test_checkpoint_mid_window():
+    actor, registry, engine = pair()
+    for offset, price in [(1, 95000), (2, 95010)]:
+        trade(actor, registry, engine, START + offset, price)
+    engine = pickle.loads(pickle.dumps(engine))
+    trade(actor, registry, engine, START + 3, 95020)
+    close(actor, registry, engine, START + P)
+
+
+@pytest.mark.parametrize('timestamp,price', [(0, 95000), (START + 1, float('nan'))])
+def test_edge_trade_matches_python(timestamp, price):
+    actor, registry, engine = pair()
+    trade(actor, registry, engine, timestamp, price)
