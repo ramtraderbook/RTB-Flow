@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
+from backend_nautilus.tests.rust_engine_oracle.golden_format import compare_golden, to_v2
 from backend_nautilus.tests.rust_engine_oracle.recorder import Recorder
 from backend_nautilus.tests.rust_engine_oracle.tapes import CASES, generate_tape
 
@@ -59,14 +60,12 @@ if __name__ == "__main__":
     target = ROOT / "backend_nautilus" / "tests" / "rust_engine_oracle" / "golden" / f"tape_{case}.json"
     if check:
         expected = json.loads(target.read_text(encoding="utf-8"))
-        if result != expected:
-            for actor in expected["actors"]:
-                if result["actors"].get(actor) != expected["actors"][actor]:
-                    raise SystemExit(f"oracle differs for {case}: {actor}")
-            raise SystemExit(f"oracle metadata differs for {case}")
+        error = compare_golden(result, expected)
+        if error:
+            raise SystemExit(f"oracle differs for {case}: {error}")
         print(f"matched {target}")
     else:
         if target.exists():
             raise SystemExit(f"refusing to overwrite {target}")
-        target.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        target.write_text(json.dumps(to_v2(result), indent=2) + "\n", encoding="utf-8")
         print(f"wrote {target}")

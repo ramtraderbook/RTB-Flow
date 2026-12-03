@@ -14,6 +14,34 @@ from backend_nautilus.tests.rust_engine_oracle.tapes import CASES, generate_tape
 from backend_nautilus.tests.rust_engine_oracle.recorder import Recorder, RecordingDict
 
 
+def test_v2_conversion_and_mismatch_diagnostics():
+    from backend_nautilus.tests.rust_engine_oracle.golden_format import to_v2, compare_golden
+
+    full = {"day": "sample", "actors": {"A": {"writes": 2_000_001,
+            "callback_writes": {"on_bar": 2_000_001}, "sha256": "final",
+            "checkpoints": [{"write": i, "sha256": str(i)}
+                            for i in range(10_000, 2_000_001, 10_000)]}},
+            "coverage": {"registry_writes": 2_000_001}}
+    golden = to_v2(full)
+    assert golden["format_version"] == 2
+    assert [c["write"] for c in golden["actors"]["A"]["checkpoints"]] == [1_000_000, 2_000_000]
+    assert compare_golden(full, golden) is None
+    changed = json.loads(json.dumps(full))
+    changed["actors"]["A"]["checkpoints"][199]["sha256"] = "different"
+    message = compare_golden(changed, golden)
+    assert "A" in message and "1000001-2000000" in message
+    assert "record_oracle.py" in message and "results/rust_engine/golden_full/" in message
+    changed = json.loads(json.dumps(full))
+    changed["actors"]["A"]["sha256"] = "different"
+    assert "2000001-2000001" in compare_golden(changed, golden)
+    changed = json.loads(json.dumps(full))
+    changed["actors"]["A"]["callback_writes"]["on_bar"] -= 1
+    assert compare_golden(changed, golden) is not None
+    changed = json.loads(json.dumps(full))
+    changed["coverage"]["registry_writes"] -= 1
+    assert compare_golden(changed, golden) is not None
+
+
 @pytest.mark.oracle_real_day
 @pytest.mark.parametrize("day", ["2026-08-01", "2026-08-02", "2026-08-04"])
 def test_real_day_golden(day):
@@ -29,10 +57,9 @@ def test_real_day_golden(day):
         assert result.returncode == 0, result.stdout + result.stderr
         actual = json.loads(output.read_text(encoding="utf-8"))
         expected = json.loads(golden.read_text(encoding="utf-8"))
-        assert actual["day"] == expected["day"]
-        assert actual["actors"] == expected["actors"]
-        if "coverage" in expected:
-            assert actual["coverage"] == expected["coverage"]
+        from backend_nautilus.tests.rust_engine_oracle.golden_format import compare_golden
+        error = compare_golden(actual, expected)
+        assert error is None, error
 
 
 @pytest.mark.parametrize("case", CASES)
