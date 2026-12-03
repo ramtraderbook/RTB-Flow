@@ -7,6 +7,7 @@ mod price_levels;
 mod aggressive;
 mod vwap_multiperiod;
 mod volume_profile;
+mod bar_stats;
 
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
@@ -44,11 +45,11 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator }
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new() -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default() } }
+    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py) } }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
@@ -118,6 +119,11 @@ impl IndicatorEngine {
     fn volume_profile_debug_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.volume_profile.debug(py)
     }
+    fn bar_stats_seed(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> { self.bar_stats.update_oi(oi) }
+    fn bar_stats_on_trade<'py>(&mut self, py: Python<'py>, trade: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> { self.bar_stats.update_trade(py, trade) }
+    fn bar_stats_on_bar(&self) {}
+    fn bar_stats_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.bar_stats.state(py) }
+    fn bar_stats_history<'py>(&self, py: Python<'py>, tf: &str, bars: i64) -> PyResult<Bound<'py, PyList>> { self.bar_stats.get_history(py, tf, bars) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
@@ -130,13 +136,13 @@ impl IndicatorEngine {
     fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bars: Vec<Option<BarState>> = self.bars.iter().map(|b| b.as_ref().map(Bar::state)).collect();
         let hist: Vec<Vec<BarState>> = self.history.iter().map(|h| h.iter().map(Bar::state).collect()).collect();
-        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist, self.price_levels.state(), self.aggressive.state(), self.vwap_multiperiod.state(), self.volume_profile.state(py)?),))?.cast_into::<PyBytes>()?)
+        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist, self.price_levels.state(), self.aggressive.state(), self.vwap_multiperiod.state(), self.volume_profile.state(py)?, self.bar_stats.state(py)?),))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let (bars, hist, levels, aggressive, vwap, vp): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState, Py<PyAny>) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
+        let (bars, hist, levels, aggressive, vwap, vp, bar_stats): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState, Py<PyAny>, Py<PyTuple>) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
         self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; Ok(())
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;
