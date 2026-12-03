@@ -61,11 +61,15 @@ impl Footprint {
         let pending = self.pending.iter().map(|q| q.iter().map(|t| (t.timestamp_ms, t.price, t.quantity, t.buyer_maker, t.sequence)).collect()).collect();
         (active, pending, self.pending_count, self.pending_sequence, self.check_counter, self.last_publish_ms, self.seen.to_vec(), self.naked.clone(), self.seeded.to_vec())
     }
-    pub(crate) fn restore(&mut self, state: FootprintState) {
+    pub(crate) fn restore(&mut self, state: FootprintState) -> PyResult<()> {
         let (active, pending, count, sequence, check, last_publish_ms, seen, naked, seeded) = state;
+        if seen.len() != 5 || seeded.len() != 5 || ![0, 5].contains(&active.len()) || pending.len() != active.len() || naked.len() != active.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err("invalid footprint state"));
+        }
         self.active = active.into_iter().map(|bar| bar.map(|(start_ms, end_ms, levels, awaiting, last_trade_ms)| ActiveBar { start_ms, end_ms, levels: levels.into_iter().map(|(price, buy, sell, count)| (price, Bucket { buy, sell, count })).collect(), awaiting, last_trade_ms })).collect();
         self.pending = pending.into_iter().map(|q| q.into_iter().map(|(timestamp_ms, price, quantity, buyer_maker, sequence)| PendingTrade { timestamp_ms, price, quantity, buyer_maker, sequence }).collect()).collect();
-        self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap_or([false; 5]); self.naked = naked; self.seeded = seeded.try_into().unwrap_or([false; 5]);
+        self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap(); self.naked = naked; self.seeded = seeded.try_into().unwrap();
+        Ok(())
     }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let ts = ts_ns.div_euclid(1_000_000);

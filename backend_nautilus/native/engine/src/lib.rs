@@ -157,7 +157,7 @@ impl IndicatorEngine {
         let (bars, hist, levels, aggressive, vwap, vp, bar_stats, footprint, sweep): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState, Py<PyAny>, Py<PyTuple>, footprint::FootprintState, sweep::SweepState) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
         self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint); self.sweep.restore(sweep); Ok(())
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint)?; self.sweep.restore(sweep)?; Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;

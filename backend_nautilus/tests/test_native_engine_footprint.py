@@ -388,6 +388,20 @@ def test_visited_naked_vpoc_history_is_bounded():
     assert native.footprint_naked_len('5m') == len(expected)
 
 
+@pytest.mark.parametrize('field', [0, 1, 6, 7, 8])
+@pytest.mark.parametrize('length', [4, 6])
+def test_rejects_malformed_footprint_checkpoint(field, length):
+    engine = IndicatorEngine()
+    engine.footprint_seed(START)
+    state = list(pickle.loads(engine.__getstate__()))
+    footprint = list(state[7])
+    values = list(footprint[field])
+    footprint[field] = (values + values)[:length]
+    state[7] = tuple(footprint)
+    with pytest.raises(ValueError):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
 def test_nan_price_raises_like_actor():
     reference = Actor(FootprintCalculator)
     native = IndicatorEngine()

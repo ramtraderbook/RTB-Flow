@@ -75,7 +75,7 @@ impl Sweep {
         }
         let mut pending = Vec::new();
         for (direction, reference, remaining) in self.ft_pending[i].drain(..) {
-            if remaining <= 1 { if reference > 0.0 { let sign = if direction == "BUY" { 1.0 } else { -1.0 }; self.ft_last[i] = Some(sign * (close - reference) / reference * 100.0); } }
+            if remaining <= 1 { if !(reference <= 0.0) { let sign = if direction == "BUY" { 1.0 } else { -1.0 }; self.ft_last[i] = Some(sign * (close - reference) / reference * 100.0); } }
             else { pending.push((direction, reference, remaining - 1)); }
         }
         if let Some((direction, _)) = self.ft_candidate[i].take() { if pending.len() >= 3 { pending.remove(0); } pending.push((direction, close, 3)); }
@@ -110,8 +110,12 @@ impl Sweep {
     fn writes(&self, py: Python<'_>, now: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(self.indicators(py, now)?.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.unbind()))).collect::<PyResult<_>>()?) }
     pub(crate) fn state(&self) -> SweepState { (self.seed_ms, self.window100.clone(), self.recent_sweeps.clone(), self.last_sweep.clone(), self.last_sweep_ts, self.windows.to_vec(), self.snap_history.to_vec(), self.last_snap_ts.to_vec(), self.ft_candidate.to_vec(), self.ft_pending.to_vec(), self.ft_last.to_vec(), self.last_publish_ts_ms) }
     pub(crate) fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.indicators(py, self.last_publish_ts_ms as f64) }
-    pub(crate) fn restore(&mut self, s: SweepState) {
+    pub(crate) fn restore(&mut self, s: SweepState) -> PyResult<()> {
+        if [s.5.len(), s.6.len(), s.7.len(), s.8.len(), s.9.len(), s.10.len()] != [3; 6] {
+            return Err(pyo3::exceptions::PyValueError::new_err("invalid sweep state"));
+        }
         self.seed_ms = s.0; self.window100 = s.1; self.recent_sweeps = s.2; self.last_sweep = s.3; self.last_sweep_ts = s.4;
-        self.windows = s.5.try_into().unwrap_or_default(); self.snap_history = s.6.try_into().unwrap_or_default(); self.last_snap_ts = s.7.try_into().unwrap_or_default(); self.ft_candidate = s.8.try_into().unwrap_or_default(); self.ft_pending = s.9.try_into().unwrap_or_default(); self.ft_last = s.10.try_into().unwrap_or_default(); self.last_publish_ts_ms = s.11;
+        self.windows = s.5.try_into().unwrap(); self.snap_history = s.6.try_into().unwrap(); self.last_snap_ts = s.7.try_into().unwrap(); self.ft_candidate = s.8.try_into().unwrap(); self.ft_pending = s.9.try_into().unwrap(); self.ft_last = s.10.try_into().unwrap(); self.last_publish_ts_ms = s.11;
+        Ok(())
     }
 }

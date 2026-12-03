@@ -91,6 +91,38 @@ def test_bar_snapshot_constructor_arguments(monkeypatch):
     assert captured == [expected]
 
 
+def test_nan_origin_follow_through_matches_actor():
+    import math
+    actor, registry, engine = pair()
+    for offset, price in [(1, 95000), (2, 95010), (3, 95020)]:
+        trade(actor, registry, engine, START + offset, price)
+    for i in range(1, 5):
+        value = bar(START + i * P)
+        if i == 1:
+            value.close = float('nan')
+        registry.writes.clear()
+        actor.on_bar(value)
+        actual = dict(engine.sweep_on_bar('5m', value.ts_event, float(value.close)))
+        expected = dict(registry.writes)
+        if i == 4:
+            assert math.isnan(expected.pop('sweep_follow_through_5m'))
+            assert math.isnan(actual.pop('sweep_follow_through_5m'))
+        assert actual == expected
+
+
+@pytest.mark.parametrize('field', [5, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize('length', [2, 4])
+def test_rejects_malformed_sweep_checkpoint(field, length):
+    engine = IndicatorEngine()
+    state = list(pickle.loads(engine.__getstate__()))
+    sweep = list(state[8])
+    values = list(sweep[field])
+    sweep[field] = (values + values)[:length]
+    state[8] = tuple(sweep)
+    with pytest.raises(ValueError):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
 def test_checkpoint_mid_window():
     actor, registry, engine = pair()
     for offset, price in [(1, 95000), (2, 95010)]:
