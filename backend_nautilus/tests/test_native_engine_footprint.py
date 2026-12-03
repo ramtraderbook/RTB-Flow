@@ -84,6 +84,76 @@ def test_live_rounding_matches_cpython():
     assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
 
 
+def test_unfinished_dispatch_fails_closed(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.engine_runner import build_registry_and_actors, build_raw_actors_and_strategy
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'footprint')
+    with pytest.raises(ValueError, match='native footprint host dispatch is not ready'):
+        build_registry_and_actors(tmp_path, START, None)
+    with pytest.raises(ValueError, match='native footprint host dispatch is not ready'):
+        build_raw_actors_and_strategy(None, tmp_path, None, START, '', None)
+
+
+def test_dispatch_preserves_level_rejection_reads(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.engine_runner import _make_footprint_actor, _canonical_actor_name
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    monkeypatch.setattr(FootprintActor, 'publish_data', lambda *args: None)
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *args: None)
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    off_registry = RegistryAdapter()
+    off = _make_footprint_actor(off_registry, tmp_path, START)
+    off._open_all_periods(START)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'footprint')
+    on_registry = RegistryAdapter()
+    on = _make_footprint_actor(on_registry, tmp_path, START)
+    assert _canonical_actor_name(on) == 'FootprintActor'
+    on._engine.footprint_seed(START)
+    for value in (tick(START+1), bar(START+P, '5m'), tick(START+P+1), bar(START+3*P, '15m'), bar(START+12*P, '1h')):
+        method = 'on_trade_tick' if hasattr(value, 'trade_id') else 'on_bar'
+        getattr(off, method)(value)
+        getattr(on, method)(value)
+        for tf in ('1h', '4h'):
+            for field in ('vpoc', 'vah', 'val'):
+                key = f'footprint_{field}_{tf}'
+                assert on_registry.get(key) == off_registry.get(key)
+    assert on_registry.get('footprint_vpoc_1h') == 95000.0
+
+
+def test_host_publishes_same_footprint_snapshot(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class CaptureNative(NativeEngineActor):
+        def publish_data(self, data_type, data):
+            self.published.append((data_type, data))
+
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    reference.published = []
+    reference.publish_data = lambda data_type, data: reference.published.append((data_type, data))
+    registry = RecordingRegistry()
+    native = CaptureNative(registry=registry, data_dir=tmp_path, replay_start_ms=START, slot='footprint')
+    native.published = []
+    native._engine.footprint_seed(START)
+    value = tick(START + 1)
+    reference.on_trade_tick(value)
+    native.on_trade_tick(value)
+    value = bar(START + P)
+    reference.on_bar(value)
+    native.on_bar(value)
+    assert registry.writes == reference._registry.writes
+    assert len(reference.published) == len(native.published) == 1
+    expected_type, expected = reference.published[0]
+    actual_type, actual = native.published[0]
+    assert actual_type == expected_type
+    assert type(actual) is type(expected)
+    assert (actual.instrument_id, actual.tf, actual.indicators) == (expected.instrument_id, expected.tf, expected.indicators)
+    for item in (actual, expected):
+        for attribute in ('ts_event', 'ts_init'):
+            with pytest.raises(NotImplementedError):
+                getattr(item, attribute)
+
+
 def test_zero_volume_profile_fallback_matches_calculator():
     fp = {95000.0: {'buy_vol': 0.0, 'sell_vol': 0.0, 'trade_count': 0},
           95010.0: {'buy_vol': 0.0, 'sell_vol': 0.0, 'trade_count': 0}}

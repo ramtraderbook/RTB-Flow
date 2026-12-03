@@ -113,6 +113,15 @@ def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=Non
     return VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_footprint_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "footprint" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="footprint", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    return FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_aggressive_actor(registry, data_dir, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "aggressive" in native_engine_selection():
@@ -134,9 +143,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "footprint" and "footprint" in selection:
+                return "FootprintActor"
             if actor._native_slot == "bar_stats" and "bar_stats" in selection:
                 return "BarStatsActor"
             if actor._native_slot == "price_levels" and "price_levels" in selection:
@@ -1024,6 +1035,9 @@ def build_registry_and_actors(
         actors_tick:     ordered list for on_trade_tick routing (includes strategy slot
                          — filled by build_strategy() after calling this).
     """
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "footprint" in native_engine_selection():
+        raise ValueError("native footprint host dispatch is not ready")
     # Suppress noise unless verbose
     if not verbose:
         logging.getLogger("backend_nautilus.indicators.orderflow.footprint").setLevel(logging.CRITICAL)
@@ -1604,6 +1618,9 @@ def build_raw_actors_and_strategy(
     artifact), same rationale as the existing comment at
     `scripts/build_cache_nautilus.py:214-215`.
     """
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "footprint" in native_engine_selection():
+        raise ValueError("native footprint host dispatch is not ready")
     refreshing_wanted = actor_plan is not None and "RefreshingActor" in actor_plan.actors
     if live_mode and refreshing_wanted:
         raise ValueError("RefreshingActor is observation-only in live mode")
