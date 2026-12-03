@@ -1035,9 +1035,6 @@ def build_registry_and_actors(
         actors_tick:     ordered list for on_trade_tick routing (includes strategy slot
                          — filled by build_strategy() after calling this).
     """
-    from backend_nautilus.backtest.actor_planner import native_engine_selection
-    if "footprint" in native_engine_selection():
-        raise ValueError("native footprint host dispatch is not ready")
     # Suppress noise unless verbose
     if not verbose:
         logging.getLogger("backend_nautilus.indicators.orderflow.footprint").setLevel(logging.CRITICAL)
@@ -1305,12 +1302,14 @@ def build_registry_and_actors(
     # publish the current-period values before LevelRejection consumes them.
     if verbose:
         print("[RUNNER] Seeding FootprintActor...", flush=True)
-    footprint_actor = reg(FootprintActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None)
+    footprint_actor = reg(_make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     try:
-        footprint_actor._open_all_periods(replay_start_ms)
-        footprint_actor._seed_live_bars()
+        if getattr(footprint_actor, "_native_slot", None) == "footprint":
+            footprint_actor._seed_footprint()
+        else:
+            footprint_actor._open_all_periods(replay_start_ms)
+            footprint_actor._seed_live_bars()
     except Exception as exc:
         logger.debug("FootprintActor seed warn: %s", exc)
     for tf in _ALL_TFS:
@@ -1618,9 +1617,6 @@ def build_raw_actors_and_strategy(
     artifact), same rationale as the existing comment at
     `scripts/build_cache_nautilus.py:214-215`.
     """
-    from backend_nautilus.backtest.actor_planner import native_engine_selection
-    if "footprint" in native_engine_selection():
-        raise ValueError("native footprint host dispatch is not ready")
     refreshing_wanted = actor_plan is not None and "RefreshingActor" in actor_plan.actors
     if live_mode and refreshing_wanted:
         raise ValueError("RefreshingActor is observation-only in live mode")
@@ -1726,6 +1722,8 @@ def build_raw_actors_and_strategy(
     bar_stats_actor = _make_bar_stats_actor(registry, data_dir, engine=shared_engine)
     shared_engine = shared_engine or getattr(bar_stats_actor, "_engine", None)
     vol_profile_actor = _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
+    shared_engine = shared_engine or getattr(vol_profile_actor, "_engine", None)
+    footprint_actor = _make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("OHLCVActor", ohlcv_actor),
@@ -1756,7 +1754,7 @@ def build_raw_actors_and_strategy(
         )),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
         ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
-        ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("FootprintActor", footprint_actor),
         ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
         ("TradeVelocityActor", TradeVelocityActor(registry=registry)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),

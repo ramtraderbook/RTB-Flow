@@ -84,13 +84,34 @@ def test_live_rounding_matches_cpython():
     assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
 
 
-def test_unfinished_dispatch_fails_closed(monkeypatch, tmp_path):
-    from backend_nautilus.backtest.engine_runner import build_registry_and_actors, build_raw_actors_and_strategy
-    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'footprint')
-    with pytest.raises(ValueError, match='native footprint host dispatch is not ready'):
-        build_registry_and_actors(tmp_path, START, None)
-    with pytest.raises(ValueError, match='native footprint host dispatch is not ready'):
-        build_raw_actors_and_strategy(None, tmp_path, None, START, '', None)
+def test_host_seed_matches_python_actor(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    from backend_nautilus.indicators.orderflow import footprint_actor as source
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    monkeypatch.setattr(source, 'load_klines_1m_df', lambda *args, **kwargs: None)
+    def seed_naked(tracker, *args, **kwargs):
+        tracker.add_vpoc('1h', 94000.0, 5.0, datetime.fromtimestamp(START / 1000, tz=timezone.utc))
+        return {}
+    monkeypatch.setattr(source, 'seed_footprint_naked', seed_naked)
+    monkeypatch.setattr(source.FootprintActor, '_load_klines_1m_in_range', lambda *args: [
+        {'low': 94990.0, 'high': 95010.0, 'volume': 3.0, 'taker_buy_base_vol': 2.0}])
+    start = START + 60_000
+    ref_registry, native_registry = RecordingRegistry(), RecordingRegistry()
+    reference = source.FootprintActor(ref_registry, data_dir=tmp_path, replay_start_ms=start)
+    reference._open_all_periods(start)
+    reference._seed_live_bars()
+    native = NativeEngineActor(native_registry, data_dir=tmp_path, replay_start_ms=start, slot='footprint')
+    native._seed_footprint()
+    value = tick(start + 1)
+    reference.on_trade_tick(value)
+    native.on_trade_tick(value)
+    assert native_registry.writes == ref_registry.writes
+    monkeypatch.setattr(source.FootprintActor, 'publish_data', lambda *args: None)
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *args: None)
+    value = bar(START + P)
+    ref_registry.writes.clear(); native_registry.writes.clear()
+    reference.on_bar(value); native.on_bar(value)
+    assert native_registry.writes == ref_registry.writes
 
 
 def test_dispatch_preserves_level_rejection_reads(monkeypatch, tmp_path):
@@ -109,10 +130,18 @@ def test_dispatch_preserves_level_rejection_reads(monkeypatch, tmp_path):
     on = _make_footprint_actor(on_registry, tmp_path, START)
     assert _canonical_actor_name(on) == 'FootprintActor'
     on._engine.footprint_seed(START)
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    off_lr = LevelRejectionActor(off_registry, data_dir=tmp_path)
+    on_lr = LevelRejectionActor(on_registry, data_dir=tmp_path)
+    off_lr._setup_bar_types(); on_lr._setup_bar_types()
     for value in (tick(START+1), bar(START+P, '5m'), tick(START+P+1), bar(START+3*P, '15m'), bar(START+12*P, '1h')):
         method = 'on_trade_tick' if hasattr(value, 'trade_id') else 'on_bar'
         getattr(off, method)(value)
         getattr(on, method)(value)
+        getattr(off_lr, method)(value)
+        getattr(on_lr, method)(value)
+        for key in ('level_rejection_long', 'level_rejection_short', 'level_rejection_level', 'level_rejection_type', 'level_rejection_watching', 'level_rejection_watch_type'):
+            assert on_registry.get(key) == off_registry.get(key)
         for tf in ('1h', '4h'):
             for field in ('vpoc', 'vah', 'val'):
                 key = f'footprint_{field}_{tf}'
@@ -120,8 +149,18 @@ def test_dispatch_preserves_level_rejection_reads(monkeypatch, tmp_path):
     assert on_registry.get('footprint_vpoc_1h') == 95000.0
 
 
-def test_host_publishes_same_footprint_snapshot(tmp_path):
+def test_host_publishes_same_footprint_snapshot(monkeypatch, tmp_path):
+    from backend_nautilus.indicators import native_engine_actor as host
+    from backend_nautilus.indicators.orderflow import footprint_actor as source
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    original = source.FootprintSnapshot
+    captured = []
+    class CaptureSnapshot(original):
+        def __new__(cls, **kwargs):
+            captured.append(kwargs.copy())
+            return super().__new__(cls, **kwargs)
+    monkeypatch.setattr(source, 'FootprintSnapshot', CaptureSnapshot)
+    monkeypatch.setattr(host, 'FootprintSnapshot', CaptureSnapshot)
 
     class CaptureNative(NativeEngineActor):
         def publish_data(self, data_type, data):
@@ -143,6 +182,8 @@ def test_host_publishes_same_footprint_snapshot(tmp_path):
     native.on_bar(value)
     assert registry.writes == reference._registry.writes
     assert len(reference.published) == len(native.published) == 1
+    assert len(captured) == 2 and captured[0] == captured[1]
+    assert captured[0]['ts_event'] == value.ts_event and captured[0]['ts_init'] == value.ts_init
     expected_type, expected = reference.published[0]
     actual_type, actual = native.published[0]
     assert actual_type == expected_type

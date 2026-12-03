@@ -19,10 +19,10 @@ from backend_nautilus.indicators.general.volume_profile_history import daily_ref
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
 )
-from backend_nautilus.indicators.orderflow.footprint_actor import FootprintSnapshot, _bar_type_to_tf as _footprint_tf
+from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "ddf347ef660ddad1c9a2b491597b520512e5553d730a46f5b175b0915439b25b"
+NATIVE_ENGINE_SHA256 = "942c5e5f01d85e458ee270708021acd0c85274e1f97982dce5481a4c771e2dbf"
 
 
 class NativeEngineActor(OHLCVActor):
@@ -50,7 +50,11 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "volume_profile":
+        if self._native_slot == "footprint":
+            self._setup_bar_types()
+            self._seed_footprint()
+            self._subscribe_all()
+        elif self._native_slot == "volume_profile":
             self._seed()
             self.subscribe_trade_ticks(self._instrument_id)
         elif self._native_slot == "vwap_multiperiod":
@@ -64,6 +68,14 @@ class NativeEngineActor(OHLCVActor):
             AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
+
+    def _seed_footprint(self):
+        if self._replay_start_ms <= 0:
+            return
+        reference = FootprintActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
+        reference._open_all_periods(self._replay_start_ms)
+        reference._seed_live_bars()
+        self._engine.footprint_seed_calculator(reference._calc)
 
     def _seed(self):
         if self._native_slot == "volume_profile":

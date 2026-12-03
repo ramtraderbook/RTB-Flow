@@ -43,24 +43,25 @@ pub(crate) struct Footprint {
     last_publish_ms: i64,
     seen: [bool; 5],
     naked: Vec<Vec<(f64, u64, bool)>>,
+    seeded: [bool; 5],
 }
 
 type BucketState = (i64, f64, f64, u64);
 type ActiveState = (i64, i64, Vec<BucketState>, bool, i64);
 type PendingState = (i64, f64, f64, bool, u64);
-pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i64, Vec<bool>, Vec<Vec<(f64, u64, bool)>>);
+pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i64, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>);
 
 impl Footprint {
     pub(crate) fn state(&self) -> FootprintState {
         let active = self.active.iter().map(|bar| bar.as_ref().map(|b| (b.start_ms, b.end_ms, b.levels.iter().map(|(&price, v)| (price, v.buy, v.sell, v.count)).collect(), b.awaiting, b.last_trade_ms))).collect();
         let pending = self.pending.iter().map(|q| q.iter().map(|t| (t.timestamp_ms, t.price, t.quantity, t.buyer_maker, t.sequence)).collect()).collect();
-        (active, pending, self.pending_count, self.pending_sequence, self.check_counter, self.last_publish_ms, self.seen.to_vec(), self.naked.clone())
+        (active, pending, self.pending_count, self.pending_sequence, self.check_counter, self.last_publish_ms, self.seen.to_vec(), self.naked.clone(), self.seeded.to_vec())
     }
     pub(crate) fn restore(&mut self, state: FootprintState) {
-        let (active, pending, count, sequence, check, last_publish_ms, seen, naked) = state;
+        let (active, pending, count, sequence, check, last_publish_ms, seen, naked, seeded) = state;
         self.active = active.into_iter().map(|bar| bar.map(|(start_ms, end_ms, levels, awaiting, last_trade_ms)| ActiveBar { start_ms, end_ms, levels: levels.into_iter().map(|(price, buy, sell, count)| (price, Bucket { buy, sell, count })).collect(), awaiting, last_trade_ms })).collect();
         self.pending = pending.into_iter().map(|q| q.into_iter().map(|(timestamp_ms, price, quantity, buyer_maker, sequence)| PendingTrade { timestamp_ms, price, quantity, buyer_maker, sequence }).collect()).collect();
-        self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap_or([false; 5]); self.naked = naked;
+        self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap_or([false; 5]); self.naked = naked; self.seeded = seeded.try_into().unwrap_or([false; 5]);
     }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let ts = ts_ns.div_euclid(1_000_000);
@@ -121,7 +122,7 @@ impl Footprint {
             add("trade_count", bar.map_or(0, |b| b.levels.values().map(|v| v.count).sum::<u64>()).into_pyobject(py)?.into_any().unbind());
             for name in ["total_buy", "total_sell", "total_vol"] { let v: f64 = get(name)?.bind(py).extract()?; add(name,round(v,6)?); }
             add("last_trade_ts", if start > 0.0 && last >= start { Some((last*1000.0) as i64) } else { None }.into_pyobject(py)?.into_any().unbind());
-            add("levels", fp.len().into_pyobject(py)?.into_any().unbind()); add("seeded", false.into_pyobject(py)?.to_owned().into_any().unbind());
+            add("levels", fp.len().into_pyobject(py)?.into_any().unbind()); add("seeded", self.seeded[i].into_pyobject(py)?.to_owned().into_any().unbind());
         }
         Ok(writes)
     }
@@ -168,6 +169,27 @@ impl Footprint {
             if publish && t.timestamp_ms <= self.last_publish_ms && !at_published { writes.extend(self.publish(py,Some(i))?); at_published=t.timestamp_ms == self.last_publish_ms; }
         }
         self.pending[i] = remaining; Ok(())
+    }
+    pub(crate) fn seed_calculator(&mut self, calc: &Bound<'_, PyAny>) -> PyResult<()> {
+        let names = ["5m", "15m", "1h", "4h", "1D"];
+        let active = calc.getattr("_active")?;
+        let seeded = calc.getattr("_seeded_from_klines")?;
+        let tracker = calc.getattr("naked_vpoc_tracker")?;
+        let naked = tracker.getattr("_vpocs")?;
+        self.active.clear(); self.pending = (0..5).map(|_| std::collections::VecDeque::new()).collect();
+        self.pending_count = 0; self.pending_sequence = 0; self.check_counter = 0; self.last_publish_ms = -1000; self.seen = [false;5]; self.naked = vec![Vec::new();5];
+        for (i, tf) in names.iter().enumerate() {
+            let bar = active.get_item(*tf)?;
+            if bar.is_none() { self.active.push(None); } else {
+                let mut levels = std::collections::BTreeMap::new();
+                let fp = bar.getattr("fp")?.cast_into::<PyDict>()?;
+                for (price, value) in fp.iter() { levels.insert(price.extract::<f64>()? as i64, Bucket { buy: value.get_item("buy_vol")?.extract()?, sell: value.get_item("sell_vol")?.extract()?, count: value.get_item("trade_count")?.extract()? }); }
+                self.active.push(Some(ActiveBar {start_ms: bar.getattr("period_start_ms")?.extract()?, end_ms: bar.getattr("period_end_ms")?.extract()?, levels, awaiting: bar.getattr("awaiting")?.extract()?, last_trade_ms: bar.getattr("last_trade_ts_ms")?.extract()?}));
+            }
+            self.seeded[i] = seeded.get_item(*tf)?.extract()?;
+            for entry in naked.get_item(*tf)?.try_iter()? { let e = entry?; self.naked[i].push((e.get_item("price")?.extract()?, e.get_item("bars_ago")?.extract()?, e.get_item("visited")?.extract()?)); }
+        }
+        Ok(())
     }
     pub(crate) fn seed(&mut self, start_ms: i64) {
         const DURATIONS: [i64; 5] = [300_000, 900_000, 3_600_000, 14_400_000, 86_400_000];
