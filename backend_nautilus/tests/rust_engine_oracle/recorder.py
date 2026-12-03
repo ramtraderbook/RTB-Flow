@@ -63,6 +63,8 @@ class Recorder:
         self.unattributed_registry_writes = 0
         self.registry_writes_by_actor = {}
         self._patched = []
+        self._global_digest = bytes(32)
+        self._global_count = 0
 
     def patch(self, cls, name, replacement):
         own = name in cls.__dict__
@@ -98,6 +100,10 @@ class Recorder:
         if self.active is None:
             raise RuntimeError(f"unattributed oracle write: {channel} {key}")
         actor, kind, timestamp = self.active
+        if channel == "registry":
+            self._global_count += 1
+            raw = json.dumps([self._global_count, actor, canonical(key), canonical(value)], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+            self._global_digest = hashlib.sha256(self._global_digest + len(raw).to_bytes(8, "big") + raw).digest()
         entry = self.entries.setdefault(actor, {"writes": 0, "callbacks": {}, "digest": bytes(32), "checkpoints": []})
         payload = json.dumps([timestamp, kind, channel, canonical(key), canonical(value)], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         entry["digest"] = hashlib.sha256(entry["digest"] + len(payload).to_bytes(8, "big") + payload).digest()
@@ -140,13 +146,21 @@ class Recorder:
                     return wrapped
                 self.patch(cls, name, make_callback(original, name))
             original_publish = cls.publish_data
+            while getattr(original_publish, "_oracle_publish_wrapper", False):
+                original_publish = original_publish.__wrapped__
             def make_publish(fn):
                 @functools.wraps(fn)
                 def publish(instance, data_type, data, *args, **kwargs):
-                    recorder.write("publish_data", type(data).__module__ + "." + type(data).__qualname__, data)
+                    data_cls = data_type.type
+                    descriptor = [data_cls.__module__ + "." + data_cls.__qualname__, data_type.metadata]
+                    recorder.write("publish_data", descriptor, data)
                     return fn(instance, data_type, data, *args, **kwargs)
+                publish._oracle_publish_wrapper = True
                 return publish
             self.patch(cls, "publish_data", make_publish(original_publish))
+
+    def global_results(self):
+        return {"writes": self._global_count, "sha256": self._global_digest.hex()}
 
     def coverage(self, actor_names):
         names = list(actor_names) + ["restore", "engine"]

@@ -40,6 +40,10 @@
       "engine": 0
     }
   },
+  "global_registry": {
+    "writes": 1945271,
+    "sha256": "b9f713fcfb4308eef50b8d132ae330f31db7cfc4e41da93b6e88771f3e241b74"
+  },
   "format_version": 2,
   "actors": {
     "VWAPActor": {
@@ -48,7 +52,7 @@
         "on_trade_tick": 89975,
         "on_bar": 52
       },
-      "sha256": "2ff657f93a95db93c33c4a8390e7f30e17298b966e75629182fbcbd182020207",
+      "sha256": "fda62d0fb4323eb354f0be4c00539b4a209af6d91061004929d6bd882cbc47e4",
       "checkpoints": []
     },
     "OHLCVActor": {
@@ -57,7 +61,7 @@
         "on_trade_tick": 108000,
         "on_bar": 5805
       },
-      "sha256": "e17d12652a05eb7c8f90d82acfaefcade8c4744602d98849ec783d56cf8a6557",
+      "sha256": "df0b0075afadb77154a6b981c40bd7844c8b8c4723f7967c5257979ff8736c24",
       "checkpoints": []
     },
     "BarStatsActor": {
@@ -73,7 +77,7 @@
       "callback_writes": {
         "on_bar": 18260
       },
-      "sha256": "d0b4e8ca02cffbcf0816f1764653d4a9cda2cc4b78767ad167f85d3d76962ebb",
+      "sha256": "9ae0c279515e72b38e449dac73aa0112d06c6d09495bcef07474fc322c7c00dd",
       "checkpoints": []
     },
     "OITrackerActor": {
@@ -105,7 +109,7 @@
         "on_trade_tick": 235692,
         "on_bar": 30192
       },
-      "sha256": "fc32c372959658f9508736cf89ebccab9900296c6b900030772860526d863d64",
+      "sha256": "ede4ccab7435075fe9fa787952314f75a067d4ab81218ab3c25a2fe882224222",
       "checkpoints": []
     },
     "FundingActor": {
@@ -129,7 +133,7 @@
       "callback_writes": {
         "on_bar": 11620
       },
-      "sha256": "109984e2e0e8884f9a8d8eefe1e14b681c8f753a863b2348d7c253259d3967af",
+      "sha256": "cd5db026ae3248490e0793f63d4996bf1a980b07ddcf13aed628abcf2886d1e3",
       "checkpoints": []
     },
     "DeltaActor": {
@@ -138,7 +142,7 @@
         "on_trade_tick": 18000,
         "on_bar": 12450
       },
-      "sha256": "a8691c65794aec921e5eeaa6333400bd36ee01a87bf980e1a032cee42e89ad98",
+      "sha256": "c6b274e59c0972be88861d7c839617b251343540d5a85e78e0ce04a8bcd15547",
       "checkpoints": []
     },
     "ChangepointActor": {
@@ -163,7 +167,7 @@
         "on_trade_tick": 55199,
         "on_bar": 14688
       },
-      "sha256": "83a049754ed5a23634d96ddf50e705d70adf8fd081d74b5e6e257fe6e5f1e8aa",
+      "sha256": "c3de800b0f4f9df748504d9079410fea969217fed198f58455e715353a2f5658",
       "checkpoints": []
     },
     "AbsorptionActor": {
@@ -172,7 +176,7 @@
         "on_bar": 11620,
         "on_trade_tick": 24782
       },
-      "sha256": "df97989c18983f26503be4dcbb53c0d3d8c70354aa777918ec375921e428d953",
+      "sha256": "6fd4e7d56104b1f0dad754066ff3f32b5e614b457dda1e98ce5b0048af7dc24b",
       "checkpoints": []
     },
     "ImbalanceActor": {
@@ -181,7 +185,7 @@
         "on_bar": 14110,
         "on_trade_tick": 7322
       },
-      "sha256": "c6a23f14dd03801d11c51270be07456e0c804ee032f106aaaf2a6a0ab32ebab2",
+      "sha256": "3d860a9dbe8b129c1784de289d7aaf90c4154f8f8324d40065116a83eac5c1e5",
       "checkpoints": []
     },
     "TrappedActor": {
@@ -189,7 +193,7 @@
       "callback_writes": {
         "on_bar": 14110
       },
-      "sha256": "e082e362e6975e052e780e17a46fc34140040ca1dbd94678282094a6029d7a15",
+      "sha256": "5fd70098ed18a5cc9372a0080b3ac25b4037ef437aba9ff9e248c2bf8a4f4706",
       "checkpoints": []
     },
     "SweepActor": {
@@ -198,7 +202,7 @@
         "on_trade_tick": 84422,
         "on_bar": 22032
       },
-      "sha256": "612708da5971222c0957d80cf712ad160a5be20484372b7c2f98ff0a5a313f24",
+      "sha256": "179ebf4f0f1381458ba8eac0f582ba2328a892f7860f51b038beb2e35de561c9",
       "checkpoints": []
     },
     "FootprintActor": {
@@ -207,7 +211,7 @@
         "on_trade_tick": 309600,
         "on_bar": 36520
       },
-      "sha256": "b29b2f26e85d5d1274495721508d73e0d1ca11a8bc22999efbb37c8dd870a0ab",
+      "sha256": "71f1c57b37c517759ade473da79585fcf9e5f9c14fd5e355b9b613927be73fc6",
       "checkpoints": []
     },
     "AggTradeOrderFlowExtrasActor": {
@@ -216,7 +220,7 @@
         "on_bar": 9130,
         "on_trade_tick": 48
       },
-      "sha256": "b4d0e8304808c25e2a55511b4cec777c77223c248c1760c82d35c8e739d331a9",
+      "sha256": "9ca12f2a98408c48369e39fdca8553408f13c8476d4480f1fe0825e491a3c049",
       "checkpoints": []
     },
     "TradeVelocityActor": {

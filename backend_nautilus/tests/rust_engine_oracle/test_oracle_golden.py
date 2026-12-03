@@ -42,14 +42,19 @@ def test_v2_conversion_and_mismatch_diagnostics():
     assert compare_golden(changed, golden) is not None
 
 
+@pytest.fixture(params=["", "ohlcv,price_levels,aggressive,vwap_multiperiod"], ids=["python", "native"])
+def engine_selection(request, monkeypatch):
+    monkeypatch.setenv("RTB_NATIVE_ENGINE", request.param)
+    return request.param
+
+
 @pytest.mark.oracle_real_day
 @pytest.mark.parametrize("day", ["2026-08-01", "2026-08-02", "2026-08-04"])
-def test_real_day_golden(day):
+def test_real_day_golden(day, engine_selection):
     golden = Path(__file__).with_name("golden") / f"{day}.json"
     if not golden.exists():
         pytest.skip(f"golden absent: {golden}")
-    root = Path(__file__).resolve().parents[3]
-    script = root / "results" / "rust_engine" / "record_oracle.py"
+    script = Path(__file__).with_name("record_oracle.py")
     with tempfile.TemporaryDirectory() as temp:
         output = Path(temp) / "oracle.json"
         result = subprocess.run([sys.executable, "-B", str(script), day, str(output)],
@@ -63,7 +68,7 @@ def test_real_day_golden(day):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_tape_golden_in_two_fresh_processes(case):
+def test_tape_golden_in_two_fresh_processes(case, engine_selection):
     script = Path(__file__).with_name("run_tape.py")
     for _ in range(2):
         completed = subprocess.run([sys.executable, "-B", str(script), case, "--check"],
@@ -116,7 +121,7 @@ def test_checkpoint_comparison_reports_all_actors_and_snapshot_mismatches():
     assert result["snapshots"]["2026-03-08"]["different"] == 1
 
 
-def test_weekend_checkpoint_resume_oracle():
+def test_weekend_checkpoint_resume_oracle(engine_selection):
     script = Path(__file__).with_name("checkpoint_compare.py")
     completed = subprocess.run([sys.executable, "-B", str(script)], capture_output=True, text=True, timeout=300)
     assert not completed.stderr, completed.stderr
@@ -142,6 +147,46 @@ def test_weekend_checkpoint_resume_oracle():
         assert row["continuous_count"] == 0 and row["resumed_count"] == count
         assert row["first"] == {"index": 0, "key": key, "continuous": "<missing>", "resumed": ["none"]}
     pytest.xfail("resume startup adds 10 Funding, 145 Liquidation and 8 NetPositions writes; all 576 snapshots match")
+
+
+def test_global_write_order_detects_interleaving():
+    def recording(order):
+        recorder = Recorder()
+        for actor, key in order:
+            with recorder.callback(actor, "on_bar", 1):
+                recorder.write("registry", key, 1)
+        return recorder.global_results()
+    assert recording([("A", "a"), ("B", "b")]) != recording([("B", "b"), ("A", "a")])
+    assert recording([("A", "a")]) == recording([("A", "a")])
+
+
+def test_publication_metadata_and_shared_wrapper(monkeypatch):
+    from nautilus_trader.model.data import DataType
+    from nautilus_trader.core.data import Data
+    import backend_nautilus.backtest.engine_runner as runner
+    monkeypatch.setattr(runner, "_canonical_actor_name", lambda actor: actor.slot)
+    class Clock:
+        def timestamp_ns(self): return 1
+    class Base:
+        clock = Clock()
+        def publish_data(self, data_type, data): pass
+        def on_bar(self, data_type): self.publish_data(data_type, 42)
+    class First(Base):
+        on_bar = Base.on_bar
+    class Second(Base):
+        on_bar = Base.on_bar
+    a, b = First(), Second()
+    a.slot, b.slot = "A", "B"
+    recorder = Recorder()
+    recorder.instrument_actors([a, b])
+    try:
+        a.on_bar(DataType(Data, {"tf": "5m"}))
+        b.on_bar(DataType(Data, {"tf": "1h"}))
+        results = recorder.results(["A", "B"])
+        assert results["A"]["writes"] == results["B"]["writes"] == 1
+        assert results["A"]["sha256"] != results["B"]["sha256"]
+    finally:
+        recorder.close()
 
 
 def test_registry_coverage_counts_writes_separately_from_publications():

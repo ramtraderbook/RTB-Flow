@@ -29,6 +29,8 @@ def compare_golden(actual, expected):
     if expected.get("format_version") != 2:
         return "unsupported golden format (expected v2)"
     actual = to_v2(actual)
+    if "global_registry" in actual and "global_registry" not in expected:
+        return "golden lacks global_registry; re-record with Python reference"
     for key in expected.keys() - {"actors"}:
         if actual.get(key) != expected[key]:
             return f"oracle metadata differs: {key}"

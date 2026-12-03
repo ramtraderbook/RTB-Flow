@@ -43,7 +43,7 @@ def run(case):
                         "--workers", "1", "--chunk-days", str(len(days)), "--warmup-days", "0", "--no-checkpoint"]
             builder.main()
             return {"case": case, "days": days, "actors": recorder.results(FULL_ACTOR_ORDER),
-                    "coverage": recorder.coverage(FULL_ACTOR_ORDER)}
+                    "coverage": recorder.coverage(FULL_ACTOR_ORDER), "global_registry": recorder.global_results()}
         finally:
             sys.argv = old_argv
             runner.build_raw_actors_and_strategy = original_build

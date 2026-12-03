@@ -2,6 +2,11 @@
 
 use pyo3::prelude::*;
 
+// Go through CPython: the extension may be linked against a different CRT.
+pub(crate) fn python_pow(py: Python<'_>, base: f64, exponent: f64) -> PyResult<f64> {
+    py.import("builtins")?.getattr("pow")?.call1((base, exponent))?.extract()
+}
+
 const PERIODS: [&str; 4] = ["weekly", "monthly", "semiannual", "annual"];
 const BANDS: [&str; 4] = ["1sd_upper", "1sd_lower", "2sd_upper", "2sd_lower"];
 
@@ -28,7 +33,7 @@ fn daily_stats(py: Python<'_>, items: &[(f64, f64)]) -> PyResult<(Option<f64>, f
     }
     if volume <= 0.0 { return Ok((None, 0.0)); }
     let variance = m2 / weight;
-    Ok((Some(round.call1((pv / volume, 2))?.extract()?), if variance > 0.0 { round.call1((variance.sqrt(), 2))?.extract()? } else { 0.0 }))
+    Ok((Some(round.call1((pv / volume, 2))?.extract()?), if variance > 0.0 { round.call1((python_pow(py, variance, 0.5)?, 2))?.extract()? } else { 0.0 }))
 }
 
 #[derive(Clone, Default)]
@@ -38,7 +43,7 @@ impl Accumulator {
     fn advance(&mut self, py: Python<'_>, price: f64, qty: f64) -> PyResult<()> {
         if self.mu == 0.0 && self.m2 == 0.0 && self.volume > 0.0 {
             self.mu = self.pv / self.volume;
-            self.m2 = (self.pv2 / self.volume - self.mu * self.mu).max(0.0) * self.volume;
+            self.m2 = (self.pv2 / self.volume - python_pow(py, self.mu, 2.0)?).max(0.0) * self.volume;
         }
         (self.mu, self.m2) = west_step(self.mu, self.m2, self.volume, price, qty);
         self.pv += price * qty;
@@ -116,10 +121,15 @@ impl VwapMultiperiod {
         Ok(())
     }
     pub(crate) fn seed(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut next = Self::default();
-        if anchor_ms <= 0 { *self = next; return Ok(()); }
+        if anchor_ms <= 0 { return Ok(()); }
+        let mut next = self.clone();
+        next.weekly = Accumulator::default();
+        next.monthly = Accumulator::default();
+        next.reclaim[0] = Reclaim::default();
+        next.reclaim[1] = Reclaim::default();
+        next.slopes[0].clear();
+        next.slopes[1].clear();
         next.anchor_ms = anchor_ms;
-        next.last_publish_ms = -250;
         let datetime = py.import("datetime")?;
         let datetime_cls = datetime.getattr("datetime")?;
         let utc = datetime.getattr("timezone")?.getattr("utc")?;
@@ -192,7 +202,7 @@ impl VwapMultiperiod {
         let values = [self.weekly.vwap, self.monthly.vwap, sv, av];
         let trade_sd = |a: &Accumulator| -> PyResult<f64> {
             let var = if a.volume > 0.0 { a.m2 / a.volume } else { 0.0 };
-            if var > 0.0 { rounded(var.sqrt(), 2) } else { Ok(0.0) }
+            if var > 0.0 { rounded(python_pow(py, var, 0.5)?, 2) } else { Ok(0.0) }
         };
         let sd = [trade_sd(&self.weekly)?, trade_sd(&self.monthly)?, ss, asd];
         let mut out: Vec<(usize, Py<PyAny>)> = Vec::with_capacity(60);
@@ -288,7 +298,7 @@ impl VwapMultiperiod {
         for (index, acc) in [&self.weekly, &self.monthly].into_iter().enumerate() {
             if let Some(vwap) = acc.vwap {
                 let var = if acc.volume > 0.0 { acc.m2 / acc.volume } else { 0.0 };
-                let sd: f64 = if var > 0.0 { round.call1((var.sqrt(), 2))?.extract()? } else { 0.0 };
+                let sd: f64 = if var > 0.0 { round.call1((python_pow(py, var, 0.5)?, 2))?.extract()? } else { 0.0 };
                 let diff = price - vwap;
                 let distances = [diff.abs(), (diff-sd).abs(), (diff+sd).abs(), (diff-2.0*sd).abs(), (diff+2.0*sd).abs()];
                 for (i, distance) in distances.into_iter().enumerate() {

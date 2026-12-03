@@ -96,6 +96,9 @@ impl IndicatorEngine {
     fn vwap_multiperiod_on_bar(&mut self, py: Python<'_>, ts_ns: i64, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         self.vwap_multiperiod.bar(py, ts_ns, high, low, close, qty)
     }
+    fn vwap_multiperiod_python_pow(&self, py: Python<'_>, base: f64, exponent: f64) -> PyResult<f64> {
+        vwap_multiperiod::python_pow(py, base, exponent)
+    }
     fn vwap_multiperiod_west_step(&self, mu: f64, m2: f64, weight: f64, price: f64, qty: f64) -> (f64, f64) {
         vwap_multiperiod::west_step(mu, m2, weight, price, qty)
     }

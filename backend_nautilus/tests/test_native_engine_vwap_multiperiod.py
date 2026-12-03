@@ -26,6 +26,17 @@ def test_vwap_actor_selection_and_cache_identity(monkeypatch, tmp_path):
     assert _compute_hash_for_backend_nautilus() != off_hash
 
 
+def test_native_pow_matches_python_randomized():
+    import random
+
+    rng = random.Random(20261202)
+    engine = IndicatorEngine()
+    for _ in range(100_000):
+        value = rng.uniform(0.001, 200_000.0)
+        for exponent in (0.5, 2.0):
+            assert engine.vwap_multiperiod_python_pow(value, exponent).hex() == (value ** exponent).hex()
+
+
 def test_native_weighted_variance_steps_match_python():
     engine = IndicatorEngine()
     mu = m2 = weight = 0.0
@@ -157,3 +168,46 @@ def test_vwap_multiperiod_boundaries_daily_bars_and_checkpoint():
         assert [(keys[k], v) for k, v in writes] == expected
         if i == 3:
             engine = pickle.loads(pickle.dumps(engine))
+
+
+def test_regression_vwap_pow_rounding_boundary():
+    anchor = 1785542400000
+    oracle = MultiPeriodVWAPCalculator()
+    dt = datetime.fromtimestamp(anchor / 1000, tz=timezone.utc)
+    oracle._reset_weekly(dt)
+    oracle._reset_monthly(dt)
+    engine = IndicatorEngine()
+    engine.seed_vwap_multiperiod(anchor, [], [])
+    for i, (price, qty) in enumerate([(99236.5, 0.001), (100763.5, 0.001), (100000.0, 0.798)]):
+        ms = anchor + i * 1000
+        oracle.update_with_trade(price, qty, ms)
+        writes = engine.vwap_multiperiod_on_trade(ms * 1_000_000, price, qty)
+    actual = {engine.key_table()[key]: value for key, value in writes}
+    expected = oracle.get_indicators()
+    for period in ("weekly", "monthly"):
+        for band in ("1sd_upper", "1sd_lower", "2sd_upper", "2sd_lower"):
+            key = f"vwap_{period}_{band}"
+            assert actual[key] == expected[key], key
+
+
+def test_regression_reseed_retains_daily_bars(monkeypatch, tmp_path):
+    import backend_nautilus.indicators.general.vwap_multiperiod_actor as actor_module
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    anchor = ns("2026-03-30T12:00:00") // 1_000_000
+    daily = [{"timestamp": anchor - 86400000, "high": 90000.0, "low": 90000.0, "close": 90000.0, "volume": 1.0}]
+    monkeypatch.setattr(actor_module, "aggregate_klines_1h", lambda *a, **k: [])
+    monkeypatch.setattr(actor_module, "aggregate_klines_1d", lambda *a, **k: daily)
+    actor = actor_module.VwapMultiperiodActor(registry=RegistryAdapter(), data_dir=tmp_path, replay_start_ms=anchor)
+    engine = IndicatorEngine()
+    actor._seed()
+    engine.seed_vwap_multiperiod(anchor, [], daily)
+    stamp = ns("2026-03-31T00:00:00")
+    actor._calc.on_daily_close({"high": 93000.0, "low": 93000.0, "close": 93000.0, "volume": 1.0}, stamp // 1_000_000)
+    engine.vwap_multiperiod_on_bar(stamp, 93000.0, 93000.0, 93000.0, 1.0)
+    actor._seed()
+    engine.seed_vwap_multiperiod(anchor, [], daily)
+    actor._calc.update_with_trade(100000.0, 1.0, stamp // 1_000_000 + 1000)
+    writes = engine.vwap_multiperiod_on_trade(stamp + 1_000_000_000, 100000.0, 1.0)
+    actual = {engine.key_table()[key]: value for key, value in writes}
+    assert actual["vwap_annual"] == actor._calc.get_indicators()["vwap_annual"]
