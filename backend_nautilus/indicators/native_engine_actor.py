@@ -9,6 +9,8 @@ from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor, OHLCVSna
 from backend_nautilus.indicators.general.price_levels_actor import (
     PriceLevelsActor, PriceLevelsSnapshot, _bar_type_to_tf as _price_tf,
 )
+from backend_nautilus.data.oi_lookup import OILookup
+from backend_nautilus.indicators.general.bar_stats_actor import logger as bar_stats_logger
 from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
@@ -26,7 +28,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -42,6 +44,9 @@ class NativeEngineActor(OHLCVActor):
         self._vp_hour_bar = None
         self._vp_day_bar = None
         self._vp_refreshed_day_ms = 0
+        if slot == "bar_stats":
+            self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
+            self._warned_missing_oi = False
 
     def on_start(self):
         if self._native_slot == "volume_profile":
@@ -88,7 +93,28 @@ class NativeEngineActor(OHLCVActor):
         for key_id, value in writes:
             self._registry.set(self._keys[key_id], value)
 
+    def _lookup_bar_stats_oi(self, period_start_ms):
+        value = self._oi_lookup.get(period_start_ms)
+        if value is not None:
+            self._warned_missing_oi = False
+        elif not self._warned_missing_oi:
+            bar_stats_logger.warning(
+                "BarStatsActor: no OI data for period_start_ms=%d - "
+                "skipping OI injection (NOT fabricating 0.0). Further "
+                "gaps in this contiguous window are silenced until "
+                "data resumes.", period_start_ms,
+            )
+            self._warned_missing_oi = True
+        return value
+
     def on_trade_tick(self, tick):
+        if self._native_slot == "bar_stats":
+            for key, value in self._engine.bar_stats_on_trade(
+                tick.ts_event, float(tick.price), float(tick.size),
+                tick.aggressor_side == AggressorSide.SELLER, self._lookup_bar_stats_oi,
+            ):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "volume_profile":
             ms, price, qty = tick.ts_event // 1_000_000, float(tick.price), float(tick.size)
             if self._vp_bars_1d is not None:
@@ -116,7 +142,7 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
-        if self._native_slot == "volume_profile":
+        if self._native_slot in ("volume_profile", "bar_stats"):
             return
         if self._native_slot == "vwap_multiperiod":
             if self._bar_type_1d is not None and bar.bar_type == self._bar_type_1d:
@@ -150,7 +176,9 @@ class NativeEngineActor(OHLCVActor):
                                      ts_event=bar.ts_event, ts_init=bar.ts_init, bar_dict=closed)
             self.publish_data(DataType(OHLCVSnapshot, metadata={"tf": tf}), snapshot)
 
-    def get_history(self, tf):
+    def get_history(self, tf, bars=24):
+        if self._native_slot == "bar_stats":
+            return self._engine.bar_stats_history(tf, bars)
         return self._engine.get_history(tf)
 
     def on_period_close(self, tf):

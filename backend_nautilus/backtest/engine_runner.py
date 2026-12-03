@@ -77,6 +77,15 @@ def _make_ohlcv_actor(registry, data_dir=None):
     return cls(registry=registry, **({"data_dir": data_dir} if data_dir is not None else {}))
 
 
+def _make_bar_stats_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "bar_stats" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="bar_stats", engine=engine)
+    from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
+    return BarStatsActor(registry=registry, data_dir=data_dir)
+
+
 def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "price_levels" in native_engine_selection():
@@ -125,9 +134,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "bar_stats" and "bar_stats" in selection:
+                return "BarStatsActor"
             if actor._native_slot == "price_levels" and "price_levels" in selection:
                 return "PriceLevelsActor"
             if actor._native_slot == "aggressive" and "aggressive" in selection:
@@ -1098,7 +1109,7 @@ def build_registry_and_actors(
     # ── 3. BarStatsActor ──────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding BarStatsActor...", flush=True)
-    bar_stats_actor = reg(BarStatsActor(registry=registry, data_dir=data_dir))
+    bar_stats_actor = reg(_make_bar_stats_actor(registry, data_dir, engine=getattr(ohlcv_actor, "_engine", None)))
     bar_stats_actor._setup_bar_types()
     bar_stats_actor._seed_all()
 
@@ -1123,7 +1134,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding VolumeProfileActor...", flush=True)
     vol_profile_actor = reg(_make_volume_profile_actor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None),
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(bar_stats_actor, "_engine", None),
     ))
     try:
         vol_profile_actor._seed()
@@ -1213,7 +1224,7 @@ def build_registry_and_actors(
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AggressiveOrderTrackerActor...", flush=True)
-    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
+    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(bar_stats_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
     aggressive_actor = reg(_make_aggressive_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         aggressive_actor._bar_types[tf] = _agg_bar(instrument_id, tf)
@@ -1695,11 +1706,13 @@ def build_raw_actors_and_strategy(
     shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None)
     vwap_mp_actor = _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     shared_engine = shared_engine or getattr(vwap_mp_actor, "_engine", None)
+    bar_stats_actor = _make_bar_stats_actor(registry, data_dir, engine=shared_engine)
+    shared_engine = shared_engine or getattr(bar_stats_actor, "_engine", None)
     vol_profile_actor = _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("OHLCVActor", ohlcv_actor),
-        ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
+        ("BarStatsActor", bar_stats_actor),
         ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms

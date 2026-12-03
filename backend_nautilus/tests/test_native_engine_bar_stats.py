@@ -72,6 +72,47 @@ def test_shared_engine_ordered_actor_parity_and_checkpoint(tmp_path):
             engine = pickle.loads(pickle.dumps(engine))
 
 
+def test_bar_stats_host_selection_and_shared_engine(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.engine_runner import _make_bar_stats_actor, _canonical_actor_name
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.native.engine_provenance import engine_provenance
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    off = _make_bar_stats_actor(RegistryAdapter(), tmp_path)
+    off_hash = _compute_hash_for_backend_nautilus()
+    assert type(off).__name__ == 'BarStatsActor'
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'bar_stats')
+    shared = IndicatorEngine()
+    native = _make_bar_stats_actor(RegistryAdapter(), tmp_path, engine=shared)
+    assert native._engine is shared
+    assert _canonical_actor_name(native) == 'BarStatsActor'
+    assert _compute_hash_for_backend_nautilus() != off_hash
+    assert engine_provenance()['selection'] == 'bar_stats'
+
+
+def test_bar_stats_host_matches_actor_across_boundaries(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = BarStatsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='bar_stats')
+    reference._oi_lookup.get = lambda ms: 100.0 + ms / 300_000
+    host._oi_lookup.get = reference._oi_lookup.get
+    for ms in (0, 300_000, 600_000, 3_600_000, 14_400_000, 86_400_000):
+        left.writes.clear()
+        right.writes.clear()
+        tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0, size=1.0,
+                               aggressor_side=AggressorSide.SELLER)
+        reference.on_trade_tick(tick)
+        host.on_trade_tick(tick)
+        assert right.writes == left.writes
+        assert host.get_history('4h') == reference.get_history('4h')
+        reference.on_bar(None)
+        host.on_bar(None)
+        assert right.writes == left.writes
+
+
 def test_shared_engine_missing_and_nan_oi_matches_actor(tmp_path):
     registry = RecordingRegistry()
     actor = BarStatsActor(registry, data_dir=tmp_path)
