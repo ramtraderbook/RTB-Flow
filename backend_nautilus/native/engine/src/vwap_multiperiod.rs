@@ -73,6 +73,7 @@ pub(crate) struct VwapMultiperiod {
     slopes: [Vec<(i64, f64)>; 4],
     taps: [[f64; 5]; 4],
     last_publish_ms: i64,
+    last_ts_s: f64,
     current_price: f64,
     daily_year: Option<i32>,
     daily_half: Option<(i32, u32)>,
@@ -99,7 +100,7 @@ impl Reclaim {
 
 type AccState = (f64, f64, f64, f64, f64, Option<f64>);
 type ReclaimState = (Option<bool>, Option<bool>, f64);
-pub(crate) type VwapState = ((AccState, AccState, Vec<(f64, f64)>, Vec<(f64, f64)>), (i64, Option<(i32, u32)>, Option<(i32, u32)>, Option<i32>, Option<(i32, u32)>), (Vec<ReclaimState>, Vec<Vec<(i64, f64)>>, Vec<Vec<f64>>, i64, f64));
+pub(crate) type VwapState = ((AccState, AccState, Vec<(f64, f64)>, Vec<(f64, f64)>), (i64, Option<(i32, u32)>, Option<(i32, u32)>, Option<i32>, Option<(i32, u32)>), (Vec<ReclaimState>, Vec<Vec<(i64, f64)>>, Vec<Vec<f64>>, i64, f64, f64));
 
 impl Accumulator {
     fn state(&self) -> AccState { (self.pv, self.volume, self.pv2, self.mu, self.m2, self.vwap) }
@@ -118,16 +119,16 @@ impl VwapMultiperiod {
     pub(crate) fn state(&self) -> VwapState {
         ((self.weekly.state(), self.monthly.state(), self.semiannual.clone(), self.annual.clone()),
          (self.anchor_ms, self.week, self.month, self.daily_year, self.daily_half),
-         (self.reclaim.iter().map(|r| (r.last, r.fire, r.fire_s)).collect(), self.slopes.to_vec(), self.taps.iter().map(|t| t.to_vec()).collect(), self.last_publish_ms, self.current_price))
+         (self.reclaim.iter().map(|r| (r.last, r.fire, r.fire_s)).collect(), self.slopes.to_vec(), self.taps.iter().map(|t| t.to_vec()).collect(), self.last_publish_ms, self.current_price, self.last_ts_s))
     }
     pub(crate) fn restore(&mut self, py: Python<'_>, s: VwapState) -> PyResult<()> {
-        let ((weekly, monthly, semiannual, annual), (anchor_ms, week, month, daily_year, daily_half), (reclaim, slopes, taps, last_publish_ms, current_price)) = s;
+        let ((weekly, monthly, semiannual, annual), (anchor_ms, week, month, daily_year, daily_half), (reclaim, slopes, taps, last_publish_ms, current_price, last_ts_s)) = s;
         if reclaim.len() != 4 || slopes.len() != 4 || taps.len() != 4 || taps.iter().any(|t| t.len() != 5) || slopes.iter().any(|s| s.len() > 4) || semiannual.len() > 180 || annual.len() > 365 {
             return Err(pyo3::exceptions::PyValueError::new_err("invalid vwap multiperiod state"));
         }
         *self = Self { weekly: Accumulator::from_state(weekly), monthly: Accumulator::from_state(monthly), semiannual, annual, semiannual_stats: (None, 0.0), annual_stats: (None, 0.0), anchor_ms, week, month, daily_year, daily_half,
             reclaim: std::array::from_fn(|i| Reclaim { last: reclaim[i].0, fire: reclaim[i].1, fire_s: reclaim[i].2 }),
-            slopes: std::array::from_fn(|i| slopes[i].clone()), taps: std::array::from_fn(|i| std::array::from_fn(|j| taps[i][j])), last_publish_ms, current_price };
+            slopes: std::array::from_fn(|i| slopes[i].clone()), taps: std::array::from_fn(|i| std::array::from_fn(|j| taps[i][j])), last_publish_ms, current_price, last_ts_s };
         self.refresh_daily_stats(py)
     }
     pub(crate) fn seed(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -198,15 +199,17 @@ impl VwapMultiperiod {
 
     pub(crate) fn tick(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let ms = ts_ns.div_euclid(1_000_000);
-        if ms < 1 {
+        self.current_price = price;
+        let now_s = if ms != 0 { ms as f64 / 1000.0 } else if self.last_ts_s > 0.0 { self.last_ts_s } else {
             let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
             return Err(PyErr::from_value(error.call1(("MultiPeriodVWAPCalculator.update_with_trade() requiere trade_timestamp_ms (sim-time) o un _last_ts_s previo. El Actor siempre lo inyecta — recibir 0/None en el primer trade indica un wiring bug, no una condición de runtime válida.",))?));
-        }
-        self.current_price = price;
-        self.advance_trade(py, ms, price, qty)?;
+        };
+        self.last_ts_s = now_s;
+        let effective_ms = (now_s * 1000.0) as i64;
+        self.advance_trade(py, effective_ms, price, qty)?;
         if ms - self.last_publish_ms < 250 { return Ok(Vec::new()); }
         self.last_publish_ms = ms;
-        self.indicators(py, ms, price)
+        self.indicators(py, effective_ms, price)
     }
 
     fn indicators(&self, py: Python<'_>, ms: i64, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
@@ -262,6 +265,7 @@ impl VwapMultiperiod {
 
     pub(crate) fn bar(&mut self, py: Python<'_>, ts_ns: i64, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let ms = ts_ns.div_euclid(1_000_000);
+        self.last_ts_s = ms as f64 / 1000.0;
         let dtmod = py.import("datetime")?;
         let utc = dtmod.getattr("timezone")?.getattr("utc")?;
         let dt = dtmod.getattr("datetime")?.call_method1("fromtimestamp", ((ms - 86_400_000) as f64 / 1000.0, utc))?;

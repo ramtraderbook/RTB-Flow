@@ -24,6 +24,43 @@ def test_fresh_vwap_requires_sim_time_and_publishes_at_one_ms():
     assert len(engine.vwap_multiperiod_on_trade(1_000_000, 100.0, 1.0)) == 60
 
 
+def test_vwap_zero_timestamp_after_trade_matches_actor(monkeypatch, tmp_path):
+    import pytest
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import InstrumentId, TradeId
+    from nautilus_trader.model.objects import Price, Quantity
+    from backend_nautilus.indicators.errors import MissingSimTimeError
+    import backend_nautilus.indicators.general.vwap_multiperiod_actor as module
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    monkeypatch.setattr(module, "aggregate_klines_1h", lambda *a, **k: [])
+    monkeypatch.setattr(module, "aggregate_klines_1d", lambda *a, **k: [])
+    class Registry:
+        def __init__(self): self.writes = []
+        def set(self, key, value): self.writes.append((key, value))
+    def tick(stamp, price):
+        return TradeTick(instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+                         price=Price.from_str(str(price)), size=Quantity.from_str("1.0"),
+                         aggressor_side=AggressorSide.BUYER, trade_id=TradeId("1"),
+                         ts_event=stamp, ts_init=stamp)
+    for stamp in (0, 999_999):
+        left, right = Registry(), Registry()
+        oracle = module.VwapMultiperiodActor(left, data_dir=tmp_path, replay_start_ms=1)
+        native = NativeEngineActor(right, data_dir=tmp_path, replay_start_ms=1, slot="vwap_multiperiod")
+        oracle._seed()
+        native._engine.seed_vwap_multiperiod(1, [], [])
+        for actor in (oracle, native):
+            with pytest.raises(MissingSimTimeError):
+                actor.on_trade_tick(tick(stamp, 100))
+        assert left.writes == right.writes == []
+        for event in (tick(1_000_000_000, 100), tick(stamp, 102), tick(1_250_000_000, 101)):
+            left.writes.clear(); right.writes.clear()
+            oracle.on_trade_tick(event)
+            native.on_trade_tick(event)
+            assert left.writes == right.writes
+
+
 def test_vwap_reseed_preserves_publication_throttle(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from nautilus_trader.model.enums import AggressorSide
