@@ -18,7 +18,7 @@ fn total(levels: &[Level]) -> f64 {
     for v in it { let x = v.1; let t = f + x; if f.abs() >= x.abs() { c += (f-t)+x; } else { c += (x-t)+f; } f=t; }
     if c != 0.0 && c.is_finite() { f += c; } f
 }
-fn round(py: Python<'_>, x: f64, n: i32) -> PyResult<f64> { PyFloat::new(py, x).call_method1("__round__", (n,))?.extract() }
+fn round(_py: Python<'_>, x: f64, n: i32) -> PyResult<f64> { super::pynum::py_round(x, n) }
 fn entry<'py>(py: Python<'py>, v: &Naked) -> PyResult<Bound<'py, PyDict>> {
     let d=PyDict::new(py); d.set_item("price",v.0)?; d.set_item("timeframe",&v.1)?; d.set_item("date_formed",&v.2)?; d.set_item("volume",v.3)?; Ok(d)
 }

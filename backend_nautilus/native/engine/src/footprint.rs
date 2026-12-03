@@ -111,7 +111,7 @@ impl Footprint {
             let last = bar.map_or(0.0, |b| if b.last_trade_ms > 0 { b.last_trade_ms as f64 / 1000.0 } else { 0.0 });
             let effective = if start > 0.0 && last >= start { last } else { start }; let elapsed = if start > 0.0 { (effective-start).max(0.0) } else { 0.0 }; let remaining = if end > 0.0 { (end-effective).max(0.0) } else { 0.0 }; let duration = (end-start).max(0.0); let progress = if duration > 0.0 { (elapsed/duration*100.0).clamp(0.0,100.0) } else { 0.0 };
             let get = |key: &str| -> PyResult<Py<PyAny>> { if let Some(ref p) = prof { Ok(p.get_item(key)?.unwrap().unbind()) } else if key == "profile" { Ok(PyList::empty(py).into_any().unbind()) } else { Ok(0.0_f64.into_pyobject(py)?.into_any().unbind()) } };
-            let round = |v: f64, n: i32| -> PyResult<Py<PyAny>> { Ok(py.import("builtins")?.getattr("round")?.call1((v,n))?.unbind()) };
+            let round = |v: f64, n: i32| -> PyResult<Py<PyAny>> { Ok(super::pynum::py_round(v,n)?.into_pyobject(py)?.into_any().unbind()) };
             let mut add = |name: &str, v: Py<PyAny>| writes.push((format!("footprint_live_{name}_{tf}"), v));
             add("profile", get("profile")?); add("vpoc", get("vpoc")?); add("poc_delta", get("poc_delta")?);
             add("state", if bar.is_none_or(|b| b.awaiting) { "AWAITING_TRADES" } else { "ACTIVE" }.into_pyobject(py)?.into_any().unbind());
@@ -144,8 +144,7 @@ impl Footprint {
             for key in ["vpoc","vah","val","profile","single_prints","poc_delta","high_vol_nodes","low_vol_nodes"] { writes.push((format!("footprint_{key}_{tf}"),get(key)?)); }
             for (j, name) in names.iter().enumerate() {
                 let mut entries: Vec<(f64, f64, u64)> = self.naked[j].iter().filter(|e| !e.2).map(|e| (e.0, if close > 0.0 {(e.0-close)/close*100.0} else {0.0}, e.1)).collect();
-                let round = py.import("builtins")?.getattr("round")?;
-                if close > 0.0 { for e in &mut entries { e.1 = round.call1((e.1,4))?.extract()?; } entries.sort_by(|a,b| a.1.abs().total_cmp(&b.1.abs())); }
+                if close > 0.0 { for e in &mut entries { e.1 = super::pynum::py_round(e.1,4)?; } entries.sort_by(|a,b| a.1.abs().total_cmp(&b.1.abs())); }
                 let above = entries.iter().find(|e| e.1 > 0.0 && e.1.abs() <= 3.0); let below = entries.iter().find(|e| e.1 <= 0.0 && e.1.abs() <= 3.0);
                 writes.push((format!("naked_vpoc_count_{name}"), entries.iter().filter(|e| close <= 0.0 || e.1.abs() <= 5.0).count().into_pyobject(py)?.into_any().unbind()));
                 for (suffix, entry, field) in [("nearest_above",above,0),("nearest_below",below,0),("nearest_above_dist",above,1),("nearest_below_dist",below,1),("nearest_above_bars",above,2),("nearest_below_bars",below,2)] {
@@ -252,11 +251,9 @@ fn core(py: Python<'_>, fp: &Bound<'_, PyDict>) -> PyResult<Option<Core>> {
     }
     // list.sort is stable; prices are distinct dict keys.
     levels.sort_by(|a, b| a.price.total_cmp(&b.price));
-    // CPython's float sum is compensated; call the builtin for identical bits.
-    let sum = py.import("builtins")?.getattr("sum")?;
     let total = |f: fn(&Level) -> f64| -> PyResult<f64> {
         let values: Vec<f64> = levels.iter().map(f).collect();
-        sum.call1((PyList::new(py, values)?,))?.extract()
+        Ok(super::pynum::py_fsum_builtin(&values, 0.0))
     };
     let total_buy = total(|l| l.buy)?;
     let total_sell = total(|l| l.sell)?;

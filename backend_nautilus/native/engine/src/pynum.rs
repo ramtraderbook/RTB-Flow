@@ -66,13 +66,17 @@ fn crt_pow(x: f64, y: f64) -> f64 {
 #[cfg(not(windows))]
 fn crt_pow(x: f64, y: f64) -> f64 { x.powf(y) }
 
+// Calculator audit: VWAP daily_stats, indicators and advance_trade use
+// exponent 0.5 only under `variance > 0.0`; its bootstrap uses exponent 2.0.
+// BarStats stddev squares deviations with exponent 2.0. Thus no calculator
+// can supply a negative base with a fractional exponent. The test hooks can.
 pub(crate) fn py_pow(x: f64, y: f64) -> PyResult<f64> {
     if y == 0.0 || x == 1.0 { return Ok(1.0); }
     if x == 0.0 && y.is_finite() && y < 0.0 {
         return Err(pyo3::exceptions::PyZeroDivisionError::new_err("0.0 cannot be raised to a negative power"));
     }
     if x.is_finite() && x < 0.0 && y.is_finite() && y.fract() != 0.0 {
-        return Err(pyo3::exceptions::PyValueError::new_err("complex result is not representable as f64"));
+        return Err(pyo3::exceptions::PyTypeError::new_err("type complex doesn't define __round__ method"));
     }
     let result = crt_pow(x, y);
     if result.is_infinite() && x.is_finite() && y.is_finite() {
@@ -83,3 +87,17 @@ pub(crate) fn py_pow(x: f64, y: f64) -> PyResult<f64> {
 
 #[pyfunction]
 pub(crate) fn pynum_pow(x: f64, y: f64) -> PyResult<f64> { py_pow(x, y) }
+
+pub(crate) fn py_stddev(values: &[f64]) -> PyResult<f64> {
+    let n = values.len();
+    if n < 2 { return Ok(0.0); }
+    let mean = py_fsum_builtin(values, 0.0) / n as f64;
+    let mut squares = Vec::with_capacity(n);
+    for &value in values { squares.push(py_pow(value - mean, 2.0)?); }
+    let variance = py_fsum_builtin(&squares, 0.0) / (n - 1) as f64;
+    if variance < 0.0 { return Err(pyo3::exceptions::PyValueError::new_err("math domain error")); }
+    Ok(variance.sqrt())
+}
+
+#[pyfunction]
+pub(crate) fn pynum_stddev(values: Vec<f64>) -> PyResult<f64> { py_stddev(&values) }

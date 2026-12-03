@@ -2,9 +2,8 @@
 
 use pyo3::prelude::*;
 
-// Go through CPython: the extension may be linked against a different CRT.
-pub(crate) fn python_pow(py: Python<'_>, base: f64, exponent: f64) -> PyResult<f64> {
-    py.import("builtins")?.getattr("pow")?.call1((base, exponent))?.extract()
+pub(crate) fn python_pow(_py: Python<'_>, base: f64, exponent: f64) -> PyResult<f64> {
+    super::pynum::py_pow(base, exponent)
 }
 
 const PERIODS: [&str; 4] = ["weekly", "monthly", "semiannual", "annual"];
@@ -24,7 +23,6 @@ pub(crate) fn keys() -> Vec<String> {
 }
 
 fn daily_stats(py: Python<'_>, items: &[(f64, f64)]) -> PyResult<(Option<f64>, f64)> {
-    let round = py.import("builtins")?.getattr("round")?;
     let (mut pv, mut volume, mut mu, mut m2, mut weight) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for &(tp, qty) in items {
         if qty <= 0.0 { continue; }
@@ -33,7 +31,7 @@ fn daily_stats(py: Python<'_>, items: &[(f64, f64)]) -> PyResult<(Option<f64>, f
     }
     if volume <= 0.0 { return Ok((None, 0.0)); }
     let variance = m2 / weight;
-    Ok((Some(round.call1((pv / volume, 2))?.extract()?), if variance > 0.0 { round.call1((python_pow(py, variance, 0.5)?, 2))?.extract()? } else { 0.0 }))
+    Ok((Some(super::pynum::py_round(pv / volume, 2)?), if variance > 0.0 { super::pynum::py_round(python_pow(py, variance, 0.5)?, 2)? } else { 0.0 }))
 }
 
 #[derive(Clone, Default)]
@@ -50,7 +48,7 @@ impl Accumulator {
         self.volume += qty;
         self.pv2 += price * price * qty;
         if self.volume > 0.0 {
-            self.vwap = Some(py.import("builtins")?.getattr("round")?.call1((self.pv / self.volume, 2))?.extract()?);
+            self.vwap = Some(super::pynum::py_round(self.pv / self.volume, 2)?);
         }
         Ok(())
     }
@@ -77,6 +75,7 @@ pub(crate) struct VwapMultiperiod {
     current_price: f64,
     daily_year: Option<i32>,
     daily_half: Option<(i32, u32)>,
+    daily_recomputes: u64,
 }
 
 #[derive(Clone, Default)]
@@ -110,7 +109,10 @@ impl Accumulator {
 impl VwapMultiperiod {
     pub(crate) fn new() -> Self { Self { last_publish_ms: -250, ..Self::default() } }
 
+    pub(crate) fn daily_recomputes(&self) -> u64 { self.daily_recomputes }
+
     fn refresh_daily_stats(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.daily_recomputes += 1;
         self.semiannual_stats = daily_stats(py, &self.semiannual)?;
         self.annual_stats = daily_stats(py, &self.annual)?;
         Ok(())
@@ -128,7 +130,7 @@ impl VwapMultiperiod {
         }
         *self = Self { weekly: Accumulator::from_state(weekly), monthly: Accumulator::from_state(monthly), semiannual, annual, semiannual_stats: (None, 0.0), annual_stats: (None, 0.0), anchor_ms, week, month, daily_year, daily_half,
             reclaim: std::array::from_fn(|i| Reclaim { last: reclaim[i].0, fire: reclaim[i].1, fire_s: reclaim[i].2 }),
-            slopes: std::array::from_fn(|i| slopes[i].clone()), taps: std::array::from_fn(|i| std::array::from_fn(|j| taps[i][j])), last_publish_ms, current_price, last_ts_s };
+            slopes: std::array::from_fn(|i| slopes[i].clone()), taps: std::array::from_fn(|i| std::array::from_fn(|j| taps[i][j])), last_publish_ms, current_price, last_ts_s, daily_recomputes: 0 };
         self.refresh_daily_stats(py)
     }
     pub(crate) fn seed(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -170,10 +172,9 @@ impl VwapMultiperiod {
         // The actor only assigns the trade accumulators for positive total volume.
         if next.weekly.volume <= 0.0 { next.weekly = Accumulator::default(); }
         if next.monthly.volume <= 0.0 { next.monthly = Accumulator::default(); }
-        let round = py.import("builtins")?.getattr("round")?;
         for acc in [&mut next.weekly, &mut next.monthly] {
             if acc.volume > 0.0 {
-                acc.vwap = Some(round.call1((acc.pv / acc.volume, 2))?.extract()?);
+                acc.vwap = Some(super::pynum::py_round(acc.pv / acc.volume, 2)?);
             }
         }
         for item in daily.try_iter()? {
@@ -213,8 +214,7 @@ impl VwapMultiperiod {
     }
 
     fn indicators(&self, py: Python<'_>, ms: i64, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
-        let round = py.import("builtins")?.getattr("round")?;
-        let rounded = |x: f64, n: u8| -> PyResult<f64> { round.call1((x, n))?.extract() };
+        let rounded = |x: f64, n: u8| -> PyResult<f64> { super::pynum::py_round(x, n.into()) };
         let (sv, ss) = self.semiannual_stats;
         let (av, asd) = self.annual_stats;
         let values = [self.weekly.vwap, self.monthly.vwap, sv, av];
@@ -314,11 +314,10 @@ impl VwapMultiperiod {
         self.weekly.advance(py, price, qty)?;
         self.monthly.advance(py, price, qty)?;
         let now = timestamp_ms as f64 / 1000.0;
-        let round = py.import("builtins")?.getattr("round")?;
         for (index, acc) in [&self.weekly, &self.monthly].into_iter().enumerate() {
             if let Some(vwap) = acc.vwap {
                 let var = if acc.volume > 0.0 { acc.m2 / acc.volume } else { 0.0 };
-                let sd: f64 = if var > 0.0 { round.call1((python_pow(py, var, 0.5)?, 2))?.extract()? } else { 0.0 };
+                let sd: f64 = if var > 0.0 { super::pynum::py_round(python_pow(py, var, 0.5)?, 2)? } else { 0.0 };
                 let diff = price - vwap;
                 let distances = [diff.abs(), (diff-sd).abs(), (diff+sd).abs(), (diff-2.0*sd).abs(), (diff+2.0*sd).abs()];
                 for (i, distance) in distances.into_iter().enumerate() {

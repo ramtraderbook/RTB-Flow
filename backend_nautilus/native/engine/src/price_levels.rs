@@ -59,8 +59,8 @@ fn push_float(py: Python<'_>, out: &mut Writes, id: usize, value: Option<f64>) -
 fn push_bool(py: Python<'_>, out: &mut Writes, id: usize, value: bool) -> PyResult<()> {
     out.push((id, value.into_pyobject(py)?.to_owned().into_any().unbind())); Ok(())
 }
-fn exact_round(py: Python<'_>, value: f64, digits: u8) -> PyResult<f64> {
-    py.import("builtins")?.getattr("round")?.call1((value, digits))?.extract()
+fn exact_round(_py: Python<'_>, value: f64, digits: u8) -> PyResult<f64> {
+    super::pynum::py_round(value, digits.into())
 }
 impl PriceLevels {
     pub fn seed(&mut self, py: Python<'_>, klines: &Bound<'_, PyAny>) -> PyResult<()> {

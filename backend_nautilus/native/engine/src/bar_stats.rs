@@ -136,9 +136,7 @@ impl Period {
     }
 
     fn recompute(&self, py: Python<'_>, lookback: usize, minimum: usize) -> PyResult<Window> {
-        // At period rollover, use the reference's exact CPython sum and pow
-        // order. This rare path is not a candidate for acceleration yet.
-        let sum = py.import("builtins")?.getattr("sum")?;
+        // Preserve the reference's CPython summation order.
         let mut vols = Vec::new();
         let mut deltas = Vec::new();
         let mut oi = Vec::new();
@@ -152,13 +150,12 @@ impl Period {
         }
         let mean = |items: &[f64]| -> PyResult<f64> {
             if items.is_empty() { return Ok(0.0); }
-            Ok(sum.call1((PyList::new(py, items)?,))?.extract::<f64>()? / items.len() as f64)
+            Ok(super::pynum::py_fsum_builtin(items, 0.0) / items.len() as f64)
         };
         let has_min = vols.len() >= minimum;
         let (std_vol, std_delta) = if has_min {
-            let stddev = py.import("backend_nautilus.indicators.general.bar_stats")?.getattr("_stddev")?;
-            (Some(stddev.call1((PyList::new(py, &vols)?,))?.extract()?),
-             Some(stddev.call1((PyList::new(py, &deltas)?,))?.extract()?))
+            (Some(super::pynum::py_stddev(&vols)?),
+             Some(super::pynum::py_stddev(&deltas)?))
         } else { (None, None) };
         let avg_vol = mean(&vols)?;
         let avg_delta = mean(&deltas)?;
