@@ -32,6 +32,37 @@ def test_nonfinite_trade_fails_before_writes(tmp_path, price, size):
     assert left.writes == right.writes == []
 
 
+@pytest.mark.parametrize('price,size', [(float('nan'), 1.0), (100.0, float('nan'))])
+def test_invalid_boundary_trade_updates_oi_before_rejection(tmp_path, price, size):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    registries = [RecordingRegistry(), RecordingRegistry()]
+    actors = [BarStatsActor(registries[0], data_dir=tmp_path),
+              NativeEngineActor(registries[1], data_dir=tmp_path, slot='bar_stats')]
+    calls = [[], []]
+    values = {300_000: 100.0, 600_000: 110.0, 900_000: None}
+    for actor, seen in zip(actors, calls):
+        def lookup(ms, seen=seen):
+            seen.append(ms)
+            return values[ms]
+        actor._oi_lookup.get = lookup
+
+    def tick(ms, px, qty):
+        return SimpleNamespace(ts_event=ms * 1_000_000, price=px, size=qty,
+                               aggressor_side=AggressorSide.BUYER)
+
+    for actor, registry in zip(actors, registries):
+        actor.on_trade_tick(tick(300_000, 100.0, 1.0))
+        registry.writes.clear()
+        with pytest.raises(ValueError):
+            actor.on_trade_tick(tick(600_000, price, size))
+        assert registry.writes == []
+        actor.on_trade_tick(tick(900_000, 101.0, 1.0))
+        assert dict(registry.writes)['bar_stats_5m_last']['oi_change'] == 10.0
+    assert calls == [[300_000, 600_000, 900_000]] * 2
+    assert_writes_equal(registries[1].writes, registries[0].writes)
+
+
 def test_reference_actor_zero_timestamp_and_boundary_oi_order(tmp_path):
     registry = RecordingRegistry()
     actor = BarStatsActor(registry, data_dir=tmp_path)

@@ -234,9 +234,6 @@ impl BarStatsCalculator {
     }
 
     pub(crate) fn actor_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, px: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
-        if !px.is_finite() || !qty.is_finite() {
-            return Err(pyo3::exceptions::PyValueError::new_err("numeric input must be finite"));
-        }
         let ts = ts_ns.div_euclid(1_000_000);
         let starts = TF.map(|meta| ts.div_euclid(meta.1 * 1000) * meta.1 * 1000);
         if let Some(start) = starts.iter().zip(self.last_periods).find_map(|(&start, last)| (start > last).then_some(start)) {
@@ -244,6 +241,9 @@ impl BarStatsCalculator {
             if !oi.is_none() { self.update_oi(&oi)?; }
         }
         for (last, start) in self.last_periods.iter_mut().zip(starts) { if start > *last { *last = start; } }
+        if !px.is_finite() || !qty.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err("numeric input must be finite"));
+        }
         let out = PyList::empty(py);
         for (period, meta) in self.periods.iter_mut().zip(TF) {
             period.add(py, meta, (ts, px, qty, maker), self.last_oi)?;
