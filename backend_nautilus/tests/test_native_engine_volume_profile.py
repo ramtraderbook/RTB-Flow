@@ -2,9 +2,31 @@
 from datetime import datetime, timezone
 import pickle
 import sys
+import pytest
 
 from backend_nautilus.indicators.general import volume_profile as vp
 from backend_nautilus.native.engine_native import IndicatorEngine
+
+
+@pytest.mark.parametrize('stamp', [1785715200000, 0])
+def test_seeded_naked_vpoc_age_and_missing_time(stamp):
+    from backend_nautilus.indicators.errors import MissingSimTimeError
+    oracle = vp.VolumeProfileCalculator()
+    oracle._naked.add(90000.0, '1D', '2026-07-01T00:00:00Z', 1.0)
+    engine = IndicatorEngine()
+    engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts, oracle._naked.get_all_by_category())
+    oracle.update_trade({'timestamp': stamp, 'price': 100000.0, 'quantity': 1.0, 'is_buyer_maker': False})
+    if stamp == 0:
+        with pytest.raises(MissingSimTimeError):
+            oracle.get_indicators()
+        with pytest.raises(MissingSimTimeError):
+            engine.volume_profile_on_trade(0, 100000.0, 1.0, False)
+    else:
+        expected = list(oracle.get_indicators().items())
+        actual = engine.volume_profile_on_trade(stamp * 1_000_000, 100000.0, 1.0, False)
+        assert actual == expected
+        assert dict(actual)['naked_vpoc_nearest']['age_days'] == 33
+        assert dict(actual)['naked_vpocs_daily'][0]['age_days'] == 33
 
 
 def test_engine_trade_does_not_import_legacy_vp_extension(monkeypatch):

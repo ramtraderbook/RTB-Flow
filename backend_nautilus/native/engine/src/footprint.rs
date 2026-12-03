@@ -65,10 +65,10 @@ impl Footprint {
     }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let ts = ts_ns.div_euclid(1_000_000);
+        if self.active.first().is_none_or(|bar| bar.is_none()) { self.seed(ts); }
         if ts > 0 && price > 0.0 && qty > 0.0 || ts > 0 && price.is_nan() && qty > 0.0 {
             if price.is_nan() { return Err(pyo3::exceptions::PyValueError::new_err("cannot convert float NaN to integer")); }
             let level = (price / 10.0).floor() as i64 * 10;
-            if self.active.is_empty() { self.seed(ts); }
             let needed = self.active.iter().filter(|b| b.as_ref().is_some_and(|b| ts > b.end_ms)).count();
             while self.pending_count + needed > 50_000 {
                 let sequence = self.pending.iter().filter_map(|q| q.front().map(|t| t.sequence)).min().unwrap();
@@ -130,7 +130,12 @@ impl Footprint {
         let names = ["5m", "15m", "1h", "4h", "1D"]; let durations = [300_000,900_000,3_600_000,14_400_000,86_400_000];
         let Some(i) = names.iter().position(|&n| n == tf) else { return Ok(Vec::new()); };
         let ts = ts_ns.div_euclid(1_000_000); let duration = durations[i]; let start = ((ts as f64 / duration as f64).ceil() as i64 - 1) * duration;
-        if self.active.is_empty() { return Ok(Vec::new()); }
+        if self.active.is_empty() {
+            self.last_publish_ms = -1000;
+            self.active = vec![None; 5];
+            self.pending = (0..5).map(|_| std::collections::VecDeque::new()).collect();
+            self.naked = vec![Vec::new(); 5];
+        }
         if self.active[i].as_ref().is_some_and(|b| start < b.start_ms) { return Ok(Vec::new()); }
         let cold = self.active[i].as_ref().is_some_and(|b| start > b.start_ms && !self.seen[i] && b.awaiting && b.levels.is_empty()) && self.pending[i].iter().any(|t| start <= t.timestamp_ms && t.timestamp_ms < start+duration);
         if cold { self.active[i] = Some(ActiveBar {start_ms:start,end_ms:start+duration,levels:Default::default(),awaiting:true,last_trade_ms:0}); self.ingest(i, true, py, &mut Vec::new(), false)?; }

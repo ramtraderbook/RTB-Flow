@@ -22,6 +22,27 @@ fn round(_py: Python<'_>, x: f64, n: i32) -> PyResult<f64> { super::pynum::py_ro
 fn entry<'py>(py: Python<'py>, v: &Naked) -> PyResult<Bound<'py, PyDict>> {
     let d=PyDict::new(py); d.set_item("price",v.0)?; d.set_item("timeframe",&v.1)?; d.set_item("date_formed",&v.2)?; d.set_item("volume",v.3)?; Ok(d)
 }
+fn age_days(py: Python<'_>, ms: i64, date: &str, nearest: bool) -> PyResult<i64> {
+    if ms <= 0 {
+        let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
+        return Err(PyErr::from_value(error.call1(("VolumeProfileCalculator requiere sim-time > 0",))?));
+    }
+    let calculate = || -> PyResult<i64> {
+        let datetime = py.import("datetime")?;
+        let dt = datetime.getattr("datetime")?;
+        let formed = if nearest {
+            dt.call_method1("fromisoformat", (date.replace('Z', "+00:00"),))?
+        } else {
+            py.import("backend_nautilus.indicators.general.volume_profile")?.getattr("_parse_date_formed")?.call1((date,))?
+        };
+        let now = dt.call_method1("fromtimestamp", (ms as f64 / 1000.0, datetime.getattr("timezone")?.getattr("utc")?))?;
+        now.call_method1("__sub__", (formed,))?.getattr("days")?.extract()
+    };
+    match calculate() {
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyValueError>(py) || e.is_instance_of::<pyo3::exceptions::PyTypeError>(py) => Ok(0),
+        result => result,
+    }
+}
 fn compute<'py>(py: Python<'py>, profile: &[Level], include_profile: bool) -> PyResult<Option<Bound<'py, PyDict>>> {
     if profile.is_empty() { return Ok(None); }
     let sum=total(profile); if sum == 0.0 { return Ok(None); }
@@ -118,13 +139,13 @@ impl VolumeProfile {
         }
         for (name, indices) in [("daily",vec![1,0]),("weekly",vec![2]),("monthly",vec![3])] {
             let mut values: Vec<&Naked>=indices.iter().flat_map(|&i| self.naked[i].iter()).collect(); if name=="daily" { values.sort_by(|a,b| a.2.cmp(&b.2)); }
-            let rows=PyList::empty(py); for v in values { let row=entry(py,v)?; row.set_item("age_days",0)?; rows.append(row)?; } add(format!("naked_vpocs_{name}"),rows.into_any());
+            let rows=PyList::empty(py); for v in values { let row=entry(py,v)?; row.set_item("age_days",age_days(py,ms,&v.2,false)?)?; rows.append(row)?; } add(format!("naked_vpocs_{name}"),rows.into_any());
         }
         let mut flags=[false;3];
         for (i,group) in self.naked.iter().enumerate() { for v in group { let key=format!("naked_{}",v.1); let cooldown=match v.1.as_str() {"4h"|"1D"=>180.0,"1W"|"1M"=>300.0,_=>600.0}; let last=*self.taps.get(&key).unwrap_or(&0.0); if (price-v.0).abs()<=5.0 && now-last>=cooldown {self.taps.insert(key,now); flags[if i<2 {0} else {i-1}]=true;} } }
         for (i,name) in ["daily","weekly","monthly"].iter().enumerate() { add(format!("naked_vpoc_{name}_tap"),flags[i].into_pyobject(py)?.to_owned().into_any()); }
         let mut nearest: Option<&Naked>=None; for group in &self.naked { for v in group { if nearest.is_none_or(|old| (price-v.0).abs()<(price-old.0).abs()) { nearest=Some(v); } } }
-        let nearest_obj=if let Some(v)=nearest { let row=PyDict::new(py); row.set_item("price",v.0)?; row.set_item("timeframe",&v.1)?; row.set_item("date_formed",&v.2)?; row.set_item("distance_usd",round(py,(price-v.0).abs(),2)?)?; row.set_item("age_days",0)?; row.into_any() } else {py.None().into_bound(py)};
+        let nearest_obj=if let Some(v)=nearest { let row=PyDict::new(py); row.set_item("price",v.0)?; row.set_item("timeframe",&v.1)?; row.set_item("date_formed",&v.2)?; row.set_item("distance_usd",round(py,(price-v.0).abs(),2)?)?; row.set_item("age_days",age_days(py,ms,&v.2,true)?)?; row.into_any() } else {py.None().into_bound(py)};
         add("naked_vpoc_nearest".to_string(),nearest_obj);
         for (key,value) in writes { result.append((key,value))?; } Ok(result.into_any())
     }

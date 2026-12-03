@@ -11,6 +11,49 @@ from backend_nautilus.tests.test_footprint_live_boundary import Actor, START, ba
 P = 300_000
 
 
+@pytest.mark.parametrize('stamp,size', [(0, 1.0), (START + 1, 0.0)])
+def test_unseeded_first_trade_opens_periods_before_validation(stamp, size, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    reference = Actor(FootprintCalculator)
+    reference._calc = FootprintCalculator()
+    reference._replay_start_ms = 0
+    reference._registry = RecordingRegistry()
+    registry = RecordingRegistry()
+    native = NativeEngineActor(registry, data_dir=tmp_path, slot='footprint')
+    value = tick(stamp)
+    value.size = size
+    reference.on_trade_tick(value)
+    native.on_trade_tick(value)
+    assert registry.writes == reference._registry.writes
+    assert len(registry.writes) == 86
+    if stamp:
+        assert dict(registry.writes)['footprint_live_end_ts_1h'] == START + 3_600_000
+
+
+def test_unseeded_empty_bars_open_and_publish(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    class CaptureNative(NativeEngineActor):
+        def publish_data(self, data_type, data):
+            self.published.append(data)
+    reference = Actor(FootprintCalculator)
+    reference._calc = FootprintCalculator()
+    reference._replay_start_ms = 0
+    reference._registry = RecordingRegistry()
+    snapshots = []
+    reference.publish_data = lambda data_type, data: snapshots.append(data)
+    registry = RecordingRegistry()
+    native = CaptureNative(registry, data_dir=tmp_path, slot='footprint')
+    native.published = []
+    for offset in (P, 2 * P):
+        value = bar(START + offset)
+        reference.on_bar(value)
+        native.on_bar(value)
+        assert registry.writes == reference._registry.writes
+        assert len(native.published) == len(snapshots)
+    assert len(registry.writes) == 43
+    assert len(snapshots) == 1
+
+
 @pytest.mark.parametrize('vpoc,close,key,expected', [
     (100010.0, 95247.6, 'naked_vpoc_count_5m', 0),
     (100030.0, 97116.5, 'naked_vpoc_nearest_above_5m', None),
