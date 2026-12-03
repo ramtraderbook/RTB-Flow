@@ -309,8 +309,29 @@ fn nodes<'py>(py: Python<'py>, c: &Core) -> PyResult<(Bound<'py, PyList>, Bound<
 }
 
 #[pyfunction]
-fn build_profile<'py>(py: Python<'py>, fp: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let Some(c) = core(py, fp)? else { return Ok(None) };
+pub(crate) fn build_profile<'py>(py: Python<'py>, fp: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let Some(c) = core(py, fp)? else {
+        let mut rows = Vec::new();
+        for (price, data) in fp.iter() {
+            let data = data.cast::<PyDict>()?;
+            rows.push((price.extract::<f64>()?, get(data, "buy_vol")?.extract::<f64>()?, get(data, "sell_vol")?.extract::<f64>()?, get(data, "trade_count")?.unbind()));
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let profile = PyList::empty(py);
+        for (price, buy, sell, count) in &rows {
+            let row = PyDict::new(py);
+            row.set_item("price", *price)?; row.set_item("buy_vol", *buy)?; row.set_item("sell_vol", *sell)?; row.set_item("total_vol", buy + sell)?; row.set_item("trade_count", count.bind(py))?;
+            profile.append(row)?;
+        }
+        let out = PyDict::new(py);
+        for key in ["timestamp", "vpoc", "vah", "val", "poc_delta"] { out.set_item(key, 0.0)?; }
+        out.set_item("profile", profile)?;
+        for key in ["single_prints", "high_vol_nodes", "low_vol_nodes"] { out.set_item(key, PyList::empty(py))?; }
+        out.set_item("total_buy", super::pynum::py_fsum_builtin(&rows.iter().map(|r| r.1).collect::<Vec<_>>(), 0.0))?;
+        out.set_item("total_sell", super::pynum::py_fsum_builtin(&rows.iter().map(|r| r.2).collect::<Vec<_>>(), 0.0))?;
+        out.set_item("total_vol", super::pynum::py_fsum_builtin(&rows.iter().map(|r| r.1 + r.2).collect::<Vec<_>>(), 0.0))?;
+        return Ok(Some(out));
+    };
     let (singles, high, low) = nodes(py, &c)?;
     let vpoc = &c.levels[c.vpoc];
     let profile = PyList::empty(py);

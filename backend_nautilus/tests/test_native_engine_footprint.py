@@ -84,6 +84,12 @@ def test_live_rounding_matches_cpython():
     assert native.footprint_on_trade(value.ts_event, float(value.price), float(value.size), False) == reference._registry.writes
 
 
+def test_zero_volume_profile_fallback_matches_calculator():
+    fp = {95000.0: {'buy_vol': 0.0, 'sell_vol': 0.0, 'trade_count': 0},
+          95010.0: {'buy_vol': 0.0, 'sell_vol': 0.0, 'trade_count': 0}}
+    assert IndicatorEngine().footprint_build_profile(fp) == FootprintCalculator()._build_profile(fp)
+
+
 def test_nonfinite_quantity_profile_matches_actor():
     import math
     reference = Actor(FootprintCalculator)
