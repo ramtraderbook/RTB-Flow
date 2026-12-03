@@ -14,7 +14,7 @@ from nautilus_trader.model.objects import Price, Quantity
 from backend_nautilus.backtest.l2_replay import L2Delta
 
 
-_PINNED_VERSION = "1.227.0"
+_PINNED_VERSION = "1.231.0"
 _REQUIRED_VENUE_PARAMETERS = {"book_type", "liquidity_consumption", "queue_position"}
 _ACTION = {
     "ADD": BookAction.ADD, "UPDATE": BookAction.UPDATE,

@@ -1,6 +1,8 @@
-nautilus_trader==1.227.0
+nautilus_trader==1.231.0
 pytest>=8.0
-pyarrow>=15.0
+pyarrow==25.0.0
+tzdata==2026.3
+click==8.4.1
 pandas>=2.0
 
 # Needed for backend_nautilus/api/*_routes.py route tests (backend_nautilus/tests/test_*_api.py)
