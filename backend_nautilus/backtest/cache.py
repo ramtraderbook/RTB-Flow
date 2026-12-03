@@ -476,6 +476,28 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
     # cache.py churnily would defeat the purpose of the specific-file list).
     hasher.update(str(CACHE_SCHEMA_VERSION).encode("utf-8"))
 
+    # Native selection is a separate cache identity until exact parity is proven.
+    # Hash the host, loader, locking helper and the exact verified artifact.
+    if os.environ.get("RTB_NATIVE_ENGINE") == "ohlcv":
+        from backend_nautilus.indicators.native_engine_actor import NATIVE_ENGINE_SHA256
+        from backend_nautilus.native.engine_native import load_native
+        load_native(NATIVE_ENGINE_SHA256)
+        hasher.update(b"RTB_NATIVE_ENGINE=ohlcv\0")
+        for relative in (
+            "backend_nautilus/indicators/native_engine_actor.py",
+            "backend_nautilus/native/engine_native.py",
+            "backend_nautilus/native/footprint_native.py",
+            f"backend_nautilus/native/artifacts/{NATIVE_ENGINE_SHA256[:16]}/rtb_indicator_engine.pyd",
+        ):
+            path = project_root / relative
+            content = path.read_bytes()
+            if relative.endswith(".pyd"):
+                if hashlib.sha256(content).hexdigest() != NATIVE_ENGINE_SHA256:
+                    raise CacheContractError("native indicator engine artifact digest mismatch")
+            else:
+                content = content.replace(b"\r\n", b"\n")
+            hasher.update(content)
+
     return hasher.hexdigest()[:16]
 
 

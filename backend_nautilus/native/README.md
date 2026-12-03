@@ -47,6 +47,27 @@ The tested Python-reference input domain is narrower at the native boundary:
 non-native numeric types and nonfinite values are rejected, and integer
 inputs outside the exactly representable VP range are rejected.
 
+## Indicator engine skeleton (`engine/`)
+
+`rtb_indicator_engine` currently contains only the OHLCV calculator and ordered
+registry-write output. `RTB_NATIVE_ENGINE=ohlcv` selects its host in the canonical
+OHLCV actor slot; unset selects the Python actor. The loader pins the artifact
+SHA-256 and holds the same deny-write lock as the other extensions. When enabled,
+the Cribado code hash incorporates the host, loader, locking helper and verified
+artifact bytes, separately from the OFF identity. `__getstate__` returns bytes
+and pickle reconstruction uses the loader.
+
+Build offline with an existing system-temp target directory:
+
+```bash
+PATH="/c/Users/Administrator/.cargo/bin:$PATH" \
+PYO3_PYTHON='C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe' \
+CARGO_TARGET_DIR='<TEMP_TARGET>' cargo build --release --offline --locked --manifest-path backend_nautilus/native/engine/Cargo.toml
+```
+
+Copy `rtb_indicator_engine.dll` to `artifacts/<first 16 SHA-256 hex>/rtb_indicator_engine.pyd`
+and update the loader pin. This is not authorization to rebuild Cribado.
+
 ## BarStats extension (`barstats/`)
 
 `BarStatsActor` binds `rtb_barstats.pyd`, a port of
