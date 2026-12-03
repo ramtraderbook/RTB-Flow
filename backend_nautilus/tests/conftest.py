@@ -32,7 +32,7 @@ def _nautilus_logging_guard():
     El logger Rust de nautilus_trader aborta con "Fatal Python error: Aborted"
     (`logging_init`) cuando se re-inicializa a lo largo de los múltiples
     ``BacktestEngine`` creados dentro de un mismo proceso pytest — el modo en
-    que corre el gate de fidelidad en CI (Python 3.14 + nautilus 1.227.0, un
+    que corre el gate de fidelidad en CI (Python 3.14 + nautilus 1.231.0, un
     solo proceso). Sostener un único ``LogGuard`` durante toda la sesión deja
     el logger global inicializado, de modo que la inicialización de logging por
     engine reusa el guard existente en lugar de re-inicializar y abortar.

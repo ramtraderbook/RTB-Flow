@@ -5,7 +5,6 @@ import logging
 import sys
 from types import SimpleNamespace as NS
 
-import msgspec
 import pytest
 from nautilus_trader.accounting.accounts.margin import MarginAccount
 from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
@@ -56,7 +55,8 @@ def exchange(monkeypatch):
         return json.dumps(dict(timezone='UTC', serverTime=0, rateLimits=[], exchangeFilters=[],
                                symbols=[symbol('ETHUSDT', 'TRADING_HALT'),
                                         symbol('BTCUSDT', state.status),
-                                        symbol('SOLUSDT', 'SETTLING')])).encode()
+                                        symbol('SOLUSDT', 'SETTLING'),
+                                        symbol('XRPUSDT', 'UNLISTED_STATUS')])).encode()
 
     state.body = body
 
@@ -81,9 +81,11 @@ def test_futures_provider_and_shim_scope(exchange, monkeypatch):
     clock = LiveClock()
     client = binance_client.BinanceHttpClient(clock, None, None, 'https://demo-fapi.binance.com')
     provider = BinanceFuturesInstrumentProvider(client, clock)
-    with pytest.raises(msgspec.ValidationError, match=r"TRADING_HALT.*symbols\[0\]\.status"):
-        endpoint = provider._http_market._endpoint_futures_exchange_info
-        endpoint._get_resp_decoder.decode(exchange.body())
+    # 1.231 natively recognizes TRADING_HALT. The independent precheck below
+    # still rejects every non-TRADING BTC status before a node is constructed.
+    endpoint = provider._http_market._endpoint_futures_exchange_info
+    known_body = exchange.body().replace(b'UNLISTED_STATUS', b'CLOSE')
+    assert endpoint._get_resp_decoder.decode(known_body).symbols[0].status.value == 'TRADING_HALT'
     live._install_exchange_info_status_shim()
     patched = cls.get
     live._install_exchange_info_status_shim()
@@ -91,7 +93,7 @@ def test_futures_provider_and_shim_scope(exchange, monkeypatch):
     asyncio.run(provider.load_ids_async([ID]))
     assert provider.find(ID).raw_symbol.value == 'BTCUSDT'
     info = asyncio.run(provider._http_market.query_futures_exchange_info())
-    assert [s.status.value for s in info.symbols] == ['CLOSE', 'TRADING', 'SETTLING']
+    assert [s.status.value for s in info.symbols] == ['TRADING_HALT', 'TRADING', 'SETTLING', 'CLOSE']
     assert others == (BinanceSpotExchangeInfoHttp.get, BinanceFuturesAlgoOrderHttp.post)
 
 

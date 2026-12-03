@@ -88,7 +88,7 @@ Checkpoints MUST seed segments; UPDATE/DELETE MUST be deterministic. Gaps MUST C
 
 ### Requirement: Native Matching and Segment Isolation
 
-Eligible segments MUST use NautilusTrader 1.227.0 `L2_MBP`/`OrderBookDelta(s)`, consumption, conservative queueing, and fresh orders/brackets/latency/positions/fees/ledger. Boundaries MUST censor without synthetic closes; only contained trades affect PnL.
+Eligible segments MUST use NautilusTrader 1.231.0 `L2_MBP`/`OrderBookDelta(s)`, consumption, conservative queueing, and fresh orders/brackets/latency/positions/fees/ledger. Boundaries MUST censor without synthetic closes; only contained trades affect PnL.
 
 #### Scenario: Partial fill and boundary censorship
 - GIVEN consumption and boundary-crossing exposure

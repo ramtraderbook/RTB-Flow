@@ -476,6 +476,16 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
     # cache.py churnily would defeat the purpose of the specific-file list).
     hasher.update(str(CACHE_SCHEMA_VERSION).encode("utf-8"))
 
+    # The engine affects actor output even when our own sources are unchanged.
+    # Missing or malformed version must fail closed, never collide with old caches.
+    import nautilus_trader
+
+    version = nautilus_trader.__version__
+    if not isinstance(version, str) or not version.strip():
+        raise RuntimeError("Cannot determine NautilusTrader version for cache identity")
+    hasher.update(b"\x00nautilus_trader_version\x00")
+    hasher.update(version.encode("utf-8"))
+
     return hasher.hexdigest()[:16]
 
 

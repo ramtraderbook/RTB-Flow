@@ -1,4 +1,4 @@
-"""Synthetic L2 input driving the real Nautilus 1.227.0 matching engine.
+"""Synthetic L2 input driving the real Nautilus 1.231.0 matching engine.
 
 These fixtures prove native-engine behavior only; they are not Binance FIFO truth.
 """
@@ -94,14 +94,14 @@ def test_native_guard_and_delta_semantics_are_pinned() -> None:
 
 
 def test_native_guard_fails_closed_for_wrong_version() -> None:
-    with pytest.raises(RuntimeError, match="requires NautilusTrader 1.227.0"):
+    with pytest.raises(RuntimeError, match="requires NautilusTrader 1.231.0"):
         _require_native_l2_support("1.226.0", _REQUIRED_VENUE_PARAMETERS)
 
 
 @pytest.mark.parametrize("missing", sorted(_REQUIRED_VENUE_PARAMETERS))
 def test_native_guard_fails_closed_for_each_missing_venue_parameter(missing: str) -> None:
     with pytest.raises(RuntimeError, match=missing):
-        _require_native_l2_support("1.227.0", _REQUIRED_VENUE_PARAMETERS - {missing})
+        _require_native_l2_support("1.231.0", _REQUIRED_VENUE_PARAMETERS - {missing})
 
 
 def test_real_engine_consumes_multilevel_liquidity_and_leaves_partial_market_order() -> None:
