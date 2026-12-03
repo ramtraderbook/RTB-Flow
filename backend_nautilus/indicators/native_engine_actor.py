@@ -184,12 +184,16 @@ class NativeEngineActor(OHLCVActor):
             if tf is None:
                 return
             writes = self._engine.footprint_on_bar(tf, bar.ts_event, float(bar.close))
-            for key, value in writes:
+            closed = bool(writes and writes[0][0] == f"footprint_vpoc_{tf}")
+            boundary = 8 + 5 * 7 if closed else len(writes)
+            for key, value in writes[:boundary]:
                 self._registry.set(key, value)
-            if writes and writes[0][0] == f"footprint_vpoc_{tf}":
+            if closed:
                 indicators = dict(writes[:8])
                 snapshot = FootprintSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=indicators, tf=tf)
                 self.publish_data(DataType(FootprintSnapshot, metadata={"tf": tf}), snapshot)
+            for key, value in writes[boundary:]:
+                self._registry.set(key, value)
             return
         if self._native_slot in ("volume_profile", "bar_stats"):
             return

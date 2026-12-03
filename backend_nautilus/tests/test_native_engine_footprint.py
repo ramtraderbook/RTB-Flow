@@ -266,3 +266,32 @@ def test_nan_price_raises_like_actor():
         reference.on_trade_tick(value)
     with pytest.raises(ValueError):
         native.footprint_on_trade(value.ts_event, float('nan'), 1.0, False)
+
+
+def test_snapshot_observes_registry_before_recovered_writes(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class CaptureNative(NativeEngineActor):
+        def publish_data(self, data_type, data):
+            self.snapshot_writes = list(self._registry.writes)
+
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    observed = []
+    reference.publish_data = lambda data_type, data: observed.append(list(reference._registry.writes))
+    registry = RecordingRegistry()
+    native = CaptureNative(registry=registry, data_dir=tmp_path, replay_start_ms=START, slot="footprint")
+    native._engine.footprint_seed(START)
+    for value in (tick(START + 1), tick(START + P + 1001)):
+        reference.on_trade_tick(value)
+        native.on_trade_tick(value)
+    reference._registry.writes.clear()
+    registry.writes.clear()
+    value = bar(START + P, "5m")
+    reference.on_bar(value)
+    native.on_bar(value)
+    assert len(observed) == 1
+    assert len(observed[0]) == 43
+    assert len(registry.writes) == 50
+    assert native.snapshot_writes == observed[0]
+    assert registry.writes == reference._registry.writes
