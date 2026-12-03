@@ -118,8 +118,12 @@ class Recorder:
 
     def instrument_actors(self, actors):
         recorder = self
+        instrumented = set()
         for actor in actors:
             cls = type(actor)
+            if cls in instrumented:
+                continue
+            instrumented.add(cls)
             for name in dir(cls):
                 if not (name.startswith("on_") or name.startswith("_on_")) or name not in cls.__dict__:
                     continue

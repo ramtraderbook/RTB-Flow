@@ -478,11 +478,13 @@ def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> st
 
     # Native selection is a separate cache identity until exact parity is proven.
     # Hash the host, loader, locking helper and the exact verified artifact.
-    if os.environ.get("RTB_NATIVE_ENGINE") == "ohlcv":
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    native_selection = native_engine_selection()
+    if native_selection:
         from backend_nautilus.indicators.native_engine_actor import NATIVE_ENGINE_SHA256
         from backend_nautilus.native.engine_native import load_native
         load_native(NATIVE_ENGINE_SHA256)
-        hasher.update(b"RTB_NATIVE_ENGINE=ohlcv\0")
+        hasher.update(("RTB_NATIVE_ENGINE=" + ",".join(sorted(native_selection)) + "\0").encode("utf-8"))
         for relative in (
             "backend_nautilus/indicators/native_engine_actor.py",
             "backend_nautilus/native/engine_native.py",

@@ -3,6 +3,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyTuple};
 use std::collections::VecDeque;
+mod price_levels;
 
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
@@ -40,15 +41,15 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>> }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels }
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new() -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5] } }
+    fn new() -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default() } }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
-        keys.push("ohlcv_close".into()); keys
+        keys.push("ohlcv_close".into()); keys.extend(price_levels::keys()); keys
     }
     fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, is_buyer_maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let _ = is_buyer_maker;
@@ -79,6 +80,9 @@ impl IndicatorEngine {
         if l > 0.0 { w.push((i*6+2, l)); } if o > 0.0 { w.push((i*6, o)); }
         if c > 0.0 { w.push((i*6+3, c)); } if v >= 0.0 { w.push((i*6+4, v)); } Ok(w)
     }
+    fn seed_price_levels(&mut self, py: Python<'_>, klines: &Bound<'_, PyAny>) -> PyResult<()> { self.price_levels.seed(py, klines) }
+    fn price_levels_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.price_levels.tick(py, ts_ns, price) }
+    fn price_levels_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i64, close: f64, high: f64, low: f64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.price_levels.bar(py, tf, ts_ns, close, high, low) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
@@ -91,13 +95,13 @@ impl IndicatorEngine {
     fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bars: Vec<Option<BarState>> = self.bars.iter().map(|b| b.as_ref().map(Bar::state)).collect();
         let hist: Vec<Vec<BarState>> = self.history.iter().map(|h| h.iter().map(Bar::state).collect()).collect();
-        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist),))?.cast_into::<PyBytes>()?)
+        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist, self.price_levels.state()),))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let (bars, hist): (Vec<Option<BarState>>, Vec<Vec<BarState>>) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
+        let (bars, hist, levels): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
         self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); Ok(())
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;

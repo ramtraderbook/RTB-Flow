@@ -1,35 +1,68 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from nautilus_trader.model.data import DataType
+from nautilus_trader.model.identifiers import ComponentId
+from nautilus_trader.config import ActorConfig
 
 from backend_nautilus.indicators.base_accumulator_actor import INSTRUMENT_ID_STR, _bar_type_to_tf
 from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor, OHLCVSnapshot
+from backend_nautilus.indicators.general.price_levels_actor import (
+    PriceLevelsActor, PriceLevelsSnapshot, _bar_type_to_tf as _price_tf,
+)
+from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "d9ceaef68eeb22e33bc9d4904acf98ee320246715c09ab6ea536800524c8cce0"
+NATIVE_ENGINE_SHA256 = "a62130c1df8db998502ec676451e03b13d8e2629c88171000647be257b956666"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor"}
+        if slot not in slots:
+            raise ValueError(f"unknown native engine slot: {slot}")
+        self._native_slot = slot
+        super().__init__(*args, actor_config=ActorConfig(component_id=ComponentId(f"NativeEngine-{slots[slot]}")), **kwargs)
         del self._ohlcv_calc
-        self._engine = load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
+        self._engine = engine if engine is not None else load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         self._keys = self._engine.key_table()
+        self._replay_start_ms = replay_start_ms
+        self._last_publish_ts_ms = -250
 
     def on_start(self):
-        super().on_start()
+        if self._native_slot == "price_levels":
+            PriceLevelsActor.on_start(self)
+        else:
+            super().on_start()
+
+    def _seed_from_klines(self):
+        if self._replay_start_ms > 0:
+            klines = aggregate_klines_1d(self._data_dir, self._replay_start_ms, max_days=800)
+            if klines:
+                self._engine.seed_price_levels(klines)
 
     def _apply(self, writes):
         for key_id, value in writes:
             self._registry.set(self._keys[key_id], value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "price_levels":
+            self._apply(self._engine.price_levels_on_trade(tick.ts_event, float(tick.price)))
+            return
         self._apply(self._engine.on_trade(tick.ts_event, float(tick.price), float(tick.size), False))
         for tf, length in zip(self._tfs, self._engine.history_lengths()):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "price_levels":
+            tf = _price_tf(bar.bar_type)
+            if tf is None:
+                return
+            writes, indicators = self._engine.price_levels_on_bar(tf, bar.ts_event, float(bar.close), float(bar.high), float(bar.low))
+            self._apply(writes)
+            snapshot = PriceLevelsSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=indicators, tf=tf)
+            self.publish_data(DataType(PriceLevelsSnapshot, metadata={"tf": tf}), snapshot)
+            return
         tf = _bar_type_to_tf(bar.bar_type)
         if tf is None:
             return

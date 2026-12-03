@@ -26,6 +26,18 @@ from backend_nautilus.signals.models import SignalCondition, Strategy
 logger = logging.getLogger(__name__)
 
 
+def native_engine_selection() -> frozenset[str]:
+    """Resolve the per-slot native switch, failing closed for unknown entries."""
+    import os
+    raw = os.environ.get("RTB_NATIVE_ENGINE", "")
+    if not raw:
+        return frozenset()
+    tokens = [part.strip() for part in raw.split(",")]
+    if any(not part or part not in {"ohlcv", "price_levels"} for part in tokens):
+        raise ValueError(f"invalid RTB_NATIVE_ENGINE selection: {raw!r}")
+    return frozenset(tokens)
+
+
 class PlannerMode(str, Enum):
     STRICT = "strict"
     WARN = "warn"

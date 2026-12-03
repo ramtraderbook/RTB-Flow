@@ -69,6 +69,7 @@ class OHLCVActor(BaseAccumulatorActor):
         # los callers reales.
         data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
         strict_warmup: bool = False,
+        actor_config: Any = None,
     ) -> None:
         super().__init__(
             registry=registry,
@@ -76,6 +77,7 @@ class OHLCVActor(BaseAccumulatorActor):
             strict_warmup=strict_warmup,
             tfs=list(TIMEFRAMES.keys()),
             enable_daily_reset=False,
+            actor_config=actor_config,
         )
         self._ohlcv_calc = OHLCVCalculator()
         # Track history length per TF to detect bar closes inside on_trade_tick

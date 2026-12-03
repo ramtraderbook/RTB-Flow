@@ -67,7 +67,8 @@ _BOUND_L2_COMPOSITION_PROVENANCE = object()
 
 def _make_ohlcv_actor(registry, data_dir=None):
     """Select the OHLCV slot without changing its canonical plan name."""
-    if os.environ.get("RTB_NATIVE_ENGINE") == "ohlcv":
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "ohlcv" in native_engine_selection():
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         cls = NativeEngineActor
     else:
@@ -76,15 +77,30 @@ def _make_ohlcv_actor(registry, data_dir=None):
     return cls(registry=registry, **({"data_dir": data_dir} if data_dir is not None else {}))
 
 
-def _is_selected_ohlcv_actor(actor):
-    if os.environ.get("RTB_NATIVE_ENGINE") == "ohlcv":
+def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "price_levels" in native_engine_selection():
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
-        return type(actor) is NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="price_levels", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+    return PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
+def _is_selected_ohlcv_actor(actor):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "ohlcv" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return type(actor) is NativeEngineActor and actor._native_slot == "ohlcv"
     from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
     return type(actor) is OHLCVActor
 
 
 def _canonical_actor_name(actor):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "price_levels" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        if type(actor) is NativeEngineActor and actor._native_slot == "price_levels":
+            return "PriceLevelsActor"
     if _is_selected_ohlcv_actor(actor):
         return "OHLCVActor"
     return type(actor).__name__
@@ -1096,8 +1112,8 @@ def build_registry_and_actors(
     # ── 8. PriceLevelsActor ───────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding PriceLevelsActor...", flush=True)
-    price_levels_actor = reg(PriceLevelsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    price_levels_actor = reg(_make_price_levels_actor(
+        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None),
     ))
     try:
         price_levels_actor._seed_from_klines()
@@ -1638,9 +1654,11 @@ def build_raw_actors_and_strategy(
         return needed is None or name in needed
 
     # ── Actor factory in canonical order ──
+    ohlcv_actor = _make_ohlcv_actor(registry, data_dir)
+    price_levels_actor = _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None))
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("OHLCVActor", _make_ohlcv_actor(registry, data_dir)),
+        ("OHLCVActor", ohlcv_actor),
         ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
         ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
@@ -1649,7 +1667,7 @@ def build_raw_actors_and_strategy(
         ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
         ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("VwapMultiperiodActor", VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("PriceLevelsActor", price_levels_actor),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
