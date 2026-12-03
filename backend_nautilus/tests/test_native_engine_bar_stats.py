@@ -1,6 +1,7 @@
 """BarStats actor reference behavior for the shared native engine port."""
 from types import SimpleNamespace
 import pickle
+import pytest
 
 from backend_nautilus.native.engine_native import IndicatorEngine
 
@@ -15,6 +16,19 @@ class RecordingRegistry:
 
     def set(self, key, value):
         self.writes.append((key, value))
+
+
+@pytest.mark.parametrize('price,size', [(float('nan'), 1.0), (100.0, float('nan')), (float('inf'), 1.0), (100.0, float('inf'))])
+def test_nonfinite_trade_fails_before_writes(tmp_path, price, size):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = BarStatsActor(left, data_dir=tmp_path)
+    native = NativeEngineActor(right, data_dir=tmp_path, slot='bar_stats')
+    value = SimpleNamespace(ts_event=300_000_000_000, price=price, size=size, aggressor_side=AggressorSide.BUYER)
+    for actor in (reference, native):
+        with pytest.raises(ValueError):
+            actor.on_trade_tick(value)
+    assert left.writes == right.writes == []
 
 
 def test_reference_actor_zero_timestamp_and_boundary_oi_order(tmp_path):

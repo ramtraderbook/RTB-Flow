@@ -11,6 +11,27 @@ from backend_nautilus.tests.test_footprint_live_boundary import Actor, START, ba
 P = 300_000
 
 
+@pytest.mark.parametrize('vpoc,close,key,expected', [
+    (100010.0, 95247.6, 'naked_vpoc_count_5m', 0),
+    (100030.0, 97116.5, 'naked_vpoc_nearest_above_5m', None),
+])
+def test_naked_distance_threshold_uses_unrounded_value(vpoc, close, key, expected):
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    native = IndicatorEngine()
+    native.footprint_seed(START)
+    value = tick(START + 1, vpoc)
+    reference.on_trade_tick(value)
+    native.footprint_on_trade(value.ts_event, vpoc, 1.0, False)
+    reference._registry.writes.clear()
+    closing = bar(START + P)
+    closing.close = close
+    reference.on_bar(closing)
+    writes = native.footprint_on_bar('5m', closing.ts_event, close)
+    assert writes == reference._registry.writes
+    assert dict(writes)[key] == expected
+
+
 class RecordingRegistry:
     def __init__(self):
         self.writes = []
