@@ -9,20 +9,22 @@ from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor, OHLCVSna
 from backend_nautilus.indicators.general.price_levels_actor import (
     PriceLevelsActor, PriceLevelsSnapshot, _bar_type_to_tf as _price_tf,
 )
+from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
+from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
 )
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "bc5e1478e2307f01a345a6b54a32fd77122383f97ee240d60ea20f9865916297"
+NATIVE_ENGINE_SHA256 = "33a9bcd0447598b112f66bf16e4b69d51ad4088511a1d6a4f7eced2a9abdb4b9"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -32,14 +34,26 @@ class NativeEngineActor(OHLCVActor):
         self._keys = self._engine.key_table()
         self._replay_start_ms = replay_start_ms
         self._last_publish_ts_ms = -250
+        self._bar_type_1d = None
 
     def on_start(self):
-        if self._native_slot == "price_levels":
+        if self._native_slot == "vwap_multiperiod":
+            self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
+            self._seed()
+            self.subscribe_trade_ticks(self._instrument_id)
+            self.subscribe_bars(self._bar_type_1d)
+        elif self._native_slot == "price_levels":
             PriceLevelsActor.on_start(self)
         elif self._native_slot == "aggressive":
             AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
+
+    def _seed(self):
+        if self._replay_start_ms > 0:
+            hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
+            daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+            self._engine.seed_vwap_multiperiod(self._replay_start_ms, hourly, daily)
 
     def _seed_from_klines(self):
         if self._replay_start_ms > 0:
@@ -52,6 +66,9 @@ class NativeEngineActor(OHLCVActor):
             self._registry.set(self._keys[key_id], value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "vwap_multiperiod":
+            self._apply(self._engine.vwap_multiperiod_on_trade(tick.ts_event, float(tick.price), float(tick.size)))
+            return
         if self._native_slot == "aggressive":
             self._apply(self._engine.aggressive_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
             return
@@ -63,6 +80,10 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "vwap_multiperiod":
+            if self._bar_type_1d is not None and bar.bar_type == self._bar_type_1d:
+                self._apply(self._engine.vwap_multiperiod_on_bar(bar.ts_event, float(bar.high), float(bar.low), float(bar.close), float(bar.volume)))
+            return
         if self._native_slot == "aggressive":
             tf = _bar_type_to_snapshot_tf(bar.bar_type)
             if tf is None:

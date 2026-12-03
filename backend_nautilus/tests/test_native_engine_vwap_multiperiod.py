@@ -1,0 +1,159 @@
+"""Ordered multiperiod VWAP parity at UTC boundaries and checkpoint."""
+from datetime import datetime, timezone
+import pickle
+
+from backend_nautilus.indicators.general.vwap_multiperiod import MultiPeriodVWAPCalculator
+from backend_nautilus.native.engine_native import IndicatorEngine
+
+
+def ns(value):
+    return int(datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+
+
+def test_vwap_actor_selection_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.engine_runner import _make_vwap_multiperiod_actor, _canonical_actor_name
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    monkeypatch.delenv("RTB_NATIVE_ENGINE", raising=False)
+    off = _make_vwap_multiperiod_actor(RegistryAdapter(), tmp_path, 0)
+    off_hash = _compute_hash_for_backend_nautilus()
+    assert type(off).__name__ == "VwapMultiperiodActor"
+    monkeypatch.setenv("RTB_NATIVE_ENGINE", "vwap_multiperiod")
+    native = _make_vwap_multiperiod_actor(RegistryAdapter(), tmp_path, 0)
+    assert type(native).__name__ == "NativeEngineActor"
+    assert _canonical_actor_name(native) == "VwapMultiperiodActor"
+    assert _compute_hash_for_backend_nautilus() != off_hash
+
+
+def test_native_weighted_variance_steps_match_python():
+    engine = IndicatorEngine()
+    mu = m2 = weight = 0.0
+    for price, qty in [(100.005, 0.1), (100.015, 0.2), (99.999, 0.05), (100000.0, 0.0)]:
+        expected = MultiPeriodVWAPCalculator._west_step(mu, m2, weight, price, qty)
+        actual = engine.vwap_multiperiod_west_step(mu, m2, weight, price, qty)
+        assert tuple(x.hex() for x in actual) == tuple(x.hex() for x in expected)
+        mu, m2 = expected
+        weight += qty
+
+
+def test_seeded_hourly_and_daily_inputs_match_actor(monkeypatch, tmp_path):
+    import backend_nautilus.indicators.general.vwap_multiperiod_actor as actor_module
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    anchor = ns("2026-03-30T12:00:00") // 1_000_000
+    hourly = [
+        {"timestamp": anchor - 7_200_000, "high": 110.0, "low": 98.0, "close": 100.0, "volume": 3.0},
+        {"timestamp": anchor - 3_600_000, "high": 105.0, "low": 95.0, "close": 102.0, "volume": 2.0},
+    ]
+    daily = [
+        {"timestamp": ns("2026-03-28T00:00:00") // 1_000_000, "high": 115.0, "low": 90.0, "close": 101.0, "volume": 20.0},
+        {"timestamp": ns("2026-03-29T00:00:00") // 1_000_000, "high": 112.0, "low": 92.0, "close": 104.0, "volume": 15.0},
+    ]
+    monkeypatch.setattr(actor_module, "aggregate_klines_1h", lambda *a, **k: hourly)
+    monkeypatch.setattr(actor_module, "aggregate_klines_1d", lambda *a, **k: daily)
+    actor = actor_module.VwapMultiperiodActor(registry=RegistryAdapter(), data_dir=tmp_path, replay_start_ms=anchor)
+    actor._seed()
+    engine = IndicatorEngine()
+    engine.seed_vwap_multiperiod(anchor, hourly, daily)
+    actor._calc.update_with_trade(103.0, 0.25, anchor)
+    expected = list(actor._calc.get_indicators().items())
+    keys = engine.key_table()
+    assert [(keys[k], v) for k, v in engine.vwap_multiperiod_on_trade(anchor * 1_000_000, 103.0, 0.25)] == expected
+
+
+def test_daily_band_tap_uses_unrounded_level():
+    from collections import deque
+
+    # Find a two-kline distribution where binary rounding changes the
+    # inclusive $5 tap decision at the upper one-SD band.
+    case = None
+    for n in range(1, 1000):
+        a, b = 100.0, 100.0 + n / 100.0
+        vwap, sd = MultiPeriodVWAPCalculator._calc_deque_with_sd(deque([
+            {"tp": a, "volume": 1.0}, {"tp": b, "volume": 1.0},
+        ]))
+        if not sd:
+            continue
+        raw = vwap + sd
+        published = round(raw, 2)
+        for price in (raw + 5.0, published + 5.0):
+            if (abs(price - raw) <= 5.0) != (abs(price - published) <= 5.0):
+                case = (a, b, price)
+                break
+        if case:
+            break
+    assert case is not None
+    a, b, price = case
+    anchor = ns("2026-03-30T12:00:00")
+    daily = [{"timestamp": ns(f"2026-03-{day}T00:00:00") // 1_000_000,
+              "high": value, "low": value, "close": value, "volume": 1.0}
+             for day, value in [(28, a), (29, b)]]
+    engine = IndicatorEngine()
+    engine.seed_vwap_multiperiod(anchor // 1_000_000, [], daily)
+    oracle = MultiPeriodVWAPCalculator()
+    oracle._klines_semiannual.extend({"tp": k["close"], "volume": 1.0, "tp_sq_v": k["close"] ** 2} for k in daily)
+    oracle._klines_annual.extend(oracle._klines_semiannual)
+    oracle._semiannual_period = (2026, 1)
+    oracle._annual_period = 2026
+    oracle.vwap_semiannual, oracle._sd_semiannual = oracle._calc_deque_with_sd(oracle._klines_semiannual)
+    oracle.vwap_annual, oracle._sd_annual = oracle._calc_deque_with_sd(oracle._klines_annual)
+    oracle.update_with_trade(price, 0.1, anchor // 1_000_000)
+    engine.vwap_multiperiod_on_trade(anchor, price, 0.1)
+    stamp = ns("2026-03-31T00:00:00")
+    oracle.on_daily_close({"high": a, "low": a, "close": a, "volume": 0.0}, stamp // 1_000_000)
+    writes = engine.vwap_multiperiod_on_bar(stamp, a, a, a, 0.0)
+    actual = dict((engine.key_table()[key], value) for key, value in writes)
+    assert actual["vwap_semiannual_1sd_upper_tap"] == oracle.get_indicators()["vwap_semiannual_1sd_upper_tap"]
+    assert actual["vwap_annual_1sd_upper_tap"] == oracle.get_indicators()["vwap_annual_1sd_upper_tap"]
+
+
+def test_vwap_multiperiod_checkpoint_continues_ordered_writes():
+    engine = IndicatorEngine()
+    stamp = ns("2026-03-30T12:00:00")
+    engine.seed_vwap_multiperiod(stamp // 1_000_000, [], [])
+    engine.vwap_multiperiod_on_trade(stamp, 100.0, 0.3)
+    state = engine.__getstate__()
+    assert isinstance(state, bytes)
+    restored = IndicatorEngine()
+    restored.__setstate__(state)
+    assert restored.vwap_multiperiod_on_trade(stamp + 250_000_000, 102.0, 0.2) == engine.vwap_multiperiod_on_trade(stamp + 250_000_000, 102.0, 0.2)
+
+
+def test_vwap_multiperiod_boundaries_daily_bars_and_checkpoint():
+    engine = IndicatorEngine()
+    oracle = MultiPeriodVWAPCalculator()
+    keys = engine.key_table()
+    anchor = ns("2026-03-30T00:00:00")
+    dt = datetime.fromtimestamp(anchor / 1e9, tz=timezone.utc)
+    oracle._reset_weekly(dt)
+    oracle._reset_monthly(dt)
+    engine.seed_vwap_multiperiod(anchor // 1_000_000, [], [])
+    last = -250
+    events = [
+        ("tick", ns("2026-03-30T23:59:59") + 999_000_000, 100.0, 0.1),
+        ("tick", ns("2026-03-31T00:00:00"), 101.0, 0.2),
+        ("bar", ns("2026-04-01T00:00:00"), 103.0, 0.3),
+        ("tick", ns("2026-04-01T00:00:00") + 249_000_000, 102.0, 0.1),
+        ("tick", ns("2026-04-01T00:00:00") + 250_000_000, 102.5, 0.2),
+        ("tick", ns("2026-04-06T00:00:00"), 100.0, 0.3),
+        ("bar", ns("2026-07-01T00:00:00"), 104.0, 0.4),
+        ("bar", ns("2027-01-01T00:00:00"), 105.0, 0.5),
+    ]
+    for i, (kind, stamp, price, qty) in enumerate(events):
+        ms = stamp // 1_000_000
+        if kind == "tick":
+            oracle.update_with_trade(price, qty, ms)
+            expected = []
+            if ms - last >= 250:
+                expected = list(oracle.get_indicators().items())
+                last = ms
+            writes = engine.vwap_multiperiod_on_trade(stamp, price, qty)
+        else:
+            oracle.on_daily_close({"high": price + 1, "low": price - 1, "close": price, "volume": qty}, ms)
+            expected = list(oracle.get_indicators().items())
+            writes = engine.vwap_multiperiod_on_bar(stamp, price + 1, price - 1, price, qty)
+            last = ms
+        assert [(keys[k], v) for k, v in writes] == expected
+        if i == 3:
+            engine = pickle.loads(pickle.dumps(engine))
