@@ -120,7 +120,7 @@ impl IndicatorEngine {
         self.volume_profile.debug(py)
     }
     fn bar_stats_seed(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> { self.bar_stats.update_oi(oi) }
-    fn bar_stats_on_trade<'py>(&mut self, py: Python<'py>, trade: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> { self.bar_stats.update_trade(py, trade) }
+    fn bar_stats_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, price: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> { self.bar_stats.actor_trade(py, ts_ns, price, qty, maker, lookup) }
     fn bar_stats_on_bar(&self) {}
     fn bar_stats_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.bar_stats.state(py) }
     fn bar_stats_history<'py>(&self, py: Python<'py>, tf: &str, bars: i64) -> PyResult<Bound<'py, PyList>> { self.bar_stats.get_history(py, tf, bars) }

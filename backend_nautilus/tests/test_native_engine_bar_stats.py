@@ -1,5 +1,8 @@
 """BarStats actor reference behavior for the shared native engine port."""
 from types import SimpleNamespace
+import pickle
+
+from backend_nautilus.native.engine_native import IndicatorEngine
 
 from nautilus_trader.model.enums import AggressorSide
 
@@ -40,3 +43,46 @@ def test_reference_actor_zero_timestamp_and_boundary_oi_order(tmp_path):
     assert result['bar_stats_5m_last']['close'] == 101.0
     assert result['bar_stats_5m_last']['oi_change'] == 0.0
     assert result['bar_stats_4h_history'] == []
+
+
+def test_shared_engine_ordered_actor_parity_and_checkpoint(tmp_path):
+    registry = RecordingRegistry()
+    actor = BarStatsActor(registry, data_dir=tmp_path)
+    oracle_calls, native_calls = [], []
+
+    def lookup(calls, timestamp):
+        calls.append(timestamp)
+        return 100.0 + timestamp / 300_000
+
+    actor._oi_lookup.get = lambda timestamp: lookup(oracle_calls, timestamp)
+    engine = IndicatorEngine()
+    events = [0, 300_000, 600_000, 900_000, 3_600_000, 14_400_000, 86_400_000, 172_800_000]
+    for i, ms in enumerate(events):
+        registry.writes.clear()
+        tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0 + i,
+                               size=0.1 + i / 100, aggressor_side=AggressorSide.BUYER)
+        actor.on_trade_tick(tick)
+        writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, False,
+                                          lambda timestamp: lookup(native_calls, timestamp))
+        assert writes == registry.writes
+        assert native_calls == oracle_calls
+        actor.on_bar(None)
+        assert engine.bar_stats_on_bar() is None
+        if i == 3:
+            engine = pickle.loads(pickle.dumps(engine))
+
+
+def test_shared_engine_missing_and_nan_oi_matches_actor(tmp_path):
+    registry = RecordingRegistry()
+    actor = BarStatsActor(registry, data_dir=tmp_path)
+    def lookup(ms):
+        return {300_000: None, 600_000: float('nan'), 900_000: 110.0}.get(ms)
+    actor._oi_lookup.get = lookup
+    engine = IndicatorEngine()
+    for ms in (0, 300_000, 600_000, 900_000, 1_200_000):
+        registry.writes.clear()
+        tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0, size=1.0,
+                               aggressor_side=AggressorSide.SELLER)
+        actor.on_trade_tick(tick)
+        writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, True, lookup)
+        assert repr(writes) == repr(registry.writes)

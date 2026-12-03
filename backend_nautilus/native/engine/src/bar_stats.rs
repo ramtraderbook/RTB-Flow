@@ -229,11 +229,12 @@ impl Period {
 pub(crate) struct BarStatsCalculator {
     periods: [Period; 5],
     last_oi: f64,
+    last_periods: [i64; 5],
 }
 
 impl BarStatsCalculator {
     pub(crate) fn new(py: Python<'_>) -> Self {
-        Self { periods: std::array::from_fn(|i| Period::new(py, TF[i].0)), last_oi: 0.0 }
+        Self { periods: std::array::from_fn(|i| Period::new(py, TF[i].0)), last_oi: 0.0, last_periods: [0; 5] }
     }
 
     pub(crate) fn update_oi(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -242,6 +243,23 @@ impl BarStatsCalculator {
         self.last_oi = oi.cast_exact::<PyFloat>()?.extract()?;
         for period in &mut self.periods { period.saw_oi = true; }
         Ok(())
+    }
+
+    pub(crate) fn actor_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, px: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+        let ts = ts_ns.div_euclid(1_000_000);
+        let starts = TF.map(|meta| ts.div_euclid(meta.1 * 1000) * meta.1 * 1000);
+        if let Some(start) = starts.iter().zip(self.last_periods).find_map(|(&start, last)| (start > last).then_some(start)) {
+            let oi = lookup.call1((start,))?;
+            if !oi.is_none() { self.update_oi(&oi)?; }
+        }
+        for (last, start) in self.last_periods.iter_mut().zip(starts) { if start > *last { *last = start; } }
+        let out = PyList::empty(py);
+        for (period, meta) in self.periods.iter_mut().zip(TF) {
+            period.add(py, meta, (ts, px, qty, maker), self.last_oi)?;
+            for (key, value) in period.output(py)?.iter() { out.append((key, value))?; }
+        }
+        out.append(("bar_stats_4h_history", self.get_history(py, "4h", 24)?))?;
+        Ok(out)
     }
 
     pub(crate) fn update_trade<'py>(&mut self, py: Python<'py>, trade: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
@@ -277,14 +295,15 @@ impl BarStatsCalculator {
             let hist = PyList::new(py, p.history.iter().map(|d| d.bind(py)))?;
             states.append((p.acc.save(), hist, p.oi_start, p.saw_oi))?;
         }
-        (self.last_oi, states).into_pyobject(py)
+        (self.last_oi, states, self.last_periods).into_pyobject(py)
     }
 
     pub(crate) fn restore(&mut self, py: Python<'_>, state: &Bound<'_, PyTuple>) -> PyResult<()> {
-        let (last_oi, states): (f64, Bound<'_, PyList>) = state.extract()?;
+        let (last_oi, states, last_periods): (f64, Bound<'_, PyList>, [i64; 5]) = state.extract()?;
         if states.len() != TF.len() { return Err(PyValueError::new_err("bad BarStats checkpoint shape")); }
         let mut restored = Self::new(py);
         restored.last_oi = last_oi;
+        restored.last_periods = last_periods;
         for (i, row) in states.iter().enumerate() {
             let (acc, hist, oi_start, saw_oi): (Bound<'_, PyAny>, Vec<Py<PyDict>>, f64, bool) = row.extract()?;
             if hist.len() > TF[i].3 { return Err(PyValueError::new_err("BarStats checkpoint exceeds window")); }
