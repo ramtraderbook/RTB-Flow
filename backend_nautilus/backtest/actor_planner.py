@@ -33,7 +33,7 @@ def native_engine_selection() -> frozenset[str]:
     if not raw:
         return frozenset()
     tokens = [part.strip() for part in raw.split(",")]
-    if any(not part or part not in {"ohlcv", "price_levels"} for part in tokens):
+    if any(not part or part not in {"ohlcv", "price_levels", "aggressive"} for part in tokens):
         raise ValueError(f"invalid RTB_NATIVE_ENGINE selection: {raw!r}")
     return frozenset(tokens)
 

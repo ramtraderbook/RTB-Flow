@@ -86,6 +86,15 @@ def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
     return PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_aggressive_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "aggressive" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="aggressive", engine=engine)
+    from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
+    return AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+
+
 def _is_selected_ohlcv_actor(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "ohlcv" in native_engine_selection():
@@ -97,10 +106,14 @@ def _is_selected_ohlcv_actor(actor):
 
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
-    if "price_levels" in native_engine_selection():
+    selection = native_engine_selection()
+    if "price_levels" in selection or "aggressive" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
-        if type(actor) is NativeEngineActor and actor._native_slot == "price_levels":
-            return "PriceLevelsActor"
+        if type(actor) is NativeEngineActor:
+            if actor._native_slot == "price_levels" and "price_levels" in selection:
+                return "PriceLevelsActor"
+            if actor._native_slot == "aggressive" and "aggressive" in selection:
+                return "AggressiveOrderTrackerActor"
     if _is_selected_ohlcv_actor(actor):
         return "OHLCVActor"
     return type(actor).__name__
@@ -1178,9 +1191,8 @@ def build_registry_and_actors(
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AggressiveOrderTrackerActor...", flush=True)
-    aggressive_actor = reg(AggressiveOrderTrackerActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
+    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
+    aggressive_actor = reg(_make_aggressive_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         aggressive_actor._bar_types[tf] = _agg_bar(instrument_id, tf)
 
@@ -1656,6 +1668,8 @@ def build_raw_actors_and_strategy(
     # ── Actor factory in canonical order ──
     ohlcv_actor = _make_ohlcv_actor(registry, data_dir)
     price_levels_actor = _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None))
+    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
+    aggressive_actor = _make_aggressive_actor(registry, data_dir, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("OHLCVActor", ohlcv_actor),
@@ -1674,7 +1688,7 @@ def build_raw_actors_and_strategy(
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),
-        ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("AggressiveOrderTrackerActor", aggressive_actor),
         ("AbsorptionActor", AbsorptionActor(
             registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
         )),

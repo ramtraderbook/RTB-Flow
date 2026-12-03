@@ -1,5 +1,6 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from nautilus_trader.model.data import DataType
+from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import ComponentId
 from nautilus_trader.config import ActorConfig
 
@@ -9,16 +10,19 @@ from backend_nautilus.indicators.general.price_levels_actor import (
     PriceLevelsActor, PriceLevelsSnapshot, _bar_type_to_tf as _price_tf,
 )
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
+from backend_nautilus.indicators.orderflow.aggressive_actor import (
+    AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
+)
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "a62130c1df8db998502ec676451e03b13d8e2629c88171000647be257b956666"
+NATIVE_ENGINE_SHA256 = "bc5e1478e2307f01a345a6b54a32fd77122383f97ee240d60ea20f9865916297"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -32,6 +36,8 @@ class NativeEngineActor(OHLCVActor):
     def on_start(self):
         if self._native_slot == "price_levels":
             PriceLevelsActor.on_start(self)
+        elif self._native_slot == "aggressive":
+            AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
 
@@ -46,6 +52,9 @@ class NativeEngineActor(OHLCVActor):
             self._registry.set(self._keys[key_id], value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "aggressive":
+            self._apply(self._engine.aggressive_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
+            return
         if self._native_slot == "price_levels":
             self._apply(self._engine.price_levels_on_trade(tick.ts_event, float(tick.price)))
             return
@@ -54,6 +63,15 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "aggressive":
+            tf = _bar_type_to_snapshot_tf(bar.bar_type)
+            if tf is None:
+                return
+            writes, indicators = self._engine.aggressive_on_bar(tf, bar.ts_event)
+            self._apply(writes)
+            snapshot = AggressiveSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=indicators)
+            self.publish_data(DataType(AggressiveSnapshot, metadata={"tf": tf}), snapshot)
+            return
         if self._native_slot == "price_levels":
             tf = _price_tf(bar.bar_type)
             if tf is None:

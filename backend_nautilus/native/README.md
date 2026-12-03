@@ -49,12 +49,12 @@ inputs outside the exactly representable VP range are rejected.
 
 ## Indicator engine skeleton (`engine/`)
 
-`rtb_indicator_engine` contains OHLCV and PriceLevels calculators with ordered
-registry-write output. Calendar and seed operations reuse the Python tracker
+`rtb_indicator_engine` contains OHLCV, PriceLevels and Aggressive calculators
+with ordered registry-write output. Calendar and seed operations reuse the Python tracker
 helpers, and decimal rounding calls CPython `round` for exactness.
-`RTB_NATIVE_ENGINE=ohlcv,price_levels` selects the native hosts in their canonical
-actor slots; either name can be selected independently and unset selects Python.
-The hosts share one engine when both are selected. The loader pins the artifact
+`RTB_NATIVE_ENGINE=ohlcv,price_levels,aggressive` selects the native hosts in
+their canonical actor slots; each name can be selected independently and unset
+selects Python. The selected hosts share one engine. The loader pins the artifact
 SHA-256 and holds the same deny-write lock as the other extensions. When enabled,
 the Cribado code hash incorporates the normalized selection, host, loader, locking
 helper and verified artifact bytes, separately from the OFF identity. `__getstate__` returns bytes
