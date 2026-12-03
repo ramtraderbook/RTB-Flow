@@ -8,7 +8,7 @@ context: |
   Stack:
     Backend (LEGACY — no modificar): Python 3.11+, FastAPI, websockets nativas, httpx,
       pandas, numpy, pyarrow, aiosqlite, anthropic. 174 archivos .py.
-    Backend (CANÓNICO — todo nuevo va acá): Python 3.11+, NautilusTrader 1.227.0,
+    Backend (CANÓNICO — todo nuevo va acá): Python 3.11+, NautilusTrader 1.231.0,
       arquitectura de actores para backtest/paper/live con 41 tests de paridad.
     Frontend: React 18, Vite 7, TailwindCSS 4, Zustand 5, Recharts, React Router 7,
       Vitest 4 con Testing Library.

@@ -1,4 +1,4 @@
-"""PERMANENT real-engine regression for Finding A (CRITICAL fidelity under
+"""Real-engine regression for Finding A (CRITICAL fidelity under
 ``LatencyModel``): a partial TP1 close resizes the resting full-qty SL down to the
 remainder via ``modify_order``. Under a venue ``LatencyModel`` (a SHIPPED
 robustness tool, ``--latency-ms``) that ``modify_order`` is IN-FLIGHT when price
@@ -34,9 +34,9 @@ Scenario (LONG):
     the 0.005 remainder AND opens a naked REVERSE (net != 0). The reverse rides to
     EOD and books a fabricated PnL (Fable measured booked -28.74 vs true ~-0.32).
 
-    PASS-after (fix): a defensive overfill guard flattens any reverse the instant it
-    appears, so the net position ends FLAT, quantities conserve, no orphan orders
-    ride to EOD, and booked PnL == true Position.realized_pnl.
+    On 1.231 this scenario no longer crosses flat: the native reduce-only clamp
+    caps the slices. The defensive overfill and ledger guards remain in production
+    for other races; this one scenario does not prove they can be removed.
 
 One ``BacktestEngine`` per process (F3: NautilusTrader's Rust logger is
 process-global and panics on a second in-process engine): this file builds a
@@ -253,8 +253,8 @@ def _run(direction: str) -> _RealBracketPartialThenSLStrategy:
     # stays there to end-of-data. FAIL-before: the naked reverse (a SHORT after a
     # LONG entry) rides this adverse move and is force-closed at EOD, booking a
     # FABRICATED loss (~ -30 on 0.005 * 6_000) — the Fable -28.74-vs-true class.
-    # PASS-after: the guard flattens the reverse AT the SL the instant it appears,
-    # so these runaway ticks act on a FLAT position and change nothing.
+    # On 1.231 the position remains flat without a compensating close, so these
+    # runaway ticks must not change the result.
     runaway = [55_000.0] if is_long else [43_000.0]
 
     # Entry + protect settle (fat) → TP1 partial fills fat (one event, 0.005) →
@@ -311,18 +311,12 @@ def _assert_no_overfill_flip(strat: _RealBracketPartialThenSLStrategy) -> None:
     assert tp1_qty > 0.0, f"TP1 partial never filled: {fills}"
     assert sl_qty > 0.0, f"SL never filled: {fills}"
 
-    # 0) SCENARIO VALIDITY: the stale-clamp overfill actually fired — an SL slice
-    #    momentarily took net PAST flat into a reverse. If this is not observed the
-    #    latency/thin-quote scenario did not exercise the bug at all.
-    assert min(strat.net_after_exit_fill) < -1e-9, (
-        "scenario did not reproduce the overfill: net never crossed below flat on an "
-        f"SL slice (samples={strat.net_after_exit_fill}); the latency race did not fire"
-    )
-    # The guard must have fired a compensating flatten in response.
-    assert strat._native_compensating_close_ids, (
-        "overfill occurred but NO defensive flatten was submitted — the guard did not "
-        "engage (this is the FAIL-before state: naked reverse left open)"
-    )
+    # 1.231 fixes this upstream race: no slice may cross below flat.
+    # Retain our defensive compensating-close and ledger guards for other races;
+    # this scenario alone cannot establish that they are unnecessary.
+    assert strat.net_after_exit_fill
+    assert min(strat.net_after_exit_fill) >= -1e-9, strat.net_after_exit_fill
+    assert not strat._native_compensating_close_ids
 
     # 1) INVARIANT (end-state): after the full SL sequence + defensive flatten the
     #    net position is FLAT — NEVER a surviving naked reverse. FAIL-before: net
@@ -348,12 +342,8 @@ def _assert_no_overfill_flip(strat: _RealBracketPartialThenSLStrategy) -> None:
         f"an OPEN ledger row rode to EOD: {strat.native_trade_history}"
     )
 
-    # 4) Booked ledger PnL is the REAL-BINANCE-FAITHFUL value (TP1 +5, SL -5, fees),
-    #    a small number — NOT the fabricated ride-to-EOD loss (~ -30 on 0.005*6_000).
-    #    (NB: the engine's raw cross-position realized is itself polluted by the
-    #    transient overfill+unwind artifact, so the LEDGER — which books the faithful
-    #    reduce-only outcome — is the correct fidelity reference here, not
-    #    engine.realized_pnl.)
+    # 4) Booked PnL is the faithful TP1 +5 / SL -5 outcome after fees,
+    # not a fabricated ride-to-EOD loss.
     booked = _booked_realized(strat)
     assert abs(booked) < 5.0, (
         f"booked PnL {booked} is not the small faithful value — a fabricated "
@@ -364,13 +354,8 @@ def _assert_no_overfill_flip(strat: _RealBracketPartialThenSLStrategy) -> None:
         f"(TP1 +5 / SL -5 / fees); the overfill unwind was not fidelity-clean"
     )
 
-    # 5) PER-ROW QUANTITY CONSERVATION (Sonnet finding #3, r3): the terminal SL leg
-    #    fires at its STALE full qty (0.010) and OVERFILLS the 0.005 remainder; the
-    #    compensating flatten unwinds the 0.005 overfill (ledger-neutral). The SL
-    #    ledger row must therefore record only the qty that actually closed THAT
-    #    trade (its 0.005 remainder), NOT the inflated stale 0.010. Invariant:
-    #    entry qty (0.010) == sum(exit_fill_quantity across the trade's rows).
-    #    FAIL-before: 0.005 (TP1) + 0.010 (SL, stale) = 0.015. PASS-after: 0.010.
+    # 5) Ledger exit quantities must conserve the original entry quantity.
+    # The 1.231 matcher caps the SL at the remaining 0.005 in this scenario.
     total_entry_qty = sum(
         float(t.get("entry_quantity") or 0.0) for t in closed
     )
@@ -389,11 +374,6 @@ def _assert_no_overfill_flip(strat: _RealBracketPartialThenSLStrategy) -> None:
 
 
 def test_partial_tp1_then_sl_overfill_flip_real_engine_long() -> None:
-    """LONG, real BacktestEngine + LatencyModel(update=10s, cancel=500ms): a partial
-    TP1 (tp1_close_pct=50) resizes the SL while the modify is in-flight; the SL then
-    fires at its stale full qty and overfills into a transient naked reverse. The
-    defensive guard must flatten it immediately so the position ends FLAT, nothing
-    rides to the runaway EOD price, and booked PnL is the faithful reduce-only
-    outcome — NOT a fabricated loss."""
+    """The real 1.231 engine caps each SL slice while the resize is in flight."""
     strat = _run("LONG")
     _assert_no_overfill_flip(strat)

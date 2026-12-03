@@ -698,11 +698,12 @@ forma parte de `FULL_ACTOR_ORDER`. **Pero ojo:** registrar un actor depth NUEVO 
 
 Si el `code_hash` cambió y no lo esperabas, alguien tocó la superficie de arriba.
 
-**Fin de línea (EOL):** el hash elimina `\r` de cada input antes de hashear; LF y CRLF
-producen la misma identidad. Solo para el árbol normalizado `ed244264f188eb38` se acepta
-como alias de lectura el hash histórico `671fa38ee0a9f268`; las escrituras usan el hash
-normalizado. Un cambio real de input invalida el alias. Los demás campos de la clave y las
-validaciones siguen vigentes; no modificar la superficie hasheada sin autorización.
+**Identidad y fin de línea (EOL):** el `code_hash` incluye la versión instalada de
+NautilusTrader: un upgrade invalida los caches anteriores y exige rebuild. El hash elimina
+`\r` de cada input, por lo que LF y CRLF producen la misma identidad. El alias histórico
+`671fa38ee0a9f268` solo correspondía al hash anterior `ed244264f188eb38`; los hashes
+ligados a versión no reutilizan esa identidad. Los demás campos y validaciones siguen
+vigentes; no modificar la superficie hasheada sin autorización.
 
 ### Warmup: el chunk 0 arranca FRÍO por diseño
 

@@ -24,7 +24,7 @@ python scripts/verify_l2_replay.py --bundle <bundle> --authority <authority> --p
 | Scope | L2 is not cache, WFO, campaign, promotion, paper, testnet, live, or mainnet input. It is sensitivity evidence only. |
 
 
-**Engine:** `backend_nautilus/` (NautilusTrader 1.227.0)
+**Engine:** `backend_nautilus/` (NautilusTrader 1.231.0)
 **CLI:** `scripts/run_backtest_nautilus.py`
 **Frontend:** `/nautilus` panel in the web UI (Fase 4a)
 **Status:** Usable for single-strategy precise-mode backtests. See limitations.
@@ -193,7 +193,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 ## Prerequisites
 
 1. **Nautilus venv** — `C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus`
-   (has `nautilus_trader==1.227.0` installed).
+   (has `nautilus_trader==1.231.0` installed).
 2. **aggTrades parquet files** for the requested date range in
    `data/btcusdt/aggTrades/YYYY-MM-DD.parquet`.
 3. **Historical klines** in `data/btcusdt/klines_1m/` (for actor seeding).
@@ -577,7 +577,7 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 - `python_executable` — which Python ran the gates
 - `python_version` — Python version string
 - `nautilus_trader_available` — `true`/`false`
-- `nautilus_trader_version` — e.g., `"1.227.0"` (if available)
+- `nautilus_trader_version` — e.g., `"1.231.0"` (if available)
 - `generated_at_utc` — ISO 8601 timestamp
 - `cwd` — working directory at gate run time
 
@@ -1241,8 +1241,8 @@ mode.
 
 `backend_nautilus/backtest/cache.py` is the **canonical strict cache implementation** for Nautilus-native cache.
 
-- Native cache key schema is strict: `date + symbol + code_hash + actor_plan_hash + execution_mode + engine_order_hash`.
-- The code hash strips carriage returns from hashed inputs, making LF and CRLF equivalent. Readers accept legacy raw hash `671fa38ee0a9f268` only while the normalized tree hashes to `ed244264f188eb38`; writers use the normalized hash. Any real hashed-input change drops this alias. Other key and payload validation is unchanged. Check coverage with `python -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('2026-01-01','2026-10-26'); print(r.resolved_context.code_hash, len(r.uncovered_dates))"`.
+- Native cache key schema is strict: `date + symbol + code_hash + actor_plan_hash + execution_mode + engine_order_hash`. The installed NautilusTrader version is folded into `code_hash`; upgrading the engine invalidates prior cache artifacts and requires a rebuild.
+- The code hash strips carriage returns from hashed inputs, making LF and CRLF equivalent. The historical raw-hash alias `671fa38ee0a9f268` was accepted only for normalized hash `ed244264f188eb38`; version-bound hashes do not match that pre-upgrade identity, so old artifacts are not reused. Other key and payload validation is unchanged. Check coverage with `python -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('2026-01-01','2026-10-26'); print(r.resolved_context.code_hash, len(r.uncovered_dates))"`.
 - `--use-nautilus-cache` hard-fails when any requested day is missing, stale, or invalid.
 - To recover from native cache errors, rebuild the cache or run fresh replay with no cache flags.
 - Fresh replay is the validation path; native cache is `SCREENING` only.
