@@ -2,7 +2,7 @@
 //! Parity oracle: backend_nautilus/indicators/general/bar_stats.py.
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 use std::collections::VecDeque;
 
 const TF: [(&str, i64, usize, usize, usize); 5] = [
@@ -51,14 +51,6 @@ fn rounded(x: f64, decimals: usize) -> f64 {
 
 fn required<'py>(row: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     row.get_item(key)?.ok_or_else(|| PyKeyError::new_err(key.to_string()))
-}
-
-fn finite(value: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let n: f64 = value.cast_exact::<PyFloat>()?.extract()?;
-    if !n.is_finite() {
-        return Err(PyValueError::new_err("BarStats requires finite price and quantity"));
-    }
-    Ok(n)
 }
 
 #[derive(Clone, Copy)]
@@ -203,26 +195,25 @@ impl Period {
         Ok(())
     }
 
-    fn output<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn append_writes(&self, py: Python<'_>, out: &Bound<'_, PyList>) -> PyResult<()> {
         let w = self.window.as_ref().expect("stats initialized by Period::add");
-        let d = PyDict::new(py);
         let k = &self.keys;
         let vol_vs_avg = (w.has_min && w.avg_vol > 0.0).then(||
             rounded((self.acc.buy + self.acc.sell - w.avg_vol) / w.avg_vol * 100.0, 2));
         let delta_vs_avg = (w.has_min && w.avg_delta != 0.0).then(||
             rounded((self.acc.buy - self.acc.sell - w.avg_delta) / w.avg_delta * 100.0, 2));
-        d.set_item(k[0].bind(py), self.acc.output(py, None)?)?;
+        out.append((k[0].bind(py), self.acc.output(py, None)?))?;
         if let Some(last) = self.history.back() {
-            d.set_item(k[1].bind(py), last.bind(py))?;
+            out.append((k[1].bind(py), last.bind(py)))?;
         } else {
-            d.set_item(k[1].bind(py), PyDict::new(py))?;
+            out.append((k[1].bind(py), PyDict::new(py)))?;
         }
         for (i, value) in w.rounded.iter().enumerate() {
-            d.set_item(k[i + 2].bind(py), *value)?;
+            out.append((k[i + 2].bind(py), *value))?;
         }
-        d.set_item(k[7].bind(py), vol_vs_avg)?;
-        d.set_item(k[8].bind(py), delta_vs_avg)?;
-        Ok(d)
+        out.append((k[7].bind(py), vol_vs_avg))?;
+        out.append((k[8].bind(py), delta_vs_avg))?;
+        Ok(())
     }
 }
 
@@ -256,26 +247,9 @@ impl BarStatsCalculator {
         let out = PyList::empty(py);
         for (period, meta) in self.periods.iter_mut().zip(TF) {
             period.add(py, meta, (ts, px, qty, maker), self.last_oi)?;
-            for (key, value) in period.output(py)?.iter() { out.append((key, value))?; }
+            period.append_writes(py, &out)?;
         }
         out.append(("bar_stats_4h_history", self.get_history(py, "4h", 24)?))?;
-        Ok(out)
-    }
-
-    pub(crate) fn update_trade<'py>(&mut self, py: Python<'py>, trade: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
-        let ts: i64 = required(trade, "timestamp")?.extract()?;
-        if ts < 0 { return Err(PyValueError::new_err("negative timestamp outside actor domain")); }
-        let px = finite(&required(trade, "price")?)?;
-        let qty = finite(&required(trade, "quantity")?)?;
-        let maker = match trade.get_item("is_buyer_maker")? {
-            Some(v) => v.cast_exact::<PyBool>()?.is_true(),
-            None => false,
-        };
-        let out = PyDict::new(py);
-        for (period, meta) in self.periods.iter_mut().zip(TF) {
-            period.add(py, meta, (ts, px, qty, maker), self.last_oi)?;
-            out.set_item(meta.0, period.output(py)?)?;
-        }
         Ok(out)
     }
 
