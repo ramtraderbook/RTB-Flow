@@ -1,0 +1,142 @@
+"""Tests for the oracle's attribution accounting."""
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+import pandas as pd
+
+from backend_nautilus.tests.rust_engine_oracle.tapes import CASES, generate_tape
+
+from backend_nautilus.tests.rust_engine_oracle.recorder import Recorder, RecordingDict
+
+
+@pytest.mark.oracle_real_day
+@pytest.mark.parametrize("day", ["2026-08-01", "2026-08-02", "2026-08-04"])
+def test_real_day_golden(day):
+    golden = Path(__file__).with_name("golden") / f"{day}.json"
+    if not golden.exists():
+        pytest.skip(f"golden absent: {golden}")
+    root = Path(__file__).resolve().parents[3]
+    script = root / "results" / "rust_engine" / "record_oracle.py"
+    with tempfile.TemporaryDirectory() as temp:
+        output = Path(temp) / "oracle.json"
+        result = subprocess.run([sys.executable, "-B", str(script), day, str(output)],
+                                capture_output=True, text=True, timeout=3600)
+        assert result.returncode == 0, result.stdout + result.stderr
+        actual = json.loads(output.read_text(encoding="utf-8"))
+        expected = json.loads(golden.read_text(encoding="utf-8"))
+        assert actual["day"] == expected["day"]
+        assert actual["actors"] == expected["actors"]
+        if "coverage" in expected:
+            assert actual["coverage"] == expected["coverage"]
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_tape_golden_in_two_fresh_processes(case):
+    script = Path(__file__).with_name("run_tape.py")
+    for _ in range(2):
+        completed = subprocess.run([sys.executable, "-B", str(script), case, "--check"],
+                                   capture_output=True, text=True, timeout=240)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_native_engine_enabled_boundary_oracle(monkeypatch):
+    monkeypatch.setenv("RTB_NATIVE_ENGINE", "ohlcv")
+    script = Path(__file__).with_name("run_tape.py")
+    completed = subprocess.run([sys.executable, "-B", str(script), "boundaries", "--check"],
+                               capture_output=True, text=True, timeout=240)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_tape_layout_and_determinism(tmp_path, case):
+    first = generate_tape(tmp_path / "first", case)
+    second = generate_tape(tmp_path / "second", case)
+    assert first == second
+    for day in first:
+        left = pd.read_parquet(tmp_path / "first" / "btcusdt" / "aggTrades" / f"{day}.parquet")
+        right = pd.read_parquet(tmp_path / "second" / "btcusdt" / "aggTrades" / f"{day}.parquet")
+        pd.testing.assert_frame_equal(left, right)
+        assert left.timestamp.is_monotonic_increasing
+        if case == "weekend" and day in ("2026-03-07", "2026-03-08"):
+            assert left.empty
+        else:
+            assert 1000 <= len(left) <= 3000
+        if case == "gaps":
+            offsets = left.timestamp % 86_400_000
+            assert offsets.min() >= 3_600_000
+            assert not ((offsets >= 7_200_000) & (offsets < 9_000_000)).any()
+        if case == "boundaries":
+            offsets = set(left.timestamp % 86_400_000)
+            assert {300_000, 900_000, 3_600_000} <= offsets
+
+
+def test_checkpoint_comparison_reports_all_actors_and_snapshot_mismatches():
+    from backend_nautilus.tests.rust_engine_oracle.checkpoint_compare import compare_records
+
+    def write(key, value):
+        return [key, json.dumps([1, "on_bar", "registry", ["str", key], ["int", str(value)]], separators=(",", ":"))]
+    left = {"daily": {"2026-03-08": {"A": [write("k", 1)]}}, "snapshots": {"2026-03-08": [["int", "1"]]}}
+    right = {"daily": {"2026-03-08": {"A": [write("k", 2)], "B": [write("z", 3)]}}, "snapshots": {"2026-03-08": [["int", "2"]]}}
+    result = compare_records(left, right, ["2026-03-08"], ["A", "B", "C"])
+    assert result["actors"]["2026-03-08"]["A"]["first"] == {"index": 0, "key": "k", "continuous": ["int", "1"], "resumed": ["int", "2"]}
+    assert result["actors"]["2026-03-08"]["B"]["first"]["continuous"] == "<missing>"
+    assert result["actors"]["2026-03-08"]["C"]["status"] == "EQUAL"
+    assert result["snapshots"]["2026-03-08"]["different"] == 1
+
+
+def test_weekend_checkpoint_resume_oracle():
+    script = Path(__file__).with_name("checkpoint_compare.py")
+    completed = subprocess.run([sys.executable, "-B", str(script)], capture_output=True, text=True, timeout=300)
+    assert not completed.stderr, completed.stderr
+    assert completed.returncode in (0, 1), completed.stdout
+    report = json.loads(completed.stdout)
+    different = {(day, actor): row for day, actors in report["actors"].items()
+                 for actor, row in actors.items() if row["status"] == "DIFFERENT"}
+    expected = {
+        ("2026-03-08", "FundingActor"): ("funding_rate_current", 10),
+        ("2026-03-08", "LiquidationActor"): ("liq_cascade_active", 145),
+        ("2026-03-08", "NetPositionsActor"): ("net_ls_ratio", 8),
+    }
+    assert report["restored_funding"] == {"present": True, "value": ["none"]}
+    for day in ("2026-03-08", "2026-03-09"):
+        assert report["snapshots"][day] == {"continuous_count": 288, "resumed_count": 288, "different": 0, "indices": []}
+        assert len(report["actors"][day]) == 27
+    if not different and completed.returncode == 0:
+        pytest.fail("XPASS(strict): startup write divergence resolved; remove the expected failure")
+    assert completed.returncode == 1
+    assert set(different) == set(expected)
+    for actor, (key, count) in expected.items():
+        row = different[actor]
+        assert row["continuous_count"] == 0 and row["resumed_count"] == count
+        assert row["first"] == {"index": 0, "key": key, "continuous": "<missing>", "resumed": ["none"]}
+    pytest.xfail("resume startup adds 10 Funding, 145 Liquidation and 8 NetPositions writes; all 576 snapshots match")
+
+
+def test_registry_coverage_counts_writes_separately_from_publications():
+    recorder = Recorder()
+    registry = RecordingDict({}, recorder)
+    with recorder.callback("ExampleActor", "on_trade_tick", 123):
+        registry["price"] = 1.0
+        recorder.write("publish_data", "ExampleData", 2.0)
+    with recorder.callback("restore", "restore", 0):
+        registry["restored"] = True
+    assert recorder.coverage(["ExampleActor"]) == {
+        "registry_writes": 2,
+        "attributed_registry_writes": 2,
+        "unattributed_registry_writes": 0,
+        "registry_writes_by_actor": {"ExampleActor": 1, "restore": 1, "engine": 0},
+    }
+
+
+def test_unattributed_registry_write_fails_and_is_counted():
+    recorder = Recorder()
+    registry = RecordingDict({}, recorder)
+    with pytest.raises(RuntimeError, match="unattributed"):
+        registry["price"] = 1.0
+    assert recorder.unattributed_registry_writes == 1
+    assert recorder.registry_writes == 1
