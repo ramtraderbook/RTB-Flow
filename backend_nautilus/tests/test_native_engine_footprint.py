@@ -321,6 +321,73 @@ def test_naked_vpoc_visit_and_aging_matches_actor():
     assert native.footprint_on_bar('5m', value.ts_event, float(value.close)) == reference._registry.writes
 
 
+def test_nan_quantity_is_ingested_like_actor():
+    import math
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    native = IndicatorEngine()
+    native.footprint_seed(START)
+    value = tick(START + 1)
+    value.size = float('nan')
+    reference.on_trade_tick(value)
+    expected = dict(reference._registry.writes)
+    actual = dict(native.footprint_on_trade(value.ts_event, float(value.price), value.size, False))
+    assert expected['footprint_live_trade_count_1h'] == actual['footprint_live_trade_count_1h'] == 1
+    for result in (expected, actual):
+        entry = result['footprint_live_profile_1h'][0]
+        assert math.isnan(entry['buy_vol']) and math.isnan(entry['total_vol'])
+        assert entry['trade_count'] == 1
+
+
+def test_infinite_price_raises_overflow_like_actor():
+    reference = Actor(FootprintCalculator)
+    native = IndicatorEngine()
+    native.footprint_seed(START)
+    value = tick(START + 1, float('inf'))
+    with pytest.raises(OverflowError):
+        reference.on_trade_tick(value)
+    with pytest.raises(OverflowError):
+        native.footprint_on_trade(value.ts_event, float('inf'), 1.0, False)
+
+
+@pytest.mark.parametrize('close', [0.0, float('nan')])
+def test_naked_close_without_direction(close):
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    native = IndicatorEngine()
+    native.footprint_seed(START)
+    value = tick(START + 1, 94000.0)
+    reference.on_trade_tick(value)
+    native.footprint_on_trade(value.ts_event, 94000.0, 1.0, False)
+    reference._registry.writes.clear()
+    closing = bar(START + P)
+    closing.close = close
+    reference.on_bar(closing)
+    actual = dict(native.footprint_on_bar('5m', closing.ts_event, close))
+    expected = dict(reference._registry.writes)
+    assert expected['naked_vpoc_count_5m'] == actual['naked_vpoc_count_5m'] == 1
+    assert expected['naked_vpoc_nearest_below_5m'] is None
+    assert actual['naked_vpoc_nearest_below_5m'] is None
+
+
+def test_visited_naked_vpoc_history_is_bounded():
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    native = IndicatorEngine()
+    native.footprint_seed(START)
+    for period in range(70):
+        for n in range(10):
+            value = tick(START + period * P + n + 1, 94000.0)
+            reference.on_trade_tick(value)
+            native.footprint_on_trade(value.ts_event, 94000.0, 1.0, False)
+        closing = bar(START + (period + 1) * P)
+        reference.on_bar(closing)
+        native.footprint_on_bar('5m', closing.ts_event, float(closing.close))
+    expected = reference._calc.naked_vpoc_tracker._vpocs['5m']
+    assert len(expected) == 11
+    assert native.footprint_naked_len('5m') == len(expected)
+
+
 def test_nan_price_raises_like_actor():
     reference = Actor(FootprintCalculator)
     native = IndicatorEngine()

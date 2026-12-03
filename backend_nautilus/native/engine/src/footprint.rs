@@ -52,6 +52,10 @@ type PendingState = (i64, f64, f64, bool, u64);
 pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i64, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>);
 
 impl Footprint {
+    pub(crate) fn naked_len(&self, tf: &str) -> usize {
+        ["5m", "15m", "1h", "4h", "1D"].iter().position(|&name| name == tf)
+            .and_then(|i| self.naked.get(i)).map_or(0, Vec::len)
+    }
     pub(crate) fn state(&self) -> FootprintState {
         let active = self.active.iter().map(|bar| bar.as_ref().map(|b| (b.start_ms, b.end_ms, b.levels.iter().map(|(&price, v)| (price, v.buy, v.sell, v.count)).collect(), b.awaiting, b.last_trade_ms))).collect();
         let pending = self.pending.iter().map(|q| q.iter().map(|t| (t.timestamp_ms, t.price, t.quantity, t.buyer_maker, t.sequence)).collect()).collect();
@@ -66,8 +70,9 @@ impl Footprint {
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let ts = ts_ns.div_euclid(1_000_000);
         if self.active.first().is_none_or(|bar| bar.is_none()) { self.seed(ts); }
-        if ts > 0 && price > 0.0 && qty > 0.0 || ts > 0 && price.is_nan() && qty > 0.0 {
+        if ts > 0 && !(price <= 0.0) && !(qty <= 0.0) {
             if price.is_nan() { return Err(pyo3::exceptions::PyValueError::new_err("cannot convert float NaN to integer")); }
+            if price.is_infinite() { return Err(pyo3::exceptions::PyOverflowError::new_err("cannot convert float infinity to integer")); }
             let level = (price / 10.0).floor() as i64 * 10;
             let needed = self.active.iter().filter(|b| b.as_ref().is_some_and(|b| ts > b.end_ms)).count();
             while self.pending_count + needed > 50_000 {
@@ -146,7 +151,7 @@ impl Footprint {
             let profile = build_profile(py, &fp)?;
             let get = |key: &str| -> PyResult<Py<PyAny>> { if let Some(ref p)=profile { Ok(p.get_item(key)?.unwrap().unbind()) } else if ["profile","single_prints","high_vol_nodes","low_vol_nodes"].contains(&key) { Ok(PyList::empty(py).into_any().unbind()) } else { Ok(0.0_f64.into_pyobject(py)?.into_any().unbind()) } };
             let vpoc: f64 = get("vpoc")?.bind(py).extract()?;
-            if vpoc > 0.0 { let tol = [0.0001,0.0003,0.0003,0.0005,0.0005][i]; if !self.naked[i].iter().any(|x| !x.2 && (x.0-vpoc).abs()/vpoc < tol) { self.naked[i].push((vpoc,0,false)); if self.naked[i].iter().filter(|x| !x.2).count() > 50 { if let Some(pos) = self.naked[i].iter().position(|x| !x.2) { self.naked[i].remove(pos); } } } for e in &mut self.naked[i] { if !e.2 { e.1 += 1; } } }
+            if vpoc > 0.0 { let tol = [0.0001,0.0003,0.0003,0.0005,0.0005][i]; if !self.naked[i].iter().any(|x| !x.2 && (x.0-vpoc).abs()/vpoc < tol) { self.naked[i].push((vpoc,0,false)); let mut naked: Vec<_> = self.naked[i].iter().copied().filter(|x| !x.2).collect(); let visited: Vec<_> = self.naked[i].iter().copied().filter(|x| x.2).collect(); if naked.len() > 50 { naked.drain(..naked.len()-50); } naked.extend(visited.into_iter().rev().take(10).collect::<Vec<_>>().into_iter().rev()); self.naked[i] = naked; } for e in &mut self.naked[i] { if !e.2 { e.1 += 1; } } }
             for key in ["vpoc","vah","val","profile","single_prints","poc_delta","high_vol_nodes","low_vol_nodes"] { writes.push((format!("footprint_{key}_{tf}"),get(key)?)); }
             for (j, name) in names.iter().enumerate() {
                 let mut entries: Vec<(f64, f64, u64)> = self.naked[j].iter().filter(|e| !e.2).map(|e| (e.0, if close > 0.0 {(e.0-close)/close*100.0} else {0.0}, e.1)).collect();
@@ -155,8 +160,8 @@ impl Footprint {
                     ordered.sort_by(|a,b| a.0.total_cmp(&b.0));
                     entries = ordered.into_iter().map(|(_, e)| e).collect();
                 }
-                let above = entries.iter().find(|e| e.1 > 0.0 && e.1.abs() <= 3.0); let below = entries.iter().find(|e| e.1 <= 0.0 && e.1.abs() <= 3.0);
-                writes.push((format!("naked_vpoc_count_{name}"), entries.iter().filter(|e| close <= 0.0 || e.1.abs() <= 5.0).count().into_pyobject(py)?.into_any().unbind()));
+                let above = entries.iter().find(|e| close > 0.0 && e.1 > 0.0 && e.1.abs() <= 3.0); let below = entries.iter().find(|e| close > 0.0 && e.1 <= 0.0 && e.1.abs() <= 3.0);
+                writes.push((format!("naked_vpoc_count_{name}"), entries.iter().filter(|e| !(close > 0.0) || e.1.abs() <= 5.0).count().into_pyobject(py)?.into_any().unbind()));
                 for (suffix, entry, field) in [("nearest_above",above,0),("nearest_below",below,0),("nearest_above_dist",above,1),("nearest_below_dist",below,1),("nearest_above_bars",above,2),("nearest_below_bars",below,2)] {
                     let val = match entry { None => py.None(), Some(e) if field == 0 => e.0.into_pyobject(py)?.into_any().unbind(), Some(e) if field == 1 => super::pynum::py_round(e.1,4)?.into_pyobject(py)?.into_any().unbind(), Some(e) => e.2.into_pyobject(py)?.into_any().unbind() }; writes.push((format!("naked_vpoc_{suffix}_{name}"),val));
                 }
