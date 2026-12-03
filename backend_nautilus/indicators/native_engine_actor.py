@@ -22,7 +22,7 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "942c5e5f01d85e458ee270708021acd0c85274e1f97982dce5481a4c771e2dbf"
+NATIVE_ENGINE_SHA256 = "b3f86787414a4e9912019617b4e1c6333dca22672681ff9d08c13646f737245b"
 
 
 class NativeEngineActor(OHLCVActor):
