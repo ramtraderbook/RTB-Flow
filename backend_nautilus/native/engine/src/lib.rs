@@ -3,6 +3,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use std::collections::VecDeque;
+mod pynum;
 mod price_levels;
 mod aggressive;
 mod vwap_multiperiod;
@@ -156,4 +157,4 @@ impl IndicatorEngine {
 }
 
 #[pymodule]
-fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { module.add_class::<IndicatorEngine>()?; Ok(()) }
+fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { module.add_class::<IndicatorEngine>()?; module.add_function(wrap_pyfunction!(pynum::pynum_round, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_sum, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_pow, module)?)?; Ok(()) }
