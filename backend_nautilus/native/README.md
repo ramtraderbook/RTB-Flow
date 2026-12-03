@@ -49,8 +49,8 @@ inputs outside the exactly representable VP range are rejected.
 
 ## Indicator engine skeleton (`engine/`)
 
-`rtb_indicator_engine` contains OHLCV, PriceLevels and Aggressive calculators
-with ordered registry-write output. Calendar and seed operations reuse the Python tracker
+`rtb_indicator_engine` contains OHLCV, PriceLevels, AggressiveOrderTracker and
+VwapMultiperiod calculators with ordered registry-write output. Calendar and seed operations reuse the Python tracker
 helpers, and decimal rounding calls CPython `round` for exactness.
 `RTB_NATIVE_ENGINE=ohlcv,price_levels,aggressive,vwap_multiperiod` selects the native hosts in
 their canonical actor slots; each name can be selected independently and unset

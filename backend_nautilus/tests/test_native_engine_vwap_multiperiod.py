@@ -323,3 +323,36 @@ def test_regression_reseed_retains_daily_bars(monkeypatch, tmp_path):
     writes = engine.vwap_multiperiod_on_trade(stamp + 1_000_000_000, 100000.0, 1.0)
     actual = {engine.key_table()[key]: value for key, value in writes}
     assert actual["vwap_annual"] == actor._calc.get_indicators()["vwap_annual"]
+
+
+def test_warmed_vwap_uses_prior_sim_time_for_zero_timestamp(tmp_path):
+    from nautilus_trader.model.data import TradeTick
+    from nautilus_trader.model.enums import AggressorSide
+    from nautilus_trader.model.identifiers import InstrumentId, TradeId
+    from nautilus_trader.model.objects import Price, Quantity
+    from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class Recorder:
+        def __init__(self):
+            self.writes = []
+
+        def set(self, key, value):
+            self.writes.append((key, value))
+
+    python, rust = Recorder(), Recorder()
+    params = dict(data_dir=tmp_path, replay_start_ms=1)
+    reference = VwapMultiperiodActor(python, **params)
+    candidate = NativeEngineActor(rust, slot="vwap_multiperiod", **params)
+    reference._seed()
+    candidate._seed()
+    for i, (t, p) in enumerate(((1_000_000, "100000.0"), (0, "102000.0"), (251_000_000, "100000.0")), 1):
+        tick = TradeTick(
+            InstrumentId.from_str("BTCUSDT-PERP.BINANCE"), Price.from_str(p),
+            Quantity.from_str("0.010"), AggressorSide.BUYER, TradeId(str(i)), t, 251_000_000,
+        )
+        reference.on_trade_tick(tick)
+        candidate.on_trade_tick(tick)
+        assert rust.writes == python.writes
+    assert len(python.writes) == 120
+    assert dict(python.writes)["vwap_weekly"] == 100666.67
