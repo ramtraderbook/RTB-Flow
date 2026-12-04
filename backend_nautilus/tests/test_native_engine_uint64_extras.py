@@ -174,6 +174,7 @@ SLOTS = {
     "cvd": ("orderflow.cvd_actor", "CVDActor"),
     "delta": ("orderflow.delta_actor", "DeltaActor"),
     "changepoint": ("orderflow.changepoint_actor", "ChangepointActor"),
+    "oi_signals": ("orderflow.oi_signals_actor", "OISignalsActor"),
     "imbalance": ("orderflow.imbalance_actor", "ImbalanceActor"),
     "absorption": ("orderflow.absorption_actor", "AbsorptionActor"),
     "extras": ("orderflow.aggtrade_extras_actor", "AggTradeOrderFlowExtrasActor"),

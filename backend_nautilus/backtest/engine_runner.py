@@ -194,6 +194,15 @@ def _make_flow_confluence_actor(registry, data_dir, engine=None):
     return FlowConfluenceActor(registry=registry)
 
 
+def _make_oi_signals_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "oi_signals" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="oi_signals", engine=engine)
+    from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
+    return OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+
+
 def _make_changepoint_actor(registry, data_dir, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "changepoint" in native_engine_selection():
@@ -298,7 +307,7 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "changepoint" in selection or "flow_confluence" in selection:
+    if "oi_signals" in selection or "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "changepoint" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
             if actor._native_slot == "net_positions" and "net_positions" in selection:
@@ -315,6 +324,8 @@ def _canonical_actor_name(actor):
                 return "FlowConfluenceActor"
             if actor._native_slot == "trapped" and "trapped" in selection:
                 return "TrappedActor"
+            if actor._native_slot == "oi_signals" and "oi_signals" in selection:
+                return "OISignalsActor"
             if actor._native_slot == "changepoint" and "changepoint" in selection:
                 return "ChangepointActor"
             if actor._native_slot == "level_rejection" and "level_rejection" in selection:
@@ -1525,9 +1536,7 @@ def build_registry_and_actors(
     # ── 18. OISignalsActor ────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OISignalsActor...", flush=True)
-    oi_signals_actor = reg(OISignalsActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
+    oi_signals_actor = reg(_make_oi_signals_actor(registry, data_dir, engine=shared_engine))
     oi_signals_actor._setup_bar_types()
     oi_signals_actor._seed_all()
 
@@ -1931,7 +1940,7 @@ def build_raw_actors_and_strategy(
         ("TradeVelocityActor", _make_velocity_actor(registry, data_dir, engine=shared_engine)),
         ("LevelRejectionActor", _make_level_rejection_actor(registry, data_dir, engine=shared_engine)),
         ("FlowConfluenceActor", _make_flow_confluence_actor(registry, data_dir, engine=shared_engine)),
-        ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("OISignalsActor", _make_oi_signals_actor(registry, data_dir, engine=shared_engine)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry)),
     ]

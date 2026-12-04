@@ -21,7 +21,7 @@ from nautilus_trader.model.data import Bar
 from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
-from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.indicators.native_engine_actor import NativeEngineActor, _oi_signals_values
 from backend_nautilus.native.engine_native import IndicatorEngine
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
@@ -90,6 +90,7 @@ def trade(actor, registry, engine, ns, price=100.0, size=1.0):
 
 def close(actor, registry, engine, tf, ns, oi, delta, empty=False):
     value = bar(ns // 1000000, tf)
+    value.open = 100.0
     value.ts_event = ns
     if empty:
         p = Price.from_str('100')
@@ -99,8 +100,10 @@ def close(actor, registry, engine, tf, ns, oi, delta, empty=False):
     registry.set('delta_' + tf, delta)
     registry.events.clear()
     expected = outcome(lambda: actor.on_bar(value))
-    actual = outcome(lambda: engine.oi_signals_on_bar(tf, ns, oi, delta,
-                                                       float(value.open), float(value.close)))
+    def native_close():
+        values = _oi_signals_values(oi, lambda: delta, value)
+        return [] if values is None else engine.oi_signals_on_bar(tf, ns, *values)
+    actual = outcome(native_close)
     compare(expected, actual, registry.events)
     assert actor._oi_lookup.calls[-1] == ms
 
@@ -197,6 +200,7 @@ def test_host_start_resume_and_external_reads_are_borrow_free(monkeypatch, tmp_p
         for tf in TFS:
             left.set('delta_' + tf, i); right.set('delta_' + tf, i)
             value = bar(ts, tf)
+            value.open = 100.0
             actor.on_trade_tick(tick(ts, 100)); host.on_trade_tick(tick(ts, 100))
             actor.on_bar(value); host.on_bar(value)
             assert_writes_equal(right.events, left.events)
@@ -213,6 +217,7 @@ def test_host_start_resume_and_external_reads_are_borrow_free(monkeypatch, tmp_p
     for tf in TFS:
         left.set('delta_' + tf, 13); resumed_registry.set('delta_' + tf, 13)
         value = bar(ts, tf)
+        value.open = 100.0
         actor.on_bar(value); resumed.on_bar(value)
         assert_writes_equal(resumed_registry.events, left.events)
     assert published == []

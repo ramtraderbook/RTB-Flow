@@ -25,7 +25,7 @@ from backend_nautilus.signals.models import SignalCondition, Strategy
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_NATIVE_SLOTS = frozenset({"net_positions", "funding", "oi_tracker", "general_accumulators", "vwap", "ohlcv", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "absorption", "extras", "velocity", "flow_ema", "level_rejection", "trapped", "changepoint", "flow_confluence"})
+SUPPORTED_NATIVE_SLOTS = frozenset({"net_positions", "funding", "oi_tracker", "general_accumulators", "vwap", "ohlcv", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "absorption", "extras", "velocity", "flow_ema", "level_rejection", "trapped", "changepoint", "flow_confluence", "oi_signals"})
 
 
 def native_engine_selection() -> frozenset[str]:

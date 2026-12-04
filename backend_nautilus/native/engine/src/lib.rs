@@ -303,7 +303,7 @@ impl IndicatorEngine {
     }
     fn oi_signals_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.oi_signals.seed(); Vec::new() }
     fn oi_signals_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn oi_signals_on_bar(&mut self, _py: Python<'_>, _tf: &str, _ts_ns: i128, _oi: Option<f64>, _delta: f64, _open: f64, _close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
+    fn oi_signals_on_bar(&mut self, py: Python<'_>, tf: &str, _ts_ns: i128, oi: Option<f64>, delta: f64, open: f64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_signals.on_bar(py, tf, oi, delta, open, close) }
     fn oi_signals_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.oi_signals.snapshot(py) }
     fn changepoint_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.changepoint.seed(); Vec::new() }
     fn changepoint_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }

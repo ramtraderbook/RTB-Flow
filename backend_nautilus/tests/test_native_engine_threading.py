@@ -14,7 +14,7 @@ from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
 from backend_nautilus.tests.test_footprint_live_boundary import START, bar
 
 SLOTS = ('ohlcv,price_levels,aggressive,vwap_multiperiod,volume_profile,bar_stats,'
-         'footprint,sweep,cvd,delta,changepoint,imbalance,extras,velocity,flow_ema,absorption,'
+         'footprint,sweep,cvd,delta,changepoint,oi_signals,imbalance,extras,velocity,flow_ema,absorption,'
          'level_rejection,trapped,flow_confluence,vwap,general_accumulators,'
          'oi_tracker,funding,net_positions')
 

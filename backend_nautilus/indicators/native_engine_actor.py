@@ -44,10 +44,24 @@ from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarm
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
+from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_signals_logger
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'bcf30d4d7be93fb2d0597407484a7c8a2aa1036e2fb42da3b9f5eb50e44decc8'
+NATIVE_ENGINE_SHA256 = '7f7c48294719c602933d29825b63d7ae0e9500d232b601379f0d8595caeb75c0'
+
+
+def _oi_signals_values(oi, delta_get, bar):
+    """Normalize external values in the reference actor's statement order."""
+    if type(oi) not in (float, type(None)):
+        raise TypeError("oi signals OI requires exact float or None")
+    if oi is None:
+        return None
+    delta = delta_get()
+    if type(delta) not in (int, float, str, bool, type(None)):
+        raise TypeError("oi signals delta requires a plain builtin value")
+    delta = 0.0 if delta is None else float(delta)
+    return (oi, delta, float(bar.open), float(bar.close))
 
 
 def _changepoint_delta(value):
@@ -201,7 +215,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "oi_signals": "OISignalsActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -229,9 +243,9 @@ class NativeEngineActor(OHLCVActor):
             for event in reference._events:
                 _check_net_event(event)
             self._engine.net_positions_seed(reference._events)
-        if slot in ("bar_stats", "oi_tracker"):
+        if slot in ("bar_stats", "oi_tracker", "oi_signals"):
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
-            self._warned_missing_oi = False
+            self._warned_missing_oi = {tf: False for tf in self._tfs} if slot == "oi_signals" else False
 
     def seed_from_aggtrades(
         self, trades: Iterable[dict], *, replay_start_ms: int,
@@ -279,7 +293,7 @@ class NativeEngineActor(OHLCVActor):
             self._seed_from_klines()
             self.subscribe_trade_ticks(self._instrument_id)
             self.subscribe_bars(self._bar_type_1d)
-        elif self._native_slot == "changepoint":
+        elif self._native_slot in ("changepoint", "oi_signals"):
             self._setup_bar_types()
             self._subscribe_all()
             self._seed_all()
@@ -418,6 +432,11 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "oi_signals":
+            self._engine.oi_signals_seed()
+            for tf in self._tfs:
+                self._is_warmed_up[tf] = True
+            return
         if self._native_slot == "changepoint":
             self._engine.changepoint_seed()
             return
@@ -661,7 +680,7 @@ class NativeEngineActor(OHLCVActor):
             for key, value in self._engine.vwap_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
             return
-        if self._native_slot in ("flow_confluence", "changepoint"):
+        if self._native_slot in ("flow_confluence", "changepoint", "oi_signals"):
             return
         if self._native_slot == "trapped":
             for key, value in self._engine.trapped_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
@@ -799,6 +818,28 @@ class NativeEngineActor(OHLCVActor):
             for key, value in self._engine.flow_confluence_emit(long, short, signal):
                 self._registry.set(key, value)
             return
+        if self._native_slot == "oi_signals":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            ms = bar.ts_event // 1_000_000
+            oi = self._oi_lookup.get(ms)
+            if type(oi) not in (float, type(None)):
+                raise TypeError("oi signals OI requires exact float or None")
+            if oi is None:
+                if not self._warned_missing_oi.get(tf, False):
+                    oi_signals_logger.warning(
+                        "OISignalsActor: no OI data for bar_close_ms=%d (tf=%s) - "
+                        "skipping OI signal computation for this bar (NOT fabricating "
+                        "0.0). Further gaps in this contiguous window are silenced "
+                        "until data resumes.", ms, tf)
+                    self._warned_missing_oi[tf] = True
+                return
+            self._warned_missing_oi[tf] = False
+            values = _oi_signals_values(oi, lambda: self._registry.get(f"delta_{tf}"), bar)
+            for key, value in self._engine.oi_signals_on_bar(tf, bar.ts_event, *values):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "changepoint":
             tf = _bar_type_to_tf(bar.bar_type)
             if tf is None:
@@ -927,6 +968,7 @@ class NativeEngineActor(OHLCVActor):
             boundary = 8 + 5 * 7 if closed else len(writes)
             for key, value in writes[:boundary]:
                 self._registry.set(key, value)
+
             if closed:
                 indicators = dict(writes[:8])
                 snapshot = FootprintSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=indicators, tf=tf)

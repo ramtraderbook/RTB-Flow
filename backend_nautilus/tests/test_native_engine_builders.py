@@ -209,7 +209,7 @@ def _representative_selections():
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats', 'GeneralAccumulatorsActor': 'general_accumulators', 'OITrackerActor': 'oi_tracker',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
-        'DeltaActor': 'delta', 'ChangepointActor': 'changepoint', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
+        'DeltaActor': 'delta', 'OISignalsActor': 'oi_signals', 'ChangepointActor': 'changepoint', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
         'LevelRejectionActor': 'level_rejection', 'TrappedActor': 'trapped',
         'FlowConfluenceActor': 'flow_confluence',
