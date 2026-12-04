@@ -189,3 +189,14 @@ def test_host_full_lifecycle_and_ordered_writes(monkeypatch, tmp_path):
         actor.on_bar(value)
         host.on_bar(value)
     assert_writes_equal(right.events, left.events)
+
+
+def test_restore_rejects_simultaneous_confirmations():
+    engine = IndicatorEngine()
+    state = list(pickle.loads(engine.__getstate__()))
+    index = engine.checkpoint_slot_names().index('level_rejection')
+    slot = list(state[index])
+    slot[2] = (True, True, 100., 'VWAP', 1.)
+    state[index] = tuple(slot)
+    with pytest.raises(ValueError, match='invalid level_rejection state'):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))

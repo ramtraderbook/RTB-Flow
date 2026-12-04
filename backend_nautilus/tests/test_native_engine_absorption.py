@@ -217,3 +217,23 @@ def test_host_lifecycle_seed_publication_and_resume(monkeypatch, tmp_path):
         assert expected[1] == actual[1]
         assert_writes_equal([('data', actual[2]), ('before', actual[3])],
                             [('data', expected[2]), ('before', expected[3])])
+
+
+def test_native_close_tick_is_processed_by_host(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = AbsorptionActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='absorption')
+    actor.publish_data = lambda *_: None
+    host.publish_data = lambda *_: None
+    for i in range(5):
+        value = bar(i * 300000, '5m')
+        actor.on_bar(value); host.on_bar(value)
+    left.events.clear(); right.events.clear()
+    value = tick(1000, 100.)
+    value.size = 2.
+    value.trade_id = 'NATIVE-CLOSE-1000000000'
+    actor.on_trade_tick(value); host.on_trade_tick(value)
+    assert left.events
+    assert_writes_equal(right.events, left.events)
+    assert_writes_equal([('state', host._engine.absorption_state())], [('state', {tf: actor._calc.get_all_indicators(tf) for tf in TIMEFRAMES})])

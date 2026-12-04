@@ -39,14 +39,16 @@ impl Trapped {
         }
         Ok(())
     }
-    pub(crate) fn close_period(&mut self, tf: usize) {
+    pub(crate) fn close_period(&mut self, py: Python<'_>, tf: usize) -> PyResult<()> {
         let buf = &self.state.0[tf];
         if buf.is_empty() {
             self.state.2[tf] += 1;
-            return;
+            return Ok(());
         }
-        let mut volumes: Vec<f64> = buf.iter().map(|(_, buy, sell)| buy + sell).collect();
-        volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Python's list.sort implements its exact stable '<' semantics even for NaNs.
+        let volumes = PyList::new(py, buf.iter().map(|(_, buy, sell)| buy + sell))?;
+        volumes.call_method0("sort")?;
+        let volumes: Vec<f64> = volumes.extract()?;
         let p75 = volumes[(volumes.len() * 3 / 4).min(volumes.len() - 1)];
         self.state.3[tf].push(p75);
         let max_age = [96, 64, 24, 42, 30][tf];
@@ -65,6 +67,7 @@ impl Trapped {
         self.state.1[tf].retain(|v| current - v.3 <= max_age);
         self.state.0[tf].clear();
         self.state.2[tf] += 1;
+        Ok(())
     }
     fn zones(&self, tf: usize) -> PyResult<(Vec<Zone>, Vec<Zone>)> {
         let price = self.state.6;
@@ -144,7 +147,7 @@ impl Trapped {
     }
     pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name, _)| *name == tf) else { return Ok(Vec::new()); };
-        self.close_period(i);
+        self.close_period(py, i)?;
         let (longs, shorts) = self.zones(i)?;
         self.snapshot(i, event as f64 / 1e9, &longs, &shorts)?;
         let indicators = self.indicators(py, i)?;

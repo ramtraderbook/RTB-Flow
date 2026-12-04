@@ -96,7 +96,17 @@ impl LevelRejection {
     }
     pub(crate) fn state(&self) -> LevelRejectionState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: LevelRejectionState) -> PyResult<()> {
-        if state.0.iter().any(|(_, kind)| !["VPOC", "VAH", "VAL", "NAKED_VPOC", "VWAP"].contains(&kind.as_str())) {
+        let confirmed = state.2.0 || state.2.1;
+        let invalid_result = (state.2.0 && state.2.1)
+            || (confirmed && (state.2.2.is_none() || state.2.3.is_none()))
+            || (!confirmed && (state.2.2.is_some() || state.2.3.is_some() || state.2.4 != 0.0));
+        let invalid_watch = if state.1.0 {
+            !["FROM_ABOVE", "FROM_BELOW"].contains(&state.1.4.as_str())
+                || !["VPOC", "VAH", "VAL", "NAKED_VPOC", "VWAP"].contains(&state.1.3.as_str())
+        } else {
+            state.1.2 != 0.0 || !state.1.3.is_empty() || !state.1.4.is_empty() || state.1.5 != 0.0
+        };
+        if invalid_result || invalid_watch || state.0.iter().any(|(_, kind)| !["VPOC", "VAH", "VAL", "NAKED_VPOC", "VWAP"].contains(&kind.as_str())) {
             return Err(PyValueError::new_err("invalid level_rejection state"));
         }
         self.state = state;

@@ -38,7 +38,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "7ea6e55980bce3d384100df0ff0a5f46148235485a9eb7d5cdc25b0e65e83677"
+NATIVE_ENGINE_SHA256 = 'e352971833cf21dff09233981ed6f2a466a88a1ca30472acb47c239b10afef79'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -354,8 +354,6 @@ class NativeEngineActor(OHLCVActor):
             self._apply_extras(self._engine.extras_on_trade(tick.ts_event, tick.ts_init, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
             return
         if self._native_slot == "absorption":
-            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
-                return
             for key, value in self._engine.absorption_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
             return

@@ -200,3 +200,15 @@ def test_host_full_on_start_publication_and_resume(monkeypatch, tmp_path):
         assert isinstance(n[2], TrappedSnapshot)
         assert p[1] == n[1]
         assert_writes_equal([('data', nk), ('before', n[3])], [('data', pk), ('before', p[3])])
+
+
+def test_nan_percentile_matches_python_and_never_panics():
+    for count in range(2, 30):
+        for pos in range(count):
+            actor, registry, engine = pair()
+            for i in range(count):
+                size = float('nan') if i == pos else float(count - i)
+                trade(actor, registry, engine, 1000 + i, 10000. + 50 * i, size)
+            close(actor, registry, engine, 300000, '5m')
+            trade(actor, registry, engine, 300001, 1000., 1.)
+            close(actor, registry, engine, 600000, '5m')
