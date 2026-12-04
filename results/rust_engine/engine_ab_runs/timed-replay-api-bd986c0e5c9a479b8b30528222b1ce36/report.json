@@ -1,0 +1,82 @@
+{
+  "boundary": "perf_counter immediately before replay_one_day through engine.end; excludes loading/sorting dataframe, setup, hashing, artifact comparison and metrics calculation; includes replay feed conversion/sorting, on_start, validation, finalization and identical sys.setprofile diagnostic callback overhead on both lanes",
+  "command": "\"C:\\Users\\Administrator\\orca\\workspaces\\RTB-Flow-v1.0\\master\\.worktrees\\nautilus-1231\\.venv-1231\\Scripts\\python.exe\" -B results/rust_engine/time_real_replay_api.py",
+  "final_pilot": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "median_seconds": {
+    "off": 83.11696374975145,
+    "on": 49.581307949498296
+  },
+  "pairs": [
+    {
+      "compared_fields": [
+        "strategy",
+        "plan",
+        "logical",
+        "yaml_sha256",
+        "ticks",
+        "bar_counts",
+        "on_start_count",
+        "decisions",
+        "evaluations",
+        "signals",
+        "fills",
+        "trades",
+        "equity",
+        "metrics"
+      ],
+      "counts": {
+        "evaluations": 28,
+        "fills": 16,
+        "signals": 5,
+        "ticks": 399219,
+        "trades": 5
+      },
+      "order": [
+        "off",
+        "on"
+      ],
+      "seconds": {
+        "off": 83.56613609939814,
+        "on": 49.627069499343634
+      }
+    },
+    {
+      "compared_fields": [
+        "strategy",
+        "plan",
+        "logical",
+        "yaml_sha256",
+        "ticks",
+        "bar_counts",
+        "on_start_count",
+        "decisions",
+        "evaluations",
+        "signals",
+        "fills",
+        "trades",
+        "equity",
+        "metrics"
+      ],
+      "counts": {
+        "evaluations": 28,
+        "fills": 16,
+        "signals": 5,
+        "ticks": 399219,
+        "trades": 5
+      },
+      "order": [
+        "on",
+        "off"
+      ],
+      "seconds": {
+        "off": 82.66779140010476,
+        "on": 49.53554639965296
+      }
+    }
+  ],
+  "pilot_after": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "pilot_before": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "revision": "faf29aa5e1b8a1a62611bc3a5748f37da7814f5d",
+  "scope": "Replay API workload only; not CLI equivalence or promotion evidence",
+  "status": "match"
+}
