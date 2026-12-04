@@ -30,16 +30,53 @@ fn trend(values: &[f64]) -> PyResult<&'static str> {
     let pct = if ym > 0.0 { slope / ym * 100.0 } else { 0.0 };
     Ok(if pct > 0.05 { "rising" } else if pct < -0.05 { "falling" } else { "flat" })
 }
-fn calc_divergence(py: Python<'_>) -> PyResult<PyValue> {
+fn calc_divergence(py: Python<'_>, history: &[(f64, f64, Option<f64>)], current_price: f64, change: Option<f64>, ts: f64) -> PyResult<PyValue> {
+    let prices: Vec<(f64, f64)> = history.iter().filter_map(|x| x.2.map(|price| (price, x.1))).collect();
+    let reference = find(&prices, ts - 3_600_000.0, 600_000.0);
+    let price_change = match reference {
+        Some(price) if price > 0.0 && current_price > 0.0 => Some(py_round((current_price - price) / price * 100.0, 4)?),
+        _ => None,
+    };
+    let oi_up = change.is_some_and(|x| x > 0.3);
+    let oi_down = change.is_some_and(|x| x < -0.3);
+    let price_up = price_change.is_some_and(|x| x > 0.15);
+    let price_down = price_change.is_some_and(|x| x < -0.15);
+    let (kind, signal) = if oi_up && price_down { ("OI_UP_PRICE_DOWN", "SHORT_SQUEEZE_RISK") }
+        else if oi_up && price_up { ("OI_UP_PRICE_UP", "TREND_CONFIRM") }
+        else if oi_down && price_up { ("OI_DOWN_PRICE_UP", "SHORT_COVERING") }
+        else if oi_down && price_down { ("OI_DOWN_PRICE_DOWN", "CAPITULATION") }
+        else { ("NEUTRAL", "NEUTRAL") };
     let d = PyDict::new(py);
-    d.set_item("type", "NEUTRAL")?; d.set_item("signal", "NEUTRAL")?;
-    d.set_item("oi_change_pct", 0.0)?; d.set_item("price_change_pct", 0.0)?;
+    d.set_item("type", kind)?; d.set_item("signal", signal)?;
+    d.set_item("oi_change_pct", change.unwrap_or(0.0))?; d.set_item("price_change_pct", price_change.unwrap_or(0.0))?;
     Ok(d.into_any().unbind())
 }
-fn calc_flush(py: Python<'_>) -> PyResult<PyValue> {
+fn calc_flush(py: Python<'_>, history: &[(f64, f64, Option<f64>)], current_price: f64, oi: f64, ts: f64) -> PyResult<PyValue> {
+    let mut detected = false;
+    let mut magnitude = 0.0;
+    let mut direction: Option<&str> = None;
+    let mut minutes = 0i64;
+    if history.len() >= 2 {
+        let recent: Vec<_> = history.iter().filter(|x| ts - 300_000.0 <= x.1 && x.1 <= ts).collect();
+        let mut maximum = if recent.is_empty() { history.last().unwrap() } else { recent[0] };
+        for entry in recent.iter().skip(1) { if entry.0 > maximum.0 { maximum = entry; } }
+        let drop = if maximum.0 > 0.0 { (maximum.0 - oi) / maximum.0 * 100.0 } else { 0.0 };
+        if drop > 1.5 {
+            let window = py_round((ts - maximum.1) / 60_000.0, 0)?;
+            if window <= 5.0 {
+                if let Some(price) = maximum.2.filter(|p| *p != 0.0) {
+                    if current_price > 0.0 {
+                        if current_price < price { direction = Some("LONG_LIQUIDATION"); }
+                        else if current_price > price { direction = Some("SHORT_LIQUIDATION"); }
+                    }
+                }
+                detected = true; magnitude = py_round(drop, 4)?; minutes = window as i64;
+            }
+        }
+    }
     let d = PyDict::new(py);
-    d.set_item("detected", false)?; d.set_item("magnitude_pct", 0.0)?;
-    d.set_item("direction", py.None())?; d.set_item("window_minutes", 0)?;
+    d.set_item("detected", detected)?; d.set_item("magnitude_pct", magnitude)?;
+    d.set_item("direction", direction)?; d.set_item("window_minutes", minutes)?;
     Ok(d.into_any().unbind())
 }
 fn extrema(values: &[f64], fallback: f64) -> (f64, f64) {
@@ -150,7 +187,8 @@ impl OiTracker {
         d.set_item("oi_change_1h_pct", c1)?; d.set_item("oi_change_4h_pct", c4)?; d.set_item("oi_change_day_pct", cd)?;
         d.set_item("oi_high_24h", py_round(high, 4)?)?; d.set_item("oi_low_24h", py_round(low, 4)?)?;
         d.set_item("oi_percentile_24h", pct)?; d.set_item("oi_percentile_week", week)?;
-        d.set_item("oi_divergence", calc_divergence(py)?)?; d.set_item("oi_flush", calc_flush(py)?)?;
+        d.set_item("oi_divergence", calc_divergence(py, &self.state.0, self.state.6, c1, ts)?)?;
+        d.set_item("oi_flush", calc_flush(py, &self.state.0, self.state.6, oi, ts)?)?;
         d.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.unbind()))).collect()
     }
     pub(crate) fn state(&self) -> OiState { self.state.clone() }

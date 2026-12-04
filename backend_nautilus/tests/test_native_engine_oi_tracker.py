@@ -104,6 +104,34 @@ def test_seed_and_trade_order_throttle_and_missing_data(make_pair, monkeypatch):
     assert registry.get('oi_current') == rows[base + 3600000]
 
 
+@pytest.mark.parametrize('oi,price,kind,signal', [
+    (1100.0, 90.0, 'OI_UP_PRICE_DOWN', 'SHORT_SQUEEZE_RISK'),
+    (1100.0, 110.0, 'OI_UP_PRICE_UP', 'TREND_CONFIRM'),
+    (900.0, 110.0, 'OI_DOWN_PRICE_UP', 'SHORT_COVERING'),
+    (900.0, 90.0, 'OI_DOWN_PRICE_DOWN', 'CAPITULATION'),
+])
+def test_divergence_after_checkpoint(make_pair, monkeypatch, oi, price, kind, signal):
+    base = START // 300000 * 300000
+    actor, registry, engine = make_pair({base: 1000.0, base + 3600000: oi})
+    start(actor, engine, monkeypatch)
+    compare_trade(actor, registry, engine, base, 100.0)
+    engine = pickle.loads(pickle.dumps(engine))
+    compare_trade(actor, registry, engine, base + 3600000, price)
+    assert registry.get('oi_divergence')['type'] == kind
+    assert registry.get('oi_divergence')['signal'] == signal
+
+
+@pytest.mark.parametrize('price,direction', [(90.0, 'LONG_LIQUIDATION'), (110.0, 'SHORT_LIQUIDATION'), (100.0, None)])
+def test_flush_after_checkpoint(make_pair, monkeypatch, price, direction):
+    base = START // 300000 * 300000
+    actor, registry, engine = make_pair({base: 1000.0, base + 300000: 980.0})
+    start(actor, engine, monkeypatch)
+    compare_trade(actor, registry, engine, base, 100.0)
+    engine = pickle.loads(pickle.dumps(engine))
+    compare_trade(actor, registry, engine, base + 300000, price)
+    assert registry.get('oi_flush') == {'detected': True, 'magnitude_pct': 2.0, 'direction': direction, 'window_minutes': 5}
+
+
 def test_seed_is_idempotent_and_missing_history_degrades(make_pair, monkeypatch):
     actor, registry, engine = make_pair()
     start(actor, engine, monkeypatch)
