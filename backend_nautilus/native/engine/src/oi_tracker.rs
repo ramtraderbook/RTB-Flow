@@ -1,6 +1,53 @@
 //! Checkpointable skeleton for the OI tracker actor.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use crate::pynum::{py_round, py_fsum_builtin, py_pow};
+type PyValue = Py<PyAny>;
+type Writes = Vec<(String, PyValue)>;
+
+fn window(history: &[(f64, f64)], start: f64, end: f64) -> Vec<f64> {
+    history.iter().filter(|x| start <= x.1 && x.1 <= end).map(|x| x.0).collect()
+}
+fn find(history: &[(f64, f64)], target: f64, tolerance: f64) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None;
+    for &(value, ts) in history {
+        let distance = (ts - target).abs();
+        if best.is_none() || distance < best.unwrap().1 { best = Some((value, distance)); }
+    }
+    best.filter(|x| x.1 <= tolerance).map(|x| x.0)
+}
+fn trend(values: &[f64]) -> PyResult<&'static str> {
+    let n = values.len();
+    if n < 3 { return Ok("flat"); }
+    let xm = (n - 1) as f64 / 2.0;
+    let ym = py_fsum_builtin(values, 0.0) / n as f64;
+    let numerator: Vec<f64> = values.iter().enumerate().map(|(i, v)| (i as f64 - xm) * (v - ym)).collect();
+    let denominator: Vec<f64> = (0..n).map(|i| py_pow(i as f64 - xm, 2.0)).collect::<PyResult<_>>()?;
+    let denom = py_fsum_builtin(&denominator, 0.0);
+    if denom == 0.0 { return Ok("flat"); }
+    let slope = py_fsum_builtin(&numerator, 0.0) / denom;
+    let pct = if ym > 0.0 { slope / ym * 100.0 } else { 0.0 };
+    Ok(if pct > 0.05 { "rising" } else if pct < -0.05 { "falling" } else { "flat" })
+}
+fn calc_divergence(py: Python<'_>) -> PyResult<PyValue> {
+    let d = PyDict::new(py);
+    d.set_item("type", "NEUTRAL")?; d.set_item("signal", "NEUTRAL")?;
+    d.set_item("oi_change_pct", 0.0)?; d.set_item("price_change_pct", 0.0)?;
+    Ok(d.into_any().unbind())
+}
+fn calc_flush(py: Python<'_>) -> PyResult<PyValue> {
+    let d = PyDict::new(py);
+    d.set_item("detected", false)?; d.set_item("magnitude_pct", 0.0)?;
+    d.set_item("direction", py.None())?; d.set_item("window_minutes", 0)?;
+    Ok(d.into_any().unbind())
+}
+fn extrema(values: &[f64], fallback: f64) -> (f64, f64) {
+    let Some((&first, rest)) = values.split_first() else { return (fallback, fallback); };
+    let (mut low, mut high) = (first, first);
+    for &v in rest { if v < low { low = v; } if v > high { high = v; } }
+    (low, high)
+}
 
 // short history (OI, timestamp, optional price), long history, weekly OI,
 // price history, sampling timestamps, current price, period and actor flags.
@@ -31,21 +78,22 @@ impl OiTracker {
         if let Some((_, ts)) = self.state.1.last() { self.state.4 = *ts; self.state.5 = *ts; }
         Ok(())
     }
-    pub(crate) fn on_trade(&mut self, ts: u64, price: f64, oi: Option<f64>) -> PyResult<()> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: u64, price: f64, oi: Option<f64>) -> PyResult<Writes> {
         self.state.6 = price;
         let period = ts / 300_000 * 300_000;
-        if period <= self.state.7 { return Ok(()); }
+        if period <= self.state.7 { return Ok(Vec::new()); }
         self.state.7 = period;
         match oi {
-            None => { self.state.9 = true; Ok(()) }
-            Some(oi) => { self.state.9 = false; self.sample(oi, ts) }
+            None => { self.state.9 = true; Ok(Vec::new()) }
+            Some(oi) => { self.state.9 = false; self.sample(oi, ts)?; self.compute_indicators(py, oi, ts as f64) }
         }
     }
-    pub(crate) fn inject_live(&mut self, oi: f64, ts: u64) -> PyResult<()> {
+    pub(crate) fn inject_live(&mut self, py: Python<'_>, oi: f64, ts: u64) -> PyResult<Writes> {
         let period = ts / 300_000 * 300_000;
-        if period <= self.state.7 { return Ok(()); }
+        if period <= self.state.7 { return Ok(Vec::new()); }
         self.state.7 = period;
-        self.sample(oi, ts)
+        self.sample(oi, ts)?;
+        self.compute_indicators(py, oi, ts as f64)
     }
     fn sample(&mut self, oi: f64, ts: u64) -> PyResult<()> {
         let t = ts as f64;
@@ -58,13 +106,52 @@ impl OiTracker {
             self.state.1.push((crate::pynum::py_round(oi, 4)?, t));
             if self.state.1.len() > 48 { self.state.1.remove(0); }
             self.state.4 = t;
-            if t - self.state.5 >= 1_800_000.0 {
-                self.state.2.push(oi);
-                if self.state.2.len() > 336 { self.state.2.remove(0); }
-                self.state.5 = t;
-            }
+            self.feed_history_week(oi, t);
         }
         Ok(())
+    }
+    fn feed_history_week(&mut self, oi: f64, ts: f64) {
+        if ts - self.state.5 >= 1_800_000.0 {
+            self.state.2.push(oi);
+            if self.state.2.len() > 336 { self.state.2.remove(0); }
+            self.state.5 = ts;
+        }
+    }
+    fn compute_indicators(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
+        let short: Vec<(f64, f64)> = self.state.0.iter().map(|x| (x.0, x.1)).collect();
+        let long = &self.state.1;
+        let t1 = trend(&window(&short, ts - 3_600_000.0, ts))?;
+        let t4 = trend(&window(long, ts - 14_400_000.0, ts))?;
+        let change = |target, tolerance| -> PyResult<Option<f64>> {
+            match find(long, target, tolerance) {
+                Some(v) if v != 0.0 => Ok(Some(py_round((oi - v) / v * 100.0, 4)?)),
+                _ => Ok(None),
+            }
+        };
+        let c1 = change(ts - 3_600_000.0, 2_700_000.0)?;
+        let c4 = change(ts - 14_400_000.0, 5_400_000.0)?;
+        let cd = change(ts - 86_400_000.0, 3_600_000.0)?;
+        let vals: Vec<f64> = long.iter().map(|x| x.0).collect();
+        let (low, high) = extrema(&vals, oi);
+        let day_min = if oi < low { oi } else { low };
+        let day_max = if oi > high { oi } else { high };
+        let range = day_max - day_min;
+        let pct = if range > 0.0 { py_round((oi - day_min) / range * 100.0, 1)? } else { 50.0 };
+        let week = if self.state.2.len() >= 10 {
+            let (low, high) = extrema(&self.state.2, oi);
+            let low = if oi < low { oi } else { low };
+            let high = if oi > high { oi } else { high };
+            let range = high - low;
+            Some(if range > 0.0 { py_round((oi - low) / range * 100.0, 1)? } else { 50.0 })
+        } else { None };
+        let d = PyDict::new(py);
+        d.set_item("oi_current", py_round(oi, 4)?)?;
+        d.set_item("oi_trend_1h", t1)?; d.set_item("oi_trend_4h", t4)?;
+        d.set_item("oi_change_1h_pct", c1)?; d.set_item("oi_change_4h_pct", c4)?; d.set_item("oi_change_day_pct", cd)?;
+        d.set_item("oi_high_24h", py_round(high, 4)?)?; d.set_item("oi_low_24h", py_round(low, 4)?)?;
+        d.set_item("oi_percentile_24h", pct)?; d.set_item("oi_percentile_week", week)?;
+        d.set_item("oi_divergence", calc_divergence(py)?)?; d.set_item("oi_flush", calc_flush(py)?)?;
+        d.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.unbind()))).collect()
     }
     pub(crate) fn state(&self) -> OiState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: OiState) -> PyResult<()> {

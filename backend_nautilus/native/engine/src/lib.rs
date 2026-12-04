@@ -274,8 +274,8 @@ impl IndicatorEngine {
     fn general_accumulators_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.general_accumulators.on_bar(py, tf, ts_event_ns, ts_init_ns, volume) }
     fn general_accumulators_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.general_accumulators.snapshot(py) }
     fn oi_tracker_seed(&mut self, date_from_ms: u64, lookup_map: std::collections::HashMap<u64, f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.seed(date_from_ms, lookup_map)?; Ok(Vec::new()) }
-    fn oi_tracker_on_trade(&mut self, _ts_ms: u64, _price: f64, _oi_or_none: Option<f64>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn oi_tracker_inject_live(&mut self, _oi: f64, _ts_ms: u64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn oi_tracker_on_trade(&mut self, py: Python<'_>, ts_ms: u64, price: f64, oi_or_none: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.on_trade(py, ts_ms, price, oi_or_none) }
+    fn oi_tracker_inject_live(&mut self, py: Python<'_>, oi: f64, ts_ms: u64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.inject_live(py, oi, ts_ms) }
     fn oi_tracker_state(&self) -> oi_tracker::OiState { self.oi_tracker.state() }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
