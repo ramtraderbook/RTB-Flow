@@ -156,9 +156,164 @@ impl Directional {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Oscillators {
+    count: usize, previous: Option<f64>, gain: f64, loss: f64,
+    highs: std::collections::VecDeque<f64>, lows: std::collections::VecDeque<f64>,
+    fast: std::collections::VecDeque<f64>, slow: std::collections::VecDeque<f64>, cross: CrossState, stoch_count: usize,
+}
+impl Oscillators {
+    pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) -> [Option<f64>; 4] {
+        self.count += 1;
+        let diff = self.previous.map_or(0.0, |prev| close - prev);
+        self.previous = Some(close);
+        let alpha = 1.0 / 14.0;
+        self.gain = diff.max(0.0) * alpha + (1.0 - alpha) * self.gain;
+        self.loss = (-diff).max(0.0) * alpha + (1.0 - alpha) * self.loss;
+        let rsi = if self.loss == 0.0 { 100.0 } else { (1.0 - 1.0 / (1.0 + self.gain / self.loss)) * 100.0 };
+        if self.highs.len() == 14 { self.highs.pop_front(); self.lows.pop_front(); }
+        self.highs.push_back(high); self.lows.push_back(low);
+        let highest = self.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lowest = self.lows.iter().copied().fold(f64::INFINITY, f64::min);
+        if highest != lowest {
+            self.stoch_count += 1;
+            let fast = (close - lowest) / (highest - lowest) * 100.0;
+            if self.fast.len() == 3 { self.fast.pop_front(); }
+            self.fast.push_back(fast);
+            let k = self.fast.iter().sum::<f64>() / self.fast.len() as f64;
+            if self.slow.len() == 3 { self.slow.pop_front(); }
+            self.slow.push_back(k);
+        }
+        let k = if self.fast.is_empty() { 0.0 } else { self.fast.iter().sum::<f64>() / self.fast.len() as f64 };
+        let d = if self.slow.is_empty() { 0.0 } else { self.slow.iter().sum::<f64>() / self.slow.len() as f64 };
+        let ready = self.count >= 17 && self.stoch_count >= 3;
+        let cross = self.cross.update(ready, k, d);
+        [(self.count >= 42).then_some(rsi), ready.then_some(k), ready.then_some(d), cross]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Volatility};
+    use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Oscillators, Volatility};
+
+    #[test]
+    fn oscillators_match_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+for tape in range(5):
+    actor = TechnicalIndicatorsActor(RegistryAdapter())
+    ind = actor._inds['5m']
+    for i in range(180):
+        close = 100000 if tape < 2 else (100000 + i * 7 if tape == 2 else 100000 + (i // 40 % 2 * 2 - 1) * (i % 40) * 23)
+        high = close + (i % 20 if tape == 1 else (i % 7 + 1 if tape >= 3 else 0))
+        low = close - (i % 20 if tape == 1 else (i % 5 + 2 if tape >= 3 else 0))
+        if tape == 4 and i % 30 >= 15:
+            close += 2000; high += 2000; low += 2000
+        bar = Bar(bt, Price.from_str(str(close)), Price.from_str(str(high)), Price.from_str(str(low)), Price.from_str(str(close)), Quantity.from_str('1'), i + 1, i + 1)
+        actor._update_indicators(ind, bar)
+        out = actor.get_indicators('5m')
+        print(' '.join(bits(out.get(k)) for k in ('rsi_5m', 'stoch_5m_k', 'stoch_5m_d', 'stoch_cross_5m')))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        for tape in 0..5 {
+            let mut state = Oscillators::default();
+            for i in 0..180 {
+                let mut close: i64 = if tape < 2 { 100000 } else if tape == 2 { 100000 + i * 7 } else { 100000 + (i / 40 % 2 * 2 - 1) * (i % 40) * 23 };
+                let mut high = close + if tape == 1 { i % 20 } else if tape >= 3 { i % 7 + 1 } else { 0 };
+                let mut low = close - if tape == 1 { i % 20 } else if tape >= 3 { i % 5 + 2 } else { 0 };
+                if tape == 4 && i % 30 >= 15 { close += 2000; high += 2000; low += 2000; }
+                let actual = state.update(high as f64, low as f64, close as f64).into_iter().map(|v| v.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()))).collect::<Vec<_>>().join(" ");
+                assert_eq!(actual, lines.next().expect("reference row"), "tape {tape}, bar {}", i + 1);
+            }
+        }
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn stochastic_flat_transition_matches_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+def actor():
+    a = TechnicalIndicatorsActor(RegistryAdapter())
+    return a, a._inds['5m']
+def feed(a, ind, i, h, l, c):
+    p = lambda x: Price.from_str(str(x))
+    a._update_indicators(ind, Bar(bt, p(c), p(h), p(l), p(c), Quantity.from_str('1'), i + 1, i + 1))
+    out = a.get_indicators('5m')
+    return [out[k] for k in ('stoch_5m_k', 'stoch_5m_d', 'stoch_cross_5m')]
+# Determine the moving-tape publication boundary from the installed actor.
+a, ind = actor()
+for i in range(1000):
+    c = 100000 + i * 7
+    if feed(a, ind, i, c + 2, c - 2, c)[0] is not None:
+        warmup = i + 1
+        break
+else:
+    raise AssertionError('actor never published stochastic')
+prefixes = sorted({0, 1, warmup - 1, warmup, warmup + 1, 100})
+for tape, prefix in enumerate(prefixes + [-1] + list(range(-2, -2 - warmup))):
+    a, ind = actor()
+    if prefix >= 0:
+        bars = [(100000, 100000, 100000)] * prefix
+        bars += [(100011, 100009, 100010)]
+        bars += [(100010 + (j % 9) * 7 + 3, 100010 + (j % 9) * 7 - 2, 100010 + (j % 9) * 7) for j in range(100)]
+    else:
+        moving = warmup + 10 if prefix == -1 else -prefix - 1
+        bars = [(100000 + j * 7 + 2, 100000 + j * 7 - 2, 100000 + j * 7) for j in range(moving)]
+        c = bars[-1][2]
+        bars += [(c, c, c)] * 100
+        bars += [(c + (j % 11) * 9 + 2, c + (j % 11) * 9 - 2, c + (j % 11) * 9) for j in range(100)]
+    for i, (h, l, c) in enumerate(bars):
+        out = feed(a, ind, i, h, l, c)
+        print(tape, i, h, l, c, *(bits(v) for v in out), int(ind.stoch.initialized), bits(ind.stoch.value_k), bits(ind.stoch.value_d))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut state = Oscillators::default();
+        let mut tape = usize::MAX;
+        for line in text.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let next_tape: usize = fields[0].parse().unwrap();
+            let bar: usize = fields[1].parse().unwrap();
+            if tape != next_tape { state = Oscillators::default(); tape = next_tape; }
+            let parse = |n: usize| fields[n].parse::<f64>().unwrap();
+            let actual = state.update(parse(2), parse(3), parse(4));
+            for (index, value) in actual[1..].iter().enumerate() {
+                let bits = value.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()));
+                assert_eq!(bits, fields[5 + index], "tape {tape}, bar {}, field {index}; actor initialized={} raw k={} d={}", bar + 1, fields[8], fields[9], fields[10]);
+            }
+        }
+    }
 
     #[test]
     fn directional_matches_actor_reference() {
