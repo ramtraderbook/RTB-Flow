@@ -333,8 +333,14 @@ class NativeEngineActor(OHLCVActor):
             writes = self._engine.cvd_on_bar(tf, bar.ts_event, bar.ts_init)
             snapshot = CVDSnapshot(**writes[-1][1])
             self._registry.set_snapshot(tf, snapshot)
-            regular = [self._registry.get(f"cvd_divergence_{t}") for t in CONFLUENCE_TFS]
-            hidden = [self._registry.get(f"cvd_divergence_hidden_{t}") for t in CONFLUENCE_TFS]
+            def direction(value):
+                if value == "BULLISH":
+                    return "BULLISH"
+                if value == "BEARISH":
+                    return "BEARISH"
+                return None
+            regular = [direction(self._registry.get(f"cvd_divergence_{t}")) for t in CONFLUENCE_TFS]
+            hidden = [direction(self._registry.get(f"cvd_divergence_hidden_{t}")) for t in CONFLUENCE_TFS]
             bullish, bearish = self._engine.cvd_confluence(regular, hidden)
             self._registry.set("cvd_divergence_bullish_confluence", bullish)
             self._registry.set("cvd_divergence_bearish_confluence", bearish)

@@ -250,6 +250,27 @@ def test_host_reads_cross_actor_confluence_at_each_bar(monkeypatch, tmp_path):
         assert_writes_equal(actual_registry.events, expected_registry.events)
 
 
+def test_host_nan_confluence_publishes_complete_snapshot(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = CVDActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='cvd', replay_start_ms=START)
+    published = []
+    actor.publish_data = lambda *_: published.append('python')
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_: published.append('native'))
+    for registry in (left, right):
+        registry.set('cvd_divergence_1h', float('nan'))
+        registry.events.clear()
+    value = bar(START + 300000, '5m')
+    actor.on_bar(value)
+    host.on_bar(value)
+    assert_writes_equal(right.events, left.events)
+    assert right.get('cvd_divergence_bullish_confluence') is False
+    assert right.get('cvd_divergence_bearish_confluence') is False
+    assert published == ['python', 'native']
+
+
 def test_full_on_start_seed_lifecycle(monkeypatch):
     actor, registry, engine = pair()
     calls = []
