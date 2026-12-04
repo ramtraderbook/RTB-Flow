@@ -559,7 +559,7 @@ impl LiquidationSlot {
             put!("long_value_usd",round(long_value,2)?); put!("short_value_usd",round(short_value,2)?);
             put!("total_volume",round(total_volume,6)?); put!("total_count",total_count);
             put!("total_value_usd",round(total_value,2)?); put!("imbalance_pct",round(imbalance,2)?);
-            put!("readiness",classification.readiness); put!("confidence_score",round(last.confidence,1)?);
+            put!("readiness",classification.readiness); put!("confidence_score",round(if current { 0.0 } else { last.confidence },1)?);
             put!("raw_dominant",dominant); put!("raw_signal",raw_signal); put!("raw_context",raw_context);
             let snapshot_mature = if current { mature } else { last.readiness == "mature" };
             put!("dominant",if snapshot_mature { dominant } else { "BALANCED" }); put!("signal",if snapshot_mature { raw_signal } else { "BALANCED" });

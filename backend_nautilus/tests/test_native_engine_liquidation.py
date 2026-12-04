@@ -252,6 +252,28 @@ def host_call(actor, host, left, right, value, is_bar=False):
     return expected
 
 
+def test_host_current_confidence_uses_current_period(monkeypatch, tmp_path):
+    actor, host, left, right = start_pair(monkeypatch, tmp_path)
+
+    def apply(method, value):
+        left.events.clear(); right.events.clear()
+        getattr(actor, method)(value); getattr(host, method)(value)
+        assert len(left.events) == len(right.events) == 145
+        assert_writes_equal(right.events, left.events)
+
+    apply('seed_events', [event(START, 95000, 2, 'SELL')])
+    value = bar(START + 300000, '5m')
+    value.open = Price.from_str('94900')
+    apply('on_bar', value)
+    apply('inject_liquidation_live', event(START + 301000, 95100, 3, 'BUY'))
+    values = dict(right.events)
+    assert values['liq_confidence_score_5m'] == 0.0
+    recent = values['liq_recent_list']
+    assert recent[-1]['confidence_score'] == 36.3
+    assert recent[-1]['summary_total_count'] == 2
+    assert recent[-1]['summary_total_value_usd'] == 475300.0
+
+
 def test_host_real_recorded_files_are_passive_and_filtered(monkeypatch, tmp_path):
     recorded_file(tmp_path, [event(START + 1000, side='BUY'), event(START - 1),
                              event(START + 100), event(START + 250)])
