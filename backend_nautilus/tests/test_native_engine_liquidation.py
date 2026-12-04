@@ -18,7 +18,7 @@ from nautilus_trader.model.data import Bar
 from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
-from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.indicators.native_engine_actor import NativeEngineActor, _liquidation_event
 from backend_nautilus.native.engine_native import IndicatorEngine
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
@@ -66,7 +66,7 @@ def pair(tmp_path):
 
 
 def seed(actor, registry, engine, events):
-    compare(registry, lambda: actor.seed_events(events), lambda: engine.liquidation_seed(events))
+    compare(registry, lambda: actor.seed_events(events), lambda: engine.liquidation_seed([_liquidation_event(ev) for ev in events]))
 
 
 def trade(actor, registry, engine, ns, price=100.0, size=1.0):
@@ -78,7 +78,7 @@ def trade(actor, registry, engine, ns, price=100.0, size=1.0):
     while idx < len(actor._events) and actor._events[idx]['timestamp'] <= ns // 1_000_000:
         due.append(actor._events[idx]); idx += 1
     compare(registry, lambda: actor.on_trade_tick(value),
-            lambda: engine.liquidation_on_trade(ns, due))
+            lambda: engine.liquidation_on_trade(ns, [_liquidation_event(ev) for ev in due]))
 
 
 def close(actor, registry, engine, ns, tf, empty=False):
@@ -93,7 +93,7 @@ def close(actor, registry, engine, ns, tf, empty=False):
     while idx < len(actor._events) and actor._events[idx]['timestamp'] <= ns // 1_000_000:
         due.append(actor._events[idx]); idx += 1
     compare(registry, lambda: actor.on_bar(value),
-            lambda: engine.liquidation_on_bar(tf, ns, float(value.open), float(value.close), due))
+            lambda: engine.liquidation_on_bar(tf, ns, float(value.open), float(value.close), [_liquidation_event(ev) for ev in due]))
 
 
 def test_seed_trade_throttle_and_passive_feed(tmp_path):
@@ -123,7 +123,7 @@ def test_live_injection_checkpoint_and_resume(tmp_path):
     seed(actor, registry, engine, [])
     for ev in (event(START), event(START + 1000, side='BUY')):
         compare(registry, lambda: actor.inject_liquidation_live(ev),
-                lambda: engine.liquidation_inject_live(ev))
+                lambda: engine.liquidation_inject_live(_liquidation_event(ev)))
     trade(actor, registry, engine, START * 1_000_000)
     before = engine.liquidation_state()
     engine = pickle.loads(pickle.dumps(engine))
@@ -131,6 +131,15 @@ def test_live_injection_checkpoint_and_resume(tmp_path):
     for tf in TFS:
         close(actor, registry, engine, (START + 3600000) * 1_000_000, tf)
     trade(actor, registry, engine, (START + 3600250) * 1_000_000)
+
+
+@pytest.mark.parametrize('bad', [True, object(), {'price': True}, {'quantity': object()}])
+def test_out_of_domain_event_does_not_mutate_engine(bad):
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    with pytest.raises(TypeError):
+        engine.liquidation_inject_live(_liquidation_event(bad))
+    assert engine.__getstate__() == before
 
 
 def test_malformed_checkpoint_by_slot_name():
