@@ -116,9 +116,98 @@ impl Volatility {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Directional {
+    count: usize,
+    previous: Option<(f64, f64)>,
+    positive: f64,
+    negative: f64,
+    atr: Volatility,
+    dx_seed: Vec<f64>,
+    adx: Option<f64>,
+    adx_fed: usize,
+}
+impl Directional {
+    pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) -> [Option<f64>; 3] {
+        self.count += 1;
+        let (pos, neg) = if let Some((prev_high, prev_low)) = self.previous {
+            let up = high - prev_high;
+            let down = prev_low - low;
+            (if up > down && up > 0.0 { up } else { 0.0 }, if down > up && down > 0.0 { down } else { 0.0 })
+        } else { (0.0, 0.0) };
+        self.previous = Some((high, low));
+        let alpha = 1.0 / 14.0;
+        self.positive = pos * alpha + (1.0 - alpha) * self.positive;
+        self.negative = neg * alpha + (1.0 - alpha) * self.negative;
+        let atr = self.atr.update(high, low, close)[0];
+        if self.count >= 14 {
+            self.adx_fed += 1;
+            let denom = self.positive + self.negative;
+            let dx = if denom > 0.0 { 100.0 * (self.positive - self.negative).abs() / denom } else { 0.0 };
+            if let Some(adx) = self.adx {
+                self.adx = Some((adx * 13.0 + dx) / 14.0);
+            } else {
+                self.dx_seed.push(dx);
+                if self.dx_seed.len() >= 14 { self.adx = Some(crate::pynum::py_fsum_builtin(&self.dx_seed, 0.0) / 14.0); }
+            }
+        }
+        let di = if self.count >= 42 { atr.filter(|&x| x > 0.0) } else { None };
+        [di.map(|x| 100.0 * self.positive / x), di.map(|x| 100.0 * self.negative / x), if self.adx_fed >= 84 { self.adx } else { None }]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Bollinger, CrossState, DirectAverages, Macd, Volatility};
+    use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Volatility};
+
+    #[test]
+    fn directional_matches_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+for tape in range(5):
+    actor = TechnicalIndicatorsActor(RegistryAdapter())
+    ind = actor._inds['5m']
+    for i in range(180):
+        close = 100000 if tape < 2 else (100000 + i * 7 if tape == 2 else 100000 + (i // 40 % 2 * 2 - 1) * (i % 40) * 23)
+        high = close + (i % 20 if tape == 1 else (i % 7 + 1 if tape >= 3 else 0))
+        low = close - (i % 20 if tape == 1 else (i % 5 + 2 if tape >= 3 else 0))
+        if tape == 4 and i % 30 >= 15:
+            close += 2000; high += 2000; low += 2000
+        bar = Bar(bt, Price.from_str(str(close)), Price.from_str(str(high)), Price.from_str(str(low)), Price.from_str(str(close)), Quantity.from_str('1'), i + 1, i + 1)
+        actor._update_indicators(ind, bar)
+        out = actor.get_indicators('5m')
+        print(' '.join(bits(out.get(k)) for k in ('dmi_plus_5m', 'dmi_minus_5m', 'adx_5m')))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        for tape in 0..5 {
+            let mut state = Directional::default();
+            for i in 0..180 {
+                let mut close: i64 = if tape < 2 { 100000 } else if tape == 2 { 100000 + i * 7 } else { 100000 + (i / 40 % 2 * 2 - 1) * (i % 40) * 23 };
+                let mut high = close + if tape == 1 { i % 20 } else if tape >= 3 { i % 7 + 1 } else { 0 };
+                let mut low = close - if tape == 1 { i % 20 } else if tape >= 3 { i % 5 + 2 } else { 0 };
+                if tape == 4 && i % 30 >= 15 { close += 2000; high += 2000; low += 2000; }
+                let actual = state.update(high as f64, low as f64, close as f64).into_iter().map(|v| v.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()))).collect::<Vec<_>>().join(" ");
+                assert_eq!(actual, lines.next().expect("reference row"), "tape {tape}, bar {}", i + 1);
+            }
+        }
+        assert!(lines.next().is_none());
+    }
 
     #[test]
     fn volatility_matches_actor_reference() {
