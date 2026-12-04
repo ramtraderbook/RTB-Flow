@@ -62,6 +62,20 @@ def test_extras_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     assert _compute_hash_for_backend_nautilus() != python_hash
 
 
+def test_absorption_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    assert 'absorption' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_absorption_actor(RegistryAdapter(), tmp_path, 1), AbsorptionActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'absorption')
+    native = engine_runner._make_absorption_actor(RegistryAdapter(), tmp_path, 1)
+    assert native._native_slot == 'absorption'
+    assert engine_runner._canonical_actor_name(native) == 'AbsorptionActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_imbalance_is_a_supported_native_slot():
     assert 'imbalance' in SUPPORTED_NATIVE_SLOTS
 
@@ -98,7 +112,7 @@ def _representative_selections():
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
-        'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance',
+        'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]

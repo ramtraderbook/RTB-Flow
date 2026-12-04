@@ -131,6 +131,15 @@ def _make_delta_actor(registry, data_dir, replay_start_ms, engine=None):
     return DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms)
 
 
+def _make_absorption_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "absorption" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="absorption", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    return AbsorptionActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_imbalance_actor(registry, data_dir, replay_start_ms, imbalance_warmup_trades, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "imbalance" in native_engine_selection():
@@ -208,7 +217,7 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
             if actor._native_slot == "flow_ema" and "flow_ema" in selection:
@@ -217,6 +226,8 @@ def _canonical_actor_name(actor):
                 return "TradeVelocityActor"
             if actor._native_slot == "extras" and "extras" in selection:
                 return "AggTradeOrderFlowExtrasActor"
+            if actor._native_slot == "absorption" and "absorption" in selection:
+                return "AbsorptionActor"
             if actor._native_slot == "imbalance" and "imbalance" in selection:
                 return "ImbalanceActor"
             if actor._native_slot == "delta" and "delta" in selection:
@@ -1326,9 +1337,7 @@ def build_registry_and_actors(
     # ── 12. AbsorptionActor ───────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AbsorptionActor...", flush=True)
-    absorption_actor = reg(AbsorptionActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    absorption_actor = reg(_make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     try:
         for tf in _ALL_TFS:
             absorption_actor._bar_types[tf] = _abs_bar(instrument_id, tf)
@@ -1825,9 +1834,7 @@ def build_raw_actors_and_strategy(
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", _make_flow_ema_actor(registry, data_dir, instrument_id, engine=shared_engine)),
         ("AggressiveOrderTrackerActor", aggressive_actor),
-        ("AbsorptionActor", AbsorptionActor(
-            registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-        )),
+        ("AbsorptionActor", _make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("ImbalanceActor", _make_imbalance_actor(registry, data_dir, replay_start_ms,
                                                   resolved_imbalance_warmup_trades, engine=shared_engine)),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),

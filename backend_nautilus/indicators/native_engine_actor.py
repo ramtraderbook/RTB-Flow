@@ -29,6 +29,7 @@ from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapsho
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, TIMEFRAMES as CVD_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _ALL_TFS, _bar_type_to_tf as _imbalance_tf
+from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor, AbsorptionSnapshot, _make_bar_type_agg as _absorption_bar, _bar_type_to_tf as _absorption_tf
 from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
@@ -79,7 +80,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -125,6 +126,13 @@ class NativeEngineActor(OHLCVActor):
         elif self._native_slot == "extras":
             # The Python actor starts unseeded and does not reset on resume.
             AggTradeOrderFlowExtrasActor.on_start(self)
+        elif self._native_slot == "absorption":
+            for tf in _ALL_TFS:
+                self._bar_types[tf] = _absorption_bar(self._instrument_id, tf)
+            self._seed_all_from_klines()
+            self.subscribe_trade_ticks(self._instrument_id)
+            for bar_type in self._bar_types.values():
+                self.subscribe_bars(bar_type)
         elif self._native_slot == "imbalance":
             ImbalanceActor.on_start(self)
         elif self._native_slot == "delta":
@@ -158,6 +166,14 @@ class NativeEngineActor(OHLCVActor):
             AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
+
+    def seed_history(self, tf, klines, replay_start_ms):
+        self._engine.absorption_seed(tf, klines, replay_start_ms)
+
+    def _seed_all_from_klines(self):
+        reference = AbsorptionActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
+        reference.seed_history = self.seed_history
+        reference._seed_all_from_klines()
 
     _schedule_daily_reset = DeltaActor._schedule_daily_reset
     _schedule_delta_alert = DeltaActor._schedule_delta_alert
@@ -295,6 +311,12 @@ class NativeEngineActor(OHLCVActor):
                 return
             self._apply_extras(self._engine.extras_on_trade(tick.ts_event, tick.ts_init, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
             return
+        if self._native_slot == "absorption":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.absorption_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "imbalance":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -364,6 +386,17 @@ class NativeEngineActor(OHLCVActor):
             tf = _extras_tf(bar.bar_type)
             if tf is not None:
                 self._apply_extras(self._engine.extras_on_bar(tf, bar.ts_event, bar.ts_init))
+            return
+        if self._native_slot == "absorption":
+            tf = _absorption_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.absorption_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = AbsorptionSnapshot(**value)
+                    self.publish_data(DataType(AbsorptionSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
             return
         if self._native_slot == "imbalance":
             tf = _imbalance_tf(bar.bar_type)
