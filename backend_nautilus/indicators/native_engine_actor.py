@@ -35,7 +35,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "4e25066e0129f85cce9dd0019535bf98666cbefd30738674e9787f44d7a39130"
+NATIVE_ENGINE_SHA256 = "57e68454c353838a4f7009e3a6c28a9feaebe6c9b249a7ad087b79d78963279c"
 
 
 def _check_pre_epoch_bar(bar, tf):

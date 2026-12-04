@@ -14,6 +14,7 @@ import pickle
 from datetime import datetime, timezone
 
 import pytest
+import numpy as np
 from nautilus_trader.common.component import MessageBus, TestClock as Clock
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
@@ -87,6 +88,35 @@ def test_delta_events_and_missing_values(tf):
         deliver(actor, registry, engine, tf, indicators, START * 1_000_000 + i)
     assert_writes_equal(list(engine.flow_ema_state().items()),
                         [(name, actor._calc.get(name)) for name in TIMEFRAMES])
+
+
+class FloatSubclass(float):
+    pass
+
+
+@pytest.mark.parametrize('first', [7, True, np.float32(7.25), np.float64(7.25), FloatSubclass(7.25)])
+@pytest.mark.parametrize('checkpoint', [False, True])
+def test_first_value_type_and_later_recurrence(first, checkpoint, tmp_path):
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = FlowEmaActor(left, INSTRUMENT)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_ema')
+    for value in (first, 2.5, np.float32(-1.25)):
+        obj = snapshot('5m', {'delta_5m': value}, 1)
+        actor.on_data(obj)
+        host.on_data(obj)
+        expected = left.events[-1]
+        actual = right.events[-1]
+        assert actual[0] == expected[0]
+        assert type(actual[1]) is type(expected[1])
+        assert actual[1] == expected[1]
+        state = host._engine.flow_ema_state()['5m']
+        assert type(state) is type(actor._calc.get('5m'))
+        assert state == actor._calc.get('5m')
+        if checkpoint:
+            host._engine = pickle.loads(pickle.dumps(host._engine))
+            restored = host._engine.flow_ema_state()['5m']
+            assert type(restored) is type(actor._calc.get('5m'))
+            assert restored == actor._calc.get('5m')
 
 
 def test_no_trade_or_bar_writes_even_at_throttle_boundaries():

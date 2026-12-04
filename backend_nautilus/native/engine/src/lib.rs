@@ -219,14 +219,14 @@ impl IndicatorEngine {
         let mut slots: Vec<Bound<'_, PyAny>> = base.iter().collect();
         slots.push(self.extras.state().into_pyobject(py)?.into_any());
         slots.push(self.velocity.state().into_pyobject(py)?.into_any());
-        slots.push(self.flow_ema.state().into_pyobject(py)?.into_any());
+        slots.push(self.flow_ema.state(py)?.into_any());
         let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
         let state = py.import("pickle")?.call_method1("loads", (data,))?.cast_into::<PyTuple>()?;
         if state.len() != 15 { return Err(PyValueError::new_err("invalid engine state")); }
-        let flow_ema: Vec<Option<f64>> = state.get_item(14)?.extract().map_err(|_| PyValueError::new_err("invalid flow_ema state"))?;
+        let flow_ema = state.get_item(14)?.cast_into::<PyList>().map_err(|_| PyValueError::new_err("invalid flow_ema state"))?;
         if flow_ema.len() != 5 { return Err(PyValueError::new_err("invalid flow_ema state")); }
         let velocity: velocity::VelocityState = state.get_item(13)?.extract().map_err(|_| PyValueError::new_err("invalid velocity state"))?;
         let extras: extras::ExtrasState = state.get_item(12)?.extract().map_err(|_| PyValueError::new_err("invalid extras state"))?;
@@ -236,7 +236,7 @@ impl IndicatorEngine {
         let imbalance: imbalance::ImbalanceState = imbalance.extract(py).map_err(|_| PyValueError::new_err("invalid imbalance state"))?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
         self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint)?; self.sweep.restore(sweep)?; self.cvd.restore(cvd)?; self.delta.restore(delta)?; self.imbalance.restore(imbalance)?; self.extras.restore(extras)?; self.velocity.restore(velocity)?; self.flow_ema.restore(flow_ema)?; Ok(())
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint)?; self.sweep.restore(sweep)?; self.cvd.restore(cvd)?; self.delta.restore(delta)?; self.imbalance.restore(imbalance)?; self.extras.restore(extras)?; self.velocity.restore(velocity)?; self.flow_ema.restore(&flow_ema)?; Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;
