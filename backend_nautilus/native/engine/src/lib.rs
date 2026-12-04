@@ -231,7 +231,7 @@ impl IndicatorEngine {
     fn velocity_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.velocity.snapshot(py) }
     fn flow_confluence_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.flow_confluence.seed(); Vec::new() }
     fn flow_confluence_on_trade(&self, _ts_ns: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn flow_confluence_on_bar(&self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64, _inputs: &Bound<'_, PyAny>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn flow_confluence_on_bar(&self, py: Python<'_>, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64, inputs: &Bound<'_, PyDict>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_confluence.on_bar(py, inputs) }
     fn flow_confluence_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_confluence.snapshot(py) }
     fn flow_ema_seed(&mut self) {}
     fn flow_ema_on_trade(&self, _ts_event_ns: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }

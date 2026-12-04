@@ -38,7 +38,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "517595c90f45e26e5e9eaaf3814a66921e5d7dc09faa8607f293f11ffcf66d97"
+NATIVE_ENGINE_SHA256 = "7ea6e55980bce3d384100df0ff0a5f46148235485a9eb7d5cdc25b0e65e83677"
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -93,7 +93,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -135,7 +135,7 @@ class NativeEngineActor(OHLCVActor):
     def on_start(self):
         if self._native_slot == "trapped":
             TrappedActor.on_start(self)
-        elif self._native_slot == "level_rejection":
+        elif self._native_slot in ("level_rejection", "flow_confluence"):
             self._setup_bar_types()
             self._subscribe_all()
             self._seed_all()
@@ -205,6 +205,11 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "flow_confluence":
+            self._engine.flow_confluence_seed()
+            for tf in self._tfs:
+                self._is_warmed_up[tf] = True
+            return
         if self._native_slot == "level_rejection":
             self._engine.level_rejection_seed()
             for tf in self._tfs:
@@ -325,6 +330,8 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "flow_confluence":
+            return
         if self._native_slot == "trapped":
             for key, value in self._engine.trapped_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
@@ -413,6 +420,15 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "flow_confluence":
+            keys = ("cvd_direction_1h", "cvd_direction_4h", "delta_dominance_15m",
+                    "value_area_state_4h", "vwap_session_position", "absorption_active_15m")
+            values = {key: self._registry.get(key) for key in keys}
+            if values["absorption_active_15m"] is None:
+                values["volume_15m_unusual"] = self._registry.get("volume_15m_unusual")
+            for key, value in self._engine.flow_confluence_on_bar("", bar.ts_event, bar.ts_init, values):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "trapped":
             tf = _trapped_tf(bar.bar_type)
             if tf is None:

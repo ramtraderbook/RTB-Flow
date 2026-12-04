@@ -90,6 +90,20 @@ def test_absorption_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     assert _compute_hash_for_backend_nautilus() != python_hash
 
 
+def test_flow_confluence_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
+    assert 'flow_confluence' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_flow_confluence_actor(RegistryAdapter(), tmp_path), FlowConfluenceActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'flow_confluence')
+    native = engine_runner._make_flow_confluence_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'flow_confluence'
+    assert engine_runner._canonical_actor_name(native) == 'FlowConfluenceActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_trapped_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
     from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
@@ -143,6 +157,7 @@ def _representative_selections():
         'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
         'LevelRejectionActor': 'level_rejection', 'TrappedActor': 'trapped',
+        'FlowConfluenceActor': 'flow_confluence',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
     assert set(ordered) == SUPPORTED_NATIVE_SLOTS
