@@ -274,3 +274,16 @@ def test_host_full_start_seed_checkpoint_resume(monkeypatch, tmp_path):
     resumed.on_trade_tick(tick(START + 3_600_500, 100))
     assert_writes_equal(resumed_registry.events, left.events)
     assert published == []
+
+
+def test_restore_rejects_malformed_cached_result_atomically():
+    engine = IndicatorEngine()
+    engine.funding_seed(events(1))
+    before = engine.funding_state()
+    slots = list(pickle.loads(engine.__getstate__()))
+    funding = list(slots[22])
+    funding[7] = b""
+    slots[22] = tuple(funding)
+    with pytest.raises(ValueError, match="invalid funding state"):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.funding_state() == before

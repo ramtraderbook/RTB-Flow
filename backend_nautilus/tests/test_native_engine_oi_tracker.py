@@ -308,3 +308,23 @@ def test_host_full_start_and_pre_restore_writes(make_pair, monkeypatch, tmp_path
     actor.on_trade_tick(compare)
     host.on_trade_tick(compare)
     assert_writes_equal(right.events, left.events)
+
+
+def test_lookup_live_injection_same_period_matches_reference(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = OITrackerActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot="oi_tracker")
+    class InjectingLookup:
+        def __init__(self, target):
+            self.target = target
+        def get(self, ts):
+            self.target.inject_oi_live(22.0, ts)
+            return 11.0
+    actor._oi_lookup = InjectingLookup(actor)
+    host._oi_lookup = InjectingLookup(host)
+    value = tick(300000, 100)
+    actor.on_trade_tick(value)
+    host.on_trade_tick(value)
+    assert left.get("oi_current") == 11.0
+    assert_writes_equal(right.events, left.events)

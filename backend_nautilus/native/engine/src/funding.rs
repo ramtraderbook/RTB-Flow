@@ -68,5 +68,13 @@ impl Funding {
         let result = Self::writes(self.snapshot(py)?); self.state.6 = ns.div_euclid(1_000_000); Ok(result)
     }
     pub(crate) fn state(&self) -> FundingState { self.state.clone() }
-    pub(crate) fn restore(&mut self, state: FundingState) -> PyResult<()> { if state.0.len() > 48 || (state.5 && state.7.is_none()) { return Err(PyValueError::new_err("invalid funding state")); } self.state = state; Ok(()) }
+    pub(crate) fn restore(&mut self, py: Python<'_>, state: FundingState) -> PyResult<()> {
+        if state.0.len() > 48 || (state.5 && state.7.is_none()) { return Err(PyValueError::new_err("invalid funding state")); }
+        if let Some(bytes) = &state.7 {
+            let decoded = py.import("pickle").and_then(|p| p.call_method1("loads", (PyBytes::new(py, bytes),)))
+                .map_err(|_| PyValueError::new_err("invalid funding state"))?;
+            decoded.cast::<PyDict>().map_err(|_| PyValueError::new_err("invalid funding state"))?;
+        }
+        self.state = state; Ok(())
+    }
 }

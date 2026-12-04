@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '02d25a84b4b281f058ae5e66e802e4db1b6e86a4cda945b04198bfe0428be0a1'
+NATIVE_ENGINE_SHA256 = '6b9d0d22e082d224733ca8d5236a33ccf8e8ee3a032d74d64b1d89af7cf8d102'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -440,7 +440,7 @@ class NativeEngineActor(OHLCVActor):
             period = (ts // 300_000) * 300_000
             state = self._engine.oi_tracker_state()
             oi = None
-            if period > state[7]:
+            if self._engine.oi_tracker_begin_trade(ts, price):
                 oi = self._oi_lookup.get(period)
                 if oi is None and not state[9]:
                     oi_logger.warning(
@@ -448,8 +448,8 @@ class NativeEngineActor(OHLCVActor):
                         "update for this period (NOT fabricating 0.0). Further gaps "
                         "in this contiguous window are silenced until data resumes.", period,
                     )
-            for key, value in self._engine.oi_tracker_on_trade(ts, price, oi):
-                self._registry.set(key, value)
+                for key, value in self._engine.oi_tracker_finish_trade(ts, oi):
+                    self._registry.set(key, value)
             return
         if self._native_slot == "general_accumulators":
             self._engine.general_accumulators_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)

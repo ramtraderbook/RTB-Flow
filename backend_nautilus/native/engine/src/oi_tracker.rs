@@ -116,10 +116,17 @@ impl OiTracker {
         Ok(())
     }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: u64, price: f64, oi: Option<f64>) -> PyResult<Writes> {
+        if !self.begin_trade(ts, price) { return Ok(Vec::new()); }
+        self.finish_trade(py, ts, oi)
+    }
+    pub(crate) fn begin_trade(&mut self, ts: u64, price: f64) -> bool {
         self.state.6 = price;
         let period = ts / 300_000 * 300_000;
-        if period <= self.state.7 { return Ok(Vec::new()); }
+        if period <= self.state.7 { return false; }
         self.state.7 = period;
+        true
+    }
+    pub(crate) fn finish_trade(&mut self, py: Python<'_>, ts: u64, oi: Option<f64>) -> PyResult<Writes> {
         match oi {
             None => { self.state.9 = true; Ok(Vec::new()) }
             Some(oi) => { self.state.9 = false; self.sample(oi, ts as f64)?; self.compute_indicators(py, oi, ts as f64) }
