@@ -94,9 +94,80 @@ impl Bollinger {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Volatility {
+    count: usize,
+    previous_close: Option<f64>,
+    atr14: f64,
+    atr20: f64,
+    middle: f64,
+}
+impl Volatility {
+    pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) -> [Option<f64>; 4] {
+        self.count += 1;
+        let tr = match self.previous_close { Some(prev) => (high - low).max((high - prev).abs()).max((low - prev).abs()), None => high - low };
+        self.previous_close = Some(close);
+        if self.count == 1 { self.atr14 = tr; self.atr20 = tr; }
+        self.atr14 = tr * (1.0 / 14.0) + (1.0 - 1.0 / 14.0) * self.atr14;
+        self.atr20 = tr * (1.0 / 20.0) + (1.0 - 1.0 / 20.0) * self.atr20;
+        ema_update(&mut self.middle, (high + low + close) / 3.0, 20, self.count == 1);
+        let ready = self.count >= 60;
+        [(self.count >= 42).then_some(self.atr14), ready.then_some(self.middle + 2.0 * self.atr20), ready.then_some(self.middle), ready.then_some(self.middle - 2.0 * self.atr20)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Bollinger, CrossState, DirectAverages, Macd};
+    use super::{Bollinger, CrossState, DirectAverages, Macd, Volatility};
+
+    #[test]
+    fn volatility_matches_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+for tape in range(4):
+    actor = TechnicalIndicatorsActor(RegistryAdapter())
+    ind = actor._inds['5m']
+    for i in range(180):
+        close = 100000 if tape == 0 else (100000 + i * 7 if tape == 1 else 100000 + (i // 40 % 2 * 2 - 1) * (i % 40) * 23)
+        high = close + (i % 7 + 1 if tape >= 2 else 0)
+        low = close - (i % 5 + 2 if tape >= 2 else 0)
+        if tape == 3 and i % 30 >= 15:
+            close += 2000; high += 2000; low += 2000
+        bar = Bar(bt, Price.from_str(str(close)), Price.from_str(str(high)), Price.from_str(str(low)), Price.from_str(str(close)), Quantity.from_str('1'), i + 1, i + 1)
+        actor._update_indicators(ind, bar)
+        out = actor.get_indicators('5m')
+        print(' '.join(bits(out.get(k)) for k in ('atr_5m', 'keltner_5m_upper', 'keltner_5m_middle', 'keltner_5m_lower')))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        for tape in 0..4 {
+            let mut state = Volatility::default();
+            for i in 0..180 {
+                let mut close: i64 = if tape == 0 { 100000 } else if tape == 1 { 100000 + i * 7 } else { 100000 + (i / 40 % 2 * 2 - 1) * (i % 40) * 23 };
+                let mut high = close + if tape >= 2 { i % 7 + 1 } else { 0 };
+                let mut low = close - if tape >= 2 { i % 5 + 2 } else { 0 };
+                if tape == 3 && i % 30 >= 15 { close += 2000; high += 2000; low += 2000; }
+                let actual = state.update(high as f64, low as f64, close as f64).into_iter().map(|v| v.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()))).collect::<Vec<_>>().join(" ");
+                assert_eq!(actual, lines.next().expect("reference row"), "tape {tape}, bar {}", i + 1);
+            }
+        }
+        assert!(lines.next().is_none());
+    }
 
     #[test]
     fn bollinger_matches_actor_reference() {
