@@ -121,6 +121,36 @@ def test_imbalance_large_millisecond_timestamp_does_not_wrap():
     assert actual == registry._store
 
 
+@pytest.mark.parametrize("slot", ["cvd", "delta"])
+def test_calendar_large_millisecond_timestamp_matches_python(slot):
+    from backend_nautilus.native.engine_native import IndicatorEngine
+
+    module, name = SLOTS[slot]
+    cls = getattr(importlib.import_module("backend_nautilus.indicators." + module), name)
+    actor = cls(RegistryAdapter())
+    tick = SimpleNamespace(ts_event=2**63 * 1_000_000, price=95000.0, size=0.004,
+                           aggressor_side=AggressorSide.BUYER, trade_id="1")
+    native = IndicatorEngine()
+    expected = _outcome(lambda: actor.on_trade_tick(tick))
+    actual = _outcome(lambda: getattr(native, slot + "_on_trade")(2**63, 95000.0, 0.004, False))
+    assert actual == expected
+
+
+def test_vwap_large_millisecond_timestamp_matches_python():
+    from backend_nautilus.indicators.general.vwap_actor import VWAPActor
+    from backend_nautilus.native.engine_native import IndicatorEngine
+
+    registry = RegistryAdapter()
+    actor = VWAPActor(registry)
+    ts_ms = 2**63
+    tick = SimpleNamespace(ts_event=ts_ms * 1_000_000, price=95000.0, size=0.004,
+                           aggressor_side=AggressorSide.BUYER)
+    native = IndicatorEngine()
+    expected = _outcome(lambda: actor.on_trade_tick(tick))
+    actual = _outcome(lambda: native.vwap_on_trade(ts_ms, 95000.0, 0.004, False))
+    assert actual == expected
+
+
 @pytest.mark.parametrize("slot", sorted(SLOTS))
 def test_all_slots_uint64_sequence(tmp_path, slot):
     module, name = SLOTS[slot]

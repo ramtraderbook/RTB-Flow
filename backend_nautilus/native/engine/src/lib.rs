@@ -28,6 +28,19 @@ mod oi_tracker;
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
 
+fn calendar_ms_i64(py: Python<'_>, ts_ms: i128) -> PyResult<i64> {
+    match i64::try_from(ts_ms) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            // Python's datetime rejects these values; preserve its platform-specific exception.
+            let datetime = py.import("datetime")?;
+            let seconds = py.import("operator")?.getattr("truediv")?.call1((ts_ms, 1000))?;
+            datetime.getattr("datetime")?.call_method1("fromtimestamp", (seconds, datetime.getattr("timezone")?.getattr("utc")?))?;
+            Err(pyo3::exceptions::PyOverflowError::new_err("timestamp out of range"))
+        }
+    }
+}
+
 // Same exact-binary-significand algorithm as the BarStats native port.
 fn rounded(x: f64) -> f64 {
     if !x.is_finite() { return x; }
@@ -157,7 +170,7 @@ impl IndicatorEngine {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
         self.cvd.seed(i, klines)
     }
-    fn cvd_on_trade(&mut self, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { self.cvd.on_trade(ts_ms as i64, price, size, is_buyer_maker); Vec::new() }
+    fn cvd_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.cvd.on_trade(calendar_ms_i64(py, ts_ms)?, price, size, is_buyer_maker); Ok(Vec::new()) }
     #[pyo3(signature = (tf, ts_event_ns, ts_init_ns, regular=None, hidden=None))]
     fn cvd_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, regular: Option<Vec<Option<String>>>, hidden: Option<Vec<Option<String>>>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
@@ -178,7 +191,7 @@ impl IndicatorEngine {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid delta timeframe"))?;
         self.delta.seed(i, klines)
     }
-    fn delta_on_trade(&mut self, py: Python<'_>, ts_ms: i128, _price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.delta.on_trade(py, ts_ms as i64, size, is_buyer_maker) }
+    fn delta_on_trade(&mut self, py: Python<'_>, ts_ms: i128, _price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.delta.on_trade(py, calendar_ms_i64(py, ts_ms)?, size, is_buyer_maker) }
     fn delta_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid delta timeframe"))?;
         self.delta.on_bar(py, i, ts_event_ns, ts_init_ns)
@@ -247,7 +260,9 @@ impl IndicatorEngine {
     fn flow_ema_on_data(&mut self, py: Python<'_>, tf: &Bound<'_, PyAny>, indicators: &Bound<'_, PyAny>, _ts_event_ns: i128, _ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_ema.on_data(py, tf, indicators) }
     fn flow_ema_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_ema.snapshot(py) }
     fn vwap_seed(&mut self, klines: Vec<std::collections::HashMap<String, f64>>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.seed(klines)?; Ok(Vec::new()) }
-    fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_trade(py, ts_ms as i64, price, size, seller) }
+    fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        self.vwap.on_trade(py, calendar_ms_i64(py, ts_ms)?, price, size, seller)
+    }
     fn vwap_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, open: f64, high: f64, low: f64, close: f64, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_bar(py, tf, ts_event_ns, ts_init_ns, open, high, low, close, volume) }
     fn vwap_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { let out = PyDict::new(py); for (key, value) in self.vwap.indicators(py)? { out.set_item(key, value)?; } Ok(out) }
     fn general_accumulators_seed(&mut self, py: Python<'_>, tf: &str, volume_rows: Vec<std::collections::HashMap<String, f64>>, count_rows: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
