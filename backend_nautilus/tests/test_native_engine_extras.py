@@ -182,11 +182,18 @@ def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     for obj in (actor, host):
         monkeypatch.setattr(obj, 'subscribe_trade_ticks', lambda *_: None)
         monkeypatch.setattr(obj, 'subscribe_bars', lambda *_: None)
+    captured = {}
+    class Snapshot(AggTradeOrderFlowExtrasSnapshot):
+        def __new__(cls, **kwargs):
+            obj = super().__new__(cls, **kwargs)
+            captured[id(obj)] = kwargs.copy()
+            return obj
+    monkeypatch.setattr('backend_nautilus.indicators.orderflow.aggtrade_extras_actor.AggTradeOrderFlowExtrasSnapshot', Snapshot)
+    monkeypatch.setattr('backend_nautilus.indicators.native_engine_actor.AggTradeOrderFlowExtrasSnapshot', Snapshot)
     def publish(registry):
         def record(data_type, snapshot):
-            registry.events.append(('__data__', dict(instrument_id=snapshot.instrument_id,
-                ts_event=snapshot.ts_event, ts_init=snapshot.ts_init,
-                indicators=snapshot.indicators, source=snapshot.source)))
+            assert data_type.metadata == {'source': snapshot.source}
+            registry.events.append(('__data__', captured[id(snapshot)]))
         return record
     monkeypatch.setattr(actor, 'publish_data', publish(left))
     monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: publish(right)(dt, snap))
@@ -199,6 +206,12 @@ def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
         obj.on_bar(bar(START + 300000, '5m'))
     assert_writes_equal(right.events, left.events)
     host._engine = pickle.loads(pickle.dumps(host._engine))
+    # Restart subscribes again but must not reset the restored partial bucket.
+    host.on_start()
+    for obj in (actor, host):
+        ignored = tick(START + 300000, 95010.)
+        ignored.trade_id = 'NATIVE-CLOSE-test'
+        obj.on_trade_tick(ignored)
     for obj in (actor, host):
         obj.on_trade_tick(tick(START + 300001, 95010.))
         obj.on_bar(bar(START + 600000, '5m'))

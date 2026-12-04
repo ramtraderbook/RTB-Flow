@@ -142,6 +142,15 @@ def _make_imbalance_actor(registry, data_dir, replay_start_ms, imbalance_warmup_
                           imbalance_warmup_trades=imbalance_warmup_trades)
 
 
+def _make_extras_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "extras" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="extras", engine=engine)
+    from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
+    return AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)
+
+
 def _make_sweep_actor(registry, data_dir, engine=None, replay_start_ms=0):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "sweep" in native_engine_selection():
@@ -181,9 +190,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "extras" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "extras" and "extras" in selection:
+                return "AggTradeOrderFlowExtrasActor"
             if actor._native_slot == "imbalance" and "imbalance" in selection:
                 return "ImbalanceActor"
             if actor._native_slot == "delta" and "delta" in selection:
@@ -1363,9 +1374,7 @@ def build_registry_and_actors(
     # ── 17. AggTradeOrderFlowExtrasActor ─────────────────────────────────────
     if verbose:
         print("[RUNNER] Wiring AggTradeOrderFlowExtrasActor...", flush=True)
-    aggtrade_extras_actor = reg(AggTradeOrderFlowExtrasActor(
-        registry=registry, data_dir=data_dir,
-    ))
+    aggtrade_extras_actor = reg(_make_extras_actor(registry, data_dir, engine=shared_engine))
 
     # ── 17b. TradeVelocityActor ────────────────────────────────────────────
     # Event-driven on aggTrade only — no bar subscription, no upstream actor
@@ -1802,7 +1811,7 @@ def build_raw_actors_and_strategy(
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
         ("SweepActor", sweep_actor),
         ("FootprintActor", footprint_actor),
-        ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
+        ("AggTradeOrderFlowExtrasActor", _make_extras_actor(registry, data_dir, engine=shared_engine)),
         ("TradeVelocityActor", TradeVelocityActor(registry=registry)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("FlowConfluenceActor", FlowConfluenceActor(registry=registry)),

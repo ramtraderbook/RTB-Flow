@@ -20,6 +20,20 @@ def test_delta_is_a_supported_native_slot():
     assert 'delta' in SUPPORTED_NATIVE_SLOTS
 
 
+def test_extras_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
+    assert 'extras' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_extras_actor(RegistryAdapter(), tmp_path), AggTradeOrderFlowExtrasActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'extras')
+    native = engine_runner._make_extras_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'extras'
+    assert engine_runner._canonical_actor_name(native) == 'AggTradeOrderFlowExtrasActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_imbalance_is_a_supported_native_slot():
     assert 'imbalance' in SUPPORTED_NATIVE_SLOTS
 
