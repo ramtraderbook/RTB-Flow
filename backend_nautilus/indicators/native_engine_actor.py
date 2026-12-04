@@ -42,7 +42,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'aa62993351606f779b4933ea5fa857be73104cafdab8a5741ed8c48d4f44cc23'
+NATIVE_ENGINE_SHA256 = '279e830807d59ea0dd7d27b9ee88fc0b8d5cfd225016962ab95c5b915cac398b'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -318,8 +318,12 @@ class NativeEngineActor(OHLCVActor):
     def _seed_footprint(self):
         if self._replay_start_ms <= 0:
             return
+        if self._replay_start_ms >= 2**127:
+            raise ValueError("footprint seed timestamp exceeds i128")
         reference = FootprintActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
         reference._open_all_periods(self._replay_start_ms)
+        if any(bar is not None and bar.period_end_ms >= 2**127 for bar in reference._calc._active.values()):
+            raise ValueError("footprint seed timestamp exceeds i128")
         reference._seed_live_bars()
         self._engine.footprint_seed_calculator(reference._calc)
 

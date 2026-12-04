@@ -90,6 +90,42 @@ def test_sweep_host_start_integer_parity(tmp_path, start):
     assert _outcome(native.on_start) == _outcome(actor.on_start)
 
 
+def test_footprint_native_rejects_seed_beyond_i128():
+    from backend_nautilus.native.engine_native import IndicatorEngine
+    with pytest.raises(ValueError, match="^footprint seed timestamp exceeds i128$"):
+        IndicatorEngine().footprint_seed(2**127)
+
+
+@pytest.mark.parametrize("start", [2**127 - 1, 2**127])
+def test_footprint_host_rejects_seed_beyond_i128(tmp_path, start):
+    native = NativeEngineActor(RegistryAdapter(), data_dir=tmp_path,
+                               replay_start_ms=start, slot="footprint")
+    with pytest.raises(ValueError, match="^footprint seed timestamp exceeds i128$"):
+        native._seed_footprint()
+
+
+@pytest.mark.parametrize("slot", ["cvd", "delta"])
+@pytest.mark.parametrize("event", [0, 2**64 - 1])
+@pytest.mark.parametrize("bar_spec", ["5-MINUTE", "15-MINUTE", "1-HOUR", "4-HOUR", "1-DAY"])
+def test_calendar_all_timeframe_boundaries(tmp_path, slot, event, bar_spec):
+    module, name = SLOTS[slot]
+    cls = getattr(importlib.import_module("backend_nautilus.indicators." + module), name)
+    py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
+    actor = cls(py_registry, data_dir=tmp_path)
+    native = NativeEngineActor(native_registry, data_dir=tmp_path, slot=slot)
+    actor.publish_data = lambda *_: None
+    native.publish_data = lambda *_: None
+    bar_type = BarType.from_str(f"BTCUSDT-PERP.BINANCE-{bar_spec}-LAST-EXTERNAL")
+    bar = Bar(bar_type, Price.from_str("100.00"), Price.from_str("101.00"),
+              Price.from_str("99.00"), Price.from_str("100.00"),
+              Quantity.from_str("0.004"), event, event)
+    expected = _outcome(lambda: actor.on_bar(bar))
+    assert _outcome(lambda: native.on_bar(bar)) == expected
+    if expected is None:
+        assert py_registry._store
+    assert native_registry._store == py_registry._store
+
+
 @pytest.mark.parametrize("slot", ["cvd", "delta"])
 @pytest.mark.parametrize("event", [0, 1, 299_999_999_999])
 def test_calendar_early_bar_window_start_parity(tmp_path, slot, event):

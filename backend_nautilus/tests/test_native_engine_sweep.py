@@ -47,6 +47,49 @@ def close(actor, registry, engine, timestamp, tf='5m'):
     return value
 
 
+@pytest.mark.parametrize("builder", ["registered", "raw"])
+def test_registered_builder_sweep_start_and_tape(monkeypatch, tmp_path, builder):
+    from backend_nautilus.backtest import engine_runner
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    instrument = InstrumentId.from_str(INSTRUMENT_ID_STR)
+    results = []
+    for selection in ("", "sweep"):
+        monkeypatch.setenv("RTB_NATIVE_ENGINE", selection)
+        if builder == "registered":
+            registry, bars, ticks = engine_runner.build_registry_and_actors(tmp_path, START, instrument)
+            actors = bars + ticks
+        else:
+            registry = RegistryAdapter()
+            actors, _ = engine_runner.build_raw_actors_and_strategy(
+                registry, tmp_path, instrument, START, str(tmp_path), BacktestConfig(strategy_file=""))
+        actor = next(a for a in actors if (isinstance(a, SweepActor) and not isinstance(a, NativeEngineActor))
+                     or (isinstance(a, NativeEngineActor) and a._native_slot == "sweep"))
+        if builder == "raw":
+            clock, msgbus, cache, portfolio = engine_runner._make_kernel_stubs("SWEEP-TEST")
+            actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
+        actor.publish_data = lambda *_: None
+        actor.on_start()
+        writes = []
+        original_set = registry.set
+        def record(key, value):
+            writes.append((key, value))
+            original_set(key, value)
+        registry.set = record
+        for offset, price in [(1, 95000), (2, 95010), (3, 95020), (251, 95020)]:
+            item = tick(START + offset, price)
+            item.size = 0.02
+            item.aggressor_side = AggressorSide.BUYER
+            actor.on_trade_tick(item)
+        actor.on_bar(bar(START + P, "5m"))
+        results.append(writes)
+    assert results[0]
+    assert_writes_equal(results[1], results[0])
+
+
 def test_strict_comparison_rejects_types_and_signed_zero():
     assert_writes_equal([('x', {'a': [float('nan')]})], [('x', {'a': [float('nan')]})])
     with pytest.raises(AssertionError):
