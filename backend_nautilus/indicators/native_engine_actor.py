@@ -53,7 +53,7 @@ from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'c644b8d8aa509b4447b2b1777dc1431c52c3961be1f5c15c2ffafa6db5ce23b2'
+NATIVE_ENGINE_SHA256 = '01b31b276708d9ce4c2116f9d8c500f1d3a861daa495f2b3d89b7f8b0f80b044'
 
 
 def _liquidation_event(data):
@@ -706,6 +706,25 @@ class NativeEngineActor(OHLCVActor):
             )
             self._warned_missing_oi = True
         return value
+
+    def on_paired_trade_tick(self, velocity, tick):
+        """Explicit opt-in dispatch; callers own the closed subscription set."""
+        if (self._native_slot != 'extras' or not isinstance(velocity, NativeEngineActor)
+                or velocity._native_slot != 'velocity'
+                or self._engine is not velocity._engine
+                or self._registry is not velocity._registry):
+            raise ValueError('extras/velocity pair requires shared engine and registry')
+        if str(tick.trade_id).startswith('NATIVE-CLOSE-'):
+            return
+        pending, writes = self._engine.extras_velocity_begin(
+            tick.ts_event, tick.ts_init, float(tick.price), float(tick.size),
+            tick.aggressor_side == AggressorSide.SELLER, tick,
+        )
+        if pending:
+            self._apply_extras(writes)
+            writes = self._engine.extras_velocity_finish(tick.ts_event)
+        for key, value in writes:
+            self._registry.set(key, value)
 
     def _apply_extras(self, writes):
         for key, value in writes:

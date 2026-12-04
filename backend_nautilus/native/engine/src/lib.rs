@@ -401,6 +401,15 @@ impl IndicatorEngine {
     fn level_rejection_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.level_rejection.indicators(py) }
     fn extras_seed(&mut self) { self.extras.seed(); }
     fn extras_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128, ts_init_ns: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_trade(py, ts_event_ns, ts_init_ns, price, size, is_buyer_maker) }
+    fn extras_velocity_begin(slf: &Bound<'_, Self>, py: Python<'_>, event: i128, init: i128, price: f64, size: f64, maker: bool, tick: &Bound<'_, PyAny>) -> PyResult<(bool, Vec<(String, Py<PyAny>)>)> {
+        let effects = slf.borrow_mut().extras.on_trade(py, event, init, price, size, maker)?;
+        if !effects.is_empty() { return Ok((true, effects)); }
+        // Attribute access may execute Python and must occur after dropping the engine borrow.
+        let ts: i128 = tick.getattr("ts_event")?.extract()?;
+        let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
+        Ok((false, effects))
+    }
+    fn extras_velocity_finish(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts) }
     fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.extras.indicators(py) }
     fn velocity_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.velocity.seed() }
