@@ -245,9 +245,9 @@ impl IndicatorEngine {
     fn flow_ema_on_data(&mut self, py: Python<'_>, tf: &Bound<'_, PyAny>, indicators: &Bound<'_, PyAny>, _ts_event_ns: i128, _ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_ema.on_data(py, tf, indicators) }
     fn flow_ema_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_ema.snapshot(py) }
     fn vwap_seed(&mut self, klines: Vec<std::collections::HashMap<String, f64>>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.seed(klines)?; Ok(Vec::new()) }
-    fn vwap_on_trade(&mut self, _ts_ms: i64, _price: f64, _size: f64, _seller: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_trade(py, ts_ms, price, size, seller) }
     fn vwap_on_bar(&mut self, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128, _open: f64, _high: f64, _low: f64, _close: f64, _volume: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn vwap_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
+    fn vwap_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { let out = PyDict::new(py); for (key, value) in self.vwap.indicators(py)? { out.set_item(key, value)?; } Ok(out) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
@@ -314,4 +314,4 @@ impl IndicatorEngine {
 }
 
 #[pymodule]
-fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { module.add_class::<IndicatorEngine>()?; module.add_function(wrap_pyfunction!(pynum::pynum_round, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_sum, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_pow, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_stddev, module)?)?; Ok(()) }
+fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { vwap::init_exception(module.py())?; module.add_class::<IndicatorEngine>()?; module.add_function(wrap_pyfunction!(pynum::pynum_round, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_sum, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_pow, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_stddev, module)?)?; Ok(()) }
