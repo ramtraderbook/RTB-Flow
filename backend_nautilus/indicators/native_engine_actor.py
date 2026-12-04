@@ -50,7 +50,7 @@ from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '2df7f4294e79104bb8f15007ffd9cfd34b86547a2e51a4a03e9f1d8c444a5a9d'
+NATIVE_ENGINE_SHA256 = '79fce423333d67642e1393de652a6c5ed44f8ad58ca7aa2edcc0acf4e65ba324'
 
 
 def _liquidation_event(data):

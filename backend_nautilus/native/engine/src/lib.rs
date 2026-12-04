@@ -351,6 +351,12 @@ impl IndicatorEngine {
         let values = self.liquidation.state(py, None)?;
         Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
     }
+    fn technical_seed(&self) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    #[pyo3(signature = (ts_ns, price, size))]
+    fn technical_on_trade(&self, ts_ns: u64, price: f64, size: f64) -> Vec<(String, Py<PyAny>)> {
+        let _ = (ts_ns, price, size);
+        Vec::new()
+    }
     fn oi_signals_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.oi_signals.seed(); Vec::new() }
     fn oi_signals_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn oi_signals_on_bar(&mut self, py: Python<'_>, tf: &str, _ts_ns: i128, oi: Option<f64>, delta: f64, open: f64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_signals.on_bar(py, tf, oi, delta, open, close) }

@@ -12,9 +12,12 @@ Unknown bar types are ignored. Warmup is natural, not kline-seeded.
 """
 import pickle
 from datetime import datetime, timezone
+from decimal import InvalidOperation
 
 import pytest
-from nautilus_trader.model.data import Bar
+from nautilus_trader.model.data import Bar, TradeTick
+from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.identifiers import InstrumentId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor, ALL_TFS
@@ -22,7 +25,7 @@ from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 from backend_nautilus.native.engine_native import IndicatorEngine
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
-from backend_nautilus.tests.test_footprint_live_boundary import START, bar, tick
+from backend_nautilus.tests.test_footprint_live_boundary import START, bar
 
 
 class RecordingRegistry(RegistryAdapter):
@@ -100,22 +103,55 @@ def test_interleaved_timeframes_and_empty_bar(pair):
             feed(actor, registry, engine, tf, make_bar(tf, i, volume='0'))
 
 
+def make_trade(ts, price='100.0', size='1.0'):
+    return TradeTick(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'),
+                     Price.from_str(price), Quantity.from_str(size),
+                     AggressorSide.BUYER, TradeId('1'), ts, ts)
+
+
+@pytest.mark.parametrize('ts', [0, 2**64 - 1])
+def test_unsubscribed_trades_reference_parity(pair, ts):
+    actor, registry, engine = pair
+    value = make_trade(ts)
+    registry.events.clear()
+    expected = outcome(lambda: actor.on_trade_tick(value))
+    actual = outcome(lambda: engine.technical_on_trade(ts, 100.0, 1.0))
+    assert expected[0] == 'ok', expected
+    compare(expected, actual, registry)
+    assert registry.events == []
+
+
+def test_unsubscribed_trades_subscription_and_valid_dispatch(monkeypatch, pair):
+    actor, registry, engine = pair
+    subscriptions = []
+    monkeypatch.setattr(TechnicalIndicatorsActor, 'subscribe_trade_ticks',
+                        lambda *args: subscriptions.append(args))
+    actor.on_start()
+    assert subscriptions == []
+    registry.events.clear()
+    value = make_trade(START * 1000000)
+    assert outcome(lambda: actor.on_trade_tick(value))[0] == 'ok'
+    assert_writes_equal(engine.technical_on_trade(value.ts_event, 100.0, 1.0), [])
+    assert registry.events == []
+
+
 @pytest.mark.parametrize('ts,price,size', [
-    (0, 100.0, 1.0), (START * 1000000, float('nan'), 1.0),
+    (START * 1000000, float('nan'), 1.0),
     (START * 1000000, float('inf'), 1.0),
     (START * 1000000, -float('inf'), 1.0),
     (START * 1000000, 100.0, float('nan')),
     (START * 1000000, 100.0, float('inf')),
     (START * 1000000, -0.0, -0.0), (2**64 - 1, 100.0, 0.0),
 ])
-def test_unsubscribed_trades_do_not_write(pair, ts, price, size):
-    actor, registry, engine = pair
-    value = tick(0, price)
-    value.ts_event, value.size = ts, size
+def test_unsubscribed_trades_primitive_contract_not_reference_parity(pair, ts, price, size):
+    _, registry, engine = pair
+    # These inputs cannot be represented as a valid Nautilus TradeTick.
+    with pytest.raises((ValueError, OverflowError, InvalidOperation)):
+        make_trade(ts, str(price), str(size))
     registry.events.clear()
-    expected = outcome(lambda: actor.on_trade_tick(value))
     actual = outcome(lambda: engine.technical_on_trade(ts, price, size))
-    compare(expected, actual, registry)
+    assert actual[0] == 'ok', actual
+    assert_writes_equal(actual[1], [])
     assert registry.events == []
 
 
