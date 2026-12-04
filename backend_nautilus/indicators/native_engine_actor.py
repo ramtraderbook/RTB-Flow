@@ -1,4 +1,6 @@
 """OHLCV actor backed by the pinned native indicator engine."""
+from datetime import datetime, timezone
+
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import ComponentId
@@ -31,6 +33,12 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.native.engine_native import load_native
 
 NATIVE_ENGINE_SHA256 = "0f87c1df8469a0c309de5925d9cfd237f3ed339d667889b0685011f21d8c7c1b"
+
+
+def _calendar_day_ms(ts_ns):
+    """Use the reference actors' float-second datetime rounding for UTC dates."""
+    date = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).date()
+    return (date.toordinal() - datetime(1970, 1, 1).date().toordinal()) * 86_400_000
 
 
 class NativeEngineActor(OHLCVActor):
@@ -103,7 +111,7 @@ class NativeEngineActor(OHLCVActor):
     _schedule_delta_alert = DeltaActor._schedule_delta_alert
 
     def _on_daily_reset(self, event):
-        self._engine.delta_reset_timer(event.ts_event)
+        self._engine.delta_reset_timer(_calendar_day_ms(event.ts_event) * 1_000_000)
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
@@ -126,15 +134,15 @@ class NativeEngineActor(OHLCVActor):
     _schedule_next_quarterly_alert = CVDActor._schedule_next_quarterly_alert
 
     def _on_daily_reset_timer(self, event):
-        self._engine.cvd_reset_timer("daily", event.ts_event)
+        self._engine.cvd_reset_timer("daily", _calendar_day_ms(event.ts_event) * 1_000_000)
         self._schedule_next_daily_alert(event.ts_event + 86_400 * 1_000_000_000)
 
     def _on_weekly_reset_timer(self, event):
-        self._engine.cvd_reset_timer("weekly", event.ts_event)
+        self._engine.cvd_reset_timer("weekly", _calendar_day_ms(event.ts_event) * 1_000_000)
         self._schedule_next_weekly_alert(event.ts_event + 7 * 86_400 * 1_000_000_000)
 
     def _on_quarterly_reset_timer(self, event):
-        self._engine.cvd_reset_timer("quarterly", event.ts_event)
+        self._engine.cvd_reset_timer("quarterly", _calendar_day_ms(event.ts_event) * 1_000_000)
         self._schedule_next_quarterly_alert(_next_utc_quarter_start_ns(event.ts_event + 1_000_000_000))
 
     def _seed_all_from_parquet(self, replay_start_ms=None):
@@ -142,7 +150,16 @@ class NativeEngineActor(OHLCVActor):
         original = reference._cvd_calc.seed_from_klines
         def seed(tf, klines):
             original(tf, klines)
-            self._engine.cvd_seed(tf, klines)
+            converted = []
+            for kline in klines:
+                row = dict(kline)
+                for key in ("volume", "taker_buy_base_vol", "timestamp", "close"):
+                    try:
+                        row[key] = float(row.get(key, 0.0))
+                    except (TypeError, ValueError):
+                        pass  # The native seed skips this field at the same stage.
+                converted.append(row)
+            self._engine.cvd_seed(tf, converted)
         reference._cvd_calc.seed_from_klines = seed
         now = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
         reference._seed_all_from_parquet(now)
@@ -228,13 +245,13 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "delta":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
-            for key, value in self._engine.delta_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+            for key, value in self._engine.delta_on_trade(_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
             return
         if self._native_slot == "cvd":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
-            self._engine.cvd_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            self._engine.cvd_on_trade(_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
             return
         if self._native_slot == "sweep":
             for key, value in self._engine.sweep_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):

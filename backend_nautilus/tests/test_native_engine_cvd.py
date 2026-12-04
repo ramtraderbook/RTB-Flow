@@ -192,7 +192,8 @@ def test_host_on_start_uses_python_seed_paths(monkeypatch, tmp_path):
     left, right = RecordingRegistry(), RecordingRegistry()
     actor = CVDActor(left, data_dir=tmp_path, replay_start_ms=START)
     host = NativeEngineActor(right, data_dir=tmp_path, slot='cvd', replay_start_ms=START)
-    rows = [dict(open_time=START, volume=4.0, taker_buy_volume=3.0, close=100.0)]
+    rows = [dict(open_time=START, volume=3.0, taker_buy_volume=2.0, close='100.0'),
+            dict(open_time=START + 1, volume=4.0, taker_buy_volume=3.0, close='invalid')]
     monkeypatch.setattr(CVDActor, '_load_klines_bounded', lambda *_: object())
     monkeypatch.setattr(CVDActor, '_resample_klines', lambda *_args, **_kwargs: rows)
     monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_args: None)
@@ -202,6 +203,29 @@ def test_host_on_start_uses_python_seed_paths(monkeypatch, tmp_path):
             monkeypatch.setattr(obj, name, lambda: None)
         obj.on_start()
         obj.on_bar(bar(START + 300000, '5m'))
+    assert_writes_equal(right.events, left.events)
+
+
+@pytest.mark.parametrize('offset', [-1, -128, -500, -501, -1000])
+def test_host_submicrosecond_calendar_parity(monkeypatch, tmp_path, offset):
+    from types import SimpleNamespace
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = CVDActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='cvd', replay_start_ms=START)
+    actor.publish_data = lambda *_: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_: None)
+    boundary = int(datetime(2026, 8, 3, tzinfo=timezone.utc).timestamp() * 1e9)
+    for obj in (actor, host):
+        monkeypatch.setattr(obj, '_schedule_next_daily_alert', lambda *_: None, raising=False)
+        for ns, size in ((boundary - 2_000_000_000, 2), (boundary + offset, 3)):
+            value = tick(ns // 1_000_000, 100.0)
+            value.ts_event = ns
+            value.size = size
+            obj.on_trade_tick(value)
+        obj._on_daily_reset_timer(SimpleNamespace(ts_event=boundary))
+        obj.on_bar(bar(boundary // 1_000_000, '5m'))
     assert_writes_equal(right.events, left.events)
 
 

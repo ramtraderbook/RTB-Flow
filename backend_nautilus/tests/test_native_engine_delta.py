@@ -192,6 +192,29 @@ def test_host_seed_and_snapshot_flow_ema(monkeypatch, tmp_path):
     assert registry.get('flow_ema_5m') == snapshot.indicators['delta_5m']
 
 
+@pytest.mark.parametrize('offset', [-1, -128, -500, -501, -1000])
+def test_host_submicrosecond_calendar_parity(monkeypatch, tmp_path, offset):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = DeltaActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='delta', replay_start_ms=START)
+    actor.publish_data = lambda *_: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_: None)
+    boundary = int(datetime(2026, 8, 3, tzinfo=timezone.utc).timestamp() * 1e9)
+    for obj in (actor, host):
+        monkeypatch.setattr(obj, '_schedule_delta_alert', lambda *_: None, raising=False)
+        for ns, size in ((boundary - 2_000_000_000, 2), (boundary + offset, 3)):
+            value = tick(ns // 1_000_000, 100.0)
+            value.ts_event = ns
+            value.size = size
+            obj.on_trade_tick(value)
+        obj.on_bar(bar(boundary // 1_000_000, '5m'))
+        obj._on_daily_reset(SimpleNamespace(ts_event=boundary))
+        obj.on_bar(bar(boundary // 1_000_000 + 300000, '5m'))
+    assert_writes_equal(right.events, left.events)
+
+
 def test_host_daily_timer_after_resume(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 
