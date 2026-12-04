@@ -181,7 +181,7 @@ fn decode_history_entry(value: &Bound<'_, PyAny>) -> PyResult<HistoryEntry> {
     Ok(HistoryEntry { total_value_usd, total_count })
 }
 
-fn decode_slot(value: &Bound<'_, PyAny>) -> PyResult<LiquidationSlot> {
+pub(crate) fn decode_slot(value: &Bound<'_, PyAny>) -> PyResult<LiquidationSlot> {
     fn events(value: &Bound<'_, PyAny>) -> PyResult<VecDeque<Event>> {
         value.extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(decode_event).collect()
     }

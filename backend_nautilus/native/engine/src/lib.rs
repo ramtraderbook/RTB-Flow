@@ -525,7 +525,7 @@ impl IndicatorEngine {
         let state = py.import("backend_nautilus.native.engine_native")?.getattr("_safe_load_checkpoint")?.call1((data,))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
         if state.len() != 27 { return Err(PyValueError::new_err("invalid engine state")); }
-        let liquidation: (bool,) = state.get_item(26)?.extract().map_err(|_| PyValueError::new_err("invalid liquidation state"))?;
+        let liquidation = liquidation::decode_slot(&state.get_item(26)?).map_err(|_| PyValueError::new_err("invalid liquidation state"))?;
         let oi_signals: oi_signals::OISignalsState = state.get_item(25)?.extract().map_err(|_| PyValueError::new_err("invalid oi_signals state"))?;
         let changepoint: changepoint::ChangepointState = state.get_item(24)?.extract().map_err(|_| PyValueError::new_err("invalid changepoint state"))?;
         let net_item = state.get_item(23)?.cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
@@ -564,7 +564,7 @@ impl IndicatorEngine {
         candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(py, funding)?; candidate.net_positions.restore(py, net_positions, net_cached)?;
         candidate.changepoint.restore(changepoint)?;
         candidate.oi_signals.restore(oi_signals)?;
-        candidate.liquidation.restore(liquidation);
+        candidate.liquidation = liquidation;
         let previous = std::mem::replace(&mut *slf.borrow_mut(), candidate);
         drop(previous);
         Ok(())
