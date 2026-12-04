@@ -29,6 +29,7 @@ mod general_accumulators;
 mod oi_tracker;
 mod funding;
 mod net_positions;
+mod technical;
 
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
