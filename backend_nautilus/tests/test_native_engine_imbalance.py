@@ -1,0 +1,197 @@
+"""Imbalance actor parity contract, before native methods exist.
+
+imbalance_seed(trades, replay_start_ms, timeframes) replays normalized warmup
+aggTrades with the actor's filtering, sorting and period closure semantics.
+imbalance_on_trade(ts_ms, price, size, is_buyer_maker) returns ordered writes,
+including the actor's 1000ms live throttle. imbalance_on_bar(tf, ts_event_ns,
+ts_init_ns) returns ordered writes and ('__data__', constructor_kwargs) at
+publication. imbalance_state() maps TFs to get_all_indicators dictionaries.
+The actor reads no registry values and has no reset timers. Warmup is supplied
+at construction, not on_start; on_start only subscribes to trades and bars.
+"""
+import pickle
+from unittest.mock import patch
+
+import pytest
+from nautilus_trader.model.enums import AggressorSide
+
+from backend_nautilus.indicators.orderflow.imbalance import IMBALANCE_LOOKBACK, TIMEFRAMES
+from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot
+from backend_nautilus.native.engine_native import IndicatorEngine
+from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
+from backend_nautilus.tests.test_footprint_live_boundary import START, bar, tick
+
+
+class RecordingRegistry(RegistryAdapter):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def set(self, key, value):
+        super().set(key, value)
+        self.events.append((key, value))
+
+
+def pair(trades=None):
+    registry = RecordingRegistry()
+    actor = ImbalanceActor(registry, imbalance_warmup_trades=trades, replay_start_ms=START)
+    actor.publish_data = lambda *_: None
+    engine = IndicatorEngine()
+    if trades is not None:
+        engine.imbalance_seed(trades, START, list(TIMEFRAMES))
+    return actor, registry, engine
+
+
+def trade(actor, registry, engine, ts, price=95000.0, size=1.0, seller=False):
+    value = tick(ts, price)
+    value.size = size
+    value.aggressor_side = AggressorSide.SELLER if seller else AggressorSide.BUYER
+    registry.events.clear()
+    actor.on_trade_tick(value)
+    assert_writes_equal(engine.imbalance_on_trade(ts, price, size, seller), registry.events)
+
+
+def close(actor, registry, engine, ts, tf):
+    value = bar(ts, tf)
+    captured = []
+
+    class CaptureSnapshot(ImbalanceSnapshot):
+        def __new__(cls, **kwargs):
+            captured.append(kwargs.copy())
+            return super().__new__(cls, **kwargs)
+
+    registry.events.clear()
+    actor.publish_data = lambda *_: registry.events.append(('__data__', captured[-1]))
+    with patch('backend_nautilus.indicators.orderflow.imbalance_actor.ImbalanceSnapshot', CaptureSnapshot):
+        actor.on_bar(value)
+    assert_writes_equal(engine.imbalance_on_bar(tf, value.ts_event, value.ts_init), registry.events)
+
+
+def test_trade_order_and_throttle():
+    actor, registry, engine = pair()
+    for i, offset in enumerate((0, 100, 200, 300, 400, 999, 1000, 1001, 1999, 2000)):
+        trade(actor, registry, engine, START + offset, 95000.0 + 10 * i, seller=bool(i % 2))
+        if offset == 1000:
+            assert len(registry.events) == 35
+        if offset in (999, 1001, 1999):
+            assert registry.events == []
+
+
+@pytest.mark.parametrize('tf', list(TIMEFRAMES))
+def test_bars_history_and_snapshot(tf):
+    actor, registry, engine = pair()
+    period = TIMEFRAMES[tf] * 1000
+    for i in range(IMBALANCE_LOOKBACK[tf] + 3):
+        for j in range(5):
+            trade(actor, registry, engine, START + i * period + j * 1000 + 1,
+                  95000.0 + j * 10, 0.25 + i % 3, bool(i % 2))
+        close(actor, registry, engine, START + (i + 1) * period, tf)
+    assert_writes_equal([(tf, engine.imbalance_state()[tf])],
+                        [(tf, actor._calc.get_all_indicators(tf))])
+    assert registry.events[-1][1]['tf'] == tf
+
+
+def test_empty_bars():
+    actor, registry, engine = pair()
+    for tf, seconds in TIMEFRAMES.items():
+        close(actor, registry, engine, START + seconds * 1000, tf)
+        assert registry.get(f'imbalance_dominant_{tf}') == 'NEUTRAL'
+
+
+def test_full_on_start_warmup_and_subscriptions(monkeypatch):
+    rows = [dict(timestamp=START - 600000, price=95000.0, quantity=2.0, is_buyer_maker=False),
+            dict(timestamp=START - 1, price=95010.0, quantity=1.0, is_buyer_maker=True),
+            dict(timestamp=START, price=95100.0, quantity=9.0, is_buyer_maker=False)]
+    actor, registry, engine = pair(rows)
+    calls = []
+    monkeypatch.setattr(ImbalanceActor, 'subscribe_trade_ticks', lambda self, instrument: calls.append(('trade', instrument)))
+    monkeypatch.setattr(ImbalanceActor, 'subscribe_bars', lambda self, bt: calls.append(('bar', bt)))
+    actor.on_start()
+    assert [kind for kind, _ in calls] == ['trade'] + ['bar'] * 5
+    assert actor._imbalance_warmup_result.processed_trades == 2
+    for tf, seconds in TIMEFRAMES.items():
+        close(actor, registry, engine, START + seconds * 1000, tf)
+
+
+def test_checkpoint_mid_window_preserves_throttle_and_periods():
+    actor, registry, engine = pair()
+    for i in range(6):
+        trade(actor, registry, engine, START + i * 200, 95000.0 + i * 10)
+    close(actor, registry, engine, START + 1200, '5m')
+    engine = pickle.loads(pickle.dumps(engine))
+    for i in range(7):
+        trade(actor, registry, engine, START + 1300 + i * 200, 95100.0 + i * 10, seller=True)
+    for tf, seconds in TIMEFRAMES.items():
+        close(actor, registry, engine, START + seconds * 1000, tf)
+
+
+def test_rejects_malformed_checkpoint():
+    engine = IndicatorEngine()
+    engine.imbalance_seed([], START, list(TIMEFRAMES))
+    state = list(pickle.loads(engine.__getstate__()))
+    state[-1] = ()
+    with pytest.raises(ValueError, match='invalid imbalance state'):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
+@pytest.mark.parametrize('ts,price,size', [
+    (0, 95000.0, 1.0), (START + 1, float('nan'), 1.0),
+    (START + 1, float('inf'), 1.0), (START + 1, -float('inf'), 1.0),
+    (START + 1, 95000.0, float('nan')), (START + 1, 95000.0, float('inf')),
+    (START + 1, 95000.0, -float('inf')), (START + 1, 95000.0, 0.0),
+])
+def test_edge_trade_and_bar(ts, price, size):
+    actor, registry, engine = pair()
+    value = tick(ts, price)
+    value.size = size
+
+    def outcome(call):
+        try:
+            return ('ok', call())
+        except Exception as exc:
+            return ('error', type(exc), str(exc))
+
+    expected = outcome(lambda: actor.on_trade_tick(value))
+    actual = outcome(lambda: engine.imbalance_on_trade(ts, price, size, False))
+    if expected[0] == 'error':
+        assert actual == expected
+    else:
+        assert actual[0] == 'ok', actual
+        assert_writes_equal(actual[1], registry.events)
+        close(actor, registry, engine, ts + 300000, '5m')
+
+
+def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = ImbalanceActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='imbalance', replay_start_ms=START)
+    calls = []
+    monkeypatch.setattr(ImbalanceActor, 'subscribe_trade_ticks', lambda self, instrument: calls.append(('trade', instrument)))
+    monkeypatch.setattr(ImbalanceActor, 'subscribe_bars', lambda self, bt: calls.append(('bar', bt)))
+    monkeypatch.setattr(NativeEngineActor, 'subscribe_trade_ticks', lambda self, instrument: calls.append(('trade', instrument)))
+    monkeypatch.setattr(NativeEngineActor, 'subscribe_bars', lambda self, bt: calls.append(('bar', bt)))
+    snapshots = []
+    actor.publish_data = lambda dt, snap: snapshots.append(('python', dt, snap, list(left.events)))
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: snapshots.append(('native', dt, snap, list(right.events))))
+    actor.on_start()
+    host.on_start()
+    assert [x[0] for x in calls] == (['trade'] + ['bar'] * 5) * 2
+    for i in range(6):
+        t = tick(START + i * 1000, 95000.0 + i * 10)
+        actor.on_trade_tick(t)
+        host.on_trade_tick(t)
+    host._engine = pickle.loads(pickle.dumps(host._engine))
+    for tf, seconds in TIMEFRAMES.items():
+        b = bar(START + seconds * 1000, tf)
+        actor.on_bar(b)
+        host.on_bar(b)
+    assert_writes_equal(right.events, left.events)
+    for p, n in zip(snapshots[::2], snapshots[1::2]):
+        assert p[0] == 'python' and n[0] == 'native'
+        assert isinstance(n[2], ImbalanceSnapshot)
+        assert p[1] == n[1]
+        assert_writes_equal([('data', (n[2].instrument_id, n[2].ts_event, n[2].ts_init, n[2].indicators, n[2].tf)), ('before', n[3])],
+                            [('data', (p[2].instrument_id, p[2].ts_event, p[2].ts_init, p[2].indicators, p[2].tf)), ('before', p[3])])
