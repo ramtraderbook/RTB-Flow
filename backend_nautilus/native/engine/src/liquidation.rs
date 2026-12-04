@@ -54,6 +54,71 @@ struct WindowSummary {
     raw_signal: &'static str,
 }
 
+#[derive(Clone, Default)]
+struct HistoryEntry {
+    total_value_usd: f64,
+    total_count: u64,
+}
+
+#[derive(Clone, Default)]
+struct ClosedSnapshot {
+    open_price: f64,
+    close_price: f64,
+    high_price: f64,
+    low_price: f64,
+    summary: WindowSummary,
+    readiness: &'static str,
+    confidence: f64,
+    severity: &'static str,
+    above_avg: bool,
+    price_direction: &'static str,
+    context: &'static str,
+    raw_context: &'static str,
+    bar_range_pct: f64,
+    events_per_min: f64,
+    value_pct: Option<f64>,
+    count_pct: Option<f64>,
+}
+
+struct Classification {
+    value_pct: f64,
+    count_pct: f64,
+    readiness: &'static str,
+    confidence: f64,
+    severity: &'static str,
+    above_avg: bool,
+}
+
+fn classify(history: &VecDeque<HistoryEntry>, total_count: u64, total_value: f64) -> Classification {
+    let n = history.len();
+    let rank = |count: usize| if n == 0 { 0.0 } else { (count as f64 / n as f64) * 100.0 };
+    let value_pct = rank(history.iter().filter(|h| h.total_value_usd < total_value).count());
+    let count_pct = rank(history.iter().filter(|h| h.total_count < total_count).count());
+    let score = if count_pct > value_pct { count_pct } else { value_pct };
+    let readiness = if n < 1 || total_count < 2 { "warming_up" }
+        else if n < 5 || total_count < 3 { "preliminary" } else { "mature" };
+    let confidence = if readiness == "warming_up" { 0.0 } else {
+        let bars = (n as f64 / 5.0).min(1.0);
+        let count = (total_count as f64 / 3.0).min(1.0);
+        crate::pynum::py_round(((0.5 * bars) + (0.35 * count) + (0.15 * bars)) * 100.0, 1)
+            .expect("one-place confidence rounding")
+    };
+    let severity = if total_count == 0 && total_value <= 0.0 { "WARMING_UP" }
+        else if readiness == "warming_up" { "WARMING_UP" }
+        else if readiness == "preliminary" { "LOW" }
+        else if n < 5 {
+            if total_count >= 10 { "EXTREME" } else if total_count >= 5 { "HIGH" }
+            else if total_count >= 2 { "NORMAL" } else { "LOW" }
+        } else if score >= 90.0 { "EXTREME" } else if score >= 75.0 { "HIGH" }
+        else if score >= 50.0 { "NORMAL" } else { "LOW" };
+    let values: Vec<f64> = history.iter().skip(n.saturating_sub(5)).map(|h| h.total_value_usd).collect();
+    let average = if values.is_empty() { 0.0 } else {
+        crate::pynum::py_fsum_builtin(&values, 0.0) / values.len() as f64
+    };
+    Classification { value_pct, count_pct, readiness, confidence, severity,
+        above_avg: readiness == "mature" && average > 0.0 && total_value > average * 1.5 }
+}
+
 pub(crate) struct LiquidationSlot {
     warmed: bool,
     liqs: VecDeque<Event>,
@@ -61,6 +126,8 @@ pub(crate) struct LiquidationSlot {
     cascade_buffer: VecDeque<Event>,
     period: [Period; 5],
     windows: [VecDeque<Event>; 5],
+    history: [VecDeque<HistoryEntry>; 5],
+    last_closed: [ClosedSnapshot; 5],
     last_event_ts_s: f64,
     has_any_data: bool,
     cascade_buffer_maxlen_warned: bool,
@@ -76,6 +143,8 @@ impl Default for LiquidationSlot {
             cascade_buffer: VecDeque::new(),
             period: std::array::from_fn(|_| Period::default()),
             windows: std::array::from_fn(|_| VecDeque::new()),
+            history: std::array::from_fn(|_| VecDeque::new()),
+            last_closed: std::array::from_fn(|_| ClosedSnapshot::default()),
             last_event_ts_s: 0.0,
             has_any_data: false,
             cascade_buffer_maxlen_warned: false,
@@ -162,6 +231,37 @@ impl LiquidationSlot {
         WindowSummary { long_volume, short_volume, long_count, short_count,
             long_value_usd, short_value_usd, total_volume, total_count,
             total_value_usd, imbalance_pct, raw_dominant, raw_signal }
+    }
+
+    fn window_snapshot(&mut self, i: usize, now_ts_s: f64) -> ClosedSnapshot {
+        let summary = self.aggregate_window(i, now_ts_s);
+        let classification = classify(&self.history[i], summary.total_count as u64, summary.total_value_usd);
+        let old = &self.last_closed[i];
+        let mut open = old.open_price;
+        let mut close = old.close_price;
+        if open == 0.0 { open = self.windows[i].front().map_or(0.0, |event| event.price); }
+        if close == 0.0 { close = self.windows[i].back().map_or(0.0, |event| event.price); }
+        let direction = if open > 0.0 && close > 0.0 {
+            if close > open { "UP" } else if close < open { "DOWN" } else { "FLAT" }
+        } else { "FLAT" };
+        let raw_context = match (summary.raw_dominant, direction) {
+            ("LONGS", "DOWN") | ("SHORTS", "UP") => "CONTINUATION",
+            ("LONGS", "UP") | ("SHORTS", "DOWN") => "EXHAUSTION",
+            _ => "NEUTRAL",
+        };
+        let round = |value, digits| crate::pynum::py_round(value, digits).expect("fixed decimal rounding");
+        let range = if open > 0.0 && close > 0.0 { (close - open).abs() / open * 100.0 } else { 0.0 };
+        let events_per_min = summary.total_count as f64 / (WINDOW_SECONDS[i] as f64 / 60.0);
+        let mature = classification.readiness == "mature";
+        let snapshot = ClosedSnapshot { open_price: 0.0, close_price: 0.0, high_price: 0.0, low_price: 0.0,
+            summary, readiness: classification.readiness, confidence: classification.confidence,
+            severity: classification.severity, above_avg: classification.above_avg,
+            price_direction: direction, context: if mature { raw_context } else { "NEUTRAL" },
+            raw_context, bar_range_pct: round(range, 3), events_per_min: round(events_per_min, 2),
+            value_pct: if mature { Some(round(classification.value_pct, 1)) } else { None },
+            count_pct: if mature { Some(round(classification.count_pct, 1)) } else { None } };
+        self.last_closed[i] = snapshot.clone();
+        snapshot
     }
 
     // Cascade and rolling-window chunk. Feed-summary enrichment follows separately.
