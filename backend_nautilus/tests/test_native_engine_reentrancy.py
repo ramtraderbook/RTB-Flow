@@ -127,8 +127,8 @@ def test_volume_profile_age_avoids_python_parser_under_borrow(tmp_path, monkeypa
     host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='volume_profile')
     oracle = vp.VolumeProfileCalculator()
     oracle._naked.add(90000.0, '1D', '2026-07-01T00:00:00Z', 1.0)
-    host._engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts,
-                                                  oracle._naked.get_all_by_category())
+    from backend_nautilus.indicators.native_engine_actor import _volume_profile_seed_trade_state
+    _volume_profile_seed_trade_state(host._engine, oracle)
     tick = SimpleNamespace(ts_event=stamp * 1_000_000, price=100000.0, size=1.0,
                            aggressor_side=AggressorSide.BUYER)
     oracle.update_trade({'timestamp': stamp, 'price': tick.price, 'quantity': tick.size,
@@ -201,14 +201,36 @@ def test_vwap_exception_constructor_can_reenter_engine(monkeypatch):
         engine.vwap_multiperiod_on_trade(0, 100.0, 1.0)
 
 
+def test_volume_profile_seed_calculator_access_can_reenter(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from backend_nautilus.indicators import native_engine_actor
+    from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='volume_profile', replay_start_ms=1)
+    calc = VolumeProfileCalculator()
+    original = calc._trade_calcs['4h']
+    calls = []
+    class Instrumented:
+        @property
+        def _profile(self):
+            host._engine.key_table()
+            calls.append('profile')
+            return original._profile
+    calc._trade_calcs['4h'] = Instrumented()
+    ref = SimpleNamespace(_seed=lambda: None, _calc=calc, _bars_1h=[], _bars_1d=[],
+                          _hour_bar=None, _day_bar=None, _refreshed_day_ms=0)
+    monkeypatch.setattr(native_engine_actor, 'VolumeProfileActor', lambda *args, **kwargs: ref)
+    host._seed()
+    assert calls == ['profile']
+
+
 def test_volume_profile_exception_constructor_can_reenter_engine(monkeypatch):
     from backend_nautilus.indicators import errors
     from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator
     engine = IndicatorEngine()
     calc = VolumeProfileCalculator()
     calc._naked.add(90000.0, '1D', '2026-07-01T00:00:00Z', 1.0)
-    engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts,
-                                           calc._naked.get_all_by_category())
+    from backend_nautilus.indicators.native_engine_actor import _volume_profile_seed_trade_state
+    _volume_profile_seed_trade_state(engine, calc)
     original = errors.MissingSimTimeError
     class ReentrantError(original):
         def __init__(self, *args):

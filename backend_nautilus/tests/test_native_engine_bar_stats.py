@@ -66,6 +66,30 @@ def test_invalid_boundary_trade_updates_oi_before_rejection(tmp_path, price, siz
     assert_writes_equal(registries[1].writes, registries[0].writes)
 
 
+def test_bar_stats_seed_none_preserves_state():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    assert engine.bar_stats_seed(None) is None
+    assert engine.__getstate__() == before
+    engine.bar_stats_seed(42.0)
+    assert engine.__getstate__() != before
+
+
+def test_bar_stats_seed_rejects_nonbuiltin_float_before_mutation():
+    engine = IndicatorEngine()
+    calls = []
+    class Hook(float):
+        def __float__(self):
+            calls.append('float')
+            engine.key_table()
+            return super().__float__()
+    before = engine.__getstate__()
+    with pytest.raises(TypeError):
+        engine.bar_stats_seed(Hook(42.0))
+    assert calls == []
+    assert engine.__getstate__() == before
+
+
 def test_reference_actor_zero_timestamp_and_boundary_oi_order(tmp_path):
     registry = RecordingRegistry()
     actor = BarStatsActor(registry, data_dir=tmp_path)

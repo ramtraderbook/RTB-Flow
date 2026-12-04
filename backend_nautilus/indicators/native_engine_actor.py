@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'f8f10d725afc30dc0279b3c7c94f49619eb65045644978d2259f0061359efe33'
+NATIVE_ENGINE_SHA256 = '8c55dbcbb770c2b74bafdcbcd73a19b0ea9ca93400537168bf53ded3e7c778e0'
 
 
 def _check_net_event(event):
@@ -53,6 +53,42 @@ def _check_net_event(event):
     if any(type(event[key]) not in (int, float, str, bool, type(None))
            for key in ("timestamp", "longAccount", "shortAccount", "longShortRatio", "price") if key in event):
         raise TypeError("net positions requires plain builtin values")
+
+
+def _volume_profile_seed_trade_state(engine, calc):
+    profiles = []
+    for tf in ('4h', '1D', '1W'):
+        profile = calc._trade_calcs[tf]._profile
+        rows = []
+        for price, values in profile.items():
+            if type(price) not in (int, float) or type(values) is not dict or any(type(key) is not str for key in values):
+                raise TypeError("volume profile seed requires plain builtin levels")
+            numbers = (price, values['vol'], values['buy'], values['sell'])
+            if any(type(value) not in (int, float) for value in numbers):
+                raise TypeError("volume profile seed requires plain builtin numbers")
+            rows.append(numbers)
+        profiles.append(rows)
+    starts = [calc._bar_starts[tf] for tf in ('4h', '1D', '1W')]
+    if any(type(start) is not int for start in starts):
+        raise TypeError("volume profile seed requires builtin start times")
+    naked = calc._naked.get_all_by_category()
+    if type(naked) is not dict or any(type(key) is not str for key in naked):
+        raise TypeError("volume profile seed requires plain builtin groups")
+    groups = []
+    for name in ('4h', 'daily', 'weekly', 'monthly'):
+        group = naked[name]
+        if type(group) is not list:
+            raise TypeError("volume profile seed requires plain builtin groups")
+        rows = []
+        for row in group:
+            if type(row) is not dict or any(type(key) is not str for key in row):
+                raise TypeError("volume profile seed requires plain builtin rows")
+            price, timeframe, date, volume = (row['price'], row['timeframe'], row['date_formed'], row['volume'])
+            if type(price) not in (int, float) or type(volume) not in (int, float) or type(timeframe) is not str or type(date) is not str:
+                raise TypeError("volume profile seed requires plain builtin values")
+            rows.append((price, timeframe, date, volume))
+        groups.append(rows)
+    engine.volume_profile_seed_trade_state(profiles, starts, groups)
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -496,15 +532,7 @@ class NativeEngineActor(OHLCVActor):
             reference = VolumeProfileActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
             reference._seed()
             calc = reference._calc
-            naked = calc._naked.get_all_by_category()
-            if type(naked) is not dict or any(
-                type(group) is not list or any(
-                    type(row) is not dict or type(row.get('date_formed')) is not str
-                    for row in group
-                ) for group in naked.values()
-            ):
-                raise TypeError("volume profile date_formed must be exact str")
-            self._engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts, naked)
+            _volume_profile_seed_trade_state(self._engine, calc)
             self._vp_bars_1h, self._vp_bars_1d = reference._bars_1h, reference._bars_1d
             self._vp_hour_bar, self._vp_day_bar = reference._hour_bar, reference._day_bar
             self._vp_refreshed_day_ms = reference._refreshed_day_ms

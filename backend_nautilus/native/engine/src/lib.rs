@@ -1,7 +1,7 @@
 //! Ordered OHLCV registry writes, matching the Python OHLCV actor.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::collections::VecDeque;
 mod pynum;
 mod price_levels;
@@ -179,8 +179,8 @@ impl IndicatorEngine {
     fn volume_profile_update_trade<'py>(&mut self, py: Python<'py>, ts_ms: i64, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
         self.volume_profile.update(py, ts_ms, price, qty, maker)
     }
-    fn volume_profile_seed_trade_state(&mut self, calcs: &Bound<'_, PyDict>, starts: &Bound<'_, PyDict>, naked: &Bound<'_, PyDict>) -> PyResult<()> {
-        self.volume_profile.seed_trade_state(calcs, starts, naked)
+    fn volume_profile_seed_trade_state(&mut self, profiles: Vec<Vec<(f64, f64, f64, f64)>>, starts: Vec<i64>, naked: Vec<Vec<(f64, String, String, f64)>>) -> PyResult<()> {
+        self.volume_profile.seed_trade_state(profiles, starts, naked)
     }
     fn volume_profile_seed_klines(&mut self, hourly: &Bound<'_, PyList>, daily: &Bound<'_, PyList>) -> PyResult<()> {
         self.volume_profile.seed_klines(hourly, daily)
@@ -192,21 +192,42 @@ impl IndicatorEngine {
     fn volume_profile_debug_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.volume_profile.debug(py)
     }
-    fn bar_stats_seed(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> { self.bar_stats.update_oi(oi) }
+    fn bar_stats_seed(slf: &Bound<'_, Self>, oi: &Bound<'_, PyAny>) -> PyResult<()> {
+        let value: Option<f64> = if oi.is_none() { None } else if oi.is_exact_instance_of::<PyFloat>() {
+            Some(oi.extract()?)
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err("bar stats OI must be exact float or None"));
+        };
+        slf.borrow_mut().bar_stats.update_oi(value);
+        Ok(())
+    }
     fn bar_stats_lookup_timestamp(&self, ts_ns: i128) -> Option<i64> { self.bar_stats.lookup_timestamp(ts_ns) }
     fn bar_stats_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, price: f64, qty: f64, maker: bool, oi: Option<f64>) -> PyResult<Bound<'py, PyList>> { self.bar_stats.actor_trade(py, ts_ns, price, qty, maker, oi) }
     fn bar_stats_on_bar(&self) {}
     fn bar_stats_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.bar_stats.state(py) }
     fn bar_stats_history<'py>(&self, py: Python<'py>, tf: &str, bars: i64) -> PyResult<Bound<'py, PyList>> { self.bar_stats.get_history(py, tf, bars) }
-    fn footprint_build_profile<'py>(&self, py: Python<'py>, fp: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyDict>>> { footprint::build_profile(py, fp) }
+    fn footprint_build_profile<'py>(slf: &Bound<'py, Self>, py: Python<'py>, fp: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let invalid = || pyo3::exceptions::PyTypeError::new_err("footprint profile requires plain builtin values");
+        if !fp.is_exact_instance_of::<PyDict>() { return Err(invalid()); }
+        let fp = fp.cast::<PyDict>()?;
+        for (price, row) in fp.iter() {
+            if !(price.is_exact_instance_of::<PyInt>() || price.is_exact_instance_of::<PyFloat>()) || !row.is_exact_instance_of::<PyDict>() { return Err(invalid()); }
+            for (key, value) in row.cast::<PyDict>()?.iter() {
+                if !key.is_exact_instance_of::<PyString>() || !(value.is_exact_instance_of::<PyInt>() || value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyBool>() || value.is_none()) { return Err(invalid()); }
+            }
+        }
+        let _borrow = slf.borrow();
+        footprint::build_profile(py, fp)
+    }
     fn footprint_seed_calculator(&mut self, state: footprint::FootprintState) -> PyResult<()> { self.footprint.restore(state) }
-    fn footprint_seed(&mut self, start_ms: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn footprint_seed(slf: &Bound<'_, Self>, start_ms: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !start_ms.is_exact_instance_of::<PyInt>() { return Err(pyo3::exceptions::PyTypeError::new_err("footprint seed requires exact int")); }
         let value: i128 = start_ms.extract().map_err(|e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(start_ms.py()) { PyValueError::new_err("footprint seed timestamp exceeds i128") } else { e })?;
         for duration in [300_000_i128, 900_000, 3_600_000, 14_400_000, 86_400_000] {
             let start = value.div_euclid(duration).checked_mul(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
             start.checked_add(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
         }
-        self.footprint.seed(value); Ok(())
+        slf.borrow_mut().footprint.seed(value); Ok(())
     }
     fn footprint_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_trade(py, ts_ns, price, qty, maker) }
     fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_bar(py, tf, ts_ns, close) }

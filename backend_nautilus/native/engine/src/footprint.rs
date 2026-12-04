@@ -190,27 +190,6 @@ impl Footprint {
         }
         self.pending[i] = remaining; Ok(())
     }
-    pub(crate) fn seed_calculator(&mut self, calc: &Bound<'_, PyAny>) -> PyResult<()> {
-        let names = ["5m", "15m", "1h", "4h", "1D"];
-        let active = calc.getattr("_active")?;
-        let seeded = calc.getattr("_seeded_from_klines")?;
-        let tracker = calc.getattr("naked_vpoc_tracker")?;
-        let naked = tracker.getattr("_vpocs")?;
-        self.active.clear(); self.pending = (0..5).map(|_| std::collections::VecDeque::new()).collect();
-        self.pending_count = 0; self.pending_sequence = 0; self.check_counter = 0; self.last_publish_ms = -1000; self.seen = [false;5]; self.naked = vec![Vec::new();5];
-        for (i, tf) in names.iter().enumerate() {
-            let bar = active.get_item(*tf)?;
-            if bar.is_none() { self.active.push(None); } else {
-                let mut levels = std::collections::BTreeMap::new();
-                let fp = bar.getattr("fp")?.cast_into::<PyDict>()?;
-                for (price, value) in fp.iter() { levels.insert(price.extract::<f64>()? as i64, Bucket { buy: value.get_item("buy_vol")?.extract()?, sell: value.get_item("sell_vol")?.extract()?, count: value.get_item("trade_count")?.extract()? }); }
-                self.active.push(Some(ActiveBar {start_ms: bar.getattr("period_start_ms")?.extract()?, end_ms: bar.getattr("period_end_ms")?.extract()?, levels, awaiting: bar.getattr("awaiting")?.extract()?, last_trade_ms: bar.getattr("last_trade_ts_ms")?.extract()?}));
-            }
-            self.seeded[i] = seeded.get_item(*tf)?.extract()?;
-            for entry in naked.get_item(*tf)?.try_iter()? { let e = entry?; self.naked[i].push((e.get_item("price")?.extract()?, e.get_item("bars_ago")?.extract()?, e.get_item("visited")?.extract()?)); }
-        }
-        Ok(())
-    }
     pub(crate) fn seed(&mut self, start_ms: i128) {
         const DURATIONS: [i128; 5] = [300_000, 900_000, 3_600_000, 14_400_000, 86_400_000];
         if self.active.is_empty() {

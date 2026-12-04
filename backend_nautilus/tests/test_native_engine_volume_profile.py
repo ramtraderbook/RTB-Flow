@@ -7,6 +7,7 @@ from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
 
 from backend_nautilus.indicators.general import volume_profile as vp
 from backend_nautilus.native.engine_native import IndicatorEngine
+from backend_nautilus.indicators.native_engine_actor import _volume_profile_seed_trade_state
 
 
 @pytest.mark.parametrize('stamp', [1785715200000, 0])
@@ -15,7 +16,7 @@ def test_seeded_naked_vpoc_age_and_missing_time(stamp):
     oracle = vp.VolumeProfileCalculator()
     oracle._naked.add(90000.0, '1D', '2026-07-01T00:00:00Z', 1.0)
     engine = IndicatorEngine()
-    engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts, oracle._naked.get_all_by_category())
+    _volume_profile_seed_trade_state(engine, oracle)
     oracle.update_trade({'timestamp': stamp, 'price': 100000.0, 'quantity': 1.0, 'is_buyer_maker': False})
     if stamp == 0:
         with pytest.raises(MissingSimTimeError) as expected_error:
@@ -38,8 +39,7 @@ def test_naked_vpoc_date_parsing_parity(date):
     oracle = vp.VolumeProfileCalculator()
     oracle._naked.add(90000.0, '1D', date, 1.0)
     engine = IndicatorEngine()
-    engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts,
-                                           oracle._naked.get_all_by_category())
+    _volume_profile_seed_trade_state(engine, oracle)
     oracle.update_trade({'timestamp': stamp, 'price': 100000.0, 'quantity': 1.0,
                          'is_buyer_maker': False})
     assert_writes_equal(engine.volume_profile_on_trade(stamp * 1_000_000, 100000.0, 1.0, False),

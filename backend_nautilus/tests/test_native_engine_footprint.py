@@ -92,6 +92,45 @@ def test_naked_distance_threshold_uses_unrounded_value(vpoc, close, key, expecte
     assert dict(writes)[key] == expected
 
 
+def test_populated_seed_snapshot_matches_reference(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.orderflow import footprint_actor as source
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    start = START + 60_000
+    monkeypatch.setattr(source, 'seed_footprint_naked', lambda *args, **kwargs: {})
+    monkeypatch.setattr(source.FootprintActor, '_load_klines_1m_in_range', lambda *args: [
+        {'low': 94990.0, 'high': 95010.0, 'volume': 3.0, 'taker_buy_base_vol': 2.0}])
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = source.FootprintActor(left, data_dir=tmp_path, replay_start_ms=start)
+    reference._open_all_periods(start)
+    reference._seed_live_bars()
+    assert any(bar.fp for bar in reference._calc._active.values() if bar is not None)
+    host = NativeEngineActor(right, data_dir=tmp_path, replay_start_ms=start, slot='footprint')
+    host._seed_footprint()
+    reference.on_trade_tick(tick(start + 1))
+    host.on_trade_tick(tick(start + 1))
+    assert_writes_equal(right.writes, left.writes)
+
+
+def test_footprint_seed_rejects_nonbuiltin_level_before_engine_mutation(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.orderflow import footprint_actor as source
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, replay_start_ms=START + 1, slot='footprint')
+    calls = []
+    class Hook(float):
+        def __int__(self):
+            calls.append('int')
+            return super().__int__()
+    def seed(actor):
+        actor._calc._active['5m'].fp[Hook(95000)] = {'buy_vol': 1.0, 'sell_vol': 0.0, 'trade_count': 1}
+    monkeypatch.setattr(source.FootprintActor, '_seed_live_bars', seed)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host._seed_footprint()
+    assert not calls
+    assert host._engine.__getstate__() == before
+    assert host._registry.writes == []
+
+
 class RecordingRegistry:
     def __init__(self):
         self.writes = []
@@ -274,6 +313,30 @@ def test_host_publishes_same_footprint_snapshot(monkeypatch, tmp_path):
         for attribute in ('ts_event', 'ts_init'):
             with pytest.raises(NotImplementedError):
                 getattr(item, attribute)
+
+
+def test_footprint_seed_rejects_nonbuiltin_timestamp_before_mutation():
+    engine = IndicatorEngine()
+    calls = []
+    class Hook:
+        def __index__(self):
+            calls.append('index')
+            return START
+    before = engine.__getstate__()
+    with pytest.raises(TypeError):
+        engine.footprint_seed(Hook())
+    assert calls == []
+    assert engine.__getstate__() == before
+
+
+def test_build_profile_rejects_nonbuiltin_nested_dict_without_mutation():
+    engine = IndicatorEngine()
+    class Row(dict):
+        pass
+    before = engine.__getstate__()
+    with pytest.raises(TypeError):
+        engine.footprint_build_profile({95000.0: Row(buy_vol=1.0, sell_vol=0.0, trade_count=1)})
+    assert engine.__getstate__() == before
 
 
 def test_zero_volume_profile_fallback_matches_calculator():

@@ -225,12 +225,12 @@ impl BarStatsCalculator {
         Self { periods: std::array::from_fn(|i| Period::new(py, TF[i].0)), last_oi: 0.0, last_periods: [0; 5] }
     }
 
-    pub(crate) fn update_oi(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> {
-        // OILookup maps a null Parquet value to NaN; the Python oracle stores
-        // it and propagates NaN into oi_change, so accept any float here.
-        self.last_oi = oi.cast_exact::<PyFloat>()?.extract()?;
-        for period in &mut self.periods { period.saw_oi = true; }
-        Ok(())
+    pub(crate) fn update_oi(&mut self, oi: Option<f64>) {
+        // OILookup maps null Parquet values to NaN; preserve NaN when present.
+        if let Some(oi) = oi {
+            self.last_oi = oi;
+            for period in &mut self.periods { period.saw_oi = true; }
+        }
     }
 
     pub(crate) fn lookup_timestamp(&self, ts_ns: i128) -> Option<i64> {
