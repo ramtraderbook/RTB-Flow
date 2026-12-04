@@ -9,6 +9,14 @@ TF to its get_all_indicators dict. No registry keys or Data objects are
 consumed, and there are no calendar timers. Bar time uses the full ns value.
 """
 import pickle
+
+
+def test_invalid_checkpoint_envelope_is_value_error():
+    from backend_nautilus.native.engine_native import IndicatorEngine
+    for payload in (b'', pickle.dumps([])):
+        engine = IndicatorEngine()
+        with pytest.raises(ValueError):
+            engine.__setstate__(payload)
 from datetime import datetime, timezone
 from unittest.mock import patch
 

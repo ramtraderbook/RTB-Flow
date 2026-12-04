@@ -263,7 +263,9 @@ impl IndicatorEngine {
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let state = py.import("pickle")?.call_method1("loads", (data,))?.cast_into::<PyTuple>()?;
+        let state = py.import("pickle")?.call_method1("loads", (data,))
+            .map_err(|_| PyValueError::new_err("invalid engine state"))?
+            .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
         if state.len() != 19 { return Err(PyValueError::new_err("invalid engine state")); }
         let flow_confluence: Vec<bool> = state.get_item(18)?.extract().map_err(|_| PyValueError::new_err("invalid flow_confluence state"))?;
         if flow_confluence.len() != 5 { return Err(PyValueError::new_err("invalid flow_confluence state")); }
