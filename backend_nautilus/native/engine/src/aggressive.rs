@@ -105,6 +105,7 @@ impl Aggressive {
     }
     fn writes(py:Python<'_>,d:&Bound<'_,PyDict>)->PyResult<Vec<(usize,Py<PyAny>)>> {let mut out=Vec::new();for (i,k) in KEYS.iter().enumerate(){out.push((OFFSET+i,d.get_item(k)?.unwrap().unbind()));}let _=py;Ok(out)}
     pub fn tick(&mut self,py:Python<'_>,ts_ns:i128,price:f64,qty:f64,maker:bool)->PyResult<Vec<(usize,Py<PyAny>)>> {
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts=(ts_ns.div_euclid(1_000_000) as i64);self.add(py,ts,price,qty,maker)?;
         if ts-self.last_publish<250 {return Ok(Vec::new());}self.last_publish=ts;
         let d=self.indicators(py,ts_ns as f64/1e9)?;Self::writes(py,&d)
@@ -112,6 +113,7 @@ impl Aggressive {
     pub fn bar<'py>(&mut self,py:Python<'py>,tf:&str,ts_ns:i128)->PyResult<(Vec<(usize,Py<PyAny>)>,Bound<'py,PyDict>)> {
         let now=ts_ns as f64/1e9;let d=self.indicators(py,now)?;
         if let Some(w)=["5m","15m","1h"].iter().position(|x|*x==tf) {if now-self.last_snap[w]>=10.0 {let raw=self.raw(w,now);if self.history[w].len()==CAPS[w]{self.history[w].pop_front();}self.history[w].push_back(raw);self.last_snap[w]=now;self.rebuild_sorted(w);}}
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         self.last_publish=(ts_ns.div_euclid(1_000_000) as i64);Ok((Self::writes(py,&d)?,d))
     }
     pub fn state(&self)->AggState {(self.buckets.iter().map(|v|v.iter().copied().collect()).collect(),self.recent.iter().copied().collect(),self.burst.iter().copied().collect(),self.windows.iter().map(|v|v.iter().copied().collect()).collect(),self.sums.to_vec(),self.history.iter().map(|v|v.iter().copied().collect()).collect(),self.last_snap.to_vec(),self.cache.to_vec(),self.last_publish,self.whale_sum.to_vec(),self.burst_warned)}

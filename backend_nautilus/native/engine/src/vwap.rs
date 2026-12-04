@@ -162,6 +162,7 @@ impl Vwap {
             return Err(PyErr::from_type(MISSING_SIM_TIME.get().expect("exception initialized").bind(py).clone(), ("VWAPMultiPeriod.get_indicators() requiere que update_trade() haya sido llamado al menos una vez con sim-time válido. El Actor siempre llama update_trade() antes — _last_ts_s<=0 indica un wiring bug, no una condición de runtime válida.",)));
         }
         let mut writes = self.indicators(py)?;
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         self.state.8 = ts_event_ns.div_euclid(1_000_000) as i64;
         let indicators = pyo3::types::PyDict::new(py);
         for (key, value) in &writes { indicators.set_item(key, value)?; }

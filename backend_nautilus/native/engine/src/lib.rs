@@ -87,6 +87,7 @@ impl IndicatorEngine {
     }
     fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, is_buyer_maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let _ = is_buyer_maker;
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts_ms = ts_ns.div_euclid(1_000_000) as i64;
         let mut writes = Vec::with_capacity(30);
         for (i, (_, seconds)) in TF.iter().enumerate() {
@@ -176,6 +177,7 @@ impl IndicatorEngine {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
         self.cvd.on_bar(py, i, ts_event_ns, ts_init_ns, regular, hidden)
     }
+    // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
     fn cvd_reset_timer(&mut self, group: &str, ts_ns: i128) -> PyResult<()> { self.cvd.reset_timer(group, ts_ns.div_euclid(86_400_000_000_000) as i64) }
     fn cvd_confluence(&self, regular: Vec<Option<String>>, hidden: Vec<Option<String>>) -> PyResult<(bool, bool)> {
         if regular.len() != 3 || hidden.len() != 3 { return Err(PyValueError::new_err("invalid cvd confluence inputs")); }
@@ -196,6 +198,7 @@ impl IndicatorEngine {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid delta timeframe"))?;
         self.delta.on_bar(py, i, ts_event_ns, ts_init_ns)
     }
+    // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
     fn delta_reset_timer(&mut self, ts_ns: i128) { self.delta.reset_timer(ts_ns.div_euclid(86_400_000_000_000) as i64); }
     fn delta_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);

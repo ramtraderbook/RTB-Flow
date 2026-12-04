@@ -34,6 +34,7 @@ fn event_dict<'py>(py: Python<'py>, e: &Event) -> PyResult<Bound<'py, PyDict>> {
 impl Sweep {
     pub(crate) fn seed(&mut self, start_ms: i64) { self.seed_ms = start_ms; }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts = (ts_ns.div_euclid(1_000_000) as i64);
         self.window100.push((ts, price, qty, maker));
         let cut = ts - 100; let n = self.window100.iter().take_while(|x| x.0 < cut).count(); self.window100.drain(..n);
@@ -80,6 +81,7 @@ impl Sweep {
         }
         if let Some((direction, _)) = self.ft_candidate[i].take() { if pending.len() >= 3 { pending.remove(0); } pending.push((direction, close, 3)); }
         self.ft_pending[i] = pending;
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts = (ts_ns.div_euclid(1_000_000) as i64); self.last_publish_ts_ms = ts; self.writes(py, ts as f64)
     }
     fn indicators<'py>(&self, py: Python<'py>, now: f64) -> PyResult<Bound<'py, PyDict>> {

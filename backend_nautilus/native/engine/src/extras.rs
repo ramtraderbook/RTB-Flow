@@ -28,6 +28,7 @@ impl Extras {
         if size == f64::INFINITY { return Err(PyValueError::new_err("positive infinite trade size cannot fill VPIN buckets")); }
         let before = self.state.4;
         if size <= 0.0 { return Ok(Vec::new()); }
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let day = (event.div_euclid(1_000_000).div_euclid(86_400_000) as i64);
         if self.state.1.is_some_and(|old| old != day) { self.state.0 = (0.0, 0.0); }
         self.state.1 = Some(day);
