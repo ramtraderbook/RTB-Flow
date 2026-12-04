@@ -1,0 +1,24 @@
+{
+  "target": {
+    "task": "T3",
+    "spec": "S1",
+    "revision_range": "8553c71f..588c61fd9579c86f5e97d592bf36305d5229a21f"
+  },
+  "review_round": 1,
+  "provenance": "Initial Judgment Day ledger transcribed from the delegated review handoff; findings are reviewer claims, not independently verified conclusions.",
+  "status": "initial ledger; no fix rounds",
+  "findings": [
+    {"ids": ["A001"], "original_severity": "CRITICAL", "disposition": "suspect_unconfirmed", "location": "liquidation.rs:562", "claim": "Uncorroborated confidence 36.3 versus 0.0 after seed-close-inject."},
+    {"ids": ["A002", "B002"], "original_severity": "WARNING/info", "disposition": "info", "location": "lib.rs:343", "claim": "Bar throttle before registry publish."},
+    {"ids": ["A003"], "original_severity": "WARNING/info", "disposition": "info", "location": "native_engine_actor.py:867", "claim": "Technical reentrant writes precomputed."},
+    {"ids": ["A004"], "original_severity": "WARNING/info", "disposition": "info", "location": "native_engine_actor.py:513", "claim": "Changepoint host warm flags false."},
+    {"ids": ["A005", "B003"], "original_severity": "WARNING/info", "disposition": "info", "location": "technical.rs:328", "claim": "Unequal rolling queue lengths accepted."},
+    {"ids": ["A006"], "original_severity": "WARNING/info", "disposition": "info", "location": "changepoint.rs:82", "claim": "Posterior length inconsistent with n_obs."},
+    {"ids": ["A007", "B004"], "original_severity": "WARNING/info", "disposition": "info", "location": "native_engine_actor.py:435", "claim": "Bulk seed loses valid prefix on error."},
+    {"ids": ["A008"], "original_severity": "WARNING/info", "disposition": "info", "location": "native_engine_actor.py:61", "claim": "Unguarded liquidation dict key subclasses."},
+    {"ids": ["A009"], "original_severity": "WARNING/info", "disposition": "info", "location": "test_native_engine_changepoint.py:92", "claim": "Mature probabilities and tail fold not covered."},
+    {"ids": ["A010"], "original_severity": "WARNING/info", "disposition": "info", "location": "native_engine_actor.py:415", "claim": "Logger/window warning precision."},
+    {"ids": ["B001"], "original_severity": "WARNING/info", "disposition": "info", "location": "engine_runner.py:1862", "claim": "L2 audit omits native selection/artifact."}
+  ],
+  "counts": {"a_rows": 10, "b_rows": 4, "distinct_findings": 11, "suspect_severe": 1, "info": 10, "confirmed_severe": 0, "contradictions": 0, "fix_rounds": 0}
+}
