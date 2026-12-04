@@ -35,11 +35,10 @@ fn age_days(py: Python<'_>, ms: i64, date: &str, nearest: bool) -> PyResult<i64>
     let calculate = || -> PyResult<i64> {
         let datetime = py.import("datetime")?;
         let dt = datetime.getattr("datetime")?;
-        let formed = if nearest {
-            dt.call_method1("fromisoformat", (date.replace('Z', "+00:00"),))?
-        } else {
-            py.import("backend_nautilus.indicators.general.volume_profile")?.getattr("_parse_date_formed")?.call1((date,))?
-        };
+        // _parse_date_formed is exactly datetime.fromisoformat on this
+        // normalized builtin string. Call the C implementation directly so
+        // no Python bytecode runs while the engine is borrowed.
+        let formed = dt.call_method1("fromisoformat", (date.replace('Z', "+00:00"),))?;
         let now = dt.call_method1("fromtimestamp", (ms as f64 / 1000.0, datetime.getattr("timezone")?.getattr("utc")?))?;
         now.call_method1("__sub__", (formed,))?.getattr("days")?.extract()
     };

@@ -31,6 +31,21 @@ def test_seeded_naked_vpoc_age_and_missing_time(stamp):
         assert dict(actual)['naked_vpocs_daily'][0]['age_days'] == 33
 
 
+@pytest.mark.parametrize('date', ['2026-07-01T00:00:00Z', '2026-07-01 10:30',
+                                  '2026-07-01T03:00:00+02:00', 'invalid'])
+def test_naked_vpoc_date_parsing_parity(date):
+    stamp = 1785715200000
+    oracle = vp.VolumeProfileCalculator()
+    oracle._naked.add(90000.0, '1D', date, 1.0)
+    engine = IndicatorEngine()
+    engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts,
+                                           oracle._naked.get_all_by_category())
+    oracle.update_trade({'timestamp': stamp, 'price': 100000.0, 'quantity': 1.0,
+                         'is_buyer_maker': False})
+    assert_writes_equal(engine.volume_profile_on_trade(stamp * 1_000_000, 100000.0, 1.0, False),
+                        list(oracle.get_indicators().items()))
+
+
 def test_engine_trade_does_not_import_legacy_vp_extension(monkeypatch):
     monkeypatch.setitem(sys.modules, "backend_nautilus.native.vp_native", None)
     engine = IndicatorEngine()

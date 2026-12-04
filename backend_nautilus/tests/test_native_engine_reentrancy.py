@@ -118,6 +118,30 @@ def test_aggressive_warning_handler_can_reenter(tmp_path):
     assert_writes_equal(right.events, left.events)
 
 
+def test_volume_profile_age_avoids_python_parser_under_borrow(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nautilus_trader.model.enums import AggressorSide
+    from backend_nautilus.indicators.general import volume_profile as vp
+
+    stamp = 1_785_715_200_000
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='volume_profile')
+    oracle = vp.VolumeProfileCalculator()
+    oracle._naked.add(90000.0, '1D', '2026-07-01T00:00:00Z', 1.0)
+    host._engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts,
+                                                  oracle._naked.get_all_by_category())
+    tick = SimpleNamespace(ts_event=stamp * 1_000_000, price=100000.0, size=1.0,
+                           aggressor_side=AggressorSide.BUYER)
+    oracle.update_trade({'timestamp': stamp, 'price': tick.price, 'quantity': tick.size,
+                         'is_buyer_maker': False})
+    expected = list(oracle.get_indicators().items())
+    def parser(value):
+        host._engine.key_table()
+        return vp.datetime.fromisoformat(value.replace('Z', '+00:00'))
+    monkeypatch.setattr(vp, '_parse_date_formed', parser)
+    host.on_trade_tick(tick)
+    assert_writes_equal(host._registry.events, expected)
+
+
 class RecordingRegistry(RegistryAdapter):
     def __init__(self):
         super().__init__()
