@@ -455,6 +455,40 @@ impl LiquidationSlot {
         warnings
     }
 
+    pub(crate) fn close_period(&mut self, tf: &str, bar_open: f64, bar_close: f64) {
+        let Some(i) = ["5m", "15m", "1h", "4h", "1D"].iter().position(|name| *name == tf) else { return; };
+        let period = &self.period[i];
+        let open = if bar_open != 0.0 { bar_open } else if period.open_price != 0.0 { period.open_price } else { bar_close };
+        let close = if bar_close != 0.0 { bar_close } else { period.close_price };
+        let high = if period.high_price != 0.0 { period.high_price } else { open.max(close) };
+        let low = if period.low_price != 0.0 { period.low_price } else { open.min(close) };
+        let count = period.long_count + period.short_count;
+        let value = period.long_value_usd + period.short_value_usd;
+        let volume = period.long_vol + period.short_vol;
+        let dominant = if period.long_value_usd > period.short_value_usd * 1.5 { "LONGS" }
+            else if period.short_value_usd > period.long_value_usd * 1.5 { "SHORTS" } else { "BALANCED" };
+        let signal = match dominant { "LONGS" => "LONG_SQUEEZE", "SHORTS" => "SHORT_SQUEEZE", _ => "BALANCED" };
+        let direction = if open > 0.0 && close > 0.0 { if close > open { "UP" } else if close < open { "DOWN" } else { "FLAT" } } else { "FLAT" };
+        let context = match (dominant, direction) { ("LONGS", "DOWN") | ("SHORTS", "UP") => "CONTINUATION", ("LONGS", "UP") | ("SHORTS", "DOWN") => "EXHAUSTION", _ => "NEUTRAL" };
+        let classification = classify(&self.history[i], count, value);
+        let mature = classification.readiness == "mature";
+        let round = |v, digits| crate::pynum::py_round(v, digits).expect("fixed decimal rounding");
+        let duration = if period.first_ts != 0 && period.last_ts != 0 { (period.last_ts as i128 - period.first_ts as i128).max(0) as f64 / 1000.0 } else { WINDOW_SECONDS[i] as f64 };
+        let summary = WindowSummary { long_volume: round(period.long_vol, 6), short_volume: round(period.short_vol, 6), long_count: period.long_count as usize, short_count: period.short_count as usize,
+            long_value_usd: round(period.long_value_usd, 2), short_value_usd: round(period.short_value_usd, 2), total_volume: round(volume, 6), total_count: count as usize, total_value_usd: round(value, 2),
+            imbalance_pct: round(if value > 0.0 { (period.short_value_usd - period.long_value_usd) / value * 100.0 } else { 0.0 }, 2), raw_dominant: dominant, raw_signal: signal };
+        let snapshot = ClosedSnapshot { open_price: round(open, 2), close_price: round(close, 2), high_price: round(high, 2), low_price: round(low, 2), summary,
+            readiness: classification.readiness, confidence: classification.confidence, severity: classification.severity, above_avg: classification.above_avg, price_direction: direction,
+            context: if mature { context } else { "NEUTRAL" }, raw_context: context,
+            bar_range_pct: round(if open > 0.0 && close > 0.0 { (close - open).abs() / open * 100.0 } else { 0.0 }, 3),
+            events_per_min: round(if duration > 0.0 { count as f64 / (duration / 60.0) } else { 0.0 }, 2),
+            value_pct: if mature { Some(round(classification.value_pct, 1)) } else { None }, count_pct: if mature { Some(round(classification.count_pct, 1)) } else { None } };
+        if self.history[i].len() == HISTORY_LENGTHS[i] { self.history[i].pop_front(); }
+        self.history[i].push_back(HistoryEntry { total_value_usd: snapshot.summary.total_value_usd, total_count: count });
+        self.last_closed[i] = snapshot;
+        self.period[i] = Period::default();
+    }
+
     pub(crate) fn none_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
         for key in ["liq_cascade_active", "liq_cascade_direction", "liq_cascade_volume", "liq_cascade_count", "liq_recent_list"] {
@@ -527,8 +561,9 @@ impl LiquidationSlot {
             put!("total_value_usd",round(total_value,2)?); put!("imbalance_pct",round(imbalance,2)?);
             put!("readiness",classification.readiness); put!("confidence_score",round(last.confidence,1)?);
             put!("raw_dominant",dominant); put!("raw_signal",raw_signal); put!("raw_context",raw_context);
-            put!("dominant",if mature { dominant } else { "BALANCED" }); put!("signal",if mature { raw_signal } else { "BALANCED" });
-            put!("severity",classification.severity); put!("context",if mature { raw_context } else { "NEUTRAL" });
+            let snapshot_mature = if current { mature } else { last.readiness == "mature" };
+            put!("dominant",if snapshot_mature { dominant } else { "BALANCED" }); put!("signal",if snapshot_mature { raw_signal } else { "BALANCED" });
+            put!("severity",classification.severity); put!("context",if snapshot_mature { raw_context } else { "NEUTRAL" });
             put!("price_direction",price_direction); put!("bar_range_pct",round(range,3)?); put!("events_per_min",round(rate,2)?);
             put!("above_avg",classification.above_avg); put!("history_bars",self.history[i].len());
             put!("window_label",["8h","16h","1d","7d","1m"][i]); put!("percentile_ready",mature);

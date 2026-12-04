@@ -327,7 +327,21 @@ impl IndicatorEngine {
         let values = self.liquidation.state(py, Some(ms as f64 / 1000.0))?;
         Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
     }
-    fn liquidation_on_bar(&mut self, _tf: &str, _ts_ns: i128, _open: f64, _close: f64, _due: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
+    fn liquidation_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, open: f64, close: f64, due: Vec<(f64, f64, i64, String)>) -> PyResult<(Vec<(String, Py<PyAny>)>, (bool, bool))> {
+        let mut warnings = (false, false);
+        if !["5m", "15m", "1h", "4h", "1D"].contains(&tf) { return Ok((Vec::new(), warnings)); }
+        for (quantity, price, ts_ms, side) in due {
+            let next = self.liquidation.add(quantity, price, ts_ms, &side);
+            warnings.0 |= next.0; warnings.1 |= next.1;
+            self.liquidation.actor_has_data = true;
+        }
+        if !self.liquidation.actor_has_data { return Ok((Vec::new(), warnings)); }
+        self.liquidation.close_period(tf, open, close);
+        let ms = ts_ns.div_euclid(1_000_000);
+        let values = self.liquidation.state(py, Some(ms as f64 / 1000.0))?;
+        self.liquidation.last_publish_ms = ms;
+        Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
+    }
     fn liquidation_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         if self.liquidation.actor_has_data { self.liquidation.state(py, None) } else { liquidation::LiquidationSlot::none_snapshot(py) }
     }

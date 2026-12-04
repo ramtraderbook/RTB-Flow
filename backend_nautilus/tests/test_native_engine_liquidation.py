@@ -93,7 +93,7 @@ def close(actor, registry, engine, ns, tf, empty=False):
     while idx < len(actor._events) and actor._events[idx]['timestamp'] <= ns // 1_000_000:
         due.append(actor._events[idx]); idx += 1
     compare(registry, lambda: actor.on_bar(value),
-            lambda: engine.liquidation_on_bar(tf, ns, float(value.open), float(value.close), [_liquidation_event(ev) for ev in due]))
+            lambda: engine.liquidation_on_bar(tf, ns, float(value.open), float(value.close), [_liquidation_event(ev) for ev in due])[0])
 
 
 def test_seed_trade_throttle_and_passive_feed(tmp_path):
