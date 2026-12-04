@@ -1,4 +1,4 @@
-"""Synthetic, test-only observer fault in the full pre-start receiver composition."""
+"""Synthetic pre-start receiver fault probe; paired dispatch is test-only, not production activation."""
 from decimal import Decimal
 from fnmatch import fnmatchcase
 import pickle
@@ -39,7 +39,7 @@ class ObserverFault(RuntimeError):
     pass
 
 
-def run(root, monkeypatch, grouped, target=None, swallow=False):
+def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)))
     instrument = make_instrument()
     registry = RegistryAdapter()
@@ -74,7 +74,33 @@ def run(root, monkeypatch, grouped, target=None, swallow=False):
     original_start = NativeEngineActor.on_start
     original_trade = NativeEngineActor.on_trade_tick
     def receive(value):
-        for handler in handlers:
+        nonlocal active
+        if paired:
+            assert grouped and not swallow
+            owners = [h.__self__ for h in handlers]
+            assert len(owners) == 25 and len({id(h) for h in owners}) == 25
+            assert all(owner in hosts for owner in owners)
+            assert owners == [host for host in hosts if host in owners]
+            slots = [owner._native_slot for owner in owners]
+            index = slots.index('extras')
+            assert slots.count('extras') == slots.count('velocity') == 1
+            assert slots[index + 1] == 'velocity'
+            extras, velocity = owners[index:index + 2]
+            assert extras._engine is velocity._engine and extras._registry is velocity._registry
+        else:
+            index = -1
+        i = 0
+        while i < len(handlers):
+            if i == index:
+                previous = active
+                active = 'extras'  # Tag real paired writes for the calibrated fault only.
+                try:
+                    extras.on_paired_trade_tick(velocity, value)
+                finally:
+                    active = previous
+                i += 2
+                continue
+            handler = handlers[i]
             if swallow:
                 try:
                     handler(value)
@@ -82,6 +108,7 @@ def run(root, monkeypatch, grouped, target=None, swallow=False):
                     events.append((phase, 'swallowed'))
             else:
                 handler(value)
+            i += 1
     def start_host(self):
         original_start(self)
         if grouped:
@@ -168,3 +195,24 @@ def test_full_receiver_error_prefix(tmp_path, monkeypatch):
     assert original[2] != swallowed[2]
     assert any(e[:2] == ('fault', 'swallowed') for e in swallowed[0])
     assert original == grouped
+
+
+def test_paired_full_receiver_preserves_public_effects(tmp_path, monkeypatch):
+    calls = []
+    real_pair = NativeEngineActor.on_paired_trade_tick
+
+    def spy(self, velocity, value):
+        calls.append((self, velocity))
+        return real_pair(self, velocity, value)
+
+    monkeypatch.setattr(NativeEngineActor, 'on_paired_trade_tick', spy)
+    target = ('extras', 'vpin_bucket_count', 1)
+    ordinary = run(tmp_path, monkeypatch, True, target)
+    fused = run(tmp_path, monkeypatch, True, target, paired=True)
+    assert calls, 'full receiver never invoked the paired method'
+
+    def public_events(events):
+        return [(e[0], e[1], *e[3:]) for e in events if e[1] == 'write']
+
+    assert public_events(fused[0]) == public_events(ordinary[0])
+    assert fused[1:] == ordinary[1:]
