@@ -288,10 +288,10 @@ impl IndicatorEngine {
     fn oi_tracker_on_trade(&mut self, py: Python<'_>, ts_ms: u64, price: f64, oi_or_none: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.on_trade(py, ts_ms, price, oi_or_none) }
     fn oi_tracker_inject_live(&mut self, py: Python<'_>, oi: f64, ts_ms: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.inject_live(py, oi, ts_ms) }
     fn oi_tracker_state(&self) -> oi_tracker::OiState { self.oi_tracker.state() }
-    fn funding_seed(&mut self, _events: &Bound<'_, PyAny>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn funding_seed(&mut self, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> { if events.is_empty() { self.funding.empty_seed(py) } else { Ok(Vec::new()) } }
     fn funding_on_trade(&mut self, _ts_event_ns: u64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn funding_on_bar(&mut self, _tf: &str, _ts_event_ns: u64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn funding_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
+    fn funding_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.funding.none_snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
