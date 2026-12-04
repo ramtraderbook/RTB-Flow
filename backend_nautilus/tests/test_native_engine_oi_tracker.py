@@ -246,6 +246,41 @@ def test_host_live_fractional_timestamp_and_shared_gate(make_pair, monkeypatch, 
     assert_writes_equal(right.events, left.events)
 
 
+def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
+    import ast
+    from pathlib import Path
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+    from scripts import run_live_nautilus as live
+
+    # Evaluate the actual discovery expression from the launcher, without starting
+    # a TradingNode or making network requests.
+    tree = ast.parse(Path(live.__file__).read_text(encoding='utf-8'))
+    assignment = next(node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == '_oi_actor_inst'
+                              for target in node.targets))
+    discovery = compile(ast.Expression(assignment.value), str(live.__file__), 'eval')
+    registries = []
+    for selection in ('', 'oi_tracker'):
+        monkeypatch.setenv('RTB_NATIVE_ENGINE', selection)
+        registry = RecordingRegistry()
+        actor = (NativeEngineActor(registry, data_dir=tmp_path, slot='oi_tracker') if selection
+                 else OITrackerActor(registry, data_dir=tmp_path))
+        others = [NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot=slot)
+                  for slot in sorted(SUPPORTED_NATIVE_SLOTS - {'oi_tracker'})]
+        assert eval(discovery, {'actors_all': others}) is None
+        found = eval(discovery, {'actors_all': [*others, actor]})
+        assert found is actor
+        poller = live._OIPollerThread(found)
+        monkeypatch.setattr(poller, '_fetch_oi', lambda: (1000.0, float(START)))
+        waits = iter((False, True))
+        monkeypatch.setattr(poller._stop_event, 'wait', lambda _: next(waits))
+        poller.run()
+        assert len(registry.events) == 12
+        registries.append(registry.events)
+    assert_writes_equal(registries[0], registries[1])
+
+
 def test_host_full_start_and_pre_restore_writes(make_pair, monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     base = START // 300000 * 300000
