@@ -73,25 +73,28 @@ impl Imbalance {
         if self.history[i].len() == WINDOWS[i] { self.history[i].remove(0); }
         self.history[i].push(result); self.footprint[i].clear(); Ok(())
     }
-    pub(crate) fn seed(&mut self, trades: &Bound<'_, PyAny>, start: i64, tfs: Vec<String>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn seed(&mut self, trades: &Bound<'_, PyAny>, start: &Bound<'_, PyAny>, tfs: Vec<String>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let mut selected = Vec::new();
         for tf in tfs { selected.push(super::TF.iter().position(|(name,_)| *name == tf).ok_or_else(|| PyValueError::new_err(format!("Unsupported timeframe: {tf}")))?); }
-        let mut rows = Vec::new(); let py = trades.py(); let builtins = py.import("builtins")?;
-        for row in trades.try_iter()? {
+        let py = trades.py(); let builtins = py.import("builtins")?;
+        let rows = PyList::empty(py);
+        for (index, row) in trades.try_iter()?.enumerate() {
             let row = row?;
-            let ts: i64 = builtins.getattr("int")?.call1((row.get_item("timestamp")?,))?.extract()?;
-            if ts < start { rows.push((ts, row.unbind())); }
+            let ts = builtins.getattr("int")?.call1((row.get_item("timestamp")?,))?;
+            if ts.lt(start)? { rows.append((ts, index, row))?; }
         }
-        rows.sort_by_key(|r| r.0);
-        let mut calc = Self::default(); let mut periods = [None;5];
-        for (ts,row) in &rows {
+        rows.call_method0("sort")?;
+        let mut calc = Self::default(); let mut periods: Vec<Option<Py<PyAny>>> = (0..5).map(|_| None).collect();
+        for entry in rows.iter() {
+            let ts = entry.get_item(0)?;
             for &i in &selected {
-                let duration = super::TF[i].1 * 1000; let period = ts.div_euclid(duration) * duration;
-                let mut current = periods[i].unwrap_or(period);
-                while period > current { calc.close(i)?; current += duration; }
-                periods[i] = Some(current);
+                let duration = super::TF[i].1 * 1000;
+                let period = ts.call_method1("__floordiv__", (duration,))?.call_method1("__mul__", (duration,))?;
+                let mut current = periods[i].take().map(|value| value.into_bound(py)).unwrap_or_else(|| period.clone());
+                while period.gt(&current)? { calc.close(i)?; current = current.call_method1("__add__", (duration,))?; }
+                periods[i] = Some(current.unbind());
             }
-            let row = row.bind(py);
+            let row = entry.get_item(2)?;
             let price = builtins.getattr("float")?.call1((row.get_item("price")?,))?.extract()?;
             let size = builtins.getattr("float")?.call1((row.get_item("quantity")?,))?.extract()?;
             let maker = row.get_item("is_buyer_maker")?.is_truthy()?;

@@ -29,6 +29,33 @@ def test_absorption_seed_large_integer_parity(start):
     assert engine.absorption_state()["5m"] == actor._calc.get_all_indicators("5m")
 
 
+@pytest.mark.parametrize("row_time,start", [(2**80, 0), (-(2**80), 0)])
+def test_absorption_seed_row_integer_parity(row_time, start):
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    from backend_nautilus.native.engine_native import IndicatorEngine
+
+    row = {"open_time_ms": row_time, "volume": 2.0,
+           "taker_buy_base_vol": 1.5, "open": 100.0, "close": 101.0}
+    actor, engine = AbsorptionActor(RegistryAdapter()), IndicatorEngine()
+    expected = _outcome(lambda: actor.seed_history("5m", [row], start))
+    actual = _outcome(lambda: engine.absorption_seed("5m", [row], start))
+    assert actual == expected
+    assert engine.absorption_state()["5m"] == actor._calc.get_all_indicators("5m")
+
+
+@pytest.mark.parametrize("timestamp,start", [(2**80, 2**80 + 1), (-(2**80), -(2**80) + 1), (2**80, 0)])
+def test_imbalance_seed_large_integer_parity(timestamp, start):
+    from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
+    from backend_nautilus.native.engine_native import IndicatorEngine
+
+    row = {"timestamp": timestamp, "price": 100.0, "quantity": 1.0, "is_buyer_maker": False}
+    actor, engine = ImbalanceActor(RegistryAdapter()), IndicatorEngine()
+    expected = _outcome(lambda: actor.seed_from_aggtrades([row], replay_start_ms=start, timeframes=["5m"]))
+    actual = _outcome(lambda: engine.imbalance_seed([row], start, ["5m"]))
+    assert actual == expected
+    assert engine.imbalance_state()["5m"] == actor._calc.get_all_indicators("5m")
+
+
 def test_extras_accepts_uint64_init_when_event_fits_i64(tmp_path):
     tick = TradeTick(
         InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
