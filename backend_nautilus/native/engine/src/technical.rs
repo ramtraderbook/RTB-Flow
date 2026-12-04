@@ -260,6 +260,78 @@ impl TechnicalSlot {
             self.values.to_vec(),
         ))
     }
+    pub(crate) fn from_checkpoint(value: &pyo3::Bound<'_, pyo3::PyAny>) -> pyo3::PyResult<Self> {
+        use pyo3::prelude::*;
+        use pyo3::types::{PyFloat, PyInt, PyList, PyListMethods, PyTuple, PyTupleMethods};
+        use std::collections::VecDeque;
+        fn invalid() -> PyErr { pyo3::exceptions::PyValueError::new_err("invalid technical state") }
+        fn tuple<'py>(v: &Bound<'py, PyAny>, n: usize) -> PyResult<Vec<Bound<'py, PyAny>>> {
+            if !v.is_exact_instance_of::<PyTuple>() { return Err(invalid()); }
+            let t = v.cast::<PyTuple>().map_err(|_| invalid())?;
+            if t.len() != n { return Err(invalid()); }
+            Ok(t.iter().collect())
+        }
+        fn float(v: &Bound<'_, PyAny>) -> PyResult<f64> {
+            if !v.is_exact_instance_of::<PyFloat>() { return Err(invalid()); }
+            v.extract().map_err(|_| invalid())
+        }
+        fn optional_float(v: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+            if v.is_none() { Ok(None) } else { Ok(Some(float(v)?)) }
+        }
+        fn count(v: &Bound<'_, PyAny>) -> PyResult<usize> {
+            if !v.is_exact_instance_of::<PyInt>() { return Err(invalid()); }
+            v.extract().map_err(|_| invalid())
+        }
+        fn list(v: &Bound<'_, PyAny>, max: usize) -> PyResult<Vec<f64>> {
+            if !v.is_exact_instance_of::<PyList>() { return Err(invalid()); }
+            let l = v.cast::<PyList>().map_err(|_| invalid())?;
+            if l.len() > max { return Err(invalid()); }
+            l.iter().map(|x| float(&x)).collect()
+        }
+        fn queue(v: &Bound<'_, PyAny>, max: usize) -> PyResult<VecDeque<f64>> {
+            Ok(list(v, max)?.into())
+        }
+        fn cross(v: &Bound<'_, PyAny>) -> PyResult<CrossState> {
+            let f = tuple(v, 1)?;
+            let prev_sign = if f[0].is_none() { None } else {
+                if !f[0].is_exact_instance_of::<PyInt>() { return Err(invalid()); }
+                let sign: i8 = f[0].extract().map_err(|_| invalid())?;
+                if !(-1..=1).contains(&sign) { return Err(invalid()); }
+                Some(sign)
+            };
+            Ok(CrossState { prev_sign })
+        }
+        fn vol(v: &Bound<'_, PyAny>) -> PyResult<Volatility> {
+            let f = tuple(v, 5)?;
+            Ok(Volatility { count: count(&f[0])?, previous_close: optional_float(&f[1])?,
+                atr14: float(&f[2])?, atr20: float(&f[3])?, middle: float(&f[4])? })
+        }
+        let f = tuple(value, 8)?;
+        let a = tuple(&f[0], 4)?;
+        let ema: [f64; 3] = list(&a[1], 3)?.try_into().map_err(|_| invalid())?;
+        let averages = DirectAverages { count: count(&a[0])?, ema, sma_window: queue(&a[2], 50)?, cross: cross(&a[3])? };
+        let m = tuple(&f[1], 6)?;
+        let macd = Macd { count: count(&m[0])?, signal_count: count(&m[1])?, fast: float(&m[2])?, slow: float(&m[3])?, signal: float(&m[4])?, cross: cross(&m[5])? };
+        let b = tuple(&f[2], 1)?;
+        let bollinger = Bollinger { prices: queue(&b[0], 20)? };
+        let volatility = vol(&f[3])?;
+        let d = tuple(&f[4], 8)?;
+        let previous = if d[1].is_none() { None } else {
+            let p = tuple(&d[1], 2)?; Some((float(&p[0])?, float(&p[1])?))
+        };
+        let directional = Directional { count: count(&d[0])?, previous, positive: float(&d[2])?, negative: float(&d[3])?,
+            atr: vol(&d[4])?, dx_seed: list(&d[5], 14)?, adx: optional_float(&d[6])?, adx_fed: count(&d[7])? };
+        let o = tuple(&f[5], 10)?;
+        let oscillators = Oscillators { count: count(&o[0])?, previous: optional_float(&o[1])?, gain: float(&o[2])?, loss: float(&o[3])?,
+            highs: queue(&o[4], 14)?, lows: queue(&o[5], 14)?, fast: queue(&o[6], 3)?, slow: queue(&o[7], 3)?, cross: cross(&o[8])?, stoch_count: count(&o[9])? };
+        let r = tuple(&f[6], 3)?;
+        let rolling = RollingWindows { highs: queue(&r[0], 20)?, lows: queue(&r[1], 20)?, closes: queue(&r[2], 20)? };
+        if !f[7].is_exact_instance_of::<PyList>() { return Err(invalid()); }
+        let entries = f[7].cast::<PyList>().map_err(|_| invalid())?;
+        if entries.len() != 30 { return Err(invalid()); }
+        let values = entries.iter().map(|v| optional_float(&v)).collect::<PyResult<Vec<_>>>()?.try_into().map_err(|_| invalid())?;
+        Ok(Self { averages, macd, bollinger, volatility, directional, oscillators, rolling, values })
+    }
     pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) {
         let v = self.volatility.update(high, low, close);
         let b = self.bollinger.update(high, low, close);
@@ -294,6 +366,37 @@ impl TechnicalSlot {
 #[cfg(test)]
 mod tests {
     use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Oscillators, Volatility, RollingWindows};
+
+    #[test]
+    fn checkpoint_decode_roundtrip_and_reject_invalid() {
+        use pyo3::prelude::*;
+        use pyo3::types::{PyList, PyTuple, PyTupleMethods};
+        pyo3::Python::initialize();
+        Python::attach(|py| {
+            for populated in [false, true] {
+                let mut slot = super::TechnicalSlot::default();
+                if populated {
+                    for i in 0..180 { slot.update(101.0 + i as f64, 99.0 + i as f64, 100.0 + i as f64); }
+                    slot.values[0] = Some(-0.0);
+                }
+                let snapshot = slot.checkpoint(py).unwrap();
+                let restored = super::TechnicalSlot::from_checkpoint(snapshot.as_any()).unwrap();
+                let encoded = restored.checkpoint(py).unwrap();
+                assert!(snapshot.eq(encoded).unwrap());
+                assert_eq!(restored.values[0].map(f64::to_bits), slot.values[0].map(f64::to_bits));
+                let bad = PyTuple::new(py, [1]).unwrap();
+                let err = super::TechnicalSlot::from_checkpoint(bad.as_any()).err().unwrap();
+                assert_eq!(err.to_string(), "ValueError: invalid technical state");
+                let mut fields: Vec<_> = snapshot.iter().collect();
+                let avg = fields[0].cast::<PyTuple>().unwrap();
+                let mut avg_fields: Vec<_> = avg.iter().collect();
+                avg_fields[2] = PyList::new(py, vec![0.0; 51]).unwrap().into_any();
+                fields[0] = PyTuple::new(py, avg_fields).unwrap().into_any();
+                let overlong = PyTuple::new(py, fields).unwrap();
+                assert!(super::TechnicalSlot::from_checkpoint(overlong.as_any()).is_err());
+            }
+        });
+    }
 
     #[test]
     fn rolling_windows_match_actor_reference() {
