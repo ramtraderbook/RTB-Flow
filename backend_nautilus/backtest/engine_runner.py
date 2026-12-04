@@ -104,6 +104,15 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_oi_tracker_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "oi_tracker" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="oi_tracker", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
+    return OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=replay_start_ms)
+
+
 def _make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "general_accumulators" in native_engine_selection():
@@ -262,9 +271,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "oi_tracker" and "oi_tracker" in selection:
+                return "OITrackerActor"
             if actor._native_slot == "general_accumulators" and "general_accumulators" in selection:
                 return "GeneralAccumulatorsActor"
             if actor._native_slot == "vwap" and "vwap" in selection:
@@ -1282,9 +1293,7 @@ def build_registry_and_actors(
     # ── 5. OITrackerActor ─────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OITrackerActor...", flush=True)
-    oi_tracker_actor = reg(OITrackerActor(
-        registry=registry, data_dir=data_dir, date_from_ms=replay_start_ms,
-    ))
+    oi_tracker_actor = reg(_make_oi_tracker_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     oi_tracker_actor._seed_from_oi_lookup()
 
     # ── 6. VolumeProfileActor ─────────────────────────────────────────────────
@@ -1872,7 +1881,7 @@ def build_raw_actors_and_strategy(
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.
-        ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
+        ("OITrackerActor", _make_oi_tracker_actor(registry, data_dir, (0 if live_mode else replay_start_ms), engine=shared_engine)),
         ("VolumeProfileActor", vol_profile_actor),
         ("VwapMultiperiodActor", vwap_mp_actor),
         ("PriceLevelsActor", price_levels_actor),

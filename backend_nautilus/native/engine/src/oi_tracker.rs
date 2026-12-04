@@ -122,18 +122,17 @@ impl OiTracker {
         self.state.7 = period;
         match oi {
             None => { self.state.9 = true; Ok(Vec::new()) }
-            Some(oi) => { self.state.9 = false; self.sample(oi, ts)?; self.compute_indicators(py, oi, ts as f64) }
+            Some(oi) => { self.state.9 = false; self.sample(oi, ts as f64)?; self.compute_indicators(py, oi, ts as f64) }
         }
     }
-    pub(crate) fn inject_live(&mut self, py: Python<'_>, oi: f64, ts: u64) -> PyResult<Writes> {
-        let period = ts / 300_000 * 300_000;
+    pub(crate) fn inject_live(&mut self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
+        let period = (ts as u64) / 300_000 * 300_000;
         if period <= self.state.7 { return Ok(Vec::new()); }
         self.state.7 = period;
         self.sample(oi, ts)?;
-        self.compute_indicators(py, oi, ts as f64)
+        self.compute_indicators(py, oi, ts)
     }
-    fn sample(&mut self, oi: f64, ts: u64) -> PyResult<()> {
-        let t = ts as f64;
+    fn sample(&mut self, oi: f64, t: f64) -> PyResult<()> {
         let price = self.state.6;
         self.state.0.push((crate::pynum::py_round(oi, 4)?, t, if price > 0.0 { Some(price) } else { None }));
         if self.state.0.len() > 60 { self.state.0.remove(0); }

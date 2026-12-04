@@ -225,6 +225,27 @@ def test_ns_near_midnight(make_pair, monkeypatch, offset):
     compare_trade(actor, registry, engine, base + 300000)
 
 
+def test_host_live_fractional_timestamp_and_shared_gate(make_pair, monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    base = START // 300000 * 300000
+    actor, left, _ = make_pair({base: 1000.0, base + 300000: 1100.0}, base)
+    right = RecordingRegistry()
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='oi_tracker', replay_start_ms=base)
+    host._oi_lookup = FakeLookup()
+    host._oi_lookup.map.update(actor._oi_lookup.map)
+    for cls in (OITrackerActor, NativeEngineActor):
+        monkeypatch.setattr(cls, 'subscribe_trade_ticks', lambda *_: None)
+    actor.on_start(); host.on_start()
+    for ts, price in [(base, 100), (base + 1, 101)]:
+        actor.on_trade_tick(tick(ts, price)); host.on_trade_tick(tick(ts, price))
+    actor.inject_oi_live(1050.0, base + 300000.5)
+    host.inject_oi_live(1050.0, base + 300000.5)
+    assert_writes_equal(right.events, left.events)
+    assert host._engine.oi_tracker_state()[0][-1][1] == base + 300000.5
+    actor.on_trade_tick(tick(base + 300001, 102)); host.on_trade_tick(tick(base + 300001, 102))
+    assert_writes_equal(right.events, left.events)
+
+
 def test_host_full_start_and_pre_restore_writes(make_pair, monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     base = START // 300000 * 300000
