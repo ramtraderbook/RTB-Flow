@@ -143,6 +143,74 @@ def test_mark_edge_values(rate):
     trade(actor, registry, engine, 0)
 
 
+@pytest.mark.parametrize('rows', [
+    [None],
+    ['not a mapping'],
+    [{}],
+    [dict(funding_rate='not-a-rate', timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=None, timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=0.1, timestamp=START, next_funding_time='invalid')],
+    [dict(funding_rate=0.1, timestamp='invalid', next_funding_time=0)],
+    [dict(funding_rate=float('nan'), timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=float('inf'), timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=-float('inf'), timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=0.1, timestamp=START + 3_600_000, next_funding_time=0),
+     dict(funding_rate=-0.2, timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=0.1, timestamp=START, next_funding_time=0),
+     dict(funding_rate=-0.2, timestamp=START, next_funding_time=0)],
+    [dict(funding_rate=0.2, timestamp=START + 3_600_000, next_funding_time=0),
+     dict(funding_rate='invalid', timestamp=START + 5_400_000, next_funding_time=0)],
+], ids=['null-row', 'string-row', 'missing-fields', 'bad-rate', 'null-rate',
+        'bad-next-time', 'bad-timestamp', 'nan-rate', 'positive-infinity',
+        'negative-infinity', 'unsorted', 'duplicate', 'valid-then-invalid'])
+def test_invalid_seed_rows_match_exception_or_writes(rows):
+    actor, registry, engine = pair()
+    seed(actor, registry, engine, events(1))
+    registry.events.clear()
+
+    def outcome(call):
+        try:
+            return ('ok', call())
+        except Exception as exc:
+            return ('error', type(exc), str(exc))
+
+    expected = outcome(lambda: actor.seed_mark_events(rows))
+    actual = outcome(lambda: engine.funding_seed(rows))
+    if expected[0] == 'error':
+        assert actual == expected
+        assert registry.events == []
+    else:
+        assert actual[0] == 'ok', actual
+        assert_writes_equal(actual[1], registry.events)
+    assert_writes_equal([('state', engine.funding_state())],
+                        [('state', actor._get_current_indicators())])
+    # A failed multi-row seed can have updated calculator history before failure.
+    # Compare subsequent observable output rather than assuming atomicity.
+    seed(actor, registry, engine, events(2))
+    trade(actor, registry, engine, START + 10_000_000)
+
+
+def test_missing_funding_file_degrades_on_host_start(monkeypatch, tmp_path):
+    # FundingActor never opens a table; an empty data directory must not invent one.
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = FundingActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='funding')
+    for cls in (FundingActor, NativeEngineActor):
+        monkeypatch.setattr(cls, 'subscribe_trade_ticks', lambda *_: None)
+        monkeypatch.setattr(cls, 'subscribe_bars', lambda *_: None)
+    actor.on_start()
+    host.on_start()
+    assert_writes_equal(right.events, left.events)
+    assert len(left.events) == 10
+    assert all(value is None for _, value in left.events)
+    actor.on_trade_tick(tick(START, 100))
+    host.on_trade_tick(tick(START, 100))
+    actor.on_bar(bar(START + 3_600_000, '1h'))
+    host.on_bar(bar(START + 3_600_000, '1h'))
+    assert_writes_equal(right.events, left.events)
+    assert len(left.events) == 10
+
+
 @pytest.mark.parametrize('offset', [-1000, -501, -500, -128, -1, 1, 999])
 def test_submicrosecond_midnight(offset):
     actor, registry, engine = pair()
