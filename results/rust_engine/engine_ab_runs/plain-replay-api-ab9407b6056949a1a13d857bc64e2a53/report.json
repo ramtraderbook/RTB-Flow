@@ -1,0 +1,73 @@
+{
+  "boundary": "perf_counter immediately before replay_one_day through engine.end; includes feed conversion/sorting, on_start, validation, finalization and identical bar construction/counting; excludes dataframe load/sort, setup, hashing, artifacts and metrics. No profiler, trace or per-tick diagnostic hooks.",
+  "command": "../nautilus-1231/.venv-1231/Scripts/python.exe -B results/rust_engine/plain_replay_ab.py",
+  "interpreter": "C:\\Users\\Administrator\\orca\\workspaces\\RTB-Flow-v1.0\\master\\.worktrees\\nautilus-1231\\.venv-1231\\Scripts\\python.exe",
+  "median_seconds": {
+    "off": 30.55854754894972,
+    "on": 22.524731148034334
+  },
+  "pair_compared_fields": [
+    "strategy",
+    "plan",
+    "logical",
+    "yaml_sha256",
+    "ticks",
+    "bar_counts",
+    "signals",
+    "fills",
+    "trades",
+    "final_equity",
+    "metrics_without_equity_series"
+  ],
+  "pairs": [
+    {
+      "counts": {
+        "fills": 16,
+        "signals": 5,
+        "ticks": 399219,
+        "trades": 5
+      },
+      "order": [
+        "off",
+        "on"
+      ],
+      "seconds": {
+        "off": 30.529421597719193,
+        "on": 22.313227199018
+      }
+    },
+    {
+      "counts": {
+        "fills": 16,
+        "signals": 5,
+        "ticks": 399219,
+        "trades": 5
+      },
+      "order": [
+        "on",
+        "off"
+      ],
+      "seconds": {
+        "off": 30.587673500180244,
+        "on": 22.736235097050667
+      }
+    }
+  ],
+  "pilot_after": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "pilot_before": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "prior_compared_fields": [
+    "strategy",
+    "plan",
+    "logical",
+    "yaml_sha256",
+    "ticks",
+    "bar_counts",
+    "signals",
+    "fills",
+    "trades"
+  ],
+  "prior_reference": "C:\\Users\\Administrator\\orca\\workspaces\\RTB-Flow-v1.0\\master\\.worktrees\\rust-engine\\results\\rust_engine\\engine_ab_runs\\timed-replay-api-bd986c0e5c9a479b8b30528222b1ce36",
+  "revision": "2d25a5fbbd30848d94ec248fa8334a695710fe62",
+  "scope": "Registered Replay API; not CLI equivalence, master baseline, full parity or promotion evidence. End-of-run cache order events are inspected after timing; no fill observer. Equity is final venue balance, not profiled per-bar series; metrics calculated without equity series.",
+  "status": "match"
+}
