@@ -44,9 +44,85 @@ impl DirectAverages {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Macd {
+    count: usize,
+    signal_count: usize,
+    fast: f64,
+    slow: f64,
+    signal: f64,
+    cross: CrossState,
+}
+
+fn ema_update(value: &mut f64, input: f64, period: usize, first: bool) {
+    let alpha = 2.0 / (period as f64 + 1.0);
+    if first { *value = input; }
+    *value = alpha * input + (1.0 - alpha) * *value;
+}
+
+impl Macd {
+    pub(crate) fn update(&mut self, close: f64) -> [Option<f64>; 4] {
+        self.count += 1;
+        ema_update(&mut self.fast, close, 12, self.count == 1);
+        ema_update(&mut self.slow, close, 26, self.count == 1);
+        let line = self.fast - self.slow;
+        if self.count >= 26 {
+            self.signal_count += 1;
+            ema_update(&mut self.signal, line, 9, self.signal_count == 1);
+        }
+        let line_ready = self.count >= 78;
+        let signal_ready = self.signal_count >= 87;
+        let cross = self.cross.update(line_ready && signal_ready, line, self.signal);
+        [line_ready.then_some(line), signal_ready.then_some(self.signal), signal_ready.then_some(line - self.signal), cross]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CrossState, DirectAverages};
+    use super::{CrossState, DirectAverages, Macd};
+
+    #[test]
+    fn macd_matches_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+for tape in range(3):
+    actor = TechnicalIndicatorsActor(RegistryAdapter())
+    ind = actor._inds['5m']
+    for i in range(300):
+        close = 100000 if tape == 0 else (100000 + i * 7 if tape == 1 else 100000 + (i // 40 % 2 * 2 - 1) * (i % 40) * 23)
+        price = Price.from_str(str(close))
+        bar = Bar(bt, price, price, price, price, Quantity.from_str('1'), i + 1, i + 1)
+        actor._update_indicators(ind, bar)
+        out = actor.get_indicators('5m')
+        print(' '.join(bits(out[k]) for k in ('macd_5m', 'macd_signal_5m', 'macd_hist_5m', 'macd_cross_5m')))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        for tape in 0..3 {
+            let mut state = Macd::default();
+            for i in 0..300 {
+                let close: i64 = if tape == 0 { 100000 } else if tape == 1 { 100000 + i * 7 } else { 100000 + (i / 40 % 2 * 2 - 1) * (i % 40) * 23 };
+                let actual = state.update(close as f64).into_iter().map(|v| v.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()))).collect::<Vec<_>>().join(" ");
+                assert_eq!(actual, lines.next().expect("reference row"), "tape {tape}, bar {}", i + 1);
+            }
+        }
+        assert!(lines.next().is_none());
+    }
 
     #[test]
     fn direct_averages_match_nautilus_reference_bits_and_boundaries() {
