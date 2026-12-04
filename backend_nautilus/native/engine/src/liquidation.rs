@@ -324,8 +324,34 @@ impl LiquidationSlot {
         warnings
     }
 
+    pub(crate) fn none_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        for key in ["liq_cascade_active", "liq_cascade_direction", "liq_cascade_volume", "liq_cascade_count", "liq_recent_list"] {
+            result.set_item(key, py.None())?;
+        }
+        for tf in ["5m", "15m", "1h", "4h", "1D"] {
+            for base in [
+                "liq_long_volume", "liq_short_volume", "liq_long_count", "liq_short_count",
+                "liq_long_value_usd", "liq_short_value_usd", "liq_total_volume", "liq_total_count",
+                "liq_total_value_usd", "liq_imbalance_pct", "liq_readiness", "liq_confidence_score",
+                "liq_raw_dominant", "liq_raw_signal", "liq_raw_context", "liq_dominant", "liq_signal",
+                "liq_severity", "liq_context", "liq_price_direction", "liq_bar_range_pct", "liq_events_per_min",
+                "liq_above_avg", "liq_history_bars", "liq_window_label", "liq_percentile_ready",
+                "liq_value_percentile", "liq_count_percentile",
+            ] {
+                result.set_item(format!("{base}_{tf}"), py.None())?;
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        Ok(PyDict::new(py))
+        if !self.has_any_data && self.history.iter().all(VecDeque::is_empty) {
+            Self::none_snapshot(py)
+        } else {
+            // Publication for populated calculators is still to be ported.
+            Ok(PyDict::new(py))
+        }
     }
     pub(crate) fn checkpoint(&self) -> (bool,) { (self.warmed,) }
     pub(crate) fn restore(&mut self, state: (bool,)) { self.warmed = state.0; }
