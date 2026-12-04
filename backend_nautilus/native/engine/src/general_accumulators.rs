@@ -12,6 +12,11 @@ impl Default for GeneralAccumulators {
     }
 }
 impl GeneralAccumulators {
+    // The Python actor increments each timeframe on every trade, independently
+    // of timestamp, price, quantity and aggressor, without publishing writes.
+    pub(crate) fn on_trade(&mut self) {
+        for count in &mut self.state.6 { *count += 1; }
+    }
     pub(crate) fn state(&self) -> GeneralState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: GeneralState) -> PyResult<()> {
         let limits = [912, 1488, 408, 228, 138];

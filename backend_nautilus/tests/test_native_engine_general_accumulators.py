@@ -138,6 +138,15 @@ def test_checkpoint_roundtrip_and_per_tf_counter_reset(monkeypatch):
         close(actor, registry, engine, tf, (START + 86400000) * 1_000_000, 1.0)
 
 
+def test_trade_counts_checkpoint_and_uint64():
+    engine = IndicatorEngine()
+    slot = engine.checkpoint_slot_names().index('general_accumulators')
+    for ts in (0, 2**64 - 1):
+        assert engine.general_accumulators_on_trade(ts, float('nan'), float('inf'), True) == []
+    restored = pickle.loads(pickle.dumps(engine))
+    assert pickle.loads(restored.__getstate__())[slot][6] == [2] * len(TIMEFRAMES)
+
+
 def test_malformed_checkpoint():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))
