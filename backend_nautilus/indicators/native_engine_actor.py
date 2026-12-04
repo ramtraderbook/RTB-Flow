@@ -29,7 +29,7 @@ from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALA
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "9dd282e0cf790da6842db9a4c935e406cdbb041874a76a790dcd3748e12cb929"
+NATIVE_ENGINE_SHA256 = "bfacef7ffbe9308d3d98300bf85fb5f2880050f509a1f1d452684f0f0b5a6cde"
 
 
 class NativeEngineActor(OHLCVActor):
