@@ -261,18 +261,80 @@ def test_stage_sources_rejects_linked_ancestor(tmp_path, staging_input):
     assert not (target / 'stage').exists()
 
 
+def test_committed_cli_help_in_private_stage(tmp_path, request):
+    commit = '075f35fec5c804a6da3bddedda570252b76aa510'
+    repo = Path(__file__).resolve().parents[2]
+    paths = [
+        'scripts/run_backtest_nautilus.py', 'scripts/build_cache_nautilus.py',
+        'backend_nautilus/__init__.py', 'backend_nautilus/signals/__init__.py',
+        'backend_nautilus/signals/models.py', 'backend_nautilus/api/__init__.py',
+        'backend_nautilus/api/fresh_run_artifacts.py',
+        'backend_nautilus/backtest/__init__.py',
+        'backend_nautilus/backtest/cache_build_core.py',
+        'backend_nautilus/backtest/actor_planner.py', 'backend_nautilus/backtest/cache.py',
+        'backend/__init__.py', 'backend/generator/__init__.py',
+        'backend/generator/screening_priority.py',
+    ]
+    blobs = {p: harness.read_committed_blob(repo, commit, p, paths) for p in paths}
+    digests = {p: hashlib.sha256(b).hexdigest() for p, b in blobs.items()}
+    root = tmp_path / 'private'
+    root.mkdir()
+    stage = root / 'source'
+    cwd = root / 'cwd'
+    cwd.mkdir()
+    wrapper = '''import hashlib, importlib.abc, importlib.machinery, json, pathlib, runpy, sys
+stage = pathlib.Path(sys.argv[1]).resolve()
+script = stage / sys.argv[2]
+class FirstPartyGuard(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] not in ('backend', 'backend_nautilus'):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec is None or spec.origin is None or not pathlib.Path(spec.origin).resolve().is_relative_to(stage):
+            raise ModuleNotFoundError('first-party import outside staged sources: ' + fullname, name=fullname)
+        return spec
+sys.meta_path.insert(0, FirstPartyGuard())
+sys.argv = [str(script), '--help']
+try:
+    runpy.run_path(str(script), run_name='__main__')
+finally:
+    files = {str(pathlib.Path(m.__file__).resolve()) for m in list(sys.modules.values())
+             if getattr(m, '__file__', None) and pathlib.Path(m.__file__).resolve().is_relative_to(stage)}
+    files.add(str(script.resolve()))
+    print('PROVENANCE=' + json.dumps({pathlib.Path(p).relative_to(stage).as_posix(): hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for p in sorted(files)}, sort_keys=True), file=sys.stderr)
+'''
+    with harness.held_stage_sources(repo, commit, paths, stage, digests, trusted_root=root):
+        for script, option in [('scripts/run_backtest_nautilus.py', '--execution-mode'),
+                               ('scripts/build_cache_nautilus.py', '--no-checkpoint')]:
+            env = {'SystemRoot': os.environ['SystemRoot']}
+            result = subprocess.run([sys.executable, '-I', '-B', '-c', wrapper, str(stage), script],
+                                    cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+            assert result.returncode == 0, (script, result.returncode, result.stdout, result.stderr)
+            assert option in result.stdout
+            lines = result.stderr.splitlines()
+            assert len(lines) == 1 and lines[0].startswith('PROVENANCE=')
+            provenance = json.loads(lines[0].removeprefix('PROVENANCE='))
+            assert provenance[script] == digests[script]
+            assert all(digests.get(p) == digest for p, digest in provenance.items())
+            reporter = request.config.pluginmanager.get_plugin('terminalreporter')
+            reporter.write_line(f'CLI_HELP commit={commit} script={script} rc={result.returncode} option={option} provenance={json.dumps(provenance, sort_keys=True)}')
+
+
 def invoke(*args):
     return subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('measure_engine_ab.py')), *args],
                           capture_output=True, text=True)
 
 
-def test_dry_run_plan_is_deterministic_and_side_effect_free():
-    root = Path(__file__).resolve().parents[2]
+def test_dry_run_plan_is_deterministic_and_side_effect_free(tmp_path):
+    root = tmp_path
+    script = root / 'results/rust_engine/measure_engine_ab.py'
+    script.parent.mkdir(parents=True)
+    script.write_bytes(Path(__file__).with_name('measure_engine_ab.py').read_bytes())
     target = root / 'results/rust_engine/engine_ab_runs/dry-run-plan'
     assert not target.exists()
     before = set(target.parent.iterdir()) if target.parent.exists() else None
-    a = invoke('--dry-run')
-    b = invoke('--dry-run')
+    a = subprocess.run([sys.executable, '-B', str(script), '--dry-run'], capture_output=True, text=True)
+    b = subprocess.run([sys.executable, '-B', str(script), '--dry-run'], capture_output=True, text=True)
     assert a.returncode == b.returncode == 0
     assert a.stderr == b.stderr == ''
     assert a.stdout == b.stdout
