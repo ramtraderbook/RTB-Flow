@@ -169,6 +169,25 @@ def test_volume_profile_seed_rejects_date_subclass_before_engine_change(tmp_path
     assert host._engine.__getstate__() == before
 
 
+def test_footprint_seed_attribute_access_does_not_borrow_engine(tmp_path, monkeypatch):
+    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    from backend_nautilus.indicators.orderflow.footprint import FootprintCalculator
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path,
+                             slot='footprint', replay_start_ms=300000)
+    calls = []
+    class InstrumentedCalculator(FootprintCalculator):
+        def __getattribute__(self, name):
+            if name == '_active':
+                host._engine.key_table()
+                calls.append(name)
+            return super().__getattribute__(name)
+    def install(actor):
+        actor._calc.__class__ = InstrumentedCalculator
+    monkeypatch.setattr(FootprintActor, '_seed_live_bars', install)
+    host._seed_footprint()
+    assert calls == ['_active']
+
+
 def test_vwap_exception_constructor_can_reenter_engine(monkeypatch):
     from backend_nautilus.indicators import errors
     engine = IndicatorEngine()

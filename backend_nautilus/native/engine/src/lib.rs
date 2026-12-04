@@ -199,7 +199,7 @@ impl IndicatorEngine {
     fn bar_stats_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.bar_stats.state(py) }
     fn bar_stats_history<'py>(&self, py: Python<'py>, tf: &str, bars: i64) -> PyResult<Bound<'py, PyList>> { self.bar_stats.get_history(py, tf, bars) }
     fn footprint_build_profile<'py>(&self, py: Python<'py>, fp: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyDict>>> { footprint::build_profile(py, fp) }
-    fn footprint_seed_calculator(&mut self, calc: &Bound<'_, PyAny>) -> PyResult<()> { self.footprint.seed_calculator(calc) }
+    fn footprint_seed_calculator(&mut self, state: footprint::FootprintState) -> PyResult<()> { self.footprint.restore(state) }
     fn footprint_seed(&mut self, start_ms: &Bound<'_, PyAny>) -> PyResult<()> {
         let value: i128 = start_ms.extract().map_err(|e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(start_ms.py()) { PyValueError::new_err("footprint seed timestamp exceeds i128") } else { e })?;
         for duration in [300_000_i128, 900_000, 3_600_000, 14_400_000, 86_400_000] {

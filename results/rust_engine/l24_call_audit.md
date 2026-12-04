@@ -19,4 +19,23 @@ This is a work-in-progress inventory, not evidence that the whole engine is borr
 | `trapped.rs:52` | list sort | `volumes` is Rust `Vec<f64>` built from Rust-owned `f64` buffer; `PyList::new(py, &volumes)` creates an exact list of exact builtin floats, including NaNs. Sorting runs under the engine borrow but cannot dispatch Python bytecode. | C-level-only (engine-built exact floats; no host guard needed) |
 | `volume_profile.rs:27-33` | exception import/construction | Missing-sim-time propagates as a builtin error; `volume_profile_on_trade` constructs the Python-defined exception after dropping the borrow, preserving its message and partial state. | FIXED (exception borrow-free) |
 
-Additional results from scoped search for `getattr`, `extract`, `cast`, `get_item`, `str` and `repr` have not yet been individually classified.
+## Pymethod entry audit — INCOMPLETE
+
+| Entry | Non-primitive args | How made safe |
+|---|---|---|
+| seed_vwap_multiperiod | hourly, daily | Host exact-type guard in `native_engine_actor.py:_seed`. |
+| volume_profile_seed_klines | hourly, daily | Previously classified; both host call sites need revalidation. |
+| cvd_seed | klines | Host exact-type guard in `native_engine_actor.py:_seed_all_from_parquet`. |
+| delta_seed | klines | Host exact-type guard in `native_engine_actor.py:_seed_all`. |
+| imbalance_seed | trades, timeframes | Host materializes and validates builtin rows/timeframes in `native_engine_actor.py:seed_from_aggtrades`. |
+| absorption_seed | klines | Host exact-type guard in `native_engine_actor.py:seed_history`. |
+| flow_ema_on_data | timeframe, indicators | Host exact-type guard in `native_engine_actor.py:on_data`. |
+| general_accumulators_seed | count rows | Host builds rows in `native_engine_actor.py:_seed_all`; prior classification requires revalidation. |
+| funding_seed | events | Host exact-type guard in `native_engine_actor.py:seed_mark_events`; conversion outside borrow. |
+| net_positions_seed / net_positions_on_data | events | Host exact-type guard in `native_engine_actor.py:_check_net_event`; row conversion outside borrow. |
+| __setstate__ | checkpoint bytes | Safe decoding and validation outside borrow in `engine_native.py:_safe_load_checkpoint`. |
+| footprint_seed_calculator | calculator state | Host extracts builtin snapshot in `native_engine_actor.py:_seed_footprint`; Rust accepts typed state. Additional parity and rejection review pending. |
+| volume_profile_seed_trade_state | calculator objects, starts, naked | OPEN: host currently passes Python calculator objects under borrow. |
+| bar_stats_seed | OI PyAny | OPEN: change to primitive optional float. |
+| footprint_build_profile | dict | OPEN: direct test callers provide dict; verify safety at entry. |
+| footprint_seed | timestamp PyAny | OPEN: replace with primitive while preserving overflow contract. |

@@ -8,8 +8,8 @@ import pickletools
 
 from backend_nautilus.native.footprint_native import _open_locked_artifact
 
-SOURCE_SHA256 = '5adea0705bdcf2c83eb1345b84b841f65c75601e5838156b09fbe185ecc2e507'
-PINNED_SHA256 = 'c3cab0ed9d8cb29a409014dd79404ec16f93f798b071209b787ee0f0c5c1388b'
+SOURCE_SHA256 = 'c5a93a4808a99cc0801608a4adfbc7d14aa852629fdd1e75e9fb5765c7cce16a'
+PINNED_SHA256 = 'f8f10d725afc30dc0279b3c7c94f49619eb65045644978d2259f0061359efe33'
 PYD_PATH = Path(__file__).resolve().parent / "artifacts" / PINNED_SHA256[:16] / "rtb_indicator_engine.pyd"
 _loaded = None
 

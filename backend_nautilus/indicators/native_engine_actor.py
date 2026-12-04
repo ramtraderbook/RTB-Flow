@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'c3cab0ed9d8cb29a409014dd79404ec16f93f798b071209b787ee0f0c5c1388b'
+NATIVE_ENGINE_SHA256 = 'f8f10d725afc30dc0279b3c7c94f49619eb65045644978d2259f0061359efe33'
 
 
 def _check_net_event(event):
@@ -461,7 +461,33 @@ class NativeEngineActor(OHLCVActor):
         if any(bar is not None and bar.period_end_ms >= 2**127 for bar in reference._calc._active.values()):
             raise ValueError("footprint seed timestamp exceeds i128")
         reference._seed_live_bars()
-        self._engine.footprint_seed_calculator(reference._calc)
+        calc = reference._calc
+        active, seeded, naked = calc._active, calc._seeded_from_klines, calc.naked_vpoc_tracker._vpocs
+        names = ('5m', '15m', '1h', '4h', '1D')
+        bars = []
+        for tf in names:
+            bar = active[tf]
+            if bar is None:
+                bars.append(None)
+                continue
+            levels = []
+            for price, value in bar.fp.items():
+                if type(price) not in (int, float) or type(value) is not dict or any(type(key) is not str for key in value):
+                    raise TypeError("footprint seed requires plain builtin levels")
+                levels.append((int(price), value['buy_vol'], value['sell_vol'], value['trade_count']))
+            bars.append((bar.period_start_ms, bar.period_end_ms, levels,
+                         bar.awaiting, bar.last_trade_ts_ms))
+        naked_rows = [[(entry['price'], entry['bars_ago'], entry['visited'])
+                       for entry in naked[tf]] for tf in names]
+        state = (bars, [[] for _ in names], 0, 0, 0, -1000,
+                 [False for _ in names], naked_rows, [seeded[tf] for tf in names])
+        def plain(value):
+            if type(value) in (tuple, list):
+                return all(plain(item) for item in value)
+            return type(value) in (int, float, bool, type(None))
+        if not plain(state):
+            raise TypeError("footprint seed requires plain builtin values")
+        self._engine.footprint_seed_calculator(state)
 
     def _seed(self):
         if self._native_slot == "volume_profile":
