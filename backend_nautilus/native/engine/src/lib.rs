@@ -214,7 +214,7 @@ impl IndicatorEngine {
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.imbalance.indicators(py, i)?)?; }
         Ok(result)
     }
-    fn absorption_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, replay_start_ms: i64) -> PyResult<()> { self.absorption.seed(tf, klines, replay_start_ms) }
+    fn absorption_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, replay_start_ms: &Bound<'_, PyAny>) -> PyResult<()> { self.absorption.seed(tf, klines, replay_start_ms) }
     fn absorption_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_trade(py, ts_ms, price, size, is_buyer_maker) }
     fn absorption_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn absorption_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

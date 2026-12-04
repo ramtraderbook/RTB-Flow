@@ -48,6 +48,7 @@ fn bounds(py: Python<'_>, ts: i64) -> PyResult<([i64;6],[i64;6])> {
     for (i,p) in PERIODS.iter().enumerate() {
         let cur = calc.call1((*p, &now))?;
         let prev = calc.call1((*p, cur.call_method1("__sub__", (&delta,))?))?;
+        // Python UTC datetimes span years 1..9999, whose millisecond timestamps fit i64.
         current[i] = (cur.call_method0("timestamp")?.extract::<f64>()? * 1000.0) as i64;
         previous[i] = (prev.call_method0("timestamp")?.extract::<f64>()? * 1000.0) as i64;
     }
@@ -75,6 +76,7 @@ impl PriceLevels {
             self.complete[i] = tracker.getattr("_current_complete")?.get_item(*p)?.extract()?;
             self.breakout[i] = [Breakout::default(); 2];
             let starts = tracker.getattr("_period_start")?;
+            // Seed period starts are UTC datetimes (years 1..9999), so milliseconds fit i64.
             if let Ok(start) = starts.get_item(*p) { self.start[i] = (start.call_method0("timestamp")?.extract::<f64>()? * 1000.0) as i64; }
         }
         Ok(())

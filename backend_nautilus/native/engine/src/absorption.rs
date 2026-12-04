@@ -13,7 +13,7 @@ impl Default for Absorption {
     }
 }
 impl Absorption {
-    pub(crate) fn seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, start: i64) -> PyResult<()> {
+    pub(crate) fn seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, start: &Bound<'_, PyAny>) -> PyResult<()> {
         let index = super::TF.iter().position(|(name, _)| *name == tf);
         if index.is_some_and(|i| self.state.3[i]) || self.state.4.iter().any(|name| name == tf) { return Ok(()); }
         let duration = index.map_or(300_000, |i| super::TF[i].1 * 1000);

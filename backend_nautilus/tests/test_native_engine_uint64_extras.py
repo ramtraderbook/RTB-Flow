@@ -14,6 +14,21 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import (
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 
+@pytest.mark.parametrize("start", [2**63 + 300_000, -(2**63) - 300_000])
+def test_absorption_seed_large_integer_parity(start):
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    from backend_nautilus.native.engine_native import IndicatorEngine
+
+    row = {"open_time_ms": start - 300_000, "volume": 2.0,
+           "taker_buy_base_vol": 1.5, "open": 100.0, "close": 101.0}
+    actor = AbsorptionActor(RegistryAdapter())
+    engine = IndicatorEngine()
+    expected = _outcome(lambda: actor.seed_history("5m", [row], start))
+    actual = _outcome(lambda: engine.absorption_seed("5m", [row], start))
+    assert actual == expected
+    assert engine.absorption_state()["5m"] == actor._calc.get_all_indicators("5m")
+
+
 def test_extras_accepts_uint64_init_when_event_fits_i64(tmp_path):
     tick = TradeTick(
         InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
