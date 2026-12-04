@@ -192,9 +192,96 @@ impl Oscillators {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RollingWindows {
+    highs: std::collections::VecDeque<f64>,
+    lows: std::collections::VecDeque<f64>,
+    closes: std::collections::VecDeque<f64>,
+}
+impl RollingWindows {
+    pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) -> [Option<f64>; 5] {
+        if self.highs.len() == 20 { self.highs.pop_front(); self.lows.pop_front(); self.closes.pop_front(); }
+        self.highs.push_back(high); self.lows.push_back(low); self.closes.push_back(close);
+        let roc = if self.closes.len() >= 15 {
+            let old = self.closes[self.closes.len() - 15];
+            Some(if old == 0.0 { 0.0 } else { (close - old) / old })
+        } else { None };
+        if self.closes.len() < 20 { return [None, None, None, roc, None]; }
+        let upper = self.highs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lower = self.lows.iter().copied().fold(f64::INFINITY, f64::min);
+        let weighted: Vec<f64> = self.closes.iter().enumerate().map(|(i, x)| *x * (i + 1) as f64).collect();
+        // NumPy's contiguous pairwise sum uses eight accumulators for this window.
+        let mut lanes = [0.0; 8];
+        for i in 0..8 { lanes[i] = weighted[i] + weighted[i + 8]; }
+        let mut sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        for value in &weighted[16..] { sum += value; }
+        let wma = sum / 210.0;
+        [Some(upper), Some((upper + lower) / 2.0), Some(lower), roc, Some(wma)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Oscillators, Volatility};
+    use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Oscillators, Volatility, RollingWindows};
+
+    #[test]
+    fn rolling_windows_match_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+import numpy as np
+from collections import deque
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+keys = ('donchian_5m_upper', 'donchian_5m_middle', 'donchian_5m_lower', 'roc_5m', 'wma_5m_20')
+for tape in range(5):
+    a = TechnicalIndicatorsActor(RegistryAdapter())
+    ind = a._inds['5m']
+    prices = deque(maxlen=20)
+    for i in range(160):
+        c = 100000 if tape == 0 else 100000 + (i * 13 if tape == 1 else ((i // 23) % 2 * 2 - 1) * (i % 23) * 31)
+        h = c + (0 if tape == 0 else (i % 7 + 1) * 3)
+        l = c - (0 if tape == 0 else (i % 5 + 1) * 2)
+        if tape >= 3 and i % 53 == 4: h += 20000
+        if tape >= 3 and i % 47 == 8: l -= 10000
+        divisor = 100 if tape == 4 else 1
+        def price(n): return Price.from_str(f'{n / divisor:.2f}')
+        bar = Bar(bt, price(c), price(h), price(l), price(c), Quantity.from_str('1'), i + 1, i + 1)
+        a._update_indicators(ind, bar)
+        out = a.get_indicators('5m')
+        prices.append(float(bar.close))
+        candidate = np.average(list(prices), weights=np.arange(1, 21)) if len(prices) == 20 else None
+        print(*(bits(float(x)) for x in (bar.high, bar.low, bar.close)), *(bits(out.get(k)) for k in keys), bits(candidate))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        for tape in 0..5 {
+            let mut state = RollingWindows::default();
+            for i in 0..160 {
+                let line = lines.next().expect("reference row");
+                let f: Vec<_> = line.split_whitespace().collect();
+                let input = |n| f64::from_bits(u64::from_str_radix(f[n], 16).unwrap());
+                let actual = state.update(input(0), input(1), input(2));
+                for (j, value) in actual.iter().enumerate() {
+                    let bits = value.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()));
+                    assert_eq!(bits, f[3 + j], "tape {tape}, bar {}, field {j}, numpy average {}", i + 1, f[8]);
+                }
+            }
+        }
+        assert!(lines.next().is_none());
+    }
 
     #[test]
     fn oscillators_match_actor_reference() {
