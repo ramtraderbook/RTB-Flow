@@ -25,7 +25,7 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
 from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
-from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
+from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, TIMEFRAMES as CVD_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _ALL_TFS, _bar_type_to_tf as _imbalance_tf
 from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
@@ -34,7 +34,13 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "75d9847271dd81c8c10c6ac4106cc68a982c02139be4592158ab3a213788e566"
+NATIVE_ENGINE_SHA256 = "41f4caca67fef9171b7f2dd0e4cf3df51860a5447c4163db4b1a690a4e86a6aa"
+
+
+def _check_pre_epoch_bar(bar, tf):
+    start = bar.ts_event // 1_000_000 - CVD_TIMEFRAMES[tf] * 1000
+    if start < 0:
+        datetime.fromtimestamp(start / 1000, tz=timezone.utc)
 
 
 def _calendar_day_ms(ts_ns):
@@ -334,6 +340,7 @@ class NativeEngineActor(OHLCVActor):
             tf = _bar_type_to_tf(bar.bar_type)
             if tf is None:
                 return
+            _check_pre_epoch_bar(bar, tf)
             for key, value in self._engine.delta_on_bar(tf, bar.ts_event, bar.ts_init):
                 if key == "__data__":
                     snapshot = DeltaSnapshot(**value)
@@ -345,6 +352,7 @@ class NativeEngineActor(OHLCVActor):
             tf = _bar_type_to_tf(bar.bar_type)
             if tf is None:
                 return
+            _check_pre_epoch_bar(bar, tf)
             writes = self._engine.cvd_on_bar(tf, bar.ts_event, bar.ts_init)
             snapshot = CVDSnapshot(**writes[-1][1])
             self._registry.set_snapshot(tf, snapshot)

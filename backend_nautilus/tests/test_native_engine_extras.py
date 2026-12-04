@@ -190,6 +190,15 @@ def test_nan_price_keeps_first_nearest_zone_after_rejection():
     assert registry.get('poi_nearest_buy_5m') == 100.
 
 
+def test_negative_zero_auction_price_matches_python_bits():
+    import math
+    actor, registry, engine = pair()
+    trade(actor, registry, engine, START, -0.0, 1.0)
+    trade(actor, registry, engine, START + 1, -0.0, 1.0, True)
+    close(actor, registry, engine, START + 300000, '5m')
+    assert math.copysign(1.0, engine.extras_state()['unfinished_auction_low_price_5m']) == 1.0
+
+
 def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

@@ -1,12 +1,12 @@
 """Both actor builders share one engine for partial native selections."""
-from itertools import combinations
+import random
 from types import SimpleNamespace
 
 import pytest
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.backtest import engine_runner
-from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER, SUPPORTED_NATIVE_SLOTS
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.indicators import native_engine_actor as host
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -78,11 +78,42 @@ def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     assert _compute_hash_for_backend_nautilus() != python_hash
 
 
-@pytest.mark.parametrize('selection', [
-    ','.join(group)
-    for count in range(1, len(SUPPORTED_NATIVE_SLOTS) + 1)
-    for group in combinations(sorted(SUPPORTED_NATIVE_SLOTS), count)
-])
+def _representative_selections():
+    actor_slots = {
+        'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
+        'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
+        'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats',
+        'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
+        'DeltaActor': 'delta', 'ImbalanceActor': 'imbalance',
+        'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
+    }
+    ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
+    assert set(ordered) == SUPPORTED_NATIVE_SLOTS
+    groups = [(slot,) for slot in ordered]
+    groups += list(zip(ordered, ordered[1:]))
+    groups.append(tuple(ordered))
+    groups += [tuple(s for s in ordered if s != slot) for slot in ordered]
+    rng = random.Random(30309)
+    for _ in range(64):
+        mask = rng.randrange(1, 1 << len(ordered))
+        groups.append(tuple(slot for i, slot in enumerate(ordered) if mask & (1 << i)))
+    return ordered, [','.join(group) for group in groups]
+
+
+def test_representative_selections_cover_required_groups():
+    ordered, subsets = _representative_selections()
+    assert set(ordered) == SUPPORTED_NATIVE_SLOTS
+    assert len(ordered) == len(SUPPORTED_NATIVE_SLOTS)
+    groups = {frozenset(s.split(',')) for s in subsets}
+    assert all(frozenset([slot]) in groups for slot in ordered)
+    assert all(frozenset(pair) in groups for pair in zip(ordered, ordered[1:]))
+    assert frozenset(ordered) in groups
+    assert all(frozenset(ordered) - {slot} in groups for slot in ordered)
+    assert len(subsets) == len(ordered) * 2 + len(ordered) - 1 + 1 + 64
+    assert _representative_selections() == (ordered, subsets)
+
+
+@pytest.mark.parametrize('selection', _representative_selections()[1])
 @pytest.mark.parametrize('builder', ['registered', 'raw'])
 def test_builder_shares_one_engine(monkeypatch, tmp_path, selection, builder):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', selection)

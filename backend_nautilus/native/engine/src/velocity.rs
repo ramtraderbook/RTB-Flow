@@ -14,8 +14,9 @@ impl Velocity {
         self.state = state; Ok(())
     }
     pub(crate) fn seed(&mut self) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let bucket = ts.div_euclid(10_000_000_000);
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let bucket = i64::try_from(ts.div_euclid(10_000_000_000))
+            .map_err(|_| pyo3::exceptions::PyOverflowError::new_err("timestamp bucket out of range"))?;
         let Some(current) = self.state.0 else {
             self.state.0 = Some(bucket);
             self.state.1 = 1;

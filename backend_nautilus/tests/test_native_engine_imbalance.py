@@ -203,6 +203,15 @@ def test_host_public_reseed_result_and_subsequent_bars(monkeypatch, tmp_path):
         assert_writes_equal(right.events, left.events)
 
 
+def test_negative_zero_price_level_matches_python_bits():
+    import math
+    actor, registry, engine = pair()
+    trade(actor, registry, engine, START, -0.0, 1.0)
+    close(actor, registry, engine, START + 300000, '5m')
+    level = engine.imbalance_state()['5m']['imbalance_buy_zones_5m'][0]['price']
+    assert math.copysign(1.0, level) == 1.0
+
+
 def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

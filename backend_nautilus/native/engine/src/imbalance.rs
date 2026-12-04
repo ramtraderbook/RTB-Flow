@@ -60,7 +60,8 @@ impl Imbalance {
     fn add_trade(&mut self, price: f64, size: f64, maker: bool) -> PyResult<()> {
         if price.is_nan() { return Err(PyValueError::new_err("cannot convert float NaN to integer")); }
         if price.is_infinite() { return Err(PyOverflowError::new_err("cannot convert float infinity to integer")); }
-        let level = (price / 10.0).floor() * 10.0;
+        let floor = (price / 10.0).floor();
+        let level = if floor == 0.0 { 0.0 } else { floor * 10.0 };
         for fp in &mut self.footprint {
             let i = fp.iter().position(|v| v.0 == level).unwrap_or_else(|| { fp.push((level, 0.0, 0.0)); fp.len()-1 });
             if maker { fp[i].2 += size; } else { fp[i].1 += size; }

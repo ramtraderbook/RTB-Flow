@@ -215,6 +215,24 @@ def test_host_submicrosecond_calendar_parity(monkeypatch, tmp_path, offset):
     assert_writes_equal(right.events, left.events)
 
 
+def test_host_pre_epoch_bar_exception_parity(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = DeltaActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='delta')
+    actor.publish_data = lambda *_: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_: None)
+    value = bar(300000, '1D')
+    with pytest.raises(OSError) as expected:
+        actor.on_bar(value)
+    before = host._engine.__getstate__()
+    with pytest.raises(type(expected.value)) as actual:
+        host.on_bar(value)
+    assert str(actual.value) == str(expected.value)
+    assert host._engine.__getstate__() == before
+    assert right.events == left.events == []
+
+
 def test_host_daily_timer_after_resume(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

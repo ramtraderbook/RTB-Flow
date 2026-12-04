@@ -148,6 +148,21 @@ def test_edge_inputs(ts, price, size):
         trade(actor, registry, engine, ts + BUCKET_NS)
 
 
+@pytest.mark.parametrize('end', [2**63, 2**64 - 1])
+def test_host_full_trade_tick_timestamp_domain(monkeypatch, tmp_path, end):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = TradeVelocityActor(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='velocity')
+    for ns in (0, end):
+        actor.on_trade_tick(tick(ns))
+        host.on_trade_tick(tick(ns))
+        assert_writes_equal(right.events, left.events)
+    assert left.get('trade_velocity_rate') == 0.1
+    assert left.get('trade_velocity_z') is None
+    assert left.get('trade_velocity_bucket_count') == end // BUCKET_NS
+
+
 def test_host_lifecycle_and_synthetic_close(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

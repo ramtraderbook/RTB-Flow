@@ -34,7 +34,8 @@ impl Extras {
         self.state.10.2 = Some(price);
         if price.is_nan() { return Err(PyValueError::new_err("cannot convert float NaN to integer")); }
         if price.is_infinite() { return Err(PyOverflowError::new_err("cannot convert float infinity to integer")); }
-        let level = (price / 10.0).floor() * 10.0;
+        let floor = (price / 10.0).floor();
+        let level = if floor == 0.0 { 0.0 } else { floor * 10.0 };
         for fp in &mut self.state.10.0 {
             let index = fp.iter().position(|v| v.0 == level).unwrap_or_else(|| { fp.push((level, 0.0, 0.0)); fp.len() - 1 });
             if maker { fp[index].2 += size; } else { fp[index].1 += size; }
