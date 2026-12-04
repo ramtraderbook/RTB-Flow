@@ -42,7 +42,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '29ad78a493adf1c632c272b2cf1d63932c2635619c1ec4939d468e297b523fc2'
+NATIVE_ENGINE_SHA256 = 'aa62993351606f779b4933ea5fa857be73104cafdab8a5741ed8c48d4f44cc23'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -185,7 +185,7 @@ class NativeEngineActor(OHLCVActor):
             self._schedule_resets()
             self._seed_all_from_parquet(self._replay_start_ms)
         elif self._native_slot == "sweep":
-            self._engine.sweep_seed(self._replay_start_ms)
+            # SweepActor has no replay-start seed; the native seed is unused.
             SweepActor.on_start(self)
         elif self._native_slot == "footprint":
             self._setup_bar_types()
@@ -340,6 +340,9 @@ class NativeEngineActor(OHLCVActor):
         if self._replay_start_ms > 0:
             hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
             daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+            if self._replay_start_ms > 2**63 - 1:
+                from datetime import datetime, timezone
+                datetime.fromtimestamp(self._replay_start_ms / 1000, tz=timezone.utc)
             self._engine.seed_vwap_multiperiod(self._replay_start_ms, hourly, daily)
 
     def _seed_from_klines(self):

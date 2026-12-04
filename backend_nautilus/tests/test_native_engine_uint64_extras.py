@@ -56,6 +56,58 @@ def test_imbalance_seed_large_integer_parity(timestamp, start):
     assert engine.imbalance_state()["5m"] == actor._calc.get_all_indicators("5m")
 
 
+@pytest.mark.parametrize("start", [2**63 + 1, -(2**63) - 1])
+def test_vwap_multiperiod_host_seed_integer_parity(monkeypatch, tmp_path, start):
+    import backend_nautilus.indicators.general.vwap_multiperiod_actor as source
+    import backend_nautilus.indicators.native_engine_actor as host
+
+    for module in (source, host):
+        monkeypatch.setattr(module, "aggregate_klines_1h", lambda *_: [])
+        monkeypatch.setattr(module, "aggregate_klines_1d", lambda *_: [])
+    actor = source.VwapMultiperiodActor(RegistryAdapter(), data_dir=tmp_path, replay_start_ms=start)
+    native = NativeEngineActor(RegistryAdapter(), data_dir=tmp_path, replay_start_ms=start, slot="vwap_multiperiod")
+    assert _outcome(native._seed) == _outcome(actor._seed)
+
+
+@pytest.mark.parametrize("start", [2**63 + 1, -(2**63) - 1])
+def test_footprint_host_seed_integer_parity(monkeypatch, tmp_path, start):
+    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    monkeypatch.setattr(FootprintActor, "_seed_live_bars", lambda self: None)
+    actor = FootprintActor(RegistryAdapter(), data_dir=tmp_path, replay_start_ms=start)
+    native = NativeEngineActor(RegistryAdapter(), data_dir=tmp_path, replay_start_ms=start, slot="footprint")
+    def seed_actor():
+        if start > 0:
+            actor._open_all_periods(start)
+            actor._seed_live_bars()
+    assert _outcome(native._seed_footprint) == _outcome(seed_actor)
+
+
+@pytest.mark.parametrize("start", [2**63 + 1, -(2**63) - 1])
+def test_sweep_host_start_integer_parity(tmp_path, start):
+    from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
+    actor = SweepActor(RegistryAdapter(), data_dir=tmp_path)
+    native = NativeEngineActor(RegistryAdapter(), data_dir=tmp_path, replay_start_ms=start, slot="sweep")
+    assert _outcome(native.on_start) == _outcome(actor.on_start)
+
+
+@pytest.mark.parametrize("slot", ["cvd", "delta"])
+@pytest.mark.parametrize("event", [0, 1, 299_999_999_999])
+def test_calendar_early_bar_window_start_parity(tmp_path, slot, event):
+    module, name = SLOTS[slot]
+    cls = getattr(importlib.import_module("backend_nautilus.indicators." + module), name)
+    py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
+    actor = cls(py_registry, data_dir=tmp_path)
+    native = NativeEngineActor(native_registry, data_dir=tmp_path, slot=slot)
+    actor.publish_data = lambda *_: None
+    native.publish_data = lambda *_: None
+    bar_type = BarType.from_str("BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL")
+    bar = Bar(bar_type, Price.from_str("100.00"), Price.from_str("101.00"),
+              Price.from_str("99.00"), Price.from_str("100.00"),
+              Quantity.from_str("0.004"), event, event)
+    assert _outcome(lambda: native.on_bar(bar)) == _outcome(lambda: actor.on_bar(bar))
+    assert native_registry._store == py_registry._store
+
+
 def test_extras_accepts_uint64_init_when_event_fits_i64(tmp_path):
     tick = TradeTick(
         InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),

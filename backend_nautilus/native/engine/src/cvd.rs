@@ -171,7 +171,7 @@ impl Cvd {
     }
     pub(crate) fn on_bar(&mut self, py: Python<'_>, i: usize, event: i128, init: i128, regular: Option<Vec<Option<String>>>, hidden: Option<Vec<Option<String>>>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let (tf, seconds) = super::TF[i];
-        let start = (event.div_euclid(1_000_000) as i64) - seconds * 1000;
+        let start = super::calendar_ms_i64(py, event.div_euclid(1_000_000) - i128::from(seconds) * 1000)?;
         self.advance_calendar(start.div_euclid(86_400_000));
         self.close_period(i, start as f64);
         let d = self.indicators(py, i)?;

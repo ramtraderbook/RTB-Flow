@@ -100,7 +100,7 @@ impl Delta {
     }
     pub(crate) fn on_bar(&mut self, py: Python<'_>, i: usize, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let (tf, seconds) = super::TF[i];
-        let start = (event.div_euclid(1_000_000) as i64) - seconds * 1000;
+        let start = super::calendar_ms_i64(py, event.div_euclid(1_000_000) - i128::from(seconds) * 1000)?;
         let day = start.div_euclid(86_400_000);
         if self.last_date.is_some_and(|last| day > last) { self.session = 0.0; self.last_date = Some(day); }
         let (buy, sell) = self.current[i];

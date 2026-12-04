@@ -158,7 +158,7 @@ impl IndicatorEngine {
     fn bar_stats_history<'py>(&self, py: Python<'py>, tf: &str, bars: i64) -> PyResult<Bound<'py, PyList>> { self.bar_stats.get_history(py, tf, bars) }
     fn footprint_build_profile<'py>(&self, py: Python<'py>, fp: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyDict>>> { footprint::build_profile(py, fp) }
     fn footprint_seed_calculator(&mut self, calc: &Bound<'_, PyAny>) -> PyResult<()> { self.footprint.seed_calculator(calc) }
-    fn footprint_seed(&mut self, start_ms: i64) { self.footprint.seed(start_ms); }
+    fn footprint_seed(&mut self, start_ms: i128) { self.footprint.seed(start_ms); }
     fn footprint_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_trade(py, ts_ns, price, qty, maker) }
     fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_bar(py, tf, ts_ns, close) }
     fn footprint_state(&self) -> footprint::FootprintState { self.footprint.state() }
