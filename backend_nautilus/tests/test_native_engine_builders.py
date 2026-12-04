@@ -16,6 +16,23 @@ def test_cvd_is_a_supported_native_slot():
     assert 'cvd' in SUPPORTED_NATIVE_SLOTS
 
 
+def test_delta_is_a_supported_native_slot():
+    assert 'delta' in SUPPORTED_NATIVE_SLOTS
+
+
+def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_delta_actor(RegistryAdapter(), tmp_path, 1), DeltaActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'delta')
+    native = engine_runner._make_delta_actor(RegistryAdapter(), tmp_path, 1)
+    assert native._native_slot == 'delta'
+    assert engine_runner._canonical_actor_name(native) == 'DeltaActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 @pytest.mark.parametrize('selection', [
     ','.join(group)
     for count in range(1, len(SUPPORTED_NATIVE_SLOTS) + 1)

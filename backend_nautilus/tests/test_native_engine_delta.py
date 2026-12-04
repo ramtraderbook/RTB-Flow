@@ -159,6 +159,39 @@ def test_edge_trade_and_bar(ts, price, size):
         close(actor, registry, engine, ts + 300000, '5m')
 
 
+def test_host_seed_and_snapshot_flow_ema(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    registry = RecordingRegistry()
+    host = NativeEngineActor(registry, data_dir=tmp_path, slot='delta', replay_start_ms=START)
+    calls = []
+    rows = [dict(open_time=START - 60000, volume=4.0, taker_buy_volume=3.0)]
+    monkeypatch.setattr(DeltaActor, '_load_klines_df', lambda self, now: object())
+    monkeypatch.setattr(DeltaActor, '_resample_klines', lambda self, *args, **kwargs: rows)
+    for name in ('_setup_bar_types', '_subscribe_all', '_schedule_daily_reset'):
+        monkeypatch.setattr(host, name, lambda name=name: calls.append(name))
+    flow = FlowEmaActor(registry, InstrumentId.from_str('BTCUSDT-PERP.BINANCE'))
+    snapshots = []
+    def publish(data_type, snapshot):
+        snapshots.append((data_type, snapshot, list(registry.events)))
+        flow.on_data(snapshot)
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: publish(dt, snap))
+    host.on_start()
+    assert calls == ['_setup_bar_types', '_subscribe_all', '_schedule_daily_reset']
+    assert all(host._is_warmed_up.values())
+    host.on_trade_tick(tick(START + 1, 95000.0))
+    host.on_bar(bar(START + 300000, '5m'))
+    assert len(snapshots) == 1
+    _, snapshot, before = snapshots[0]
+    assert isinstance(snapshot, DeltaSnapshot)
+    assert snapshot.timeframe == '5m'
+    assert len(snapshot.indicators['delta_history_5m']) == 2
+    assert before[-1][0] == 'delta_accum_zscore_5m'
+    assert registry.get('flow_ema_5m') == snapshot.indicators['delta_5m']
+
+
 def test_host_daily_timer_after_resume(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

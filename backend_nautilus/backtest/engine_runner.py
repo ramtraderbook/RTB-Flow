@@ -122,6 +122,15 @@ def _make_cvd_actor(registry, data_dir, replay_start_ms, engine=None):
     return CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms)
 
 
+def _make_delta_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "delta" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="delta", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    return DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms)
+
+
 def _make_sweep_actor(registry, data_dir, engine=None, replay_start_ms=0):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "sweep" in native_engine_selection():
@@ -161,9 +170,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "delta" and "delta" in selection:
+                return "DeltaActor"
             if actor._native_slot == "cvd" and "cvd" in selection:
                 return "CVDActor"
             if actor._native_slot == "sweep" and "sweep" in selection:
@@ -1238,7 +1249,7 @@ def build_registry_and_actors(
     # ── 10. DeltaActor ────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding DeltaActor...", flush=True)
-    delta_actor = reg(DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms))
+    delta_actor = reg(_make_delta_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     delta_actor._setup_bar_types()
     delta_actor._seed_all(replay_start_ms)
 
@@ -1770,7 +1781,7 @@ def build_raw_actors_and_strategy(
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
-        ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
+        ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),
         ("AggressiveOrderTrackerActor", aggressive_actor),

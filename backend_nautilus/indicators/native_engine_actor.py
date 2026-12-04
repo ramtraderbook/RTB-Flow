@@ -23,6 +23,7 @@ from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
 from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
+from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.native.engine_native import load_native
 
 NATIVE_ENGINE_SHA256 = "caf3a938b447c17df1852673f0a8de33673604535ab947a221015aeda605d698"
@@ -32,7 +33,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -53,7 +54,12 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "cvd":
+        if self._native_slot == "delta":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._schedule_daily_reset()
+            self._seed_all(self._replay_start_ms)
+        elif self._native_slot == "cvd":
             self._setup_bar_types()
             self._subscribe_all()
             self._schedule_resets()
@@ -79,6 +85,27 @@ class NativeEngineActor(OHLCVActor):
             AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
+
+    _schedule_daily_reset = DeltaActor._schedule_daily_reset
+    _schedule_delta_alert = DeltaActor._schedule_delta_alert
+
+    def _on_daily_reset(self, event):
+        self._engine.delta_reset_timer(event.ts_event)
+        self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
+
+    def _seed_all(self, replay_start_ms=None):
+        if self._native_slot != "delta":
+            return super()._seed_all()
+        reference = DeltaActor(self._registry, data_dir=self._data_dir,
+                               strict_warmup=self._strict_warmup, replay_start_ms=replay_start_ms)
+        original = reference._delta_calc.seed_from_klines
+        def seed(tf, klines):
+            original(tf, klines)
+            self._engine.delta_seed(tf, klines)
+        reference._delta_calc.seed_from_klines = seed
+        now = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+        reference._seed_all(now)
+        self._is_warmed_up.update(reference._is_warmed_up)
 
     _schedule_resets = CVDActor._schedule_resets
     _schedule_next_daily_alert = CVDActor._schedule_next_daily_alert
@@ -160,6 +187,12 @@ class NativeEngineActor(OHLCVActor):
         return value
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "delta":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.delta_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "cvd":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -209,6 +242,17 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "delta":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.delta_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = DeltaSnapshot(**value)
+                    self.publish_data(DataType(DeltaSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "cvd":
             tf = _bar_type_to_tf(bar.bar_type)
             if tf is None:
