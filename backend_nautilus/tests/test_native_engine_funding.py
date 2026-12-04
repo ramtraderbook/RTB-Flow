@@ -71,6 +71,21 @@ def events(count=50):
             for i in range(count)]
 
 
+def test_cached_history_mutation_republished_and_checkpointed():
+    actor, registry, engine = pair()
+    seed(actor, registry, engine, events(1))
+    python_history = registry.get('funding_history')
+    native_history = engine.funding_state()['funding_history']
+    python_history[0]['rate'] = 33.0
+    native_history[0]['rate'] = 33.0
+    trade(actor, registry, engine, START + 500)
+    assert engine.funding_state()['funding_history'] is native_history
+    engine = pickle.loads(pickle.dumps(engine))
+    assert engine.funding_state()['funding_history'][0]['rate'] == 33.0
+    seed(actor, registry, engine, events(2))
+    assert engine.funding_state()['funding_history'][0]['rate'] != 33.0
+
+
 def test_absent_data_and_empty_seed():
     actor, registry, engine = pair()
     seed(actor, registry, engine, [])

@@ -80,6 +80,23 @@ def close(actor, registry, engine, tf, ns):
                  lambda: engine.net_positions_on_bar(tf, ns))
 
 
+def test_cached_divergence_mutation_republished_and_checkpointed(monkeypatch, tmp_path):
+    actor, registry, engine = pair(monkeypatch, tmp_path)
+    event = row(START)
+    compare_call(registry, lambda: actor.inject_net_live(event), lambda: engine.net_positions_on_data(event))
+    python_div = registry.get('net_divergence')
+    native_div = engine.net_positions_state()['net_divergence']
+    python_div['signal'] = 'changed'
+    native_div['signal'] = 'changed'
+    trade(actor, registry, engine, (START + 500) * 1_000_000)
+    assert engine.net_positions_state()['net_divergence'] is native_div
+    engine = pickle.loads(pickle.dumps(engine))
+    assert engine.net_positions_state()['net_divergence']['signal'] == 'changed'
+    event = row(START + 1000, 1.2)
+    compare_call(registry, lambda: actor.inject_net_live(event), lambda: engine.net_positions_on_data(event))
+    assert engine.net_positions_state()['net_divergence']['signal'] != 'changed'
+
+
 def test_cursor_order_throttle_and_bar_drain(monkeypatch, tmp_path):
     rows = [row(START - 1), row(START, 1.0), row(START + 1, 1.1),
             row(START + 500, 1.2), row(START + 3600000, 1.3)]
