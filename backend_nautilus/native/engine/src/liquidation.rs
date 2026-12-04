@@ -36,6 +36,7 @@ struct Event {
     cascade_direction: Option<String>,
     cascade_count: usize,
     cascade_volume: f64,
+    summary: Option<ClosedSnapshot>,
 }
 
 #[derive(Clone, Default)]
@@ -234,7 +235,7 @@ impl LiquidationSlot {
     }
 
     fn window_snapshot(&mut self, i: usize, now_ts_s: f64) -> ClosedSnapshot {
-        let summary = self.aggregate_window(i, now_ts_s);
+        let mut summary = self.aggregate_window(i, now_ts_s);
         let classification = classify(&self.history[i], summary.total_count as u64, summary.total_value_usd);
         let old = &self.last_closed[i];
         let mut open = old.open_price;
@@ -253,6 +254,13 @@ impl LiquidationSlot {
         let range = if open > 0.0 && close > 0.0 { (close - open).abs() / open * 100.0 } else { 0.0 };
         let events_per_min = summary.total_count as f64 / (WINDOW_SECONDS[i] as f64 / 60.0);
         let mature = classification.readiness == "mature";
+        summary.long_volume = round(summary.long_volume, 6);
+        summary.short_volume = round(summary.short_volume, 6);
+        summary.long_value_usd = round(summary.long_value_usd, 2);
+        summary.short_value_usd = round(summary.short_value_usd, 2);
+        summary.total_volume = round(summary.total_volume, 6);
+        summary.total_value_usd = round(summary.total_value_usd, 2);
+        summary.imbalance_pct = round(summary.imbalance_pct, 2);
         let snapshot = ClosedSnapshot { open_price: 0.0, close_price: 0.0, high_price: 0.0, low_price: 0.0,
             summary, readiness: classification.readiness, confidence: classification.confidence,
             severity: classification.severity, above_avg: classification.above_avg,
@@ -305,6 +313,15 @@ impl LiquidationSlot {
             }
         }
         (cascade_warning, window_warning)
+    }
+
+    pub(crate) fn add(&mut self, quantity: f64, price: f64, ts_ms: i64, side: &str) -> (bool, bool) {
+        self.add_period_event(quantity, price, ts_ms, side);
+        let warnings = self.add_windows();
+        let summary = self.window_snapshot(0, self.last_event_ts_s);
+        self.liqs.back_mut().expect("event already appended").summary = Some(summary.clone());
+        self.recent.back_mut().expect("event already appended").summary = Some(summary);
+        warnings
     }
 
     pub(crate) fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

@@ -302,11 +302,21 @@ impl IndicatorEngine {
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.absorption.indicators(py, i)?)?; }
         Ok(result)
     }
-    fn liquidation_seed(&mut self, _events: Vec<(i64, String, f64, f64)>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn liquidation_seed(&mut self, events: Vec<(f64, f64, i64, String)>) -> (bool, bool) {
+        let mut warnings = (false, false);
+        for (quantity, price, ts_ms, side) in events {
+            let next = self.liquidation.add(quantity, price, ts_ms, &side);
+            warnings.0 |= next.0;
+            warnings.1 |= next.1;
+        }
+        warnings
+    }
     fn liquidation_on_trade(&mut self, _ts_ns: i128, _due: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
     fn liquidation_on_bar(&mut self, _tf: &str, _ts_ns: i128, _open: f64, _close: f64, _due: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
     fn liquidation_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.liquidation.state(py) }
-    fn liquidation_inject_live(&mut self, _ev: (i64, String, f64, f64)) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
+    fn liquidation_inject_live(&mut self, ev: (f64, f64, i64, String)) -> (bool, bool) {
+        self.liquidation.add(ev.0, ev.1, ev.2, &ev.3)
+    }
     fn oi_signals_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.oi_signals.seed(); Vec::new() }
     fn oi_signals_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn oi_signals_on_bar(&mut self, py: Python<'_>, tf: &str, _ts_ns: i128, oi: Option<f64>, delta: f64, open: f64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_signals.on_bar(py, tf, oi, delta, open, close) }
