@@ -21,16 +21,18 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
 )
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
+from backend_nautilus.indicators.orderflow.cvd_actor import CVDSnapshot
+from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "a263280e2588888c72e06f0dc7380584cf583aa2f8200bbf0c9b7f2a37efc87c"
+NATIVE_ENGINE_SHA256 = "bced3e9f27d5089a6556a588f8bbe44998a9704ddb783cf216ec7c953077d91d"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -125,6 +127,11 @@ class NativeEngineActor(OHLCVActor):
         return value
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "cvd":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            self._engine.cvd_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            return
         if self._native_slot == "sweep":
             for key, value in self._engine.sweep_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
@@ -169,6 +176,20 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "cvd":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            writes = self._engine.cvd_on_bar(tf, bar.ts_event, bar.ts_init)
+            snapshot = CVDSnapshot(**writes[-1][1])
+            self._registry.set_snapshot(tf, snapshot)
+            regular = [self._registry.get(f"cvd_divergence_{t}") for t in CONFLUENCE_TFS]
+            hidden = [self._registry.get(f"cvd_divergence_hidden_{t}") for t in CONFLUENCE_TFS]
+            bullish, bearish = self._engine.cvd_confluence(regular, hidden)
+            self._registry.set("cvd_divergence_bullish_confluence", bullish)
+            self._registry.set("cvd_divergence_bearish_confluence", bearish)
+            self.publish_data(DataType(CVDSnapshot, metadata={"tf": tf}), snapshot)
+            return
         if self._native_slot == "sweep":
             tf = _sweep_tf(bar.bar_type)
             if tf is None:

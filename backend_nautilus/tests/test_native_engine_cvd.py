@@ -165,6 +165,27 @@ def test_edge_trade_and_bar(ts, price, size):
         close(actor, registry, engine, ts + 300000, '5m')
 
 
+def test_host_reads_cross_actor_confluence_at_each_bar(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    expected_registry, actual_registry = RecordingRegistry(), RecordingRegistry()
+    actor = CVDActor(expected_registry, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(actual_registry, data_dir=tmp_path, slot='cvd', replay_start_ms=START)
+    actor.publish_data = lambda *_args: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_args: None)
+    for i, directions in enumerate((('BULLISH', 'BULLISH'), ('BEARISH', 'BEARISH'), (None, 'BULLISH'))):
+        for registry in (expected_registry, actual_registry):
+            registry.set('cvd_divergence_15m', directions[0])
+            registry.set('cvd_divergence_hidden_1h', directions[1])
+            registry.events.clear()
+        value = bar(START + (i + 1) * 300000, '5m')
+        actor.on_bar(value)
+        host.on_bar(value)
+        assert expected_registry.get('cvd_divergence_bullish_confluence') == (i == 0)
+        assert expected_registry.get('cvd_divergence_bearish_confluence') == (i == 1)
+        assert_writes_equal(actual_registry.events, expected_registry.events)
+
+
 def test_full_on_start_seed_lifecycle(monkeypatch):
     actor, registry, engine = pair()
     calls = []
