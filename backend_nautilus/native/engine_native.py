@@ -83,7 +83,69 @@ def _safe_load_checkpoint(data):
             except (ValueError, TypeError, KeyError) as exc:
                 raise ValueError('invalid funding state') from exc
         _validate_net_checkpoint(value[23])
+        _validate_liquidation_checkpoint(value[26])
     return value
+
+
+def _validate_liquidation_checkpoint(state):
+    """Validate the liquidation slot's exact builtin checkpoint shape."""
+    def fail():
+        raise ValueError('invalid liquidation state')
+
+    def record(value, types):
+        if type(value) is not tuple or len(value) != len(types):
+            fail()
+        for item, expected in zip(value, types):
+            if expected is not None and type(item) not in expected:
+                fail()
+
+    def sequence(value, length=None, maximum=None):
+        if (type(value) is not list or (length is not None and len(value) != length)
+                or (maximum is not None and len(value) > maximum)):
+            fail()
+
+    f, i, b, s = (float,), (int,), (bool,), (str,)
+    optional_float, optional_str = (float, type(None)), (str, type(None))
+
+    def summary(value):
+        record(value, (f, f, i, i, f, f, f, i, f, f, s, s))
+
+    def closed(value):
+        record(value, (f, f, f, f, None, s, f, s, b, s, s, s, f, f,
+                       optional_float, optional_float))
+        summary(value[4])
+
+    def event(value):
+        record(value, (i, f, f, f, s, b, f, b, optional_str, i, f, None))
+        if value[11] is not None:
+            closed(value[11])
+
+    def events(value, maximum):
+        sequence(value, maximum=maximum)
+        for entry in value:
+            event(entry)
+
+    record(state, (b, b, i, None, None, None, None, None, None, None, f, b, b, None))
+    events(state[3], 200)
+    events(state[4], 50)
+    events(state[5], 500)
+    sequence(state[6], length=5)
+    for period in state[6]:
+        record(period, (f, f, i, i, f, f, i, f, f, f, f, i, i))
+    sequence(state[7], length=5)
+    for window, cap in zip(state[7], (57600, 115200, 172800, 1209600, 5184000)):
+        events(window, cap)
+    sequence(state[8], length=5)
+    for history, cap in zip(state[8], (96, 64, 24, 42, 30)):
+        sequence(history, maximum=cap)
+        for entry in history:
+            record(entry, (f, i))
+    sequence(state[9], length=5)
+    for snapshot in state[9]:
+        closed(snapshot)
+    sequence(state[13], length=5)
+    if any(type(flag) is not bool for flag in state[13]):
+        fail()
 
 
 def _validate_funding_cache(cached):
