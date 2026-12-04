@@ -194,6 +194,15 @@ def _make_flow_confluence_actor(registry, data_dir, engine=None):
     return FlowConfluenceActor(registry=registry)
 
 
+def _make_changepoint_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "changepoint" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="changepoint", engine=engine)
+    from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
+    return ChangepointActor(registry=registry, strict_warmup=False)
+
+
 def _make_trapped_actor(registry, data_dir, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "trapped" in native_engine_selection():
@@ -289,7 +298,7 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "changepoint" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
             if actor._native_slot == "net_positions" and "net_positions" in selection:
@@ -306,6 +315,8 @@ def _canonical_actor_name(actor):
                 return "FlowConfluenceActor"
             if actor._native_slot == "trapped" and "trapped" in selection:
                 return "TrappedActor"
+            if actor._native_slot == "changepoint" and "changepoint" in selection:
+                return "ChangepointActor"
             if actor._native_slot == "level_rejection" and "level_rejection" in selection:
                 return "LevelRejectionActor"
             if actor._native_slot == "flow_ema" and "flow_ema" in selection:
@@ -1391,7 +1402,7 @@ def build_registry_and_actors(
     # ── 10a. ChangepointActor ─────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding ChangepointActor...", flush=True)
-    changepoint_actor = reg(ChangepointActor(registry=registry, strict_warmup=False))
+    changepoint_actor = reg(_make_changepoint_actor(registry, data_dir, engine=shared_engine))
     changepoint_actor._setup_bar_types()
     changepoint_actor._seed_all(replay_start_ms)
 
@@ -1907,7 +1918,7 @@ def build_raw_actors_and_strategy(
         ("NetPositionsActor", _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
-        ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
+        ("ChangepointActor", _make_changepoint_actor(registry, data_dir, engine=shared_engine)),
         ("FlowEmaActor", _make_flow_ema_actor(registry, data_dir, instrument_id, engine=shared_engine)),
         ("AggressiveOrderTrackerActor", aggressive_actor),
         ("AbsorptionActor", _make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),

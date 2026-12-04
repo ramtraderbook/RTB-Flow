@@ -302,7 +302,7 @@ impl IndicatorEngine {
     }
     fn changepoint_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.changepoint.seed(); Vec::new() }
     fn changepoint_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn changepoint_on_bar(&mut self, _py: Python<'_>, _tf: &str, _ts_ns: i128, _delta: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
+    fn changepoint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, delta: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.changepoint.on_bar(py, tf, ts_ns, delta) }
     fn changepoint_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.changepoint.snapshot(py) }
     fn trapped_seed(&mut self) { self.trapped.seed(); }
     fn trapped_on_trade(&mut self, _ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {

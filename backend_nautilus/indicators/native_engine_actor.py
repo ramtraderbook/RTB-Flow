@@ -47,7 +47,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '7a09f25d8a5ed6c7c06d12c4dfed0e60a792f0834e51bc73e987f6477c055efd'
+NATIVE_ENGINE_SHA256 = '98bf63120e91fd2526a1ced44c9fc549cdd3742a3c9c134114996aadbb35a78e'
 
 
 def _changepoint_delta(value):
@@ -201,7 +201,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -279,6 +279,10 @@ class NativeEngineActor(OHLCVActor):
             self._seed_from_klines()
             self.subscribe_trade_ticks(self._instrument_id)
             self.subscribe_bars(self._bar_type_1d)
+        elif self._native_slot == "changepoint":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._seed_all()
         elif self._native_slot == "trapped":
             TrappedActor.on_start(self)
         elif self._native_slot in ("level_rejection", "flow_confluence"):
@@ -414,6 +418,9 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "changepoint":
+            self._engine.changepoint_seed()
+            return
         if self._native_slot == "general_accumulators":
             if self._general_accumulators_seeded:
                 return
@@ -654,7 +661,7 @@ class NativeEngineActor(OHLCVActor):
             for key, value in self._engine.vwap_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
             return
-        if self._native_slot == "flow_confluence":
+        if self._native_slot in ("flow_confluence", "changepoint"):
             return
         if self._native_slot == "trapped":
             for key, value in self._engine.trapped_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
@@ -790,6 +797,14 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "flow_confluence":
             long, short, signal = flow_confluence_score(self._registry.get)
             for key, value in self._engine.flow_confluence_emit(long, short, signal):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "changepoint":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            delta = _changepoint_delta(self._registry.get(f"delta_{tf}"))
+            for key, value in self._engine.changepoint_on_bar(tf, bar.ts_event, delta):
                 self._registry.set(key, value)
             return
         if self._native_slot == "trapped":
