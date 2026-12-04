@@ -25,7 +25,7 @@ from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapsho
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "14784ba374f11f7b09045b6066b8a4396c98d794d4b3d9e26f609cbab7b21739"
+NATIVE_ENGINE_SHA256 = "caf3a938b447c17df1852673f0a8de33673604535ab947a221015aeda605d698"
 
 
 class NativeEngineActor(OHLCVActor):
