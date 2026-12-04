@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '8c55dbcbb770c2b74bafdcbcd73a19b0ea9ca93400537168bf53ded3e7c778e0'
+NATIVE_ENGINE_SHA256 = '68f5866b9ab41e3ce52331754871a269e330766e670edc26d4d26bc78201990e'
 
 
 def _check_net_event(event):
@@ -618,11 +618,11 @@ class NativeEngineActor(OHLCVActor):
             ts = tick.ts_event // 1_000_000
             price = float(tick.price)
             period = (ts // 300_000) * 300_000
-            state = self._engine.oi_tracker_state()
+            _, warned = self._engine.oi_tracker_period_warning()
             oi = None
             if self._engine.oi_tracker_begin_trade(ts, price):
                 oi = self._oi_lookup.get(period)
-                if oi is None and not state[9]:
+                if oi is None and not warned:
                     oi_logger.warning(
                         "OITrackerActor: no OI data for period_ms=%d - skipping OI "
                         "update for this period (NOT fabricating 0.0). Further gaps "

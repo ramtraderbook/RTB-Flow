@@ -363,6 +363,7 @@ impl IndicatorEngine {
     fn oi_tracker_set_long_ts(&mut self, ts: f64) { self.oi_tracker.set_long_ts(ts); }
     fn oi_tracker_push_week(&mut self, oi: f64, ts: f64) { self.oi_tracker.push_week(oi, ts); }
     fn oi_tracker_compute(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.compute_indicators(py, oi, ts) }
+    fn oi_tracker_period_warning(&self) -> (i128, bool) { self.oi_tracker.period_warning() }
     fn oi_tracker_state(&self) -> oi_tracker::OiState { self.oi_tracker.state() }
     fn funding_seed(slf: &Bound<'_, Self>, py: Python<'_>, events: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let events = events.cast::<PyList>()?;

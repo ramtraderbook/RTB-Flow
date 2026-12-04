@@ -184,6 +184,18 @@ def test_checkpoint_roundtrip_and_resume(make_pair, monkeypatch):
         compare_trade(actor, registry, engine, base + i * 300000, 100 + i)
 
 
+def test_oi_period_warning_getter_matches_checkpoint(make_pair, monkeypatch):
+    actor, registry, engine = make_pair()
+    start(actor, engine, monkeypatch)
+    for ts, oi in [(START, None), (START + 300000, 1000.0)]:
+        engine.oi_tracker_on_trade(ts, 100.0, oi)
+        state = engine.oi_tracker_state()
+        assert engine.oi_tracker_period_warning() == (state[7], state[9])
+    restored = pickle.loads(pickle.dumps(engine))
+    state = restored.oi_tracker_state()
+    assert restored.oi_tracker_period_warning() == (state[7], state[9])
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))

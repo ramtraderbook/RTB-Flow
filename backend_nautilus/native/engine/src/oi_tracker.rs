@@ -210,6 +210,7 @@ impl OiTracker {
         d.set_item("oi_flush", calc_flush(py, &self.state.0, self.state.6, oi, ts)?)?;
         d.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.unbind()))).collect()
     }
+    pub(crate) fn period_warning(&self) -> (i128, bool) { (self.state.7, self.state.9) }
     pub(crate) fn state(&self) -> OiState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: OiState) -> PyResult<()> {
         if state.0.len() > 60 || state.1.len() > 48 || state.2.len() > 336 || state.3.len() > 60 {
