@@ -194,7 +194,7 @@ impl IndicatorEngine {
     fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.extras.indicators(py) }
     fn velocity_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.velocity.seed() }
-    fn velocity_on_trade(&mut self, ts_event_ns: i64) -> Vec<(String, Py<PyAny>)> { self.velocity.on_trade(ts_event_ns) }
+    fn velocity_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts_event_ns) }
     fn velocity_on_bar(&mut self, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { self.velocity.on_bar(tf, ts_event_ns, ts_init_ns) }
     fn velocity_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.velocity.snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {

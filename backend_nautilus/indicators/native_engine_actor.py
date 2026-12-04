@@ -27,16 +27,17 @@ from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaS
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _bar_type_to_tf as _imbalance_tf
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
+from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "bfacef7ffbe9308d3d98300bf85fb5f2880050f509a1f1d452684f0f0b5a6cde"
+NATIVE_ENGINE_SHA256 = "0f87c1df8469a0c309de5925d9cfd237f3ed339d667889b0685011f21d8c7c1b"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -59,7 +60,9 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "extras":
+        if self._native_slot == "velocity":
+            TradeVelocityActor.on_start(self)
+        elif self._native_slot == "extras":
             # The Python actor starts unseeded and does not reset on resume.
             AggTradeOrderFlowExtrasActor.on_start(self)
         elif self._native_slot == "imbalance":
@@ -205,6 +208,12 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "velocity":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.velocity_on_trade(tick.ts_event):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "extras":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -271,6 +280,8 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "velocity":
+            return
         if self._native_slot == "extras":
             tf = _extras_tf(bar.bar_type)
             if tf is not None:

@@ -20,6 +20,20 @@ def test_delta_is_a_supported_native_slot():
     assert 'delta' in SUPPORTED_NATIVE_SLOTS
 
 
+def test_velocity_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
+    assert 'velocity' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_velocity_actor(RegistryAdapter(), tmp_path), TradeVelocityActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'velocity')
+    native = engine_runner._make_velocity_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'velocity'
+    assert engine_runner._canonical_actor_name(native) == 'TradeVelocityActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_extras_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
     from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
