@@ -18,6 +18,7 @@ mod absorption;
 mod level_rejection;
 mod trapped;
 mod changepoint;
+mod oi_signals;
 mod vwap;
 mod extras;
 mod velocity;
@@ -93,7 +94,7 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators, oi_tracker: oi_tracker::OiTracker, funding: funding::Funding, net_positions: net_positions::NetPositions, changepoint: changepoint::ChangepointSlot }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators, oi_tracker: oi_tracker::OiTracker, funding: funding::Funding, net_positions: net_positions::NetPositions, changepoint: changepoint::ChangepointSlot, oi_signals: oi_signals::OISignalsSlot }
 fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> PyResult<()> {
     let ms = ns.div_euclid(1_000_000);
     loop {
@@ -118,8 +119,8 @@ fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> P
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default(), oi_tracker: oi_tracker::OiTracker::default(), funding: funding::Funding::default(), net_positions: net_positions::NetPositions::default(), changepoint: changepoint::ChangepointSlot::default() } }
-    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators", "oi_tracker", "funding", "net_positions", "changepoint"] }
+    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default(), oi_tracker: oi_tracker::OiTracker::default(), funding: funding::Funding::default(), net_positions: net_positions::NetPositions::default(), changepoint: changepoint::ChangepointSlot::default(), oi_signals: oi_signals::OISignalsSlot::default() } }
+    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators", "oi_tracker", "funding", "net_positions", "changepoint", "oi_signals"] }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
@@ -300,6 +301,10 @@ impl IndicatorEngine {
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.absorption.indicators(py, i)?)?; }
         Ok(result)
     }
+    fn oi_signals_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.oi_signals.seed(); Vec::new() }
+    fn oi_signals_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn oi_signals_on_bar(&mut self, _py: Python<'_>, _tf: &str, _ts_ns: i128, _oi: Option<f64>, _delta: f64, _open: f64, _close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
+    fn oi_signals_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.oi_signals.snapshot(py) }
     fn changepoint_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.changepoint.seed(); Vec::new() }
     fn changepoint_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn changepoint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, delta: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.changepoint.on_bar(py, tf, ts_ns, delta) }
@@ -460,6 +465,7 @@ impl IndicatorEngine {
         let net = self_.net_positions.state(py);
         let net_cached = self_.net_positions.cached(py);
         let changepoint = self_.changepoint.state();
+        let oi_signals = self_.oi_signals.state();
         drop(this);
         funding.7 = match funding_cached {
             Some(value) => Some(py.import("pickle")?.call_method1("dumps", (value,))?.cast::<PyBytes>()?.as_bytes().to_vec()),
@@ -471,6 +477,7 @@ impl IndicatorEngine {
         net_items.push(net_cached.into_pyobject(py)?.into_any());
         slots.push(PyTuple::new(py, net_items)?.into_any());
         slots.push(changepoint.into_pyobject(py)?.into_any());
+        slots.push(oi_signals.into_pyobject(py)?.into_any());
         let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
@@ -479,7 +486,8 @@ impl IndicatorEngine {
         // must never execute reducers or produce non-builtin objects.
         let state = py.import("backend_nautilus.native.engine_native")?.getattr("_safe_load_checkpoint")?.call1((data,))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
-        if state.len() != 25 { return Err(PyValueError::new_err("invalid engine state")); }
+        if state.len() != 26 { return Err(PyValueError::new_err("invalid engine state")); }
+        let oi_signals: oi_signals::OISignalsState = state.get_item(25)?.extract().map_err(|_| PyValueError::new_err("invalid oi_signals state"))?;
         let changepoint: changepoint::ChangepointState = state.get_item(24)?.extract().map_err(|_| PyValueError::new_err("invalid changepoint state"))?;
         let net_item = state.get_item(23)?.cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
         if net_item.len() != 12 { return Err(PyValueError::new_err("invalid net_positions state")); }
@@ -516,6 +524,7 @@ impl IndicatorEngine {
         candidate.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
         candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(py, funding)?; candidate.net_positions.restore(py, net_positions, net_cached)?;
         candidate.changepoint.restore(changepoint)?;
+        candidate.oi_signals.restore(oi_signals)?;
         let previous = std::mem::replace(&mut *slf.borrow_mut(), candidate);
         drop(previous);
         Ok(())

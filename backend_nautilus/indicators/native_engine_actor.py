@@ -47,7 +47,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '98bf63120e91fd2526a1ced44c9fc549cdd3742a3c9c134114996aadbb35a78e'
+NATIVE_ENGINE_SHA256 = 'bcf30d4d7be93fb2d0597407484a7c8a2aa1036e2fb42da3b9f5eb50e44decc8'
 
 
 def _changepoint_delta(value):
