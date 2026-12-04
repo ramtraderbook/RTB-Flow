@@ -19,12 +19,34 @@ class ReentrantEvent(dict):
         return super().get(*args)
 
 
-def test_funding_seed_reentrant_get_matches_plain_input():
-    engine = IndicatorEngine()
-    plain = IndicatorEngine()
-    event = dict(funding_rate=0.001, next_funding_time=28800000, timestamp=1800000)
-    assert engine.funding_seed([ReentrantEvent(engine, **event)]) == plain.funding_seed([event])
-    assert engine.funding_state() == plain.funding_state()
+def test_funding_seed_rejects_reentrant_dict_before_mutation(tmp_path):
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='funding')
+    event = ReentrantEvent(host._engine, funding_rate=0.001, next_funding_time=28800000, timestamp=1800000)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.seed_mark_events([event])
+    assert host._engine.__getstate__() == before
+
+
+def test_bar_stats_lookup_can_reenter_shared_engine(tmp_path):
+    from types import SimpleNamespace
+    from nautilus_trader.model.enums import AggressorSide
+    from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = BarStatsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='bar_stats')
+    def lookup(ms):
+        host._engine.key_table()
+        return 100.0 + ms / 300_000
+    reference._oi_lookup.get = lambda ms: 100.0 + ms / 300_000
+    host._oi_lookup.get = lookup
+    for ms in (300_000, 600_000):
+        tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0, size=1.0,
+                               aggressor_side=AggressorSide.BUYER)
+        reference.on_trade_tick(tick)
+        host.on_trade_tick(tick)
+    assert_writes_equal(right.events, left.events)
 
 
 class RecordingRegistry(RegistryAdapter):

@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '2a0058aee6d2701f98f21c41d31b0007a3cd7a646d545503525b9b329b284fbc'
+NATIVE_ENGINE_SHA256 = 'a5d7e371550b1faeb9e029aa1e6cba2ae8f598e724c9ef65df7a846d87078ac7'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -224,6 +224,14 @@ class NativeEngineActor(OHLCVActor):
             super().on_start()
 
     def seed_mark_events(self, events):
+        def plain(value):
+            if type(value) is dict:
+                return all(type(key) is str and plain(item) for key, item in value.items())
+            if type(value) in (list, tuple):
+                return all(plain(item) for item in value)
+            return type(value) in (int, float, str, bool, type(None))
+        if type(events) is not list or not plain(events):
+            raise TypeError("seed_mark_events requires plain builtin events")
         for key, value in self._engine.funding_seed(events):
             self._registry.set(key, value)
 
@@ -526,10 +534,11 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
             return
         if self._native_slot == "bar_stats":
-            for key, value in self._engine.bar_stats_on_trade(
-                tick.ts_event, float(tick.price), float(tick.size),
-                tick.aggressor_side == AggressorSide.SELLER, self._lookup_bar_stats_oi,
-            ):
+            ts, price, size = tick.ts_event, float(tick.price), float(tick.size)
+            maker = tick.aggressor_side == AggressorSide.SELLER
+            lookup_ts = self._engine.bar_stats_lookup_timestamp(ts)
+            oi = self._lookup_bar_stats_oi(lookup_ts) if lookup_ts is not None else None
+            for key, value in self._engine.bar_stats_on_trade(ts, price, size, maker, oi):
                 self._registry.set(key, value)
             return
         if self._native_slot == "volume_profile":

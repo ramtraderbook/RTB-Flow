@@ -233,13 +233,21 @@ impl BarStatsCalculator {
         Ok(())
     }
 
-    pub(crate) fn actor_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, px: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+    pub(crate) fn lookup_timestamp(&self, ts_ns: i128) -> Option<i64> {
+        let ts = ts_ns.div_euclid(1_000_000) as i64;
+        TF.iter().zip(self.last_periods).find_map(|(meta, last)| {
+            let start = ts.div_euclid(meta.1 * 1000) * meta.1 * 1000;
+            (start > last).then_some(start)
+        })
+    }
+
+    pub(crate) fn actor_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, px: f64, qty: f64, maker: bool, oi: Option<f64>) -> PyResult<Bound<'py, PyList>> {
         // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
-        let ts = (ts_ns.div_euclid(1_000_000) as i64);
+        let ts = ts_ns.div_euclid(1_000_000) as i64;
         let starts = TF.map(|meta| ts.div_euclid(meta.1 * 1000) * meta.1 * 1000);
-        if let Some(start) = starts.iter().zip(self.last_periods).find_map(|(&start, last)| (start > last).then_some(start)) {
-            let oi = lookup.call1((start,))?;
-            if !oi.is_none() { self.update_oi(&oi)?; }
+        if let Some(oi) = oi {
+            self.last_oi = oi;
+            for period in &mut self.periods { period.saw_oi = true; }
         }
         for (last, start) in self.last_periods.iter_mut().zip(starts) { if start > *last { *last = start; } }
         if !px.is_finite() || !qty.is_finite() {

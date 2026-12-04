@@ -111,8 +111,9 @@ def test_shared_engine_ordered_actor_parity_and_checkpoint(tmp_path):
         tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0 + i,
                                size=0.1 + i / 100, aggressor_side=AggressorSide.BUYER)
         actor.on_trade_tick(tick)
-        writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, False,
-                                          lambda timestamp: lookup(native_calls, timestamp))
+        lookup_ts = engine.bar_stats_lookup_timestamp(tick.ts_event)
+        oi = lookup(native_calls, lookup_ts) if lookup_ts is not None else None
+        writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, False, oi)
         assert_writes_equal(writes, registry.writes)
         assert native_calls == oracle_calls
         actor.on_bar(None)
@@ -174,5 +175,7 @@ def test_shared_engine_missing_and_nan_oi_matches_actor(tmp_path):
         tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0, size=1.0,
                                aggressor_side=AggressorSide.SELLER)
         actor.on_trade_tick(tick)
-        writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, True, lookup)
+        lookup_ts = engine.bar_stats_lookup_timestamp(tick.ts_event)
+        oi = lookup(lookup_ts) if lookup_ts is not None else None
+        writes = engine.bar_stats_on_trade(tick.ts_event, tick.price, tick.size, True, oi)
         assert_writes_equal(writes, registry.writes)
