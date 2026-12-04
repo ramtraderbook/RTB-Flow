@@ -16,7 +16,7 @@ from backend_nautilus.tests.test_footprint_live_boundary import START, bar
 SLOTS = ('ohlcv,price_levels,aggressive,vwap_multiperiod,volume_profile,bar_stats,'
          'footprint,sweep,cvd,delta,changepoint,oi_signals,imbalance,extras,velocity,flow_ema,absorption,'
          'level_rejection,trapped,flow_confluence,vwap,general_accumulators,'
-         'oi_tracker,funding,net_positions')
+         'oi_tracker,funding,net_positions,liquidation')
 
 
 def build(monkeypatch, tmp_path):

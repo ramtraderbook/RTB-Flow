@@ -188,6 +188,7 @@ SLOTS = {
     "oi_tracker": ("general.oi_tracker_actor", "OITrackerActor"),
     "funding": ("general.funding_actor", "FundingActor"),
     "net_positions": ("general.net_positions_actor", "NetPositionsActor"),
+    "liquidation": ("orderflow.liquidations_actor", "LiquidationActor"),
 }
 
 

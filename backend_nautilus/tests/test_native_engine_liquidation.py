@@ -213,6 +213,7 @@ def test_host_start_pre_restore_and_resume(monkeypatch, tmp_path):
     resumed_registry.events.clear(); left.events.clear()
     for tf in TFS:
         value = bar(START + 3600000, tf)
+        value.open = value.close
         actor.on_bar(value); resumed.on_bar(value)
         assert_writes_equal(resumed_registry.events, left.events)
     assert published == []
@@ -260,7 +261,9 @@ def test_host_real_recorded_files_are_passive_and_filtered(monkeypatch, tmp_path
         assert host_call(actor, host, left, right, tick(START + offset, 100.0)) == ('ok', None)
         if offset < 100:
             assert left.events == []
-    assert host_call(actor, host, left, right, bar(START + 1000, '5m'), True) == ('ok', None)
+    value = bar(START + 1000, '5m')
+    value.open = value.close
+    assert host_call(actor, host, left, right, value, True) == ('ok', None)
     assert left.events
     assert actor._next_idx == 3
 
