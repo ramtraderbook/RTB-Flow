@@ -39,6 +39,40 @@ struct Event {
     summary: Option<ClosedSnapshot>,
 }
 
+impl Event {
+    fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        result.set_item("timestamp", self.timestamp)?;
+        result.set_item("timestamp_s", self.timestamp_s)?;
+        result.set_item("price", self.price)?;
+        result.set_item("quantity", self.quantity)?;
+        result.set_item("side", &self.side)?;
+        result.set_item("liq_type", if self.short { "SHORT" } else { "LONG" })?;
+        result.set_item("pressure", if self.short { "BULLISH" } else { "BEARISH" })?;
+        let signal = if self.short { "SHORT_SQUEEZE" } else { "LONG_SQUEEZE" };
+        result.set_item("signal", signal)?;
+        result.set_item("raw_signal", signal)?;
+        result.set_item("value_usd", self.value_usd)?;
+        result.set_item("cascade_active", self.cascade_active)?;
+        result.set_item("cascade_direction", &self.cascade_direction)?;
+        result.set_item("cascade_count", self.cascade_count)?;
+        result.set_item("cascade_volume", self.cascade_volume)?;
+        if let Some(summary) = &self.summary {
+            result.set_item("readiness", summary.readiness)?;
+            result.set_item("confidence_score", summary.confidence)?;
+            result.set_item("summary_dominant", summary.summary.raw_dominant)?;
+            result.set_item("summary_signal", if summary.readiness == "mature" { summary.summary.raw_signal } else { "BALANCED" })?;
+            result.set_item("summary_context", summary.context)?;
+            result.set_item("summary_severity", summary.severity)?;
+            result.set_item("summary_imbalance_pct", summary.summary.imbalance_pct)?;
+            result.set_item("summary_window_label", "8h")?;
+            result.set_item("summary_total_count", summary.summary.total_count)?;
+            result.set_item("summary_total_value_usd", summary.summary.total_value_usd)?;
+        }
+        Ok(result)
+    }
+}
+
 #[derive(Clone, Default)]
 struct WindowSummary {
     long_volume: f64,
@@ -272,7 +306,24 @@ impl LiquidationSlot {
         snapshot
     }
 
-    // Cascade and rolling-window chunk. Feed-summary enrichment follows separately.
+    fn detect_cascade(&mut self, now_ts_s: Option<f64>) -> (bool, Option<&'static str>, f64, usize) {
+        let now = now_ts_s.unwrap_or(self.last_event_ts_s);
+        Self::prune(&mut self.cascade_buffer, now - 60.0);
+        let longs: Vec<&Event> = self.cascade_buffer.iter().filter(|item| !item.short).collect();
+        let shorts: Vec<&Event> = self.cascade_buffer.iter().filter(|item| item.short).collect();
+        if longs.len() < 10 && shorts.len() < 10 { return (false, None, 0.0, 0); }
+        let long_wins = if longs.len() != shorts.len() { longs.len() > shorts.len() } else {
+            let long_values: Vec<f64> = longs.iter().map(|event| event.value_usd).collect();
+            let short_values: Vec<f64> = shorts.iter().map(|event| event.value_usd).collect();
+            crate::pynum::py_fsum_builtin(&long_values, 0.0) >= crate::pynum::py_fsum_builtin(&short_values, 0.0)
+        };
+        let selected = if long_wins { &longs } else { &shorts };
+        let quantities: Vec<f64> = selected.iter().map(|event| event.quantity).collect();
+        let volume = crate::pynum::py_round(crate::pynum::py_fsum_builtin(&quantities, 0.0), 6)
+            .expect("six-place float rounding");
+        (true, Some(if long_wins { "LONG_LIQUIDATION" } else { "SHORT_LIQUIDATION" }), volume, selected.len())
+    }
+
     fn add_windows(&mut self) -> (bool, bool) {
         let mut event = self.recent.back().expect("event already appended").clone();
         let ts_s = event.timestamp_s;
@@ -282,23 +333,11 @@ impl LiquidationSlot {
         let cascade_warning = self.cascade_buffer.len() == 500 && !self.cascade_buffer_maxlen_warned;
         self.cascade_buffer_maxlen_warned |= cascade_warning;
 
-        let longs: Vec<&Event> = self.cascade_buffer.iter().filter(|item| !item.short).collect();
-        let shorts: Vec<&Event> = self.cascade_buffer.iter().filter(|item| item.short).collect();
-        if longs.len() >= 10 || shorts.len() >= 10 {
-            let long_wins = if longs.len() != shorts.len() {
-                longs.len() > shorts.len()
-            } else {
-                let a: Vec<f64> = longs.iter().map(|item| item.value_usd).collect();
-                let b: Vec<f64> = shorts.iter().map(|item| item.value_usd).collect();
-                crate::pynum::py_fsum_builtin(&a, 0.0) >= crate::pynum::py_fsum_builtin(&b, 0.0)
-            };
-            let relevant = if long_wins { &longs } else { &shorts };
-            let quantities: Vec<f64> = relevant.iter().map(|item| item.quantity).collect();
-            event.cascade_active = true;
-            event.cascade_direction = Some(if long_wins { "LONG_LIQUIDATION" } else { "SHORT_LIQUIDATION" }.to_owned());
-            event.cascade_count = relevant.len();
-            event.cascade_volume = crate::pynum::py_round(crate::pynum::py_fsum_builtin(&quantities, 0.0), 6).expect("six-place float rounding");
-        }
+        let (active, direction, volume, count) = self.detect_cascade(Some(ts_s));
+        event.cascade_active = active;
+        event.cascade_direction = direction.map(str::to_owned);
+        event.cascade_count = count;
+        event.cascade_volume = volume;
         *self.liqs.back_mut().expect("event already appended") = event.clone();
         *self.recent.back_mut().expect("event already appended") = event.clone();
         let mut window_warning = false;
