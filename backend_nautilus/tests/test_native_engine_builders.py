@@ -20,6 +20,20 @@ def test_delta_is_a_supported_native_slot():
     assert 'delta' in SUPPORTED_NATIVE_SLOTS
 
 
+def test_flow_ema_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
+    instrument = InstrumentId.from_str('BTCUSDT-PERP.BINANCE')
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_flow_ema_actor(RegistryAdapter(), tmp_path, instrument), FlowEmaActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'flow_ema')
+    native = engine_runner._make_flow_ema_actor(RegistryAdapter(), tmp_path, instrument)
+    assert native._native_slot == 'flow_ema'
+    assert engine_runner._canonical_actor_name(native) == 'FlowEmaActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_velocity_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
     from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
@@ -84,7 +98,7 @@ def _representative_selections():
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
-        'DeltaActor': 'delta', 'ImbalanceActor': 'imbalance',
+        'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
@@ -129,8 +143,16 @@ def test_builder_shares_one_engine(monkeypatch, tmp_path, selection, builder):
     monkeypatch.setattr(host, 'load_native', load)
     instrument_id = InstrumentId.from_str('BTCUSDT-PERP.BINANCE')
     if builder == 'registered':
+        # The bus-only actor is deliberately absent from tick/bar routing lists.
+        bus_actors = []
+        make_flow = engine_runner._make_flow_ema_actor
+        def capture_flow(*args, **kwargs):
+            actor = make_flow(*args, **kwargs)
+            bus_actors.append(actor)
+            return actor
+        monkeypatch.setattr(engine_runner, '_make_flow_ema_actor', capture_flow)
         _, bars, ticks = engine_runner.build_registry_and_actors(tmp_path, 1785542400000, instrument_id)
-        actors = bars + ticks
+        actors = bars + ticks + bus_actors
     else:
         actors, _ = engine_runner.build_raw_actors_and_strategy(
             RegistryAdapter(), tmp_path, instrument_id, 1785542400000, str(tmp_path), BacktestConfig(strategy_file=''))

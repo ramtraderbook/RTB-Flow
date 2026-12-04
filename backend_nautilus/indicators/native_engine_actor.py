@@ -35,7 +35,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "41f4caca67fef9171b7f2dd0e4cf3df51860a5447c4163db4b1a690a4e86a6aa"
+NATIVE_ENGINE_SHA256 = "4e25066e0129f85cce9dd0019535bf98666cbefd30738674e9787f44d7a39130"
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -79,7 +79,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -116,7 +116,11 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "velocity":
+        if self._native_slot == "flow_ema":
+            for tf in CVD_TIMEFRAMES:
+                data_type = DataType(DeltaSnapshot, metadata={"tf": tf})
+                self.msgbus.subscribe(topic=f"data.{data_type.topic}", handler=self.handle_data)
+        elif self._native_slot == "velocity":
             TradeVelocityActor.on_start(self)
         elif self._native_slot == "extras":
             # The Python actor starts unseeded and does not reset on resume.
@@ -272,7 +276,14 @@ class NativeEngineActor(OHLCVActor):
             else:
                 self._registry.set(key, value)
 
+    def on_data(self, data):
+        if self._native_slot == "flow_ema" and isinstance(data, DeltaSnapshot):
+            for key, value in self._engine.flow_ema_on_data(data.timeframe, data.indicators, 0, 0):
+                self._registry.set(key, value)
+
     def on_trade_tick(self, tick):
+        if self._native_slot == "flow_ema":
+            return
         if self._native_slot == "velocity":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -345,6 +356,8 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "flow_ema":
+            return
         if self._native_slot == "velocity":
             return
         if self._native_slot == "extras":
