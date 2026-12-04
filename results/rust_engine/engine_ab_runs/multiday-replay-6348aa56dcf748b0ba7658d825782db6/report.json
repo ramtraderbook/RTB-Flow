@@ -1,0 +1,43 @@
+{
+  "days": {
+    "2026-08-02": {
+      "bounds": [
+        1785628800039,
+        1785715199941
+      ],
+      "decisions": 259,
+      "fills": 14,
+      "host_counts": {
+        "off": 0,
+        "on": 8
+      },
+      "limitation": null,
+      "signals": 5,
+      "status": "match",
+      "ticks": 559325,
+      "trades": 5
+    },
+    "2026-08-04": {
+      "bounds": [
+        1785801600158,
+        1785887999988
+      ],
+      "decisions": 128,
+      "fills": 29,
+      "host_counts": {
+        "off": 0,
+        "on": 8
+      },
+      "limitation": null,
+      "signals": 5,
+      "status": "match",
+      "ticks": 927811,
+      "trades": 6
+    }
+  },
+  "pilot_after": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "pilot_before": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "revision": "b3ae09bbf51ddefb847e62417ff4ac190b3d666e",
+  "scope": "Registered Replay API OFF vs ON only, not independent CLI/master comparison; cold start each day, pilot actor seeds only, no preceding warmup; no timing claim. Bounds are observed input min/max UTC milliseconds.",
+  "status": "match"
+}
