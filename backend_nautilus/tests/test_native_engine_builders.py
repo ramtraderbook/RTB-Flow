@@ -213,6 +213,7 @@ def _representative_selections():
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
         'LevelRejectionActor': 'level_rejection', 'TrappedActor': 'trapped',
         'FlowConfluenceActor': 'flow_confluence', 'LiquidationActor': 'liquidation',
+        'TechnicalIndicatorsActor': 'technical',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
     assert set(ordered) == SUPPORTED_NATIVE_SLOTS

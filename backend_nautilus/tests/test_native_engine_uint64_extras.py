@@ -189,6 +189,7 @@ SLOTS = {
     "funding": ("general.funding_actor", "FundingActor"),
     "net_positions": ("general.net_positions_actor", "NetPositionsActor"),
     "liquidation": ("orderflow.liquidations_actor", "LiquidationActor"),
+    "technical": ("technical.technical_actor", "TechnicalIndicatorsActor"),
 }
 
 
@@ -215,7 +216,7 @@ def test_all_slots_uint64_parity(tmp_path, slot, event, init, kind):
     py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
     if slot == "flow_ema":
         py_actor = cls(py_registry, instrument)
-    elif slot in ("velocity", "flow_confluence", "changepoint"):
+    elif slot in ("velocity", "flow_confluence", "changepoint", "technical"):
         py_actor = cls(py_registry)
     else:
         py_actor = cls(py_registry, data_dir=tmp_path)
@@ -295,7 +296,7 @@ def test_all_slots_uint64_sequence(tmp_path, slot):
     py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
     if slot == "flow_ema":
         py_actor = cls(py_registry, instrument)
-    elif slot in ("velocity", "flow_confluence", "changepoint"):
+    elif slot in ("velocity", "flow_confluence", "changepoint", "technical"):
         py_actor = cls(py_registry)
     else:
         py_actor = cls(py_registry, data_dir=tmp_path)

@@ -198,6 +198,20 @@ def test_invalid_fifth_timeframe_restore_is_atomic():
     assert engine.__getstate__() == before
 
 
+def test_host_ignores_unknown_bar_and_exposes_state(monkeypatch):
+    registry = RecordingRegistry()
+    host = NativeEngineActor(registry, slot='technical')
+    monkeypatch.setattr(NativeEngineActor, 'subscribe_bars', lambda *_: None)
+    host.on_start()
+    before = host._engine.__getstate__()
+    unknown = bar(START, '5m')
+    host._bar_type_map.clear()
+    host.on_bar(unknown)
+    assert host._engine.__getstate__() == before
+    assert registry.events == []
+    assert host.get_indicators('5m') == host._engine.technical_state('5m')
+
+
 def test_host_start_pre_restore_and_resume(monkeypatch):
     left, right = RecordingRegistry(), RecordingRegistry()
     actor = TechnicalIndicatorsActor(left)

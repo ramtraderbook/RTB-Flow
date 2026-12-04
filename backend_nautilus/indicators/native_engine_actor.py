@@ -43,6 +43,9 @@ from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor, Tr
 from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
+from backend_nautilus.indicators.technical.technical_actor import _TF_TO_BAR_SPEC
+from nautilus_trader.model.data import BarSpecification, BarType
+from nautilus_trader.model.enums import PriceType
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor, _make_bar_type_agg as _liquidation_bar, _bar_type_to_tf as _liquidation_tf, logger as liquidation_logger
 from backend.indicators.orderflow.liquidations import logger as liquidation_tracker_logger, CASCADE_WINDOW_MAXLEN, WINDOW_MAXLEN_BY_TF
@@ -232,7 +235,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "oi_signals": "OISignalsActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor", "liquidation": "LiquidationActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "oi_signals": "OISignalsActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor", "liquidation": "LiquidationActor", "technical": "TechnicalIndicatorsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -253,6 +256,8 @@ class NativeEngineActor(OHLCVActor):
         self._vp_hour_bar = None
         self._vp_day_bar = None
         self._vp_refreshed_day_ms = 0
+        if slot == "technical":
+            self._bar_type_map = {}
         if slot == "liquidation":
             reference = LiquidationActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
             self._events = reference._events
@@ -290,7 +295,14 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "liquidation":
+        if self._native_slot == "technical":
+            for tf, (step, agg) in _TF_TO_BAR_SPEC.items():
+                bar_type = BarType(self._instrument_id, BarSpecification(step, agg, PriceType.LAST))
+                self._bar_type_map[str(bar_type)] = tf
+                self.subscribe_bars(bar_type)
+            for key, value in self._engine.technical_seed():
+                self._registry.set(key, value)
+        elif self._native_slot == "liquidation":
             for tf in ("5m", "15m", "1h", "4h", "1D"):
                 self._bar_types[tf] = _liquidation_bar(self._instrument_id, tf)
             self.subscribe_trade_ticks(self._instrument_id)
@@ -709,6 +721,8 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "technical":
+            return
         if self._native_slot == "liquidation":
             self._liquidation_apply(self._engine.liquidation_on_trade(tick.ts_event, self._liquidation_due(tick.ts_event // 1_000_000)))
             return
@@ -840,7 +854,19 @@ class NativeEngineActor(OHLCVActor):
         for tf, length in zip(self._tfs, self._engine.history_lengths()):
             self._history_len[tf] = length
 
+    def get_indicators(self, tf):
+        return self._engine.technical_state(tf)
+
     def on_bar(self, bar):
+        if self._native_slot == "technical":
+            tf = self._bar_type_map.get(str(bar.bar_type))
+            if tf is None:
+                return
+            args = (tf, int(bar.ts_event), int(bar.ts_init), float(bar.open),
+                    float(bar.high), float(bar.low), float(bar.close), float(bar.volume))
+            for key, value in self._engine.technical_on_bar(*args):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "liquidation":
             tf = _liquidation_tf(bar.bar_type)
             if tf is not None:
