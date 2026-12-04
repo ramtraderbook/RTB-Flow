@@ -19,6 +19,30 @@ class ReentrantEvent(dict):
         return super().get(*args)
 
 
+@pytest.mark.parametrize('slot', ['funding', 'net_positions'])
+def test_cached_value_finalizer_can_reenter_on_recompute(slot):
+    engine = IndicatorEngine()
+    observed = []
+    class Probe:
+        def __del__(self):
+            try:
+                engine.key_table()
+                observed.append('ok')
+            except Exception as exc:
+                observed.append(type(exc).__name__)
+    if slot == 'funding':
+        event = {'funding_rate': 0.001, 'next_funding_time': 28800000, 'timestamp': 1800000}
+        engine.funding_seed([event])
+        engine.funding_state()['funding_history'][0]['extra'] = Probe()
+        engine.funding_seed([event])
+    else:
+        event = {'timestamp': 1800000, 'longAccount': 0.5, 'shortAccount': 0.5, 'longShortRatio': 1.0}
+        engine.net_positions_on_data(event)
+        engine.net_positions_state()['net_divergence']['extra'] = Probe()
+        engine.net_positions_on_data(event)
+    assert observed == ['ok']
+
+
 def test_funding_seed_rejects_reentrant_dict_before_mutation(tmp_path):
     host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='funding')
     event = ReentrantEvent(host._engine, funding_rate=0.001, next_funding_time=28800000, timestamp=1800000)

@@ -57,3 +57,21 @@ with tempfile.TemporaryDirectory() as directory:
             best[0] = min(best[0], bench(py))
             best[1] = min(best[1], bench(native))
         print(f'{slot}: {N} ticks python {best[0]:.3f}s native {best[1]:.3f}s ratio {best[1]/best[0]:.2f}x', flush=True)
+    # Time each steady-state host phase separately; loop overhead is included.
+    _, host = make('oi_tracker', Path(directory))
+    host.on_trade_tick(ticks[0])
+    ts = ticks[0].ts_event // 1_000_000
+    price = float(ticks[0].price)
+    phases = {
+        'timestamp_and_price': lambda t: (t.ts_event // 1_000_000, float(t.price)),
+        'period_arithmetic': lambda t: (t.ts_event // 1_000_000 // 300_000) * 300_000,
+        'period_warning_getter': lambda t: host._engine.oi_tracker_period_warning(),
+        'begin_trade': lambda t: host._engine.oi_tracker_begin_trade(ts, price),
+    }
+    for name, phase in phases.items():
+        samples = []
+        for _ in range(3):
+            start = time.perf_counter()
+            for tick in ticks: phase(tick)
+            samples.append(time.perf_counter() - start)
+        print(f'oi_phase {name}: {min(samples):.3f}s (loop and call overhead included)', flush=True)

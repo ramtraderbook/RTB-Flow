@@ -106,7 +106,10 @@ fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> P
         let copied = py.import("builtins")?.getattr("dict")?.call1((event,))?.cast_into::<PyDict>()?;
         copied.set_item("price", price)?;
         let row = net_positions::NetPositions::parse_row(copied.as_any())?;
-        slf.borrow_mut(py).net_positions.feed_recorded(row)?;
+        let old = slf.borrow(py).net_positions.cached(py);
+        let result = slf.borrow_mut(py).net_positions.feed_recorded(py, row);
+        drop(old);
+        result?;
     }
     Ok(())
 }
@@ -385,12 +388,11 @@ impl IndicatorEngine {
             };
             let cached = slf.borrow_mut().funding.seed_row(rate, next, ts);
             let indicators = funding::Funding::indicators(py, &cached)?;
-            let data = py.import("pickle")?.call_method1("dumps", (indicators,))?.cast::<PyBytes>()?.as_bytes().to_vec();
-            slf.borrow_mut().funding.set_cached(data);
+            let old = slf.borrow_mut().funding.set_cached(indicators.unbind());
+            drop(old);
         }
-        let state = { let mut this = slf.borrow_mut(); this.funding.set_has_data(true); this.funding.state() };
-        let bytes = state.7.expect("funding result");
-        let snapshot = py.import("pickle")?.call_method1("loads", (PyBytes::new(py, &bytes),))?.cast_into::<PyDict>()?;
+        slf.borrow_mut().funding.set_has_data(true);
+        let snapshot = slf.borrow().funding.snapshot(py)?;
         Ok(funding::Funding::writes(snapshot))
     }
     fn funding_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.trade(py, ts_event_ns) }
@@ -410,7 +412,10 @@ impl IndicatorEngine {
     }
     fn net_positions_on_data(slf: Py<Self>, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let row = net_positions::NetPositions::parse_row(event)?;
-        slf.borrow_mut(py).net_positions.data(py, row)
+        let old = slf.borrow(py).net_positions.cached(py);
+        let result = slf.borrow_mut(py).net_positions.data(py, row);
+        drop(old);
+        result
     }
     fn net_positions_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.net_positions.snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {
@@ -439,10 +444,21 @@ impl IndicatorEngine {
         slots.push(self_.vwap.state().into_pyobject(py)?.into_any());
         slots.push(self_.general_accumulators.state().into_pyobject(py)?.into_any());
         slots.push(self_.oi_tracker.state().into_pyobject(py)?.into_any());
-        slots.push(self_.funding.state().into_pyobject(py)?.into_any());
-        slots.push(self_.net_positions.state(py).into_pyobject(py)?.into_any());
-        let state = PyTuple::new(py, slots)?;
+        let mut funding = self_.funding.state();
+        let funding_cached = self_.funding.cached(py);
+        let net = self_.net_positions.state(py);
+        let net_cached = self_.net_positions.cached(py);
         drop(this);
+        funding.7 = match funding_cached {
+            Some(value) => Some(py.import("pickle")?.call_method1("dumps", (value,))?.cast::<PyBytes>()?.as_bytes().to_vec()),
+            None => None,
+        };
+        slots.push(funding.into_pyobject(py)?.into_any());
+        let net_state = net.into_pyobject(py)?;
+        let mut net_items: Vec<Bound<'_, PyAny>> = net_state.iter().collect();
+        net_items.push(net_cached.into_pyobject(py)?.into_any());
+        slots.push(PyTuple::new(py, net_items)?.into_any());
+        let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(slf: &Bound<'_, Self>, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
@@ -451,7 +467,11 @@ impl IndicatorEngine {
         let state = py.import("backend_nautilus.native.engine_native")?.getattr("_safe_load_checkpoint")?.call1((data,))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
         if state.len() != 24 { return Err(PyValueError::new_err("invalid engine state")); }
-        let net_positions: net_positions::NetPositionsState = state.get_item(23)?.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
+        let net_item = state.get_item(23)?.cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
+        if net_item.len() != 11 && net_item.len() != 12 { return Err(PyValueError::new_err("invalid net_positions state")); }
+        let net_base = PyTuple::new(py, net_item.iter().take(11))?;
+        let net_positions: net_positions::NetPositionsState = net_base.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
+        let net_cached: Option<Py<PyDict>> = if net_item.len() == 12 { net_item.get_item(11)?.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))? } else { None };
         let funding: funding::FundingState = state.get_item(22)?.extract().map_err(|_| PyValueError::new_err("invalid funding state"))?;
         let oi_tracker: oi_tracker::OiState = state.get_item(21)?.extract().map_err(|_| PyValueError::new_err("invalid oi_tracker state"))?;
         let general: general_accumulators::GeneralState = state.get_item(20)?.extract::<general_accumulators::GeneralState>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { PyValueError::new_err("invalid general_accumulators state") })?;
@@ -480,8 +500,9 @@ impl IndicatorEngine {
         // Restore into a detached engine: a later slot may still reject its state.
         let mut candidate = Self::new(py);
         candidate.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(py, funding)?; candidate.net_positions.restore(py, net_positions)?;
-        *slf.borrow_mut() = candidate;
+        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(py, funding)?; candidate.net_positions.restore(py, net_positions, net_cached)?;
+        let previous = std::mem::replace(&mut *slf.borrow_mut(), candidate);
+        drop(previous);
         Ok(())
     }
     fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {

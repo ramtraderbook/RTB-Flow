@@ -7,9 +7,9 @@ use crate::pynum::{py_round, py_fsum_builtin};
 const KEYS: [&str; 10] = ["funding_rate_current", "funding_rate_annualized", "next_funding_time", "next_funding_countdown_s", "funding_direction", "funding_trend", "funding_hours_in_zone", "funding_prev_settlement", "funding_avg_recent", "funding_history"];
 pub(crate) type Cached = (Vec<(f64, f64)>, f64, String, f64);
 pub(crate) type FundingState = (Vec<(f64, f64)>, f64, f64, String, f64, bool, i128, Option<Vec<u8>>);
-pub(crate) struct Funding { state: FundingState }
+pub(crate) struct Funding { state: FundingState, cached_obj: Option<Py<PyDict>> }
 impl Default for Funding {
-    fn default() -> Self { Self { state: (Vec::new(), 0.0, 0.0, "0".into(), 0.0, false, -500, None) } }
+    fn default() -> Self { Self { state: (Vec::new(), 0.0, 0.0, "0".into(), 0.0, false, -500, None), cached_obj: None } }
 }
 impl Funding {
     pub(crate) fn none_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -43,29 +43,12 @@ impl Funding {
         if sec - self.state.1 >= 1800.0 { if self.state.0.len() == 48 { self.state.0.remove(0); } self.state.0.push((rate, ts)); self.state.1 = sec; }
         (self.state.0.clone(), rate, self.state.3.clone(), ts)
     }
-    pub(crate) fn set_cached(&mut self, data: Vec<u8>) { self.state.7 = Some(data); }
+    pub(crate) fn set_cached(&mut self, data: Py<PyDict>) -> Option<Py<PyDict>> { self.cached_obj.replace(data) }
+    pub(crate) fn cached(&self, py: Python<'_>) -> Option<Py<PyDict>> { self.cached_obj.as_ref().map(|value| value.clone_ref(py)) }
     pub(crate) fn set_has_data(&mut self, value: bool) { self.state.5 = value; }
-    pub(crate) fn seed(&mut self, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        if events.is_empty() { self.state.5 = false; return Ok(Self::writes(self.none_snapshot(py)?)); }
-        let builtins = py.import("builtins")?;
-        for ev in events {
-            let get = ev.getattr("get")?;
-            let rate: f64 = builtins.getattr("float")?.call1((get.call1(("funding_rate", 0.0))?,))?.extract()?;
-            let next = builtins.getattr("int")?.call1((get.call1(("next_funding_time", 0))?,))?.str()?.to_str()?.to_owned();
-            let value = get.call1(("timestamp",))?;
-            let ts = if value.is_truthy()? { builtins.getattr("float")?.call1((value,))?.extract()? } else if self.state.4 != 0.0 { self.state.4 } else { builtins.getattr("float")?.call1((builtins.getattr("int")?.call1((&self.state.3,))?,))?.extract()? };
-            self.state.2 = rate; self.state.3 = next; self.state.4 = ts;
-            let sec = ts / 1000.0;
-            if sec - self.state.1 >= 1800.0 { if self.state.0.len() == 48 { self.state.0.remove(0); } self.state.0.push((rate, ts)); self.state.1 = sec; }
-            let result = (self.state.0.clone(), rate, self.state.3.clone(), ts);
-            let indicators = Self::indicators(py, &result)?;
-            self.state.7 = Some(py.import("pickle")?.call_method1("dumps", (indicators,))?.cast::<PyBytes>()?.as_bytes().to_vec());
-        }
-        self.state.5 = true; Ok(Self::writes(self.snapshot(py)?))
-    }
     pub(crate) fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         if self.state.5 {
-            Ok(py.import("pickle")?.call_method1("loads", (PyBytes::new(py, self.state.7.as_ref().expect("funding result")),))?.cast_into::<PyDict>()?)
+            Ok(self.cached_obj.as_ref().expect("funding result").bind(py).clone())
         } else { self.none_snapshot(py) }
     }
     pub(crate) fn trade(&mut self, py: Python<'_>, ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
@@ -79,11 +62,11 @@ impl Funding {
     pub(crate) fn state(&self) -> FundingState { self.state.clone() }
     pub(crate) fn restore(&mut self, py: Python<'_>, state: FundingState) -> PyResult<()> {
         if state.0.len() > 48 || (state.5 && state.7.is_none()) { return Err(PyValueError::new_err("invalid funding state")); }
-        if let Some(bytes) = &state.7 {
+        let cached = if let Some(bytes) = &state.7 {
             let decoded = py.import("pickle").and_then(|p| p.call_method1("loads", (PyBytes::new(py, bytes),)))
                 .map_err(|_| PyValueError::new_err("invalid funding state"))?;
-            decoded.cast::<PyDict>().map_err(|_| PyValueError::new_err("invalid funding state"))?;
-        }
-        self.state = state; Ok(())
+            Some(decoded.cast_into::<PyDict>().map_err(|_| PyValueError::new_err("invalid funding state"))?.unbind())
+        } else { None };
+        self.state = state; self.cached_obj = cached; Ok(())
     }
 }

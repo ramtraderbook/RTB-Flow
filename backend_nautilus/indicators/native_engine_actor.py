@@ -22,6 +22,8 @@ from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar
 from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
 from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor, VolumeSnapshot, TradesSnapshot
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor, logger as oi_logger
+from backend_nautilus.indicators.general.open_interest import OITracker
+from types import SimpleNamespace
 from backend_nautilus.indicators.general.funding_actor import _make_bar_type_agg as _funding_bar, _bar_type_to_tf as _funding_tf
 from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor, _make_bar_type_agg as _net_bar, _bar_type_to_tf as _net_tf
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
@@ -44,7 +46,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '68f5866b9ab41e3ce52331754871a269e330766e670edc26d4d26bc78201990e'
+NATIVE_ENGINE_SHA256 = '3ceaa639f9943888ec56f0c8f42f8e0c78597ef3ae62e06c13aff9fbc09d175f'
 
 
 def _check_net_event(event):
@@ -347,9 +349,10 @@ class NativeEngineActor(OHLCVActor):
     def _seed_from_oi_lookup(self):
         if self._engine.oi_tracker_state()[8]:
             return
-        reference = OITrackerActor(self._registry, data_dir=self._data_dir, date_from_ms=self._replay_start_ms)
-        reference._oi_lookup = self._oi_lookup
-        reference._seed_from_oi_lookup()
+        reference = SimpleNamespace(_seeded=False, _oi_lookup=self._oi_lookup,
+                                    _date_from_ms=self._replay_start_ms,
+                                    _oi_tracker=OITracker(rest_client=None))
+        OITrackerActor._seed_from_oi_lookup(reference)
         for key, value in self._engine.oi_tracker_seed(self._replay_start_ms, dict(self._oi_lookup.map)):
             self._registry.set(key, value)
 

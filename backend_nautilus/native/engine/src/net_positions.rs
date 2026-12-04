@@ -8,9 +8,9 @@ pub(crate) type Row = (i128, f64, f64, f64, f64);
 type Sample = (f64, f64, f64, i128);
 type ResultState = (f64, f64, f64, String, String, Option<f64>, String, String, f64, f64, i128);
 pub(crate) type NetPositionsState = (Vec<Sample>, Vec<f64>, Vec<f64>, f64, f64, Option<ResultState>, bool, i128, f64, Option<Py<PyList>>, usize);
-pub(crate) struct NetPositions { state: NetPositionsState }
+pub(crate) struct NetPositions { state: NetPositionsState, cached_obj: Option<Py<PyDict>> }
 impl Default for NetPositions {
-    fn default() -> Self { Self { state: (vec![], vec![], vec![], 0.0, 0.0, None, false, -500, 0.0, None, 0) } }
+    fn default() -> Self { Self { state: (vec![], vec![], vec![], 0.0, 0.0, None, false, -500, 0.0, None, 0), cached_obj: None } }
 }
 fn trend(values: &[f64]) -> &'static str {
     let n = values.len(); if n < 3 { return "flat"; }
@@ -29,9 +29,13 @@ impl NetPositions {
         let s = &self.state;
         (s.0.clone(), s.1.clone(), s.2.clone(), s.3, s.4, s.5.clone(), s.6, s.7, s.8, s.9.as_ref().map(|v| v.clone_ref(py)), s.10)
     }
-    pub(crate) fn restore(&mut self, py: Python<'_>, state: NetPositionsState) -> PyResult<()> {
+    pub(crate) fn cached(&self, py: Python<'_>) -> Option<Py<PyDict>> { self.cached_obj.as_ref().map(|value| value.clone_ref(py)) }
+    pub(crate) fn restore(&mut self, py: Python<'_>, state: NetPositionsState, cached: Option<Py<PyDict>>) -> PyResult<()> {
         if state.0.len() > 100 || state.1.len() > 168 || state.2.len() > 100 || state.10 > state.9.as_ref().map_or(0, |v| v.bind(py).len()) || (state.6 && state.5.is_none()) { return Err(PyValueError::new_err("invalid net_positions state")); }
-        self.state = state; Ok(())
+        self.state = state;
+        self.cached_obj = cached;
+        if self.state.6 && self.cached_obj.is_none() { self.cached_obj = Some(self.build_snapshot(py)?.unbind()); }
+        Ok(())
     }
     pub(crate) fn parse_row(row: &Bound<'_, PyAny>) -> PyResult<Row> {
         let d = row.cast::<PyDict>()?;
@@ -49,8 +53,8 @@ impl NetPositions {
         self.state.9.as_ref().map(|events| (events.clone_ref(py), self.state.10, self.state.8))
     }
     pub(crate) fn set_price(&mut self, price: f64) { self.state.8 = price; }
-    pub(crate) fn feed_recorded(&mut self, row: Row) -> PyResult<()> {
-        self.feed(row)?; self.state.6 = true; self.state.10 += 1; Ok(())
+    pub(crate) fn feed_recorded(&mut self, py: Python<'_>, row: Row) -> PyResult<()> {
+        self.feed(row)?; self.state.6 = true; self.cached_obj = Some(self.build_snapshot(py)?.unbind()); self.state.10 += 1; Ok(())
     }
     fn feed(&mut self, row: Row) -> PyResult<()> {
         let (ts, long, short, ratio, price) = row;
@@ -77,6 +81,10 @@ impl NetPositions {
         self.state.5 = Some((py_round(ratio, 4)?, py_round(long, 2)?, py_round(short, 2)?, t1.into(), t4.into(), pct, typ.into(), signal.into(), rc, pc, ts)); Ok(())
     }
     pub(crate) fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        if self.state.6 { return Ok(self.cached_obj.as_ref().expect("net positions result").bind(py).clone()); }
+        self.build_snapshot(py)
+    }
+    fn build_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let keys = ["net_ls_ratio", "net_long_pct", "net_short_pct", "net_trend_1h", "net_trend_4h", "net_percentile_7d", "net_divergence", "timestamp"];
         if !self.state.6 { for key in keys { d.set_item(key, py.None())?; } return Ok(d); }
@@ -96,6 +104,6 @@ impl NetPositions {
         if !self.state.6 { return Ok(vec![]); } let writes = self.writes(py)?; self.state.7 = ms; Ok(writes)
     }
     pub(crate) fn data(&mut self, py: Python<'_>, row: Row) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        self.feed(row)?; self.state.6 = true; self.writes(py)
+        self.feed(row)?; self.state.6 = true; self.cached_obj = Some(self.build_snapshot(py)?.unbind()); self.writes(py)
     }
 }

@@ -293,6 +293,31 @@ def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
     assert_writes_equal(registries[0], registries[1])
 
 
+def test_host_start_reads_each_lookup_file_once(monkeypatch, tmp_path):
+    import pandas as pd
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    directory = tmp_path / 'btcusdt' / 'oi_history'
+    directory.mkdir(parents=True)
+    base = START // 300000 * 300000
+    for i in range(2):
+        pd.DataFrame({'timestamp': [base - (i + 1) * 1800000],
+                      'sum_open_interest': [1000.0 + i]}).to_parquet(directory / f'{i}.parquet')
+    original = pd.read_parquet
+    reads = []
+    def counted(path, *args, **kwargs):
+        reads.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(pd, 'read_parquet', counted)
+    monkeypatch.setattr(NativeEngineActor, 'subscribe_trade_ticks', lambda *_: None)
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='oi_tracker', replay_start_ms=base)
+    host.on_start()
+    host._seed_from_oi_lookup()
+    assert len(reads) == 2
+    assert len(set(reads)) == 2
+    assert len(host._engine.oi_tracker_state()[1]) == 2
+
+
 def test_host_full_start_and_pre_restore_writes(make_pair, monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     base = START // 300000 * 300000
