@@ -2,6 +2,7 @@
 from decimal import Decimal
 from fnmatch import fnmatchcase
 import sys
+import pickle
 
 import pytest
 from nautilus_trader.backtest.config import BacktestEngineConfig
@@ -22,7 +23,7 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 TOPIC = 'data.trades.BINANCE.BTCUSDT-PERP'
 
 
-def run_pair(tmp_path, monkeypatch, paired, scenario):
+def run_pair(tmp_path, monkeypatch, paired, scenario, checkpoint=False):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', 'extras,velocity')
     instrument = make_instrument()
     registry = RegistryAdapter()
@@ -38,6 +39,24 @@ def run_pair(tmp_path, monkeypatch, paired, scenario):
                      account_type=AccountType.MARGIN, base_currency=USDT,
                      starting_balances=[Money(500.0, USDT)], default_leverage=Decimal('5'))
     engine.add_instrument(instrument)
+    deliveries, writes, observed, entries = [], [], [], []
+    original_trade = NativeEngineActor.on_trade_tick
+    if paired == 'closed':
+        # Closed test constructor owns the complete subscriber set before start.
+        original_start = NativeEngineActor.on_start
+        def start(self):
+            if self is not hosts[1]:
+                original_start(self)
+            # Velocity's entire on_start is its trade subscription.
+        def forward(self, value):
+            if self is hosts[0]:
+                deliveries.append(('pair', str(value.trade_id)))
+                original_trade(self, value)
+                hosts[1].handle_trade_tick(value)
+            else:
+                original_trade(self, value)
+        monkeypatch.setattr(NativeEngineActor, 'on_start', start)
+        monkeypatch.setattr(NativeEngineActor, 'on_trade_tick', forward)
     for host in hosts:
         engine.add_actor(host)
 
@@ -53,16 +72,30 @@ def run_pair(tmp_path, monkeypatch, paired, scenario):
     start = 1785542400000000000
     engine.add_data([tick('warmup', start, 49.9)])
     engine.run(streaming=True)
+    assert len(hosts[0]._bar_types) == 5
+    if checkpoint:
+        assert hosts[0]._engine is hosts[1]._engine
+        before = hosts[0]._engine.__getstate__()
+        restored = pickle.loads(pickle.dumps(hosts[0]._engine))
+        assert restored.__getstate__() == before
+        assert {'extras', 'velocity'} <= set(restored.checkpoint_slot_names())
+        hosts[0]._engine = hosts[1]._engine = restored
     bus = hosts[0].msgbus
+    bars = [s for s in bus.subscriptions()
+            if getattr(s.handler, '__self__', None) is hosts[0]
+            and getattr(s.handler, '__name__', '') == 'handle_bar']
+    assert len(bars) == 5
     assert TOPIC == f'data.trades.{instrument.id.venue}.{instrument.id.symbol}'
     subs = [s for s in bus.subscriptions() if fnmatchcase(TOPIC, s.topic)]
-    assert [(s.handler.__self__._native_slot, s.handler.__name__) for s in subs] == [
-        ('extras', 'handle_trade_tick'), ('velocity', 'handle_trade_tick')]
-    deliveries, writes, observed, entries = [], [], [], []
+    expected_subs = [('extras', 'handle_trade_tick')]
+    if paired != 'closed':
+        expected_subs.append(('velocity', 'handle_trade_tick'))
+    assert [(s.handler.__self__._native_slot, s.handler.__name__) for s in subs] == expected_subs
+    deliveries.clear()
     active = []
     nested = [False]
     original_set = registry.set
-    code = NativeEngineActor.on_trade_tick.__code__
+    code = original_trade.__code__
     old_profile = sys.getprofile()
 
     def profile(frame, event, arg):
@@ -86,7 +119,7 @@ def run_pair(tmp_path, monkeypatch, paired, scenario):
                 bus.publish(TOPIC, tick('inner', start + 2_000_000_000))
 
     registry.set = write
-    if paired:
+    if paired is True:
         for sub in subs:
             bus.unsubscribe(topic=sub.topic, handler=sub.handler)
         def receive(value):
