@@ -12,6 +12,7 @@ import pickle
 from datetime import datetime, timezone
 
 import pytest
+
 from nautilus_trader.model.enums import AggressorSide
 
 from backend_nautilus.indicators.base_accumulator_actor import TIMEFRAMES
@@ -188,6 +189,50 @@ def test_host_full_lifecycle_and_ordered_writes(monkeypatch, tmp_path):
         value = bar(START + 300000, tf)
         actor.on_bar(value)
         host.on_bar(value)
+    assert_writes_equal(right.events, left.events)
+
+
+def test_registry_read_can_reenter_level_rejection_tick(tmp_path):
+    class ReentrantRegistry(RecordingRegistry):
+        def get(self, key):
+            if key == 'footprint_vpoc_1h' and not self.triggered:
+                self.triggered = True
+                self.actor.on_trade_tick(tick(1000, 100.))
+            return super().get(key)
+
+    left, right = ReentrantRegistry(), ReentrantRegistry()
+    actor = LevelRejectionActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='level_rejection')
+    for registry, instance in ((left, actor), (right, host)):
+        registry.actor = instance
+        registry.triggered = False
+        registry.set('footprint_vpoc_1h', 100.)
+        registry.events.clear()
+    actor.on_bar(bar(2000, '1h'))
+    assert len(left.events) == 72
+    host.on_bar(bar(2000, '1h'))
+    assert_writes_equal(right.events, left.events)
+
+
+def test_vwap_getter_reentrant_tick_sees_installed_levels(tmp_path):
+    class ReentrantRegistry(RecordingRegistry):
+        def get(self, key):
+            if key == 'vwap_session' and not self.triggered:
+                self.triggered = True
+                self.actor.on_trade_tick(tick(1000, 100.))
+            return super().get(key)
+
+    left, right = ReentrantRegistry(), ReentrantRegistry()
+    actor = LevelRejectionActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='level_rejection')
+    for registry, instance in ((left, actor), (right, host)):
+        registry.actor = instance
+        registry.triggered = False
+        registry.set('footprint_vpoc_1h', 100.)
+        registry.events.clear()
+    actor.on_bar(bar(2000, '1h'))
+    assert dict(left.events)['level_rejection_watching'] is True
+    host.on_bar(bar(2000, '1h'))
     assert_writes_equal(right.events, left.events)
 
 

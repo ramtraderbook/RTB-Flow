@@ -36,9 +36,10 @@ from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarm
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
+from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'a756ea7fc4c207b68f6b88c56bed8894d841ea594cbbf3daee856b68720593b3'
+NATIVE_ENGINE_SHA256 = 'b43dd3fb6caf2e6d4d87d521a2c8bc9cbc3b25f0a0919c4c584ef385e36a3b4a'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -419,7 +420,8 @@ class NativeEngineActor(OHLCVActor):
 
     def on_bar(self, bar):
         if self._native_slot == "flow_confluence":
-            for key, value in self._engine.flow_confluence_on_bar("", bar.ts_event, bar.ts_init, self._registry):
+            long, short, signal = flow_confluence_score(self._registry.get)
+            for key, value in self._engine.flow_confluence_emit(long, short, signal):
                 self._registry.set(key, value)
             return
         if self._native_slot == "trapped":
@@ -437,8 +439,27 @@ class NativeEngineActor(OHLCVActor):
             tf = _bar_type_to_tf(bar.bar_type)
             if tf not in ("1h", "4h"):
                 return
-            for key, value in self._engine.level_rejection_on_bar(tf, bar.ts_event, self._registry):
-                self._registry.set(key, value)
+            levels = []
+            for level_type, key in (
+                ("VPOC", f"footprint_vpoc_{tf}"),
+                ("VAH", f"footprint_vah_{tf}"),
+                ("VAL", f"footprint_val_{tf}"),
+            ):
+                price = self._registry.get(key)
+                if price and float(price) > 0:
+                    levels.append((float(price), level_type))
+            for side in ("above", "below"):
+                price = self._registry.get(f"naked_vpoc_nearest_{side}_{tf}")
+                if price and float(price) > 0:
+                    levels.append((float(price), "NAKED_VPOC"))
+            if levels:
+                self._engine.level_rejection_set_levels(levels)
+            vwap = self._registry.get("vwap_session")
+            if vwap and float(vwap) > 0:
+                self._engine.level_rejection_set_vwap(float(vwap))
+            if self._engine.level_rejection_has_price():
+                for key, value in self._engine.level_rejection_finish_bar(bar.ts_event):
+                    self._registry.set(key, value)
             return
         if self._native_slot == "flow_ema":
             return

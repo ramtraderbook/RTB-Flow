@@ -160,6 +160,31 @@ def test_rejects_malformed_checkpoint():
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 
 
+def test_registry_read_can_reenter_shared_level_rejection_tick(tmp_path):
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class ReentrantRegistry(RecordingRegistry):
+        def get(self, key):
+            if key == 'cvd_direction_1h' and not self.triggered:
+                self.triggered = True
+                self.actor.on_trade_tick(tick(1000, 100.))
+            return super().get(key)
+
+    left, right = ReentrantRegistry(), ReentrantRegistry()
+    py_level = LevelRejectionActor(left, data_dir=tmp_path)
+    native_level = NativeEngineActor(right, data_dir=tmp_path, slot='level_rejection')
+    actor = FlowConfluenceActor(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_confluence', engine=native_level._engine)
+    for registry, instance in ((left, py_level), (right, native_level)):
+        registry.actor = instance
+        registry.triggered = False
+    actor.on_bar(bar(2000, '5m'))
+    assert len(left.events) == 39
+    host.on_bar(bar(2000, '5m'))
+    assert_writes_equal(right.events, left.events)
+
+
 def test_host_interleaves_registry_reads_and_comparisons(tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     class Trigger(str):

@@ -218,6 +218,10 @@ impl IndicatorEngine {
         Ok(result)
     }
     fn level_rejection_seed(&mut self) { self.level_rejection.seed(); }
+    fn level_rejection_set_levels(&mut self, levels: Vec<(f64, String)>) { self.level_rejection.set_levels(levels); }
+    fn level_rejection_set_vwap(&mut self, price: f64) { self.level_rejection.set_vwap(price); }
+    fn level_rejection_has_price(&self) -> bool { self.level_rejection.has_price() }
+    fn level_rejection_finish_bar(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.finish_bar(py, ts_event_ns) }
     fn level_rejection_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_trade(py, ts_event_ns, price, size, is_buyer_maker) }
     fn level_rejection_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, registry_values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_bar(py, tf, ts_event_ns, registry_values) }
     fn level_rejection_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.level_rejection.indicators(py) }
@@ -230,6 +234,9 @@ impl IndicatorEngine {
     fn velocity_on_bar(&mut self, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { self.velocity.on_bar(tf, ts_event_ns, ts_init_ns) }
     fn velocity_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.velocity.snapshot(py) }
     fn flow_confluence_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.flow_confluence.seed(); Vec::new() }
+    fn flow_confluence_emit(&self, py: Python<'_>, long: i64, short: i64, signal: &str) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        Ok(vec![("flow_confluence_long".into(), long.into_pyobject(py)?.into_any().unbind()), ("flow_confluence_short".into(), short.into_pyobject(py)?.into_any().unbind()), ("flow_confluence_signal".into(), signal.into_pyobject(py)?.into_any().unbind())])
+    }
     fn flow_confluence_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn flow_confluence_on_bar(&self, py: Python<'_>, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128, inputs: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_confluence.on_bar(py, inputs) }
     fn flow_confluence_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_confluence.snapshot(py) }

@@ -55,6 +55,22 @@ impl LevelRejection {
         }
         Ok(Vec::new())
     }
+    pub(crate) fn set_levels(&mut self, mut levels: Vec<(f64, String)>) {
+        levels.retain(|(price, _)| *price > 0.0);
+        levels.extend(self.state.0.iter().filter(|(_, kind)| kind == "VWAP").cloned());
+        self.state.0 = levels;
+    }
+    pub(crate) fn set_vwap(&mut self, price: f64) {
+        self.state.0.retain(|(_, kind)| kind != "VWAP");
+        if price > 0.0 { self.state.0.push((price, "VWAP".into())); }
+    }
+    pub(crate) fn has_price(&self) -> bool { self.state.3.1 > 0.0 }
+    pub(crate) fn finish_bar(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let now = ts as f64 / 1e9;
+        self.update(self.state.3.1, now);
+        self.state.3.0 = now;
+        self.writes(py)
+    }
     pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts: i128, values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         if tf != "1h" && tf != "4h" { return Ok(Vec::new()); }
         let builtins = py.import("builtins")?;
