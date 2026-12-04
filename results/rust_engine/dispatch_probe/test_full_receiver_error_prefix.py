@@ -13,6 +13,7 @@ from fnmatch import fnmatchcase
 import pickle
 import struct
 import sys
+import warnings
 
 from nautilus_trader.backtest.config import BacktestEngineConfig
 from nautilus_trader.backtest.engine import BacktestEngine
@@ -50,7 +51,7 @@ class ObserverFault(RuntimeError):
 
 
 def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, count=False,
-        scratch_class=None, experimental=False):
+        scratch_class=None, experimental=False, triple=False):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)))
     instrument = make_instrument()
     registry = RegistryAdapter()
@@ -104,6 +105,11 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, co
             assert slots[index + 1] == 'velocity'
             extras, velocity = owners[index:index + 2]
             assert extras._engine is velocity._engine and extras._registry is velocity._registry
+            if triple:
+                assert slots.count('level_rejection') == 1
+                assert slots[index:index + 3] == ['extras', 'velocity', 'level_rejection']
+                level = owners[index + 2]
+                assert level._engine is extras._engine and level._registry is extras._registry
         else:
             index = -1
         i = 0
@@ -116,20 +122,31 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, co
                         def apply(slot, writes):
                             nonlocal active
                             active = slot
+                            if phase in counts:
+                                counts[phase]['reverse:delivery:' + slot] += 1
                             if slot == 'extras':
                                 extras._apply_extras(writes)
                             else:
-                                assert slot == 'velocity'
+                                assert slot in ('velocity', 'level_rejection')
                                 for key, item in writes:
                                     registry.set(key, item)
-                        extras._engine.experimental_extras_velocity_dispatch(
-                            value.ts_event, value.ts_init, float(value.price), float(value.size),
-                            value.aggressor_side == AggressorSide.SELLER, value, apply)
+                        args = (value.ts_event, value.ts_init, float(value.price), float(value.size),
+                                value.aggressor_side == AggressorSide.SELLER, value, apply)
+                        if triple:
+                            def extract_level(tick):
+                                if phase in counts:
+                                    counts[phase]['reverse:extraction'] += 1
+                                return (tick.ts_event, float(tick.price), float(tick.size),
+                                        tick.aggressor_side == AggressorSide.SELLER)
+                            extras._engine.experimental_extras_velocity_level_rejection_dispatch(
+                                *args, extract_level)
+                        else:
+                            extras._engine.experimental_extras_velocity_dispatch(*args)
                     else:
                         extras.on_paired_trade_tick(velocity, value)
                 finally:
                     active = previous
-                i += 2
+                i += 3 if triple else 2
                 continue
             handler = handlers[i]
             if swallow:
@@ -332,13 +349,14 @@ def test_scratch_shared_full_receiver(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     cls = module.IndicatorEngine
-    assert hasattr(cls, 'experimental_extras_velocity_dispatch'), 'scratch method table lacks experimental dispatch'
+    method = 'experimental_extras_velocity_level_rejection_dispatch'
+    assert hasattr(cls, method), 'scratch method table lacks three-slot experimental dispatch'
     def public(result):
-        return [(e[0], e[1], *e[3:]) for e in result[0] if e[1] == 'write']
+        return [(e[0], e[1], *e[3:]) for e in result[0] if e[1] in ('write', 'strategy', 'raise')]
     for target in (None, ('extras', 'vpin_bucket_count', 1)):
         baseline = run(tmp_path, monkeypatch, True, target, count=True, scratch_class=cls)
         candidate = run(tmp_path, monkeypatch, True, target, paired=True, count=True,
-                        scratch_class=cls, experimental=True)
+                        scratch_class=cls, experimental=True, triple=True)
         assert public(baseline) and public(candidate) == public(baseline)
         assert candidate[1:5] == baseline[1:5]
         if target:
@@ -352,9 +370,21 @@ def test_scratch_shared_full_receiver(tmp_path, monkeypatch):
             assert a['receiver'] == b['receiver'] == 1
             assert a['native:extras_on_trade'] == 1
             assert a['native:velocity_on_trade'] == (0 if target and phase == 'fault' else 1)
-            assert b['native:experimental_extras_velocity_dispatch'] == 1
-            assert not b['native:extras_on_trade'] and not b['native:velocity_on_trade']
+            def assert_triple(counter):
+                assert counter['native:' + method] == 1
+                assert not any(counter['native:' + name] for name in
+                               ('extras_on_trade', 'velocity_on_trade', 'level_rejection_on_trade'))
+                assert all(counter['callback:' + name] == 0 for name in
+                           ('extras', 'velocity', 'level_rejection'))
+            with pytest.raises(AssertionError):
+                assert_triple(a)  # Unfused receiver is the RED control.
+            assert_triple(b)
+            interrupted = bool(target and phase == 'fault')
+            assert a['native:level_rejection_on_trade'] == (0 if interrupted else 1)
+            assert b['reverse:extraction'] == (0 if interrupted else 1)
             baseline_total = sum(v for k, v in a.items() if k.startswith('native:'))
             candidate_total = sum(v for k, v in b.items() if k.startswith('native:'))
-            assert candidate_total == baseline_total - (0 if target and phase == 'fault' else 1)
-            print('SCRATCH_DISPATCH_COUNTS', target, phase, baseline_total, candidate_total)
+            assert candidate_total == baseline_total - (0 if interrupted else 2)
+            warnings.warn('SCRATCH_DISPATCH_COUNTS ' + repr((target, phase)) + ' ' + json.dumps({
+                'original_native_total': baseline_total, 'triple_native_total': candidate_total,
+                'original': dict(sorted(a.items())), 'triple': dict(sorted(b.items()))}, sort_keys=True))
