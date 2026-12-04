@@ -502,7 +502,7 @@ impl IndicatorEngine {
         let net_cached = self_.net_positions.cached(py);
         let changepoint = self_.changepoint.state();
         let oi_signals = self_.oi_signals.state();
-        let liquidation = self_.liquidation.checkpoint();
+        let liquidation = self_.liquidation.checkpoint(py)?;
         drop(this);
         funding.7 = match funding_cached {
             Some(value) => Some(py.import("pickle")?.call_method1("dumps", (value,))?.cast::<PyBytes>()?.as_bytes().to_vec()),

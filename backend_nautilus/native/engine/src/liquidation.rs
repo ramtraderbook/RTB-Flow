@@ -449,6 +449,51 @@ impl LiquidationSlot {
         }
         Ok(result)
     }
-    pub(crate) fn checkpoint(&self) -> (bool,) { (self.warmed,) }
+    pub(crate) fn checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        use pyo3::types::{PyList, PyTuple};
+        macro_rules! tuple {
+            ($py:expr; $($value:expr),* $(,)?) => {{
+                let items: Vec<Bound<'py, PyAny>> = vec![$($value.into_pyobject($py)?.as_any().clone()),*];
+                PyTuple::new($py, items)?
+            }};
+        }
+        fn summary<'py>(py: Python<'py>, s: &WindowSummary) -> PyResult<Bound<'py, PyTuple>> {
+            Ok(tuple!(py; s.long_volume, s.short_volume, s.long_count, s.short_count,
+                s.long_value_usd, s.short_value_usd, s.total_volume, s.total_count,
+                s.total_value_usd, s.imbalance_pct, s.raw_dominant, s.raw_signal))
+        }
+        fn closed<'py>(py: Python<'py>, s: &ClosedSnapshot) -> PyResult<Bound<'py, PyTuple>> {
+            Ok(tuple!(py; s.open_price, s.close_price, s.high_price, s.low_price,
+                summary(py, &s.summary)?, s.readiness, s.confidence, s.severity,
+                s.above_avg, s.price_direction, s.context, s.raw_context,
+                s.bar_range_pct, s.events_per_min, s.value_pct, s.count_pct))
+        }
+        fn event<'py>(py: Python<'py>, e: &Event) -> PyResult<Bound<'py, PyTuple>> {
+            let snapshot = match &e.summary {
+                Some(s) => closed(py, s)?.into_any(),
+                None => py.None().into_bound(py),
+            };
+            Ok(tuple!(py; e.timestamp, e.timestamp_s, e.price, e.quantity, e.side.as_str(),
+                e.short, e.value_usd, e.cascade_active, e.cascade_direction.as_deref(),
+                e.cascade_count, e.cascade_volume, snapshot))
+        }
+        fn events<'py>(py: Python<'py>, values: &VecDeque<Event>) -> PyResult<Bound<'py, PyList>> {
+            PyList::new(py, values.iter().map(|e| event(py, e)).collect::<PyResult<Vec<_>>>()?)
+        }
+        let periods = PyList::new(py, self.period.iter().map(|p| {
+            Ok(tuple!(py; p.long_vol, p.short_vol, p.long_count, p.short_count,
+                p.long_value_usd, p.short_value_usd, p.events, p.open_price,
+                p.close_price, p.high_price, p.low_price, p.first_ts, p.last_ts))
+        }).collect::<PyResult<Vec<_>>>()?)?;
+        let windows = PyList::new(py, self.windows.iter().map(|v| events(py, v)).collect::<PyResult<Vec<_>>>()?)?;
+        let history = PyList::new(py, self.history.iter().map(|entries| {
+            PyList::new(py, entries.iter().map(|h| (h.total_value_usd, h.total_count)))
+        }).collect::<PyResult<Vec<_>>>()?)?;
+        let last_closed = PyList::new(py, self.last_closed.iter().map(|s| closed(py, s)).collect::<PyResult<Vec<_>>>()?)?;
+        Ok(tuple!(py; self.warmed, self.actor_has_data, self.last_publish_ms,
+            events(py, &self.liqs)?, events(py, &self.recent)?, events(py, &self.cascade_buffer)?,
+            periods, windows, history, last_closed, self.last_event_ts_s, self.has_any_data,
+            self.cascade_buffer_maxlen_warned, self.window_maxlen_warned.to_vec()))
+    }
     pub(crate) fn restore(&mut self, state: (bool,)) { self.warmed = state.0; }
 }
