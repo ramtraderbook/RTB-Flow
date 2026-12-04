@@ -5,7 +5,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use crate::pynum::{py_round, py_fsum_builtin};
 
 const KEYS: [&str; 10] = ["funding_rate_current", "funding_rate_annualized", "next_funding_time", "next_funding_countdown_s", "funding_direction", "funding_trend", "funding_hours_in_zone", "funding_prev_settlement", "funding_avg_recent", "funding_history"];
-type Cached = (Vec<(f64, f64)>, f64, String, f64);
+pub(crate) type Cached = (Vec<(f64, f64)>, f64, String, f64);
 pub(crate) type FundingState = (Vec<(f64, f64)>, f64, f64, String, f64, bool, i128, Option<Vec<u8>>);
 pub(crate) struct Funding { state: FundingState }
 impl Default for Funding {
@@ -15,7 +15,7 @@ impl Funding {
     pub(crate) fn none_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py); for key in KEYS { d.set_item(key, py.None())?; } Ok(d)
     }
-    fn indicators<'py>(py: Python<'py>, cached: &Cached) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn indicators<'py>(py: Python<'py>, cached: &Cached) -> PyResult<Bound<'py, PyDict>> {
         let (hist, rate, next, ts) = cached;
         let d = PyDict::new(py);
         let direction = if *rate > 0.0 { "long_pays" } else if *rate < 0.0 { "short_pays" } else { "neutral" };
@@ -35,7 +35,16 @@ impl Funding {
         for (rate, ts) in hist { let h = PyDict::new(py); h.set_item("rate", py_round(*rate * 100.0, 6)?)?; h.set_item("timestamp", *ts)?; history.append(h)?; }
         d.set_item(KEYS[9], history)?; Ok(d)
     }
-    fn writes(d: Bound<'_, PyDict>) -> Vec<(String, Py<PyAny>)> { d.iter().map(|(k,v)| (k.extract().unwrap(), v.unbind())).collect() }
+    pub(crate) fn writes(d: Bound<'_, PyDict>) -> Vec<(String, Py<PyAny>)> { d.iter().map(|(k,v)| (k.extract().unwrap(), v.unbind())).collect() }
+    pub(crate) fn fallback(&self) -> (f64, String) { (self.state.4, self.state.3.clone()) }
+    pub(crate) fn seed_row(&mut self, rate: f64, next: String, ts: f64) -> Cached {
+        self.state.2 = rate; self.state.3 = next; self.state.4 = ts;
+        let sec = ts / 1000.0;
+        if sec - self.state.1 >= 1800.0 { if self.state.0.len() == 48 { self.state.0.remove(0); } self.state.0.push((rate, ts)); self.state.1 = sec; }
+        (self.state.0.clone(), rate, self.state.3.clone(), ts)
+    }
+    pub(crate) fn set_cached(&mut self, data: Vec<u8>) { self.state.7 = Some(data); }
+    pub(crate) fn set_has_data(&mut self, value: bool) { self.state.5 = value; }
     pub(crate) fn seed(&mut self, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         if events.is_empty() { self.state.5 = false; return Ok(Self::writes(self.none_snapshot(py)?)); }
         let builtins = py.import("builtins")?;

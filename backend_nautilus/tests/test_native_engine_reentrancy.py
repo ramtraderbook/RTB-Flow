@@ -1,5 +1,7 @@
 """Reentrant Python inputs must not encounter a borrowed shared engine."""
 
+import pytest
+
 from backend_nautilus.native.engine_native import IndicatorEngine
 
 
@@ -36,3 +38,16 @@ def test_oi_inject_reentrant_float_matches_plain_input():
     plain = IndicatorEngine()
     assert engine.oi_tracker_inject_live(ReentrantFloat(engine, 1000.0), 300000.0) == plain.oi_tracker_inject_live(1000.0, 300000.0)
     assert engine.oi_tracker_state() == plain.oi_tracker_state()
+
+
+def test_oi_inject_claims_period_before_value_conversion_failure():
+    engine = IndicatorEngine()
+
+    class InvalidFloat:
+        def __float__(self):
+            engine.key_table()
+            raise ValueError("bad OI")
+
+    with pytest.raises(ValueError, match="bad OI"):
+        engine.oi_tracker_inject_live(InvalidFloat(), 300000.0)
+    assert engine.oi_tracker_inject_live(1000.0, 300000.0) == []

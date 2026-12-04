@@ -89,7 +89,7 @@ fn extrema(values: &[f64], fallback: f64) -> (f64, f64) {
 // short history (OI, timestamp, optional price), long history, weekly OI,
 // price history, sampling timestamps, current price, period and actor flags.
 pub(crate) type OiState = (Vec<(f64, f64, Option<f64>)>, Vec<(f64, f64)>, Vec<f64>, Vec<(f64, f64)>, f64, f64, f64, u64, bool, bool);
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OiTracker { state: OiState }
 impl OiTracker {
     pub(crate) fn seed(&mut self, date_from_ms: u64, lookup: std::collections::HashMap<u64, f64>) -> PyResult<()> {
@@ -139,7 +139,13 @@ impl OiTracker {
         self.sample(oi, ts)?;
         self.compute_indicators(py, oi, ts)
     }
-    fn sample(&mut self, oi: f64, t: f64) -> PyResult<()> {
+    pub(crate) fn claim_live(&mut self, ts: f64) -> bool {
+        let period = (ts as u64) / 300_000 * 300_000;
+        if period <= self.state.7 { return false; }
+        self.state.7 = period;
+        true
+    }
+    pub(crate) fn sample(&mut self, oi: f64, t: f64) -> PyResult<()> {
         let price = self.state.6;
         self.state.0.push((crate::pynum::py_round(oi, 4)?, t, if price > 0.0 { Some(price) } else { None }));
         if self.state.0.len() > 60 { self.state.0.remove(0); }
@@ -160,7 +166,7 @@ impl OiTracker {
             self.state.5 = ts;
         }
     }
-    fn compute_indicators(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
+    pub(crate) fn compute_indicators(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
         let short: Vec<(f64, f64)> = self.state.0.iter().map(|x| (x.0, x.1)).collect();
         let long = &self.state.1;
         let t1 = trend(&window(&short, ts - 3_600_000.0, ts))?;

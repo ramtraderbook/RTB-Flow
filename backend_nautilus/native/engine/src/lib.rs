@@ -307,9 +307,46 @@ impl IndicatorEngine {
     fn oi_tracker_on_trade(&mut self, py: Python<'_>, ts_ms: u64, price: f64, oi_or_none: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.on_trade(py, ts_ms, price, oi_or_none) }
     fn oi_tracker_begin_trade(&mut self, ts_ms: u64, price: f64) -> bool { self.oi_tracker.begin_trade(ts_ms, price) }
     fn oi_tracker_finish_trade(&mut self, py: Python<'_>, ts_ms: u64, oi: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.finish_trade(py, ts_ms, oi) }
-    fn oi_tracker_inject_live(&mut self, py: Python<'_>, oi: f64, ts_ms: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.inject_live(py, oi, ts_ms) }
+    fn oi_tracker_inject_live(slf: &Bound<'_, Self>, py: Python<'_>, oi: &Bound<'_, PyAny>, ts_ms: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let ts_ms: f64 = ts_ms.extract()?;
+        if !slf.borrow_mut().oi_tracker.claim_live(ts_ms) { return Ok(Vec::new()); }
+        let oi: f64 = oi.extract()?;
+        let snapshot = {
+            let mut this = slf.borrow_mut();
+            this.oi_tracker.sample(oi, ts_ms)?;
+            this.oi_tracker.clone()
+        };
+        snapshot.compute_indicators(py, oi, ts_ms)
+    }
     fn oi_tracker_state(&self) -> oi_tracker::OiState { self.oi_tracker.state() }
-    fn funding_seed(&mut self, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.seed(py, events) }
+    fn funding_seed(slf: &Bound<'_, Self>, py: Python<'_>, events: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let events = events.cast::<PyList>()?;
+        if events.is_empty() {
+            slf.borrow_mut().funding.set_has_data(false);
+            return Ok(funding::Funding::writes(funding::Funding::default().none_snapshot(py)?));
+        }
+        let builtins = py.import("builtins")?;
+        for ev in events {
+            let get = ev.getattr("get")?;
+            let rate: f64 = builtins.getattr("float")?.call1((get.call1(("funding_rate", 0.0))?,))?.extract()?;
+            let next = builtins.getattr("int")?.call1((get.call1(("next_funding_time", 0))?,))?.str()?.to_str()?.to_owned();
+            let value = get.call1(("timestamp",))?;
+            let ts = if value.is_truthy()? {
+                builtins.getattr("float")?.call1((value,))?.extract()?
+            } else {
+                let (last_ts, last_next) = slf.borrow().funding.fallback();
+                if last_ts != 0.0 { last_ts } else { builtins.getattr("float")?.call1((builtins.getattr("int")?.call1((last_next,))?,))?.extract()? }
+            };
+            let cached = slf.borrow_mut().funding.seed_row(rate, next, ts);
+            let indicators = funding::Funding::indicators(py, &cached)?;
+            let data = py.import("pickle")?.call_method1("dumps", (indicators,))?.cast::<PyBytes>()?.as_bytes().to_vec();
+            slf.borrow_mut().funding.set_cached(data);
+        }
+        let state = { let mut this = slf.borrow_mut(); this.funding.set_has_data(true); this.funding.state() };
+        let bytes = state.7.expect("funding result");
+        let snapshot = py.import("pickle")?.call_method1("loads", (PyBytes::new(py, &bytes),))?.cast_into::<PyDict>()?;
+        Ok(funding::Funding::writes(snapshot))
+    }
     fn funding_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.trade(py, ts_event_ns) }
     fn funding_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.bar(py, tf, ts_event_ns) }
     fn funding_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.funding.snapshot(py) }
