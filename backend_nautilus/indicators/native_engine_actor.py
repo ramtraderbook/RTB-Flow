@@ -46,7 +46,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '0fd083e2e58776959cb34320bb1f4ea837ea15943434184c3910709a5b55b36b'
+NATIVE_ENGINE_SHA256 = 'cc86d151eba78e5e871f92a57a2158b05e4ba6315e22d296e48c85b5fde3e4bd'
 
 
 def _check_net_event(event):
