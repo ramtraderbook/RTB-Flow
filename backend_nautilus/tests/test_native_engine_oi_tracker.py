@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 
 import pytest
 from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.data import Bar
+from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
 from backend_nautilus.native.engine_native import IndicatorEngine
@@ -131,7 +133,11 @@ def test_unsubscribed_empty_bars_do_not_change_state(make_pair, monkeypatch, tf)
     actor, registry, engine = make_pair()
     start(actor, engine, monkeypatch)
     before = engine.oi_tracker_state()
-    actor.on_bar(bar(START + 300000, tf))
+    template = bar(START + 300000, tf)
+    price = Price.from_str('95000')
+    value = Bar(template.bar_type, price, price, price, price, Quantity.from_str('0'),
+                template.ts_event, template.ts_init)
+    actor.on_bar(value)
     assert registry.events == []
     assert_writes_equal([('state', engine.oi_tracker_state())], [('state', before)])
 
