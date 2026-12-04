@@ -1,0 +1,1 @@
+{"note":"judge A returned outcomes without evidence; parent probe (TEMP/jd5probe/probe.py) did not reproduce A-514/A-518: mode1 republish py 33.0 native 33.0; reentrant __reduce__ pickles without borrow error; checkpoint with foreign object rejected at restore (invalid funding state)."}
