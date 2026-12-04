@@ -74,6 +74,17 @@ def close(actor, registry, engine, ts, tf):
     assert_writes_equal(engine.cvd_on_bar(tf, value.ts_event, value.ts_init), registry.events)
 
 
+@pytest.mark.parametrize('field', [0, 1, 3])
+def test_rejects_malformed_cvd_checkpoint(field):
+    engine = IndicatorEngine()
+    state = list(pickle.loads(engine.__getstate__()))
+    cvd = list(state[9])
+    cvd[field] = cvd[field][:-1]
+    state[9] = tuple(cvd)
+    with pytest.raises(ValueError, match='invalid cvd state'):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
 def test_trade_order_and_throttle_boundary():
     actor, registry, engine = pair()
     for i, offset in enumerate((0, 1, 249, 250, 251, 499, 500)):
@@ -137,5 +148,36 @@ def test_checkpoint_resume_calendar_resets(date):
 ])
 def test_edge_trade_and_bar(ts, price, size):
     actor, registry, engine = pair()
-    trade(actor, registry, engine, ts, price, size)
-    close(actor, registry, engine, ts + 300000, '5m')
+    value = tick(ts, price)
+    value.size = size
+    def outcome(call):
+        try:
+            return ('ok', call())
+        except Exception as exc:
+            return ('error', type(exc), str(exc))
+    expected = outcome(lambda: actor.on_trade_tick(value))
+    actual = outcome(lambda: engine.cvd_on_trade(ts, price, size, False))
+    if expected[0] == 'error':
+        assert actual == expected
+    else:
+        assert actual[0] == 'ok', actual
+        assert_writes_equal(actual[1], registry.events)
+        close(actor, registry, engine, ts + 300000, '5m')
+
+
+def test_full_on_start_seed_lifecycle(monkeypatch):
+    actor, registry, engine = pair()
+    calls = []
+    for name in ('_setup_bar_types', '_subscribe_all', '_schedule_resets'):
+        monkeypatch.setattr(actor, name, lambda name=name: calls.append(name))
+    monkeypatch.setattr(actor, '_load_klines_bounded', lambda now: object())
+    rows = [dict(open_time=START - 60000, volume=4.0, taker_buy_volume=3.0, close=100.0)]
+    monkeypatch.setattr(actor, '_resample_klines', lambda *args, **kwargs: rows)
+    actor.on_start()
+    assert calls == ['_setup_bar_types', '_subscribe_all', '_schedule_resets']
+    for tf in TIMEFRAMES:
+        klines = [dict(timestamp=r['open_time'], volume=r['volume'],
+                       taker_buy_base_vol=r['taker_buy_volume'], close=r['close'])
+                  for r in rows if r['open_time'] >= _reset_horizon_start_ms(tf, START)]
+        engine.cvd_seed(tf, klines)
+        close(actor, registry, engine, START + TIMEFRAMES[tf] * 1000, tf)
