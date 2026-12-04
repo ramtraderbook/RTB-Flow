@@ -140,10 +140,21 @@ impl IndicatorEngine {
     fn sweep_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_trade(py, ts_ns, price, qty, maker) }
     fn sweep_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_bar(py, tf, ts_ns, close) }
     fn sweep_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.sweep.snapshot(py) }
-    fn cvd_seed(&mut self, _tf: &str, _klines: &Bound<'_, PyAny>) {}
-    fn cvd_on_trade(&mut self, _ts_ms: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn cvd_on_bar(&mut self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn cvd_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
+    fn cvd_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>) -> PyResult<()> {
+        let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
+        self.cvd.seed(i, klines)
+    }
+    fn cvd_on_trade(&mut self, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { self.cvd.on_trade(ts_ms, price, size, is_buyer_maker); Vec::new() }
+    #[pyo3(signature = (tf, ts_event_ns, ts_init_ns, regular=None, hidden=None))]
+    fn cvd_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64, regular: Option<Vec<Option<String>>>, hidden: Option<Vec<Option<String>>>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
+        self.cvd.on_bar(py, i, ts_event_ns, ts_init_ns, regular, hidden)
+    }
+    fn cvd_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.cvd.indicators(py, i)?)?; }
+        Ok(result)
+    }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
