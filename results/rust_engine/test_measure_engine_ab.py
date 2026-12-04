@@ -1,0 +1,103 @@
+"""Behavioral checks for the isolated timing harness."""
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+spec = importlib.util.spec_from_file_location('measure_engine_ab', Path(__file__).with_name('measure_engine_ab.py'))
+harness = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(harness)
+
+
+def invoke(*args):
+    return subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('measure_engine_ab.py')), *args],
+                          capture_output=True, text=True)
+
+
+def test_dry_run_plan_is_deterministic_and_side_effect_free():
+    root = Path(__file__).resolve().parents[2]
+    target = root / 'results/rust_engine/engine_ab_runs/dry-run-plan'
+    assert not target.exists()
+    before = set(target.parent.iterdir()) if target.parent.exists() else None
+    a = invoke('--dry-run')
+    b = invoke('--dry-run')
+    assert a.returncode == b.returncode == 0
+    assert a.stderr == b.stderr == ''
+    assert a.stdout == b.stdout
+    plan = json.loads(a.stdout)
+    assert Path(plan['run_dir']) == target
+    assert len(plan['runs']) == 8
+    for workload in ('replay', 'cache'):
+        runs = [r for r in plan['runs'] if r['workload'] == workload]
+        assert [r['lane'] for r in runs] == ['OFF', 'ON', 'ON', 'OFF']
+        for r in runs:
+            assert r['env_unset'] == (['RTB_NATIVE_ENGINE'] if r['lane'] == 'OFF' else [])
+            env = r['env_set']
+            assert (len(env['RTB_NATIVE_ENGINE'].split(',')) == 27) if r['lane'] == 'ON' else env == {}
+            command = r['command']
+            assert Path(command[0]).is_absolute() and Path(command[1]).is_absolute()
+            assert command[command.index('--from') + 1] == command[command.index('--to') + 1] == '2026-08-01'
+            assert Path(command[command.index('--data-dir') + 1]) == root / 'results/rust_engine/pilot_input'
+            key = '--output' if workload == 'replay' else '--cache-dir'
+            assert Path(command[command.index(key) + 1]).parent == target
+    assert len({r['command'][-1] for r in plan['runs']}) == 8
+    assert not target.exists()
+    assert (set(target.parent.iterdir()) if target.parent.exists() else None) == before
+
+
+def test_dry_run_rejects_traversal_and_existing_target(tmp_path):
+    # Copy only the CLI to an isolated repository-shaped tree.
+    script = tmp_path / 'results/rust_engine/measure_engine_ab.py'
+    script.parent.mkdir(parents=True)
+    script.write_bytes(Path(__file__).with_name('measure_engine_ab.py').read_bytes())
+    existing = script.parent / 'engine_ab_runs/existing'
+    existing.mkdir(parents=True)
+    for run_id in ('../escape', 'existing'):
+        result = subprocess.run([sys.executable, '-B', str(script), '--dry-run', '--run-id', run_id], capture_output=True, text=True)
+        assert result.returncode == 2
+        assert result.stdout == ''
+        assert result.stderr
+    assert list(existing.iterdir()) == []
+    assert not (script.parent / 'escape').exists()
+
+
+def test_actual_execution_stays_fail_closed():
+    result = invoke()
+    assert result.returncode == 2
+    assert result.stdout == ''
+    assert 'Harness incomplete' in result.stderr
+
+
+def write_replay(path, metrics, trades, equity):
+    path.mkdir()
+    for name, value in [('metrics', metrics), ('trades', trades), ('equity', equity)]:
+        (path / (name + '.json')).write_text(json.dumps(value), encoding='utf-8')
+
+
+def test_replay_comparison_checks_trades_and_equity_even_when_metrics_match(tmp_path):
+    off, on = tmp_path / 'off', tmp_path / 'on'
+    write_replay(off, {'pnl': 1, 'indicator_engine': 'off'}, [{'price': 1}], [{'equity': 501}])
+    write_replay(on, {'pnl': 1, 'indicator_engine': 'on'}, [{'price': 1}], [{'equity': 501}])
+    harness.compare_replay(off, on)
+    (on / 'trades.json').write_text('[{"price": 2}]', encoding='utf-8')
+    with pytest.raises(ValueError, match='trades'):
+        harness.compare_replay(off, on)
+    (on / 'trades.json').write_text('[{"price": 1}]', encoding='utf-8')
+    (on / 'equity.json').write_text('[{"equity": 502}]', encoding='utf-8')
+    with pytest.raises(ValueError, match='equity'):
+        harness.compare_replay(off, on)
+
+
+def test_replay_comparison_rejects_metric_difference_and_missing_companion(tmp_path):
+    off, on = tmp_path / 'off', tmp_path / 'on'
+    write_replay(off, {'pnl': 1}, [], [])
+    write_replay(on, {'pnl': 2}, [], [])
+    with pytest.raises(ValueError, match='metrics'):
+        harness.compare_replay(off, on)
+    (on / 'metrics.json').write_text('{"pnl": 1}', encoding='utf-8')
+    (on / 'trades.json').unlink()
+    with pytest.raises(ValueError, match='trades'):
+        harness.compare_replay(off, on)
