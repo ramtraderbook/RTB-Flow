@@ -3,7 +3,7 @@ import os
 import pytest
 
 from results.rust_engine import win_scratch
-from results.rust_engine.win_scratch import create_child_directory
+from results.rust_engine.win_scratch import create_child_directory, open_scratch_root
 
 
 @pytest.fixture
@@ -52,6 +52,91 @@ def test_unsupported_os(monkeypatch):
     monkeypatch.setattr(win_scratch.os, "name", "unsupported")
     with pytest.raises(OSError, match="Windows directory handles"):
         with create_child_directory(1, "child"):
+            pytest.fail("unsupported OS accepted")
+
+
+def test_open_existing_root_and_hold_chain(tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows handle API")
+    root = tmp_path / "ordinary"
+    root.mkdir()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel.GetHandleInformation.restype = ctypes.c_int
+    with open_scratch_root(str(root)) as handle:
+        assert kernel.GetHandleInformation(handle, ctypes.byref(ctypes.c_uint32()))
+        with create_child_directory(handle, "child"):
+            assert (root / "child").is_dir()
+    assert not kernel.GetHandleInformation(handle, ctypes.byref(ctypes.c_uint32()))
+
+
+def test_open_missing_and_file(tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows handle API")
+    file = tmp_path / "file"
+    file.write_text("fixture")
+    for path in (tmp_path / "missing", file):
+        with pytest.raises(OSError):
+            with open_scratch_root(str(path)):
+                pytest.fail("non-directory accepted")
+
+
+def test_chain_handles_closed_on_missing_and_rejected_attributes(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows handle API")
+    root = tmp_path / "ordinary"
+    root.mkdir()
+    load = ctypes.WinDLL
+    closed = []
+    reject = [False]
+
+    class KernelProxy:
+        def __init__(self):
+            self.dll = load("kernel32", use_last_error=True)
+            def close(handle):
+                closed.append(handle)
+                return self.dll.CloseHandle(handle)
+            def attributes(handle, info_class, buffer, size):
+                ok = self.dll.GetFileInformationByHandleEx(handle, info_class, buffer, size)
+                if ok and reject[0]:
+                    ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[0] |= 0x400
+                return ok
+            self.CloseHandle = close
+            self.GetFileInformationByHandleEx = attributes
+
+        def __getattr__(self, name):
+            return getattr(self.dll, name)
+
+    monkeypatch.setattr(win_scratch.ctypes, "WinDLL", lambda name, **kwargs:
+                        KernelProxy() if name == "kernel32" else load(name, **kwargs))
+    with pytest.raises(OSError):
+        with open_scratch_root(str(root / "missing")):
+            pytest.fail("missing path accepted")
+    assert len(closed) >= 2
+    kernel = load("kernel32", use_last_error=True)
+    kernel.GetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel.GetHandleInformation.restype = ctypes.c_int
+    assert all(not kernel.GetHandleInformation(h, ctypes.byref(ctypes.c_uint32())) for h in closed)
+    closed.clear()
+    reject[0] = True
+    with pytest.raises(OSError, match="nonordinary"):
+        with open_scratch_root(str(root)):
+            pytest.fail("reparse attribute accepted")
+    assert len(closed) == 1
+    assert not kernel.GetHandleInformation(closed[0], ctypes.byref(ctypes.c_uint32()))
+
+
+@pytest.mark.parametrize("path", ["relative", "C:relative", "\\\\server\\share", "\\\\?\\C:\\foo", "C:\\foo\\..\\bar", "C:/foo", "C:\\foo\\"])
+def test_reject_unsupported_paths(path):
+    with pytest.raises(ValueError):
+        with open_scratch_root(path):
+            pytest.fail("unsupported path accepted")
+
+
+def test_root_unsupported_os(monkeypatch):
+    monkeypatch.setattr(win_scratch.os, "name", "unsupported")
+    with pytest.raises(OSError, match="Windows"):
+        with open_scratch_root("C:\\ordinary"):
             pytest.fail("unsupported OS accepted")
 
 

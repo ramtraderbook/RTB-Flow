@@ -5,7 +5,7 @@ This primitive does not establish ownership or validate the parent handle's ance
 
 import ctypes
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 
 class _UnicodeString(ctypes.Structure):
@@ -36,6 +36,102 @@ def _validate_name(name):
         raise ValueError("invalid child component") from exc
     if len(encoded) > 65534:
         raise ValueError("child component too long")
+
+
+@contextmanager
+def open_scratch_root(path):
+    """Hold an existing local directory chain; caller approves the root's use.
+
+    This checks filesystem objects, not ACLs or exclusive ownership of contents.
+    Only fixed, directly mapped Windows drive volumes are supported.
+    """
+    if not isinstance(path, str) or len(path) < 3 or not path[0].isascii() or not path[0].isalpha() or path[1:3] != ':\\':
+        raise ValueError("expected an absolute local drive path")
+    components = path[3:].split('\\')
+    if not components or not all(components):
+        raise ValueError("expected a directory below the volume root")
+    for component in components:
+        _validate_name(component)
+    if os.name != "nt":
+        raise OSError("Windows directory handles are required")
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+    kernel.GetDriveTypeW.restype = ctypes.c_uint32
+    kernel.QueryDosDeviceW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel.QueryDosDeviceW.restype = ctypes.c_uint32
+    kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                  ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_int
+    kernel.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                                 ctypes.c_uint32, ctypes.c_uint32]
+    kernel.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+    kernel.GetFileInformationByHandleEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                    ctypes.c_void_p, ctypes.c_uint32]
+    kernel.GetFileInformationByHandleEx.restype = ctypes.c_int
+    device = ctypes.create_unicode_buffer(32768)
+    drive = path[:2]
+    if kernel.GetDriveTypeW(drive + '\\') != 3:
+        raise OSError("scratch root must be on a fixed local volume")
+    if not kernel.QueryDosDeviceW(drive, device, len(device)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    target = device.value
+    prefix = r'\Device\HarddiskVolume'
+    if not target.startswith(prefix) or not target[len(prefix):].isascii() or not target[len(prefix):].isdigit():
+        raise OSError("unsupported drive mapping")
+
+    class AttributeTag(ctypes.Structure):
+        _fields_ = [("attributes", ctypes.c_uint32), ("tag", ctypes.c_uint32)]
+
+    def close(handle):
+        if not kernel.CloseHandle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def validate(handle):
+        info = AttributeTag()
+        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not info.attributes & 0x10 or info.attributes & 0x400:
+            raise OSError("scratch path contains a nonordinary directory")
+
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtCreateFile.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32,
+        ctypes.POINTER(_ObjectAttributes), ctypes.POINTER(_IoStatusBlock), ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32]
+    ntdll.NtCreateFile.restype = ctypes.c_int32
+    ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
+    ntdll.RtlNtStatusToDosError.restype = ctypes.c_uint32
+    with ExitStack() as stack:
+        handle = kernel.CreateFileW(drive + '\\', 0x00100081, 3, None, 3, 0x02200000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        stack.callback(close, handle)
+        validate(handle)
+        final_path = ctypes.create_unicode_buffer(32768)
+        count = kernel.GetFinalPathNameByHandleW(handle, final_path, len(final_path), 2)
+        if not count:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if count >= len(final_path) or final_path.value.rstrip('\\').casefold() != target.casefold():
+            raise OSError("volume anchor does not match local drive mapping")
+        for component in components:
+            buf = ctypes.create_unicode_buffer(component)
+            length = len(component.encode('utf-16-le'))
+            string = _UnicodeString(length, length, ctypes.cast(buf, ctypes.c_void_p))
+            attrs = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), handle,
+                                      ctypes.pointer(string), 0x40, None, None)
+            iosb = _IoStatusBlock()
+            child = ctypes.c_void_p()
+            status = ntdll.NtCreateFile(ctypes.byref(child), 0x00100081, ctypes.byref(attrs),
+                                        ctypes.byref(iosb), None, 0, 3, 1, 0x200021, None, 0)
+            if status < 0:
+                raise ctypes.WinError(ntdll.RtlNtStatusToDosError(status))
+            handle = child.value
+            stack.callback(close, handle)
+            validate(handle)
+        yield handle
 
 
 @contextmanager
