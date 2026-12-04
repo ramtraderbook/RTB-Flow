@@ -48,6 +48,7 @@ impl FlowEma {
             }
         };
         self.values[i] = Some(next.clone().unbind());
+        let formatted: String = py.import("builtins")?.getattr("format")?.call1((tf,))?.extract()?;
         Ok(vec![(format!("flow_ema_{formatted}"), next.unbind())])
     }
 }

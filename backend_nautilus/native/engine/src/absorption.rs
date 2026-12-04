@@ -140,7 +140,7 @@ impl Absorption {
     }
     pub(crate) fn state(&self) -> AbsorptionState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: AbsorptionState) -> PyResult<()> {
-        if state.0.len() != 5 || state.1.len() != 5 || state.3.len() != 5 || state.1.iter().zip([96, 64, 24, 42, 30]).any(|(h, n)| h.len() > n) {
+        if state.0.len() != 5 || state.1.len() != 5 || state.3.len() != 5 || state.1.iter().zip([96, 64, 24, 42, 30]).any(|(h, n)| h.len() > n) || state.4.iter().any(|name| super::TF.iter().any(|(tf, _)| name == tf)) {
             return Err(PyValueError::new_err("invalid absorption state"));
         }
         self.state = state;

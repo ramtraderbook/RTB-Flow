@@ -256,6 +256,25 @@ def test_unknown_seed_empty_is_idempotent_after_checkpoint():
     engine.absorption_seed('7m', [{}], 300000)
 
 
+def test_checkpoint_rejects_canonical_unknown_timeframe_and_valid_restore_seeds():
+    engine = IndicatorEngine()
+    state = list(pickle.loads(engine.__getstate__()))
+    index = engine.checkpoint_slot_names().index('absorption')
+    absorption = list(state[index])
+    absorption[4] = ['5m']
+    state[index] = tuple(absorption)
+    with pytest.raises(ValueError, match='invalid absorption state'):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+    actor, registry, engine = pair()
+    engine = pickle.loads(pickle.dumps(engine))
+    rows = [{}] * 5
+    actor.seed_history('5m', rows, 300000)
+    engine.absorption_seed('5m', rows, 300000)
+    trade(actor, registry, engine, 1000, 100., 1.)
+    assert len(registry.events) == 2
+
+
 def test_legacy_absorption_checkpoint_shape_restores():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))
