@@ -1,4 +1,5 @@
 import importlib
+from types import SimpleNamespace
 
 import pytest
 from nautilus_trader.model.data import Bar, BarType, TradeTick
@@ -99,3 +100,60 @@ def test_all_slots_uint64_parity(tmp_path, slot, event, init, kind):
     actual = _outcome(lambda: getattr(native, method)(item))
     assert actual == expected
     assert native_registry._store == py_registry._store
+
+
+def test_imbalance_large_millisecond_timestamp_does_not_wrap():
+    from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
+    from backend_nautilus.native.engine_native import IndicatorEngine
+
+    registry = RegistryAdapter()
+    actor = ImbalanceActor(registry)
+    ts_ms = 2**63
+    native = IndicatorEngine()
+    actual = {}
+    for i in range(5):
+        price = 95000.0 + 10 * i
+        tick = SimpleNamespace(ts_event=(ts_ms + i * 1000) * 1_000_000, price=price,
+                               size=0.004, aggressor_side=AggressorSide.BUYER, trade_id=str(i))
+        actor.on_trade_tick(tick)
+        actual.update(native.imbalance_on_trade(ts_ms + i * 1000, price, 0.004, False))
+    assert registry._store
+    assert actual == registry._store
+
+
+@pytest.mark.parametrize("slot", sorted(SLOTS))
+def test_all_slots_uint64_sequence(tmp_path, slot):
+    module, name = SLOTS[slot]
+    cls = getattr(importlib.import_module("backend_nautilus.indicators." + module), name)
+    instrument = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
+    if slot == "flow_ema":
+        py_actor = cls(py_registry, instrument)
+    elif slot in ("velocity", "flow_confluence"):
+        py_actor = cls(py_registry)
+    else:
+        py_actor = cls(py_registry, data_dir=tmp_path)
+    native = NativeEngineActor(native_registry, data_dir=tmp_path, slot=slot)
+    py_actor.publish_data = lambda *_: None
+    native.publish_data = lambda *_: None
+    period = 300_000_000_000
+    boundary = ((2**63 // period) + 1) * period
+    events = [boundary - 2_000_000_000, boundary - 1_000_000_000,
+              boundary, boundary + 1_000_000_000, boundary + period]
+    bar_type = BarType.from_str("BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL")
+    for i, event in enumerate(events):
+        tick = TradeTick(instrument, Price.from_str("95000.00"), Quantity.from_str("0.004"),
+                         AggressorSide.BUYER, TradeId(str(i + 1)), event, event + 6)
+        for method, item in [("on_trade_tick", tick)]:
+            expected = _outcome(lambda: getattr(py_actor, method)(item))
+            actual = _outcome(lambda: getattr(native, method)(item))
+            assert actual == expected
+            assert native_registry._store == py_registry._store
+        if i in (2, 4):
+            bar = Bar(bar_type, Price.from_str("95000.00"), Price.from_str("95001.00"),
+                      Price.from_str("94999.00"), Price.from_str("95000.00"),
+                      Quantity.from_str("0.004"), event, event + 6)
+            expected = _outcome(lambda: py_actor.on_bar(bar))
+            actual = _outcome(lambda: native.on_bar(bar))
+            assert actual == expected
+            assert native_registry._store == py_registry._store

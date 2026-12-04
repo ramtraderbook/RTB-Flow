@@ -9,9 +9,9 @@ type Level = (f64, f64, f64);
 type Zone = (f64, f64, f64, f64);
 // Full analysis result in the same order as the Python calculator.
 type Analysis = (Vec<Zone>, Vec<Zone>, usize, usize, bool, bool, usize, usize, Option<(f64, f64)>, Option<(f64, f64)>, String, (usize, usize));
-pub(crate) type ImbalanceState = (Vec<Vec<Level>>, Vec<Vec<Analysis>>, i64);
+pub(crate) type ImbalanceState = (Vec<Vec<Level>>, Vec<Vec<Analysis>>, i128);
 
-pub(crate) struct Imbalance { footprint: [Vec<Level>; 5], history: [Vec<Analysis>; 5], last_publish_ts_ms: i64 }
+pub(crate) struct Imbalance { footprint: [Vec<Level>; 5], history: [Vec<Analysis>; 5], last_publish_ts_ms: i128 }
 impl Default for Imbalance {
     fn default() -> Self { Self { footprint: Default::default(), history: Default::default(), last_publish_ts_ms: -1000 } }
 }
@@ -100,7 +100,7 @@ impl Imbalance {
         if !rows.is_empty() { for &i in &selected { if periods[i].is_some() { calc.close(i)?; } } }
         self.footprint = calc.footprint; self.history = calc.history; Ok(Vec::new())
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i128, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         self.add_trade(price, size, maker)?;
         if ts - self.last_publish_ts_ms < 1000 { return Ok(Vec::new()); }
         self.last_publish_ts_ms = ts;

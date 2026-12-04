@@ -190,7 +190,7 @@ impl IndicatorEngine {
         Ok(result)
     }
     fn imbalance_seed(&mut self, trades: &Bound<'_, PyAny>, replay_start_ms: i64, timeframes: Vec<String>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.seed(trades, replay_start_ms, timeframes) }
-    fn imbalance_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_trade(py, ts_ms as i64, price, size, is_buyer_maker) }
+    fn imbalance_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_trade(py, ts_ms, price, size, is_buyer_maker) }
     fn imbalance_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn imbalance_current_indicators<'py>(&self, py: Python<'py>, tf: &str) -> PyResult<Bound<'py, PyDict>> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(tf.to_owned()))?;
