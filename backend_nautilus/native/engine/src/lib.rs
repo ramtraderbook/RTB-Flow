@@ -159,6 +159,10 @@ impl IndicatorEngine {
         if c > 0.0 { w.push((i*6+3, c)); } if v >= 0.0 { w.push((i*6+4, v)); } Ok(w)
     }
     fn seed_price_levels(&mut self, high: [f64;6], low: [f64;6], prev_high: [f64;6], prev_low: [f64;6], start: [i64;6], complete: [bool;6]) { self.price_levels.seed(high, low, prev_high, prev_low, start, complete) }
+    fn price_levels_start_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64) -> PyResult<Option<Vec<(usize, Py<PyAny>)>>> {
+        if self.price_levels.begin_tick(ts_ns, price) { Ok(None) }
+        else { Ok(Some(self.price_levels.tick(py, ts_ns, price, None)?)) }
+    }
     fn price_levels_begin_trade(&mut self, ts_ns: i128, price: f64) -> bool { self.price_levels.begin_tick(ts_ns, price) }
     fn price_levels_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, bounds: Option<([i64;6],[i64;6])>) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.price_levels.tick(py, ts_ns, price, bounds) }
     fn price_levels_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i128, close: f64, high: f64, low: f64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.price_levels.bar(py, tf, ts_ns, close, high, low) }

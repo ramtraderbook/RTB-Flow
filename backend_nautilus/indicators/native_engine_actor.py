@@ -53,7 +53,7 @@ from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '38b38c7f34de0e93008e6422f0b16b410d2bafee821434761e3a66f5d88897df'
+NATIVE_ENGINE_SHA256 = 'c644b8d8aa509b4447b2b1777dc1431c52c3961be1f5c15c2ffafa6db5ce23b2'
 
 
 def _liquidation_event(data):
@@ -174,7 +174,13 @@ def _price_levels_seed(engine, rows):
 
 
 def _price_levels_trade(engine, ts_ns, price):
-    needs_bounds = engine.price_levels_begin_trade(ts_ns, price)
+    if type(ts_ns) is int and type(price) is float and 1_000_000 <= ts_ns <= (1 << 64) - 1:
+        writes = engine.price_levels_start_trade(ts_ns, price)
+        if writes is not None:
+            return writes
+        needs_bounds = True
+    else:
+        needs_bounds = engine.price_levels_begin_trade(ts_ns, price)
     ts = ts_ns // 1_000_000
     if ts == 0:
         from backend_nautilus.indicators.errors import MissingSimTimeError

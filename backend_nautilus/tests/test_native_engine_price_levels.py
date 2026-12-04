@@ -11,6 +11,45 @@ def ms(text):
     return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
+def test_trade_dispatch_phases_and_zero_partial_mutation():
+    import pytest
+    from backend_nautilus.indicators.errors import MissingSimTimeError
+
+    class CountingEngine:
+        def __init__(self):
+            self.engine = IndicatorEngine()
+            self.calls = []
+
+        def __getattr__(self, name):
+            method = getattr(self.engine, name)
+            def call(*args):
+                self.calls.append(name)
+                return method(*args)
+            return call
+
+    native = CountingEngine()
+    oracle = PriceLevelTracker()
+    keys = native.engine.key_table()
+    start = ms("2026-04-01")
+    for stamp, price, count in [(start, 100.0, 2), (start + 250, 101.0, 1),
+                                (start + 86_400_000, 99.0, 2)]:
+        native.calls.clear()
+        expected = list(oracle.update(price, float(stamp)).items())
+        expected += list(oracle.get_breakout_indicators(float(stamp)).items())
+        actual = _price_levels_trade(native, stamp * 1_000_000, price)
+        assert [(keys[k], v) for k, v in actual] == expected
+        assert len(native.calls) == count
+    before = pickle.loads(native.engine.__getstate__())[2]
+    with pytest.raises(MissingSimTimeError) as error:
+        _price_levels_trade(native, 0, 123.0)
+    with pytest.raises(MissingSimTimeError) as expected_error:
+        oracle.update(123.0, 0.0)
+    assert str(error.value) == str(expected_error.value)
+    after = pickle.loads(native.engine.__getstate__())[2]
+    assert after[:-1] == before[:-1]
+    assert after[-1] == 123.0
+
+
 def test_nan_price_taps_match_reference():
     stamp = 1785542400000
     daily = [{"timestamp": stamp - 86400000, "high": 100.0, "low": 90.0}]
