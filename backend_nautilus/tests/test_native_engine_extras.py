@@ -169,8 +169,25 @@ def test_edge_trade(ts, price, size):
 def test_positive_infinite_size_rejected():
     engine = IndicatorEngine()
     engine.extras_seed()
+    for price in (90., 110., 120.):
+        engine.extras_on_trade(START * 1_000_000, START * 1_000_000, price, 1., False)
+    before = engine.__getstate__()
     with pytest.raises(ValueError, match='positive infinite trade size'):
-        engine.extras_on_trade(START * 1_000_000, START * 1_000_000, 95000., float('inf'), False)
+        engine.extras_on_trade((START + 86400000) * 1_000_000, START * 1_000_000, 100., float('inf'), False)
+    assert engine.__getstate__() == before
+
+
+def test_nan_price_keeps_first_nearest_zone_after_rejection():
+    actor, registry, engine = pair()
+    for i, (price, size) in enumerate(((10., 1.), (20., 1.), (30., 1.), (100., 10.), (50., 5.))):
+        trade(actor, registry, engine, START + i, price, size)
+    value = tick(START + 6, float('nan'))
+    with pytest.raises(ValueError, match='cannot convert float NaN to integer'):
+        actor.on_trade_tick(value)
+    with pytest.raises(ValueError, match='cannot convert float NaN to integer'):
+        engine.extras_on_trade(value.ts_event, value.ts_init, float('nan'), 1., False)
+    close(actor, registry, engine, START + 300000, '5m')
+    assert registry.get('poi_nearest_buy_5m') == 100.
 
 
 def test_host_lifecycle_and_publication(monkeypatch, tmp_path):

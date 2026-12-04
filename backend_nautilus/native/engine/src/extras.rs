@@ -25,6 +25,7 @@ impl Extras {
     }
     pub(crate) fn seed(&mut self) { *self = Self::default(); }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, event: i64, init: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        if size == f64::INFINITY { return Err(PyValueError::new_err("positive infinite trade size cannot fill VPIN buckets")); }
         let before = self.state.4;
         if size <= 0.0 { return Ok(Vec::new()); }
         let day = event.div_euclid(1_000_000).div_euclid(86_400_000);
@@ -38,7 +39,6 @@ impl Extras {
             let index = fp.iter().position(|v| v.0 == level).unwrap_or_else(|| { fp.push((level, 0.0, 0.0)); fp.len() - 1 });
             if maker { fp[index].2 += size; } else { fp[index].1 += size; }
         }
-        if size == f64::INFINITY { return Err(PyValueError::new_err("positive infinite trade size cannot fill VPIN buckets")); }
         let mut remaining = size;
         while remaining > 0.0 {
             let capacity = 50.0 - (self.state.0.0 + self.state.0.1);
@@ -87,7 +87,18 @@ impl Extras {
             buy.sort_by(|a: &Zone,b: &Zone| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)));
             sell.sort_by(|a: &Zone,b: &Zone| b.2.total_cmp(&a.2).then(a.0.total_cmp(&b.0)));
             buy.truncate(20); sell.truncate(20);
-            let nearest = |zones: &[Zone]| -> Option<f64> { let last = self.state.10.2?; zones.iter().min_by(|a,b| (a.0-last).abs().total_cmp(&(b.0-last).abs()).then(a.0.total_cmp(&b.0))).map(|z| z.0) };
+            let nearest = |zones: &[Zone]| -> Option<f64> {
+                let last = self.state.10.2?;
+                let mut best = zones.first()?.0;
+                for zone in &zones[1..] {
+                    let distance = (zone.0 - last).abs();
+                    let best_distance = (best - last).abs();
+                    if distance < best_distance || (distance == best_distance && zone.0 < best) {
+                        best = zone.0;
+                    }
+                }
+                Some(best)
+            };
             let nb = nearest(&buy); let ns = nearest(&sell);
             let high = active.iter().max_by(|a,b| a.0.total_cmp(&b.0)).unwrap(); let low = active.iter().min_by(|a,b| a.0.total_cmp(&b.0)).unwrap();
             let hi = high.1 > 0.0 && high.2 > 0.0; let lo = low.1 > 0.0 && low.2 > 0.0;

@@ -180,6 +180,29 @@ def test_host_warmup_and_synthetic_close(monkeypatch, tmp_path):
                         [(tf, actor._calc.get_all_indicators(tf)) for tf in TIMEFRAMES])
 
 
+def test_host_public_reseed_result_and_subsequent_bars(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = ImbalanceActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='imbalance')
+    actor.publish_data = lambda *_: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_: None)
+    rows = [dict(timestamp=0, price=100., quantity=1., is_buyer_maker=False)]
+    for data in (rows, []):
+        expected = actor.seed_from_aggtrades(iter(data), replay_start_ms=300000, timeframes=('5m',))
+        actual = host.seed_from_aggtrades(iter(data), replay_start_ms=300000, timeframes=('5m',))
+        assert (actual.status, actual.processed_trades, actual.closed_periods) == (
+            expected.status, expected.processed_trades, expected.closed_periods)
+        assert host._imbalance_warmup_result is actual
+        assert_writes_equal(list(host._engine.imbalance_state().items()),
+                            [(tf, expected.calculator.get_all_indicators(tf)) for tf in TIMEFRAMES])
+        left.events.clear(); right.events.clear()
+        actor.on_bar(bar(START + 300000, '5m'))
+        host.on_bar(bar(START + 300000, '5m'))
+        assert_writes_equal(right.events, left.events)
+
+
 def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

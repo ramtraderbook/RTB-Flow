@@ -1,5 +1,6 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from datetime import datetime, timezone
+from typing import Iterable, Sequence
 
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.enums import AggressorSide
@@ -26,13 +27,14 @@ from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepS
 from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
-from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _bar_type_to_tf as _imbalance_tf
+from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _ALL_TFS, _bar_type_to_tf as _imbalance_tf
+from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "0f87c1df8469a0c309de5925d9cfd237f3ed339d667889b0685011f21d8c7c1b"
+NATIVE_ENGINE_SHA256 = "75d9847271dd81c8c10c6ac4106cc68a982c02139be4592158ab3a213788e566"
 
 
 def _calendar_day_ms(ts_ns):
@@ -54,8 +56,10 @@ class NativeEngineActor(OHLCVActor):
         self._engine = engine if engine is not None else load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         self._keys = self._engine.key_table()
         self._replay_start_ms = replay_start_ms
-        if slot == "imbalance" and imbalance_warmup_trades is not None:
-            self._engine.imbalance_seed(imbalance_warmup_trades, replay_start_ms, list(IMBALANCE_TIMEFRAMES))
+        if slot == "imbalance":
+            self._imbalance_warmup_result = None
+            if imbalance_warmup_trades is not None:
+                self.seed_from_aggtrades(imbalance_warmup_trades, replay_start_ms=replay_start_ms)
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
         self._vp_bars_1h = None
@@ -66,6 +70,17 @@ class NativeEngineActor(OHLCVActor):
         if slot == "bar_stats":
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
             self._warned_missing_oi = False
+
+    def seed_from_aggtrades(
+        self, trades: Iterable[dict], *, replay_start_ms: int,
+        timeframes: Sequence[str] = _ALL_TFS,
+    ) -> ImbalanceWarmupResult:
+        """Reseed the native calculator and return the reference warmup result."""
+        rows = list(trades)
+        result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
+        self._engine.imbalance_seed(rows, replay_start_ms, list(timeframes))
+        self._imbalance_warmup_result = result
+        return result
 
     def on_start(self):
         if self._native_slot == "velocity":
