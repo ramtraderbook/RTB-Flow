@@ -4,6 +4,7 @@ import pickle
 
 from backend_nautilus.indicators.general.price_levels import PriceLevelTracker
 from backend_nautilus.native.engine_native import IndicatorEngine
+from backend_nautilus.indicators.native_engine_actor import _price_levels_seed, _price_levels_trade
 
 
 def ms(text):
@@ -18,8 +19,8 @@ def test_nan_price_taps_match_reference():
     oracle.update(float("nan"), float(stamp))
     expected = oracle.get_breakout_indicators(float(stamp))
     engine = IndicatorEngine()
-    engine.seed_price_levels(daily)
-    actual = {engine.key_table()[k]: v for k, v in engine.price_levels_on_trade(stamp * 1_000_000, float("nan"))}
+    _price_levels_seed(engine, daily)
+    actual = {engine.key_table()[k]: v for k, v in _price_levels_trade(engine, stamp * 1_000_000, float("nan"))}
     for key in ("price_high_daily_tap", "price_low_daily_tap"):
         assert expected[key] is True
         assert actual[key] == expected[key]
@@ -83,7 +84,7 @@ def test_price_level_trade_bar_seed_rollover_and_checkpoint():
     klines = [{"timestamp": ms("2026-03-30"), "high": 110.0, "low": 90.0},
               {"timestamp": ms("2026-03-31"), "high": 111.0, "low": 89.0}]
     oracle.seed_from_daily_klines(klines)
-    native.seed_price_levels(klines)
+    _price_levels_seed(native, klines)
     last = -250
     for n, (stamp, price) in enumerate([
         (ms("2026-04-01"), 100.0), (ms("2026-04-01") + 249, 112.0),
@@ -96,7 +97,7 @@ def test_price_level_trade_bar_seed_rollover_and_checkpoint():
         if stamp - last >= 250:
             last = stamp
             expected += list(oracle.get_breakout_indicators(float(stamp)).items())
-        assert [(keys[k], v) for k, v in native.price_levels_on_trade(stamp * 1_000_000, price)] == expected
+        assert [(keys[k], v) for k, v in _price_levels_trade(native, stamp * 1_000_000, price)] == expected
         if n == 1:
             stamp += 1
             first = oracle.on_bar_close("5m", 113.0, 113.0, 112.0, float(stamp))
@@ -119,7 +120,7 @@ def test_seeded_random_stream_matches_ordered_python_writes():
     klines = [{"timestamp": start + day * 86_400_000, "high": 110.0 + day % 7,
                "low": 90.0 - day % 5} for day in range(32)]
     oracle.seed_from_daily_klines(klines)
-    native.seed_price_levels(klines)
+    _price_levels_seed(native, klines)
     last = -250
     stamp = start + 32 * 86_400_000
     for i in range(500):
@@ -129,7 +130,7 @@ def test_seeded_random_stream_matches_ordered_python_writes():
         if stamp - last >= 250:
             expected += list(oracle.get_breakout_indicators(float(stamp)).items())
             last = stamp
-        actual = native.price_levels_on_trade(stamp * 1_000_000, price)
+        actual = _price_levels_trade(native, stamp * 1_000_000, price)
         assert [(keys[k], v) for k, v in actual] == expected
         if i % 23 == 0:
             tf = ("5m", "15m", "1h")[i % 3]
@@ -160,13 +161,13 @@ def test_breakouts_tap_cooldown_and_empty_seed_preserve_state():
     for i, (kind, stamp, price) in enumerate(actions):
         if i == 3:
             oracle.seed_from_daily_klines([])
-            native.seed_price_levels([])
+            _price_levels_seed(native, [])
         if kind == "tick":
             expected = list(oracle.update(price, float(stamp)).items())
             if stamp - last >= 250:
                 expected += list(oracle.get_breakout_indicators(float(stamp)).items())
                 last = stamp
-            actual = native.price_levels_on_trade(stamp * 1_000_000, price)
+            actual = _price_levels_trade(native, stamp * 1_000_000, price)
         else:
             confirmed = oracle.on_bar_close("5m", price, price, price, float(stamp))
             all_values = oracle.get_breakout_indicators(float(stamp))

@@ -49,6 +49,39 @@ def test_bar_stats_lookup_can_reenter_shared_engine(tmp_path):
     assert_writes_equal(right.events, left.events)
 
 
+def test_price_levels_calendar_and_seed_can_reenter(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nautilus_trader.model.enums import AggressorSide
+    from backend_nautilus.indicators.general import price_levels
+    from backend_nautilus.indicators import native_engine_actor
+    from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+
+    stamp = 1_785_542_400_000
+    rows = [{'timestamp': stamp - 86_400_000, 'high': 110.0, 'low': 90.0}]
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = PriceLevelsActor(left, data_dir=tmp_path, replay_start_ms=stamp)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='price_levels', replay_start_ms=stamp)
+    original_calendar = price_levels._current_period_start
+    original_seed = price_levels.PriceLevelTracker.seed_from_daily_klines
+    def calendar(*args):
+        host._engine.key_table()
+        return original_calendar(*args)
+    def seed(tracker, klines):
+        host._engine.key_table()
+        return original_seed(tracker, klines)
+    monkeypatch.setattr(price_levels, '_current_period_start', calendar)
+    monkeypatch.setattr(price_levels.PriceLevelTracker, 'seed_from_daily_klines', seed)
+    monkeypatch.setattr(native_engine_actor, 'aggregate_klines_1d', lambda *args, **kwargs: rows)
+    reference._calc.seed_from_daily_klines(rows)
+    host._seed_from_klines()
+    for ms in (stamp, stamp + 86_400_000):
+        tick = SimpleNamespace(ts_event=ms * 1_000_000, price=100.0, size=1.0,
+                               aggressor_side=AggressorSide.BUYER)
+        reference.on_trade_tick(tick)
+        host.on_trade_tick(tick)
+    assert_writes_equal(right.events, left.events)
+
+
 class RecordingRegistry(RegistryAdapter):
     def __init__(self):
         super().__init__()

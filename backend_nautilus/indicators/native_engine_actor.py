@@ -1,7 +1,7 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from dataclasses import replace
 import pickle
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Sequence
 
 from nautilus_trader.model.data import DataType
@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'a5d7e371550b1faeb9e029aa1e6cba2ae8f598e724c9ef65df7a846d87078ac7'
+NATIVE_ENGINE_SHA256 = '2046be9a5fc31766d4b9f790458a03d315c93b912eee7af91631e5b71eb2a522'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -57,6 +57,48 @@ def _calendar_day_ms(ts_ns):
     """Use the reference actors' float-second datetime rounding for UTC dates."""
     date = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).date()
     return (date.toordinal() - datetime(1970, 1, 1).date().toordinal()) * 86_400_000
+
+
+def _price_levels_seed(engine, rows):
+    if type(rows) is not list or any(
+        type(row) is not dict or any(type(k) is not str or type(v) not in (int, float, str, bool, type(None))
+                                    for k, v in row.items())
+        for row in rows
+    ):
+        raise TypeError("price levels seed requires plain builtin rows")
+    if not rows:
+        return
+    from backend_nautilus.indicators.general.price_levels import PERIODS, PriceLevelTracker
+    tracker = PriceLevelTracker()
+    tracker.seed_from_daily_klines(rows)
+    engine.seed_price_levels(
+        [tracker._high[p] for p in PERIODS], [tracker._low[p] for p in PERIODS],
+        [tracker._prev_high[p] for p in PERIODS], [tracker._prev_low[p] for p in PERIODS],
+        [int(tracker._period_start[p].timestamp() * 1000) for p in PERIODS],
+        [tracker._current_complete[p] for p in PERIODS],
+    )
+
+
+def _price_levels_trade(engine, ts_ns, price):
+    needs_bounds = engine.price_levels_begin_trade(ts_ns, price)
+    ts = ts_ns // 1_000_000
+    if ts == 0:
+        from backend_nautilus.indicators.errors import MissingSimTimeError
+        raise MissingSimTimeError(
+            "PriceLevelTracker.update() requiere ts_ms (sim-time) > 0. El Actor siempre lo inyecta desde tick.ts_event — recibir 0/None indica un wiring bug, no una condición de runtime válida."
+        )
+    bounds = None
+    if needs_bounds:
+        from backend_nautilus.indicators.general.price_levels import PERIODS, _current_period_start
+        now = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+        current, previous = [], []
+        for period in PERIODS:
+            cur = _current_period_start(period, now)
+            prev = _current_period_start(period, cur - timedelta(milliseconds=1))
+            current.append(int(cur.timestamp() * 1000))
+            previous.append(int(prev.timestamp() * 1000))
+        bounds = (current, previous)
+    return engine.price_levels_on_trade(ts_ns, price, bounds)
 
 
 class _NativeImbalanceCalculatorView:
@@ -413,7 +455,7 @@ class NativeEngineActor(OHLCVActor):
         if self._replay_start_ms > 0:
             klines = aggregate_klines_1d(self._data_dir, self._replay_start_ms, max_days=800)
             if klines:
-                self._engine.seed_price_levels(klines)
+                _price_levels_seed(self._engine, klines)
 
     def _apply(self, writes):
         for key_id, value in writes:
@@ -561,7 +603,7 @@ class NativeEngineActor(OHLCVActor):
             self._apply(self._engine.aggressive_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
             return
         if self._native_slot == "price_levels":
-            self._apply(self._engine.price_levels_on_trade(tick.ts_event, float(tick.price)))
+            self._apply(_price_levels_trade(self._engine, tick.ts_event, float(tick.price)))
             return
         self._apply(self._engine.on_trade(tick.ts_event, float(tick.price), float(tick.size), False))
         for tf, length in zip(self._tfs, self._engine.history_lengths()):
