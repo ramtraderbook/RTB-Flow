@@ -193,8 +193,12 @@ impl IndicatorEngine {
     }
     fn absorption_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, replay_start_ms: i64) -> PyResult<()> { self.absorption.seed(tf, klines, replay_start_ms) }
     fn absorption_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_trade(py, ts_ms, price, size, is_buyer_maker) }
-    fn absorption_on_bar(&mut self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn absorption_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
+    fn absorption_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+    fn absorption_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.absorption.indicators(py, i)?)?; }
+        Ok(result)
+    }
     fn extras_seed(&mut self) { self.extras.seed(); }
     fn extras_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64, ts_init_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_trade(py, ts_event_ns, ts_init_ns, price, size, is_buyer_maker) }
     fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
