@@ -46,7 +46,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'bf663dfd9ef428614abb6bdb92890ed6caacee2769c34ae9add696e51b2852e4'
+NATIVE_ENGINE_SHA256 = '0fd083e2e58776959cb34320bb1f4ea837ea15943434184c3910709a5b55b36b'
 
 
 def _check_net_event(event):
@@ -622,10 +622,9 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "oi_tracker":
             ts = tick.ts_event // 1_000_000
             price = float(tick.price)
-            period = (ts // 300_000) * 300_000
-            _, warned = self._engine.oi_tracker_period_warning()
-            oi = None
-            if self._engine.oi_tracker_begin_trade(ts, price):
+            pending = self._engine.oi_tracker_begin_trade_period(ts, price)
+            if pending is not None:
+                period, warned = pending
                 oi = self._oi_lookup.get(period)
                 if oi is None and not warned:
                     oi_logger.warning(

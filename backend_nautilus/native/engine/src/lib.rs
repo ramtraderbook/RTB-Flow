@@ -354,6 +354,9 @@ impl IndicatorEngine {
     fn oi_tracker_seed(&mut self, date_from_ms: u64, lookup_map: std::collections::HashMap<u64, f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.seed(date_from_ms, lookup_map)?; Ok(Vec::new()) }
     fn oi_tracker_on_trade(&mut self, py: Python<'_>, ts_ms: u64, price: f64, oi_or_none: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.on_trade(py, ts_ms, price, oi_or_none) }
     fn oi_tracker_begin_trade(&mut self, ts_ms: u64, price: f64) -> bool { self.oi_tracker.begin_trade(ts_ms, price) }
+    fn oi_tracker_begin_trade_period(&mut self, ts_ms: u64, price: f64) -> Option<(i128, bool)> {
+        if self.oi_tracker.begin_trade(ts_ms, price) { Some(self.oi_tracker.period_warning()) } else { None }
+    }
     fn oi_tracker_finish_trade(&mut self, py: Python<'_>, ts_ms: u64, oi: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.finish_trade(py, ts_ms, oi) }
     fn oi_tracker_inject_live(&mut self, py: Python<'_>, oi: f64, ts_ms: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let period = (ts_ms as i128).div_euclid(300_000) * 300_000;
