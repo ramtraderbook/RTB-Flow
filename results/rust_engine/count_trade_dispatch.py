@@ -16,7 +16,26 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 
+def summarize_pair_order(groups, first='extras', second='velocity'):
+    """Summarize adjacency in the supplied callback projection, per observed tick."""
+    observed = consecutive = 0
+    counterexample = None
+    for order in groups:
+        if first not in order and second not in order:
+            continue
+        observed += 1
+        pairs = [(i, i + 1) for i in range(len(order) - 1)
+                 if order[i] == first and order[i + 1] == second]
+        if order.count(first) == 1 and order.count(second) == 1 and pairs:
+            consecutive += 1
+        elif counterexample is None:
+            counterexample = list(order)
+    return {'observed_ticks': observed, 'consecutive_occurrences': consecutive,
+            'counterexample': counterexample}
+
+
 def main():
+    observe_pair_order = '--observe-pair-order' in sys.argv[1:]
     import pandas as pd
     from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
@@ -42,12 +61,18 @@ def main():
     other_methods = collections.Counter()
     callback_code = NativeEngineActor.on_trade_tick.__code__
     active = {}
+    tick_groups = []
 
     def profile(frame, event, arg):
         if event == 'call' and frame.f_code is callback_code:
             actor = frame.f_locals['self']
             slot = actor._native_slot
             callbacks[slot] += 1
+            if observe_pair_order:
+                tick = frame.f_locals['tick']
+                if not tick_groups or tick_groups[-1][0] is not tick:
+                    tick_groups.append((tick, []))
+                tick_groups[-1][1].append(slot)
             active[id(frame)] = slot
         elif event == 'return' and id(frame) in active:
             del active[id(frame)]
@@ -111,6 +136,11 @@ def main():
                         'calibration establishes key_table visibility only; other PyO3 method visibility is not independently proven',
                         'null counters are unavailable, not zero'],
     }
+    if observe_pair_order:
+        report['pair_order'] = summarize_pair_order([order for _, order in tick_groups])
+        report['pair_order']['projection'] = 'NativeEngineActor.on_trade_tick entries only; not all bus subscribers'
+        report['pair_order']['grouping'] = 'consecutive callbacks sharing tick object identity'
+        report['pair_order']['limitations'] = 'synthetic run on profiler thread only; no reentry guarantee'
     if observable:
         assert sum(sum(methods.values()) for methods in by_slot.values()) == report['trade_scoped_pyo3_total']
         assert sum(report['outside_trade_callback_pyo3_methods'].values()) == report['outside_trade_callback_pyo3_total']
