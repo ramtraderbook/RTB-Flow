@@ -249,7 +249,11 @@ impl IndicatorEngine {
     fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_trade(py, ts_ms, price, size, seller) }
     fn vwap_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, open: f64, high: f64, low: f64, close: f64, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_bar(py, tf, ts_event_ns, ts_init_ns, open, high, low, close, volume) }
     fn vwap_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { let out = PyDict::new(py); for (key, value) in self.vwap.indicators(py)? { out.set_item(key, value)?; } Ok(out) }
-    fn general_accumulators_seed(&mut self, py: Python<'_>, tf: &str, volume_rows: Vec<std::collections::HashMap<String, f64>>, count_rows: Vec<std::collections::HashMap<String, u64>>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.general_accumulators.seed(py, tf, volume_rows, count_rows) }
+    fn general_accumulators_seed(&mut self, py: Python<'_>, tf: &str, volume_rows: Vec<std::collections::HashMap<String, f64>>, count_rows: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        // Counts exceeding u64 cannot occur in a realizable tick stream; reject before mutation.
+        let rows = count_rows.extract::<Vec<std::collections::HashMap<String, u64>>>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { e })?;
+        self.general_accumulators.seed(py, tf, volume_rows, rows)
+    }
     fn general_accumulators_on_trade(&mut self, _ts_ns: i128, _price: f64, _size: f64, _seller: bool) -> Vec<(String, Py<PyAny>)> { self.general_accumulators.on_trade(); Vec::new() }
     fn general_accumulators_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.general_accumulators.on_bar(py, tf, ts_event_ns, ts_init_ns, volume) }
     fn general_accumulators_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.general_accumulators.snapshot(py) }
@@ -284,7 +288,7 @@ impl IndicatorEngine {
             .map_err(|_| PyValueError::new_err("invalid engine state"))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
         if state.len() != 21 { return Err(PyValueError::new_err("invalid engine state")); }
-        let general: general_accumulators::GeneralState = state.get_item(20)?.extract().map_err(|_| PyValueError::new_err("invalid general_accumulators state"))?;
+        let general: general_accumulators::GeneralState = state.get_item(20)?.extract::<general_accumulators::GeneralState>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { PyValueError::new_err("invalid general_accumulators state") })?;
         let vwap_state: vwap::VwapState = state.get_item(19)?.extract().map_err(|_| PyValueError::new_err("invalid vwap state"))?;
         let flow_confluence: Vec<bool> = state.get_item(18)?.extract().map_err(|_| PyValueError::new_err("invalid flow_confluence state"))?;
         if flow_confluence.len() != 5 { return Err(PyValueError::new_err("invalid flow_confluence state")); }

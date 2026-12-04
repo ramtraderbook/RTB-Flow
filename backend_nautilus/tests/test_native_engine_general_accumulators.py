@@ -156,6 +156,22 @@ def test_trade_counts_checkpoint_and_uint64():
     assert pickle.loads(restored.__getstate__())[slot][6] == [2] * len(TIMEFRAMES)
 
 
+def test_count_overflow_seed_and_restore_are_atomic():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    with pytest.raises(ValueError, match='general_accumulators count exceeds u64'):
+        engine.general_accumulators_seed('5m', [{'volume': 5.0}], [{'num_trades': 2**64}])
+    assert engine.__getstate__() == before
+    state = list(pickle.loads(before))
+    slot = engine.checkpoint_slot_names().index('general_accumulators')
+    general = list(state[slot])
+    general[6][0] = 2**64
+    state[slot] = tuple(general)
+    with pytest.raises(ValueError, match='general_accumulators count exceeds u64'):
+        engine.__setstate__(pickle.dumps(tuple(state)))
+    assert engine.__getstate__() == before
+
+
 def test_malformed_checkpoint():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))

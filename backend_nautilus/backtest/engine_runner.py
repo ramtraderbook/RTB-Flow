@@ -104,6 +104,15 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "general_accumulators" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="general_accumulators", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor
+    return GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_vwap_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "vwap" in native_engine_selection():
@@ -253,9 +262,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "general_accumulators" and "general_accumulators" in selection:
+                return "GeneralAccumulatorsActor"
             if actor._native_slot == "vwap" and "vwap" in selection:
                 return "VWAPActor"
             if actor._native_slot == "flow_confluence" and "flow_confluence" in selection:
@@ -1264,9 +1275,7 @@ def build_registry_and_actors(
     # ── 4. GeneralAccumulatorsActor ───────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding GeneralAccumulatorsActor...", flush=True)
-    gen_accum_actor = reg(GeneralAccumulatorsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    gen_accum_actor = reg(_make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     gen_accum_actor._setup_bar_types()
     gen_accum_actor._seed_all(replay_start_ms)
 
@@ -1859,7 +1868,7 @@ def build_raw_actors_and_strategy(
         ("VWAPActor", _make_vwap_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("OHLCVActor", ohlcv_actor),
         ("BarStatsActor", bar_stats_actor),
-        ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("GeneralAccumulatorsActor", _make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.
