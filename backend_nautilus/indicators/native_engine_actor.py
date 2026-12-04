@@ -38,7 +38,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'c8e6b6371d7cab756c92bce3a21e8ba0e7adde46ef102c83fb0070e6e392a546'
+NATIVE_ENGINE_SHA256 = 'afed43830ca9ac47899e0ac16b8c3e26dfc1a4b67ae1e1205fe5e7e69990bd53'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -419,12 +419,7 @@ class NativeEngineActor(OHLCVActor):
 
     def on_bar(self, bar):
         if self._native_slot == "flow_confluence":
-            keys = ("cvd_direction_1h", "cvd_direction_4h", "delta_dominance_15m",
-                    "value_area_state_4h", "vwap_session_position", "absorption_active_15m")
-            values = {key: self._registry.get(key) for key in keys}
-            if values["absorption_active_15m"] is None:
-                values["volume_15m_unusual"] = self._registry.get("volume_15m_unusual")
-            for key, value in self._engine.flow_confluence_on_bar("", bar.ts_event, bar.ts_init, values):
+            for key, value in self._engine.flow_confluence_on_bar("", bar.ts_event, bar.ts_init, self._registry):
                 self._registry.set(key, value)
             return
         if self._native_slot == "trapped":
@@ -442,11 +437,7 @@ class NativeEngineActor(OHLCVActor):
             tf = _bar_type_to_tf(bar.bar_type)
             if tf not in ("1h", "4h"):
                 return
-            keys = [f"footprint_{kind}_{tf}" for kind in ("vpoc", "vah", "val")]
-            keys += [f"naked_vpoc_nearest_{side}_{tf}" for side in ("above", "below")]
-            keys.append("vwap_session")
-            values = {key: self._registry.get(key) for key in keys}
-            for key, value in self._engine.level_rejection_on_bar(tf, bar.ts_event, values):
+            for key, value in self._engine.level_rejection_on_bar(tf, bar.ts_event, self._registry):
                 self._registry.set(key, value)
             return
         if self._native_slot == "flow_ema":

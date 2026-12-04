@@ -13,9 +13,9 @@ impl FlowConfluence {
         self.warmed = state.try_into().map_err(|_| PyValueError::new_err("invalid flow_confluence state"))?;
         Ok(())
     }
-    pub(crate) fn on_bar(&self, py: Python<'_>, inputs: &Bound<'_, PyDict>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&self, py: Python<'_>, inputs: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let get = |key: &str| -> PyResult<Bound<'_, PyAny>> {
-            Ok(inputs.get_item(key)?.unwrap_or_else(|| py.None().into_bound(py)))
+            inputs.call_method1("get", (key,))
         };
         let cvd_1h = get("cvd_direction_1h")?;
         let cvd_4h = get("cvd_direction_4h")?;

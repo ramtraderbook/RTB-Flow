@@ -160,6 +160,29 @@ def test_rejects_malformed_checkpoint():
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 
 
+def test_host_interleaves_registry_reads_and_comparisons(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    class Trigger(str):
+        def __new__(cls, registry):
+            obj = super().__new__(cls, 'RISING')
+            obj.registry = registry
+            return obj
+        def __eq__(self, other):
+            self.registry.set('delta_dominance_15m', 'BUYERS')
+            return super().__eq__(other)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    for registry in (left, right):
+        registry.set('cvd_direction_1h', Trigger(registry))
+        registry.set('cvd_direction_4h', 'RISING')
+        registry.set('vwap_session_position', 'ABOVE')
+        registry.events.clear()
+    actor = FlowConfluenceActor(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_confluence')
+    actor.on_bar(bar(1000, '5m')); host.on_bar(bar(1000, '5m'))
+    assert_writes_equal(right.events, left.events)
+    assert left.events[-3:] == [('flow_confluence_long', 3), ('flow_confluence_short', 0), ('flow_confluence_signal', 'LONG')]
+
+
 def test_host_lifecycle_cross_reads_and_resume(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

@@ -45,10 +45,16 @@ impl Trapped {
             self.state.2[tf] += 1;
             return Ok(());
         }
-        // Python's list.sort implements its exact stable '<' semantics even for NaNs.
-        let volumes = PyList::new(py, buf.iter().map(|(_, buy, sell)| buy + sell))?;
-        volumes.call_method0("sort")?;
-        let volumes: Vec<f64> = volumes.extract()?;
+        let mut volumes: Vec<f64> = buf.iter().map(|(_, buy, sell)| buy + sell).collect();
+        if volumes.iter().any(|v| v.is_nan()) {
+            // Only Python's stable list.sort reproduces its non-total NaN ordering.
+            let values = PyList::new(py, &volumes)?;
+            values.call_method0("sort")?;
+            volumes = values.extract()?;
+        } else {
+            // Stable sorting retains Python's input order for equal values, including signed zero.
+            volumes.sort_by(|a, b| a.partial_cmp(b).expect("NaN excluded"));
+        }
         let p75 = volumes[(volumes.len() * 3 / 4).min(volumes.len() - 1)];
         self.state.3[tf].push(p75);
         let max_age = [96, 64, 24, 42, 30][tf];
@@ -119,8 +125,8 @@ impl Trapped {
             else { d.set_item(format!("trapped_{side}_volume_{name}"), super::pynum::py_round(super::pynum::py_fsum_builtin(&values, 0.0), 4)?)?; }
             let list = PyList::empty(py);
             for z in zones.iter().take(10) { list.append(Self::zone_dict(py, z)?)?; }
+            let nearest = if list.is_empty() { py.None().into_bound(py) } else { list.get_item(0)? };
             d.set_item(format!("trapped_{side}_zones_{name}"), list)?;
-            let nearest = match zones.first() { Some(z) => Self::zone_dict(py, z)?.into_any(), None => py.None().into_bound(py) };
             d.set_item(format!("trapped_{side}_nearest_{name}"), nearest)?;
         }
         let hist = if tf < 3 { &self.state.4[tf][..] } else { &[][..] };

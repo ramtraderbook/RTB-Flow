@@ -191,6 +191,28 @@ def test_host_full_lifecycle_and_ordered_writes(monkeypatch, tmp_path):
     assert_writes_equal(right.events, left.events)
 
 
+def test_raising_vwap_getter_preserves_installed_footprint_levels(tmp_path):
+    class RaisingRegistry(RecordingRegistry):
+        def get(self, key):
+            if key == 'vwap_session':
+                raise ValueError('vwap read failed')
+            return super().get(key)
+    left, right = RaisingRegistry(), RaisingRegistry()
+    actor = LevelRejectionActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='level_rejection')
+    for registry in (left, right):
+        registry.set('footprint_vpoc_1h', 100.)
+        registry.events.clear()
+    for instance in (actor, host):
+        with pytest.raises(ValueError, match='vwap read failed'):
+            instance.on_bar(bar(1000, '1h'))
+    assert left.events == right.events == []
+    value = tick(2000, 100.)
+    actor.on_trade_tick(value); host.on_trade_tick(value)
+    assert_writes_equal(right.events, left.events)
+    assert dict(left.events)['level_rejection_watching'] is True
+
+
 def test_restore_rejects_simultaneous_confirmations():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))

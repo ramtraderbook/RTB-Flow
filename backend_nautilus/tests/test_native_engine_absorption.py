@@ -219,6 +219,52 @@ def test_host_lifecycle_seed_publication_and_resume(monkeypatch, tmp_path):
                             [('data', expected[2]), ('before', expected[3])])
 
 
+@pytest.mark.parametrize('open_time', [2**63 - 1, 10**19, 1e308, 10**400])
+def test_seed_future_huge_timestamps_match_python(open_time, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = AbsorptionActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='absorption')
+    rows = [{'open_time_ms': open_time}] * 5
+    actor.seed_history('5m', rows, 300000)
+    host.seed_history('5m', rows, 300000)
+    value = tick(1000, 100.)
+    actor.on_trade_tick(value); host.on_trade_tick(value)
+    assert_writes_equal(right.events, left.events)
+    assert right.events == []
+
+
+@pytest.mark.parametrize('rows', [[], [{}], [{'volume': 'bad'}], [{'open_time_ms': 'bad'}], [{'open_time_ms': 10**400}]])
+def test_unknown_timeframe_seed_error_precedence(rows, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    actor = AbsorptionActor(RecordingRegistry(), data_dir=tmp_path)
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='absorption')
+    def outcome(obj):
+        try:
+            obj.seed_history('7m', rows, 300000)
+            return ('ok',)
+        except Exception as exc:
+            return (type(exc), str(exc))
+    assert outcome(host) == outcome(actor)
+    assert outcome(host) == outcome(actor)
+
+
+def test_unknown_seed_empty_is_idempotent_after_checkpoint():
+    engine = IndicatorEngine()
+    engine.absorption_seed('7m', [], 300000)
+    engine = pickle.loads(pickle.dumps(engine))
+    engine.absorption_seed('7m', [{}], 300000)
+
+
+def test_legacy_absorption_checkpoint_shape_restores():
+    engine = IndicatorEngine()
+    state = list(pickle.loads(engine.__getstate__()))
+    index = engine.checkpoint_slot_names().index('absorption')
+    state[index] = state[index][:4]
+    engine.__setstate__(pickle.dumps(tuple(state)))
+    assert engine.absorption_state()['5m']['absorption_buy_5m'] is False
+
+
 def test_native_close_tick_is_processed_by_host(tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     left, right = RecordingRegistry(), RecordingRegistry()

@@ -231,12 +231,12 @@ impl IndicatorEngine {
     fn velocity_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.velocity.snapshot(py) }
     fn flow_confluence_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.flow_confluence.seed(); Vec::new() }
     fn flow_confluence_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn flow_confluence_on_bar(&self, py: Python<'_>, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128, inputs: &Bound<'_, PyDict>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_confluence.on_bar(py, inputs) }
+    fn flow_confluence_on_bar(&self, py: Python<'_>, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128, inputs: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_confluence.on_bar(py, inputs) }
     fn flow_confluence_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_confluence.snapshot(py) }
     fn flow_ema_seed(&mut self) {}
     fn flow_ema_on_trade(&self, _ts_event_ns: i128, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn flow_ema_on_bar(&self, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn flow_ema_on_data(&mut self, py: Python<'_>, tf: &str, indicators: &Bound<'_, PyAny>, _ts_event_ns: i128, _ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_ema.on_data(py, tf, indicators) }
+    fn flow_ema_on_data(&mut self, py: Python<'_>, tf: &Bound<'_, PyAny>, indicators: &Bound<'_, PyAny>, _ts_event_ns: i128, _ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_ema.on_data(py, tf, indicators) }
     fn flow_ema_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_ema.snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
@@ -271,7 +271,14 @@ impl IndicatorEngine {
         if flow_confluence.len() != 5 { return Err(PyValueError::new_err("invalid flow_confluence state")); }
         let trapped: trapped::TrappedState = state.get_item(17)?.extract().map_err(|_| PyValueError::new_err("invalid trapped state"))?;
         let level_rejection: level_rejection::LevelRejectionState = state.get_item(16)?.extract().map_err(|_| PyValueError::new_err("invalid level_rejection state"))?;
-        let absorption: absorption::AbsorptionState = state.get_item(15)?.extract().map_err(|_| PyValueError::new_err("invalid absorption state"))?;
+        let absorption_item = state.get_item(15)?;
+        let absorption: absorption::AbsorptionState = match absorption_item.extract() {
+            Ok(value) => value,
+            Err(_) => {
+                let (buffers, history, last, seeded): (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i128, Vec<bool>) = absorption_item.extract().map_err(|_| PyValueError::new_err("invalid absorption state"))?;
+                (buffers, history, last, seeded, Vec::new())
+            }
+        };
         let flow_ema = state.get_item(14)?.cast_into::<PyList>().map_err(|_| PyValueError::new_err("invalid flow_ema state"))?;
         if flow_ema.len() != 5 { return Err(PyValueError::new_err("invalid flow_ema state")); }
         let velocity: velocity::VelocityState = state.get_item(13)?.extract().map_err(|_| PyValueError::new_err("invalid velocity state"))?;

@@ -1,32 +1,38 @@
 //! Absorption calculator state; behavior is implemented in subsequent steps.
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 // Current buffers, per-timeframe history, last live publication and seeded flags.
-pub(crate) type AbsorptionState = (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i128, Vec<bool>);
+pub(crate) type AbsorptionState = (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i128, Vec<bool>, Vec<String>);
 
 pub(crate) struct Absorption { state: AbsorptionState }
 impl Default for Absorption {
     fn default() -> Self {
-        Self { state: (vec![(0.0, 0.0, 0.0, 0.0, false); 5], vec![Vec::new(); 5], -1000, vec![false; 5]) }
+        Self { state: (vec![(0.0, 0.0, 0.0, 0.0, false); 5], vec![Vec::new(); 5], -1000, vec![false; 5], Vec::new()) }
     }
 }
 impl Absorption {
     pub(crate) fn seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, start: i64) -> PyResult<()> {
-        let i = super::TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid absorption timeframe"))?;
-        if self.state.3[i] { return Ok(()); }
+        let index = super::TF.iter().position(|(name, _)| *name == tf);
+        if index.is_some_and(|i| self.state.3[i]) || self.state.4.iter().any(|name| name == tf) { return Ok(()); }
+        let duration = index.map_or(300_000, |i| super::TF[i].1 * 1000);
         let py = klines.py();
         let builtins = py.import("builtins")?;
         // Actor filtering converts every accepted row before mutating history.
         let mut rows = Vec::new();
         for row in klines.try_iter()? {
             let row = row?;
-            let time: i64 = builtins.getattr("int")?.call1((row.call_method1("get", ("open_time_ms", 0))?,))?.extract()?;
-            if time + super::TF[i].1 * 1000 > start { break; }
+            let time = builtins.getattr("int")?.call1((row.call_method1("get", ("open_time_ms", 0))?,))?;
+            if time.add(duration)?.gt(start)? { break; }
             let number = |name: &str| -> PyResult<f64> { builtins.getattr("float")?.call1((row.call_method1("get", (name, 0.0))?,))?.extract() };
             rows.push((number("volume")?, number("taker_buy_base_vol")?, number("open")?, number("close")?));
         }
+        let Some(i) = index else {
+            if !rows.is_empty() { return Err(PyKeyError::new_err(tf.to_owned())); }
+            self.state.4.push(tf.to_owned());
+            return Ok(());
+        };
         for (total, buy, open, close) in rows {
             let diff = total - buy;
             let sell = if diff > 0.0 { diff } else { 0.0 };

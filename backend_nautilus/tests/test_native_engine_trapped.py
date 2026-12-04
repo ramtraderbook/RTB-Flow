@@ -108,6 +108,56 @@ def test_tanda4_entry_points_accept_uint64_timestamps(ts, entry):
         assert writes[-1][1]['ts_init'] == ts
 
 
+@pytest.mark.parametrize('ts', [2**63 - 1, 2**63, 2**64 - 1])
+@pytest.mark.parametrize('slot', ['trapped', 'absorption', 'level_rejection', 'flow_confluence', 'flow_ema'])
+def test_uint64_host_matches_python_actor(ts, slot, monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
+    from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
+    from backend_nautilus.indicators.orderflow.delta_actor import DeltaSnapshot
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    cls = {'trapped': TrappedActor, 'absorption': AbsorptionActor,
+           'level_rejection': LevelRejectionActor, 'flow_confluence': FlowConfluenceActor,
+           'flow_ema': FlowEmaActor}[slot]
+    actor = cls(left, InstrumentId.from_str('BTCUSDT-PERP.BINANCE')) if slot == 'flow_ema' else cls(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot=slot)
+    snapshots = []
+    if slot in ('trapped', 'absorption'):
+        from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionSnapshot
+        base = TrappedSnapshot if slot == 'trapped' else AbsorptionSnapshot
+        captured = []
+        class CaptureSnapshot(base):
+            def __new__(cls, **kwargs):
+                captured.append(kwargs.copy())
+                return super().__new__(cls, **kwargs)
+        module = f'backend_nautilus.indicators.orderflow.{slot}_actor'
+        monkeypatch.setattr(f'{module}.{base.__name__}', CaptureSnapshot)
+        monkeypatch.setattr(f'backend_nautilus.indicators.native_engine_actor.{base.__name__}', CaptureSnapshot)
+        monkeypatch.setattr(cls, 'publish_data', lambda self, dt, snap: snapshots.append(('python', captured[-1])))
+        monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: snapshots.append(('native', captured[-1])))
+    if slot in ('trapped', 'absorption', 'level_rejection'):
+        value = tick(1000, 100.)
+        value.ts_event = value.ts_init = ts
+        actor.on_trade_tick(value); host.on_trade_tick(value)
+        assert_writes_equal(right.events, left.events)
+    if slot == 'flow_ema':
+        value = DeltaSnapshot(instrument_id='BTCUSDT-PERP.BINANCE', timeframe='5m',
+                              ts_event=ts, ts_init=ts, indicators={'delta_5m': 1.})
+        actor.on_data(value); host.on_data(value)
+    else:
+        value = bar(1000, '1h')
+        value.ts_event = value.ts_init = ts
+        actor.on_bar(value); host.on_bar(value)
+    assert_writes_equal(right.events, left.events)
+    if snapshots:
+        assert snapshots[0][0] == 'python' and snapshots[1][0] == 'native'
+        assert_writes_equal([('snapshot', snapshots[1][1:])], [('snapshot', snapshots[0][1:])])
+
+
 def test_ordered_trade_writes_without_throttle():
     actor, registry, engine = pair()
     for i, offset in enumerate((0, 1, 249, 250, 999, 1000, 1001)):
@@ -267,6 +317,39 @@ def test_host_full_on_start_publication_and_resume(monkeypatch, tmp_path):
         assert isinstance(n[2], TrappedSnapshot)
         assert p[1] == n[1]
         assert_writes_equal([('data', nk), ('before', n[3])], [('data', pk), ('before', p[3])])
+
+
+def test_host_snapshot_nearest_shares_first_zone(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor, host = TrappedActor(left), NativeEngineActor(right, data_dir=tmp_path, slot='trapped')
+    snapshots = []
+    monkeypatch.setattr(TrappedActor, 'publish_data', lambda self, dt, snap: snapshots.append(snap))
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: snapshots.append(snap))
+    for i, price in enumerate((100., 89.)):
+        value = tick(1000 + i * 300000, price)
+        actor.on_trade_tick(value); host.on_trade_tick(value)
+        value = bar(300000 + i * 300000, '5m')
+        actor.on_bar(value); host.on_bar(value)
+    for snap in snapshots[-2:]:
+        nearest = snap.indicators['trapped_longs_nearest_5m']
+        zones = snap.indicators['trapped_longs_zones_5m']
+        assert nearest is zones[0]
+        nearest['buy_vol'] = 2.
+        assert zones[0]['buy_vol'] == 2.
+
+
+@pytest.mark.parametrize('volumes', [
+    [3., 2., 1., 4.], [float('inf'), 3., 2., 1.],
+    [0., -0., 1., 1., 5., 2.], list(range(30, 0, -1)),
+])
+def test_finite_sort_path_matches_python(volumes):
+    actor, registry, engine = pair()
+    for i, size in enumerate(volumes):
+        trade(actor, registry, engine, 1000 + i, 10000. + 50 * i, size)
+    close(actor, registry, engine, 300000, '5m')
+    trade(actor, registry, engine, 300001, 1000., 1.)
+    close(actor, registry, engine, 600000, '5m')
 
 
 def test_nan_percentile_matches_python_and_never_panics():
