@@ -66,7 +66,7 @@ def pair(tmp_path):
 
 
 def seed(actor, registry, engine, events):
-    compare(registry, lambda: actor.seed_events(events), lambda: engine.liquidation_seed([_liquidation_event(ev) for ev in events]))
+    compare(registry, lambda: actor.seed_events(events), lambda: engine.liquidation_seed([_liquidation_event(ev) for ev in events])[0])
 
 
 def trade(actor, registry, engine, ns, price=100.0, size=1.0):
@@ -78,7 +78,7 @@ def trade(actor, registry, engine, ns, price=100.0, size=1.0):
     while idx < len(actor._events) and actor._events[idx]['timestamp'] <= ns // 1_000_000:
         due.append(actor._events[idx]); idx += 1
     compare(registry, lambda: actor.on_trade_tick(value),
-            lambda: engine.liquidation_on_trade(ns, [_liquidation_event(ev) for ev in due]))
+            lambda: engine.liquidation_on_trade(ns, [_liquidation_event(ev) for ev in due])[0])
 
 
 def close(actor, registry, engine, ns, tf, empty=False):
@@ -123,7 +123,7 @@ def test_live_injection_checkpoint_and_resume(tmp_path):
     seed(actor, registry, engine, [])
     for ev in (event(START), event(START + 1000, side='BUY')):
         compare(registry, lambda: actor.inject_liquidation_live(ev),
-                lambda: engine.liquidation_inject_live(_liquidation_event(ev)))
+                lambda: engine.liquidation_inject_live(_liquidation_event(ev))[0])
     trade(actor, registry, engine, START * 1_000_000)
     before = engine.liquidation_state()
     engine = pickle.loads(pickle.dumps(engine))

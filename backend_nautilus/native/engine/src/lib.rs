@@ -302,20 +302,40 @@ impl IndicatorEngine {
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.absorption.indicators(py, i)?)?; }
         Ok(result)
     }
-    fn liquidation_seed(&mut self, events: Vec<(f64, f64, i64, String)>) -> (bool, bool) {
+    fn liquidation_seed(&mut self, py: Python<'_>, events: Vec<(f64, f64, i64, String)>) -> PyResult<(Vec<(String, Py<PyAny>)>, (bool, bool))> {
         let mut warnings = (false, false);
+        let has_data = !events.is_empty();
         for (quantity, price, ts_ms, side) in events {
             let next = self.liquidation.add(quantity, price, ts_ms, &side);
             warnings.0 |= next.0;
             warnings.1 |= next.1;
         }
-        warnings
+        self.liquidation.actor_has_data = has_data;
+        let values = if has_data { self.liquidation.state(py, None)? } else { liquidation::LiquidationSlot::none_snapshot(py)? };
+        Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
     }
-    fn liquidation_on_trade(&mut self, _ts_ns: i128, _due: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
+    fn liquidation_on_trade(&mut self, py: Python<'_>, ts_ns: i128, events: Vec<(f64, f64, i64, String)>) -> PyResult<(Vec<(String, Py<PyAny>)>, (bool, bool))> {
+        let mut warnings = (false, false);
+        for (quantity, price, ts_ms, side) in events {
+            let next = self.liquidation.add(quantity, price, ts_ms, &side);
+            warnings.0 |= next.0; warnings.1 |= next.1;
+            self.liquidation.actor_has_data = true;
+        }
+        let ms = ts_ns.div_euclid(1_000_000);
+        if !self.liquidation.actor_has_data || ms - self.liquidation.last_publish_ms < 250 { return Ok((Vec::new(), warnings)); }
+        self.liquidation.last_publish_ms = ms;
+        let values = self.liquidation.state(py, Some(ms as f64 / 1000.0))?;
+        Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
+    }
     fn liquidation_on_bar(&mut self, _tf: &str, _ts_ns: i128, _open: f64, _close: f64, _due: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(Vec::new()) }
-    fn liquidation_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.liquidation.state(py) }
-    fn liquidation_inject_live(&mut self, ev: (f64, f64, i64, String)) -> (bool, bool) {
-        self.liquidation.add(ev.0, ev.1, ev.2, &ev.3)
+    fn liquidation_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        if self.liquidation.actor_has_data { self.liquidation.state(py, None) } else { liquidation::LiquidationSlot::none_snapshot(py) }
+    }
+    fn liquidation_inject_live(&mut self, py: Python<'_>, ev: (f64, f64, i64, String)) -> PyResult<(Vec<(String, Py<PyAny>)>, (bool, bool))> {
+        let warnings = self.liquidation.add(ev.0, ev.1, ev.2, &ev.3);
+        self.liquidation.actor_has_data = true;
+        let values = self.liquidation.state(py, None)?;
+        Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
     }
     fn oi_signals_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.oi_signals.seed(); Vec::new() }
     fn oi_signals_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }

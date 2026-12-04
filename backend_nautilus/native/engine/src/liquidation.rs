@@ -156,6 +156,8 @@ fn classify(history: &VecDeque<HistoryEntry>, total_count: u64, total_value: f64
 
 pub(crate) struct LiquidationSlot {
     warmed: bool,
+    pub(crate) actor_has_data: bool,
+    pub(crate) last_publish_ms: i128,
     liqs: VecDeque<Event>,
     recent: VecDeque<Event>,
     cascade_buffer: VecDeque<Event>,
@@ -173,6 +175,8 @@ impl Default for LiquidationSlot {
     fn default() -> Self {
         Self {
             warmed: false,
+            actor_has_data: false,
+            last_publish_ms: -250,
             liqs: VecDeque::new(),
             recent: VecDeque::new(),
             cascade_buffer: VecDeque::new(),
@@ -384,13 +388,66 @@ impl LiquidationSlot {
         Ok(result)
     }
 
-    pub(crate) fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn state<'py>(&mut self, py: Python<'py>, now: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
         if !self.has_any_data && self.history.iter().all(VecDeque::is_empty) {
-            Self::none_snapshot(py)
-        } else {
-            // Publication for populated calculators is still to be ported.
-            Ok(PyDict::new(py))
+            return Self::none_snapshot(py);
         }
+        let (active, direction, volume, count) = self.detect_cascade(now);
+        let result = PyDict::new(py);
+        result.set_item("liq_cascade_active", active)?;
+        result.set_item("liq_cascade_direction", direction)?;
+        result.set_item("liq_cascade_volume", volume)?;
+        result.set_item("liq_cascade_count", count)?;
+        let recent = pyo3::types::PyList::empty(py);
+        for event in &self.recent { recent.append(event.as_dict(py)?)?; }
+        result.set_item("liq_recent_list", recent)?;
+        let round = |value, digits| crate::pynum::py_round(if value == 0.0 { 0.0 } else { value }, digits);
+        for (i, tf) in ["5m", "15m", "1h", "4h", "1D"].iter().enumerate() {
+            let period = &self.period[i];
+            let last = &self.last_closed[i];
+            let current = period.events > 0;
+            let (long_vol, short_vol, long_count, short_count, long_value, short_value) = if current {
+                (period.long_vol, period.short_vol, period.long_count, period.short_count, period.long_value_usd, period.short_value_usd)
+            } else {
+                (last.summary.long_volume, last.summary.short_volume, last.summary.long_count as u64, last.summary.short_count as u64, last.summary.long_value_usd, last.summary.short_value_usd)
+            };
+            let total_volume = if current { long_vol + short_vol } else { last.summary.total_volume };
+            let total_count = long_count + short_count;
+            let total_value = if current { long_value + short_value } else { last.summary.total_value_usd };
+            let dominant = if current {
+                if long_value > short_value * 1.5 { "LONGS" } else if short_value > long_value * 1.5 { "SHORTS" } else { "BALANCED" }
+            } else if last.summary.raw_dominant.is_empty() { "BALANCED" } else { last.summary.raw_dominant };
+            let raw_signal = match dominant { "LONGS" => "LONG_SQUEEZE", "SHORTS" => "SHORT_SQUEEZE", _ => "BALANCED" };
+            let classification = classify(&self.history[i], total_count, total_value);
+            let mature = classification.readiness == "mature";
+            let price_direction = if current {
+                if period.close_price > period.open_price { "UP" } else if period.close_price < period.open_price { "DOWN" } else { "FLAT" }
+            } else if last.price_direction.is_empty() { "FLAT" } else { last.price_direction };
+            let raw_context = if current { match (dominant, price_direction) {
+                ("LONGS", "DOWN") | ("SHORTS", "UP") => "CONTINUATION",
+                ("LONGS", "UP") | ("SHORTS", "DOWN") => "EXHAUSTION", _ => "NEUTRAL",
+            }} else if last.raw_context.is_empty() { "NEUTRAL" } else { last.raw_context };
+            let imbalance = if current { if total_value > 0.0 { ((short_value-long_value)/total_value)*100.0 } else { 0.0 } } else { last.summary.imbalance_pct };
+            let range = if current { if period.open_price > 0.0 && period.close_price > 0.0 { (period.close_price-period.open_price).abs()/period.open_price*100.0 } else { 0.0 } } else { last.bar_range_pct };
+            let duration = if period.first_ts != 0 && period.last_ts != 0 { ((period.last_ts as i128 - period.first_ts as i128).max(0) as f64) / 1000.0 } else { WINDOW_SECONDS[i] as f64 };
+            let rate = if current { if duration > 0.0 { total_count as f64 / (duration / 60.0) } else { 0.0 } } else { last.events_per_min };
+            macro_rules! put { ($name:literal,$value:expr) => { result.set_item(format!(concat!("liq_", $name, "_{}"),tf), $value)? }; }
+            put!("long_volume", round(long_vol,6)?); put!("short_volume", round(short_vol,6)?);
+            put!("long_count",long_count); put!("short_count",short_count);
+            put!("long_value_usd",round(long_value,2)?); put!("short_value_usd",round(short_value,2)?);
+            put!("total_volume",round(total_volume,6)?); put!("total_count",total_count);
+            put!("total_value_usd",round(total_value,2)?); put!("imbalance_pct",round(imbalance,2)?);
+            put!("readiness",classification.readiness); put!("confidence_score",round(last.confidence,1)?);
+            put!("raw_dominant",dominant); put!("raw_signal",raw_signal); put!("raw_context",raw_context);
+            put!("dominant",if mature { dominant } else { "BALANCED" }); put!("signal",if mature { raw_signal } else { "BALANCED" });
+            put!("severity",classification.severity); put!("context",if mature { raw_context } else { "NEUTRAL" });
+            put!("price_direction",price_direction); put!("bar_range_pct",round(range,3)?); put!("events_per_min",round(rate,2)?);
+            put!("above_avg",classification.above_avg); put!("history_bars",self.history[i].len());
+            put!("window_label",["8h","16h","1d","7d","1m"][i]); put!("percentile_ready",mature);
+            put!("value_percentile",if mature { Some(round(classification.value_pct,1)?) } else { None });
+            put!("count_percentile",if mature { Some(round(classification.count_pct,1)?) } else { None });
+        }
+        Ok(result)
     }
     pub(crate) fn checkpoint(&self) -> (bool,) { (self.warmed,) }
     pub(crate) fn restore(&mut self, state: (bool,)) { self.warmed = state.0; }
