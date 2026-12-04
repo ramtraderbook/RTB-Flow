@@ -87,6 +87,15 @@ def test_trades_and_bars_all_timeframes(monkeypatch, tf):
         close(actor, registry, engine, tf, (START + (i + 1) * TIMEFRAMES[tf] * 1000) * 1_000_000, float(i % 7))
 
 
+def test_bar_statistics_with_history(monkeypatch):
+    actor, registry, engine = pair()
+    capture(actor, registry, monkeypatch)
+    for i in range(45):
+        for j in range(i % 5):
+            trade(actor, registry, engine, (START + i * 86400000 + j) * 1_000_000)
+        close(actor, registry, engine, '1D', (START + (i + 1) * 86400000) * 1_000_000, float(i % 9 + 1))
+
+
 def test_full_on_start_seed_and_idempotence(monkeypatch):
     actor, registry, engine = pair()
     capture(actor, registry, monkeypatch)
