@@ -307,17 +307,19 @@ impl IndicatorEngine {
     fn oi_tracker_on_trade(&mut self, py: Python<'_>, ts_ms: u64, price: f64, oi_or_none: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.on_trade(py, ts_ms, price, oi_or_none) }
     fn oi_tracker_begin_trade(&mut self, ts_ms: u64, price: f64) -> bool { self.oi_tracker.begin_trade(ts_ms, price) }
     fn oi_tracker_finish_trade(&mut self, py: Python<'_>, ts_ms: u64, oi: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.finish_trade(py, ts_ms, oi) }
-    fn oi_tracker_inject_live(slf: &Bound<'_, Self>, py: Python<'_>, oi: &Bound<'_, PyAny>, ts_ms: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let ts_ms: f64 = ts_ms.extract()?;
-        if !slf.borrow_mut().oi_tracker.claim_live(ts_ms) { return Ok(Vec::new()); }
-        let oi: f64 = oi.extract()?;
-        let snapshot = {
-            let mut this = slf.borrow_mut();
-            this.oi_tracker.sample(oi, ts_ms)?;
-            this.oi_tracker.clone()
-        };
-        snapshot.compute_indicators(py, oi, ts_ms)
+    fn oi_tracker_inject_live(&mut self, py: Python<'_>, oi: f64, ts_ms: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let period = (ts_ms as i128).div_euclid(300_000) * 300_000;
+        if !self.oi_tracker.claim_live(period) { return Ok(Vec::new()); }
+        self.oi_tracker.sample(oi, ts_ms)?;
+        self.oi_tracker.compute_indicators(py, oi, ts_ms)
     }
+    fn oi_tracker_claim_period(&mut self, period: i128) -> bool { self.oi_tracker.claim_live(period) }
+    fn oi_tracker_push_short(&mut self, oi: f64, ts: f64) { self.oi_tracker.push_short(oi, ts); }
+    fn oi_tracker_push_price(&mut self, ts: f64) { self.oi_tracker.push_price(ts); }
+    fn oi_tracker_push_long(&mut self, oi: f64, ts: f64) { self.oi_tracker.push_long(oi, ts); }
+    fn oi_tracker_set_long_ts(&mut self, ts: f64) { self.oi_tracker.set_long_ts(ts); }
+    fn oi_tracker_push_week(&mut self, oi: f64, ts: f64) { self.oi_tracker.push_week(oi, ts); }
+    fn oi_tracker_compute(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.compute_indicators(py, oi, ts) }
     fn oi_tracker_state(&self) -> oi_tracker::OiState { self.oi_tracker.state() }
     fn funding_seed(slf: &Bound<'_, Self>, py: Python<'_>, events: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let events = events.cast::<PyList>()?;

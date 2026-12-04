@@ -319,7 +319,7 @@ def test_lookup_live_injection_same_period_matches_reference(tmp_path):
         def __init__(self, target):
             self.target = target
         def get(self, ts):
-            self.target.inject_oi_live(22.0, ts)
+            self.target.inject_oi_live(22.0, float(ts))
             return 11.0
     actor._oi_lookup = InjectingLookup(actor)
     host._oi_lookup = InjectingLookup(host)

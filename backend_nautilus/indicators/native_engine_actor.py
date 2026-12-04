@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'aa0335690b0722fe842f96ec232061eda790c1be5ce09ddabef27f2e79250e37'
+NATIVE_ENGINE_SHA256 = '2a0058aee6d2701f98f21c41d31b0007a3cd7a646d545503525b9b329b284fbc'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -249,10 +249,23 @@ class NativeEngineActor(OHLCVActor):
             self._registry.set(key, value)
 
     def inject_oi_live(self, oi_value, ts_ms):
-        period = (int(ts_ms) // 300_000) * 300_000
+        if type(oi_value) is not float or type(ts_ms) is not float:
+            raise TypeError("inject_oi_live: oi_value/ts_ms must be float")
+        timestamp_int = int(ts_ms)
+        if not -(1 << 127) <= timestamp_int < (1 << 127):
+            raise ValueError("inject_oi_live: timestamp outside i128 range")
+        period = (timestamp_int // 300_000) * 300_000
         if period <= self._engine.oi_tracker_state()[7]:
             return
-        for key, value in self._engine.oi_tracker_inject_live(oi_value, ts_ms):
+        if not self._engine.oi_tracker_claim_period(period):
+            return
+        self._engine.oi_tracker_push_short(round(oi_value, 4), float(ts_ms))
+        self._engine.oi_tracker_push_price(float(ts_ms))
+        if ts_ms - self._engine.oi_tracker_state()[4] >= 1_800_000:
+            self._engine.oi_tracker_push_long(round(oi_value, 4), float(ts_ms))
+            self._engine.oi_tracker_set_long_ts(float(ts_ms))
+            self._engine.oi_tracker_push_week(oi_value, float(ts_ms))
+        for key, value in self._engine.oi_tracker_compute(oi_value, float(ts_ms)):
             self._registry.set(key, value)
         oi_logger.debug("OITrackerActor.inject_oi_live: oi=%.4f ts_ms=%d — indicators updated.", oi_value, ts_ms)
 
