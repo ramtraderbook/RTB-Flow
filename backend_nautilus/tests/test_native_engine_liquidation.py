@@ -12,6 +12,7 @@ to trades and all five bars and publishes 145 None values before restore.
 import pickle
 from datetime import datetime, timezone
 
+import pandas as pd
 import pytest
 from nautilus_trader.model.data import Bar
 from nautilus_trader.model.objects import Price, Quantity
@@ -206,3 +207,102 @@ def test_host_start_pre_restore_and_resume(monkeypatch, tmp_path):
         actor.on_bar(value); resumed.on_bar(value)
         assert_writes_equal(resumed_registry.events, left.events)
     assert published == []
+
+
+def recorded_file(root, rows):
+    directory = root / 'btcusdt' / 'liquidations'
+    directory.mkdir(parents=True, exist_ok=True)
+    day = datetime.fromtimestamp(START / 1000, timezone.utc).date().isoformat()
+    path = directory / (day + '.parquet')
+    pd.DataFrame(rows).to_parquet(path, index=False)
+    return path
+
+
+def start_pair(monkeypatch, root):
+    for cls in (LiquidationActor, NativeEngineActor):
+        monkeypatch.setattr(cls, 'subscribe_trade_ticks', lambda *_: None)
+        monkeypatch.setattr(cls, 'subscribe_bars', lambda *_: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = LiquidationActor(left, data_dir=root, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=root, slot='liquidation', replay_start_ms=START)
+    actor.on_start()
+    host.on_start()
+    assert_writes_equal(right.events, left.events)
+    assert len(left.events) == 145
+    return actor, host, left, right
+
+
+def host_call(actor, host, left, right, value, is_bar=False):
+    left.events.clear(); right.events.clear()
+    method = 'on_bar' if is_bar else 'on_trade_tick'
+    expected = outcome(lambda: getattr(actor, method)(value))
+    actual = outcome(lambda: getattr(host, method)(value))
+    assert actual == expected
+    assert_writes_equal(right.events, left.events)
+    return expected
+
+
+def test_host_real_recorded_files_are_passive_and_filtered(monkeypatch, tmp_path):
+    recorded_file(tmp_path, [event(START + 1000, side='BUY'), event(START - 1),
+                             event(START + 100), event(START + 250)])
+    actor, host, left, right = start_pair(monkeypatch, tmp_path)
+    assert [row['timestamp'] for row in actor._events] == [START + 100, START + 250, START + 1000]
+    for offset in (0, 99, 100, 249, 250, 999):
+        assert host_call(actor, host, left, right, tick(START + offset, 100.0)) == ('ok', None)
+        if offset < 100:
+            assert left.events == []
+    assert host_call(actor, host, left, right, bar(START + 1000, '5m'), True) == ('ok', None)
+    assert left.events
+    assert actor._next_idx == 3
+
+
+@pytest.mark.parametrize('kind', ['missing', 'corrupt'])
+def test_host_missing_or_corrupt_recorded_file(monkeypatch, tmp_path, kind):
+    if kind == 'corrupt':
+        path = recorded_file(tmp_path, [event(START)])
+        path.write_bytes(b'not a parquet file')
+    actor, host, left, right = start_pair(monkeypatch, tmp_path)
+    assert actor._events == []
+    assert host_call(actor, host, left, right, tick(START, 100.0)) == ('ok', None)
+    assert left.events == []
+
+
+@pytest.mark.parametrize('use_bar', [False, True])
+def test_host_malformed_recorded_row_fails_at_drain(monkeypatch, tmp_path, use_bar):
+    good = event(START, price='100.0')
+    bad = event(START + 1000, price='bad future value')
+    recorded_file(tmp_path, [good, bad])
+    actor, host, left, right = start_pair(monkeypatch, tmp_path)
+    assert host_call(actor, host, left, right, tick(START, 100.0)) == ('ok', None)
+    assert host_call(actor, host, left, right, tick(START + 999, 100.0)) == ('ok', None)
+    value = bar(START + 1000, '5m') if use_bar else tick(START + 1000, 100.0)
+    for _ in range(2):
+        result = host_call(actor, host, left, right, value, use_bar)
+        assert result == ('error', ValueError, "could not convert string to float: 'bad future value'")
+        assert left.events == []
+
+
+def test_registry_callback_reenters_host_during_recorded_drain(monkeypatch, tmp_path):
+    recorded_file(tmp_path, [event(START)])
+    class ReentrantRegistry(RecordingRegistry):
+        def __init__(self):
+            super().__init__()
+            self.target = None
+            self.snapshots = []
+
+        def set(self, key, value):
+            super().set(key, value)
+            if self.target is not None and not self.snapshots:
+                self.snapshots.append(self.target._get_current_indicators())
+
+    for cls in (LiquidationActor, NativeEngineActor):
+        monkeypatch.setattr(cls, 'subscribe_trade_ticks', lambda *_: None)
+        monkeypatch.setattr(cls, 'subscribe_bars', lambda *_: None)
+    left, right = ReentrantRegistry(), ReentrantRegistry()
+    actor = LiquidationActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='liquidation', replay_start_ms=START)
+    actor.on_start(); host.on_start()
+    left.target = actor; right.target = host
+    assert host_call(actor, host, left, right, tick(START, 100.0)) == ('ok', None)
+    assert len(left.snapshots) == len(right.snapshots) == 1
+    assert_writes_equal([('snapshot', right.snapshots[0])], [('snapshot', left.snapshots[0])])
