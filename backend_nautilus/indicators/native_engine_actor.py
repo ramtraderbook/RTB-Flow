@@ -1,5 +1,6 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from dataclasses import replace
+import pickle
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
@@ -36,7 +37,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "7763b6cd7cec8952c6fe97ed42fecaeff950027d29db0679efd569bfb529b305"
+NATIVE_ENGINE_SHA256 = "d2122321187231d9431b717b0fd57cc94a147b43ca2bae78a5180e15f2e29351"
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -56,19 +57,30 @@ class _NativeImbalanceCalculatorView:
 
     def __init__(self, host):
         self._host = host
+        self._detached_engine = None
+
+    @property
+    def _engine(self):
+        return self._host._engine if self._detached_engine is None else self._detached_engine
+
+    def detach(self):
+        self._detached_engine = pickle.loads(pickle.dumps(self._host._engine))
 
     def get_all_indicators(self, timeframe):
-        return self._host._engine.imbalance_state()[timeframe]
+        return self._engine.imbalance_state()[timeframe]
+
+    def get_current_indicators(self, timeframe):
+        return self._engine.imbalance_current_indicators(timeframe)
 
     def add_trade(self, trade):
-        self._host._engine.imbalance_on_trade(
+        self._engine.imbalance_on_trade(
             -1000, trade["price"], trade["quantity"], trade["is_buyer_maker"]
         )
 
     def close_period(self, timeframe):
         if timeframe not in IMBALANCE_TIMEFRAMES:
             raise KeyError(timeframe)
-        self._host._engine.imbalance_on_bar(timeframe, 0, 0)
+        self._engine.imbalance_on_bar(timeframe, 0, 0)
         indicators = self.get_all_indicators(timeframe)
         fields = ("buy_zones", "sell_zones", "buy_count", "sell_count",
                   "stacked_buy", "stacked_sell", "stacked_buy_count", "stacked_sell_count",
@@ -111,6 +123,9 @@ class NativeEngineActor(OHLCVActor):
         """Reseed the native calculator and return the reference warmup result."""
         rows = list(trades)
         result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
+        previous = self._imbalance_warmup_result
+        if previous is not None:
+            previous.calculator.detach()
         self._engine.imbalance_seed(rows, replay_start_ms, list(timeframes))
         result = replace(result, calculator=_NativeImbalanceCalculatorView(self))
         self._imbalance_warmup_result = result

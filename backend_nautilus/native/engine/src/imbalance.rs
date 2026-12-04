@@ -105,10 +105,17 @@ impl Imbalance {
         if ts - self.last_publish_ts_ms < 1000 { return Ok(Vec::new()); }
         self.last_publish_ts_ms = ts;
         let mut writes = Vec::new();
-        for (i,(tf,_)) in super::TF.iter().enumerate() {
-            if self.footprint[i].len() < 5 { continue; }
-            let a = analyze(&self.footprint[i])?;
+        for (i, _) in super::TF.iter().enumerate() {
+            let d = self.current_indicators(py, i)?;
+            for (k,v) in d.iter() { writes.push((k.extract()?, v.unbind())); }
+        }
+        Ok(writes)
+    }
+    pub(crate) fn current_indicators<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, PyDict>> {
+            let (tf, _) = super::TF[i];
             let d = PyDict::new(py);
+            if self.footprint[i].len() < 5 { return Ok(d); }
+            let a = analyze(&self.footprint[i])?;
             d.set_item(format!("imbalance_stacked_buy_live_{tf}"), a.4)?;
             d.set_item(format!("imbalance_stacked_sell_live_{tf}"), a.5)?;
             d.set_item(format!("imbalance_stacked_buy_zone_live_{tf}"), a.8.map(|(x,y)| vec![x,y]))?;
@@ -116,9 +123,7 @@ impl Imbalance {
             d.set_item(format!("imbalance_dominant_live_{tf}"), a.10)?;
             d.set_item(format!("imbalance_diagonal_buy_live_{tf}"), a.11.0)?;
             d.set_item(format!("imbalance_diagonal_sell_live_{tf}"), a.11.1)?;
-            for (k,v) in d.iter() { writes.push((k.extract()?, v.unbind())); }
-        }
-        Ok(writes)
+            Ok(d)
     }
     pub(crate) fn indicators<'py>(&self, py: Python<'py>, i: usize) -> PyResult<Bound<'py, PyDict>> {
         let (tf, _) = super::TF[i]; let h = &self.history[i];
