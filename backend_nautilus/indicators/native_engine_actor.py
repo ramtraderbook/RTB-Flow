@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '35970aa95f3989fe64148b28c472e93972194f5dd5aa1b9e69e89443b2a18268'
+NATIVE_ENGINE_SHA256 = '02d25a84b4b281f058ae5e66e802e4db1b6e86a4cda945b04198bfe0428be0a1'
 
 
 def _check_pre_epoch_bar(bar, tf):

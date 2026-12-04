@@ -138,6 +138,73 @@ def test_ns_near_midnight_and_resume(monkeypatch, tmp_path, offset):
     trade(actor, registry, engine, boundary + 500_000_000, 102.0)
 
 
+@pytest.mark.parametrize('use_bar', [False, True])
+def test_recorded_rows_are_passive_and_fail_only_on_drain(monkeypatch, tmp_path, use_bar):
+    good = row(START, 1.1, price='discarded invalid price')
+    malformed = row(START + 1000, 1.2)
+    malformed['longAccount'] = 'bad future value'
+    actor, registry, engine = pair(monkeypatch, tmp_path, [good, malformed])
+    trade(actor, registry, engine, START * 1_000_000, 110.0)
+    assert_writes_equal([('state', engine.net_positions_state())], [('state', actor._get_current_indicators())])
+    engine = pickle.loads(pickle.dumps(engine))
+    trade(actor, registry, engine, (START + 999) * 1_000_000, 111.0)
+    before = engine.net_positions_state()
+    registry.events.clear()
+    if use_bar:
+        value = bar(START + 1000, '1h')
+        py_call = lambda: actor.on_bar(value)
+        native_call = lambda: engine.net_positions_on_bar('1h', value.ts_event)
+    else:
+        value = tick(START + 1000, 112.0)
+        py_call = lambda: actor.on_trade_tick(value)
+        native_call = lambda: engine.net_positions_on_trade(value.ts_event, 112.0, 1.0)
+    with pytest.raises(ValueError) as expected:
+        py_call()
+    with pytest.raises(ValueError) as actual:
+        native_call()
+    assert str(actual.value) == str(expected.value) == "could not convert string to float: 'bad future value'"
+    assert registry.events == []
+    assert_writes_equal([('state', engine.net_positions_state())], [('state', before)])
+    assert_writes_equal([('state', engine.net_positions_state())], [('state', actor._get_current_indicators())])
+
+
+def test_host_recorded_row_error_after_prior_row_same_tick(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    rows = [row(START, 1.1, price='ignored'), row(START, 1.2)]
+    rows[1]['shortAccount'] = 'bad future value'
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events',
+                        lambda self: setattr(self, '_events', [dict(r) for r in rows]))
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = NetPositionsActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions', replay_start_ms=START)
+    value = tick(START, 123.0)
+    for _ in range(2):
+        with pytest.raises(ValueError) as expected:
+            actor.on_trade_tick(value)
+        with pytest.raises(ValueError) as actual:
+            host.on_trade_tick(value)
+        assert str(actual.value) == str(expected.value) == "could not convert string to float: 'bad future value'"
+        assert_writes_equal(right.events, left.events)
+        assert_writes_equal([('state', host._get_current_indicators())], [('state', actor._get_current_indicators())])
+    assert left.events == []
+
+
+def test_recorded_conversion_can_reenter_engine(monkeypatch, tmp_path):
+    actor, registry, engine = pair(monkeypatch, tmp_path)
+
+    class ReentrantFloat:
+        def __float__(self):
+            engine.net_positions_state()
+            return 0.55
+
+    event = row(START)
+    event['longAccount'] = ReentrantFloat()
+    actor._events = [event]
+    engine.net_positions_seed([event])
+    trade(actor, registry, engine, START * 1_000_000)
+
+
 def test_live_numeric_strings(monkeypatch, tmp_path):
     actor, registry, engine = pair(monkeypatch, tmp_path)
     event = row(START)

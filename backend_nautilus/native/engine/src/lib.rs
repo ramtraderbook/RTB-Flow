@@ -77,6 +77,24 @@ impl Bar {
 
 #[pyclass(module = "rtb_indicator_engine")]
 struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators, oi_tracker: oi_tracker::OiTracker, funding: funding::Funding, net_positions: net_positions::NetPositions }
+fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> PyResult<()> {
+    let ms = ns.div_euclid(1_000_000);
+    loop {
+        let pending = slf.borrow(py).net_positions.pending(py);
+        let Some((events, index, price)) = pending else { break; };
+        let events = events.bind(py);
+        if index >= events.len() { break; }
+        let event = events.get_item(index)?;
+        let timestamp = event.get_item("timestamp")?;
+        if !timestamp.rich_compare(ms, pyo3::basic::CompareOp::Le)?.is_truthy()? { break; }
+        let copied = py.import("builtins")?.getattr("dict")?.call1((event,))?.cast_into::<PyDict>()?;
+        copied.set_item("price", price)?;
+        let row = net_positions::NetPositions::parse_row(copied.as_any())?;
+        slf.borrow_mut(py).net_positions.feed_recorded(row)?;
+    }
+    Ok(())
+}
+
 #[pymethods]
 impl IndicatorEngine {
     #[new]
@@ -294,11 +312,17 @@ impl IndicatorEngine {
     fn funding_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.bar(py, tf, ts_event_ns) }
     fn funding_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.funding.snapshot(py) }
     fn net_positions_seed(slf: Py<Self>, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let rows = net_positions::NetPositions::parse_rows(events)?;
-        Ok(slf.borrow_mut(py).net_positions.seed(rows))
+        Ok(slf.borrow_mut(py).net_positions.seed(events.clone().unbind()))
     }
-    fn net_positions_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128, price: f64, _size: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.net_positions.trade(py, ts_event_ns, price) }
-    fn net_positions_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.net_positions.bar(py, tf, ts_event_ns) }
+    fn net_positions_on_trade(slf: Py<Self>, py: Python<'_>, ts_event_ns: i128, price: f64, _size: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        slf.borrow_mut(py).net_positions.set_price(price);
+        drain_net_positions(&slf, py, ts_event_ns)?;
+        slf.borrow_mut(py).net_positions.trade(py, ts_event_ns, price)
+    }
+    fn net_positions_on_bar(slf: Py<Self>, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        if tf == "1h" { drain_net_positions(&slf, py, ts_event_ns)?; }
+        slf.borrow_mut(py).net_positions.bar(py, tf, ts_event_ns)
+    }
     fn net_positions_on_data(slf: Py<Self>, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let row = net_positions::NetPositions::parse_row(event)?;
         slf.borrow_mut(py).net_positions.data(py, row)
@@ -329,7 +353,7 @@ impl IndicatorEngine {
         slots.push(self.general_accumulators.state().into_pyobject(py)?.into_any());
         slots.push(self.oi_tracker.state().into_pyobject(py)?.into_any());
         slots.push(self.funding.state().into_pyobject(py)?.into_any());
-        slots.push(self.net_positions.state().into_pyobject(py)?.into_any());
+        slots.push(self.net_positions.state(py).into_pyobject(py)?.into_any());
         let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
@@ -367,7 +391,7 @@ impl IndicatorEngine {
         // Restore into a detached engine: a later slot may still reject its state.
         let mut candidate = Self::new(py);
         candidate.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(funding)?; candidate.net_positions.restore(net_positions)?;
+        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(funding)?; candidate.net_positions.restore(py, net_positions)?;
         *self = candidate;
         Ok(())
     }
