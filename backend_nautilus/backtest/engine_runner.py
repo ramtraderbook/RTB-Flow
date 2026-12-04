@@ -113,6 +113,15 @@ def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=Non
     return VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_cvd_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "cvd" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="cvd", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
+    return CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms)
+
+
 def _make_sweep_actor(registry, data_dir, engine=None, replay_start_ms=0):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "sweep" in native_engine_selection():
@@ -152,9 +161,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "cvd" and "cvd" in selection:
+                return "CVDActor"
             if actor._native_slot == "sweep" and "sweep" in selection:
                 return "SweepActor"
             if actor._native_slot == "footprint" and "footprint" in selection:
@@ -1220,7 +1231,7 @@ def build_registry_and_actors(
     # ── 11. CVDActor ───────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding CVDActor...", flush=True)
-    cvd_actor = reg(CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms))
+    cvd_actor = reg(_make_cvd_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     cvd_actor._setup_bar_types()
     cvd_actor._seed_all_from_parquet(replay_start_ms)
 
@@ -1726,9 +1737,13 @@ def build_raw_actors_and_strategy(
         return needed is None or name in needed
 
     # ── Actor factory in canonical order ──
-    ohlcv_actor = _make_ohlcv_actor(registry, data_dir)
-    price_levels_actor = _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None))
-    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    shared_engine = None
+    if native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import load_native, NATIVE_ENGINE_SHA256
+        shared_engine = load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
+    ohlcv_actor = _make_ohlcv_actor(registry, data_dir, engine=shared_engine)
+    price_levels_actor = _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     aggressive_actor = _make_aggressive_actor(registry, data_dir, engine=shared_engine)
     shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None)
     vwap_mp_actor = _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
@@ -1754,7 +1769,7 @@ def build_raw_actors_and_strategy(
         ("PriceLevelsActor", price_levels_actor),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
+        ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),

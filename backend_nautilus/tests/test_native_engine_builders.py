@@ -12,6 +12,10 @@ from backend_nautilus.indicators import native_engine_actor as host
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 
+def test_cvd_is_a_supported_native_slot():
+    assert 'cvd' in SUPPORTED_NATIVE_SLOTS
+
+
 @pytest.mark.parametrize('selection', [
     ','.join(group)
     for count in range(1, len(SUPPORTED_NATIVE_SLOTS) + 1)

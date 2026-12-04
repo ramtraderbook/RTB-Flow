@@ -150,6 +150,7 @@ impl IndicatorEngine {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
         self.cvd.on_bar(py, i, ts_event_ns, ts_init_ns, regular, hidden)
     }
+    fn cvd_reset_timer(&mut self, group: &str, ts_ns: i64) -> PyResult<()> { self.cvd.reset_timer(group, ts_ns.div_euclid(86_400_000_000_000)) }
     fn cvd_confluence(&self, regular: Vec<Option<String>>, hidden: Vec<Option<String>>) -> PyResult<(bool, bool)> {
         if regular.len() != 3 || hidden.len() != 3 { return Err(PyValueError::new_err("invalid cvd confluence inputs")); }
         let count = |direction: &str| (0..3).filter(|&i| regular[i].as_deref() == Some(direction) || hidden[i].as_deref() == Some(direction)).count() >= 2;

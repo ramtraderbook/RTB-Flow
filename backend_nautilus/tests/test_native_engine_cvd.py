@@ -165,6 +165,46 @@ def test_edge_trade_and_bar(ts, price, size):
         close(actor, registry, engine, ts + 300000, '5m')
 
 
+@pytest.mark.parametrize('group, date, tf', [('daily', '2026-01-03', '5m'), ('weekly', '2026-01-05', '1h'), ('quarterly', '2026-04-01', '4h')])
+def test_host_calendar_timer_matches_actor(monkeypatch, tmp_path, group, date, tf):
+    from types import SimpleNamespace
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = CVDActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='cvd', replay_start_ms=START)
+    actor.publish_data = lambda *_args: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_args: None)
+    for obj in (actor, host):
+        monkeypatch.setattr(obj, f'_schedule_next_{group}_alert', lambda *_args: None, raising=False)
+        boundary = int(datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        obj.on_trade_tick(tick(boundary - 1000, 95000.0))
+        if obj is host:
+            obj._engine = pickle.loads(pickle.dumps(obj._engine))
+        getattr(obj, f'_on_{group}_reset_timer')(SimpleNamespace(ts_event=boundary * 1000000))
+        obj.on_bar(bar(boundary + TIMEFRAMES[tf] * 1000, tf))
+    assert_writes_equal(right.events, left.events)
+
+
+def test_host_on_start_uses_python_seed_paths(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = CVDActor(left, data_dir=tmp_path, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='cvd', replay_start_ms=START)
+    rows = [dict(open_time=START, volume=4.0, taker_buy_volume=3.0, close=100.0)]
+    monkeypatch.setattr(CVDActor, '_load_klines_bounded', lambda *_: object())
+    monkeypatch.setattr(CVDActor, '_resample_klines', lambda *_args, **_kwargs: rows)
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_args: None)
+    actor.publish_data = lambda *_args: None
+    for obj in (actor, host):
+        for name in ('_setup_bar_types', '_subscribe_all', '_schedule_resets'):
+            monkeypatch.setattr(obj, name, lambda: None)
+        obj.on_start()
+        obj.on_bar(bar(START + 300000, '5m'))
+    assert_writes_equal(right.events, left.events)
+
+
 def test_host_reads_cross_actor_confluence_at_each_bar(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

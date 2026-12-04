@@ -21,11 +21,11 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
 )
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
-from backend_nautilus.indicators.orderflow.cvd_actor import CVDSnapshot
+from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "bced3e9f27d5089a6556a588f8bbe44998a9704ddb783cf216ec7c953077d91d"
+NATIVE_ENGINE_SHA256 = "14784ba374f11f7b09045b6066b8a4396c98d794d4b3d9e26f609cbab7b21739"
 
 
 class NativeEngineActor(OHLCVActor):
@@ -53,7 +53,12 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "sweep":
+        if self._native_slot == "cvd":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._schedule_resets()
+            self._seed_all_from_parquet(self._replay_start_ms)
+        elif self._native_slot == "sweep":
             self._engine.sweep_seed(self._replay_start_ms)
             SweepActor.on_start(self)
         elif self._native_slot == "footprint":
@@ -74,6 +79,34 @@ class NativeEngineActor(OHLCVActor):
             AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
+
+    _schedule_resets = CVDActor._schedule_resets
+    _schedule_next_daily_alert = CVDActor._schedule_next_daily_alert
+    _schedule_next_weekly_alert = CVDActor._schedule_next_weekly_alert
+    _schedule_next_quarterly_alert = CVDActor._schedule_next_quarterly_alert
+
+    def _on_daily_reset_timer(self, event):
+        self._engine.cvd_reset_timer("daily", event.ts_event)
+        self._schedule_next_daily_alert(event.ts_event + 86_400 * 1_000_000_000)
+
+    def _on_weekly_reset_timer(self, event):
+        self._engine.cvd_reset_timer("weekly", event.ts_event)
+        self._schedule_next_weekly_alert(event.ts_event + 7 * 86_400 * 1_000_000_000)
+
+    def _on_quarterly_reset_timer(self, event):
+        self._engine.cvd_reset_timer("quarterly", event.ts_event)
+        self._schedule_next_quarterly_alert(_next_utc_quarter_start_ns(event.ts_event + 1_000_000_000))
+
+    def _seed_all_from_parquet(self, replay_start_ms=None):
+        reference = CVDActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+        original = reference._cvd_calc.seed_from_klines
+        def seed(tf, klines):
+            original(tf, klines)
+            self._engine.cvd_seed(tf, klines)
+        reference._cvd_calc.seed_from_klines = seed
+        now = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+        reference._seed_all_from_parquet(now)
+        self._is_warmed_up.update(reference._is_warmed_up)
 
     def _seed_footprint(self):
         if self._replay_start_ms <= 0:

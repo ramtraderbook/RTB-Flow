@@ -38,6 +38,29 @@ impl Default for Cvd {
     fn default() -> Self { Self { values: [0.0; 5], history: Default::default(), current_price: 0.0, bars_since_reset: [0; 5], last_date: None, last_weekly_reset: None, last_quarterly_reset: None } }
 }
 impl Cvd {
+    pub(crate) fn reset_timer(&mut self, group: &str, day: i64) -> PyResult<()> {
+        match group {
+            "daily" => {
+                if self.last_date.is_none_or(|last| last < day) {
+                    for i in [0, 1] { self.values[i] = 0.0; self.bars_since_reset[i] = 0; }
+                    self.last_date = Some(day);
+                }
+            }
+            "weekly" => {
+                if self.last_weekly_reset.is_none_or(|last| last < day) {
+                    self.values[2] = 0.0; self.bars_since_reset[2] = 0; self.last_weekly_reset = Some(day);
+                }
+            }
+            "quarterly" => {
+                if self.last_quarterly_reset.is_none_or(|last| last < day) {
+                    for i in [3, 4] { self.values[i] = 0.0; self.bars_since_reset[i] = 0; }
+                    self.last_quarterly_reset = Some(day);
+                }
+            }
+            _ => return Err(PyValueError::new_err("invalid cvd reset group")),
+        }
+        Ok(())
+    }
     pub(crate) fn advance_calendar(&mut self, day: i64) {
         if let Some(previous) = self.last_date {
             if day > previous {
