@@ -47,6 +47,14 @@ from backend_nautilus.native.engine_native import load_native
 NATIVE_ENGINE_SHA256 = '4d0fb3c97e5e5d33ab5c19bc57229d4ab1c01800ab1a4632bcf3cdc0ea12a42f'
 
 
+def _check_net_event(event):
+    if type(event) is not dict or any(type(key) is not str for key in event):
+        raise TypeError("net positions requires plain builtin events")
+    if any(type(event[key]) not in (int, float, str, bool, type(None))
+           for key in ("timestamp", "longAccount", "shortAccount", "longShortRatio", "price") if key in event):
+        raise TypeError("net positions requires plain builtin values")
+
+
 def _check_pre_epoch_bar(bar, tf):
     start = bar.ts_event // 1_000_000 - CVD_TIMEFRAMES[tf] * 1000
     if start < 0:
@@ -164,6 +172,10 @@ class NativeEngineActor(OHLCVActor):
         self._vp_refreshed_day_ms = 0
         if slot == "net_positions":
             reference = NetPositionsActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            if type(reference._events) is not list:
+                raise TypeError("net positions requires a plain builtin event list")
+            for event in reference._events:
+                _check_net_event(event)
             self._engine.net_positions_seed(reference._events)
         if slot in ("bar_stats", "oi_tracker"):
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
@@ -174,7 +186,13 @@ class NativeEngineActor(OHLCVActor):
         timeframes: Sequence[str] = _ALL_TFS,
     ) -> ImbalanceWarmupResult:
         """Reseed the native calculator and return the reference warmup result."""
+        if type(replay_start_ms) is not int or type(timeframes) not in (list, tuple) or any(type(tf) is not str for tf in timeframes):
+            raise TypeError("imbalance seed requires a builtin timestamp and timeframes")
         rows = list(trades)
+        if any(type(row) is not dict or any(type(key) is not str for key in row) or any(
+            key in row and type(row[key]) not in (int, float) for key in ('timestamp', 'price', 'quantity')
+        ) or ('is_buyer_maker' in row and type(row['is_buyer_maker']) is not bool) for row in rows):
+            raise TypeError("imbalance seed requires plain builtin rows")
         result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
         previous = self._imbalance_warmup_result
         if previous is not None:
@@ -286,6 +304,7 @@ class NativeEngineActor(OHLCVActor):
         return self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
 
     def inject_net_live(self, event):
+        _check_net_event(event)
         for key, value in self._engine.net_positions_on_data(event):
             self._registry.set(key, value)
 
@@ -409,6 +428,13 @@ class NativeEngineActor(OHLCVActor):
         reference = CVDActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
         original = reference._cvd_calc.seed_from_klines
         def seed(tf, klines):
+            if type(tf) is not str or type(klines) is not list or any(
+                type(row) is not dict or any(
+                    type(key) is not str or type(value) not in (int, float, str, bool, type(None))
+                    for key, value in row.items()
+                ) for row in klines
+            ):
+                raise TypeError("cvd seed requires plain builtin rows")
             original(tf, klines)
             converted = []
             for kline in klines:

@@ -196,6 +196,73 @@ def test_checkpoint_encode_does_not_hold_engine_borrow():
     assert calls == ['reentered']
 
 
+def test_imbalance_seed_rejects_reentrant_rows_before_mutation(tmp_path):
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='imbalance')
+    calls = []
+    class Row(dict):
+        def __getitem__(self, key):
+            calls.append(key)
+            return super().__getitem__(key)
+    row = Row(timestamp=0, price=100.0, quantity=1.0, is_buyer_maker=False)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.seed_from_aggtrades([row], replay_start_ms=300000)
+    assert calls == []
+    assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+    host.seed_from_aggtrades([dict(row)], replay_start_ms=300000, timeframes=('5m',))
+    assert host._imbalance_warmup_result.processed_trades == 1
+
+
+def test_cvd_seed_rejects_reentrant_rows_before_mutation(tmp_path, monkeypatch):
+    from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='cvd')
+    calls = []
+    class Row(dict):
+        def get(self, *args):
+            calls.append('get')
+            return super().get(*args)
+    row = Row(volume=2.0, taker_buy_base_vol=1.0, timestamp=0, close=100.0)
+    monkeypatch.setattr(CVDActor, '_seed_all_from_parquet',
+                        lambda actor, now: actor._cvd_calc.seed_from_klines('5m', [row]))
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host._seed_all_from_parquet(300000)
+    assert calls == []
+    assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+
+
+def test_net_positions_rejects_reentrant_live_event_before_mutation(tmp_path):
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='net_positions')
+    calls = []
+    class Number(float):
+        def __float__(self):
+            calls.append('float')
+            return super().__float__()
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.inject_net_live(dict(timestamp=0, longAccount=Number(0.5)))
+    assert calls == []
+    assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+
+
+def test_net_positions_rejects_recorded_hook_before_seed(tmp_path, monkeypatch):
+    from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
+    calls = []
+    class Row(dict):
+        def __getitem__(self, key):
+            calls.append(key)
+            return super().__getitem__(key)
+    row = Row(timestamp=0, longAccount=0.5)
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events',
+                        lambda actor: setattr(actor, '_events', [row]))
+    with pytest.raises(TypeError):
+        NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='net_positions')
+    assert calls == []
+
+
 def test_absorption_seed_rejects_reentrant_rows_before_mutation(tmp_path):
     host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='absorption')
     calls = []
