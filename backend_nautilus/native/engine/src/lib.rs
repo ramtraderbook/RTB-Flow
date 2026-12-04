@@ -30,6 +30,22 @@ mod net_positions;
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
 
+fn missing_sim_time_after_borrow(py: Python<'_>, error: PyErr, prefix: &str) -> PyErr {
+    if error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py) {
+        if let Ok(message) = error.value(py).str().and_then(|s| Ok(s.to_str()?.to_owned())) {
+            if message.starts_with(prefix) {
+                return match py.import("backend_nautilus.indicators.errors")
+                    .and_then(|m| m.getattr("MissingSimTimeError"))
+                    .and_then(|class| class.call1((message,))) {
+                        Ok(value) => PyErr::from_value(value),
+                        Err(error) => error,
+                    };
+            }
+        }
+    }
+    error
+}
+
 fn calendar_ms_i64(py: Python<'_>, ts_ms: i128) -> PyResult<i64> {
     match i64::try_from(ts_ms) {
         Ok(value) => Ok(value),
@@ -146,8 +162,9 @@ impl IndicatorEngine {
     fn seed_vwap_multiperiod(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
         self.vwap_multiperiod.seed(py, anchor_ms, hourly, daily)
     }
-    fn vwap_multiperiod_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
-        self.vwap_multiperiod.tick(py, ts_ns, price, qty)
+    fn vwap_multiperiod_on_trade(slf: &Bound<'_, Self>, py: Python<'_>, ts_ns: i128, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+        let result = { slf.borrow_mut().vwap_multiperiod.tick(py, ts_ns, price, qty) };
+        result.map_err(|error| missing_sim_time_after_borrow(py, error, "MultiPeriodVWAPCalculator.update_with_trade() requiere"))
     }
     fn vwap_multiperiod_on_bar(&mut self, py: Python<'_>, ts_ns: i128, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         self.vwap_multiperiod.bar(py, ts_ns, high, low, close, qty)
@@ -168,8 +185,9 @@ impl IndicatorEngine {
     fn volume_profile_seed_klines(&mut self, hourly: &Bound<'_, PyList>, daily: &Bound<'_, PyList>) -> PyResult<()> {
         self.volume_profile.seed_klines(hourly, daily)
     }
-    fn volume_profile_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
-        self.volume_profile.on_trade(py, ts_ns, price, qty, maker)
+    fn volume_profile_on_trade<'py>(slf: &Bound<'py, Self>, py: Python<'py>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
+        let result = { slf.borrow_mut().volume_profile.on_trade(py, ts_ns, price, qty, maker) };
+        result.map_err(|error| missing_sim_time_after_borrow(py, error, "VolumeProfileCalculator."))
     }
     fn volume_profile_debug_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.volume_profile.debug(py)

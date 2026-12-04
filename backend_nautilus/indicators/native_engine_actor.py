@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '4d0fb3c97e5e5d33ab5c19bc57229d4ab1c01800ab1a4632bcf3cdc0ea12a42f'
+NATIVE_ENGINE_SHA256 = 'c3cab0ed9d8cb29a409014dd79404ec16f93f798b071209b787ee0f0c5c1388b'
 
 
 def _check_net_event(event):
@@ -488,6 +488,15 @@ class NativeEngineActor(OHLCVActor):
         if self._replay_start_ms > 0:
             hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
             daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+            if type(self._replay_start_ms) is not int or any(
+                type(rows) is not list or any(
+                    type(row) is not dict or any(type(key) is not str for key in row) or any(
+                        key in row and type(row[key]) not in (int, float)
+                        for key in ('timestamp', 'high', 'low', 'close', 'volume')
+                    ) for row in rows
+                ) for rows in (hourly, daily)
+            ):
+                raise TypeError("vwap multiperiod seed requires plain builtin rows")
             if self._replay_start_ms > 2**63 - 1:
                 from datetime import datetime, timezone
                 datetime.fromtimestamp(self._replay_start_ms / 1000, tz=timezone.utc)

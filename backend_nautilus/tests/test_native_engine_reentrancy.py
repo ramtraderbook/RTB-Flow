@@ -169,6 +169,57 @@ def test_volume_profile_seed_rejects_date_subclass_before_engine_change(tmp_path
     assert host._engine.__getstate__() == before
 
 
+def test_vwap_exception_constructor_can_reenter_engine(monkeypatch):
+    from backend_nautilus.indicators import errors
+    engine = IndicatorEngine()
+    original = errors.MissingSimTimeError
+    class ReentrantError(original):
+        def __init__(self, *args):
+            engine.key_table()
+            super().__init__(*args)
+    monkeypatch.setattr(errors, 'MissingSimTimeError', ReentrantError)
+    with pytest.raises(ReentrantError, match='MultiPeriodVWAPCalculator.update_with_trade'):
+        engine.vwap_multiperiod_on_trade(0, 100.0, 1.0)
+
+
+def test_volume_profile_exception_constructor_can_reenter_engine(monkeypatch):
+    from backend_nautilus.indicators import errors
+    from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator
+    engine = IndicatorEngine()
+    calc = VolumeProfileCalculator()
+    calc._naked.add(90000.0, '1D', '2026-07-01T00:00:00Z', 1.0)
+    engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts,
+                                           calc._naked.get_all_by_category())
+    original = errors.MissingSimTimeError
+    class ReentrantError(original):
+        def __init__(self, *args):
+            engine.key_table()
+            super().__init__(*args)
+    monkeypatch.setattr(errors, 'MissingSimTimeError', ReentrantError)
+    with pytest.raises(ReentrantError, match='VolumeProfileCalculator._calc_age_days'):
+        engine.volume_profile_on_trade(0, 100000.0, 1.0, False)
+
+
+def test_vwap_seed_rejects_hook_rows_before_mutation(tmp_path, monkeypatch):
+    from backend_nautilus.indicators import native_engine_actor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path,
+                             slot='vwap_multiperiod', replay_start_ms=300000)
+    calls = []
+    class Row(dict):
+        def __getitem__(self, key):
+            calls.append(key)
+            return super().__getitem__(key)
+    row = Row(timestamp=0, high=110.0, low=90.0, close=100.0, volume=1.0)
+    monkeypatch.setattr(native_engine_actor, 'aggregate_klines_1h', lambda *args: [row])
+    monkeypatch.setattr(native_engine_actor, 'aggregate_klines_1d', lambda *args: [])
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host._seed()
+    assert calls == []
+    assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+
+
 def test_checkpoint_rejects_pickle_reducers_without_executing_them(capsys):
     import pickle
     class Payload:
