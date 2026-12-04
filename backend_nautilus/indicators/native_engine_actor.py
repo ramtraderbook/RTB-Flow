@@ -26,7 +26,7 @@ from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "caf3a938b447c17df1852673f0a8de33673604535ab947a221015aeda605d698"
+NATIVE_ENGINE_SHA256 = "49eb733a000cb08e1a5ebca81cd5275906c2a3b8aa47b6b3870e16b354d2be0d"
 
 
 class NativeEngineActor(OHLCVActor):

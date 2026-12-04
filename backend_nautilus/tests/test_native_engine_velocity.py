@@ -120,7 +120,7 @@ def test_malformed_checkpoint_rejected():
     engine = IndicatorEngine()
     engine.velocity_seed()
     state = list(pickle.loads(engine.__getstate__()))
-    state[-1] = ()
+    state[engine.checkpoint_slot_names().index('velocity')] = ()
     with pytest.raises(ValueError, match='invalid velocity state'):
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 

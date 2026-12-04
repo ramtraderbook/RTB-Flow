@@ -127,7 +127,7 @@ def test_malformed_checkpoint():
     engine = IndicatorEngine()
     engine.extras_seed()
     state = list(pickle.loads(engine.__getstate__()))
-    state[-1] = ()
+    state[engine.checkpoint_slot_names().index('extras')] = ()
     with pytest.raises(ValueError, match='invalid extras state'):
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 

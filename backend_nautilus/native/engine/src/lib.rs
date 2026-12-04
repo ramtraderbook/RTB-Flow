@@ -13,6 +13,7 @@ mod footprint;
 mod sweep;
 mod cvd;
 mod delta;
+mod imbalance;
 
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
@@ -50,11 +51,12 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance }
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default() } }
+    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default() } }
+    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance"] }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
@@ -177,6 +179,14 @@ impl IndicatorEngine {
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.delta.indicators(py, i)?)?; }
         Ok(result)
     }
+    fn imbalance_seed(&mut self, trades: &Bound<'_, PyAny>, replay_start_ms: i64, timeframes: Vec<String>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.seed(trades, replay_start_ms, timeframes) }
+    fn imbalance_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_trade(py, ts_ms, price, size, is_buyer_maker) }
+    fn imbalance_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+    fn imbalance_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.imbalance.indicators(py, i)?)?; }
+        Ok(result)
+    }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
@@ -189,14 +199,15 @@ impl IndicatorEngine {
     fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bars: Vec<Option<BarState>> = self.bars.iter().map(|b| b.as_ref().map(Bar::state)).collect();
         let hist: Vec<Vec<BarState>> = self.history.iter().map(|h| h.iter().map(Bar::state).collect()).collect();
-        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist, self.price_levels.state(), self.aggressive.state(), self.vwap_multiperiod.state(), self.volume_profile.state(py)?, self.bar_stats.state(py)?, self.footprint.state(), self.sweep.state(), self.cvd.state(), self.delta.state()),))?.cast_into::<PyBytes>()?)
+        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist, self.price_levels.state(), self.aggressive.state(), self.vwap_multiperiod.state(), self.volume_profile.state(py)?, self.bar_stats.state(py)?, self.footprint.state(), self.sweep.state(), self.cvd.state(), self.delta.state(), self.imbalance.state()),))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let (bars, hist, levels, aggressive, vwap, vp, bar_stats, footprint, sweep, cvd, delta): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState, Py<PyAny>, Py<PyTuple>, footprint::FootprintState, sweep::SweepState, cvd::CvdState, Py<PyAny>) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
+        let (bars, hist, levels, aggressive, vwap, vp, bar_stats, footprint, sweep, cvd, delta, imbalance): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState, Py<PyAny>, Py<PyTuple>, footprint::FootprintState, sweep::SweepState, cvd::CvdState, Py<PyAny>, Py<PyAny>) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
         let delta: delta::DeltaState = delta.extract(py).map_err(|_| PyValueError::new_err("invalid delta state"))?;
+        let imbalance: imbalance::ImbalanceState = imbalance.extract(py).map_err(|_| PyValueError::new_err("invalid imbalance state"))?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
         self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint)?; self.sweep.restore(sweep)?; self.cvd.restore(cvd)?; self.delta.restore(delta)?; Ok(())
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint)?; self.sweep.restore(sweep)?; self.cvd.restore(cvd)?; self.delta.restore(delta)?; self.imbalance.restore(imbalance)?; Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;

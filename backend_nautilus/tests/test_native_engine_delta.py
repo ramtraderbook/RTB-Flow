@@ -127,7 +127,7 @@ def test_rejects_malformed_delta_checkpoint():
     engine = IndicatorEngine()
     engine.delta_seed('5m', [])
     state = list(pickle.loads(engine.__getstate__()))
-    state[-1] = ()
+    state[engine.checkpoint_slot_names().index('delta')] = ()
     with pytest.raises(ValueError, match='invalid delta state'):
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 

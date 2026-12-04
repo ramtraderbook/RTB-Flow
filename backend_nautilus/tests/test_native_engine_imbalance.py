@@ -130,7 +130,7 @@ def test_rejects_malformed_checkpoint():
     engine = IndicatorEngine()
     engine.imbalance_seed([], START, list(TIMEFRAMES))
     state = list(pickle.loads(engine.__getstate__()))
-    state[-1] = ()
+    state[engine.checkpoint_slot_names().index('imbalance')] = ()
     with pytest.raises(ValueError, match='invalid imbalance state'):
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 
