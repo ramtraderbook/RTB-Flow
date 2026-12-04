@@ -196,6 +196,25 @@ def test_checkpoint_encode_does_not_hold_engine_borrow():
     assert calls == ['reentered']
 
 
+def test_delta_seed_rejects_reentrant_rows_before_mutation(tmp_path, monkeypatch):
+    from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='delta')
+    calls = []
+    class Row(dict):
+        def get(self, *args):
+            calls.append('get')
+            host._engine.key_table()
+            return super().get(*args)
+    row = Row(volume=2.0, taker_buy_base_vol=1.0, timestamp=300000.0)
+    monkeypatch.setattr(DeltaActor, '_seed_all', lambda actor, now: actor._delta_calc.seed_from_klines('5m', [row]))
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host._seed_all(300000)
+    assert calls == []
+    assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+
+
 class RecordingRegistry(RegistryAdapter):
     def __init__(self):
         super().__init__()

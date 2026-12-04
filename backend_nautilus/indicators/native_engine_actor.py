@@ -367,6 +367,13 @@ class NativeEngineActor(OHLCVActor):
                                strict_warmup=self._strict_warmup, replay_start_ms=replay_start_ms)
         original = reference._delta_calc.seed_from_klines
         def seed(tf, klines):
+            if type(tf) is not str or type(klines) is not list or any(
+                type(row) is not dict or any(
+                    type(key) is not str or type(value) not in (int, float, str, bool, type(None))
+                    for key, value in row.items()
+                ) for row in klines
+            ):
+                raise TypeError("delta seed requires plain builtin rows")
             original(tf, klines)
             self._engine.delta_seed(tf, klines)
         reference._delta_calc.seed_from_klines = seed
