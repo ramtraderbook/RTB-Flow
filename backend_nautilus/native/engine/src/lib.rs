@@ -210,10 +210,10 @@ impl IndicatorEngine {
         self.trapped.on_trade(price, size, is_buyer_maker)?;
         Ok(Vec::new())
     }
-    fn trapped_on_bar(&mut self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn trapped_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.trapped.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn trapped_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
-        for (tf, _) in TF { result.set_item(tf, PyDict::new(py))?; }
+        for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.trapped.indicators(py, i)?)?; }
         Ok(result)
     }
     fn level_rejection_seed(&mut self) { self.level_rejection.seed(); }
