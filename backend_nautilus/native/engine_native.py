@@ -8,8 +8,8 @@ import pickletools
 
 from backend_nautilus.native.footprint_native import _open_locked_artifact
 
-SOURCE_SHA256 = '7a9e62d5ddc5053fd7ead679fdff6212f7b6941f6bd02c30c8be8f66386cedbf'
-PINNED_SHA256 = '7f7c48294719c602933d29825b63d7ae0e9500d232b601379f0d8595caeb75c0'
+SOURCE_SHA256 = 'e0c1d54250ef13dd0447f8d4a07479d0710e96448f2c451067e48484eb2027ea'
+PINNED_SHA256 = '5047a8d87a3d3c9752f0bdc282793f06efcce364af33edb747eac7b2ba830ff5'
 PYD_PATH = Path(__file__).resolve().parent / "artifacts" / PINNED_SHA256[:16] / "rtb_indicator_engine.pyd"
 _loaded = None
 
@@ -69,7 +69,7 @@ def _safe_load_checkpoint(data):
             raise ValueError('invalid engine state')
     except Exception as exc:
         raise ValueError('invalid engine state') from exc
-    if type(value) is tuple and len(value) == 26:
+    if type(value) is tuple and len(value) == 27:
         funding = value[22]
         if type(funding) is tuple and len(funding) == 8:
             next_time = funding[3]

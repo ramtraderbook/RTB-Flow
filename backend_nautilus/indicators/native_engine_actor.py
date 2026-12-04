@@ -48,7 +48,7 @@ from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '7f7c48294719c602933d29825b63d7ae0e9500d232b601379f0d8595caeb75c0'
+NATIVE_ENGINE_SHA256 = '5047a8d87a3d3c9752f0bdc282793f06efcce364af33edb747eac7b2ba830ff5'
 
 
 def _oi_signals_values(oi, delta_get, bar):
