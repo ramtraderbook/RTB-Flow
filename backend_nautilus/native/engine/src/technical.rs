@@ -227,6 +227,39 @@ pub(crate) struct TechnicalSlot {
     rolling: RollingWindows, values: [Option<f64>; 30],
 }
 impl TechnicalSlot {
+    /// Owned builtin-only snapshot for one timeframe, in declaration order.
+    pub(crate) fn checkpoint<'py>(&self, py: pyo3::Python<'py>) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyTuple>> {
+        use pyo3::prelude::*;
+        use pyo3::types::{PyList, PyTuple};
+        macro_rules! tuple {
+            ($($value:expr),* $(,)?) => {{
+                let items: Vec<Bound<'py, PyAny>> = vec![$($value.into_pyobject(py)?.as_any().clone()),*];
+                PyTuple::new(py, items)?
+            }};
+        }
+        let averages = &self.averages;
+        let macd = &self.macd;
+        let volatility = |v: &Volatility| -> PyResult<Bound<'py, PyTuple>> {
+            Ok(tuple!(v.count, v.previous_close, v.atr14, v.atr20, v.middle))
+        };
+        let directional = &self.directional;
+        let oscillators = &self.oscillators;
+        let rolling = &self.rolling;
+        let queue = |v: &std::collections::VecDeque<f64>| PyList::new(py, v.iter().copied());
+        Ok(tuple!(
+            tuple!(averages.count, averages.ema.to_vec(), queue(&averages.sma_window)?, tuple!(averages.cross.prev_sign)),
+            tuple!(macd.count, macd.signal_count, macd.fast, macd.slow, macd.signal, tuple!(macd.cross.prev_sign)),
+            tuple!(queue(&self.bollinger.prices)?),
+            volatility(&self.volatility)?,
+            tuple!(directional.count, directional.previous, directional.positive, directional.negative,
+                volatility(&directional.atr)?, directional.dx_seed.clone(), directional.adx, directional.adx_fed),
+            tuple!(oscillators.count, oscillators.previous, oscillators.gain, oscillators.loss,
+                queue(&oscillators.highs)?, queue(&oscillators.lows)?, queue(&oscillators.fast)?,
+                queue(&oscillators.slow)?, tuple!(oscillators.cross.prev_sign), oscillators.stoch_count),
+            tuple!(queue(&rolling.highs)?, queue(&rolling.lows)?, queue(&rolling.closes)?),
+            self.values.to_vec(),
+        ))
+    }
     pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) {
         let v = self.volatility.update(high, low, close);
         let b = self.bollinger.update(high, low, close);
