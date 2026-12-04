@@ -158,6 +158,48 @@ def test_weekend_checkpoint_resume_oracle(engine_selection):
     pytest.xfail("resume startup adds 10 Funding, 145 Liquidation and 8 NetPositions writes; all 576 snapshots match")
 
 
+def test_mixed_dispatch_order(tmp_path):
+    # Use the existing full-engine tape path in isolated processes, with no
+    # dependency on committed real-day goldens or the caller's selection.
+    script = """
+import json, os, sys
+from backend_nautilus.tests.rust_engine_oracle.recorder import Recorder
+from backend_nautilus.tests.rust_engine_oracle.run_tape import run
+
+os.environ['RTB_NATIVE_ENGINE'] = sys.argv[1]
+publications = {}
+original = Recorder.write
+def record(self, channel, key, value):
+    if channel == 'publish_data':
+        name = key[0].rsplit('.', 1)[-1]
+        publications[name] = publications.get(name, 0) + 1
+    return original(self, channel, key, value)
+Recorder.write = record
+result = run('boundaries')
+with open(sys.argv[2], 'w', encoding='utf-8') as output:
+    json.dump({'result': result, 'publications': publications}, output)
+"""
+    recordings = []
+    for selection in ("", "delta,footprint"):
+        output = tmp_path / ("mixed.json" if selection else "python.json")
+        completed = subprocess.run([sys.executable, "-B", "-c", script, selection, str(output)],
+                                   capture_output=True, text=True, timeout=240)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        recordings.append(json.loads(output.read_text(encoding="utf-8")))
+
+    python, mixed = recordings
+    for recording in recordings:
+        result = recording["result"]
+        assert result["global_registry"]["writes"] > 0
+        assert result["coverage"]["unattributed_registry_writes"] == 0
+        assert result["coverage"]["registry_writes_by_actor"]["DeltaActor"] > 0
+        assert recording["publications"].get("DeltaSnapshot", 0) > 0
+    assert mixed["publications"] == python["publications"]
+    from backend_nautilus.tests.rust_engine_oracle.golden_format import compare_golden, to_v2
+    error = compare_golden(mixed["result"], to_v2(python["result"]))
+    assert error is None, error
+
+
 def test_global_write_order_detects_interleaving():
     def recording(order):
         recorder = Recorder()
