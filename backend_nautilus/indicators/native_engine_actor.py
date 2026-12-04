@@ -31,6 +31,7 @@ from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, TIMEFRAMES
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _ALL_TFS, _bar_type_to_tf as _imbalance_tf
 from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor, AbsorptionSnapshot, _make_bar_type_agg as _absorption_bar, _bar_type_to_tf as _absorption_tf
+from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor, TrappedSnapshot, _bar_type_to_tf as _trapped_tf
 from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
@@ -92,7 +93,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -132,7 +133,9 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "level_rejection":
+        if self._native_slot == "trapped":
+            TrappedActor.on_start(self)
+        elif self._native_slot == "level_rejection":
             self._setup_bar_types()
             self._subscribe_all()
             self._seed_all()
@@ -322,6 +325,10 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "trapped":
+            for key, value in self._engine.trapped_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "level_rejection":
             for key, value in self._engine.level_rejection_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
@@ -406,6 +413,17 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "trapped":
+            tf = _trapped_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.trapped_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = TrappedSnapshot(**value)
+                    self.publish_data(DataType(TrappedSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "level_rejection":
             tf = _bar_type_to_tf(bar.bar_type)
             if tf not in ("1h", "4h"):

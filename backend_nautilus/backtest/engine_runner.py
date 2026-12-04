@@ -140,6 +140,15 @@ def _make_level_rejection_actor(registry, data_dir, engine=None):
     return LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)
 
 
+def _make_trapped_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "trapped" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="trapped", engine=engine)
+    from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
+    return TrappedActor(registry=registry, data_dir=data_dir)
+
+
 def _make_absorption_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "absorption" in native_engine_selection():
@@ -226,9 +235,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "trapped" and "trapped" in selection:
+                return "TrappedActor"
             if actor._native_slot == "level_rejection" and "level_rejection" in selection:
                 return "LevelRejectionActor"
             if actor._native_slot == "flow_ema" and "flow_ema" in selection:
@@ -1383,7 +1394,7 @@ def build_registry_and_actors(
     # ── 14. TrappedActor ──────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding TrappedActor...", flush=True)
-    trapped_actor = reg(TrappedActor(registry=registry, data_dir=data_dir))
+    trapped_actor = reg(_make_trapped_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         trapped_actor._bar_types[tf] = _trap_bar(instrument_id, tf)
 
@@ -1846,7 +1857,7 @@ def build_raw_actors_and_strategy(
         ("AbsorptionActor", _make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("ImbalanceActor", _make_imbalance_actor(registry, data_dir, replay_start_ms,
                                                   resolved_imbalance_warmup_trades, engine=shared_engine)),
-        ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
+        ("TrappedActor", _make_trapped_actor(registry, data_dir, engine=shared_engine)),
         ("SweepActor", sweep_actor),
         ("FootprintActor", footprint_actor),
         ("AggTradeOrderFlowExtrasActor", _make_extras_actor(registry, data_dir, engine=shared_engine)),

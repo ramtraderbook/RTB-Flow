@@ -90,6 +90,20 @@ def test_absorption_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     assert _compute_hash_for_backend_nautilus() != python_hash
 
 
+def test_trapped_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
+    assert 'trapped' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_trapped_actor(RegistryAdapter(), tmp_path), TrappedActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'trapped')
+    native = engine_runner._make_trapped_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'trapped'
+    assert engine_runner._canonical_actor_name(native) == 'TrappedActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_imbalance_is_a_supported_native_slot():
     assert 'imbalance' in SUPPORTED_NATIVE_SLOTS
 
@@ -128,7 +142,7 @@ def _representative_selections():
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
         'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
-        'LevelRejectionActor': 'level_rejection',
+        'LevelRejectionActor': 'level_rejection', 'TrappedActor': 'trapped',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
     assert set(ordered) == SUPPORTED_NATIVE_SLOTS
