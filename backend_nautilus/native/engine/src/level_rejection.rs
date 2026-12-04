@@ -71,35 +71,6 @@ impl LevelRejection {
         self.state.3.0 = now;
         self.writes(py)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts: i128, values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        if tf != "1h" && tf != "4h" { return Ok(Vec::new()); }
-        let builtins = py.import("builtins")?;
-        let read = |key: String| -> PyResult<Option<f64>> {
-            let value = values.call_method1("get", (key,))?;
-            if !value.is_truthy()? { return Ok(None); }
-            let number: f64 = builtins.getattr("float")?.call1((&value,))?.extract()?;
-            Ok(if number > 0.0 { Some(number) } else { None })
-        };
-        let mut levels = Vec::new();
-        for (kind, key) in [("VPOC", format!("footprint_vpoc_{tf}")), ("VAH", format!("footprint_vah_{tf}")), ("VAL", format!("footprint_val_{tf}")), ("NAKED_VPOC", format!("naked_vpoc_nearest_above_{tf}")), ("NAKED_VPOC", format!("naked_vpoc_nearest_below_{tf}"))] {
-            if let Some(price) = read(key)? { levels.push((price, kind.to_string())); }
-        }
-        if !levels.is_empty() {
-            levels.extend(self.state.0.iter().filter(|(_, kind)| kind == "VWAP").cloned());
-            self.state.0 = levels;
-        }
-        if let Some(vwap) = read("vwap_session".into())? {
-            self.state.0.retain(|(_, kind)| kind != "VWAP");
-            self.state.0.push((vwap, "VWAP".into()));
-        }
-        if self.state.3.1 > 0.0 {
-            let now = ts as f64 / 1e9;
-            self.update(self.state.3.1, now);
-            self.state.3.0 = now;
-            return self.writes(py);
-        }
-        Ok(Vec::new())
-    }
     pub(crate) fn indicators<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("level_rejection_long", self.state.2.0)?;

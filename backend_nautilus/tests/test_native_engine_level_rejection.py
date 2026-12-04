@@ -3,8 +3,7 @@
 level_rejection_seed() initializes the tick-driven calculator (no historical
 warmup). level_rejection_on_trade(ts_event_ns, price, size, is_buyer_maker)
 returns ordered writes; nanoseconds are required for Python's float throttle.
-level_rejection_on_bar(tf, ts_event_ns, registry_values) receives a mapping of
-cross-actor registry values, and returns ordered writes. level_rejection_state()
+The host performs phased bar reads and updates. level_rejection_state()
 returns get_indicators(). This actor consumes and publishes no Data objects and
 has no calendar timers. The host performs the same full on_start lifecycle.
 """
@@ -74,13 +73,18 @@ def close(actor, registry, engine, ts, tf, values=None):
     keys += [f'naked_vpoc_nearest_{side}_{tf}' for side in ('above', 'below')]
     keys.append('vwap_session')
     inputs = {key: registry.get(key) for key in keys}
+    native_registry = RecordingRegistry()
+    for key, value in inputs.items():
+        native_registry.set(key, value)
+    native_registry.events.clear()
+    host = NativeEngineActor(native_registry, slot='level_rejection', engine=engine)
     expected = outcome(lambda: actor.on_bar(b))
-    actual = outcome(lambda: engine.level_rejection_on_bar(tf, b.ts_event, inputs))
+    actual = outcome(lambda: host.on_bar(b))
     if expected[0] == 'error':
         assert actual == expected
     else:
         assert actual[0] == 'ok', actual
-        assert_writes_equal(actual[1], registry.events)
+        assert_writes_equal(native_registry.events, registry.events)
 
 
 def test_order_throttle_rejection_timeout_and_ttl():

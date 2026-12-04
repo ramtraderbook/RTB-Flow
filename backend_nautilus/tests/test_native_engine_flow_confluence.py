@@ -2,9 +2,8 @@
 
 flow_confluence_seed() marks all five timeframes warmed, with no writes.
 flow_confluence_on_trade(ts_ns, price, size, is_buyer_maker) returns no writes;
-flow_confluence_on_bar(tf, ts_event_ns, ts_init_ns, inputs) returns the three
-ordered flat writes. inputs is a dict of the seven current registry values,
-including the absorption fallback; missing keys are None. The actor is pure,
+The host reads the registry and emits the three ordered flat writes.
+The actor is pure,
 reads no trade/bar fields, consumes and publishes no Data objects, and has no
 calendar timers. flow_confluence_state() returns the per-TF warmup flags.
 The host must subscribe exactly like full Python on_start (including trades),
@@ -39,6 +38,11 @@ class RecordingRegistry(RegistryAdapter):
         self.events.append((key, value))
 
 
+@pytest.mark.parametrize('name', ['level_rejection_on_bar', 'flow_confluence_on_bar'])
+def test_cross_read_bar_getter_interfaces_are_not_exposed(name):
+    assert not hasattr(IndicatorEngine(), name)
+
+
 def pair():
     registry = RecordingRegistry()
     return FlowConfluenceActor(registry), registry, IndicatorEngine()
@@ -52,9 +56,15 @@ def close(actor, registry, engine, tf, ts):
     value = bar(ts // 1_000_000, tf)
     value.ts_event = ts
     registry.events.clear()
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    native_registry = RecordingRegistry()
+    for key, item in inputs(registry).items():
+        native_registry.set(key, item)
+    native_registry.events.clear()
+    host = NativeEngineActor(native_registry, slot='flow_confluence', engine=engine)
     actor.on_bar(value)
-    actual = engine.flow_confluence_on_bar(tf, value.ts_event, value.ts_init, inputs(registry))
-    assert_writes_equal(actual, registry.events)
+    host.on_bar(value)
+    assert_writes_equal(native_registry.events, registry.events)
 
 
 def outcome(fn):
