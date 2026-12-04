@@ -274,6 +274,7 @@ def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
     from pathlib import Path
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+    from backend_nautilus.live.actor_lookup import find_actor
     from scripts import run_live_nautilus as live
 
     # Evaluate the actual discovery expression from the launcher, without starting
@@ -291,8 +292,8 @@ def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
                  else OITrackerActor(registry, data_dir=tmp_path))
         others = [NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot=slot)
                   for slot in sorted(SUPPORTED_NATIVE_SLOTS - {'oi_tracker'})]
-        assert eval(discovery, {'actors_all': others}) is None
-        found = eval(discovery, {'actors_all': [*others, actor]})
+        assert eval(discovery, {'actors_all': others, 'find_actor': find_actor}) is None
+        found = eval(discovery, {'actors_all': [*others, actor], 'find_actor': find_actor})
         assert found is actor
         poller = live._OIPollerThread(found)
         monkeypatch.setattr(poller, '_fetch_oi', lambda: (1000.0, float(START)))
