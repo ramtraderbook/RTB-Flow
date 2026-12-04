@@ -7,15 +7,28 @@ import pickle
 import os
 import hashlib
 import sys
-from backend_nautilus.native.engine_native import IndicatorEngine
-
-path = Path(os.environ.get('DISPATCH_PROBE_DLL', Path(__file__).parent / 'target/debug/dispatch_probe.dll')).resolve(strict=True)
-if 'DISPATCH_PROBE_SHA256' in os.environ:
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ['DISPATCH_PROBE_SHA256']
-print('dispatch probe binary:', path, hashlib.sha256(path.read_bytes()).hexdigest())
-spec = importlib.util.spec_from_file_location('dispatch_probe', path, loader=ExtensionFileLoader('dispatch_probe', str(path)))
-probe = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(probe)
+# Separate process/mode: do not load the production engine or Pair extension first.
+if os.environ.get('SHARED_DISPATCH_TEST') == '1':
+    path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
+    expected = os.environ['SHARED_DISPATCH_SHA256']
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if len(expected) != 64 or actual != expected.lower():
+        raise ValueError(f'SHA-256 mismatch for {path}: {actual}')
+    print('shared dispatch binary:', path, actual, flush=True)
+    loader = ExtensionFileLoader('rtb_indicator_engine', str(path))
+    spec = importlib.util.spec_from_file_location(loader.name, path, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    IndicatorEngine = module.IndicatorEngine
+else:
+    from backend_nautilus.native.engine_native import IndicatorEngine
+    path = Path(os.environ.get('DISPATCH_PROBE_DLL', Path(__file__).parent / 'target/debug/dispatch_probe.dll')).resolve(strict=True)
+    if 'DISPATCH_PROBE_SHA256' in os.environ:
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ['DISPATCH_PROBE_SHA256']
+    print('dispatch probe binary:', path, hashlib.sha256(path.read_bytes()).hexdigest())
+    spec = importlib.util.spec_from_file_location('dispatch_probe', path, loader=ExtensionFileLoader('dispatch_probe', str(path)))
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
 
 class PairTests(unittest.TestCase):
     def test_single_entry_matches_split_with_reentry_and_failure(self):
@@ -263,5 +276,66 @@ class PairTests(unittest.TestCase):
             self.fail('publication should fail')
         self.assertEqual(run(False), run(True))
         self.assertEqual(run(True)[0], [('vpin_value', None)])
+
+@unittest.skipUnless(os.environ.get('SHARED_DISPATCH_TEST') == '1', 'explicit shared dispatch mode only')
+class SharedDispatchTests(unittest.TestCase):
+    def run_case(self, combined, fail_tick=False, reenter=False):
+        engine = IndicatorEngine()
+        writes, observations = [], []
+        def deliver(t, size, outer=False):
+            class Tick:
+                @property
+                def ts_event(self):
+                    observations.append(('getter', engine.extras_state()['vpin_bucket_count']))
+                    if outer and fail_tick:
+                        raise ValueError('timestamp failure')
+                    return t + (10_000_000_000 if outer else 0)
+            tick = Tick()
+            def apply(slot, effects):
+                for key, value in effects:
+                    # Data objects compare by identity; compare their published type instead.
+                    writes.append((slot, key, type(value).__name__ if key == '__data__' else value))
+                    if outer and reenter and key == 'vpin_value':
+                        observations.append(('before', engine.velocity_state()))
+                        deliver(t + 1_000_000_000, 0.1)
+                        observations.append(('after', engine.velocity_state()))
+            if combined:
+                engine.experimental_extras_velocity_dispatch(t, t, 68000.0, size, False, tick, apply)
+            else:
+                pending, effects = engine.extras_velocity_begin(t, t, 68000.0, size, False, tick)
+                if pending:
+                    apply('extras', effects)
+                    effects = engine.extras_velocity_finish(tick.ts_event)
+                if effects:
+                    apply('velocity', effects)
+        deliver(9_999_999_999, 49.9)
+        try:
+            deliver(10_000_000_000, 0.1, True)
+        except ValueError as error:
+            if not fail_tick or str(error) != 'timestamp failure':
+                raise
+            observations.append(('error', str(error)))
+        else:
+            if fail_tick:
+                self.fail('timestamp getter must raise')
+        state = pickle.loads(engine.__getstate__())
+        return writes, observations, engine.extras_state(), engine.velocity_state(), state[12:14]
+
+    def test_delayed_timestamp_and_coincident_effects(self):
+        expected = self.run_case(False)
+        self.assertIn(('getter', 1), expected[1])
+        self.assertTrue(any(slot == 'extras' for slot, _, _ in expected[0]))
+        self.assertTrue(any(slot == 'velocity' for slot, _, _ in expected[0]))
+        self.assertEqual(expected, self.run_case(True))
+
+    def test_timestamp_failure_preserves_prefix(self):
+        expected = self.run_case(False, fail_tick=True)
+        self.assertEqual(expected[1][-1], ('error', 'timestamp failure'))
+        self.assertEqual(expected, self.run_case(True, fail_tick=True))
+
+    def test_reentry_order(self):
+        expected = self.run_case(False, reenter=True)
+        self.assertTrue(any(item[0] == 'before' for item in expected[1]))
+        self.assertEqual(expected, self.run_case(True, reenter=True))
 
 if __name__ == '__main__': unittest.main()

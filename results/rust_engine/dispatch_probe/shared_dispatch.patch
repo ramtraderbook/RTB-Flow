@@ -1,0 +1,24 @@
+diff --git a/backend_nautilus/native/engine/src/lib.rs b/backend_nautilus/native/engine/src/lib.rs
+--- a/backend_nautilus/native/engine/src/lib.rs
++++ b/backend_nautilus/native/engine/src/lib.rs
+@@ -409,6 +409,20 @@ impl IndicatorEngine {
+         let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
+         Ok((false, effects))
+     }
++    // Experimental only: callers deliver each non-empty slot before advancing.
++    // No engine borrow spans Python delivery, so reentry sees the same prefix.
++    fn experimental_extras_velocity_dispatch(slf: &Bound<'_, Self>, py: Python<'_>, event: i128, init: i128, price: f64, size: f64, maker: bool, tick: &Bound<'_, PyAny>, deliver: &Bound<'_, PyAny>) -> PyResult<()> {
++        let extras = { slf.borrow_mut().extras.on_trade(py, event, init, price, size, maker)? };
++        if !extras.is_empty() {
++            deliver.call1(("extras", extras))?;
++        }
++        let ts: i128 = tick.getattr("ts_event")?.extract()?;
++        let velocity = { slf.borrow_mut().velocity.on_trade(py, ts)? };
++        if !velocity.is_empty() {
++            deliver.call1(("velocity", velocity))?;
++        }
++        Ok(())
++    }
+     fn extras_velocity_finish(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts) }
+     fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+     fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.extras.indicators(py) }
