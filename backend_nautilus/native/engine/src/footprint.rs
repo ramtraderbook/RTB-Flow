@@ -51,6 +51,10 @@ type ActiveState = (i128, i128, Vec<BucketState>, bool, i64);
 type PendingState = (i128, f64, f64, bool, u64);
 pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i128, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>);
 
+pub(crate) fn roundtrip_overflows(ms: i128) -> bool {
+    ms > 0 && ((ms as f64 / 1000.0) * 1000.0) >= (i128::MAX as f64)
+}
+
 impl Footprint {
     pub(crate) fn naked_len(&self, tf: &str) -> usize {
         ["5m", "15m", "1h", "4h", "1D"].iter().position(|&name| name == tf)
@@ -65,6 +69,9 @@ impl Footprint {
         let (active, pending, count, sequence, check, last_publish_ms, seen, naked, seeded) = state;
         if seen.len() != 5 || seeded.len() != 5 || ![0, 5].contains(&active.len()) || pending.len() != active.len() || naked.len() != active.len() {
             return Err(pyo3::exceptions::PyValueError::new_err("invalid footprint state"));
+        }
+        if active.iter().flatten().any(|bar| roundtrip_overflows(bar.0) || roundtrip_overflows(bar.1)) {
+            return Err(pyo3::exceptions::PyValueError::new_err("footprint timestamp exceeds float precision"));
         }
         self.active = active.into_iter().map(|bar| bar.map(|(start_ms, end_ms, levels, awaiting, last_trade_ms)| ActiveBar { start_ms, end_ms, levels: levels.into_iter().map(|(price, buy, sell, count)| (price, Bucket { buy, sell, count })).collect(), awaiting, last_trade_ms })).collect();
         self.pending = pending.into_iter().map(|q| q.into_iter().map(|(timestamp_ms, price, quantity, buyer_maker, sequence)| PendingTrade { timestamp_ms, price, quantity, buyer_maker, sequence }).collect()).collect();

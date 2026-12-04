@@ -228,7 +228,8 @@ impl IndicatorEngine {
         let value: i128 = start_ms.extract().map_err(|e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(start_ms.py()) { PyValueError::new_err("footprint seed timestamp exceeds i128") } else { e })?;
         for duration in [300_000_i128, 900_000, 3_600_000, 14_400_000, 86_400_000] {
             let start = value.div_euclid(duration).checked_mul(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
-            start.checked_add(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
+            let end = start.checked_add(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
+            if footprint::roundtrip_overflows(start) || footprint::roundtrip_overflows(end) { return Err(PyValueError::new_err("footprint timestamp exceeds float precision")); }
         }
         slf.borrow_mut().footprint.seed(value); Ok(())
     }
@@ -344,9 +345,10 @@ impl IndicatorEngine {
     fn general_accumulators_seed(&mut self, py: Python<'_>, tf: &str, volume_rows: Vec<std::collections::HashMap<String, f64>>, count_rows: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         // Counts exceeding u64 cannot occur in a realizable tick stream; reject before mutation.
         let rows = count_rows.extract::<Vec<std::collections::HashMap<String, u64>>>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { e })?;
+        if rows.iter().any(|row| row.get("num_trades").is_some_and(|&count| count > (1_u64 << 53))) { return Err(PyValueError::new_err("general_accumulators count exceeds float precision")); }
         self.general_accumulators.seed(py, tf, volume_rows, rows)
     }
-    fn general_accumulators_on_trade(&mut self, _ts_ns: i128, _price: f64, _size: f64, _seller: bool) -> Vec<(String, Py<PyAny>)> { self.general_accumulators.on_trade(); Vec::new() }
+    fn general_accumulators_on_trade(&mut self, _ts_ns: i128, _price: f64, _size: f64, _seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.general_accumulators.on_trade()?; Ok(Vec::new()) }
     fn general_accumulators_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.general_accumulators.on_bar(py, tf, ts_event_ns, ts_init_ns, volume) }
     fn general_accumulators_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.general_accumulators.snapshot(py) }
     fn oi_tracker_seed(&mut self, date_from_ms: u64, lookup_map: std::collections::HashMap<u64, f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.seed(date_from_ms, lookup_map)?; Ok(Vec::new()) }
@@ -399,6 +401,7 @@ impl IndicatorEngine {
     fn funding_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.bar(py, tf, ts_event_ns) }
     fn funding_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.funding.snapshot(py) }
     fn net_positions_seed(slf: Py<Self>, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        net_positions::validate_pending_precision(events)?;
         Ok(slf.borrow_mut(py).net_positions.seed(events.clone().unbind()))
     }
     fn net_positions_on_trade(slf: Py<Self>, py: Python<'_>, ts_event_ns: i128, price: f64, _size: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {

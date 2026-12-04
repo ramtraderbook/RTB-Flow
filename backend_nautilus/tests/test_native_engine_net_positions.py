@@ -80,6 +80,25 @@ def close(actor, registry, engine, tf, ns):
                  lambda: engine.net_positions_on_bar(tf, ns))
 
 
+def test_net_sampling_rejects_large_timestamp_before_mutation():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    for i in range(24):
+        event = row(2**53 + 32 + 3600000 * i - (1 if i else 0), i)
+        with pytest.raises(ValueError, match='precision'):
+            engine.net_positions_on_data(event)
+        assert engine.__getstate__() == before
+
+
+@pytest.mark.parametrize('timestamp', [2**53 + 32, float(2**53 + 32), str(2**53 + 32)])
+def test_pending_large_timestamp_rejected_before_seed_mutation(timestamp):
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    with pytest.raises(ValueError, match='precision'):
+        engine.net_positions_seed([row(START), row(timestamp)])
+    assert engine.__getstate__() == before
+
+
 def test_cached_divergence_mutation_republished_and_checkpointed(monkeypatch, tmp_path):
     actor, registry, engine = pair(monkeypatch, tmp_path)
     event = row(START)

@@ -1,7 +1,7 @@
 //! NetPositionsActor's passive cursor and streaming calculator.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
 use crate::pynum::{py_round, py_fsum_builtin};
 
 pub(crate) type Row = (i128, f64, f64, f64, f64);
@@ -11,6 +11,34 @@ pub(crate) type NetPositionsState = (Vec<Sample>, Vec<f64>, Vec<f64>, f64, f64, 
 pub(crate) struct NetPositions { state: NetPositionsState, cached_obj: Option<Py<PyDict>> }
 impl Default for NetPositions {
     fn default() -> Self { Self { state: (vec![], vec![], vec![], 0.0, 0.0, None, false, -500, 0.0, None, 0), cached_obj: None } }
+}
+fn validate_timestamp(timestamp: i128) -> PyResult<()> {
+    if timestamp.unsigned_abs() > (1_u128 << 53) { return Err(PyValueError::new_err("net_positions timestamp exceeds float precision")); }
+    Ok(())
+}
+pub(crate) fn validate_pending_precision(events: &Bound<'_, PyList>) -> PyResult<()> {
+    for event in events.iter() {
+        if let Ok(row) = event.cast::<PyDict>() {
+            if let Some(value) = row.get_item("timestamp")? {
+                let timestamp = if value.is_exact_instance_of::<PyInt>() {
+                    Some(value.extract::<i128>().map_err(|_| PyValueError::new_err("net_positions timestamp exceeds float precision"))?)
+                } else if value.is_exact_instance_of::<PyFloat>() {
+                    let ts: f64 = value.extract()?;
+                    if ts.is_finite() && ts.abs() > (1_u64 << 53) as f64 { return Err(PyValueError::new_err("net_positions timestamp exceeds float precision")); }
+                    None
+                } else if value.is_exact_instance_of::<PyString>() {
+                    let text: String = value.extract()?;
+                    match text.parse::<i128>() {
+                        Ok(ts) => Some(ts),
+                        Err(error) if matches!(error.kind(), std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow) => return Err(PyValueError::new_err("net_positions timestamp exceeds float precision")),
+                        Err(_) => None,
+                    }
+                } else { None };
+                if let Some(ts) = timestamp { validate_timestamp(ts)?; }
+            }
+        }
+    }
+    Ok(())
 }
 fn trend(values: &[f64]) -> &'static str {
     let n = values.len(); if n < 3 { return "flat"; }
@@ -32,6 +60,8 @@ impl NetPositions {
     pub(crate) fn cached(&self, py: Python<'_>) -> Option<Py<PyDict>> { self.cached_obj.as_ref().map(|value| value.clone_ref(py)) }
     pub(crate) fn restore(&mut self, py: Python<'_>, state: NetPositionsState, cached: Option<Py<PyDict>>) -> PyResult<()> {
         if state.0.len() > 100 || state.1.len() > 168 || state.2.len() > 100 || state.10 > state.9.as_ref().map_or(0, |v| v.bind(py).len()) || (state.6 && (state.5.is_none() || cached.is_none())) { return Err(PyValueError::new_err("invalid net_positions state")); }
+        for sample in &state.0 { validate_timestamp(sample.3)?; }
+        if let Some(events) = &state.9 { validate_pending_precision(events.bind(py))?; }
         self.state = state;
         self.cached_obj = cached;
         Ok(())
@@ -43,6 +73,7 @@ impl NetPositions {
         let long = get("longAccount")?; let short = get("shortAccount")?; let ratio = get("longShortRatio")?; let price = get("price")?;
         let value = d.get_item("timestamp")?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("timestamp"))?;
         let timestamp: i128 = builtins.getattr("int")?.call1((value,))?.extract()?;
+        validate_timestamp(timestamp)?;
         Ok((timestamp, long, short, ratio, price))
     }
     pub(crate) fn seed(&mut self, events: Py<PyList>) -> Vec<(String, Py<PyAny>)> {

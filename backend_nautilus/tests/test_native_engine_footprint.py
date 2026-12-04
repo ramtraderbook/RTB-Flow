@@ -315,6 +315,14 @@ def test_host_publishes_same_footprint_snapshot(monkeypatch, tmp_path):
                 getattr(item, attribute)
 
 
+def test_footprint_rejects_i128_roundtrip_overflow_before_mutation():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    with pytest.raises(ValueError, match='precision'):
+        engine.footprint_seed(2**127 - 200000000)
+    assert engine.__getstate__() == before
+
+
 def test_footprint_seed_rejects_nonbuiltin_timestamp_before_mutation():
     engine = IndicatorEngine()
     calls = []

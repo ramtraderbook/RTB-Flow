@@ -184,6 +184,17 @@ def test_checkpoint_roundtrip_and_resume(make_pair, monkeypatch):
         compare_trade(actor, registry, engine, base + i * 300000, 100 + i)
 
 
+def test_oi_live_rejects_integer_bucket_before_mutation(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='oi_tracker')
+    before = host._engine.__getstate__()
+    for ts in (9007199254799999, 9007199254800000):
+        with pytest.raises(TypeError, match='inject_oi_live: oi_value/ts_ms must be float'):
+            host.inject_oi_live(1.0, ts)
+        assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+
+
 def test_oi_period_warning_getter_matches_checkpoint(make_pair, monkeypatch):
     actor, registry, engine = make_pair()
     start(actor, engine, monkeypatch)
