@@ -244,6 +244,28 @@ def test_live_input_conversion_can_reenter_engine(monkeypatch, tmp_path):
                  lambda: engine.net_positions_on_data(event))
 
 
+@pytest.mark.parametrize('bad_kind', ['old_shape', 'labels', 'pending'])
+def test_restore_rejects_bad_net_state_atomically(bad_kind):
+    engine = IndicatorEngine()
+    engine.net_positions_on_data(row(START))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    net = list(slots[23])
+    if bad_kind == 'old_shape':
+        net.pop()
+    elif bad_kind == 'labels':
+        result = list(net[5])
+        result[3] = 'sideways'
+        net[5] = tuple(result)
+    else:
+        net[9] = [1, 'x', None]
+        net[10] = 0
+    slots[23] = tuple(net)
+    with pytest.raises(ValueError, match='^invalid net_positions state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     engine.net_positions_seed([])

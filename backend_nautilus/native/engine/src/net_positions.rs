@@ -31,10 +31,9 @@ impl NetPositions {
     }
     pub(crate) fn cached(&self, py: Python<'_>) -> Option<Py<PyDict>> { self.cached_obj.as_ref().map(|value| value.clone_ref(py)) }
     pub(crate) fn restore(&mut self, py: Python<'_>, state: NetPositionsState, cached: Option<Py<PyDict>>) -> PyResult<()> {
-        if state.0.len() > 100 || state.1.len() > 168 || state.2.len() > 100 || state.10 > state.9.as_ref().map_or(0, |v| v.bind(py).len()) || (state.6 && state.5.is_none()) { return Err(PyValueError::new_err("invalid net_positions state")); }
+        if state.0.len() > 100 || state.1.len() > 168 || state.2.len() > 100 || state.10 > state.9.as_ref().map_or(0, |v| v.bind(py).len()) || (state.6 && (state.5.is_none() || cached.is_none())) { return Err(PyValueError::new_err("invalid net_positions state")); }
         self.state = state;
         self.cached_obj = cached;
-        if self.state.6 && self.cached_obj.is_none() { self.cached_obj = Some(self.build_snapshot(py)?.unbind()); }
         Ok(())
     }
     pub(crate) fn parse_row(row: &Bound<'_, PyAny>) -> PyResult<Row> {

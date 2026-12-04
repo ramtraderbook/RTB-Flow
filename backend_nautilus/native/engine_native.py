@@ -8,8 +8,8 @@ import pickletools
 
 from backend_nautilus.native.footprint_native import _open_locked_artifact
 
-SOURCE_SHA256 = '9b0ffbac9bc826c388f0c349489b1ab9a59257bba9a91595422a018019da0936'
-PINNED_SHA256 = '3ceaa639f9943888ec56f0c8f42f8e0c78597ef3ae62e06c13aff9fbc09d175f'
+SOURCE_SHA256 = '45658503152fe25a99a1f8a7ea6a5d4c129e66bf48fa22edb07411572e5aedbb'
+PINNED_SHA256 = 'c74240712e662080e238a3a754c7b6a8be249f6765e55d3faa4a81abd3353c8c'
 PYD_PATH = Path(__file__).resolve().parent / "artifacts" / PINNED_SHA256[:16] / "rtb_indicator_engine.pyd"
 _loaded = None
 
@@ -71,12 +71,73 @@ def _safe_load_checkpoint(data):
         raise ValueError('invalid engine state') from exc
     if type(value) is tuple and len(value) == 24:
         funding = value[22]
+        if type(funding) is tuple and len(funding) == 8:
+            next_time = funding[3]
+            digits = next_time.removeprefix('-') if type(next_time) is str else ''
+            if not digits or not digits.isascii() or not digits.isdecimal():
+                raise ValueError('invalid funding state')
         if type(funding) is tuple and len(funding) == 8 and funding[7] is not None:
             try:
-                _safe_load_checkpoint(funding[7])
-            except ValueError as exc:
+                cached = _safe_load_checkpoint(funding[7])
+                _validate_funding_cache(cached)
+            except (ValueError, TypeError, KeyError) as exc:
                 raise ValueError('invalid funding state') from exc
+        _validate_net_checkpoint(value[23])
     return value
+
+
+def _validate_funding_cache(cached):
+    keys = ('funding_rate_current', 'funding_rate_annualized', 'next_funding_time',
+            'next_funding_countdown_s', 'funding_direction', 'funding_trend',
+            'funding_hours_in_zone', 'funding_prev_settlement', 'funding_avg_recent', 'funding_history')
+    if type(cached) is not dict or tuple(cached) != keys:
+        raise ValueError('invalid funding state')
+    for key in (keys[0], keys[1], keys[3], keys[6], keys[8]):
+        if type(cached[key]) is not float:
+            raise ValueError('invalid funding state')
+    if type(cached[keys[2]]) is not int or (cached[keys[7]] is not None and type(cached[keys[7]]) is not float):
+        raise ValueError('invalid funding state')
+    if type(cached[keys[4]]) is not str or cached[keys[4]] not in ('long_pays', 'short_pays', 'neutral'):
+        raise ValueError('invalid funding state')
+    if type(cached[keys[5]]) is not str or cached[keys[5]] not in ('rising', 'falling', 'flat'):
+        raise ValueError('invalid funding state')
+    history = cached[keys[9]]
+    if type(history) is not list or len(history) > 48:
+        raise ValueError('invalid funding state')
+    for entry in history:
+        if (type(entry) is not dict or tuple(entry) != ('rate', 'timestamp')
+                or type(entry['rate']) is not float or type(entry['timestamp']) is not float):
+            raise ValueError('invalid funding state')
+
+
+def _validate_net_checkpoint(net):
+    if type(net) is not tuple or len(net) != 12:
+        raise ValueError('invalid net_positions state')
+    result, has_data, rows, cursor, cached = net[5], net[6], net[9], net[10], net[11]
+    if type(has_data) is not bool or type(cursor) is not int:
+        raise ValueError('invalid net_positions state')
+    if has_data and (result is None or type(cached) is not dict):
+        raise ValueError('invalid net_positions state')
+    if result is not None:
+        if type(result) is not tuple or len(result) != 11:
+            raise ValueError('invalid net_positions state')
+        trends = ('flat', 'rising', 'falling')
+        labels = {('NEUTRAL', 'NEUTRAL'), ('BULLISH_DIVERGENCE', 'WHALES_BUYING_DIP'),
+                  ('BEARISH_DIVERGENCE', 'WHALES_SELLING_PUMP'),
+                  ('BULLISH_CONFIRMATION', 'TREND_CONFIRM'), ('BEARISH_CONFIRMATION', 'TREND_CONFIRM')}
+        if (type(result[3]) is not str or type(result[4]) is not str or result[3] not in trends or result[4] not in trends
+                or type(result[6]) is not str or type(result[7]) is not str or (result[6], result[7]) not in labels):
+            raise ValueError('invalid net_positions state')
+    if rows is not None:
+        if type(rows) is not list or not 0 <= cursor <= len(rows):
+            raise ValueError('invalid net_positions state')
+        for row in rows[cursor:]:
+            if (type(row) is not dict or 'timestamp' not in row or type(row['timestamp']) not in (int, float, str)
+                    or any(type(key) is not str or type(item) not in (int, float, str, bool, type(None))
+                           for key, item in row.items())):
+                raise ValueError('invalid net_positions state')
+    elif cursor != 0:
+        raise ValueError('invalid net_positions state')
 
 
 def _restore_engine(state):

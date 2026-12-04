@@ -291,6 +291,34 @@ def test_host_full_start_seed_checkpoint_resume(monkeypatch, tmp_path):
     assert published == []
 
 
+@pytest.mark.parametrize('bad', [b'not a pickle', pickle.dumps([1, 2, 3]),
+                                 pickle.dumps({'funding_rate_current': 'bogus'})])
+def test_restore_rejects_invalid_funding_schema_atomically(bad):
+    engine = IndicatorEngine()
+    engine.funding_seed(events(1))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    funding = list(slots[22])
+    funding[7] = bad
+    slots[22] = tuple(funding)
+    with pytest.raises(ValueError, match='^invalid funding state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
+def test_restore_rejects_invalid_funding_next_time_atomically():
+    engine = IndicatorEngine()
+    engine.funding_seed(events(1))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    funding = list(slots[22])
+    funding[3] = 'not-an-int'
+    slots[22] = tuple(funding)
+    with pytest.raises(ValueError, match='^invalid funding state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
 def test_restore_rejects_malformed_cached_result_atomically():
     engine = IndicatorEngine()
     engine.funding_seed(events(1))

@@ -109,6 +109,9 @@ impl Vwap {
         self.indicators(py)
     }
     pub(crate) fn indicators(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        if self.state.0[6] <= 0.0 {
+            return Err(PyErr::from_type(MISSING_SIM_TIME.get().expect("exception initialized").bind(py).clone(), ("VWAPMultiPeriod.get_indicators() requiere que update_trade() haya sido llamado al menos una vez con sim-time válido. El Actor siempre llama update_trade() antes — _last_ts_s<=0 indica un wiring bug, no una condición de runtime válida.",)));
+        }
         let price = self.state.0[5];
         let session = if self.state.0[1] > 0.0 { self.state.0[0] / self.state.0[1] } else { 0.0 };
         let sd = if self.state.0[1] <= 0.0 || session <= 0.0 { 0.0 } else {

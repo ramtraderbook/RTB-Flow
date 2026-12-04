@@ -468,10 +468,10 @@ impl IndicatorEngine {
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
         if state.len() != 24 { return Err(PyValueError::new_err("invalid engine state")); }
         let net_item = state.get_item(23)?.cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
-        if net_item.len() != 11 && net_item.len() != 12 { return Err(PyValueError::new_err("invalid net_positions state")); }
+        if net_item.len() != 12 { return Err(PyValueError::new_err("invalid net_positions state")); }
         let net_base = PyTuple::new(py, net_item.iter().take(11))?;
         let net_positions: net_positions::NetPositionsState = net_base.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
-        let net_cached: Option<Py<PyDict>> = if net_item.len() == 12 { net_item.get_item(11)?.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))? } else { None };
+        let net_cached: Option<Py<PyDict>> = net_item.get_item(11)?.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
         let funding: funding::FundingState = state.get_item(22)?.extract().map_err(|_| PyValueError::new_err("invalid funding state"))?;
         let oi_tracker: oi_tracker::OiState = state.get_item(21)?.extract().map_err(|_| PyValueError::new_err("invalid oi_tracker state"))?;
         let general: general_accumulators::GeneralState = state.get_item(20)?.extract::<general_accumulators::GeneralState>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { PyValueError::new_err("invalid general_accumulators state") })?;
