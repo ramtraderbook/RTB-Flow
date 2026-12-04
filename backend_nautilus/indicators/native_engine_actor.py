@@ -51,6 +51,21 @@ from backend_nautilus.native.engine_native import load_native
 NATIVE_ENGINE_SHA256 = '5047a8d87a3d3c9752f0bdc282793f06efcce364af33edb747eac7b2ba830ff5'
 
 
+def _liquidation_event(data):
+    """Normalize a plain forceOrder event before borrowing the engine."""
+    if type(data) is not dict or any(
+        type(value) not in (float, int, str, type(None)) for value in data.values()
+    ):
+        raise TypeError("liquidation requires a plain dict of builtin values")
+    quantity = float(data.get("quantity", 0.0) or 0.0)
+    price = float(data.get("price", 0.0) or 0.0)
+    timestamp = int(data.get("timestamp", 0) or 0)
+    if not -(1 << 63) <= timestamp < (1 << 63):
+        raise ValueError("liquidation timestamp outside i64 range")
+    side = str(data.get("side", "SELL") or "SELL").upper()
+    return quantity, price, timestamp, side
+
+
 def _oi_signals_values(oi, delta_get, bar):
     """Normalize external values in the reference actor's statement order."""
     if type(oi) not in (float, type(None)):
