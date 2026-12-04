@@ -1,5 +1,8 @@
 """Live actor discovery uses canonical slots across Python and native hosts."""
 
+import ast
+from pathlib import Path
+
 from backend_nautilus.indicators.depth.layering_actor import LayeringActor
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
 from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
@@ -35,3 +38,39 @@ def test_finds_layering_and_absent():
     assert find_actor([actor], "layering") is actor
     assert find_actor([actor], "oi_tracker") is None
     assert find_actor([], "oi_tracker") is None
+
+
+def _launcher_expression(name):
+    launcher = Path(__file__).resolve().parents[2] / "scripts/run_live_nautilus.py"
+    tree = ast.parse(launcher.read_text(encoding="utf-8"))
+    expression = next(
+        node.value for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+    )
+    return compile(ast.Expression(expression), str(launcher), "eval")
+
+
+def test_launcher_finds_renamed_native_oi_host(tmp_path):
+    class RenamedOIHost(NativeEngineActor):
+        pass
+
+    oi = RenamedOIHost(registry=None, data_dir=tmp_path, slot="oi_tracker", engine=StubEngine())
+    funding = NativeEngineActor(registry=None, data_dir=tmp_path, slot="funding", engine=StubEngine())
+    discovery = _launcher_expression("_oi_actor_inst")
+    assert eval(discovery, {"actors_all": [funding, oi], "find_actor": find_actor}) is oi
+    assert eval(discovery, {"actors_all": [funding], "find_actor": find_actor}) is None
+
+
+def test_launcher_finds_renamed_layering_actor():
+    class RenamedLayeringActor(LayeringActor):
+        pass
+
+    layering = RenamedLayeringActor(registry=None)
+    discovery = _launcher_expression("_layering_actor_inst")
+    assert eval(discovery, {
+        "actors_all": [layering], "find_actor": find_actor, "_layering_needed": True,
+    }) is layering
+    assert eval(discovery, {
+        "actors_all": [layering], "find_actor": find_actor, "_layering_needed": False,
+    }) is None
