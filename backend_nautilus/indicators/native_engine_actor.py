@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '7d94d145648577ef2a179c7061a1bef8d05fd6c451513371671f314546f059fb'
+NATIVE_ENGINE_SHA256 = '4d0fb3c97e5e5d33ab5c19bc57229d4ab1c01800ab1a4632bcf3cdc0ea12a42f'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -430,7 +430,15 @@ class NativeEngineActor(OHLCVActor):
             reference = VolumeProfileActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
             reference._seed()
             calc = reference._calc
-            self._engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts, calc._naked.get_all_by_category())
+            naked = calc._naked.get_all_by_category()
+            if type(naked) is not dict or any(
+                type(group) is not list or any(
+                    type(row) is not dict or type(row.get('date_formed')) is not str
+                    for row in group
+                ) for group in naked.values()
+            ):
+                raise TypeError("volume profile date_formed must be exact str")
+            self._engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts, naked)
             self._vp_bars_1h, self._vp_bars_1d = reference._bars_1h, reference._bars_1d
             self._vp_hour_bar, self._vp_day_bar = reference._hour_bar, reference._day_bar
             self._vp_refreshed_day_ms = reference._refreshed_day_ms
@@ -485,7 +493,13 @@ class NativeEngineActor(OHLCVActor):
 
     def on_data(self, data):
         if self._native_slot == "flow_ema" and isinstance(data, DeltaSnapshot):
-            for key, value in self._engine.flow_ema_on_data(data.timeframe, data.indicators, 0, 0):
+            tf, indicators = data.timeframe, data.indicators
+            if type(tf) is not str or type(indicators) is not dict or any(type(key) is not str for key in indicators):
+                raise TypeError("flow_ema requires an exact timeframe and indicator dict")
+            value = indicators.get(f"delta_{tf}")
+            if type(value) not in (int, float, bool, type(None)):
+                raise TypeError("flow_ema delta must be a builtin number")
+            for key, value in self._engine.flow_ema_on_data(tf, indicators, 0, 0):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):

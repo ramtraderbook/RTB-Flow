@@ -73,22 +73,17 @@ def deliver(actor, registry, engine, tf, indicators, ns):
 @pytest.mark.parametrize('tf', [None, 42, ('x',), ['x']])
 @pytest.mark.parametrize('present', [False, True])
 def test_non_string_timeframe_matches_actor(tf, present, tmp_path):
-    left, right = RecordingRegistry(), RecordingRegistry()
-    actor = FlowEmaActor(left, INSTRUMENT)
+    right = RecordingRegistry()
     host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_ema')
     indicators = {f'delta_{tf}': 1.0} if present else {}
-    obj = snapshot(tf, indicators, 1)
-    def outcome(instance):
-        try:
-            instance.on_data(obj)
-            return ('ok',)
-        except Exception as exc:
-            return (type(exc), exc.args)
-    assert outcome(host) == outcome(actor)
-    assert_writes_equal(right.events, left.events)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.on_data(snapshot(tf, indicators, 1))
+    assert host._engine.__getstate__() == before
+    assert right.events == []
 
 
-def test_timeframe_formatting_occurs_for_each_key(tmp_path):
+def test_timeframe_subclass_is_rejected_without_state_change(tmp_path):
     class ChangingFormat(str):
         def __new__(cls):
             value = super().__new__(cls, '5m')
@@ -99,14 +94,16 @@ def test_timeframe_formatting_occurs_for_each_key(tmp_path):
             self.calls += 1
             return 'alternate' if self.calls == 1 else '5m'
 
-    left, right = RecordingRegistry(), RecordingRegistry()
-    actor = FlowEmaActor(left, INSTRUMENT)
+    right = RecordingRegistry()
     host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_ema')
     indicators = {'delta_alternate': 1, 'delta_5m': 1}
-    actor.on_data(snapshot(ChangingFormat(), indicators, 1))
-    host.on_data(snapshot(ChangingFormat(), indicators, 1))
-    assert left.events == [('flow_ema_5m', 1)]
-    assert right.events == left.events
+    tf = ChangingFormat()
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.on_data(snapshot(tf, indicators, 1))
+    assert tf.calls == 0
+    assert host._engine.__getstate__() == before
+    assert right.events == []
 
 
 def test_cold_state_and_start_seed():
@@ -133,13 +130,13 @@ class FloatSubclass(float):
     pass
 
 
-@pytest.mark.parametrize('first', [7, True, np.float32(7.25), np.float64(7.25), FloatSubclass(7.25)])
+@pytest.mark.parametrize('first', [7, True, 7.25])
 @pytest.mark.parametrize('checkpoint', [False, True])
 def test_first_value_type_and_later_recurrence(first, checkpoint, tmp_path):
     left, right = RecordingRegistry(), RecordingRegistry()
     actor = FlowEmaActor(left, INSTRUMENT)
     host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_ema')
-    for value in (first, 2.5, np.float32(-1.25)):
+    for value in (first, 2.5, -1.25):
         obj = snapshot('5m', {'delta_5m': value}, 1)
         actor.on_data(obj)
         host.on_data(obj)
@@ -156,6 +153,16 @@ def test_first_value_type_and_later_recurrence(first, checkpoint, tmp_path):
             restored = host._engine.flow_ema_state()['5m']
             assert type(restored) is type(actor._calc.get('5m'))
             assert restored == actor._calc.get('5m')
+
+
+def test_float_subclass_is_rejected_without_state_change(tmp_path):
+    registry = RecordingRegistry()
+    host = NativeEngineActor(registry, data_dir=tmp_path, slot='flow_ema')
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.on_data(snapshot('5m', {'delta_5m': FloatSubclass(7.25)}, 1))
+    assert host._engine.__getstate__() == before
+    assert registry.events == []
 
 
 def test_no_trade_or_bar_writes_even_at_throttle_boundaries():

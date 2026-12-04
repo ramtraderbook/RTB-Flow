@@ -3,11 +3,13 @@ from hashlib import file_digest
 from importlib.machinery import ExtensionFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+import pickle
+import pickletools
 
 from backend_nautilus.native.footprint_native import _open_locked_artifact
 
-SOURCE_SHA256 = '1a6eb85c7541295523736f9dbb6c8dc8d638cfafaef14fa21d2e695a4cb47620'
-PINNED_SHA256 = '7d94d145648577ef2a179c7061a1bef8d05fd6c451513371671f314546f059fb'
+SOURCE_SHA256 = '87a8899fa13bcb414121e4c7e2eafd013a240030a88b71330ec1d0ef03f00618'
+PINNED_SHA256 = '4d0fb3c97e5e5d33ab5c19bc57229d4ab1c01800ab1a4632bcf3cdc0ea12a42f'
 PYD_PATH = Path(__file__).resolve().parent / "artifacts" / PINNED_SHA256[:16] / "rtb_indicator_engine.pyd"
 _loaded = None
 
@@ -35,6 +37,46 @@ def load_native(expected_sha256=PINNED_SHA256):
 
 
 IndicatorEngine = load_native().IndicatorEngine
+
+
+def _safe_load_checkpoint(data):
+    """Decode only pickle opcodes that construct exact builtin values."""
+    allowed = frozenset({
+        'PROTO', 'FRAME', 'STOP', 'MARK', 'NONE', 'NEWTRUE', 'NEWFALSE',
+        'BININT', 'BININT1', 'BININT2', 'LONG1', 'LONG4', 'INT', 'LONG',
+        'FLOAT', 'BINFLOAT', 'BINUNICODE', 'SHORT_BINUNICODE', 'BINUNICODE8',
+        'UNICODE', 'BINBYTES', 'SHORT_BINBYTES', 'BINBYTES8', 'EMPTY_TUPLE',
+        'TUPLE', 'TUPLE1', 'TUPLE2', 'TUPLE3', 'EMPTY_LIST', 'LIST',
+        'APPEND', 'APPENDS', 'EMPTY_DICT', 'DICT', 'SETITEM', 'SETITEMS',
+        'MEMOIZE', 'BINPUT', 'LONG_BINPUT', 'BINGET', 'LONG_BINGET',
+        'PUT', 'GET', 'POP', 'POP_MARK', 'DUP',
+    })
+    try:
+        if type(data) is not bytes or any(op.name not in allowed for op, _, _ in pickletools.genops(data)):
+            raise ValueError('invalid engine state')
+        value = pickle.loads(data)
+        def plain(obj, seen):
+            if type(obj) in (type(None), bool, int, float, str, bytes):
+                return True
+            if type(obj) not in (tuple, list, dict) or id(obj) in seen:
+                return False
+            seen.add(id(obj))
+            items = (*obj.keys(), *obj.values()) if type(obj) is dict else obj
+            result = all(plain(item, seen) for item in items)
+            seen.remove(id(obj))
+            return result
+        if not plain(value, set()):
+            raise ValueError('invalid engine state')
+    except Exception as exc:
+        raise ValueError('invalid engine state') from exc
+    if type(value) is tuple and len(value) == 24:
+        funding = value[22]
+        if type(funding) is tuple and len(funding) == 8 and funding[7] is not None:
+            try:
+                _safe_load_checkpoint(funding[7])
+            except ValueError as exc:
+                raise ValueError('invalid funding state') from exc
+    return value
 
 
 def _restore_engine(state):

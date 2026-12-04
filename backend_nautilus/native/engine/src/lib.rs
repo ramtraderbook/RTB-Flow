@@ -382,29 +382,33 @@ impl IndicatorEngine {
     fn on_period_close<'py>(&self, py: Python<'py>, tf: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
         match TF.iter().position(|(name, _)| *name == tf) { Some(i) => self.history[i].back().map(|b| b.dict(py)).transpose(), None => Ok(None) }
     }
-    fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bars: Vec<Option<BarState>> = self.bars.iter().map(|b| b.as_ref().map(Bar::state)).collect();
-        let hist: Vec<Vec<BarState>> = self.history.iter().map(|h| h.iter().map(Bar::state).collect()).collect();
-        let base = (bars, hist, self.price_levels.state(), self.aggressive.state(), self.vwap_multiperiod.state(), self.volume_profile.state(py)?, self.bar_stats.state(py)?, self.footprint.state(), self.sweep.state(), self.cvd.state(), self.delta.state(), self.imbalance.state()).into_pyobject(py)?;
+    fn __getstate__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let this = slf.borrow();
+        let self_ = &*this;
+        let bars: Vec<Option<BarState>> = self_.bars.iter().map(|b| b.as_ref().map(Bar::state)).collect();
+        let hist: Vec<Vec<BarState>> = self_.history.iter().map(|h| h.iter().map(Bar::state).collect()).collect();
+        let base = (bars, hist, self_.price_levels.state(), self_.aggressive.state(), self_.vwap_multiperiod.state(), self_.volume_profile.state(py)?, self_.bar_stats.state(py)?, self_.footprint.state(), self_.sweep.state(), self_.cvd.state(), self_.delta.state(), self_.imbalance.state()).into_pyobject(py)?;
         let mut slots: Vec<Bound<'_, PyAny>> = base.iter().collect();
-        slots.push(self.extras.state().into_pyobject(py)?.into_any());
-        slots.push(self.velocity.state().into_pyobject(py)?.into_any());
-        slots.push(self.flow_ema.state(py)?.into_any());
-        slots.push(self.absorption.state().into_pyobject(py)?.into_any());
-        slots.push(self.level_rejection.state().into_pyobject(py)?.into_any());
-        slots.push(self.trapped.state().into_pyobject(py)?.into_any());
-        slots.push(self.flow_confluence.state().into_pyobject(py)?.into_any());
-        slots.push(self.vwap.state().into_pyobject(py)?.into_any());
-        slots.push(self.general_accumulators.state().into_pyobject(py)?.into_any());
-        slots.push(self.oi_tracker.state().into_pyobject(py)?.into_any());
-        slots.push(self.funding.state().into_pyobject(py)?.into_any());
-        slots.push(self.net_positions.state(py).into_pyobject(py)?.into_any());
+        slots.push(self_.extras.state().into_pyobject(py)?.into_any());
+        slots.push(self_.velocity.state().into_pyobject(py)?.into_any());
+        slots.push(self_.flow_ema.state(py)?.into_any());
+        slots.push(self_.absorption.state().into_pyobject(py)?.into_any());
+        slots.push(self_.level_rejection.state().into_pyobject(py)?.into_any());
+        slots.push(self_.trapped.state().into_pyobject(py)?.into_any());
+        slots.push(self_.flow_confluence.state().into_pyobject(py)?.into_any());
+        slots.push(self_.vwap.state().into_pyobject(py)?.into_any());
+        slots.push(self_.general_accumulators.state().into_pyobject(py)?.into_any());
+        slots.push(self_.oi_tracker.state().into_pyobject(py)?.into_any());
+        slots.push(self_.funding.state().into_pyobject(py)?.into_any());
+        slots.push(self_.net_positions.state(py).into_pyobject(py)?.into_any());
         let state = PyTuple::new(py, slots)?;
+        drop(this);
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
-    fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let state = py.import("pickle")?.call_method1("loads", (data,))
-            .map_err(|_| PyValueError::new_err("invalid engine state"))?
+    fn __setstate__(slf: &Bound<'_, Self>, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+        // Decode and validate without holding an engine borrow: pickle input
+        // must never execute reducers or produce non-builtin objects.
+        let state = py.import("backend_nautilus.native.engine_native")?.getattr("_safe_load_checkpoint")?.call1((data,))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
         if state.len() != 24 { return Err(PyValueError::new_err("invalid engine state")); }
         let net_positions: net_positions::NetPositionsState = state.get_item(23)?.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
@@ -437,12 +441,12 @@ impl IndicatorEngine {
         let mut candidate = Self::new(py);
         candidate.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
         candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(py, funding)?; candidate.net_positions.restore(py, net_positions)?;
-        *self = candidate;
+        *slf.borrow_mut() = candidate;
         Ok(())
     }
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+    fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;
-        PyTuple::new(py, [restore, PyTuple::new(py, [self.__getstate__(py)?])?.into_any()])
+        PyTuple::new(py, [restore, PyTuple::new(py, [slf.call_method0("__getstate__")?])?.into_any()])
     }
 }
 

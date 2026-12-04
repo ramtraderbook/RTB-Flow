@@ -142,6 +142,60 @@ def test_volume_profile_age_avoids_python_parser_under_borrow(tmp_path, monkeypa
     assert_writes_equal(host._registry.events, expected)
 
 
+def test_volume_profile_seed_rejects_date_subclass_before_engine_change(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from backend_nautilus.indicators import native_engine_actor
+    from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator
+
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='volume_profile', replay_start_ms=1)
+    calls = []
+    class Date(str):
+        def replace(self, *args):
+            calls.append('replace')
+            host._engine.key_table()
+            return super().replace(*args)
+    calc = VolumeProfileCalculator()
+    naked = {'4h': [], 'daily': [{'price': 90.0, 'timeframe': '1D',
+                                  'date_formed': Date('2026-07-01'), 'volume': 1.0}],
+             'weekly': [], 'monthly': []}
+    calc._naked = SimpleNamespace(get_all_by_category=lambda: naked)
+    reference = SimpleNamespace(_seed=lambda: None, _calc=calc, _bars_1h=[], _bars_1d=[],
+                                _hour_bar=None, _day_bar=None, _refreshed_day_ms=0)
+    monkeypatch.setattr(native_engine_actor, 'VolumeProfileActor', lambda *args, **kwargs: reference)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host._seed()
+    assert calls == []
+    assert host._engine.__getstate__() == before
+
+
+def test_checkpoint_rejects_pickle_reducers_without_executing_them(capsys):
+    import pickle
+    class Payload:
+        def __reduce__(self):
+            return (print, ('checkpoint reducer executed',))
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    payload = pickle.dumps(Payload())
+    with pytest.raises(ValueError):
+        engine.__setstate__(payload)
+    assert capsys.readouterr().out == ''
+    assert engine.__getstate__() == before
+
+
+def test_checkpoint_encode_does_not_hold_engine_borrow():
+    engine = IndicatorEngine()
+    calls = []
+    class Reducible:
+        def __reduce__(self):
+            engine.key_table()
+            calls.append('reentered')
+            return (float, (1.0,))
+    engine.flow_ema_on_data('5m', {'delta_5m': Reducible()}, 0, 0)
+    engine.__getstate__()
+    assert calls == ['reentered']
+
+
 class RecordingRegistry(RegistryAdapter):
     def __init__(self):
         super().__init__()
