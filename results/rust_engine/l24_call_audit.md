@@ -9,7 +9,7 @@ This is a work-in-progress inventory, not evidence that the whole engine is borr
 | `flow_ema.rs:31-32,51` | builtin format/dict get | `NativeEngineActor.on_data` checks exact `str` timeframe, exact `dict` and keys and builtin numeric delta. Direct-engine contract still needs review. | C-level-only for guarded host |
 | `volume_profile.rs:36-43,171-172` | datetime parse/subtraction/format | Rust-owned date `String`; host `_seed` checks seed dates are exact `str`. | C-level-only for guarded host |
 | `delta.rs:28` | dict `.get` and `float` conversion | `_seed_all` checks exact `list`, exact `dict`, exact `str` keys and builtin scalar values before either calculator is seeded. | C-level-only for guarded host; direct-engine calls remain unaudited |
-| `absorption.rs:21,26,28` | dict `.get`, `int`/`float` | Host seed input exact-type guard not established. | UNRESOLVED |
+| `absorption.rs:21,26,28` | dict `.get`, `int`/`float` | Exact list, dict, string keys, builtin scalar values, str timeframe and int replay timestamp. | C-level-only, guard at native_engine_actor.py:322 |
 | `imbalance.rs:79-99` | integer/float conversion, item access, sort and arithmetic | Host accepts caller-provided warmup rows; exact-type guard not established. | UNRESOLVED |
 | `cvd.rs:100` | row `.get` | Host converts selected fields; exact row type guard not established. | UNRESOLVED |
 | `net_positions.rs:38-42` | numeric conversion | Input type and borrow boundary require audit. | UNRESOLVED |

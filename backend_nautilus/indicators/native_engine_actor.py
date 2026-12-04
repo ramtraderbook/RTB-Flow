@@ -320,6 +320,13 @@ class NativeEngineActor(OHLCVActor):
         oi_logger.debug("OITrackerActor.inject_oi_live: oi=%.4f ts_ms=%d — indicators updated.", oi_value, ts_ms)
 
     def seed_history(self, tf, klines, replay_start_ms):
+        if type(tf) is not str or type(replay_start_ms) is not int or type(klines) is not list or any(
+            type(row) is not dict or any(
+                type(key) is not str or type(value) not in (int, float, str, bool, type(None))
+                for key, value in row.items()
+            ) for row in klines
+        ):
+            raise TypeError("absorption seed requires plain builtin rows")
         self._engine.absorption_seed(tf, klines, replay_start_ms)
 
     def _seed_all_from_klines(self):

@@ -196,6 +196,23 @@ def test_checkpoint_encode_does_not_hold_engine_borrow():
     assert calls == ['reentered']
 
 
+def test_absorption_seed_rejects_reentrant_rows_before_mutation(tmp_path):
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='absorption')
+    calls = []
+    class Row(dict):
+        def get(self, *args):
+            calls.append('get')
+            return super().get(*args)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host.seed_history('5m', [Row(open_time_ms=0, volume=2.0)], 300000)
+    assert calls == []
+    assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+    host.seed_history('5m', [{'open_time_ms': 0, 'volume': 2.0}], 300000)
+    assert host._engine.__getstate__() != before
+
+
 def test_delta_seed_rejects_reentrant_rows_before_mutation(tmp_path, monkeypatch):
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
     host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='delta')
