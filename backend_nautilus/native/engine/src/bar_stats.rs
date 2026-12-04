@@ -233,8 +233,8 @@ impl BarStatsCalculator {
         Ok(())
     }
 
-    pub(crate) fn actor_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, px: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
-        let ts = ts_ns.div_euclid(1_000_000);
+    pub(crate) fn actor_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, px: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+        let ts = (ts_ns.div_euclid(1_000_000) as i64);
         let starts = TF.map(|meta| ts.div_euclid(meta.1 * 1000) * meta.1 * 1000);
         if let Some(start) = starts.iter().zip(self.last_periods).find_map(|(&start, last)| (start > last).then_some(start)) {
             let oi = lookup.call1((start,))?;

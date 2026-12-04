@@ -98,9 +98,9 @@ impl Delta {
         d.set_item(format!("delta_accum_zscore_{tf}"), zscore)?;
         Ok(d)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, i: usize, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, i: usize, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let (tf, seconds) = super::TF[i];
-        let start = event.div_euclid(1_000_000) - seconds * 1000;
+        let start = (event.div_euclid(1_000_000) as i64) - seconds * 1000;
         let day = start.div_euclid(86_400_000);
         if self.last_date.is_some_and(|last| day > last) { self.session = 0.0; self.last_date = Some(day); }
         let (buy, sell) = self.current[i];

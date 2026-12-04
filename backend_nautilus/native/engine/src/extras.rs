@@ -24,11 +24,11 @@ impl Extras {
         self.state = state; Ok(())
     }
     pub(crate) fn seed(&mut self) { *self = Self::default(); }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, event: i64, init: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, event: i128, init: i128, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         if size == f64::INFINITY { return Err(PyValueError::new_err("positive infinite trade size cannot fill VPIN buckets")); }
         let before = self.state.4;
         if size <= 0.0 { return Ok(Vec::new()); }
-        let day = event.div_euclid(1_000_000).div_euclid(86_400_000);
+        let day = (event.div_euclid(1_000_000).div_euclid(86_400_000) as i64);
         if self.state.1.is_some_and(|old| old != day) { self.state.0 = (0.0, 0.0); }
         self.state.1 = Some(day);
         self.state.10.2 = Some(price);
@@ -69,7 +69,7 @@ impl Extras {
         let snapshot = PyDict::new(py); snapshot.set_item("instrument_id", "BTCUSDT-PERP.BINANCE")?; snapshot.set_item("ts_event", event)?; snapshot.set_item("ts_init", init)?; snapshot.set_item("indicators", d)?; snapshot.set_item("source", "vpin")?;
         writes.push(("__data__".into(), snapshot.into_any().unbind())); Ok(writes)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name, _)| *name == tf) else { return Ok(Vec::new()); };
         let active: Vec<_> = self.state.10.0[i].iter().copied().filter(|v| v.1 + v.2 >= 0.001).collect();
         let result = if active.is_empty() { None } else {

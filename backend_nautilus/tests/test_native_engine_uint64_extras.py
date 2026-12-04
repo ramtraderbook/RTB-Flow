@@ -1,0 +1,101 @@
+import importlib
+
+import pytest
+from nautilus_trader.model.data import Bar, BarType, TradeTick
+from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.identifiers import InstrumentId, TradeId
+from nautilus_trader.model.objects import Price, Quantity
+
+from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import (
+    AggTradeOrderFlowExtrasActor,
+)
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+
+def test_extras_accepts_uint64_init_when_event_fits_i64(tmp_path):
+    tick = TradeTick(
+        InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+        Price.from_str("95000.00"),
+        Quantity.from_str("0.004"),
+        AggressorSide.BUYER,
+        TradeId("1"),
+        2**63 - 1,
+        2**63 + 6,
+    )
+    python_registry, native_registry = RegistryAdapter(), RegistryAdapter()
+    AggTradeOrderFlowExtrasActor(python_registry).on_trade_tick(tick)
+    NativeEngineActor(
+        native_registry, data_dir=tmp_path, slot="extras"
+    ).on_trade_tick(tick)
+    assert native_registry._store == python_registry._store
+
+
+SLOTS = {
+    "ohlcv": ("general.ohlcv_actor", "OHLCVActor"),
+    "price_levels": ("general.price_levels_actor", "PriceLevelsActor"),
+    "aggressive": ("orderflow.aggressive_actor", "AggressiveOrderTrackerActor"),
+    "vwap_multiperiod": ("general.vwap_multiperiod_actor", "VwapMultiperiodActor"),
+    "volume_profile": ("general.volume_profile_actor", "VolumeProfileActor"),
+    "bar_stats": ("general.bar_stats_actor", "BarStatsActor"),
+    "footprint": ("orderflow.footprint_actor", "FootprintActor"),
+    "sweep": ("orderflow.sweep_actor", "SweepActor"),
+    "cvd": ("orderflow.cvd_actor", "CVDActor"),
+    "delta": ("orderflow.delta_actor", "DeltaActor"),
+    "imbalance": ("orderflow.imbalance_actor", "ImbalanceActor"),
+    "absorption": ("orderflow.absorption_actor", "AbsorptionActor"),
+    "extras": ("orderflow.aggtrade_extras_actor", "AggTradeOrderFlowExtrasActor"),
+    "velocity": ("orderflow.trade_velocity_actor", "TradeVelocityActor"),
+    "flow_ema": ("orderflow.flow_ema_actor", "FlowEmaActor"),
+    "level_rejection": ("orderflow.level_rejection_actor", "LevelRejectionActor"),
+    "trapped": ("orderflow.trapped_actor", "TrappedActor"),
+    "flow_confluence": ("orderflow.flow_confluence_actor", "FlowConfluenceActor"),
+    "vwap": ("general.vwap_actor", "VWAPActor"),
+    "general_accumulators": ("general.general_accumulators_actor", "GeneralAccumulatorsActor"),
+}
+
+
+def _outcome(call):
+    try:
+        call()
+        return None
+    except Exception as exc:
+        return type(exc), str(exc)
+
+
+@pytest.mark.parametrize("slot", sorted(SLOTS))
+@pytest.mark.parametrize("event,init", [(0, 0), (2**63 - 1, 2**63 - 1),
+                                       (2**63, 2**63), (2**64 - 1, 2**64 - 1),
+                                       (2**63 - 1, 2**63 + 6)])
+@pytest.mark.parametrize("kind", ["trade", "bar"])
+def test_all_slots_uint64_parity(tmp_path, slot, event, init, kind):
+    from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+
+    assert set(SLOTS) == SUPPORTED_NATIVE_SLOTS
+    module, name = SLOTS[slot]
+    cls = getattr(importlib.import_module("backend_nautilus.indicators." + module), name)
+    instrument = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
+    if slot == "flow_ema":
+        py_actor = cls(py_registry, instrument)
+    elif slot in ("velocity", "flow_confluence"):
+        py_actor = cls(py_registry)
+    else:
+        py_actor = cls(py_registry, data_dir=tmp_path)
+    native = NativeEngineActor(native_registry, data_dir=tmp_path, slot=slot)
+    py_actor.publish_data = lambda *_: None
+    native.publish_data = lambda *_: None
+    if kind == "trade":
+        item = TradeTick(instrument, Price.from_str("95000.00"), Quantity.from_str("0.004"),
+                         AggressorSide.BUYER, TradeId("1"), event, init)
+        method = "on_trade_tick"
+    else:
+        bar_type = BarType.from_str("BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL")
+        item = Bar(bar_type, Price.from_str("95000.00"), Price.from_str("95001.00"),
+                   Price.from_str("94999.00"), Price.from_str("95000.00"),
+                   Quantity.from_str("0.004"), event, init)
+        method = "on_bar"
+    expected = _outcome(lambda: getattr(py_actor, method)(item))
+    actual = _outcome(lambda: getattr(native, method)(item))
+    assert actual == expected
+    assert native_registry._store == py_registry._store

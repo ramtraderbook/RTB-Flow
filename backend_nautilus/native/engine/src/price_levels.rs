@@ -79,8 +79,8 @@ impl PriceLevels {
         }
         Ok(())
     }
-    pub fn tick(&mut self, py: Python<'_>, ts_ns: i64, price: f64) -> PyResult<Writes> {
-        let ts = ts_ns.div_euclid(1_000_000);
+    pub fn tick(&mut self, py: Python<'_>, ts_ns: i128, price: f64) -> PyResult<Writes> {
+        let ts = (ts_ns.div_euclid(1_000_000) as i64);
         self.price = price;
         if ts == 0 {
             let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
@@ -145,8 +145,8 @@ impl PriceLevels {
         }
         Ok(writes)
     }
-    pub fn bar<'py>(&mut self, py:Python<'py>, tf:&str, ts_ns:i64, close:f64, _high:f64, _low:f64) -> PyResult<(Writes,Bound<'py,PyDict>)> {
-        let ts=ts_ns.div_euclid(1_000_000); let mut writes=Vec::new();
+    pub fn bar<'py>(&mut self, py:Python<'py>, tf:&str, ts_ns:i128, close:f64, _high:f64, _low:f64) -> PyResult<(Writes,Bound<'py,PyDict>)> {
+        let ts=(ts_ns.div_euclid(1_000_000) as i64); let mut writes=Vec::new();
         for i in 0..6 {
             let expected=if i<2 {"5m"} else if i==2 {"15m"} else {"1h"};
             if tf!=expected {continue;}

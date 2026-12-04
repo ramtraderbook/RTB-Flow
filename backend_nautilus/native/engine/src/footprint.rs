@@ -71,8 +71,8 @@ impl Footprint {
         self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap(); self.naked = naked; self.seeded = seeded.try_into().unwrap();
         Ok(())
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let ts = ts_ns.div_euclid(1_000_000);
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let ts = (ts_ns.div_euclid(1_000_000) as i64);
         if self.active.first().is_none_or(|bar| bar.is_none()) { self.seed(ts); }
         if ts > 0 && !(price <= 0.0) && !(qty <= 0.0) {
             if price.is_nan() { return Err(pyo3::exceptions::PyValueError::new_err("cannot convert float NaN to integer")); }
@@ -135,10 +135,10 @@ impl Footprint {
         }
         Ok(writes)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let names = ["5m", "15m", "1h", "4h", "1D"]; let durations = [300_000,900_000,3_600_000,14_400_000,86_400_000];
         let Some(i) = names.iter().position(|&n| n == tf) else { return Ok(Vec::new()); };
-        let ts = ts_ns.div_euclid(1_000_000); let duration = durations[i]; let start = ((ts as f64 / duration as f64).ceil() as i64 - 1) * duration;
+        let ts = (ts_ns.div_euclid(1_000_000) as i64); let duration = durations[i]; let start = ((ts as f64 / duration as f64).ceil() as i64 - 1) * duration;
         if self.active.is_empty() {
             self.last_publish_ms = -1000;
             self.active = vec![None; 5];

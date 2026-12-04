@@ -198,8 +198,8 @@ impl VwapMultiperiod {
         Ok(())
     }
 
-    pub(crate) fn tick(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
-        let ms = ts_ns.div_euclid(1_000_000);
+    pub(crate) fn tick(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+        let ms = (ts_ns.div_euclid(1_000_000) as i64);
         self.current_price = price;
         let now_s = if ms != 0 { ms as f64 / 1000.0 } else if self.last_ts_s > 0.0 { self.last_ts_s } else {
             let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
@@ -263,8 +263,8 @@ impl VwapMultiperiod {
         Ok(out)
     }
 
-    pub(crate) fn bar(&mut self, py: Python<'_>, ts_ns: i64, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
-        let ms = ts_ns.div_euclid(1_000_000);
+    pub(crate) fn bar(&mut self, py: Python<'_>, ts_ns: i128, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+        let ms = (ts_ns.div_euclid(1_000_000) as i64);
         self.last_ts_s = ms as f64 / 1000.0;
         let dtmod = py.import("datetime")?;
         let utc = dtmod.getattr("timezone")?.getattr("utc")?;

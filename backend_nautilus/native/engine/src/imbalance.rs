@@ -149,7 +149,7 @@ impl Imbalance {
         d.set_item(format!("imbalance_dominant_{tf}"),&last.10)?; d.set_item(format!("imbalance_diagonal_buy_{tf}"),last.11.0)?; d.set_item(format!("imbalance_diagonal_sell_{tf}"),last.11.1)?;
         d.set_item(format!("imbalance_trend_{tf}"),trend)?; Ok(d)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name,_)| *name == tf) else { return Ok(Vec::new()); };
         self.close(i)?; let d = self.indicators(py,i)?;
         let mut writes: Vec<(String, Py<PyAny>)> = d.iter().map(|(k,v)| Ok((k.extract()?,v.unbind()))).collect::<PyResult<_>>()?;
