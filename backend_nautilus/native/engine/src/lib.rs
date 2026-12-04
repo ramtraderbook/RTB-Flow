@@ -192,7 +192,7 @@ impl IndicatorEngine {
         Ok(result)
     }
     fn absorption_seed(&mut self, _tf: &str, _klines: &Bound<'_, PyAny>, _replay_start_ms: i64) {}
-    fn absorption_on_trade(&mut self, _ts_ms: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn absorption_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_trade(py, ts_ms, price, size, is_buyer_maker) }
     fn absorption_on_bar(&mut self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn absorption_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
     fn extras_seed(&mut self) { self.extras.seed(); }
