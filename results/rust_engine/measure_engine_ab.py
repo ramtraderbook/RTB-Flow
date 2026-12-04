@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import struct
+import subprocess
+import unicodedata
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 
@@ -16,6 +18,44 @@ SLOTS = ('vwap', 'ohlcv', 'bar_stats', 'general_accumulators', 'oi_tracker',
          'aggressive', 'absorption', 'imbalance', 'trapped', 'sweep',
          'footprint', 'extras', 'velocity', 'level_rejection',
          'flow_confluence', 'oi_signals', 'liquidation', 'technical')
+
+
+def read_committed_blob(repo, commit, relative_path, allowed_paths) -> bytes:
+    """Read an explicitly allowed ordinary file from a specific Git commit."""
+    if not isinstance(commit, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', commit):
+        raise ValueError('commit must be a full hexadecimal object ID')
+    if not isinstance(relative_path, str) or relative_path not in allowed_paths:
+        raise ValueError('path is not allowed')
+    parts = relative_path.split('/')
+    if (any(part in ('', '.', '..') or part.lower() == '.env'
+            or part.lower().startswith('.env.') for part in parts)
+            or '\\' in relative_path or ':' in relative_path
+            or any(unicodedata.category(char) == 'Cc' for char in relative_path)):
+        raise ValueError('unsafe path')
+    env = os.environ.copy()
+    env['GIT_LITERAL_PATHSPECS'] = '1'
+    env['GIT_OPTIONAL_LOCKS'] = '0'
+    def git(*args):
+        try:
+            return subprocess.run(['git', '-C', str(repo), *args], env=env,
+                                  check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+        except subprocess.CalledProcessError as exc:
+            raise ValueError('Git object lookup failed') from exc
+    if git('cat-file', '-t', commit) != b'commit\n':
+        raise ValueError('object is not a commit')
+    result = git('ls-tree', '-r', '-z', '--full-tree', commit, '--', relative_path)
+    entries = result.split(b'\0')
+    if len(entries) != 2 or entries[-1] != b'':
+        raise ValueError('path does not resolve to one blob')
+    try:
+        header, name = entries[0].split(b'\t', 1)
+        mode, kind, oid = header.split(b' ')
+    except ValueError as exc:
+        raise ValueError('invalid tree entry') from exc
+    if (name != relative_path.encode('utf-8') or mode not in (b'100644', b'100755')
+            or kind != b'blob' or not re.fullmatch(rb'(?:[0-9a-f]{40}|[0-9a-f]{64})', oid)):
+        raise ValueError('path is not an ordinary blob')
+    return git('cat-file', 'blob', oid.decode('ascii'))
 
 
 def compare_replay(off: Path, on: Path) -> None:
@@ -99,9 +139,13 @@ def compare_cache_day(off: Path, off_key, on: Path, on_key) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--dry-run', action='store_true', help='Print a deterministic plan without executing it')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--dry-run', action='store_true', help='Print a deterministic plan without executing it')
+    modes.add_argument('--execute', action='store_true', help='Execute only after source isolation is proven (currently disabled)')
     parser.add_argument('--run-id', default='dry-run-plan', help='Single safe name for the run target')
     args = parser.parse_args()
+    if args.execute:
+        parser.exit(2, 'Harness incomplete: source isolation is not proven; no execution is available.\n')
     if not args.dry_run:
         parser.exit(2, 'Harness incomplete: no timing or planned execution is available.\n')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', args.run_id):

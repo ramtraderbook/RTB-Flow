@@ -16,6 +16,65 @@ harness = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(harness)
 
 
+@pytest.fixture
+def committed_repo(tmp_path):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    def git(*args):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True,
+                              capture_output=True).stdout
+    git('init', '-q')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'test@example.invalid')
+    (repo / 'source.txt').write_bytes(b'committed\x00data')
+    (repo / 'other.txt').write_bytes(b'other')
+    git('add', 'source.txt', 'other.txt')
+    git('commit', '-qm', 'fixture')
+    commit = git('rev-parse', 'HEAD').decode().strip()
+    (repo / 'source.txt').write_bytes(b'working copy')
+    return repo, commit
+
+
+def test_read_committed_blob_ignores_working_copy(committed_repo):
+    repo, commit = committed_repo
+    assert harness.read_committed_blob(repo, commit, 'source.txt', {'source.txt'}) == b'committed\x00data'
+    assert (repo / 'source.txt').read_bytes() == b'working copy'
+
+
+@pytest.mark.parametrize('path', ['../source.txt', './source.txt', 'x/../source.txt',
+                                  '/source.txt', 'C:/source.txt', 'x\\source.txt',
+                                  'x//source.txt', '.env', 'x/.env.local', 'x/\x01'])
+def test_read_committed_blob_rejects_unsafe_even_if_allowlisted(committed_repo, path):
+    repo, commit = committed_repo
+    with pytest.raises(ValueError):
+        harness.read_committed_blob(repo, commit, path, {path})
+
+
+def test_read_committed_blob_rejects_unlisted_and_invalid_commit(committed_repo):
+    repo, commit = committed_repo
+    with pytest.raises(ValueError):
+        harness.read_committed_blob(repo, commit, 'other.txt', {'source.txt'})
+    with pytest.raises(ValueError):
+        harness.read_committed_blob(repo, 'HEAD', 'source.txt', {'source.txt'})
+
+
+def test_read_committed_blob_rejects_non_files_and_literal_mismatch(committed_repo):
+    repo, commit = committed_repo
+    def git(*args):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True,
+                              capture_output=True).stdout
+    blob = git('hash-object', '-w', '--stdin')  # Empty blob for a synthetic symlink.
+    git('update-index', '--add', '--cacheinfo', '120000', blob.decode().strip(), 'link')
+    git('update-index', '--add', '--cacheinfo', '160000', commit, 'submodule')
+    git('commit', '-qm', 'non-files')
+    newer = git('rev-parse', 'HEAD').decode().strip()
+    for path in ('link', 'submodule', 'source*', 'missing'):
+        with pytest.raises(ValueError):
+            harness.read_committed_blob(repo, newer, path, {path})
+    with pytest.raises(ValueError):
+        harness.read_committed_blob(repo, blob.decode().strip(), 'source.txt', {'source.txt'})
+
+
 def invoke(*args):
     return subprocess.run([sys.executable, '-B', str(Path(__file__).with_name('measure_engine_ab.py')), *args],
                           capture_output=True, text=True)
@@ -73,6 +132,18 @@ def test_actual_execution_stays_fail_closed():
     assert result.returncode == 2
     assert result.stdout == ''
     assert 'Harness incomplete' in result.stderr
+
+
+def test_execute_fails_closed_until_source_isolation_is_proven(tmp_path):
+    script = tmp_path / 'results/rust_engine/measure_engine_ab.py'
+    script.parent.mkdir(parents=True)
+    script.write_bytes(Path(__file__).with_name('measure_engine_ab.py').read_bytes())
+    result = subprocess.run([sys.executable, '-B', str(script), '--execute', '--run-id', 'isolated'],
+                            capture_output=True, text=True)
+    assert result.returncode == 2
+    assert result.stdout == ''
+    assert 'source isolation' in result.stderr
+    assert not (script.parent / 'engine_ab_runs').exists()
 
 
 def cache_fixture(path, code_hash, *, mutate=None):
