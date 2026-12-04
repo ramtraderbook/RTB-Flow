@@ -96,7 +96,7 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators, oi_tracker: oi_tracker::OiTracker, funding: funding::Funding, net_positions: net_positions::NetPositions, changepoint: changepoint::ChangepointSlot, oi_signals: oi_signals::OISignalsSlot, liquidation: liquidation::LiquidationSlot }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators, oi_tracker: oi_tracker::OiTracker, funding: funding::Funding, net_positions: net_positions::NetPositions, changepoint: changepoint::ChangepointSlot, oi_signals: oi_signals::OISignalsSlot, liquidation: liquidation::LiquidationSlot, technical: [technical::TechnicalSlot; 5] }
 fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> PyResult<()> {
     let ms = ns.div_euclid(1_000_000);
     loop {
@@ -121,7 +121,7 @@ fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> P
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default(), oi_tracker: oi_tracker::OiTracker::default(), funding: funding::Funding::default(), net_positions: net_positions::NetPositions::default(), changepoint: changepoint::ChangepointSlot::default(), oi_signals: oi_signals::OISignalsSlot::default(), liquidation: liquidation::LiquidationSlot::default() } }
+    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default(), oi_tracker: oi_tracker::OiTracker::default(), funding: funding::Funding::default(), net_positions: net_positions::NetPositions::default(), changepoint: changepoint::ChangepointSlot::default(), oi_signals: oi_signals::OISignalsSlot::default(), liquidation: liquidation::LiquidationSlot::default(), technical: std::array::from_fn(|_| technical::TechnicalSlot::default()) } }
     fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators", "oi_tracker", "funding", "net_positions", "changepoint", "oi_signals", "liquidation"] }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
@@ -351,6 +351,17 @@ impl IndicatorEngine {
         self.liquidation.actor_has_data = true;
         let values = self.liquidation.state(py, None)?;
         Ok((values.iter().map(|(key,value)| (key.extract::<String>().unwrap(), value.unbind())).collect(), warnings))
+    }
+    fn technical_on_bar(&mut self, tf: &str, _ts_event: u64, _ts_init: u64, _open: f64, high: f64, low: f64, close: f64, _volume: f64) -> Vec<(String, Option<f64>)> {
+        let Some(i) = TF.iter().position(|(name, _)| *name == tf) else { return Vec::new(); };
+        self.technical[i].update(high, low, close);
+        self.technical[i].writes(tf)
+    }
+    fn technical_state<'py>(&self, py: Python<'py>, tf: &str) -> PyResult<Bound<'py, PyDict>> {
+        match TF.iter().position(|(name, _)| *name == tf) {
+            Some(i) => self.technical[i].state(py, tf),
+            None => Ok(PyDict::new(py)),
+        }
     }
     fn technical_seed(&self) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     #[pyo3(signature = (ts_ns, price, size))]

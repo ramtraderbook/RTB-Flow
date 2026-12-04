@@ -220,6 +220,44 @@ impl RollingWindows {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TechnicalSlot {
+    averages: DirectAverages, macd: Macd, bollinger: Bollinger,
+    volatility: Volatility, directional: Directional, oscillators: Oscillators,
+    rolling: RollingWindows, values: [Option<f64>; 30],
+}
+impl TechnicalSlot {
+    pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) {
+        let v = self.volatility.update(high, low, close);
+        let b = self.bollinger.update(high, low, close);
+        let r = self.rolling.update(high, low, close);
+        let o = self.oscillators.update(high, low, close);
+        let m = self.macd.update(close);
+        let (a, cross) = self.averages.update(close);
+        let d = self.directional.update(high, low, close);
+        self.values = [v[0], b[0], b[1], b[2], b[3], b[4], r[0], r[1], r[2], v[1], v[2], v[3], o[0], o[1], o[2], r[3], m[0], m[1], m[2], a[0], a[1], a[2], a[3], r[4], d[0], d[1], d[2], m[3], o[3], cross];
+    }
+    fn keys(tf: &str) -> Vec<String> {
+        [format!("atr_{tf}"), format!("bb_{tf}_upper"), format!("bb_{tf}_middle"), format!("bb_{tf}_lower"), format!("bb_{tf}_width"), format!("bb_{tf}_pctb"), format!("donchian_{tf}_upper"), format!("donchian_{tf}_middle"), format!("donchian_{tf}_lower"), format!("keltner_{tf}_upper"), format!("keltner_{tf}_middle"), format!("keltner_{tf}_lower"), format!("rsi_{tf}"), format!("stoch_{tf}_k"), format!("stoch_{tf}_d"), format!("roc_{tf}"), format!("macd_{tf}"), format!("macd_signal_{tf}"), format!("macd_hist_{tf}"), format!("ema_{tf}_20"), format!("ema_{tf}_50"), format!("ema_{tf}_200"), format!("sma_{tf}_50"), format!("wma_{tf}_20"), format!("dmi_plus_{tf}"), format!("dmi_minus_{tf}"), format!("adx_{tf}"), format!("macd_cross_{tf}"), format!("stoch_cross_{tf}"), format!("ema_20_50_cross_{tf}")].into()
+    }
+    pub(crate) fn writes(&self, tf: &str) -> Vec<(String, Option<f64>)> {
+        Self::keys(tf).into_iter().zip(self.values).enumerate().filter_map(|(i, (key, value))| if value.is_some() || (i == 5 && self.values[1].is_some()) { Some((key,value)) } else { None }).collect()
+    }
+    pub(crate) fn state<'py>(&self, py: pyo3::Python<'py>, tf: &str) -> pyo3::PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
+        use pyo3::types::{PyDict, PyDictMethods};
+        let out = PyDict::new(py);
+        // Inspection order differs from registry publication order.
+        let keys = Self::keys(tf);
+        for i in [0, 12, 13, 14, 15, 16, 17, 18, 26, 19, 20, 21, 22, 23,
+                  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 24, 25, 27, 28, 29] {
+            let value = self.values[i];
+            if ((1..=4).contains(&i) || (6..=11).contains(&i)) && value.is_none() { continue; }
+            out.set_item(&keys[i], value)?;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Bollinger, CrossState, DirectAverages, Directional, Macd, Oscillators, Volatility, RollingWindows};
