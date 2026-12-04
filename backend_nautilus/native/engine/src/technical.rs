@@ -77,9 +77,72 @@ impl Macd {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Bollinger { prices: std::collections::VecDeque<f64> }
+
+impl Bollinger {
+    pub(crate) fn update(&mut self, high: f64, low: f64, close: f64) -> [Option<f64>; 5] {
+        if self.prices.len() == 20 { self.prices.pop_front(); }
+        self.prices.push_back((high + low + close) / 3.0);
+        if self.prices.len() < 20 { return [None; 5]; }
+        let middle = self.prices.iter().sum::<f64>() / 20.0;
+        let deviation = (self.prices.iter().map(|x| (x - middle) * (x - middle)).sum::<f64>() / 20.0).sqrt();
+        let upper = middle + 2.0 * deviation;
+        let lower = middle - 2.0 * deviation;
+        let range = upper - lower;
+        [Some(upper), Some(middle), Some(lower), Some(if middle > 0.0 { range / middle } else { 0.0 }), if range != 0.0 { Some((close - lower) / range) } else { None }]
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CrossState, DirectAverages, Macd};
+    use super::{Bollinger, CrossState, DirectAverages, Macd};
+
+    #[test]
+    fn bollinger_matches_actor_reference() {
+        use std::process::Command;
+        let python = std::env::var("PYO3_PYTHON").expect("reference interpreter");
+        let script = r#"
+import struct
+from nautilus_trader.model.data import Bar, BarType, BarSpecification
+from nautilus_trader.model.enums import BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import Price, Quantity
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+def bits(x):
+    return '-' if x is None else format(struct.unpack('>Q', struct.pack('>d', x))[0], '016x')
+bt = BarType(InstrumentId.from_str('BTCUSDT-PERP.BINANCE'), BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST))
+for tape in range(4):
+    actor = TechnicalIndicatorsActor(RegistryAdapter())
+    ind = actor._inds['5m']
+    for i in range(160):
+        close = 100000 if tape == 0 else (100000 + i * 7 if tape == 1 else 100000 + (i // 40 % 2 * 2 - 1) * (i % 40) * 23)
+        high = close + (i % 7 + 1 if tape == 3 else 0)
+        low = close - (i % 5 + 2 if tape == 3 else 0)
+        bar = Bar(bt, Price.from_str(str(close)), Price.from_str(str(high)), Price.from_str(str(low)), Price.from_str(str(close)), Quantity.from_str('1'), i + 1, i + 1)
+        actor._update_indicators(ind, bar)
+        out = actor.get_indicators('5m')
+        print(' '.join(bits(out.get(k)) for k in ('bb_5m_upper', 'bb_5m_middle', 'bb_5m_lower', 'bb_5m_width', 'bb_5m_pctb')))
+"#;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap();
+        let output = Command::new(python).current_dir(root).args(["-B", "-c", script]).output().expect("run actor reference");
+        assert!(output.status.success(), "actor reference failed: {}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        for tape in 0..4 {
+            let mut state = Bollinger::default();
+            for i in 0..160 {
+                let close: i64 = if tape == 0 { 100000 } else if tape == 1 { 100000 + i * 7 } else { 100000 + (i / 40 % 2 * 2 - 1) * (i % 40) * 23 };
+                let high = close + if tape == 3 { i % 7 + 1 } else { 0 };
+                let low = close - if tape == 3 { i % 5 + 2 } else { 0 };
+                let actual = state.update(high as f64, low as f64, close as f64).into_iter().map(|v| v.map_or_else(|| "-".to_owned(), |x| format!("{:016x}", x.to_bits()))).collect::<Vec<_>>().join(" ");
+                assert_eq!(actual, lines.next().expect("reference row"), "tape {tape}, bar {}", i + 1);
+            }
+        }
+        assert!(lines.next().is_none());
+    }
 
     #[test]
     fn macd_matches_actor_reference() {
