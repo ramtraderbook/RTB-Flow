@@ -24,7 +24,7 @@ from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
 from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor, VolumeSnapshot, TradesSnapshot
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor, logger as oi_logger
 from backend_nautilus.indicators.general.open_interest import OITracker
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from backend_nautilus.indicators.general.funding_actor import _make_bar_type_agg as _funding_bar, _bar_type_to_tf as _funding_tf
 from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor, _make_bar_type_agg as _net_bar, _bar_type_to_tf as _net_tf
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
@@ -52,6 +52,8 @@ from backend.indicators.orderflow.liquidations import logger as liquidation_trac
 from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_signals_logger
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
+
+NATIVE_ACTOR_SLOTS = MappingProxyType({"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "oi_signals": "OISignalsActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor", "liquidation": "LiquidationActor", "technical": "TechnicalIndicatorsActor"})
 
 NATIVE_ENGINE_SHA256 = '01b31b276708d9ce4c2116f9d8c500f1d3a861daa495f2b3d89b7f8b0f80b044'
 
@@ -241,11 +243,10 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "oi_signals": "OISignalsActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor", "liquidation": "LiquidationActor", "technical": "TechnicalIndicatorsActor"}
-        if slot not in slots:
+        if slot not in NATIVE_ACTOR_SLOTS:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
-        super().__init__(*args, actor_config=ActorConfig(component_id=ComponentId(f"NativeEngine-{slots[slot]}")), **kwargs)
+        super().__init__(*args, actor_config=ActorConfig(component_id=ComponentId(f"NativeEngine-{NATIVE_ACTOR_SLOTS[slot]}")), **kwargs)
         del self._ohlcv_calc
         self._engine = engine if engine is not None else load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         self._keys = self._engine.key_table()
