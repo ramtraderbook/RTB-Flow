@@ -1,5 +1,7 @@
 """Synthetic pre-start receiver fault probe; paired dispatch is test-only, not production activation."""
+from collections import Counter
 from decimal import Decimal
+import json
 from fnmatch import fnmatchcase
 import pickle
 import struct
@@ -19,6 +21,7 @@ from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 from backend_nautilus.data.catalog_helpers import make_instrument
 from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.native.engine_native import IndicatorEngine
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.rust_engine_oracle.recorder import canonical
 
@@ -39,7 +42,7 @@ class ObserverFault(RuntimeError):
     pass
 
 
-def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False):
+def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, count=False):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)))
     instrument = make_instrument()
     registry = RegistryAdapter()
@@ -132,9 +135,31 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False):
         finally:
             active = previous
     strategy_code = type(strategy).on_trade_tick.__code__
+    counts = {name: Counter() for name in ('fault', 'next')}
+    observable = []
     def profile(frame, event, arg):
         if event == 'call' and frame.f_code is strategy_code and phase != 'startup':
             events.append((phase, 'strategy'))
+        if not count:
+            return
+        if (event == 'c_call' and isinstance(getattr(arg, '__self__', None), IndicatorEngine)
+                and arg.__self__ is hosts[0]._engine):
+            method = getattr(arg, '__name__', '?')
+            if phase == 'startup':
+                observable.append(method)
+            elif phase in counts:
+                parent = frame
+                while parent is not None and parent.f_code is not receive.__code__:
+                    parent = parent.f_back
+                if parent is not None:
+                    counts[phase]['native:' + method] += 1
+        elif event == 'call' and phase in counts:
+            if frame.f_code is receive.__code__:
+                counts[phase]['receiver'] += 1
+            elif frame.f_code is trade.__code__:
+                counts[phase]['callback:' + frame.f_locals['self']._native_slot] += 1
+            elif frame.f_code is NativeEngineActor.on_paired_trade_tick.__code__:
+                counts[phase]['paired'] += 1
     old = sys.getprofile()
     def snapshot():
         return (encode(dict(registry._store)), encode(pickle.loads(hosts[0]._engine.__getstate__())))
@@ -152,6 +177,13 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False):
             host_subs = [s for s in subs if id(getattr(s.handler, '__self__', None)) in host_ids and getattr(s.handler, '__name__', '') == 'handle_trade_tick']
             active_hosts = [h.__self__ for h in handlers] if grouped else [s.handler.__self__ for s in host_subs]
             assert len(active_hosts) == 25 and all(s.priority == 0 for s in subs)
+            if count:
+                sys.setprofile(profile)
+                try:
+                    hosts[0]._engine.key_table()
+                finally:
+                    sys.setprofile(old)
+                assert 'key_table' in observable, 'PyO3 c_call profiling unavailable'
             phase = 'fault'
             sys.setprofile(profile)
             try:
@@ -175,7 +207,8 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False):
             engine.end()
     if target:
         assert target_writes >= target[2] and not armed, (target, target_writes, [e[:4] for e in events if e[0] == 'fault'])
-    return events, outcome, after_fault, next_outcome, after_next
+    result = (events, outcome, after_fault, next_outcome, after_next)
+    return result + (counts,) if count else result
 
 
 def test_full_receiver_error_prefix(tmp_path, monkeypatch):
@@ -216,3 +249,42 @@ def test_paired_full_receiver_preserves_public_effects(tmp_path, monkeypatch):
 
     assert public_events(fused[0]) == public_events(ordinary[0])
     assert fused[1:] == ordinary[1:]
+
+
+def test_fault_free_dispatch_counts(tmp_path, monkeypatch):
+    ordinary = run(tmp_path, monkeypatch, True, count=True)
+    fused = run(tmp_path, monkeypatch, True, paired=True, count=True)
+    def public_events(events):
+        return [(e[0], e[1], *e[3:]) for e in events if e[1] == 'write']
+    # Compare public effects and complete snapshots before interpreting counters.
+    assert public_events(ordinary[0]) == public_events(fused[0])
+    assert ordinary[1:5] == fused[1:5]
+    assert ordinary[1] == ordinary[3] == ('returned',)
+
+    def native_total(counter):
+        return sum(v for k, v in counter.items() if k.startswith('native:'))
+
+    def assert_fused_reduction(baseline, candidate):
+        assert native_total(candidate['next']) < native_total(baseline['next'])
+        assert candidate['next']['native:extras_velocity_begin'] > 0
+        assert candidate['fault']['native:extras_velocity_finish'] > 0
+
+    # RED control: a second ordinary loop must fail the fusion assertion.
+    import pytest
+    with pytest.raises(AssertionError):
+        assert_fused_reduction(ordinary[5], ordinary[5])
+    assert_fused_reduction(ordinary[5], fused[5])
+    for phase in ('fault', 'next'):
+        a, b = ordinary[5][phase], fused[5][phase]
+        assert a['receiver'] == b['receiver'] == 1
+        assert a['native:extras_on_trade'] > 0 and a['native:velocity_on_trade'] > 0
+        assert b['native:extras_velocity_begin'] > 0 and b['paired'] == 1
+        assert a['callback:extras'] == a['callback:velocity'] == 1
+        assert b['callback:extras'] == b['callback:velocity'] == 0
+    report = {name: {phase: {'counts': dict(sorted(counter.items())),
+                              'native_total': native_total(counter)}
+                     for phase, counter in result[5].items()}
+              for name, result in [('ordinary', ordinary), ('paired', fused)]}
+    assert [native_total(ordinary[5][p]) for p in ('fault', 'next')] == [25, 25]
+    assert [native_total(fused[5][p]) for p in ('fault', 'next')] == [25, 24]
+    print('FAULT_FREE_DISPATCH_COUNTS ' + json.dumps(report, sort_keys=True))
