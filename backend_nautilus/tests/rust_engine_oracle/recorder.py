@@ -56,8 +56,11 @@ class RecordingDict(dict):
 
 
 class Recorder:
-    def __init__(self):
+    def __init__(self, *, joint=False):
         self.active = None
+        self._joint = joint
+        self._joint_digest = bytes(32)
+        self._joint_counts = {"registry": 0, "publish_data": 0}
         self.entries = {}
         self.registry_writes = 0
         self.unattributed_registry_writes = 0
@@ -106,6 +109,10 @@ class Recorder:
             self._global_digest = hashlib.sha256(self._global_digest + len(raw).to_bytes(8, "big") + raw).digest()
         entry = self.entries.setdefault(actor, {"writes": 0, "callbacks": {}, "digest": bytes(32), "checkpoints": []})
         payload = json.dumps([timestamp, kind, channel, canonical(key), canonical(value)], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        if self._joint and channel in self._joint_counts:
+            self._joint_counts[channel] += 1
+            joint_payload = json.dumps([actor, timestamp, kind, channel, canonical(key), canonical(value)], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+            self._joint_digest = hashlib.sha256(self._joint_digest + len(joint_payload).to_bytes(8, "big") + joint_payload).digest()
         entry["digest"] = hashlib.sha256(entry["digest"] + len(payload).to_bytes(8, "big") + payload).digest()
         entry["writes"] += 1
         entry["callbacks"][kind] = entry["callbacks"].get(kind, 0) + 1
@@ -158,6 +165,11 @@ class Recorder:
                 publish._oracle_publish_wrapper = True
                 return publish
             self.patch(cls, "publish_data", make_publish(original_publish))
+
+    def joint_results(self):
+        if not self._joint:
+            raise RuntimeError("joint recording is disabled")
+        return {**self._joint_counts, "sha256": self._joint_digest.hex()}
 
     def global_results(self):
         return {"writes": self._global_count, "sha256": self._global_digest.hex()}

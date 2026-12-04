@@ -12,7 +12,7 @@ from backend_nautilus.tests.rust_engine_oracle.recorder import Recorder
 from backend_nautilus.tests.rust_engine_oracle.tapes import CASES, generate_tape
 
 
-def run(case):
+def run(case, *, joint=False):
     from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
     import backend_nautilus.backtest.engine_runner as runner
     import backend_nautilus.backtest.state_checkpoint as checkpoint
@@ -21,7 +21,7 @@ def run(case):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         days = generate_tape(root / "input", case)
-        recorder = Recorder()
+        recorder = Recorder(joint=joint)
         original_build = runner.build_raw_actors_and_strategy
         original_restore = checkpoint.restore_state
         old_argv = sys.argv
@@ -42,8 +42,11 @@ def run(case):
                         "--data-dir", str(root / "input"), "--cache-dir", str(root / "cache"),
                         "--workers", "1", "--chunk-days", str(len(days)), "--warmup-days", "0", "--no-checkpoint"]
             builder.main()
-            return {"case": case, "days": days, "actors": recorder.results(FULL_ACTOR_ORDER),
-                    "coverage": recorder.coverage(FULL_ACTOR_ORDER), "global_registry": recorder.global_results()}
+            result = {"case": case, "days": days, "actors": recorder.results(FULL_ACTOR_ORDER),
+                      "coverage": recorder.coverage(FULL_ACTOR_ORDER), "global_registry": recorder.global_results()}
+            if joint:
+                result["joint"] = recorder.joint_results()
+            return result
         finally:
             sys.argv = old_argv
             runner.build_raw_actors_and_strategy = original_build
