@@ -1,7 +1,7 @@
 diff --git a/backend_nautilus/native/engine/src/lib.rs b/backend_nautilus/native/engine/src/lib.rs
 --- a/backend_nautilus/native/engine/src/lib.rs
 +++ b/backend_nautilus/native/engine/src/lib.rs
-@@ -409,6 +409,20 @@ impl IndicatorEngine {
+@@ -409,6 +409,34 @@ impl IndicatorEngine {
          let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
          Ok((false, effects))
      }
@@ -17,6 +17,20 @@ diff --git a/backend_nautilus/native/engine/src/lib.rs b/backend_nautilus/native
 +        if !velocity.is_empty() {
 +            deliver.call1(("velocity", velocity))?;
 +        }
++        Ok(())
++    }
++    // One additional Python extraction callback per trade, after velocity delivery.
++    // It must implement the host's ordered conversions and comparison; no borrow
++    // is held across it or either delivery callback.
++    fn experimental_extras_velocity_level_rejection_dispatch(slf: &Bound<'_, Self>, py: Python<'_>, event: i128, init: i128, price: f64, size: f64, maker: bool, tick: &Bound<'_, PyAny>, deliver: &Bound<'_, PyAny>, extract_level: &Bound<'_, PyAny>) -> PyResult<()> {
++        let extras = { slf.borrow_mut().extras.on_trade(py, event, init, price, size, maker)? };
++        if !extras.is_empty() { deliver.call1(("extras", extras))?; }
++        let ts: i128 = tick.getattr("ts_event")?.extract()?;
++        let velocity = { slf.borrow_mut().velocity.on_trade(py, ts)? };
++        if !velocity.is_empty() { deliver.call1(("velocity", velocity))?; }
++        let (ts, price, size, maker): (i128, f64, f64, bool) = extract_level.call1((tick,))?.extract()?;
++        let effects = { slf.borrow_mut().level_rejection.on_trade(py, ts, price, size, maker)? };
++        if !effects.is_empty() { deliver.call1(("level_rejection", effects))?; }
 +        Ok(())
 +    }
      fn extras_velocity_finish(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts) }

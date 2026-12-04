@@ -321,6 +321,74 @@ class SharedDispatchTests(unittest.TestCase):
         state = pickle.loads(engine.__getstate__())
         return writes, observations, engine.extras_state(), engine.velocity_state(), state[12:14]
 
+    def test_three_slot_direct_order_and_failure_prefix(self):
+        from nautilus_trader.model.enums import AggressorSide
+
+        def run(combined, failure=None):
+            engine = IndicatorEngine()
+            engine.level_rejection_set_levels([(68000.0, 'VPOC')])
+            engine.velocity_on_trade(1)
+            writes, trace = [], []
+            class Number:
+                def __init__(self, name, value): self.name, self.value = name, value
+                def __float__(self):
+                    trace.append(self.name)
+                    if failure == self.name: raise ValueError(self.name)
+                    return self.value
+            class Side:
+                def __eq__(self, other):
+                    trace.append('side')
+                    if failure == 'side': raise ValueError('side')
+                    return other == AggressorSide.SELLER
+            class Tick:
+                @property
+                def ts_event(self):
+                    trace.append('timestamp')
+                    return 10_000_000_000
+                @property
+                def price(self): return Number('price', 68000.0)
+                @property
+                def size(self): return Number('size', 31.0)
+                @property
+                def aggressor_side(self): return Side()
+            tick = Tick()
+            def apply(slot, effects):
+                trace.append(slot)
+                for key, value in effects:
+                    writes.append((slot, key, type(value).__name__ if key == '__data__' else value))
+                    if failure == slot: raise ValueError(slot)
+            def extract(tick):
+                trace.append('extract')
+                return (tick.ts_event, float(tick.price), float(tick.size),
+                        tick.aggressor_side == AggressorSide.SELLER)
+            def direct():
+                effects = engine.extras_on_trade(10_000_000_000, 10_000_000_000, 68000.0, 50.0, False)
+                if effects: apply('extras', effects)
+                effects = engine.velocity_on_trade(tick.ts_event)
+                if effects: apply('velocity', effects)
+                effects = engine.level_rejection_on_trade(*extract(tick))
+                if effects: apply('level_rejection', effects)
+            try:
+                if combined:
+                    engine.experimental_extras_velocity_level_rejection_dispatch(
+                        10_000_000_000, 10_000_000_000, 68000.0, 50.0, False, tick, apply, extract)
+                else: direct()
+            except ValueError as error:
+                trace.append(('error', str(error)))
+            state = pickle.loads(engine.__getstate__())
+            return writes, trace, state[12:14], state[16], engine.level_rejection_state()
+
+        for failure in (None, 'extras', 'velocity', 'price', 'size', 'side', 'level_rejection'):
+            with self.subTest(failure=failure):
+                direct, combined = run(False, failure), run(True, failure)
+                self.assertEqual(direct, combined)
+                if failure is None:
+                    self.assertTrue(direct[4]['level_rejection_watching'])
+                    self.assertEqual(direct[1].count('extract'), 1)
+                    self.assertLess(direct[1].index('velocity'), direct[1].index('extract'))
+                elif failure in ('extras', 'velocity'):
+                    self.assertNotIn('extract', direct[1])
+
     def test_delayed_timestamp_and_coincident_effects(self):
         expected = self.run_case(False)
         self.assertIn(('getter', 1), expected[1])
