@@ -1,0 +1,263 @@
+[
+ {
+  "id": "JD-A-504",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/indicators/native_engine_actor.py:441",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Every OI tick materializes the entire checkpoint state just to read the period and warning flag, including ticks that emit nothing. With full histories and 100000 identical in-period ticks, the same-process probe measured 1.014 s for the native host versus 0.026 s for OITrackerActor, about 39 times slower for this slot."
+ },
+ {
+  "id": "JD-A-505",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/indicators/native_engine_actor.py:245",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "static",
+  "evidence_claim": "OI startup constructs a second OITrackerActor, whose constructor reads every OI parquet, immediately discards that new lookup, seeds the temporary Python calculator, then repeats the seed in Rust. For N OI files the native slot opens 2N files versus N for the reference, with no second lookup contributing data."
+ },
+ {
+  "id": "JD-A-506",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:306",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Unsigned extraction happens before the OI seed-window filter. With date_from_ms=864000000 and lookup {-300000:42.0, 863700000:99.0}, Python ignores the out-of-window entry and seeds successfully; native startup raises OverflowError: can't convert negative int to unsigned. One irrelevant historical row can prevent a replay from starting."
+ },
+ {
+  "id": "JD-A-507",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:308",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Live OI conversion to f64 changes both failure timing and published types. At a new period, inject_oi_live('bad',600000) raises TypeError about __round__ in Python after claiming the period; native raises TypeError about argument 'oi' before claiming it. Retrying 33.0 for that period publishes only in native. A subsequent valid integer OI of 5 publishes oi_current as int in Python and float in native."
+ },
+ {
+  "id": "JD-A-508",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/oi_tracker.rs:129",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "For integer live timestamps 9007199254799999 and 9007199254800000 ms, Python assigns consecutive five-minute buckets. Native rounds the first timestamp up before deriving the bucket. Injecting OI 1.0 then 2.0 publishes both in Python, but native suppresses the second update and retains 1.0."
+ },
+ {
+  "id": "JD-A-509",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/net_positions.rs:61",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "NetPositions loses integer precision at its hourly sampling gate. For 24 live events with ratio i and timestamp 2**53+32+3600000*i-(1 if i else 0) ms, Python retains 23 weekly samples and publishes net_percentile_7d=None. Native retains 24 and publishes 100.0, exposing a percentile before the reference warmup completes."
+ },
+ {
+  "id": "JD-A-510",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:297",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "On a fresh engine, vwap_state() returns a populated indicator dictionary with vwap_session=0.0. Its reference, VWAPMultiPeriod().get_indicators(), raises MissingSimTimeError until the first valid trade. A caller querying cold state receives apparently usable values only on the native path."
+ },
+ {
+  "id": "JD-A-511",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/vwap.rs:27",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Seeding [{open:1.0, high:1.0, close:1.0, volume:1.0}] without low raises KeyError('low') in Python after the row has entered daily history. Native raises ValueError('missing kline field: low') before appending anything. A retry therefore starts from different histories."
+ },
+ {
+  "id": "JD-A-512",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:300",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "With one 5m seed volume of 7 and count rows 4 then 'bad', Python publishes all 11 volume keys, including volume_5m=7.0, before raising ValueError for int('bad'). Native extracts all count rows first, raises TypeError, and publishes zero keys. This partial-write mismatch does not involve a count exceeding u64."
+ },
+ {
+  "id": "JD-A-513",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/general_accumulators.rs:97",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "For a 1D seed with 30 baseline counts of 2**53+4 followed by 2**53+3, Python publishes trades_1D_unusual=False. Native casts the final count to f64, rounds it up to the p99 threshold, and publishes True. Every count fits the accepted u64 domain."
+ },
+ {
+  "id": "JD-A-514",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/funding.rs:59",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Funding reconstructs the cached result on each read instead of returning the Python actor's cached nested values. After seeding rate 0.01 at 1800000 ms, changing the published funding_history[0]['rate'] to 33.0 and issuing a publish tick emits 33.0 in Python but 1.0 in native."
+ },
+ {
+  "id": "JD-A-515",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/net_positions.rs:85",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "NetPositions also rebuilds its cached divergence dictionary. After a live sample, setting _get_current_indicators()['net_divergence']['signal']='changed' and issuing a 500 ms tick republishes 'changed' in Python but 'NEUTRAL' in native."
+ },
+ {
+  "id": "JD-A-516",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/net_positions.rs:39",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "The live net-position parser bypasses the event's Python get method. Injecting a dict subclass containing timestamp=1 whose get('longShortRatio', default) returns 2.75 publishes net_ls_ratio=2.75 in Python but 0.0 in native, silently substituting the missing-field default."
+ },
+ {
+  "id": "JD-A-517",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/footprint.rs:129",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "With seed 2**127-200000000 ms, both the seed and its aligned period ends fit i128. On the next publication, Python's float-seconds round trip yields footprint_live_start_ts_1h=170141183460469231731687303715884105728; the Rust float-to-i128 cast silently saturates to 170141183460469231731687303715884105727. This is an accepted seed being mispublished, not an out-of-range seed being rejected."
+ },
+ {
+  "id": "JD-A-518",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:358",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "The new passive net-position rows are pickled while __getstate__ holds a shared engine borrow. A pending dict row whose serialization hook calls engine.velocity_seed() is accepted at load, but checkpoint capture raises RuntimeError: Already borrowed. The same callable works when the engine is not borrowed."
+ },
+ {
+  "id": "JD-A-519",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:292",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "PyO3 argument extraction itself runs callbacks under the mutable borrow. A VWAP seed high whose __float__ calls engine.key_table() and returns 1.0 fails with RuntimeError: Already mutably borrowed. The same reentrancy failure was reproduced for count.__index__ in general_accumulators_seed at line 300 and oi.__float__ in oi_tracker_inject_live at line 308."
+ },
+ {
+  "id": "JD-A-520",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/imbalance.rs:83",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "The revised timestamp seed path indexes the Python row under a mutable engine borrow. For a single valid trade at timestamp 1, start 2, TF 5m, a dict subclass that reads engine.key_table() in __getitem__ fails with RuntimeError: Already mutably borrowed. Absorption's row.get('open_time_ms',0) at absorption.rs:26 reproduced the same failure with start 300000."
+ },
+ {
+  "id": "JD-A-521",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/price_levels.rs:49",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Wrapping the normal Python _current_period_start helper to read engine.key_table() before forwarding its arguments makes the first PriceLevels tick at 1700000000000000000 ns raise RuntimeError: Already mutably borrowed. An unrelated read cannot run while native is executing the Python calendar helper."
+ },
+ {
+  "id": "JD-A-522",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/bar_stats.rs:241",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "At 300000000000 ns, a BarStats lookup that reads engine.key_table() before returning OI 1.0 raises RuntimeError: Already mutably borrowed rather than processing the trade. FlowEma also fails before any arithmetic: passing 5m indicators with delta_5m=1.0 whose get method performs that same read fails at flow_ema.rs:32."
+ },
+ {
+  "id": "JD-A-523",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/funding.rs:45",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "On the supplied interpreter, an integer next_funding_time=10**5000 raises OverflowError('int too large to convert to float') in Python during countdown calculation. Native first converts the integer to a decimal string, trips Python's 4300-digit limit, and raises ValueError before reaching that calculation or updating the same fields."
+ },
+ {
+  "id": "JD-B-501",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/indicators/native_engine_actor.py:441",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "HEAD 2dd6d82541fedbe29b5625a01dca46738091de74. S5 regression in the oi_tracker slot: the host calls self._engine.oi_tracker_state() on every trade tick, which clones and converts the whole slot state (short/long/week/price histories) only to read state[7] and state[9]. Probe p5_bench.py, 400,000 ticks, best of 3: Python OITrackerActor 0.092 s vs NativeEngineActor(slot=oi_tracker) 3.721 s (40.6x, about +3.6 s per Aug-1-sized day, in both Replay and cache build). Same probe: vwap 2.222 s -> 1.364 s, so the OI slot cost exceeds the VWAP gain. Expected: native per-tick cost at or below the Python actor (two integer operations when the 5m period is unchanged). Registry output is identical; only time is affected."
+ },
+ {
+  "id": "JD-B-502",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/funding.rs:71",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Malformed funding checkpoint state is accepted instead of raising ValueError. restore() only checks history length <= 48 and that the cached result is not None; the cached result is opaque pickle bytes that are never validated. Probe p2_targeted.py section A: with slot 22 has_data=True and cached=b'not a pickle', __setstate__ returns OK, then funding_state() and funding_on_trade() raise UnpicklingError(\"invalid load key, 'n'.\") at tick time. With cached=pickle.dumps([1,2,3]): OK, then TypeError(\"'list' object cannot be cast as 'dict'\") on trade. With cached=pickle.dumps({'funding_rate_current':'bogus'}) and next_funding_time='not-an-int': OK, the trade publishes ('funding_rate_current','bogus') and a later funding_seed raises ValueError(\"invalid literal for int() with base 10: 'not-an-int'\"). A cached payload with __reduce__ is executed inside funding_on_trade (deferred unpickle on the tick path). Expected: ValueError('invalid funding state') at restore, atomically, never a different exception or arbitrary value mid-run."
+ },
+ {
+  "id": "JD-B-503",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/net_positions.rs:32",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Malformed net_positions checkpoint state is accepted. restore() checks only lengths, cursor <= len(rows) and has_data implies a result. Probe p2_targeted.py section A2: state with has_data=True, result=(1.0,2.0,3.0,'sideways','???',None,'X','Y',0.0,0.0,5), pending rows=[1,'x',None], cursor=0 gives __setstate__ OK. net_positions_state() then returns net_trend_1h='sideways', net_trend_4h='???', net_divergence type 'X' / signal 'Y' (labels the Python calculator can never produce), and the next net_positions_on_trade raises TypeError(\"'int' object is not subscriptable\") on the tick path. Expected: ValueError('invalid net_positions state') at restore. Same class, lower impact: the vwap slot accepts reclaim state ('SIDEWAYS','BOGUS_RECLAIM',0.0) (section A3)."
+ },
+ {
+  "id": "JD-B-504",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:310",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "L17 site with reentrancy repro: funding_seed takes &mut self and, while the engine is mutably borrowed, calls Python on caller-supplied rows (ev.get, builtins.float, builtins.int; funding.rs:39-52). Probe p2_targeted.py section B: (1) a dict-subclass row whose get() calls actor._get_current_indicators(): Python FundingActor.seed_mark_events succeeds and publishes funding_rate_current=0.01; NativeEngineActor(slot=funding).seed_mark_events raises RuntimeError('Already mutably borrowed') and publishes nothing. (2) a funding_rate object whose __float__ reads the actor: Python OK, native RuntimeError('Already mutably borrowed'). Expected: the row values are parsed before the borrow, as net_positions_on_data and drain_net_positions already do."
+ },
+ {
+  "id": "JD-B-505",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/indicators/native_engine_actor.py:251",
+  "severity": "WARNING",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "inject_oi_live is the first engine entry point called from another thread (_OIPollerThread, scripts/run_live_nautilus.py:3934), and the engine is shared. If the poller runs while the actor thread is inside an engine method that executes Python under the borrow (L17 sites, e.g. bar_stats_on_trade calling the Python _lookup_bar_stats_oi, which also logs in live because OILookup has no live periods), the poller call fails. Probe p4_thread.py, one shared engine, bar_stats and oi_tracker hosts, poller thread calling inject_oi_live(81234.5, 1785000123000.0) while the lookup callback is running: poller gets RuntimeError('Already mutably borrowed'); registry oi_current stays None and the engine period stays 0, so that OI sample is dropped (the poller only logs 'inject_oi_live error' and waits 60 s). The actor thread is unaffected. With the Python OITrackerActor the same interleaving cannot fail because its state is separate. The repro forces the interleaving with an event; the natural window is a few microseconds per 5m period, so the live rate is very low."
+ },
+ {
+  "id": "JD-B-506",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/indicators/native_engine_actor.py:226",
+  "severity": "SUGGESTION",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "seed_mark_events accepts only a list in native (funding_seed takes &Bound<PyList>), while Python accepts any iterable or falsy value. Probe p2_targeted.py section C: a tuple of one event: Python OK with funding_rate_current=0.01, native TypeError(\"argument 'events': 'tuple' object cannot be cast as 'list'\") and nothing published; None: Python publishes the 10 None keys, native TypeError; empty tuple: Python publishes None keys, native TypeError; dict_values: Python OK, native TypeError. No production caller exists today (coverage_matrix: 'seed_mark_events never called'); the difference is loud, not silent."
+ },
+ {
+  "id": "JD-B-507",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/lib.rs:308",
+  "severity": "SUGGESTION",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "inject_oi_live value types and failure timing differ for non-float input, because oi_tracker_inject_live coerces oi to f64. Probe p2_targeted.py section F: inject_oi_live(80000, 1785000000000) publishes oi_current/oi_high_24h/oi_low_24h as int 80000 in Python and as float 80000.0 in native. inject_oi_live('80000.5', 1785000400000): Python raises TypeError(\"type str doesn't define __round__ method\") after advancing _current_period_ms to 1785000300000; native raises TypeError(\"argument 'oi': must be real number, not str\") with the period still 1785000000000, so the next same-period sample is accepted in native and rejected in Python. Not reachable from the shipped poller, which always passes float(oi) and float(ts)."
+ },
+ {
+  "id": "JD-B-508",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/net_positions.rs:36",
+  "severity": "SUGGESTION",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "NetPositions host API is narrower than the Python actor. Probe p6_api.py: inject_net_live with a non-dict mapping (MappingProxyType, UserDict, ChainMap): Python OK with net_ls_ratio=1.5; native TypeError(\"'mappingproxy' object cannot be cast as 'dict'\") (same for the other two) and nothing published, because parse_row casts to PyDict. seed_events([row]): Python OK with net_ls_ratio=1.5; native AttributeError(\"'NativeEngineActor' object has no attribute 'seed_events'\"). Neither has a production caller in the repo (seed_events is documented as tests/live-inject only)."
+ },
+ {
+  "id": "JD-B-509",
+  "lens": "judgment-day",
+  "location": "backend_nautilus/native/engine/src/funding.rs:54",
+  "severity": "SUGGESTION",
+  "status_at_freeze": "open",
+  "evidence_class": "deterministic",
+  "evidence_claim": "Per-tick cost above the Python actors in two more tanda-5 slots (p5_bench.py, 400,000 ticks, best of 3). funding with seeded data: Python 0.139 s vs native host 1.574 s (11.3x); every publish does pickle.loads of the cached result (funding.rs:54-58) where Python returns the cached dict. net_positions with 300 recorded rows: Python 0.185 s vs native 0.424 s (2.3x). Funding is never seeded in production today, so only the net_positions cost (about +0.24 s per day) is currently paid. general_accumulators is level (0.115 s vs 0.112 s)."
+ }
+]
