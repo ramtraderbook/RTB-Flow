@@ -203,6 +203,39 @@ def test_host_public_reseed_result_and_subsequent_bars(monkeypatch, tmp_path):
         assert_writes_equal(right.events, left.events)
 
 
+def test_host_seed_result_calculator_tracks_later_trades_and_closes(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    actor = ImbalanceActor(RecordingRegistry(), data_dir=tmp_path)
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='imbalance')
+    actor.publish_data = lambda *_: None
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda *_: None)
+    rows = [dict(timestamp=0, price=100., quantity=1., is_buyer_maker=False)]
+    expected = actor.seed_from_aggtrades(rows, replay_start_ms=300000, timeframes=('5m',))
+    actual = host.seed_from_aggtrades(rows, replay_start_ms=300000, timeframes=('5m',))
+    actor.on_trade_tick(tick(300010, 130.))
+    host.on_trade_tick(tick(300010, 130.))
+    actor.on_bar(bar(600000, '5m'))
+    host.on_bar(bar(600000, '5m'))
+    expected_indicators = expected.calculator.get_all_indicators('5m')
+    assert expected_indicators['imbalance_buy_zones_5m'][0]['price'] == 130.
+    assert actual.calculator.get_all_indicators('5m') == expected_indicators
+
+
+def test_host_seed_result_calculator_mutations_match_python(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    actor = ImbalanceActor(RecordingRegistry(), data_dir=tmp_path)
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='imbalance')
+    expected = actor.seed_from_aggtrades([], replay_start_ms=300000, timeframes=('5m',)).calculator
+    actual = host.seed_from_aggtrades([], replay_start_ms=300000, timeframes=('5m',)).calculator
+    for price in (100., 110., 120.):
+        trade = dict(price=price, quantity=1., is_buyer_maker=False)
+        assert actual.add_trade(trade) == expected.add_trade(trade)
+    assert actual.close_period('5m') == expected.close_period('5m')
+    assert actual.get_all_indicators('5m') == expected.get_all_indicators('5m')
+
+
 def test_negative_zero_price_level_matches_python_bits():
     import math
     actor, registry, engine = pair()

@@ -1,4 +1,5 @@
 """OHLCV actor backed by the pinned native indicator engine."""
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
@@ -49,6 +50,31 @@ def _calendar_day_ms(ts_ns):
     return (date.toordinal() - datetime(1970, 1, 1).date().toordinal()) * 86_400_000
 
 
+class _NativeImbalanceCalculatorView:
+    """Calculator interface over the host's shared native imbalance state."""
+
+    def __init__(self, host):
+        self._host = host
+
+    def get_all_indicators(self, timeframe):
+        return self._host._engine.imbalance_state()[timeframe]
+
+    def add_trade(self, trade):
+        self._host._engine.imbalance_on_trade(
+            -1000, trade["price"], trade["quantity"], trade["is_buyer_maker"]
+        )
+
+    def close_period(self, timeframe):
+        if timeframe not in IMBALANCE_TIMEFRAMES:
+            raise KeyError(timeframe)
+        self._host._engine.imbalance_on_bar(timeframe, 0, 0)
+        indicators = self.get_all_indicators(timeframe)
+        fields = ("buy_zones", "sell_zones", "buy_count", "sell_count",
+                  "stacked_buy", "stacked_sell", "stacked_buy_count", "stacked_sell_count",
+                  "stacked_buy_zone", "stacked_sell_zone", "dominant", "diagonal_buy", "diagonal_sell")
+        return {field: indicators[f"imbalance_{field}_{timeframe}"] for field in fields}
+
+
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
@@ -85,6 +111,7 @@ class NativeEngineActor(OHLCVActor):
         rows = list(trades)
         result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
         self._engine.imbalance_seed(rows, replay_start_ms, list(timeframes))
+        result = replace(result, calculator=_NativeImbalanceCalculatorView(self))
         self._imbalance_warmup_result = result
         return result
 
