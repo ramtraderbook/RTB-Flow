@@ -3,6 +3,8 @@
 import pytest
 
 from backend_nautilus.native.engine_native import IndicatorEngine
+from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
+from backend_nautilus.registry.adapter import RegistryAdapter
 
 
 class ReentrantFloat:
@@ -51,3 +53,37 @@ def test_oi_inject_claims_period_before_value_conversion_failure():
     with pytest.raises(ValueError, match="bad OI"):
         engine.oi_tracker_inject_live(InvalidFloat(), 300000.0)
     assert engine.oi_tracker_inject_live(1000.0, 300000.0) == []
+
+
+def test_oi_timestamp_hooks_follow_python_actor_order(tmp_path):
+    calls = []
+
+    class Timestamp(float):
+        def __int__(self):
+            calls.append('int')
+            return super().__int__()
+
+        def __float__(self):
+            calls.append('float')
+            return super().__float__()
+
+    actor = OITrackerActor(RegistryAdapter(), data_dir=tmp_path)
+    actor.inject_oi_live(1000.0, Timestamp(300000.0))
+    expected = calls[:]
+    calls.clear()
+    engine = IndicatorEngine()
+    engine.oi_tracker_inject_live(1000.0, Timestamp(300000.0))
+    assert calls == expected
+
+
+def test_oi_timestamp_int_failure_does_not_claim_period():
+    engine = IndicatorEngine()
+
+    class Timestamp(float):
+        def __int__(self):
+            engine.key_table()
+            raise ValueError('bad timestamp')
+
+    with pytest.raises(ValueError, match='bad timestamp'):
+        engine.oi_tracker_inject_live(1000.0, Timestamp(300000.0))
+    assert engine.oi_tracker_inject_live(1000.0, 300000.0)
