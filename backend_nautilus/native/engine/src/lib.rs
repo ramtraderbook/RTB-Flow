@@ -22,6 +22,7 @@ mod extras;
 mod velocity;
 mod flow_ema;
 mod flow_confluence;
+mod general_accumulators;
 
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
@@ -59,12 +60,12 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators }
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default() } }
-    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap"] }
+    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default() } }
+    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators"] }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
@@ -248,6 +249,10 @@ impl IndicatorEngine {
     fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_trade(py, ts_ms, price, size, seller) }
     fn vwap_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, open: f64, high: f64, low: f64, close: f64, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_bar(py, tf, ts_event_ns, ts_init_ns, open, high, low, close, volume) }
     fn vwap_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { let out = PyDict::new(py); for (key, value) in self.vwap.indicators(py)? { out.set_item(key, value)?; } Ok(out) }
+    fn general_accumulators_seed(&mut self, _tf: &str, _volume_rows: Vec<std::collections::HashMap<String, f64>>, _count_rows: Vec<std::collections::HashMap<String, u64>>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn general_accumulators_on_trade(&mut self, _ts_ns: i128, _price: f64, _size: f64, _seller: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn general_accumulators_on_bar(&mut self, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128, _volume: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn general_accumulators_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
@@ -270,6 +275,7 @@ impl IndicatorEngine {
         slots.push(self.trapped.state().into_pyobject(py)?.into_any());
         slots.push(self.flow_confluence.state().into_pyobject(py)?.into_any());
         slots.push(self.vwap.state().into_pyobject(py)?.into_any());
+        slots.push(self.general_accumulators.state().into_pyobject(py)?.into_any());
         let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
@@ -277,7 +283,8 @@ impl IndicatorEngine {
         let state = py.import("pickle")?.call_method1("loads", (data,))
             .map_err(|_| PyValueError::new_err("invalid engine state"))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
-        if state.len() != 20 { return Err(PyValueError::new_err("invalid engine state")); }
+        if state.len() != 21 { return Err(PyValueError::new_err("invalid engine state")); }
+        let general: general_accumulators::GeneralState = state.get_item(20)?.extract().map_err(|_| PyValueError::new_err("invalid general_accumulators state"))?;
         let vwap_state: vwap::VwapState = state.get_item(19)?.extract().map_err(|_| PyValueError::new_err("invalid vwap state"))?;
         let flow_confluence: Vec<bool> = state.get_item(18)?.extract().map_err(|_| PyValueError::new_err("invalid flow_confluence state"))?;
         if flow_confluence.len() != 5 { return Err(PyValueError::new_err("invalid flow_confluence state")); }
@@ -303,7 +310,7 @@ impl IndicatorEngine {
         // Restore into a detached engine: a later slot may still reject its state.
         let mut candidate = Self::new(py);
         candidate.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?;
+        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?;
         *self = candidate;
         Ok(())
     }
