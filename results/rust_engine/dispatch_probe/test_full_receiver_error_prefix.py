@@ -2,6 +2,13 @@
 from collections import Counter
 from decimal import Decimal
 import json
+import hashlib
+import importlib.util
+from importlib.machinery import ExtensionFileLoader
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
 from fnmatch import fnmatchcase
 import pickle
 import struct
@@ -42,7 +49,8 @@ class ObserverFault(RuntimeError):
     pass
 
 
-def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, count=False):
+def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, count=False,
+        scratch_class=None, experimental=False):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)))
     instrument = make_instrument()
     registry = RegistryAdapter()
@@ -64,9 +72,15 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, co
                     events.append((phase, 'raise', active))
                     raise ObserverFault('registry observer fault')
     registry.set = write
-    actors, strategy = build_raw_actors_and_strategy(registry, root, instrument.id, 1785542400000, str(root), BacktestConfig(strategy_file=''), actor_plan=full_actor_plan(), cache_build=True)
+    # Override only the construction dependency, never the production loader or artifact.
+    with monkeypatch.context() as construction:
+        if scratch_class is not None:
+            construction.setattr('backend_nautilus.indicators.native_engine_actor.load_native',
+                                 lambda *_: SimpleNamespace(IndicatorEngine=scratch_class))
+        actors, strategy = build_raw_actors_and_strategy(registry, root, instrument.id, 1785542400000, str(root), BacktestConfig(strategy_file=''), actor_plan=full_actor_plan(), cache_build=True)
     hosts = [a for a in actors if isinstance(a, NativeEngineActor)]
     assert len(hosts) == 27
+    assert all(host._engine is hosts[0]._engine for host in hosts)
     host_ids = {id(h) for h in hosts}
     engine = BacktestEngine(BacktestEngineConfig(trader_id=TraderId('ERROR-PROBE-001'), logging=LoggingConfig(log_level='ERROR')))
     engine.add_venue(venue=Venue('BINANCE'), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN, base_currency=USDT, starting_balances=[Money(500.0, USDT)], default_leverage=Decimal('5'))
@@ -98,7 +112,21 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, co
                 previous = active
                 active = 'extras'  # Tag real paired writes for the calibrated fault only.
                 try:
-                    extras.on_paired_trade_tick(velocity, value)
+                    if experimental:
+                        def apply(slot, writes):
+                            nonlocal active
+                            active = slot
+                            if slot == 'extras':
+                                extras._apply_extras(writes)
+                            else:
+                                assert slot == 'velocity'
+                                for key, item in writes:
+                                    registry.set(key, item)
+                        extras._engine.experimental_extras_velocity_dispatch(
+                            value.ts_event, value.ts_init, float(value.price), float(value.size),
+                            value.aggressor_side == AggressorSide.SELLER, value, apply)
+                    else:
+                        extras.on_paired_trade_tick(velocity, value)
                 finally:
                     active = previous
                 i += 2
@@ -142,7 +170,7 @@ def run(root, monkeypatch, grouped, target=None, swallow=False, paired=False, co
             events.append((phase, 'strategy'))
         if not count:
             return
-        if (event == 'c_call' and isinstance(getattr(arg, '__self__', None), IndicatorEngine)
+        if (event == 'c_call' and isinstance(getattr(arg, '__self__', None), scratch_class or IndicatorEngine)
                 and arg.__self__ is hosts[0]._engine):
             method = getattr(arg, '__name__', '?')
             if phase == 'startup':
@@ -288,3 +316,45 @@ def test_fault_free_dispatch_counts(tmp_path, monkeypatch):
     assert [native_total(ordinary[5][p]) for p in ('fault', 'next')] == [25, 25]
     assert [native_total(fused[5][p]) for p in ('fault', 'next')] == [25, 24]
     print('FAULT_FREE_DISPATCH_COUNTS ' + json.dumps(report, sort_keys=True))
+
+
+@pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
+def test_scratch_shared_full_receiver(tmp_path, monkeypatch):
+    """Parent: set SHARED_DISPATCH_TEST=1, SHARED_DISPATCH_PYD to the scratch
+    DLL, and SHARED_DISPATCH_SHA256 to its SHA; run the file's normal pytest command.
+    Use a fresh process: the production module is not replaced in the loader.
+    """
+    path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
+    expected = os.environ['SHARED_DISPATCH_SHA256'].lower()
+    assert len(expected) == 64 and hashlib.sha256(path.read_bytes()).hexdigest() == expected
+    loader = ExtensionFileLoader('rtb_indicator_engine', str(path))
+    spec = importlib.util.spec_from_file_location(loader.name, path, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    cls = module.IndicatorEngine
+    assert hasattr(cls, 'experimental_extras_velocity_dispatch'), 'scratch method table lacks experimental dispatch'
+    def public(result):
+        return [(e[0], e[1], *e[3:]) for e in result[0] if e[1] == 'write']
+    for target in (None, ('extras', 'vpin_bucket_count', 1)):
+        baseline = run(tmp_path, monkeypatch, True, target, count=True, scratch_class=cls)
+        candidate = run(tmp_path, monkeypatch, True, target, paired=True, count=True,
+                        scratch_class=cls, experimental=True)
+        assert public(baseline) and public(candidate) == public(baseline)
+        assert candidate[1:5] == baseline[1:5]
+        if target:
+            assert baseline[1][1:] == ('ObserverFault', 'registry observer fault')
+            assert baseline[3] == ('returned',)
+        else:
+            assert baseline[1] == baseline[3] == ('returned',)
+        for phase in ('fault', 'next'):
+            a, b = baseline[5][phase], candidate[5][phase]
+            assert any(event[0] == phase for event in public(candidate))
+            assert a['receiver'] == b['receiver'] == 1
+            assert a['native:extras_on_trade'] == 1
+            assert a['native:velocity_on_trade'] == (0 if target and phase == 'fault' else 1)
+            assert b['native:experimental_extras_velocity_dispatch'] == 1
+            assert not b['native:extras_on_trade'] and not b['native:velocity_on_trade']
+            baseline_total = sum(v for k, v in a.items() if k.startswith('native:'))
+            candidate_total = sum(v for k, v in b.items() if k.startswith('native:'))
+            assert candidate_total == baseline_total - (0 if target and phase == 'fault' else 1)
+            print('SCRATCH_DISPATCH_COUNTS', target, phase, baseline_total, candidate_total)
