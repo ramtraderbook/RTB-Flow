@@ -104,6 +104,15 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_funding_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "funding" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="funding", engine=engine)
+    from backend_nautilus.indicators.general.funding_actor import FundingActor
+    return FundingActor(registry=registry, data_dir=data_dir)
+
+
 def _make_oi_tracker_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "oi_tracker" in native_engine_selection():
@@ -271,9 +280,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "funding" and "funding" in selection:
+                return "FundingActor"
             if actor._native_slot == "oi_tracker" and "oi_tracker" in selection:
                 return "OITrackerActor"
             if actor._native_slot == "general_accumulators" and "general_accumulators" in selection:
@@ -1337,9 +1348,7 @@ def build_registry_and_actors(
     # ── 9. FundingActor ───────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Wiring FundingActor...", flush=True)
-    funding_actor = reg(FundingActor(
-        registry=registry, data_dir=data_dir,
-    ))
+    funding_actor = reg(_make_funding_actor(registry, data_dir, engine=shared_engine))
     # No seeding needed — default absent-data contract publishes None for all keys.
     # When funding mark history is available, seed_mark_events() is called externally.
 
@@ -1885,7 +1894,7 @@ def build_raw_actors_and_strategy(
         ("VolumeProfileActor", vol_profile_actor),
         ("VwapMultiperiodActor", vwap_mp_actor),
         ("PriceLevelsActor", price_levels_actor),
-        ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
+        ("FundingActor", _make_funding_actor(registry, data_dir, engine=shared_engine)),
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),

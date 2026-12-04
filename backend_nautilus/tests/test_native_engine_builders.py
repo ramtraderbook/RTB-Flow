@@ -12,6 +12,20 @@ from backend_nautilus.indicators import native_engine_actor as host
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 
+def test_funding_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.general.funding_actor import FundingActor
+    assert 'funding' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_funding_actor(RegistryAdapter(), tmp_path), FundingActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'funding')
+    native = engine_runner._make_funding_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'funding'
+    assert engine_runner._canonical_actor_name(native) == 'FundingActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_oi_tracker_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
     from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
@@ -191,7 +205,7 @@ def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
 
 def _representative_selections():
     actor_slots = {
-        'VWAPActor': 'vwap', 'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
+        'FundingActor': 'funding', 'VWAPActor': 'vwap', 'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats', 'GeneralAccumulatorsActor': 'general_accumulators', 'OITrackerActor': 'oi_tracker',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',

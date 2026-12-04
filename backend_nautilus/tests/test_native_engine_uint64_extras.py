@@ -184,6 +184,7 @@ SLOTS = {
     "vwap": ("general.vwap_actor", "VWAPActor"),
     "general_accumulators": ("general.general_accumulators_actor", "GeneralAccumulatorsActor"),
     "oi_tracker": ("general.oi_tracker_actor", "OITrackerActor"),
+    "funding": ("general.funding_actor", "FundingActor"),
 }
 
 

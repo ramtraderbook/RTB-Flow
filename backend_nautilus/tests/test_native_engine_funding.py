@@ -115,6 +115,20 @@ def test_checkpoint_roundtrip_and_resume_across_calendar_boundaries():
                             [('state', actor._get_current_indicators())])
 
 
+def test_failed_update_keeps_cached_snapshot_and_mutated_timestamp_fallback():
+    actor, registry, engine = pair()
+    seed(actor, registry, engine, events(1))
+    bad = [dict(funding_rate=0.1, next_funding_time=10**400, timestamp=START + 1_800_000)]
+    with pytest.raises(OverflowError):
+        actor.seed_mark_events(bad)
+    with pytest.raises(OverflowError):
+        engine.funding_seed(bad)
+    engine = pickle.loads(pickle.dumps(engine))
+    assert_writes_equal([('state', engine.funding_state())], [('state', actor._get_current_indicators())])
+    trade(actor, registry, engine, START + 10_000_000)
+    seed(actor, registry, engine, [dict(funding_rate=0.2, next_funding_time=0, timestamp=START + 3_600_000)])
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))
