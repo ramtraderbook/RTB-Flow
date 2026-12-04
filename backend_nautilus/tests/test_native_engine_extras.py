@@ -22,7 +22,13 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import (
 from backend_nautilus.native.engine_native import IndicatorEngine
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
-from backend_nautilus.tests.test_footprint_live_boundary import START, bar, tick
+from backend_nautilus.tests.test_footprint_live_boundary import START, bar, tick as _tick
+
+
+def tick(*args, **kwargs):
+    value = _tick(*args, **kwargs)
+    value.ts_init = value.ts_event
+    return value
 
 
 class RecordingRegistry(RegistryAdapter):
