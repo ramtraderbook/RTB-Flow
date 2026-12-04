@@ -13,6 +13,42 @@ impl Default for Absorption {
     }
 }
 impl Absorption {
+    pub(crate) fn seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, start: i64) -> PyResult<()> {
+        let i = super::TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid absorption timeframe"))?;
+        if self.state.3[i] { return Ok(()); }
+        let py = klines.py();
+        let builtins = py.import("builtins")?;
+        // Actor filtering converts every accepted row before mutating history.
+        let mut rows = Vec::new();
+        for row in klines.try_iter()? {
+            let row = row?;
+            let time: i64 = builtins.getattr("int")?.call1((row.call_method1("get", ("open_time_ms", 0))?,))?.extract()?;
+            if time + super::TF[i].1 * 1000 > start { break; }
+            let number = |name: &str| -> PyResult<f64> { builtins.getattr("float")?.call1((row.call_method1("get", (name, 0.0))?,))?.extract() };
+            rows.push((number("volume")?, number("taker_buy_base_vol")?, number("open")?, number("close")?));
+        }
+        for (total, buy, open, close) in rows {
+            let diff = total - buy;
+            let sell = if diff > 0.0 { diff } else { 0.0 };
+            let delta = buy - sell;
+            let change = if open > 0.0 { (close - open) / open * 100.0 } else { 0.0 };
+            let history = &mut self.state.1[i];
+            let (mut percentile, mut average, mut abuy, mut asell) = (None, None, false, false);
+            if history.len() >= 5 {
+                let recent = &history[history.len().saturating_sub(20)..];
+                let values: Vec<f64> = recent.iter().map(|b| b.0.abs()).collect();
+                let avg = super::pynum::py_fsum_builtin(&values, 0.0) / values.len() as f64;
+                let rank = values.iter().filter(|v| **v < delta.abs()).count() as f64 / values.len() as f64 * 100.0;
+                let valid = rank >= 75.0 && change.abs() <= [0.08, 0.12, 0.20, 0.40, 0.80][i] && total > 0.0;
+                abuy = valid && delta < 0.0; asell = valid && delta > 0.0;
+                percentile = Some(super::pynum::py_round(rank, 1)?); average = Some(super::pynum::py_round(avg, 2)?);
+            }
+            if history.len() == [96, 64, 24, 42, 30][i] { history.remove(0); }
+            history.push((delta, buy, sell, total, change, percentile, average, abuy, asell));
+        }
+        self.state.3[i] = true;
+        Ok(())
+    }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         for current in &mut self.state.0 {
             if !current.4 { current.2 = price; current.4 = true; }
