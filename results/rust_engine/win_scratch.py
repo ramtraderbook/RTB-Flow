@@ -190,9 +190,9 @@ def open_child_directory(parent_handle, name):
 @contextmanager
 def create_child_file(parent_handle, name):
     """Exclusively create a non-directory file and retain its read/write handle."""
-    # No sharing, including delete and write; no path-based reopen.
+    # Permit readers, but never share write or delete while the handle is held.
     with _open_relative(parent_handle, name, disposition=2, options=0x200060,
-                        access=0x00100183, share=0) as handle:
+                        access=0x00100183, share=1) as handle:
         import msvcrt
         # Duplicate only the handle, never the path; the underlying file stays held.
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)

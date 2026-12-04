@@ -92,6 +92,74 @@ def staging_input(committed_repo):
     return repo, commit, blobs, digests
 
 
+def test_held_stage_context_keeps_sources_readable_and_immutable(tmp_path, staging_input):
+    repo, commit, blobs, digests = staging_input
+    dest = tmp_path / 'stage'
+    with harness.held_stage_sources(repo, commit, list(blobs), dest, digests, trusted_root=tmp_path) as manifest:
+        assert manifest == digests
+        assert (dest / 'source.txt').read_bytes() == blobs['source.txt']
+        with pytest.raises(OSError):
+            (dest / 'source.txt').write_bytes(b'changed')
+    assert (dest / 'source.txt').read_bytes() == blobs['source.txt']
+
+
+@pytest.fixture
+def startup_fixture(committed_repo):
+    repo, _ = committed_repo
+    source = ("import hashlib, json, pathlib, sys\n"
+              "p = pathlib.Path(__file__).resolve()\n"
+              "print(json.dumps({'source': str(p), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}))\n"
+              "(pathlib.Path(sys.argv[1]) / 'marker').write_bytes(b'fixture marker')\n").encode()
+    (repo / 'probe.py').write_bytes(source)
+    subprocess.run(['git', '-C', str(repo), 'add', 'probe.py'], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'probe fixture'], check=True, capture_output=True)
+    commit = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, capture_output=True).stdout.decode().strip()
+    return repo, commit, hashlib.sha256(source).hexdigest()
+
+
+def run_fixture_probe(tmp_path, startup_fixture, digest):
+    # Test-only registered interpreter: the exact interpreter running this pytest.
+    from results.rust_engine import win_scratch
+    repo, commit, _ = startup_fixture
+    root = tmp_path / 'private'
+    root.mkdir()
+    stage = root / 'source'
+    output = root / 'output'
+    with harness.held_stage_sources(repo, commit, ['probe.py'], stage,
+                                    {'probe.py': digest}, trusted_root=root) as manifest:
+        if manifest != {'probe.py': digest}:
+            raise ValueError('invalid manifest')
+        with win_scratch.open_scratch_root(str(root)) as parent:
+            with win_scratch.create_child_directory(parent, 'output'):
+                env = {'SystemRoot': os.environ['SystemRoot']}
+                result = subprocess.run([sys.executable, '-I', '-S', '-B', str(stage / 'probe.py'), str(output)],
+                                        cwd=output, env=env, capture_output=True, text=True, timeout=30)
+                assert result.returncode == 0
+                assert result.stderr == ''
+                assert result.stdout == json.dumps({'source': str((stage / 'probe.py').resolve()), 'sha256': digest}) + '\n'
+                assert (output / 'marker').read_bytes() == b'fixture marker'
+                return result
+
+
+def test_real_fixture_child_uses_held_committed_source(tmp_path, startup_fixture):
+    result = run_fixture_probe(tmp_path, startup_fixture, startup_fixture[2])
+    assert result.returncode == 0
+
+
+def test_invalid_manifest_prevents_fixture_child(tmp_path, startup_fixture, monkeypatch):
+    run = subprocess.run
+    launched = []
+    def monitor(args, **kwargs):
+        if args[0] == sys.executable:
+            launched.append(args)
+        return run(args, **kwargs)
+    monkeypatch.setattr(subprocess, 'run', monitor)
+    with pytest.raises(ValueError, match='digest mismatch'):
+        run_fixture_probe(tmp_path, startup_fixture, '0' * 64)
+    assert launched == []
+    assert not (tmp_path / 'private' / 'output').exists()
+
+
 def test_stage_sources_pins_committed_inputs_and_artifact(tmp_path, staging_input):
     repo, commit, blobs, digests = staging_input
     dest = tmp_path / 'stage'

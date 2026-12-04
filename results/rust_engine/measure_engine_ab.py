@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import struct
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import subprocess
 import unicodedata
 from datetime import date, datetime, time, timezone
@@ -62,6 +62,14 @@ def read_committed_blob(repo, commit, relative_path, allowed_paths) -> bytes:
 
 def stage_sources(repo, commit, approved_paths, dest, expected_digests, *, trusted_root):
     """Stage pinned Git blobs under a trusted, existing scratch root; launch nothing."""
+    with held_stage_sources(repo, commit, approved_paths, dest, expected_digests,
+                            trusted_root=trusted_root) as manifest:
+        return manifest
+
+
+@contextmanager
+def held_stage_sources(repo, commit, approved_paths, dest, expected_digests, *, trusted_root):
+    """Stage and hold source handles until the caller leaves the context."""
     root = Path(os.path.abspath(trusted_root))
     dest_input = Path(dest)
     if '..' in dest_input.parts or '..' in Path(trusted_root).parts:
@@ -138,7 +146,7 @@ def stage_sources(repo, commit, approved_paths, dest, expected_digests, *, trust
             if contents != blobs[path] or digest != expected_digests[path]:
                 raise ValueError('staged blob digest mismatch')
             manifest[path] = digest
-    return manifest
+        yield manifest
 
 
 def compare_replay(off: Path, on: Path) -> None:
