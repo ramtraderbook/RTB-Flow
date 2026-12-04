@@ -293,11 +293,17 @@ impl IndicatorEngine {
     fn funding_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.trade(py, ts_event_ns) }
     fn funding_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.bar(py, tf, ts_event_ns) }
     fn funding_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.funding.snapshot(py) }
-    fn net_positions_seed(&mut self, _events: &Bound<'_, PyList>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn net_positions_on_trade(&mut self, _ts_event_ns: i128, _price: f64, _size: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn net_positions_on_bar(&mut self, _tf: &str, _ts_event_ns: i128) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn net_positions_on_data(&mut self, _event: &Bound<'_, PyAny>) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn net_positions_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { PyDict::new(py) }
+    fn net_positions_seed(slf: Py<Self>, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let rows = net_positions::NetPositions::parse_rows(events)?;
+        Ok(slf.borrow_mut(py).net_positions.seed(rows))
+    }
+    fn net_positions_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128, price: f64, _size: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.net_positions.trade(py, ts_event_ns, price) }
+    fn net_positions_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.net_positions.bar(py, tf, ts_event_ns) }
+    fn net_positions_on_data(slf: Py<Self>, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let row = net_positions::NetPositions::parse_row(event)?;
+        slf.borrow_mut(py).net_positions.data(py, row)
+    }
+    fn net_positions_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.net_positions.snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }

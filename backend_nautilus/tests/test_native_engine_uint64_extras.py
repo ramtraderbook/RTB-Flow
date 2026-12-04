@@ -185,6 +185,7 @@ SLOTS = {
     "general_accumulators": ("general.general_accumulators_actor", "GeneralAccumulatorsActor"),
     "oi_tracker": ("general.oi_tracker_actor", "OITrackerActor"),
     "funding": ("general.funding_actor", "FundingActor"),
+    "net_positions": ("general.net_positions_actor", "NetPositionsActor"),
 }
 
 

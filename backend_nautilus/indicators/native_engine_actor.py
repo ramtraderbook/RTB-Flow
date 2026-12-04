@@ -23,6 +23,7 @@ from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
 from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor, VolumeSnapshot, TradesSnapshot
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor, logger as oi_logger
 from backend_nautilus.indicators.general.funding_actor import _make_bar_type_agg as _funding_bar, _bar_type_to_tf as _funding_tf
+from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor, _make_bar_type_agg as _net_bar, _bar_type_to_tf as _net_tf
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
 from backend_nautilus.indicators.general.volume_profile_history import daily_refresh_windows
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
@@ -43,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = 'fe2fb23a27877eb5281df9b22273ead824ba4f59fb73b548a4b90354a1aa2641'
+NATIVE_ENGINE_SHA256 = '35970aa95f3989fe64148b28c472e93972194f5dd5aa1b9e69e89443b2a18268'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -98,7 +99,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -119,6 +120,9 @@ class NativeEngineActor(OHLCVActor):
         self._vp_hour_bar = None
         self._vp_day_bar = None
         self._vp_refreshed_day_ms = 0
+        if slot == "net_positions":
+            reference = NetPositionsActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            self._engine.net_positions_seed(reference._events)
         if slot in ("bar_stats", "oi_tracker"):
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
             self._warned_missing_oi = False
@@ -139,7 +143,13 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "funding":
+        if self._native_slot == "net_positions":
+            self._bar_types["1h"] = _net_bar(self._instrument_id, "1h")
+            self.subscribe_trade_ticks(self._instrument_id)
+            self.subscribe_bars(self._bar_types["1h"])
+            if all(value is None for value in self._engine.net_positions_state().values()):
+                self._publish_none()
+        elif self._native_slot == "funding":
             self._bar_types["1h"] = _funding_bar(self._instrument_id, "1h")
             self.subscribe_trade_ticks(self._instrument_id)
             self.subscribe_bars(self._bar_types["1h"])
@@ -218,11 +228,16 @@ class NativeEngineActor(OHLCVActor):
             self._registry.set(key, value)
 
     def _publish_none(self):
-        for key, value in self._engine.funding_state().items():
+        state = self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
+        for key, value in state.items():
             self._registry.set(key, value)
 
     def _get_current_indicators(self):
-        return self._engine.funding_state()
+        return self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
+
+    def inject_net_live(self, event):
+        for key, value in self._engine.net_positions_on_data(event):
+            self._registry.set(key, value)
 
     def _seed_from_oi_lookup(self):
         if self._engine.oi_tracker_state()[8]:
@@ -411,6 +426,10 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "net_positions":
+            for key, value in self._engine.net_positions_on_trade(tick.ts_event, float(tick.price), float(tick.size)):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "funding":
             for key, value in self._engine.funding_on_trade(tick.ts_event):
                 self._registry.set(key, value)
@@ -527,6 +546,12 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "net_positions":
+            tf = _net_tf(bar.bar_type)
+            if tf is not None:
+                for key, value in self._engine.net_positions_on_bar(tf, bar.ts_event):
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "funding":
             tf = _funding_tf(bar.bar_type)
             if tf is not None:

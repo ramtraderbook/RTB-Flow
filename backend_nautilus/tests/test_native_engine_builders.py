@@ -205,7 +205,7 @@ def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
 
 def _representative_selections():
     actor_slots = {
-        'FundingActor': 'funding', 'VWAPActor': 'vwap', 'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
+        'NetPositionsActor': 'net_positions', 'FundingActor': 'funding', 'VWAPActor': 'vwap', 'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats', 'GeneralAccumulatorsActor': 'general_accumulators', 'OITrackerActor': 'oi_tracker',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',

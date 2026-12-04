@@ -104,6 +104,15 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "net_positions" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="net_positions", replay_start_ms=replay_start_ms, engine=engine)
+    from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
+    return NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_funding_actor(registry, data_dir, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "funding" in native_engine_selection():
@@ -280,9 +289,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "net_positions" and "net_positions" in selection:
+                return "NetPositionsActor"
             if actor._native_slot == "funding" and "funding" in selection:
                 return "FundingActor"
             if actor._native_slot == "oi_tracker" and "oi_tracker" in selection:
@@ -1355,9 +1366,7 @@ def build_registry_and_actors(
     # ── 10. NetPositionsActor ─────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Wiring NetPositionsActor...", flush=True)
-    net_positions_actor = reg(NetPositionsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    net_positions_actor = reg(_make_net_positions_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     # Passive-load + as-of cursor contract (see NetPositionsActor module/class
     # docstrings): recorded topLongShortPositionRatio rows are loaded once in
     # __init__, filtered to timestamp >= replay_start_ms (drops pre-window
@@ -1895,7 +1904,7 @@ def build_raw_actors_and_strategy(
         ("VwapMultiperiodActor", vwap_mp_actor),
         ("PriceLevelsActor", price_levels_actor),
         ("FundingActor", _make_funding_actor(registry, data_dir, engine=shared_engine)),
-        ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("NetPositionsActor", _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),

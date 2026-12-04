@@ -138,6 +138,28 @@ def test_ns_near_midnight_and_resume(monkeypatch, tmp_path, offset):
     trade(actor, registry, engine, boundary + 500_000_000, 102.0)
 
 
+def test_live_numeric_strings(monkeypatch, tmp_path):
+    actor, registry, engine = pair(monkeypatch, tmp_path)
+    event = row(START)
+    event.update(longAccount='0.55', shortAccount='0.45', longShortRatio='1.0', price='100.0', timestamp=str(START))
+    compare_call(registry, lambda: actor.inject_net_live(event),
+                 lambda: engine.net_positions_on_data(event))
+
+
+def test_live_input_conversion_can_reenter_engine(monkeypatch, tmp_path):
+    actor, registry, engine = pair(monkeypatch, tmp_path)
+
+    class ReentrantFloat:
+        def __float__(self):
+            engine.net_positions_state()
+            return 0.55
+
+    event = row(START)
+    event['longAccount'] = ReentrantFloat()
+    compare_call(registry, lambda: actor.inject_net_live(event),
+                 lambda: engine.net_positions_on_data(event))
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     engine.net_positions_seed([])

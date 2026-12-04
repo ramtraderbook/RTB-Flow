@@ -1,27 +1,100 @@
-//! Net positions state skeleton; calculation and event handling are not yet ported.
+//! NetPositionsActor's passive cursor and streaming calculator.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+use crate::pynum::{py_round, py_fsum_builtin};
 
-// Short samples: ratio, long percentage, short percentage, timestamp.
-// Recorded rows: timestamp, long account, short account, ratio, price.
-pub(crate) type NetPositionsState = (
-    Vec<(f64, f64, f64, i128)>, Vec<f64>, Vec<f64>, f64, f64,
-    Option<Vec<u8>>, bool, i128, f64, Vec<(i128, f64, f64, f64, f64)>, usize,
-);
-
+pub(crate) type Row = (i128, f64, f64, f64, f64);
+type Sample = (f64, f64, f64, i128);
+type ResultState = (f64, f64, f64, String, String, Option<f64>, String, String, f64, f64, i128);
+pub(crate) type NetPositionsState = (Vec<Sample>, Vec<f64>, Vec<f64>, f64, f64, Option<ResultState>, bool, i128, f64, Vec<Row>, usize);
 pub(crate) struct NetPositions { state: NetPositionsState }
 impl Default for NetPositions {
-    fn default() -> Self {
-        Self { state: (Vec::new(), Vec::new(), Vec::new(), 0.0, 0.0, None, false, -500, 0.0, Vec::new(), 0) }
-    }
+    fn default() -> Self { Self { state: (vec![], vec![], vec![], 0.0, 0.0, None, false, -500, 0.0, vec![], 0) } }
+}
+fn trend(values: &[f64]) -> &'static str {
+    let n = values.len(); if n < 3 { return "flat"; }
+    let x = (n - 1) as f64 / 2.0;
+    let y = py_fsum_builtin(values, 0.0) / n as f64;
+    let nums: Vec<f64> = values.iter().enumerate().map(|(i,v)| (i as f64 - x) * (v - y)).collect();
+    let dens: Vec<f64> = (0..n).map(|i| (i as f64 - x).powi(2)).collect();
+    let den = py_fsum_builtin(&dens, 0.0);
+    if den == 0.0 { return "flat"; }
+    let slope = py_fsum_builtin(&nums, 0.0) / den;
+    let pct = if y > 0.0 { slope / y * 100.0 } else { 0.0 };
+    if pct > 0.1 { "rising" } else if pct < -0.1 { "falling" } else { "flat" }
 }
 impl NetPositions {
     pub(crate) fn state(&self) -> NetPositionsState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: NetPositionsState) -> PyResult<()> {
-        if state.0.len() > 100 || state.1.len() > 168 || state.2.len() > 100 || state.10 > state.9.len() || (state.6 && state.5.is_none()) {
-            return Err(PyValueError::new_err("invalid net_positions state"));
-        }
-        self.state = state;
-        Ok(())
+        if state.0.len() > 100 || state.1.len() > 168 || state.2.len() > 100 || state.10 > state.9.len() || (state.6 && state.5.is_none()) { return Err(PyValueError::new_err("invalid net_positions state")); }
+        self.state = state; Ok(())
+    }
+    pub(crate) fn parse_row(row: &Bound<'_, PyAny>) -> PyResult<Row> {
+        let d = row.cast::<PyDict>()?;
+        let builtins = row.py().import("builtins")?;
+        let get = |key: &str| -> PyResult<f64> { match d.get_item(key)? { Some(v) => builtins.getattr("float")?.call1((v,))?.extract(), None => Ok(0.0) } };
+        let long = get("longAccount")?; let short = get("shortAccount")?; let ratio = get("longShortRatio")?; let price = get("price")?;
+        let value = d.get_item("timestamp")?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("timestamp"))?;
+        let timestamp: i128 = builtins.getattr("int")?.call1((value,))?.extract()?;
+        Ok((timestamp, long, short, ratio, price))
+    }
+    pub(crate) fn parse_rows(events: &Bound<'_, PyList>) -> PyResult<Vec<Row>> {
+        let mut rows = Vec::new(); for row in events { rows.push(Self::parse_row(&row)?); } Ok(rows)
+    }
+    pub(crate) fn seed(&mut self, rows: Vec<Row>) -> Vec<(String, Py<PyAny>)> {
+        self.state.9 = rows; self.state.10 = 0; vec![]
+    }
+    fn feed(&mut self, row: Row) -> PyResult<()> {
+        let (ts, long, short, ratio, price) = row;
+        let long = long * 100.0; let short = short * 100.0;
+        self.state.4 = price;
+        if self.state.2.len() == 100 { self.state.2.remove(0); } self.state.2.push(price);
+        if self.state.0.len() == 100 { self.state.0.remove(0); } self.state.0.push((ratio, long, short, ts));
+        if ts as f64 - self.state.3 >= 3_600_000.0 { if self.state.1.len() == 168 { self.state.1.remove(0); } self.state.1.push(ratio); self.state.3 = ts as f64; }
+        let vals: Vec<f64> = self.state.0.iter().map(|s| s.0).collect();
+        let t1 = if vals.len() >= 6 { trend(&vals[vals.len().saturating_sub(12)..]) } else { "flat" };
+        let t4 = if vals.len() >= 12 { trend(&vals[vals.len().saturating_sub(48)..]) } else { "flat" };
+        let pct = if self.state.1.len() >= 24 {
+            let mut min = self.state.1[0]; let mut max = min;
+            for v in &self.state.1[1..] { if *v < min { min = *v; } if *v > max { max = *v; } }
+            let range = max - min; Some(if range > 0.0 { py_round((ratio - min) / range * 100.0, 1)? } else { 50.0 })
+        } else { None };
+        let (typ, signal, rc, pc) = if vals.len() < 10 || self.state.2.len() < 10 { ("NEUTRAL", "NEUTRAL", 0.0, 0.0) } else {
+            let ri = vals.len().saturating_sub(48); let pi = self.state.2.len().saturating_sub(48);
+            let rc = ratio - vals[ri]; let ref_price = self.state.2[pi];
+            let pc = if ref_price > 0.0 { (price - ref_price) / ref_price * 100.0 } else { 0.0 };
+            let (typ, signal) = if rc > 0.05 && pc < -0.5 { ("BULLISH_DIVERGENCE", "WHALES_BUYING_DIP") } else if rc < -0.05 && pc > 0.5 { ("BEARISH_DIVERGENCE", "WHALES_SELLING_PUMP") } else if rc > 0.05 && pc > 0.5 { ("BULLISH_CONFIRMATION", "TREND_CONFIRM") } else if rc < -0.05 && pc < -0.5 { ("BEARISH_CONFIRMATION", "TREND_CONFIRM") } else { ("NEUTRAL", "NEUTRAL") };
+            (typ, signal, py_round(rc, 4)?, py_round(pc, 2)?)
+        };
+        self.state.5 = Some((py_round(ratio, 4)?, py_round(long, 2)?, py_round(short, 2)?, t1.into(), t4.into(), pct, typ.into(), signal.into(), rc, pc, ts)); Ok(())
+    }
+    fn drain(&mut self, ms: i128) -> PyResult<()> {
+        while self.state.10 < self.state.9.len() && self.state.9[self.state.10].0 <= ms {
+            let mut row = self.state.9[self.state.10]; row.4 = self.state.8;
+            self.feed(row)?; self.state.6 = true; self.state.10 += 1;
+        } Ok(())
+    }
+    pub(crate) fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let keys = ["net_ls_ratio", "net_long_pct", "net_short_pct", "net_trend_1h", "net_trend_4h", "net_percentile_7d", "net_divergence", "timestamp"];
+        if !self.state.6 { for key in keys { d.set_item(key, py.None())?; } return Ok(d); }
+        let r = self.state.5.as_ref().expect("net positions result");
+        d.set_item(keys[0], r.0)?; d.set_item(keys[1], r.1)?; d.set_item(keys[2], r.2)?; d.set_item(keys[3], &r.3)?; d.set_item(keys[4], &r.4)?; d.set_item(keys[5], r.5)?;
+        let div = PyDict::new(py); div.set_item("type", &r.6)?; div.set_item("signal", &r.7)?; div.set_item("ratio_change", r.8)?; div.set_item("price_change_pct", r.9)?;
+        d.set_item(keys[6], div)?; d.set_item(keys[7], r.10)?; Ok(d)
+    }
+    fn writes(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> { Ok(self.snapshot(py)?.iter().map(|(k,v)| (k.extract().unwrap(), v.unbind())).collect()) }
+    pub(crate) fn trade(&mut self, py: Python<'_>, ns: i128, price: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let ms = ns.div_euclid(1_000_000); self.state.8 = price; self.drain(ms)?;
+        if !self.state.6 || ms - self.state.7 < 500 { return Ok(vec![]); }
+        self.state.7 = ms; self.writes(py)
+    }
+    pub(crate) fn bar(&mut self, py: Python<'_>, tf: &str, ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        if tf != "1h" { return Ok(vec![]); } let ms = ns.div_euclid(1_000_000); self.drain(ms)?;
+        if !self.state.6 { return Ok(vec![]); } let writes = self.writes(py)?; self.state.7 = ms; Ok(writes)
+    }
+    pub(crate) fn data(&mut self, py: Python<'_>, row: Row) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        self.feed(row)?; self.state.6 = true; self.writes(py)
     }
 }
