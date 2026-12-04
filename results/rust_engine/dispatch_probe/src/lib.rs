@@ -25,6 +25,14 @@ impl Pair {
         let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
         Ok((false, effects))
     }
+    fn dispatch_trade(slf: &Bound<'_, Self>, py: Python<'_>, event: i128, init: i128, price: f64, size: f64, maker: bool, tick: &Bound<'_, PyAny>, apply: &Bound<'_, PyAny>) -> PyResult<()> {
+        let effects = slf.borrow_mut().extras.on_trade(py, event, init, price, size, maker)?;
+        if !effects.is_empty() { apply.call1((effects,))?; }
+        let ts: i128 = tick.getattr("ts_event")?.extract()?;
+        let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
+        if !effects.is_empty() { apply.call1((effects,))?; }
+        Ok(())
+    }
     fn finish(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts) }
     fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, event, init) }
     fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> { self.extras.indicators(py) }

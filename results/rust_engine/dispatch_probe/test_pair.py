@@ -4,14 +4,77 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 import pickle
+import os
+import hashlib
+import sys
 from backend_nautilus.native.engine_native import IndicatorEngine
 
-path = Path(__file__).parent / 'target/debug/dispatch_probe.dll'
+path = Path(os.environ.get('DISPATCH_PROBE_DLL', Path(__file__).parent / 'target/debug/dispatch_probe.dll')).resolve(strict=True)
+if 'DISPATCH_PROBE_SHA256' in os.environ:
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ['DISPATCH_PROBE_SHA256']
+print('dispatch probe binary:', path, hashlib.sha256(path.read_bytes()).hexdigest())
 spec = importlib.util.spec_from_file_location('dispatch_probe', path, loader=ExtensionFileLoader('dispatch_probe', str(path)))
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
 class PairTests(unittest.TestCase):
+    def test_single_entry_matches_split_with_reentry_and_failure(self):
+        def run(single, failure=False):
+            pair = probe.Pair()
+            events, counts = [], {'outer': 0, 'nested': 0, 'callbacks': 0}
+            sentinel = RuntimeError('observer failure')
+            def deliver(t, size, nested=False):
+                counts['nested' if nested else 'outer'] += 1
+                tick = SimpleNamespace(ts_event=t)
+                def apply(effects):
+                    counts['callbacks'] += 1
+                    for key, value in effects:
+                        events.append((t, key, value))
+                        if key == 'vpin_value':
+                            events.append(('before', pair.raw_states()))
+                            if failure:
+                                raise sentinel
+                            deliver(t + 1_000_000_000, 0.1, True)
+                            events.append(('after', pair.raw_states()))
+                if single:
+                    pair.dispatch_trade(t, t, 68000.0, size, False, tick, apply)
+                else:
+                    pending, effects = pair.begin(t, t, 68000.0, size, False, tick)
+                    if pending:
+                        apply(effects)
+                        effects = pair.finish(tick.ts_event)
+                    if effects:
+                        apply(effects)
+            deliver(1_000_000_000, 49.9)
+            try:
+                deliver(2_000_000_000, 0.1)
+            except RuntimeError as error:
+                self.assertIs(error, sentinel)
+            else:
+                self.assertFalse(failure)
+            return events, pair.raw_states(), counts
+        for failure in (False, True):
+            reference, actual = run(False, failure), run(True, failure)
+            self.assertEqual(reference, actual)
+            self.assertEqual(actual[2]['outer'], 2)
+            self.assertEqual(actual[2]['nested'], 0 if failure else 1)
+            self.assertEqual(actual[0][0][1], 'vpin_value')
+            self.assertEqual(actual[2]['callbacks'], 1)
+
+    def test_single_timestamp_error_after_extras(self):
+        pair, reference = probe.Pair(), probe.Pair()
+        class Tick:
+            @property
+            def ts_event(self):
+                self.assertion = pair.raw_states()
+                raise ValueError('timestamp failure')
+        tick = Tick()
+        with self.assertRaisesRegex(ValueError, 'timestamp failure'):
+            pair.dispatch_trade(1, 1, 68000.0, 1.0, False, tick, lambda effects: self.fail('unexpected effects'))
+        reference.begin(1, 1, 68000.0, 1.0, False, SimpleNamespace(ts_event=1))
+        self.assertEqual(tick.assertion[0], reference.raw_states()[0])
+        self.assertEqual(pair.velocity_state(), probe.Pair().velocity_state())
+
     def test_quiet_and_boundary_reentry(self):
         def run(combined):
             engine = probe.Pair() if combined else IndicatorEngine()
@@ -56,6 +119,81 @@ class PairTests(unittest.TestCase):
         self.assertEqual(new[1][0][3][1][1], 1)
         self.assertEqual(new[1][1][3][1][1], 2)
         self.assertNotEqual(new[1][0][1]['vpin_current_bucket_fill'], new[1][1][1]['vpin_current_bucket_fill'])
+
+    def test_coincident_extras_and_velocity_boundary(self):
+        def run(single):
+            pair = probe.Pair()
+            writes = []
+            for t, size in ((9_999_999_999, 49.9), (10_000_000_000, 0.1)):
+                tick = SimpleNamespace(ts_event=t)
+                def apply(effects):
+                    writes.extend((t, key, value) for key, value in effects)
+                if single:
+                    pair.dispatch_trade(t, t, 68000.0, size, False, tick, apply)
+                else:
+                    pending, effects = pair.begin(t, t, 68000.0, size, False, tick)
+                    if pending:
+                        apply(effects)
+                        effects = pair.finish(tick.ts_event)
+                    if effects:
+                        apply(effects)
+            return writes, pair.raw_states(), pair.extras_state(), pair.velocity_state()
+        split, paired = run(False), run(True)
+        self.assertEqual(split, paired)
+        keys = [key for t, key, value in paired[0] if t == 10_000_000_000]
+        self.assertEqual(keys[:7], ['vpin_value', 'vpin_bucket_count', 'vpin_current_bucket_fill',
+                                    'vpin_imbalance', 'vpin_percentile', 'vpin_toxicity_active',
+                                    'vpin_toxicity_level'])
+        self.assertEqual(keys[7:], ['__data__', 'trade_velocity_rate', 'trade_velocity_z',
+                                    'trade_velocity_bucket_count'])
+
+    def test_profile_real_native_entries_and_reverse_callbacks(self):
+        def run(single):
+            pair = probe.Pair()
+            entries, callbacks, writes = [], [], []
+            depth = 0
+            def profile(frame, event, arg):
+                if event == 'c_call' and getattr(arg, '__self__', None) is pair:
+                    name = getattr(arg, '__name__', '')
+                    if name in ('begin', 'finish', 'dispatch_trade'):
+                        entries.append((name, depth))
+                elif event == 'call' and frame.f_code is apply.__code__:
+                    callbacks.append(depth)
+            def apply(effects):
+                for key, value in effects:
+                    writes.append((key, value))
+                    if key == 'vpin_value':
+                        deliver(11_000_000_000, 0.1)
+            def deliver(t, size):
+                nonlocal depth
+                depth += 1
+                try:
+                    tick = SimpleNamespace(ts_event=t)
+                    if single:
+                        pair.dispatch_trade(t, t, 68000.0, size, False, tick, apply)
+                    else:
+                        pending, effects = pair.begin(t, t, 68000.0, size, False, tick)
+                        if pending:
+                            apply(effects)
+                            effects = pair.finish(tick.ts_event)
+                        if effects:
+                            apply(effects)
+                finally:
+                    depth -= 1
+            previous = sys.getprofile()
+            try:
+                sys.setprofile(profile)
+                deliver(9_999_999_999, 49.9)
+                deliver(10_000_000_000, 0.1)
+            finally:
+                sys.setprofile(previous)
+            return entries, callbacks, writes, pair.raw_states()
+        split, paired = run(False), run(True)
+        self.assertEqual(split[2:], paired[2:])
+        self.assertEqual(split[0], [('begin', 1), ('begin', 1), ('begin', 2), ('finish', 1)])
+        self.assertEqual(paired[0], [('dispatch_trade', 1), ('dispatch_trade', 1), ('dispatch_trade', 2)])
+        self.assertEqual(split[1], paired[1])
+        self.assertEqual(paired[1], [1, 2])
 
     def test_partial_error(self):
         base, pair = IndicatorEngine(), probe.Pair()
