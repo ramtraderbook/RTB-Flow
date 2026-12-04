@@ -6,8 +6,8 @@ from pathlib import Path
 
 from backend_nautilus.native.footprint_native import _open_locked_artifact
 
-SOURCE_SHA256 = "d23b2260ae65667a27b32733c5d2c1fa98bcaaf9f51966f2ded6abed414a2e27"
-PINNED_SHA256 = "d2122321187231d9431b717b0fd57cc94a147b43ca2bae78a5180e15f2e29351"
+SOURCE_SHA256 = "8f69eb36a7703aefca0dc1d206e2b669c4098304ad9e50ba7fcf90ce0b023aca"
+PINNED_SHA256 = "d80c230c3f2c7f3ad52ecf8086020738fd135c9b286b70ea2299a30122420905"
 PYD_PATH = Path(__file__).resolve().parent / "artifacts" / PINNED_SHA256[:16] / "rtb_indicator_engine.pyd"
 _loaded = None
 

@@ -206,7 +206,10 @@ impl IndicatorEngine {
         Ok(result)
     }
     fn trapped_seed(&mut self) { self.trapped.seed(); }
-    fn trapped_on_trade(&mut self, _ts_ms: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn trapped_on_trade(&mut self, _ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        self.trapped.on_trade(price, size, is_buyer_maker)?;
+        Ok(Vec::new())
+    }
     fn trapped_on_bar(&mut self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn trapped_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
