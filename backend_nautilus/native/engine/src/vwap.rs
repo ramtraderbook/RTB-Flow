@@ -143,6 +143,36 @@ impl Vwap {
         put!("vwap_session_slope", slope);
         Ok(writes)
     }
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, open: f64, high: f64, low: f64, close: f64, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        if tf != "1D" { return Ok(Vec::new()); }
+        self.state.2[2].push((open, high, low, close, volume));
+        if self.state.2[2].len() > 365 { self.state.2[2].remove(0); }
+        for (i, length) in [(0, 30), (1, 180)] {
+            let start = self.state.2[2].len().saturating_sub(length);
+            self.state.2[i] = self.state.2[2][start..].to_vec();
+        }
+        for (i, rows) in self.state.2.iter().enumerate() {
+            let mut pv = 0.0;
+            let mut qty = 0.0;
+            for &(_, h, l, c, v) in rows { pv += ((h + l + c) / 3.0) * v; qty += v; }
+            self.state.3[i] = if qty > 0.0 { pv / qty } else { 0.0 };
+        }
+        if self.state.0[6] <= 0.0 && volume == 0.0 { return Ok(Vec::new()); }
+        if self.state.0[6] <= 0.0 {
+            return Err(PyErr::from_type(MISSING_SIM_TIME.get().expect("exception initialized").bind(py).clone(), ("VWAPMultiPeriod.get_indicators() requiere que update_trade() haya sido llamado al menos una vez con sim-time válido. El Actor siempre llama update_trade() antes — _last_ts_s<=0 indica un wiring bug, no una condición de runtime válida.",)));
+        }
+        let mut writes = self.indicators(py)?;
+        self.state.8 = ts_event_ns.div_euclid(1_000_000) as i64;
+        let indicators = pyo3::types::PyDict::new(py);
+        for (key, value) in &writes { indicators.set_item(key, value)?; }
+        let snapshot = pyo3::types::PyDict::new(py);
+        snapshot.set_item("instrument_id", "BTCUSDT-PERP.BINANCE")?;
+        snapshot.set_item("ts_event", ts_event_ns)?;
+        snapshot.set_item("ts_init", ts_init_ns)?;
+        snapshot.set_item("indicators", indicators)?;
+        writes.push(("__data__".to_owned(), snapshot.into_any().unbind()));
+        Ok(writes)
+    }
     pub(crate) fn state(&self) -> VwapState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: VwapState) -> PyResult<()> {
         if state.0.len() != 7 || state.2.len() != 3 || state.2.iter().zip([30, 180, 365]).any(|(v, n)| v.len() > n) || state.3.len() != 3 || state.4.len() != 5 || state.6.len() > 4 {

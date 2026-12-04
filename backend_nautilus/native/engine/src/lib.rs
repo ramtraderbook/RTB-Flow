@@ -246,7 +246,7 @@ impl IndicatorEngine {
     fn flow_ema_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_ema.snapshot(py) }
     fn vwap_seed(&mut self, klines: Vec<std::collections::HashMap<String, f64>>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.seed(klines)?; Ok(Vec::new()) }
     fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_trade(py, ts_ms, price, size, seller) }
-    fn vwap_on_bar(&mut self, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128, _open: f64, _high: f64, _low: f64, _close: f64, _volume: f64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn vwap_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, open: f64, high: f64, low: f64, close: f64, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_bar(py, tf, ts_event_ns, ts_init_ns, open, high, low, close, volume) }
     fn vwap_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { let out = PyDict::new(py); for (key, value) in self.vwap.indicators(py)? { out.set_item(key, value)?; } Ok(out) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()

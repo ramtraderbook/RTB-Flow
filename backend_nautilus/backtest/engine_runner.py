@@ -104,6 +104,15 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_vwap_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "vwap" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="vwap", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.vwap_actor import VWAPActor
+    return VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "vwap_multiperiod" in native_engine_selection():
@@ -244,9 +253,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "vwap" and "vwap" in selection:
+                return "VWAPActor"
             if actor._native_slot == "flow_confluence" and "flow_confluence" in selection:
                 return "FlowConfluenceActor"
             if actor._native_slot == "trapped" and "trapped" in selection:
@@ -1230,9 +1241,7 @@ def build_registry_and_actors(
     # ── 1. VWAPActor ──────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding VWAPActor...", flush=True)
-    vwap_actor = reg(VWAPActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    vwap_actor = reg(_make_vwap_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     vwap_actor._seed_from_klines()
     vwap_actor._last_publish_ts_ms = -VWAP_PUBLISH_THROTTLE_MS
     vwap_actor._bar_type_1d = _make_bar_type_1d(instrument_id)
@@ -1847,7 +1856,7 @@ def build_raw_actors_and_strategy(
     shared_engine = shared_engine or getattr(sweep_actor, "_engine", None)
     footprint_actor = _make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
-        ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("VWAPActor", _make_vwap_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("OHLCVActor", ohlcv_actor),
         ("BarStatsActor", bar_stats_actor),
         ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),

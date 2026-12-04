@@ -19,6 +19,7 @@ from backend_nautilus.indicators.general.bar_stats_actor import logger as bar_st
 from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
+from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
 from backend_nautilus.indicators.general.volume_profile_history import daily_refresh_windows
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
@@ -39,7 +40,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '9eaee6118c9c68c535542d2b04e46e583d7d36e2b113301c0637fe884a170cec'
+NATIVE_ENGINE_SHA256 = '803e5f18b94d5cf5320f68620cce6b6a3e67004368619e29d1b4d5b0dc926293'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -94,7 +95,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -134,7 +135,12 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "trapped":
+        if self._native_slot == "vwap":
+            self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
+            self._seed_from_klines()
+            self.subscribe_trade_ticks(self._instrument_id)
+            self.subscribe_bars(self._bar_type_1d)
+        elif self._native_slot == "trapped":
             TrappedActor.on_start(self)
         elif self._native_slot in ("level_rejection", "flow_confluence"):
             self._setup_bar_types()
@@ -294,6 +300,12 @@ class NativeEngineActor(OHLCVActor):
             self._engine.seed_vwap_multiperiod(self._replay_start_ms, hourly, daily)
 
     def _seed_from_klines(self):
+        if self._native_slot == "vwap":
+            if self._replay_start_ms > 0:
+                rows = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+                if rows:
+                    self._engine.vwap_seed(rows)
+            return
         if self._replay_start_ms > 0:
             klines = aggregate_klines_1d(self._data_dir, self._replay_start_ms, max_days=800)
             if klines:
@@ -331,6 +343,10 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "vwap":
+            for key, value in self._engine.vwap_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "flow_confluence":
             return
         if self._native_slot == "trapped":
@@ -419,6 +435,15 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "vwap":
+            if self._bar_type_1d is None or bar.bar_type != self._bar_type_1d:
+                return
+            for key, value in self._engine.vwap_on_bar("1D", bar.ts_event, bar.ts_init, float(bar.open), float(bar.high), float(bar.low), float(bar.close), float(bar.volume)):
+                if key == "__data__":
+                    self.publish_data(DataType(VWAPSnapshot), VWAPSnapshot(**value))
+                else:
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "flow_confluence":
             long, short, signal = flow_confluence_score(self._registry.get)
             for key, value in self._engine.flow_confluence_emit(long, short, signal):

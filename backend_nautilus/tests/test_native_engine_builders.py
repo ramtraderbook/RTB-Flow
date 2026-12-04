@@ -12,6 +12,20 @@ from backend_nautilus.indicators import native_engine_actor as host
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 
+def test_vwap_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.general.vwap_actor import VWAPActor
+    assert 'vwap' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_vwap_actor(RegistryAdapter(), tmp_path, 1), VWAPActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'vwap')
+    native = engine_runner._make_vwap_actor(RegistryAdapter(), tmp_path, 1)
+    assert native._native_slot == 'vwap'
+    assert engine_runner._canonical_actor_name(native) == 'VWAPActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_cvd_is_a_supported_native_slot():
     assert 'cvd' in SUPPORTED_NATIVE_SLOTS
 
@@ -150,7 +164,7 @@ def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
 
 def _representative_selections():
     actor_slots = {
-        'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
+        'VWAPActor': 'vwap', 'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
