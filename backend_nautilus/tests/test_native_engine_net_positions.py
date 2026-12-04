@@ -109,8 +109,8 @@ def test_cached_divergence_mutation_republished_and_checkpointed(monkeypatch, tm
     native_div['signal'] = 'changed'
     trade(actor, registry, engine, (START + 500) * 1_000_000)
     assert engine.net_positions_state()['net_divergence'] is native_div
-    engine = pickle.loads(pickle.dumps(engine))
-    assert engine.net_positions_state()['net_divergence']['signal'] == 'changed'
+    with pytest.raises(ValueError, match='^invalid net_positions state$'):
+        pickle.loads(pickle.dumps(engine))
     event = row(START + 1000, 1.2)
     compare_call(registry, lambda: actor.inject_net_live(event), lambda: engine.net_positions_on_data(event))
     assert engine.net_positions_state()['net_divergence']['signal'] != 'changed'
@@ -279,6 +279,39 @@ def test_restore_rejects_bad_net_state_atomically(bad_kind):
     else:
         net[9] = [1, 'x', None]
         net[10] = 0
+    slots[23] = tuple(net)
+    with pytest.raises(ValueError, match='^invalid net_positions state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
+@pytest.mark.parametrize('timestamp', [True, None])
+def test_judge_host_rejects_bad_recorded_timestamp_before_seed(monkeypatch, tmp_path, timestamp):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events',
+                        lambda self: setattr(self, '_events', [row(timestamp)]))
+    with pytest.raises(TypeError):
+        NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='net_positions', engine=engine)
+    assert engine.__getstate__() == before
+
+
+@pytest.mark.parametrize('bad_cache', [
+    {'x': 1},
+    {'net_trend_1h': 'sideways'},
+    {'net_divergence': {'type': 'X', 'signal': 'Y'}},
+])
+def test_judge_cached_net_restore_rejects_atomically(bad_cache):
+    engine = IndicatorEngine()
+    engine.net_positions_on_data(row(START))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    net = list(slots[23])
+    if 'x' in bad_cache:
+        net[11] = bad_cache
+    else:
+        net[11].update(bad_cache)
     slots[23] = tuple(net)
     with pytest.raises(ValueError, match='^invalid net_positions state$'):
         engine.__setstate__(pickle.dumps(tuple(slots)))

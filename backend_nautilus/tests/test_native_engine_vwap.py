@@ -127,6 +127,19 @@ def test_checkpoint_and_calendar_resume(date):
     close(actor, registry, engine, boundary + 86400000)
 
 
+def test_judge_invalid_reclaim_restore_is_atomic():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    index = engine.checkpoint_slot_names().index('vwap')
+    vwap = list(slots[index])
+    vwap[5] = ('SIDEWAYS', 'BOGUS_RECLAIM', 0.0)
+    slots[index] = tuple(vwap)
+    with pytest.raises(ValueError, match='^invalid vwap state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
 def test_malformed_checkpoint():
     engine = IndicatorEngine()
     engine.vwap_seed([])

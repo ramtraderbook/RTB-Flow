@@ -8,8 +8,8 @@ import pickletools
 
 from backend_nautilus.native.footprint_native import _open_locked_artifact
 
-SOURCE_SHA256 = 'ee465cb19d02eb81310ac04e5b6af964321b5f584c95278c088e724e259514eb'
-PINNED_SHA256 = '7dbd7329d2e37ed24fc0e2e029a9af94fa6b14bf594e89017c36af938c1def88'
+SOURCE_SHA256 = '5fe8986b40c612e38a61f561f713f087c70b017f991a5d6abc11ce5fe7458b06'
+PINNED_SHA256 = 'bf663dfd9ef428614abb6bdb92890ed6caacee2769c34ae9add696e51b2852e4'
 PYD_PATH = Path(__file__).resolve().parent / "artifacts" / PINNED_SHA256[:16] / "rtb_indicator_engine.pyd"
 _loaded = None
 
@@ -118,6 +118,24 @@ def _validate_net_checkpoint(net):
         raise ValueError('invalid net_positions state')
     if has_data and (result is None or type(cached) is not dict):
         raise ValueError('invalid net_positions state')
+    if cached is not None:
+        keys = ('net_ls_ratio', 'net_long_pct', 'net_short_pct', 'net_trend_1h',
+                'net_trend_4h', 'net_percentile_7d', 'net_divergence', 'timestamp')
+        labels = {('NEUTRAL', 'NEUTRAL'), ('BULLISH_DIVERGENCE', 'WHALES_BUYING_DIP'),
+                  ('BEARISH_DIVERGENCE', 'WHALES_SELLING_PUMP'),
+                  ('BULLISH_CONFIRMATION', 'TREND_CONFIRM'), ('BEARISH_CONFIRMATION', 'TREND_CONFIRM')}
+        if (type(cached) is not dict or tuple(cached) != keys
+                or any(type(cached[k]) is not float for k in keys[:3])
+                or any(type(cached[k]) is not str or cached[k] not in ('flat', 'rising', 'falling') for k in keys[3:5])
+                or (cached[keys[5]] is not None and type(cached[keys[5]]) is not float)
+                or type(cached[keys[7]]) is not int):
+            raise ValueError('invalid net_positions state')
+        div = cached[keys[6]]
+        if (type(div) is not dict or tuple(div) != ('type', 'signal', 'ratio_change', 'price_change_pct')
+                or type(div['type']) is not str or type(div['signal']) is not str
+                or (div['type'], div['signal']) not in labels
+                or type(div['ratio_change']) is not float or type(div['price_change_pct']) is not float):
+            raise ValueError('invalid net_positions state')
     if result is not None:
         if type(result) is not tuple or len(result) != 11:
             raise ValueError('invalid net_positions state')
@@ -132,7 +150,7 @@ def _validate_net_checkpoint(net):
         if type(rows) is not list or not 0 <= cursor <= len(rows):
             raise ValueError('invalid net_positions state')
         for row in rows[cursor:]:
-            if (type(row) is not dict or 'timestamp' not in row or type(row['timestamp']) not in (int, float, str)
+            if (type(row) is not dict or 'timestamp' not in row or type(row['timestamp']) is not int
                     or any(type(key) is not str or type(item) not in (int, float, str, bool, type(None))
                            for key, item in row.items())):
                 raise ValueError('invalid net_positions state')

@@ -179,7 +179,9 @@ impl Vwap {
     }
     pub(crate) fn state(&self) -> VwapState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: VwapState) -> PyResult<()> {
-        if state.0.len() != 7 || state.2.len() != 3 || state.2.iter().zip([30, 180, 365]).any(|(v, n)| v.len() > n) || state.3.len() != 3 || state.4.len() != 5 || state.6.len() > 4 {
+        if state.0.len() != 7 || state.2.len() != 3 || state.2.iter().zip([30, 180, 365]).any(|(v, n)| v.len() > n) || state.3.len() != 3 || state.4.len() != 5 || state.6.len() > 4
+            || !matches!(state.5.0.as_deref(), None | Some("ABOVE" | "BELOW"))
+            || !matches!(state.5.1.as_deref(), None | Some("LONG_RECLAIM" | "SHORT_RECLAIM")) {
             return Err(PyValueError::new_err("invalid vwap state"));
         }
         self.state = state;

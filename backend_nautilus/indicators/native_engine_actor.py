@@ -46,14 +46,16 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '7dbd7329d2e37ed24fc0e2e029a9af94fa6b14bf594e89017c36af938c1def88'
+NATIVE_ENGINE_SHA256 = 'bf663dfd9ef428614abb6bdb92890ed6caacee2769c34ae9add696e51b2852e4'
 
 
 def _check_net_event(event):
     if type(event) is not dict or any(type(key) is not str for key in event):
         raise TypeError("net positions requires plain builtin events")
+    if type(event.get("timestamp")) is not int:
+        raise TypeError("net positions requires an integer timestamp")
     if any(type(event[key]) not in (int, float, str, bool, type(None))
-           for key in ("timestamp", "longAccount", "shortAccount", "longShortRatio", "price") if key in event):
+           for key in ("longAccount", "shortAccount", "longShortRatio", "price") if key in event):
         raise TypeError("net positions requires plain builtin values")
 
 
