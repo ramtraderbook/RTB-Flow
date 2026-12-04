@@ -25,7 +25,12 @@ fn entry<'py>(py: Python<'py>, v: &Naked) -> PyResult<Bound<'py, PyDict>> {
 fn age_days(py: Python<'_>, ms: i64, date: &str, nearest: bool) -> PyResult<i64> {
     if ms <= 0 {
         let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
-        return Err(PyErr::from_value(error.call1(("VolumeProfileCalculator requiere sim-time > 0",))?));
+        let message = if nearest {
+            "VolumeProfileCalculator.get_nearest() requiere now_ts_s (sim-time) > 0. El Actor siempre lo inyecta desde current_ts_ms/1000 — recibir None/0 indica un wiring bug."
+        } else {
+            "VolumeProfileCalculator._calc_age_days() requiere _current_ts_ms > 0 (sim-time del último trade procesado). El Actor siempre lo inyecta vía update_trade() antes de llamar este método — recibir <=0 indica un wiring bug."
+        };
+        return Err(PyErr::from_value(error.call1((message,))?));
     }
     let calculate = || -> PyResult<i64> {
         let datetime = py.import("datetime")?;

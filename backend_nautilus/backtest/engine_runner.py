@@ -65,12 +65,12 @@ logger = logging.getLogger(__name__)
 _BOUND_L2_COMPOSITION_PROVENANCE = object()
 
 
-def _make_ohlcv_actor(registry, data_dir=None):
+def _make_ohlcv_actor(registry, data_dir=None, engine=None):
     """Select the OHLCV slot without changing its canonical plan name."""
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "ohlcv" in native_engine_selection():
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
-        cls = NativeEngineActor
+        return NativeEngineActor(registry=registry, engine=engine, **({"data_dir": data_dir} if data_dir is not None else {}))
     else:
         from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
         cls = OHLCVActor
@@ -1109,6 +1109,11 @@ def build_registry_and_actors(
         return actor
 
     registry = RegistryAdapter()
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    shared_engine = None
+    if native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import load_native, NATIVE_ENGINE_SHA256
+        shared_engine = load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
 
     # ── 1. VWAPActor ──────────────────────────────────────────────────────────
     if verbose:
@@ -1123,7 +1128,7 @@ def build_registry_and_actors(
     # ── 2. OHLCVActor ─────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OHLCVActor...", flush=True)
-    ohlcv_actor = reg(_make_ohlcv_actor(registry, data_dir))
+    ohlcv_actor = reg(_make_ohlcv_actor(registry, data_dir, engine=shared_engine))
     ohlcv_actor._setup_bar_types()
     for tf in _ALL_TFS:
         ohlcv_actor._is_warmed_up[tf] = True
@@ -1131,7 +1136,7 @@ def build_registry_and_actors(
     # ── 3. BarStatsActor ──────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding BarStatsActor...", flush=True)
-    bar_stats_actor = reg(_make_bar_stats_actor(registry, data_dir, engine=getattr(ohlcv_actor, "_engine", None)))
+    bar_stats_actor = reg(_make_bar_stats_actor(registry, data_dir, engine=shared_engine))
     bar_stats_actor._setup_bar_types()
     bar_stats_actor._seed_all()
 
@@ -1156,7 +1161,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding VolumeProfileActor...", flush=True)
     vol_profile_actor = reg(_make_volume_profile_actor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(bar_stats_actor, "_engine", None),
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms, engine=shared_engine,
     ))
     try:
         vol_profile_actor._seed()
@@ -1168,7 +1173,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding VwapMultiperiodActor...", flush=True)
     vwap_mp_actor = reg(_make_vwap_multiperiod_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(bar_stats_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=shared_engine,
     ))
     try:
         vwap_mp_actor._seed()
@@ -1181,7 +1186,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding PriceLevelsActor...", flush=True)
     price_levels_actor = reg(_make_price_levels_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=shared_engine,
     ))
     try:
         price_levels_actor._seed_from_klines()
@@ -1246,7 +1251,6 @@ def build_registry_and_actors(
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AggressiveOrderTrackerActor...", flush=True)
-    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(bar_stats_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
     aggressive_actor = reg(_make_aggressive_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         aggressive_actor._bar_types[tf] = _agg_bar(instrument_id, tf)
@@ -1302,9 +1306,7 @@ def build_registry_and_actors(
     # ── 15. SweepActor ────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding SweepActor...", flush=True)
-    shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None)
     sweep_actor = reg(_make_sweep_actor(registry, data_dir, engine=shared_engine, replay_start_ms=replay_start_ms))
-    shared_engine = shared_engine or getattr(sweep_actor, "_engine", None)
     for tf in _AGG_TFS:
         sweep_actor._bar_types[tf] = _sweep_bar(instrument_id, tf)
 
@@ -1315,7 +1317,6 @@ def build_registry_and_actors(
     # publish the current-period values before LevelRejection consumes them.
     if verbose:
         print("[RUNNER] Seeding FootprintActor...", flush=True)
-    shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None) or getattr(vol_profile_actor, "_engine", None)
     footprint_actor = reg(_make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     try:
         if getattr(footprint_actor, "_native_slot", None) == "footprint":

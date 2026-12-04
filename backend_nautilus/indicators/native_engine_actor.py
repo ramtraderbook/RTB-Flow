@@ -23,7 +23,7 @@ from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "4ba3794adb499e4f35fcb04e0ed4ff26508cdedf290240c673aa70d96fcc8dc8"
+NATIVE_ENGINE_SHA256 = "fcde75bc95c49dbeebef4aa7b5c68b1f8bf672ce31be487c3977d673bc50c956"
 
 
 class NativeEngineActor(OHLCVActor):

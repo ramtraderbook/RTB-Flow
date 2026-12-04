@@ -242,7 +242,7 @@ impl BarStatsCalculator {
         }
         for (last, start) in self.last_periods.iter_mut().zip(starts) { if start > *last { *last = start; } }
         if !px.is_finite() || !qty.is_finite() {
-            return Err(pyo3::exceptions::PyValueError::new_err("numeric input must be finite"));
+            return Err(pyo3::exceptions::PyValueError::new_err("BarStats requires finite price and quantity"));
         }
         let out = PyList::empty(py);
         for (period, meta) in self.periods.iter_mut().zip(TF) {

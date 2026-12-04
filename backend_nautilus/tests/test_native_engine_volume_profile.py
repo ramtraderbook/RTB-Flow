@@ -18,10 +18,11 @@ def test_seeded_naked_vpoc_age_and_missing_time(stamp):
     engine.volume_profile_seed_trade_state(oracle._trade_calcs, oracle._bar_starts, oracle._naked.get_all_by_category())
     oracle.update_trade({'timestamp': stamp, 'price': 100000.0, 'quantity': 1.0, 'is_buyer_maker': False})
     if stamp == 0:
-        with pytest.raises(MissingSimTimeError):
+        with pytest.raises(MissingSimTimeError) as expected_error:
             oracle.get_indicators()
-        with pytest.raises(MissingSimTimeError):
+        with pytest.raises(MissingSimTimeError) as actual_error:
             engine.volume_profile_on_trade(0, 100000.0, 1.0, False)
+        assert str(actual_error.value) == str(expected_error.value)
     else:
         expected = list(oracle.get_indicators().items())
         actual = engine.volume_profile_on_trade(stamp * 1_000_000, 100000.0, 1.0, False)

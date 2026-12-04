@@ -26,9 +26,12 @@ def test_nonfinite_trade_fails_before_writes(tmp_path, price, size):
     reference = BarStatsActor(left, data_dir=tmp_path)
     native = NativeEngineActor(right, data_dir=tmp_path, slot='bar_stats')
     value = SimpleNamespace(ts_event=300_000_000_000, price=price, size=size, aggressor_side=AggressorSide.BUYER)
+    errors = []
     for actor in (reference, native):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError) as error:
             actor.on_trade_tick(value)
+        errors.append(str(error.value))
+    assert errors[1] == errors[0]
     assert left.writes == right.writes == []
 
 

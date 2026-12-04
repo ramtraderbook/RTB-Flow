@@ -1,16 +1,22 @@
 """Both actor builders share one engine for partial native selections."""
+from itertools import combinations
 from types import SimpleNamespace
 
 import pytest
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.backtest import engine_runner
+from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.indicators import native_engine_actor as host
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 
-@pytest.mark.parametrize('selection', ['bar_stats,vwap_multiperiod', 'volume_profile,sweep', 'aggressive,footprint', 'ohlcv,bar_stats'])
+@pytest.mark.parametrize('selection', [
+    ','.join(group)
+    for count in range(1, len(SUPPORTED_NATIVE_SLOTS) + 1)
+    for group in combinations(sorted(SUPPORTED_NATIVE_SLOTS), count)
+])
 @pytest.mark.parametrize('builder', ['registered', 'raw'])
 def test_builder_shares_one_engine(monkeypatch, tmp_path, selection, builder):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', selection)
