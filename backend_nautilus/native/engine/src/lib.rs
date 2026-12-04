@@ -201,8 +201,8 @@ impl IndicatorEngine {
         Ok(result)
     }
     fn level_rejection_seed(&mut self) { self.level_rejection.seed(); }
-    fn level_rejection_on_trade(&mut self, ts_event_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { self.level_rejection.on_trade(ts_event_ns, price, size, is_buyer_maker) }
-    fn level_rejection_on_bar(&mut self, tf: &str, ts_event_ns: i64, registry_values: &Bound<'_, PyAny>) -> Vec<(String, Py<PyAny>)> { self.level_rejection.on_bar(tf, ts_event_ns, registry_values) }
+    fn level_rejection_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_trade(py, ts_event_ns, price, size, is_buyer_maker) }
+    fn level_rejection_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, registry_values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_bar(py, tf, ts_event_ns, registry_values) }
     fn level_rejection_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.level_rejection.indicators(py) }
     fn extras_seed(&mut self) { self.extras.seed(); }
     fn extras_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64, ts_init_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_trade(py, ts_event_ns, ts_init_ns, price, size, is_buyer_maker) }

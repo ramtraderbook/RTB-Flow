@@ -131,6 +131,15 @@ def _make_delta_actor(registry, data_dir, replay_start_ms, engine=None):
     return DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms)
 
 
+def _make_level_rejection_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "level_rejection" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="level_rejection", engine=engine)
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    return LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+
+
 def _make_absorption_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "absorption" in native_engine_selection():
@@ -217,9 +226,11 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "level_rejection" and "level_rejection" in selection:
+                return "LevelRejectionActor"
             if actor._native_slot == "flow_ema" and "flow_ema" in selection:
                 return "FlowEmaActor"
             if actor._native_slot == "velocity" and "velocity" in selection:
@@ -1417,9 +1428,7 @@ def build_registry_and_actors(
     # ── 18. LevelRejectionActor ───────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding LevelRejectionActor...", flush=True)
-    level_rej_actor = reg(LevelRejectionActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
+    level_rej_actor = reg(_make_level_rejection_actor(registry, data_dir, engine=shared_engine))
     level_rej_actor._setup_bar_types()
     level_rej_actor._seed_all()
 
@@ -1842,7 +1851,7 @@ def build_raw_actors_and_strategy(
         ("FootprintActor", footprint_actor),
         ("AggTradeOrderFlowExtrasActor", _make_extras_actor(registry, data_dir, engine=shared_engine)),
         ("TradeVelocityActor", _make_velocity_actor(registry, data_dir, engine=shared_engine)),
-        ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("LevelRejectionActor", _make_level_rejection_actor(registry, data_dir, engine=shared_engine)),
         ("FlowConfluenceActor", FlowConfluenceActor(registry=registry)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),

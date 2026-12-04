@@ -62,6 +62,20 @@ def test_extras_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     assert _compute_hash_for_backend_nautilus() != python_hash
 
 
+def test_level_rejection_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    assert 'level_rejection' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_level_rejection_actor(RegistryAdapter(), tmp_path), LevelRejectionActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'level_rejection')
+    native = engine_runner._make_level_rejection_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'level_rejection'
+    assert engine_runner._canonical_actor_name(native) == 'LevelRejectionActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_absorption_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
     from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
@@ -114,6 +128,7 @@ def _representative_selections():
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
         'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
+        'LevelRejectionActor': 'level_rejection',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
     assert set(ordered) == SUPPORTED_NATIVE_SLOTS

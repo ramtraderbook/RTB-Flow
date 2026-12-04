@@ -36,7 +36,7 @@ from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTrade
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "4e43cf38beb9a4de11dd75db2b063d1e84cef25a07a16b0a607eabcd8b62e5a7"
+NATIVE_ENGINE_SHA256 = "09621ae53de0f01acbc1e050851d48fa532fe44fc942c9d0eec63c231e7f7547"
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -120,9 +120,7 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "level_rejection":
             self._setup_bar_types()
             self._subscribe_all()
-            self._engine.level_rejection_seed()
-            for tf in self._tfs:
-                self._is_warmed_up[tf] = True
+            self._seed_all()
         elif self._native_slot == "flow_ema":
             for tf in CVD_TIMEFRAMES:
                 data_type = DataType(DeltaSnapshot, metadata={"tf": tf})
@@ -189,6 +187,11 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "level_rejection":
+            self._engine.level_rejection_seed()
+            for tf in self._tfs:
+                self._is_warmed_up[tf] = True
+            return
         if self._native_slot != "delta":
             return super()._seed_all()
         reference = DeltaActor(self._registry, data_dir=self._data_dir,
@@ -390,7 +393,7 @@ class NativeEngineActor(OHLCVActor):
     def on_bar(self, bar):
         if self._native_slot == "level_rejection":
             tf = _bar_type_to_tf(bar.bar_type)
-            if tf is None:
+            if tf not in ("1h", "4h"):
                 return
             keys = [f"footprint_{kind}_{tf}" for kind in ("vpoc", "vah", "val")]
             keys += [f"naked_vpoc_nearest_{side}_{tf}" for side in ("above", "below")]
