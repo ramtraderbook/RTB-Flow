@@ -115,6 +115,94 @@ struct ClosedSnapshot {
     count_pct: Option<f64>,
 }
 
+fn decode_window_summary(value: &Bound<'_, PyAny>) -> PyResult<WindowSummary> {
+    let (long_volume, short_volume, long_count, short_count, long_value_usd, short_value_usd,
+        total_volume, total_count, total_value_usd, imbalance_pct, dominant, signal):
+        (f64, f64, usize, usize, f64, f64, f64, usize, f64, f64, String, String) = value.extract()?;
+    fn label(value: &str) -> PyResult<&'static str> {
+        match value {
+            "" => Ok(""), "LONGS" => Ok("LONGS"), "SHORTS" => Ok("SHORTS"),
+            "BALANCED" => Ok("BALANCED"), "LONG_SQUEEZE" => Ok("LONG_SQUEEZE"),
+            "SHORT_SQUEEZE" => Ok("SHORT_SQUEEZE"),
+            _ => Err(pyo3::exceptions::PyValueError::new_err("invalid summary label")),
+        }
+    }
+    Ok(WindowSummary { long_volume, short_volume, long_count, short_count, long_value_usd,
+        short_value_usd, total_volume, total_count, total_value_usd, imbalance_pct,
+        raw_dominant: label(&dominant)?, raw_signal: label(&signal)? })
+}
+
+fn decode_closed_snapshot(value: &Bound<'_, PyAny>) -> PyResult<ClosedSnapshot> {
+    let fields: Vec<Bound<'_, PyAny>> = value.extract()?;
+    if fields.len() != 16 { return Err(pyo3::exceptions::PyValueError::new_err("invalid closed snapshot length")); }
+    fn label(value: String) -> PyResult<&'static str> {
+        match value.as_str() {
+            "" => Ok(""), "warming_up" => Ok("warming_up"), "preliminary" => Ok("preliminary"),
+            "mature" => Ok("mature"), "WARMING_UP" => Ok("WARMING_UP"), "LOW" => Ok("LOW"),
+            "NORMAL" => Ok("NORMAL"), "HIGH" => Ok("HIGH"), "EXTREME" => Ok("EXTREME"),
+            "UP" => Ok("UP"), "DOWN" => Ok("DOWN"), "FLAT" => Ok("FLAT"),
+            "CONTINUATION" => Ok("CONTINUATION"), "EXHAUSTION" => Ok("EXHAUSTION"),
+            "NEUTRAL" => Ok("NEUTRAL"),
+            _ => Err(pyo3::exceptions::PyValueError::new_err("invalid snapshot label")),
+        }
+    }
+    Ok(ClosedSnapshot { open_price: fields[0].extract()?, close_price: fields[1].extract()?,
+        high_price: fields[2].extract()?, low_price: fields[3].extract()?,
+        summary: decode_window_summary(&fields[4])?, readiness: label(fields[5].extract()?)?,
+        confidence: fields[6].extract()?, severity: label(fields[7].extract()?)?,
+        above_avg: fields[8].extract()?, price_direction: label(fields[9].extract()?)?,
+        context: label(fields[10].extract()?)?, raw_context: label(fields[11].extract()?)?,
+        bar_range_pct: fields[12].extract()?, events_per_min: fields[13].extract()?,
+        value_pct: fields[14].extract()?, count_pct: fields[15].extract()? })
+}
+
+fn decode_event(value: &Bound<'_, PyAny>) -> PyResult<Event> {
+    let (timestamp, timestamp_s, price, quantity, side, short, value_usd, cascade_active,
+        cascade_direction, cascade_count, cascade_volume, summary):
+        (i64, f64, f64, f64, String, bool, f64, bool, Option<String>, usize, f64, Option<Bound<'_, PyAny>>) = value.extract()?;
+    Ok(Event { timestamp, timestamp_s, price, quantity, side, short, value_usd,
+        cascade_active, cascade_direction, cascade_count, cascade_volume,
+        summary: summary.as_ref().map(decode_closed_snapshot).transpose()? })
+}
+
+fn decode_period(value: &Bound<'_, PyAny>) -> PyResult<Period> {
+    let fields: Vec<Bound<'_, PyAny>> = value.extract()?;
+    if fields.len() != 13 { return Err(pyo3::exceptions::PyValueError::new_err("invalid period length")); }
+    Ok(Period { long_vol: fields[0].extract()?, short_vol: fields[1].extract()?,
+        long_count: fields[2].extract()?, short_count: fields[3].extract()?,
+        long_value_usd: fields[4].extract()?, short_value_usd: fields[5].extract()?,
+        events: fields[6].extract()?, open_price: fields[7].extract()?,
+        close_price: fields[8].extract()?, high_price: fields[9].extract()?,
+        low_price: fields[10].extract()?, first_ts: fields[11].extract()?, last_ts: fields[12].extract()? })
+}
+
+fn decode_history_entry(value: &Bound<'_, PyAny>) -> PyResult<HistoryEntry> {
+    let (total_value_usd, total_count): (f64, u64) = value.extract()?;
+    Ok(HistoryEntry { total_value_usd, total_count })
+}
+
+fn decode_slot(value: &Bound<'_, PyAny>) -> PyResult<LiquidationSlot> {
+    fn events(value: &Bound<'_, PyAny>) -> PyResult<VecDeque<Event>> {
+        value.extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(decode_event).collect()
+    }
+    fn array<T>(values: Vec<T>) -> PyResult<[T; 5]> {
+        values.try_into().map_err(|_| pyo3::exceptions::PyValueError::new_err("expected five entries"))
+    }
+    let fields: Vec<Bound<'_, PyAny>> = value.extract()?;
+    if fields.len() != 14 { return Err(pyo3::exceptions::PyValueError::new_err("invalid slot length")); }
+    let period = array(fields[6].extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(decode_period).collect::<PyResult<Vec<_>>>()?)?;
+    let windows = array(fields[7].extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(events).collect::<PyResult<Vec<_>>>()?)?;
+    let history = array(fields[8].extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(|entries| {
+        entries.extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(decode_history_entry).collect::<PyResult<VecDeque<_>>>()
+    }).collect::<PyResult<Vec<_>>>()?)?;
+    let last_closed = array(fields[9].extract::<Vec<Bound<'_, PyAny>>>()?.iter().map(decode_closed_snapshot).collect::<PyResult<Vec<_>>>()?)?;
+    Ok(LiquidationSlot { warmed: fields[0].extract()?, actor_has_data: fields[1].extract()?,
+        last_publish_ms: fields[2].extract()?, liqs: events(&fields[3])?, recent: events(&fields[4])?,
+        cascade_buffer: events(&fields[5])?, period, windows, history, last_closed,
+        last_event_ts_s: fields[10].extract()?, has_any_data: fields[11].extract()?,
+        cascade_buffer_maxlen_warned: fields[12].extract()?, window_maxlen_warned: array(fields[13].extract()?)? })
+}
+
 struct Classification {
     value_pct: f64,
     count_pct: f64,
