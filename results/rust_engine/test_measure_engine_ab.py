@@ -1,7 +1,11 @@
 """Behavioral checks for the isolated timing harness."""
 import importlib.util
 import json
+import math
 import subprocess
+from datetime import datetime, timezone
+
+from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache, RegistrySnapshot
 import sys
 from pathlib import Path
 
@@ -69,6 +73,65 @@ def test_actual_execution_stays_fail_closed():
     assert result.returncode == 2
     assert result.stdout == ''
     assert 'Harness incomplete' in result.stderr
+
+
+def cache_fixture(path, code_hash, *, mutate=None):
+    day = '2026-08-01'
+    start = int(datetime(2026, 8, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    key = CacheKey(day, 'BTCUSDT', code_hash, 'plan', 'compat_fixed_slippage', engine_order_hash='order')
+    snapshots = [RegistrySnapshot(start + i * 300_000, {'price': 1.0, 'optional': None},
+                                  {'day': day, 'boundary': '5m_bar_close', 'values_post_htf': {'nested': [1.0, None]}})
+                 for i in range(288)]
+    if mutate:
+        mutate(snapshots)
+    CacheStorage(path).save(DayCache(key, snapshots, total_ticks=100))
+    return key
+
+
+def test_cache_comparison_accepts_semantics_with_distinct_identity(tmp_path):
+    off, on = tmp_path / 'off', tmp_path / 'on'
+    off_key, on_key = cache_fixture(off, 'offhash'), cache_fixture(on, 'onhash')
+    harness.compare_cache_day(off, off_key, on, on_key)
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda s: s.pop(100),
+    lambda s: setattr(s[100], 'timestamp_ms', s[100].timestamp_ms + 1),
+    lambda s: s[100].values.update(price=math.nextafter(1.0, 2.0)),
+    lambda s: s[100].values.update(optional=0),
+    lambda s: s[100].values.update(price=1),
+    lambda s: s[100].metadata.update(day='2026-08-02'),
+    lambda s: s[100].values.pop('optional'),
+    lambda s: s[100].metadata['values_post_htf']['nested'].__setitem__(0, -0.0),
+    lambda s: s.clear(),
+])
+def test_cache_comparison_rejects_snapshot_drift(tmp_path, mutate):
+    off, on = tmp_path / 'off', tmp_path / 'on'
+    off_key, on_key = cache_fixture(off, 'offhash'), cache_fixture(on, 'onhash', mutate=mutate)
+    with pytest.raises(ValueError):
+        harness.compare_cache_day(off, off_key, on, on_key)
+
+
+def test_cache_comparison_rejects_identically_truncated_days(tmp_path):
+    off, on = tmp_path / 'off', tmp_path / 'on'
+    mutate = lambda s: s.pop()
+    off_key, on_key = cache_fixture(off, 'offhash', mutate=mutate), cache_fixture(on, 'onhash', mutate=mutate)
+    with pytest.raises(ValueError):
+        harness.compare_cache_day(off, off_key, on, on_key)
+
+
+def test_cache_comparison_rejects_missing_invalid_and_wrong_day(tmp_path):
+    off, on = tmp_path / 'off', tmp_path / 'on'
+    off_key, on_key = cache_fixture(off, 'offhash'), cache_fixture(on, 'onhash')
+    wrong_key = CacheKey('2026-08-02', 'BTCUSDT', 'onhash', 'plan', 'compat_fixed_slippage', engine_order_hash='order')
+    with pytest.raises(ValueError):
+        harness.compare_cache_day(off, off_key, on, wrong_key)
+    (on / on_key.file_name()).write_bytes(b'truncated')
+    with pytest.raises(ValueError):
+        harness.compare_cache_day(off, off_key, on, on_key)
+    with pytest.raises(ValueError):
+        harness.compare_cache_day(off, off_key, tmp_path / 'missing', on_key)
+    assert not (tmp_path / 'missing').exists()
 
 
 def write_replay(path, metrics, trades, equity):

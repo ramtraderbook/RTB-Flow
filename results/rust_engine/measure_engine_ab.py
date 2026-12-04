@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sys
+import struct
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 
 
@@ -34,6 +36,65 @@ def compare_replay(off: Path, on: Path) -> None:
             values.append(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False))
         if values[0] != values[1]:
             raise ValueError(f'{name} mismatch')
+
+
+def _exact_value_equal(left, right):
+    """Compare supported cache values by type, recursively and by float bits."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is float:
+        return struct.pack('>d', left) == struct.pack('>d', right)
+    if type(left) in (type(None), bool, int, str, bytes):
+        return left == right
+    if type(left) in (list, tuple):
+        return len(left) == len(right) and all(_exact_value_equal(a, b) for a, b in zip(left, right))
+    if type(left) is dict:
+        if any(type(k) is not str for k in left) or any(type(k) is not str for k in right):
+            raise ValueError('unsupported cache dictionary key')
+        return left.keys() == right.keys() and all(_exact_value_equal(left[k], right[k]) for k in left)
+    raise ValueError(f'unsupported cache value type: {type(left).__name__}')
+
+
+def compare_cache_day(off: Path, off_key, on: Path, on_key) -> None:
+    """Compare trusted full-day 5m cache artifacts; never use with untrusted pickle."""
+    from backend_nautilus.backtest.cache import CacheStorage, CACHE_SCHEMA_VERSION, CACHE_SOURCE_NAUTILUS_NATIVE
+
+    if off_key.date != on_key.date:
+        raise ValueError('cache day mismatch')
+    try:
+        parsed = date.fromisoformat(off_key.date)
+        if parsed.isoformat() != off_key.date:
+            raise ValueError('invalid cache day')
+        start = int(datetime.combine(parsed, time.min, tzinfo=timezone.utc).timestamp() * 1000)
+        days = []
+        for directory, key in ((off, off_key), (on, on_key)):
+            directory = Path(directory)
+            if not directory.is_dir() or not (directory / key.file_name()).is_file():
+                raise ValueError('cache artifact missing')
+            day = CacheStorage(directory).load_strict(key)
+            if (day.metadata.get('cache_schema_version') != CACHE_SCHEMA_VERSION
+                    or day.metadata.get('source') != CACHE_SOURCE_NAUTILUS_NATIVE
+                    or day.metadata.get('snapshot_boundary') != '5m_bar_close'):
+                raise ValueError('invalid cache metadata')
+            stamps = [s.timestamp_ms for s in day.snapshots]
+            # Both midnight conventions are used by bar-close feeds; never accept
+            # a partial or gapped day even when both lanes have the same defect.
+            if stamps not in ([start + i * 300_000 for i in range(288)],
+                              [start + (i + 1) * 300_000 for i in range(288)]):
+                raise ValueError('incomplete or invalid cache day timestamps')
+            for snapshot in day.snapshots:
+                if not snapshot.values or snapshot.metadata.get('day') != key.date or snapshot.metadata.get('boundary') != '5m_bar_close':
+                    raise ValueError('invalid snapshot metadata or empty values')
+                if type(snapshot.metadata.get('values_post_htf')) is not dict:
+                    raise ValueError('invalid post-boundary values')
+            days.append(day)
+    except Exception as exc:
+        raise ValueError(f'cache day invalid: {exc}') from exc
+    for index, (a, b) in enumerate(zip(days[0].snapshots, days[1].snapshots)):
+        if (a.timestamp_ms != b.timestamp_ms
+                or not _exact_value_equal(a.values, b.values)
+                or not _exact_value_equal(a.metadata['values_post_htf'], b.metadata['values_post_htf'])):
+            raise ValueError(f'cache snapshot mismatch at {index}')
 
 
 def main() -> int:
