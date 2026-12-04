@@ -44,7 +44,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '2046be9a5fc31766d4b9f790458a03d315c93b912eee7af91631e5b71eb2a522'
+NATIVE_ENGINE_SHA256 = 'f5ab6d982a4ecfa8b1024f13481c45f2c675d6ba7651cd583ad02c823b5ab2b9'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -600,7 +600,16 @@ class NativeEngineActor(OHLCVActor):
             self._apply(self._engine.vwap_multiperiod_on_trade(tick.ts_event, float(tick.price), float(tick.size)))
             return
         if self._native_slot == "aggressive":
-            self._apply(self._engine.aggressive_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
+            warned = self._engine.aggressive_begin_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            if warned:
+                from backend_nautilus.indicators.orderflow.aggressive import logger, BURST_WINDOW_MAXLEN
+                logger.warning(
+                    "AggressiveOrderTracker: _burst_window reached maxlen=%d — the "
+                    "heuristic cap (BURST_WINDOW_MAXLEN) was hit; events older than "
+                    "the newest %d may have been evicted before the 60s cutoff could "
+                    "prune them.", BURST_WINDOW_MAXLEN, BURST_WINDOW_MAXLEN,
+                )
+            self._apply(self._engine.aggressive_finish_trade(tick.ts_event))
             return
         if self._native_slot == "price_levels":
             self._apply(_price_levels_trade(self._engine, tick.ts_event, float(tick.price)))

@@ -139,7 +139,9 @@ impl IndicatorEngine {
     fn price_levels_begin_trade(&mut self, ts_ns: i128, price: f64) -> bool { self.price_levels.begin_tick(ts_ns, price) }
     fn price_levels_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, bounds: Option<([i64;6],[i64;6])>) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.price_levels.tick(py, ts_ns, price, bounds) }
     fn price_levels_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i128, close: f64, high: f64, low: f64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.price_levels.bar(py, tf, ts_ns, close, high, low) }
-    fn aggressive_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.aggressive.tick(py, ts_ns, price, qty, maker) }
+    fn aggressive_begin_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<bool> { self.aggressive.begin_tick(py, ts_ns, price, qty, maker) }
+    fn aggressive_finish_trade(&mut self, py: Python<'_>, ts_ns: i128) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.aggressive.tick(py, ts_ns) }
+    fn aggressive_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.aggressive.begin_tick(py, ts_ns, price, qty, maker)?; self.aggressive.tick(py, ts_ns) }
     fn aggressive_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i128) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.aggressive.bar(py, tf, ts_ns) }
     fn seed_vwap_multiperiod(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
         self.vwap_multiperiod.seed(py, anchor_ms, hourly, daily)

@@ -82,6 +82,42 @@ def test_price_levels_calendar_and_seed_can_reenter(tmp_path, monkeypatch):
     assert_writes_equal(right.events, left.events)
 
 
+def test_aggressive_warning_handler_can_reenter(tmp_path):
+    import logging
+    from types import SimpleNamespace
+    from nautilus_trader.model.enums import AggressorSide
+    from backend_nautilus.indicators.orderflow.aggressive import logger
+    from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = AggressiveOrderTrackerActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='aggressive')
+    records = []
+    class Handler(logging.Handler):
+        def emit(self, record):
+            host._engine.key_table()
+            records.append((record.levelno, record.getMessage()))
+    handler = Handler()
+    old_level, old_disabled, old_global = logger.level, logger.disabled, logging.root.manager.disable
+    logger.setLevel(logging.WARNING)
+    logger.disabled = False
+    logging.disable(logging.NOTSET)
+    logger.addHandler(handler)
+    try:
+        tick = SimpleNamespace(ts_event=1_785_542_400_000_000_000, price=100.0, size=0.01,
+                               aggressor_side=AggressorSide.BUYER)
+        for actor in (reference, host):
+            for _ in range(120_000):
+                actor.on_trade_tick(tick)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        logger.disabled = old_disabled
+        logging.disable(old_global)
+    assert len(records) == 2 and records[0] == records[1]
+    assert_writes_equal(right.events, left.events)
+
+
 class RecordingRegistry(RegistryAdapter):
     def __init__(self):
         super().__init__()
