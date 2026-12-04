@@ -110,6 +110,33 @@ impl GeneralAccumulators {
         }
         Ok(writes)
     }
+    pub(crate) fn seed(&mut self, py: Python<'_>, tf: &str, volumes: Vec<std::collections::HashMap<String, f64>>, counts: Vec<std::collections::HashMap<String, u64>>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let Some(i) = NAMES.iter().position(|v| *v == tf) else { return Ok(Vec::new()); };
+        let mut writes = Vec::new();
+        let mut pct = None;
+        let limit = LOOKBACK[i] + 48;
+        if !volumes.is_empty() {
+            for row in volumes { let value = row.get("volume").copied().unwrap_or(0.0); if value > 0.0 { self.state.0[i].push(value); if self.state.0[i].len() > limit { self.state.0[i].remove(0); } } }
+            self.state.2[i] = true;
+            if !self.state.0[i].is_empty() { let (values, p) = self.volume(py, i)?; pct = p; for (k,v) in values.iter() { writes.push((k.extract()?,v.unbind())); } }
+        }
+        if !counts.is_empty() {
+            for row in counts { let value = row.get("num_trades").copied().unwrap_or(0); if value > 0 { self.state.3[i].push(value); if self.state.3[i].len() > limit { self.state.3[i].remove(0); } } }
+            self.state.5[i] = true;
+            if let Some(&last) = self.state.3[i].last() { self.state.4[i] = last; let values = self.trades(py,i,last,pct)?; for (k,v) in values.iter() { writes.push((k.extract()?,v.unbind())); } }
+        }
+        Ok(writes)
+    }
+    pub(crate) fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        for (i, tf) in NAMES.iter().enumerate() {
+            let item = PyDict::new(py);
+            item.set_item("volume", self.volume(py, i)?.0)?;
+            item.set_item("trades", self.trades(py, i, self.state.4[i], None)?)?;
+            result.set_item(*tf, item)?;
+        }
+        Ok(result)
+    }
     pub(crate) fn state(&self) -> GeneralState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: GeneralState) -> PyResult<()> {
         let limits = [912, 1488, 408, 228, 138];

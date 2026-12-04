@@ -20,6 +20,7 @@ from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
 from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
+from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor, VolumeSnapshot, TradesSnapshot
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
 from backend_nautilus.indicators.general.volume_profile_history import daily_refresh_windows
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
@@ -40,7 +41,7 @@ from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelo
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '37827fce48bd039728e8edc9dcd3d515e69a4f6401522ed170b90ede8b7737d5'
+NATIVE_ENGINE_SHA256 = '1dd3d1cde6a7df80b4e7b069ff7bc5ab17ccdb29936317f81cae5885e4e19391'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -95,7 +96,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -108,6 +109,7 @@ class NativeEngineActor(OHLCVActor):
             self._imbalance_warmup_result = None
             if imbalance_warmup_trades is not None:
                 self.seed_from_aggtrades(imbalance_warmup_trades, replay_start_ms=replay_start_ms)
+        self._general_accumulators_seeded = False
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
         self._vp_bars_1h = None
@@ -135,7 +137,11 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "vwap":
+        if self._native_slot == "general_accumulators":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._seed_all(self._replay_start_ms)
+        elif self._native_slot == "vwap":
             self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
             self._seed_from_klines()
             self.subscribe_trade_ticks(self._instrument_id)
@@ -212,6 +218,22 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "general_accumulators":
+            if self._general_accumulators_seeded:
+                return
+            reference = GeneralAccumulatorsActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            df = reference._load_klines_df(replay_start_ms)
+            if df is not None and replay_start_ms is not None:
+                df = df[df['open_time'] + 60_000 <= replay_start_ms]
+            counts = reference._load_aggtrade_counts(replay_start_ms)
+            for tf in self._tfs:
+                rows = [] if df is None else reference._resample_klines(df, tf, sum_cols=['volume'], end_ms=replay_start_ms)
+                volumes = [{'volume': float(row.get('volume', 0.0))} for row in rows]
+                for key, value in self._engine.general_accumulators_seed(tf, volumes, counts.get(tf, [])):
+                    self._registry.set(key, value)
+                self._is_warmed_up[tf] = True
+            self._general_accumulators_seeded = True
+            return
         if self._native_slot == "flow_confluence":
             self._engine.flow_confluence_seed()
             for tf in self._tfs:
@@ -343,6 +365,9 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "general_accumulators":
+            self._engine.general_accumulators_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            return
         if self._native_slot == "vwap":
             for key, value in self._engine.vwap_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
@@ -435,6 +460,18 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "general_accumulators":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.general_accumulators_on_bar(tf, bar.ts_event, bar.ts_init, float(bar.volume)):
+                if key == '__data__':
+                    name, kwargs = value
+                    cls = VolumeSnapshot if name == 'VolumeSnapshot' else TradesSnapshot
+                    self.publish_data(DataType(cls, metadata={'tf': tf}), cls(**kwargs))
+                else:
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "vwap":
             if self._bar_type_1d is None or bar.bar_type != self._bar_type_1d:
                 return
