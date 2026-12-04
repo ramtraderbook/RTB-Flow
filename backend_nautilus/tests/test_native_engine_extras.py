@@ -166,6 +166,13 @@ def test_edge_trade(ts, price, size):
         close(actor, registry, engine, ts + 300000, '5m')
 
 
+def test_positive_infinite_size_rejected():
+    engine = IndicatorEngine()
+    engine.extras_seed()
+    with pytest.raises(ValueError, match='positive infinite trade size'):
+        engine.extras_on_trade(START * 1_000_000, START * 1_000_000, 95000., float('inf'), False)
+
+
 def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

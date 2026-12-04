@@ -28,7 +28,7 @@ from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "89e21cfa216aa5bcab0557c634d67518438fe74d6ec669539a1a54e6afd38b38"
+NATIVE_ENGINE_SHA256 = "9dd282e0cf790da6842db9a4c935e406cdbb041874a76a790dcd3748e12cb929"
 
 
 class NativeEngineActor(OHLCVActor):

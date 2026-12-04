@@ -191,7 +191,7 @@ impl IndicatorEngine {
     fn extras_seed(&mut self) { self.extras.seed(); }
     fn extras_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64, ts_init_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_trade(py, ts_event_ns, ts_init_ns, price, size, is_buyer_maker) }
     fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
-    fn extras_state<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> { self.extras.indicators(py) }
+    fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.extras.indicators(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
