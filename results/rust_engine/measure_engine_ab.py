@@ -1,10 +1,12 @@
 """Partial isolated timing harness; timing execution is deliberately disabled."""
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
 import struct
+from contextlib import ExitStack
 import subprocess
 import unicodedata
 from datetime import date, datetime, time, timezone
@@ -56,6 +58,87 @@ def read_committed_blob(repo, commit, relative_path, allowed_paths) -> bytes:
             or kind != b'blob' or not re.fullmatch(rb'(?:[0-9a-f]{40}|[0-9a-f]{64})', oid)):
         raise ValueError('path is not an ordinary blob')
     return git('cat-file', 'blob', oid.decode('ascii'))
+
+
+def stage_sources(repo, commit, approved_paths, dest, expected_digests, *, trusted_root):
+    """Stage pinned Git blobs under a trusted, existing scratch root; launch nothing."""
+    root = Path(os.path.abspath(trusted_root))
+    dest_input = Path(dest)
+    if '..' in dest_input.parts or '..' in Path(trusted_root).parts:
+        raise ValueError('parent traversal is not permitted')
+    dest = Path(os.path.abspath(dest_input))
+    try:
+        relative = dest.relative_to(root)
+    except ValueError as exc:
+        raise ValueError('destination outside trusted root') from exc
+    if not relative.parts:
+        raise ValueError('destination must be below trusted root')
+    paths = list(approved_paths)
+    if (not paths or any(not isinstance(p, str) for p in paths)
+            or len(paths) != len(set(paths)) or set(paths) != set(expected_digests)):
+        raise ValueError('approved paths and digests must match exactly')
+    folded = set()
+    for path in paths:
+        parts = path.split('/')
+        if any(not p or p.endswith((' ', '.')) or re.search(r'[<>"|?*]', p)
+               or re.fullmatch(r'(?i)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?', p)
+               for p in parts):
+            raise ValueError('unsafe destination path')
+        key = path.casefold()
+        if key in folded:
+            raise ValueError('destination paths collide')
+        folded.add(key)
+    if any('/'.join(p.split('/')[:i]).casefold() in folded
+           for p in paths for i in range(1, len(p.split('/')))):
+        raise ValueError('file and directory paths collide')
+
+    blobs = {}
+    for path in paths:
+        digest = expected_digests[path]
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('invalid SHA-256 digest')
+        blob = read_committed_blob(repo, commit, path, paths)
+        if hashlib.sha256(blob).hexdigest() != digest:
+            raise ValueError('committed blob digest mismatch')
+        blobs[path] = blob
+
+    # This boundary protects staging only; it does not authorize launching a process.
+    from results.rust_engine import win_scratch
+    manifest = {}
+    with ExitStack() as stack:
+        try:
+            parent = stack.enter_context(win_scratch.open_scratch_root(str(root)))
+        except OSError as exc:
+            if 'nonordinary directory' in str(exc):
+                raise ValueError('directory chain contains a link or reparse point') from exc
+            raise
+        for part in relative.parts[:-1]:
+            parent = stack.enter_context(win_scratch.open_child_directory(parent, part))
+        stage = stack.enter_context(win_scratch.create_child_directory(parent, relative.parts[-1]))
+        directories = {(): stage}
+        streams = {}
+        for path in paths:
+            parts = path.split('/')
+            key = ()
+            parent = stage
+            for part in parts[:-1]:
+                key += (part.casefold(),)
+                if key not in directories:
+                    directories[key] = stack.enter_context(win_scratch.create_child_directory(parent, part))
+                parent = directories[key]
+            stream = stack.enter_context(win_scratch.create_child_file(parent, parts[-1]))
+            if stream.write(blobs[path]) != len(blobs[path]):
+                raise OSError('incomplete staged write')
+            stream.flush()
+            streams[path] = stream
+        for path, stream in streams.items():
+            stream.seek(0)
+            contents = stream.read()
+            digest = hashlib.sha256(contents).hexdigest()
+            if contents != blobs[path] or digest != expected_digests[path]:
+                raise ValueError('staged blob digest mismatch')
+            manifest[path] = digest
+    return manifest
 
 
 def compare_replay(off: Path, on: Path) -> None:

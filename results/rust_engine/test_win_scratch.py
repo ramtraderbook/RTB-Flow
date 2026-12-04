@@ -3,7 +3,7 @@ import os
 import pytest
 
 from results.rust_engine import win_scratch
-from results.rust_engine.win_scratch import create_child_directory, open_scratch_root
+from results.rust_engine.win_scratch import create_child_directory, create_child_file, open_scratch_root
 
 
 @pytest.fixture
@@ -35,6 +35,20 @@ def test_create_and_release(parent_handle):
         flags = ctypes.c_uint32()
         assert kernel.GetHandleInformation(child, ctypes.byref(flags))
     assert not kernel.GetHandleInformation(child, ctypes.byref(flags))
+
+
+def test_file_create_readback_and_collision(parent_handle):
+    parent, handle = parent_handle
+    with create_child_file(handle, 'new.bin') as stream:
+        stream.write(b'abc\x00')
+        stream.flush()
+        stream.seek(0)
+        assert stream.read() == b'abc\x00'
+    assert (parent / 'new.bin').read_bytes() == b'abc\x00'
+    with pytest.raises(FileExistsError):
+        with create_child_file(handle, 'new.bin'):
+            pytest.fail('collision accepted')
+    assert (parent / 'new.bin').read_bytes() == b'abc\x00'
 
 
 def test_release_on_exception(parent_handle):

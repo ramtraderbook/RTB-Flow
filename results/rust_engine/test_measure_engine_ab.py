@@ -1,5 +1,7 @@
 """Behavioral checks for the isolated timing harness."""
 import importlib.util
+import hashlib
+import os
 import json
 import math
 import subprocess
@@ -73,6 +75,122 @@ def test_read_committed_blob_rejects_non_files_and_literal_mismatch(committed_re
             harness.read_committed_blob(repo, newer, path, {path})
     with pytest.raises(ValueError):
         harness.read_committed_blob(repo, blob.decode().strip(), 'source.txt', {'source.txt'})
+
+
+@pytest.fixture
+def staging_input(committed_repo):
+    repo, _ = committed_repo
+    artifact = repo / 'native' / 'engine.bin'
+    artifact.parent.mkdir()
+    artifact.write_bytes(b'pinned artifact')
+    subprocess.run(['git', '-C', str(repo), 'add', 'native/engine.bin'], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'artifact'], check=True, capture_output=True)
+    commit = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, capture_output=True).stdout.decode().strip()
+    artifact.write_bytes(b'dirty artifact')
+    blobs = {'source.txt': b'committed\x00data', 'native/engine.bin': b'pinned artifact'}
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in blobs.items()}
+    return repo, commit, blobs, digests
+
+
+def test_stage_sources_pins_committed_inputs_and_artifact(tmp_path, staging_input):
+    repo, commit, blobs, digests = staging_input
+    dest = tmp_path / 'stage'
+    assert harness.stage_sources(repo, commit, list(blobs), dest, digests, trusted_root=tmp_path) == digests
+    for name, content in blobs.items():
+        assert (dest / name).read_bytes() == content
+    assert (repo / 'native/engine.bin').read_bytes() == b'dirty artifact'
+
+
+def test_stage_uses_handle_relative_writes_and_verification(tmp_path, staging_input, monkeypatch):
+    from results.rust_engine import win_scratch
+    repo, commit, blobs, digests = staging_input
+    dest = tmp_path / 'stage'
+    calls = []
+    original_open = win_scratch.create_child_file
+
+    def record(*args, **kwargs):
+        calls.append(args[1])
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(win_scratch, 'create_child_file', record)
+    original = Path.open
+    def reject_staged_path(path, *args, **kwargs):
+        if path == dest or dest in path.parents:
+            pytest.fail('staged file reopened by path')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', reject_staged_path)
+    assert harness.stage_sources(repo, commit, list(blobs), dest, digests, trusted_root=tmp_path) == digests
+    assert sorted(calls) == ['engine.bin', 'source.txt']
+
+
+def test_stage_rejects_bad_handle_readback(tmp_path, staging_input, monkeypatch):
+    from contextlib import contextmanager
+    from results.rust_engine import win_scratch
+    repo, commit, blobs, digests = staging_input
+    real = win_scratch.create_child_file
+
+    @contextmanager
+    def corrupt_read(*args):
+        with real(*args) as stream:
+            class Wrapper:
+                def __getattr__(self, name):
+                    return getattr(stream, name)
+                def read(self):
+                    return b'wrong bytes'
+            yield Wrapper()
+
+    monkeypatch.setattr(win_scratch, 'create_child_file', corrupt_read)
+    with pytest.raises(ValueError, match='staged blob digest mismatch'):
+        harness.stage_sources(repo, commit, list(blobs), tmp_path / 'stage', digests, trusted_root=tmp_path)
+
+
+@pytest.mark.parametrize('case', ['mismatch', 'malformed', 'missing', 'extra', 'unsafe', 'existing', 'equal', 'outside'])
+def test_stage_sources_rejects_before_writes(tmp_path, staging_input, case):
+    repo, commit, blobs, digests = staging_input
+    paths = list(blobs)
+    dest = tmp_path / 'stage'
+    if case == 'mismatch':
+        digests['native/engine.bin'] = '0' * 64
+    elif case == 'malformed':
+        digests['native/engine.bin'] = 'bad'
+    elif case == 'missing':
+        digests.pop('native/engine.bin')
+    elif case == 'extra':
+        digests['other.txt'] = '0' * 64
+    elif case == 'unsafe':
+        paths.append('../escape')
+        digests['../escape'] = '0' * 64
+    elif case == 'existing':
+        dest.mkdir()
+        (dest / 'sentinel').write_bytes(b'unchanged')
+    elif case == 'equal':
+        dest = tmp_path
+    elif case == 'outside':
+        dest = tmp_path.parent / (tmp_path.name + '-outside')
+    with pytest.raises((ValueError, FileExistsError)):
+        harness.stage_sources(repo, commit, paths, dest, digests, trusted_root=tmp_path)
+    if case == 'existing':
+        assert sorted(p.name for p in dest.iterdir()) == ['sentinel']
+        assert (dest / 'sentinel').read_bytes() == b'unchanged'
+    elif case not in ('equal',):
+        assert not dest.exists()
+
+
+def test_stage_sources_rejects_linked_ancestor(tmp_path, staging_input):
+    repo, commit, blobs, digests = staging_input
+    target = tmp_path / 'real'
+    target.mkdir()
+    link = tmp_path / 'linked'
+    if os.name == 'nt':
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError):
+        harness.stage_sources(repo, commit, list(blobs), link / 'stage', digests, trusted_root=tmp_path)
+    assert not (target / 'stage').exists()
+    with pytest.raises(ValueError):
+        harness.stage_sources(repo, commit, list(blobs), link / 'stage', digests, trusted_root=link)
+    assert not (target / 'stage').exists()
 
 
 def invoke(*args):

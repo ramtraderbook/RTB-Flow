@@ -135,6 +135,92 @@ def open_scratch_root(path):
 
 
 @contextmanager
+def _open_relative(parent_handle, name, *, disposition, options, access, share):
+    _validate_name(name)
+    if os.name != 'nt':
+        raise OSError('Windows directory handles are required')
+    if not isinstance(parent_handle, int) or parent_handle in (0, -1, ctypes.c_void_p(-1).value):
+        raise ValueError('invalid parent handle')
+    ntdll = ctypes.WinDLL('ntdll')
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    ntdll.NtCreateFile.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32,
+        ctypes.POINTER(_ObjectAttributes), ctypes.POINTER(_IoStatusBlock), ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32]
+    ntdll.NtCreateFile.restype = ctypes.c_int32
+    ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
+    ntdll.RtlNtStatusToDosError.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_int
+    buf = ctypes.create_unicode_buffer(name)
+    size = len(name.encode('utf-16-le'))
+    string = _UnicodeString(size, size, ctypes.cast(buf, ctypes.c_void_p))
+    attrs = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent_handle,
+                              ctypes.pointer(string), 0x40, None, None)
+    iosb = _IoStatusBlock()
+    handle = ctypes.c_void_p()
+    status = ntdll.NtCreateFile(ctypes.byref(handle), access, ctypes.byref(attrs),
+                                ctypes.byref(iosb), None, 0, share, disposition, options, None, 0)
+    if status < 0:
+        raise ctypes.WinError(ntdll.RtlNtStatusToDosError(status))
+    try:
+        yield handle.value
+    finally:
+        if not kernel.CloseHandle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def open_child_directory(parent_handle, name):
+    """Open an existing ordinary directory without traversing reparse points."""
+    with _open_relative(parent_handle, name, disposition=1, options=0x200021,
+                        access=0x00100081, share=3) as handle:
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetFileInformationByHandleEx.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                        ctypes.c_void_p, ctypes.c_uint32]
+        kernel.GetFileInformationByHandleEx.restype = ctypes.c_int
+        info = (ctypes.c_uint32 * 2)()
+        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not info[0] & 0x10 or info[0] & 0x400:
+            raise ValueError('directory chain contains a link or reparse point')
+        yield handle
+
+
+@contextmanager
+def create_child_file(parent_handle, name):
+    """Exclusively create a non-directory file and retain its read/write handle."""
+    # No sharing, including delete and write; no path-based reopen.
+    with _open_relative(parent_handle, name, disposition=2, options=0x200060,
+                        access=0x00100183, share=0) as handle:
+        import msvcrt
+        # Duplicate only the handle, never the path; the underlying file stays held.
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel.DuplicateHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                          ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32,
+                                          ctypes.c_int, ctypes.c_uint32]
+        kernel.DuplicateHandle.restype = ctypes.c_int
+        proc = kernel.GetCurrentProcess()
+        duplicate = ctypes.c_void_p()
+        if not kernel.DuplicateHandle(proc, handle, proc, ctypes.byref(duplicate), 0, 0, 2):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(duplicate.value, os.O_RDWR | os.O_BINARY)
+        except BaseException:
+            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel.CloseHandle(duplicate)
+            raise
+        try:
+            stream = os.fdopen(fd, 'w+b')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            yield stream
+
+
+@contextmanager
 def create_child_directory(parent_handle, name):
     """Create a new child and hold its non-delete-shared handle for the context."""
     _validate_name(name)
