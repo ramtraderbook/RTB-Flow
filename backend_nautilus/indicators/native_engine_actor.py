@@ -24,6 +24,8 @@ from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepS
 from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
+from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _bar_type_to_tf as _imbalance_tf
+from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.native.engine_native import load_native
 
 NATIVE_ENGINE_SHA256 = "49eb733a000cb08e1a5ebca81cd5275906c2a3b8aa47b6b3870e16b354d2be0d"
@@ -32,8 +34,8 @@ NATIVE_ENGINE_SHA256 = "49eb733a000cb08e1a5ebca81cd5275906c2a3b8aa47b6b3870e16b3
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
-    def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor"}
+    def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -42,6 +44,8 @@ class NativeEngineActor(OHLCVActor):
         self._engine = engine if engine is not None else load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         self._keys = self._engine.key_table()
         self._replay_start_ms = replay_start_ms
+        if slot == "imbalance" and imbalance_warmup_trades is not None:
+            self._engine.imbalance_seed(imbalance_warmup_trades, replay_start_ms, list(IMBALANCE_TIMEFRAMES))
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
         self._vp_bars_1h = None
@@ -54,7 +58,9 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "delta":
+        if self._native_slot == "imbalance":
+            ImbalanceActor.on_start(self)
+        elif self._native_slot == "delta":
             self._setup_bar_types()
             self._subscribe_all()
             self._schedule_daily_reset()
@@ -187,6 +193,12 @@ class NativeEngineActor(OHLCVActor):
         return value
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "imbalance":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.imbalance_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "delta":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -242,6 +254,17 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "imbalance":
+            tf = _imbalance_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.imbalance_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = ImbalanceSnapshot(**value)
+                    self.publish_data(DataType(ImbalanceSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "delta":
             tf = _bar_type_to_tf(bar.bar_type)
             if tf is None:

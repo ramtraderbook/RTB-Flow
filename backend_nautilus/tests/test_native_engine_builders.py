@@ -20,6 +20,23 @@ def test_delta_is_a_supported_native_slot():
     assert 'delta' in SUPPORTED_NATIVE_SLOTS
 
 
+def test_imbalance_is_a_supported_native_slot():
+    assert 'imbalance' in SUPPORTED_NATIVE_SLOTS
+
+
+def test_imbalance_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_imbalance_actor(RegistryAdapter(), tmp_path, 1, None), ImbalanceActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'imbalance')
+    native = engine_runner._make_imbalance_actor(RegistryAdapter(), tmp_path, 1, None)
+    assert native._native_slot == 'imbalance'
+    assert engine_runner._canonical_actor_name(native) == 'ImbalanceActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
 def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
     from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
     from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor

@@ -162,6 +162,24 @@ def test_edge_trade_and_bar(ts, price, size):
         close(actor, registry, engine, ts + 300000, '5m')
 
 
+def test_host_warmup_and_synthetic_close(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    rows = [dict(timestamp=START - 600000, price=95000.0, quantity=2.0, is_buyer_maker=False),
+            dict(timestamp=START - 1, price=95010.0, quantity=1.0, is_buyer_maker=True)]
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = ImbalanceActor(left, data_dir=tmp_path, imbalance_warmup_trades=rows, replay_start_ms=START)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='imbalance', imbalance_warmup_trades=iter(rows), replay_start_ms=START)
+    assert_writes_equal(list(host._engine.imbalance_state().items()),
+                        [(tf, actor._calc.get_all_indicators(tf)) for tf in TIMEFRAMES])
+    fake = tick(START, 95000.0)
+    fake.trade_id = 'NATIVE-CLOSE-1'
+    actor.on_trade_tick(fake)
+    host.on_trade_tick(fake)
+    assert_writes_equal(right.events, left.events)
+    assert_writes_equal(list(host._engine.imbalance_state().items()),
+                        [(tf, actor._calc.get_all_indicators(tf)) for tf in TIMEFRAMES])
+
+
 def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 
@@ -174,6 +192,13 @@ def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
     monkeypatch.setattr(NativeEngineActor, 'subscribe_trade_ticks', lambda self, instrument: calls.append(('trade', instrument)))
     monkeypatch.setattr(NativeEngineActor, 'subscribe_bars', lambda self, bt: calls.append(('bar', bt)))
     snapshots = []
+    snapshot_kwargs = []
+    class CaptureSnapshot(ImbalanceSnapshot):
+        def __new__(cls, **kwargs):
+            snapshot_kwargs.append(kwargs.copy())
+            return super().__new__(cls, **kwargs)
+    monkeypatch.setattr('backend_nautilus.indicators.orderflow.imbalance_actor.ImbalanceSnapshot', CaptureSnapshot)
+    monkeypatch.setattr('backend_nautilus.indicators.native_engine_actor.ImbalanceSnapshot', CaptureSnapshot)
     actor.publish_data = lambda dt, snap: snapshots.append(('python', dt, snap, list(left.events)))
     monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: snapshots.append(('native', dt, snap, list(right.events))))
     actor.on_start()
@@ -189,9 +214,10 @@ def test_host_lifecycle_and_publication(monkeypatch, tmp_path):
         actor.on_bar(b)
         host.on_bar(b)
     assert_writes_equal(right.events, left.events)
-    for p, n in zip(snapshots[::2], snapshots[1::2]):
+    assert len(snapshots) == len(snapshot_kwargs) == 10
+    for p, n, p_kwargs, n_kwargs in zip(snapshots[::2], snapshots[1::2], snapshot_kwargs[::2], snapshot_kwargs[1::2]):
         assert p[0] == 'python' and n[0] == 'native'
         assert isinstance(n[2], ImbalanceSnapshot)
         assert p[1] == n[1]
-        assert_writes_equal([('data', (n[2].instrument_id, n[2].ts_event, n[2].ts_init, n[2].indicators, n[2].tf)), ('before', n[3])],
-                            [('data', (p[2].instrument_id, p[2].ts_event, p[2].ts_init, p[2].indicators, p[2].tf)), ('before', p[3])])
+        assert_writes_equal([('data', n_kwargs), ('before', n[3])],
+                            [('data', p_kwargs), ('before', p[3])])
