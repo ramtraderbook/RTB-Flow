@@ -183,6 +183,21 @@ def test_malformed_checkpoint_by_slot_name():
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 
 
+def test_invalid_fifth_timeframe_restore_is_atomic():
+    engine = IndicatorEngine()
+    for i, tf in enumerate(ALL_TFS):
+        engine.technical_on_bar(tf, 0, 0, 100.0, 101.0 + i, 99.0, 100.0 + i, 1.0)
+    before = engine.__getstate__()
+    state = list(pickle.loads(before))
+    index = engine.checkpoint_slot_names().index('technical')
+    entries = list(state[index])
+    entries[4] = ()
+    state[index] = entries
+    with pytest.raises(ValueError, match='^invalid technical state$'):
+        engine.__setstate__(pickle.dumps(tuple(state)))
+    assert engine.__getstate__() == before
+
+
 def test_host_start_pre_restore_and_resume(monkeypatch):
     left, right = RecordingRegistry(), RecordingRegistry()
     actor = TechnicalIndicatorsActor(left)

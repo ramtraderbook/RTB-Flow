@@ -122,7 +122,7 @@ fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> P
 impl IndicatorEngine {
     #[new]
     fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default(), oi_tracker: oi_tracker::OiTracker::default(), funding: funding::Funding::default(), net_positions: net_positions::NetPositions::default(), changepoint: changepoint::ChangepointSlot::default(), oi_signals: oi_signals::OISignalsSlot::default(), liquidation: liquidation::LiquidationSlot::default(), technical: std::array::from_fn(|_| technical::TechnicalSlot::default()) } }
-    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators", "oi_tracker", "funding", "net_positions", "changepoint", "oi_signals", "liquidation"] }
+    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators", "oi_tracker", "funding", "net_positions", "changepoint", "oi_signals", "liquidation", "technical"] }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
@@ -535,6 +535,7 @@ impl IndicatorEngine {
         let changepoint = self_.changepoint.state();
         let oi_signals = self_.oi_signals.state();
         let liquidation = self_.liquidation.checkpoint(py)?;
+        let technical = PyList::new(py, self_.technical.iter().map(|slot| slot.checkpoint(py)).collect::<PyResult<Vec<_>>>()?)?;
         drop(this);
         funding.7 = match funding_cached {
             Some(value) => Some(py.import("pickle")?.call_method1("dumps", (value,))?.cast::<PyBytes>()?.as_bytes().to_vec()),
@@ -548,6 +549,7 @@ impl IndicatorEngine {
         slots.push(changepoint.into_pyobject(py)?.into_any());
         slots.push(oi_signals.into_pyobject(py)?.into_any());
         slots.push(liquidation.into_pyobject(py)?.into_any());
+        slots.push(technical.into_any());
         let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
@@ -556,7 +558,14 @@ impl IndicatorEngine {
         // must never execute reducers or produce non-builtin objects.
         let state = py.import("backend_nautilus.native.engine_native")?.getattr("_safe_load_checkpoint")?.call1((data,))?
             .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
-        if state.len() != 27 { return Err(PyValueError::new_err("invalid engine state")); }
+        if state.len() != 28 { return Err(PyValueError::new_err("invalid engine state")); }
+        let technical_item = state.get_item(27)?;
+        if !technical_item.is_exact_instance_of::<PyList>() { return Err(PyValueError::new_err("invalid technical state")); }
+        let technical_list = technical_item.cast::<PyList>().map_err(|_| PyValueError::new_err("invalid technical state"))?;
+        if technical_list.len() != 5 { return Err(PyValueError::new_err("invalid technical state")); }
+        let technical: [technical::TechnicalSlot; 5] = technical_list.iter()
+            .map(|item| technical::TechnicalSlot::from_checkpoint(&item))
+            .collect::<PyResult<Vec<_>>>()?.try_into().map_err(|_| PyValueError::new_err("invalid technical state"))?;
         let liquidation = liquidation::decode_slot(&state.get_item(26)?).map_err(|_| PyValueError::new_err("invalid liquidation state"))?;
         let oi_signals: oi_signals::OISignalsState = state.get_item(25)?.extract().map_err(|_| PyValueError::new_err("invalid oi_signals state"))?;
         let changepoint: changepoint::ChangepointState = state.get_item(24)?.extract().map_err(|_| PyValueError::new_err("invalid changepoint state"))?;
@@ -597,6 +606,7 @@ impl IndicatorEngine {
         candidate.changepoint.restore(changepoint)?;
         candidate.oi_signals.restore(oi_signals)?;
         candidate.liquidation = liquidation;
+        candidate.technical = technical;
         let previous = std::mem::replace(&mut *slf.borrow_mut(), candidate);
         drop(previous);
         Ok(())
