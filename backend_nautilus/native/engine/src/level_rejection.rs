@@ -46,7 +46,7 @@ impl LevelRejection {
         }
         Ok(writes)
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i128, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         if self.state.1.0 { if maker { self.state.1.5 -= size; } else { self.state.1.5 += size; } }
         self.state.3.1 = price;
         let now = ts as f64 / 1e9;
@@ -55,7 +55,7 @@ impl LevelRejection {
         }
         Ok(Vec::new())
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts: i64, values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts: i128, values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         if tf != "1h" && tf != "4h" { return Ok(Vec::new()); }
         let builtins = py.import("builtins")?;
         let read = |key: String| -> PyResult<Option<f64>> {

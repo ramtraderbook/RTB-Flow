@@ -82,6 +82,32 @@ def close(actor, registry, engine, ts, tf, ns=None):
                         [(tf, actor._calc.get_all_indicators(tf))])
 
 
+@pytest.mark.parametrize('ts', [2**63 - 1, 2**63, 2**64 - 1])
+@pytest.mark.parametrize('entry', [
+    'absorption_trade', 'absorption_bar', 'trapped_trade', 'trapped_bar', 'level_trade', 'level_bar',
+    'confluence_trade', 'confluence_bar', 'ema_trade', 'ema_bar', 'ema_data',
+])
+def test_tanda4_entry_points_accept_uint64_timestamps(ts, entry):
+    engine = IndicatorEngine()
+    calls = {
+        'absorption_trade': lambda: engine.absorption_on_trade(ts, 100., 1., False),
+        'absorption_bar': lambda: engine.absorption_on_bar('5m', ts, ts),
+        'trapped_trade': lambda: engine.trapped_on_trade(ts, 100., 1., False),
+        'trapped_bar': lambda: engine.trapped_on_bar('5m', ts, ts),
+        'level_trade': lambda: engine.level_rejection_on_trade(ts, 100., 1., False),
+        'level_bar': lambda: engine.level_rejection_on_bar('1h', ts, {}),
+        'confluence_trade': lambda: engine.flow_confluence_on_trade(ts, 100., 1., False),
+        'confluence_bar': lambda: engine.flow_confluence_on_bar('5m', ts, ts, {}),
+        'ema_trade': lambda: engine.flow_ema_on_trade(ts, 100., 1., False),
+        'ema_bar': lambda: engine.flow_ema_on_bar('5m', ts, ts),
+        'ema_data': lambda: engine.flow_ema_on_data('5m', {}, ts, ts),
+    }
+    writes = calls[entry]()
+    if entry in ('absorption_bar', 'trapped_bar'):
+        assert writes[-1][1]['ts_event'] == ts
+        assert writes[-1][1]['ts_init'] == ts
+
+
 def test_ordered_trade_writes_without_throttle():
     actor, registry, engine = pair()
     for i, offset in enumerate((0, 1, 249, 250, 999, 1000, 1001)):
@@ -118,6 +144,39 @@ def test_checkpoint_mid_window_and_resume():
         close(actor, registry, engine, START + seconds * 1000, tf)
     trade(actor, registry, engine, START + 90000000, 96000, 2, True)
     close(actor, registry, engine, START + 90001000, '5m')
+
+
+def test_rejected_checkpoint_leaves_every_slot_unchanged():
+    engine = IndicatorEngine()
+    engine.flow_ema_on_data('5m', {'delta_5m': 10.0}, 0, 0)
+    engine.trapped_on_trade(0, 100., 1., False)
+    before = engine.__getstate__()
+    replacement = IndicatorEngine()
+    replacement.flow_ema_on_data('5m', {'delta_5m': 200.0}, 0, 0)
+    state = list(pickle.loads(replacement.__getstate__()))
+    index = replacement.checkpoint_slot_names().index('trapped')
+    trapped = list(state[index])
+    trapped[0] = []
+    state[index] = tuple(trapped)
+    with pytest.raises(ValueError, match='invalid trapped state'):
+        engine.__setstate__(pickle.dumps(tuple(state)))
+    assert engine.__getstate__() == before
+    assert engine.flow_ema_state()['5m'] == 10.0
+
+
+@pytest.mark.parametrize('which', [0, 1])
+def test_rejects_duplicate_trapped_price_keys(which):
+    engine = IndicatorEngine()
+    state = list(pickle.loads(engine.__getstate__()))
+    index = engine.checkpoint_slot_names().index('trapped')
+    trapped = list(state[index])
+    entry = (100., 1., 0.) if which == 0 else (100., 1., 0., 0)
+    trapped[which][0] = [entry, entry]
+    state[index] = tuple(trapped)
+    before = engine.__getstate__()
+    with pytest.raises(ValueError, match='invalid trapped state'):
+        engine.__setstate__(pickle.dumps(tuple(state)))
+    assert engine.__getstate__() == before
 
 
 def test_rejects_malformed_checkpoint():

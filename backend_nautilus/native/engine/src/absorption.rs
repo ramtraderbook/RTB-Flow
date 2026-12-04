@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 // Current buffers, per-timeframe history, last live publication and seeded flags.
-pub(crate) type AbsorptionState = (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i64, Vec<bool>);
+pub(crate) type AbsorptionState = (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i128, Vec<bool>);
 
 pub(crate) struct Absorption { state: AbsorptionState }
 impl Default for Absorption {
@@ -49,7 +49,7 @@ impl Absorption {
         self.state.3[i] = true;
         Ok(())
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i128, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         for current in &mut self.state.0 {
             if !current.4 { current.2 = price; current.4 = true; }
             current.3 = price;
@@ -102,7 +102,7 @@ impl Absorption {
         d.set_item(format!("absorption_active_{tf}"), buy_streak >= 2 || sell_streak >= 2)?;
         Ok(d)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name, _)| *name == tf) else { return Ok(Vec::new()); };
         let current = self.state.0[i];
         let (buy, sell) = (current.0, current.1);

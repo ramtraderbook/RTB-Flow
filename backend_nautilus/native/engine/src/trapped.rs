@@ -145,7 +145,7 @@ impl Trapped {
         d.set_item(format!("trapped_max_loss_pct_{name}"), super::pynum::py_round(loss, 2)?)?;
         Ok(d)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name, _)| *name == tf) else { return Ok(Vec::new()); };
         self.close_period(py, i)?;
         let (longs, shorts) = self.zones(i)?;
@@ -163,6 +163,13 @@ impl Trapped {
     pub(crate) fn restore(&mut self, state: TrappedState) -> PyResult<()> {
         if state.0.len() != 5 || state.1.len() != 5 || state.2.len() != 5 || state.3.len() != 5 || state.4.len() != 3 || state.5.len() != 3 || state.3.iter().zip([96, 64, 24, 42, 30]).any(|(h, n)| h.len() > n) || state.4.iter().zip([96, 64, 24]).any(|(h, n)| h.len() > n) {
             return Err(PyValueError::new_err("invalid trapped state"));
+        }
+        // Both collections model Python price-keyed dictionaries.
+        for prices in state.0.iter().map(|entries| entries.iter().map(|e| e.0).collect::<Vec<_>>())
+            .chain(state.1.iter().map(|entries| entries.iter().map(|e| e.0).collect::<Vec<_>>())) {
+            if prices.iter().enumerate().any(|(i, price)| prices[..i].contains(price)) {
+                return Err(PyValueError::new_err("invalid trapped state"));
+            }
         }
         self.state = state;
         Ok(())
