@@ -26,6 +26,7 @@ impl Pair {
         Ok((false, effects))
     }
     fn finish(&mut self, py: Python<'_>, ts: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts) }
+    fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, event, init) }
     fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> { self.extras.indicators(py) }
     fn velocity_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> { self.velocity.snapshot(py) }
     fn raw_states(&self) -> (extras::ExtrasState, velocity::VelocityState) { (self.extras.state(), self.velocity.state()) }
