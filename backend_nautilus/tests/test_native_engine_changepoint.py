@@ -17,7 +17,7 @@ from nautilus_trader.model.data import Bar
 from nautilus_trader.model.objects import Price, Quantity
 
 from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
-from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.indicators.native_engine_actor import NativeEngineActor, _changepoint_delta
 from backend_nautilus.native.engine_native import IndicatorEngine
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
@@ -85,7 +85,7 @@ def close(pair, tf, ns, delta=None, empty=False):
         value = Bar(value.bar_type, p, p, p, p, Quantity.from_str('0'), ns, ns)
     registry.set('delta_' + tf, delta)
     compare(registry, lambda: actor.on_bar(value),
-            lambda: engine.changepoint_on_bar(tf, ns, delta))
+            lambda: engine.changepoint_on_bar(tf, ns, _changepoint_delta(delta)))
 
 
 def test_ordered_bars_throttle_updates_and_trades(pair):

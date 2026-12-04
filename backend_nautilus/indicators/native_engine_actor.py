@@ -1,5 +1,6 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from dataclasses import replace
+import math
 import pickle
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Sequence
@@ -47,6 +48,17 @@ from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluenc
 from backend_nautilus.native.engine_native import load_native
 
 NATIVE_ENGINE_SHA256 = 'cc86d151eba78e5e871f92a57a2158b05e4ba6315e22d296e48c85b5fde3e4bd'
+
+
+def _changepoint_delta(value):
+    """Normalize the reference actor's delta before borrowing the engine."""
+    if type(value) not in (int, float, str, bool, type(None)):
+        raise TypeError("changepoint delta requires a plain builtin value")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = 0.0
+    return number if math.isfinite(number) else 0.0
 
 
 def _check_net_event(event):
