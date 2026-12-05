@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -60,6 +61,21 @@ def test_manual_recipe_is_pinned_and_fail_closed():
                       'pip install nautilus', 'uv sync'):
         assert forbidden not in text, forbidden
 
+
+
+def test_prefetch_and_offline_metadata_use_same_windows_target():
+    text = WORKFLOW.read_text(encoding='utf-8')
+    stage = text[text.index('- name: Prefetch locked Rust dependencies'):text.index('- name: Build source wheel')]
+    commands = [shlex.split(line.strip()) for line in stage.splitlines()
+                if line.strip().startswith('cargo ')]
+    fetch, metadata = commands
+    assert fetch[:2] == ['cargo', 'fetch']
+    assert metadata[:2] == ['cargo', 'metadata']
+    assert '--locked' in fetch
+    assert '--locked' in metadata and '--offline' in metadata
+    fetch_target = fetch[fetch.index('--target') + 1]
+    metadata_target = metadata[metadata.index('--filter-platform') + 1]
+    assert fetch_target == metadata_target == 'x86_64-pc-windows-msvc'
 
 
 def test_windows_capnp_is_staged_and_selected_before_build():
