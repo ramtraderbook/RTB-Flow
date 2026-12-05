@@ -1,0 +1,61 @@
+--- a/nautilus_trader/common/actor.pxd
++++ b/nautilus_trader/common/actor.pxd
+@@ -55,6 +55,11 @@
+ from nautilus_trader.portfolio.base cimport PortfolioFacade
+
+
++ctypedef public int (*TradeSlotCallback)(void *ctx, object tick) except -1
++cdef api int experimental_trade_c_abi(object actor, object tick, TradeSlotCallback callback,
++                                      void *ctx, bint live_capability) except -1
++
++
+ cdef class Actor(Component):
+     cdef object _executor
+     cdef bint _log_events
+--- a/nautilus_trader/common/actor.pyx
++++ b/nautilus_trader/common/actor.pyx
+@@ -5011,3 +5011,44 @@
+             self._log.info(f"{REQ}{SENT} {request}")
+
+         self._msgbus.request(endpoint="DataEngine.request", request=request)
++
++
++cdef api int experimental_trade_c_abi(object actor, object tick, TradeSlotCallback callback,
++                                      void *ctx, bint live_capability) except -1:
++    """Experimental C-only recipient boundary; not a Python API.
++
++    Caller must hold the GIL throughout on the owning thread. The future outer
++    PyO3 frame owns actor, tick and the engine and supplies the same identities
++    for this single recipient. ctx is borrowed from that frame, never stored,
++    escaped, transferred or reconstructed from user data. The capability is
++    true only for the proven live recipient; historical or unproven paths use
++    the original handler. A non-null pointer is not proof of validity.
++
++    No mutable engine borrow may be active at entry or across indicator calls,
++    logging or any reentrant Python execution. Nested dispatch uses its own
++    owning frame and only proceeds when no mutable borrow is active. The C
++    callback returns 0 on success or -1 with the original Python exception
++    restored; Rust catches every panic and translates it before returning, so
++    no unwind crosses the ABI. Other status values violate this contract.
++    No capsule creation or pointer deserialization is provided here.
++    """
++    cdef Actor recipient
++    cdef list indicators
++    if not isinstance(actor, Actor):
++        raise TypeError("actor must be an Actor")
++    if not isinstance(tick, TradeTick):
++        raise TypeError("tick must be a TradeTick")
++    if callback == NULL or ctx == NULL or not live_capability:
++        raise ValueError("unavailable live trade capability")
++    recipient = actor
++    indicators = recipient._indicators_for_trades.get(tick.instrument_id)
++    if indicators:
++        recipient._handle_indicators_for_trade(indicators, tick)
++    if recipient._fsm.state == ComponentState.RUNNING:
++        try:
++            if callback(ctx, tick) != 0:
++                raise RuntimeError("trade callback returned invalid ABI status")
++        except Exception as e:
++            recipient.log.exception(f"Error on handling {repr(tick)}", e)
++            raise
++    return 0
