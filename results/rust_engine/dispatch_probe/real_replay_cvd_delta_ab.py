@@ -1,4 +1,5 @@
 """Isolated real-day CVD/Delta dispatch experiment; never an operational switch."""
+import argparse
 import hashlib
 import importlib.util
 from importlib.machinery import ExtensionFileLoader
@@ -23,7 +24,7 @@ TOPIC = 'data.trades.BINANCE.BTCUSDT-PERP'
 ORDER = api.CALLBACK_ORDER
 
 
-def lane(stage, fused):
+def lane(stage, fused, plain=False):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor, _calendar_day_ms
     from nautilus_trader.model.enums import AggressorSide
     from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
@@ -157,6 +158,35 @@ def lane(stage, fused):
             callback(frame, event, arg)
         real_setprofile(combined)
 
+    if plain:
+        # The strategy starts after the hosts; validate the entire initial topology
+        # before the first replay trade, without a per-tick observer.
+        original_strategy_start = YAMLSignalStrategy.on_start
+        def strategy_start(self):
+            nonlocal topology
+            original_strategy_start(self)
+            topology = subscriptions(self.msgbus)
+
+        sys.path.insert(0, str(ROOT / 'results/rust_engine'))
+        import plain_replay_ab
+        def plain_replay(engine, instrument, strategy, start, observe=False):
+            if observe:
+                raise ValueError('plain lane cannot observe callbacks')
+            return plain_replay_ab.replay_day(engine, instrument, strategy, start)
+        with patch('backend_nautilus.indicators.native_engine_actor.load_native',
+                   lambda *_: SimpleNamespace(IndicatorEngine=module.IndicatorEngine)), \
+             patch.object(NativeEngineActor, 'on_start', start), \
+             patch.object(YAMLSignalStrategy, 'on_start', strategy_start), \
+             patch.object(api, 'replay_day', plain_replay):
+            result = api.register_lane(stage, 'on', replay=True)
+        if topology is None or (fused and calls != result['ticks']) or (not fused and calls != 0):
+            raise ValueError(f'initial topology or pair invocation count mismatch: {calls}, {result["ticks"]}')
+        result['dispatch_evidence'] = {'initial_topology': topology, 'pair_invocations': calls,
+                                       'order': expected,
+                                       'timed_checks': 'host subscription validation and initial full topology validation during on_start; pair invocation count increment per fused tick; bar checks',
+                                       'not_checked': 'subsequent topology changes, callback order and per-tick subscription identity'}
+        return result
+
     try:
         with patch('backend_nautilus.indicators.native_engine_actor.load_native',
                    lambda *_: SimpleNamespace(IndicatorEngine=module.IndicatorEngine)), \
@@ -176,12 +206,60 @@ def lane(stage, fused):
     return result
 
 
+def plain_run(name):
+    output = ROOT / 'results/rust_engine/engine_ab_runs' / ('plain-cvd-delta-' + uuid.uuid4().hex)
+    output.mkdir(parents=True, exist_ok=False)
+    print('output:', output, flush=True)
+    report = {'status': 'error', 'lane': name, 'scratch_sha256': SHA,
+              'yaml_revision': api.REVISION, 'reference_revision': '10ea2dab',
+              'boundary': 'replay_one_day through engine.end; no profiler or trace; startup subscription checks and fused per-tick call counter are timed',
+              'scope': 'single registered API lane; no timing comparison or sampled equity curve'}
+    try:
+        report['pilot_before'] = api.pilot_fingerprint()
+        blob = subprocess.check_output(['git', 'show', api.REVISION + ':' + api.YAML], cwd=ROOT)
+        ref_path = 'results/rust_engine/engine_ab_runs/cvd-delta-9cb5d1276ddd4a75a734dfd411fd785c/' + name + '.json'
+        reference = json.loads(subprocess.check_output(['git', 'show', '10ea2dab:' + ref_path], cwd=ROOT))
+        with tempfile.TemporaryDirectory(prefix='plain-cvd-delta-stage-') as tmp:
+            stage = Path(tmp)
+            (stage / (api.STRATEGY + '.yaml')).write_bytes(blob)
+            result = lane(stage, name == 'fused', plain=True)
+        (output / (name + '.json')).write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), encoding='utf-8')
+        fields = ('strategy', 'plan', 'logical', 'yaml_sha256', 'ticks', 'bar_counts', 'signals', 'fills', 'trades')
+        for field in fields:
+            if result[field] != reference[field]:
+                raise ValueError('reference mismatch: ' + field)
+        if not result['fills'] or not result['trades']:
+            raise ValueError('vacuous financial output')
+        report.update(status='match', reference_path=ref_path, compared_fields=list(fields),
+                      counts={key: len(result[key]) for key in ('signals', 'fills', 'trades')},
+                      dispatch_evidence=result['dispatch_evidence'])
+    except Exception as exc:
+        report['error'] = f'{type(exc).__name__}: {exc}'
+        report['traceback'] = traceback.format_exc()
+    try:
+        report['pilot_after'] = api.pilot_fingerprint()
+        if report.get('pilot_before') != report['pilot_after']:
+            raise ValueError('pilot fingerprint changed')
+    except Exception as exc:
+        report['status'] = 'error'
+        report['postcheck_error'] = f'{type(exc).__name__}: {exc}'
+    (output / 'report.json').write_text(json.dumps(report, indent=2, sort_keys=True), encoding='utf-8')
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    if report['status'] != 'match':
+        raise RuntimeError('plain lane incomplete')
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == '--child' and sys.argv[3] in ('separate', 'fused'):
         print(json.dumps(lane(Path(sys.argv[2]), sys.argv[3] == 'fused'), sort_keys=True, allow_nan=False))
         return
-    if len(sys.argv) != 1:
-        raise ValueError('no arguments expected')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--plain-lane', choices=('separate', 'fused'),
+                        help='run one unprofiled lane; default runs the legacy comparison')
+    args = parser.parse_args()
+    if args.plain_lane:
+        plain_run(args.plain_lane)
+        return
     output = ROOT / 'results/rust_engine/engine_ab_runs' / ('cvd-delta-' + uuid.uuid4().hex)
     output.mkdir(parents=True, exist_ok=False)
     report = {'status': 'error', 'scratch_sha256': SHA, 'yaml_revision': api.REVISION}
