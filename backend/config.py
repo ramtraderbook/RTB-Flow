@@ -34,6 +34,8 @@ class Settings(BaseSettings):
 
     binance_api_key: str
     binance_api_secret: str
+    binance_futures_testnet_api_key: str = ""
+    binance_futures_testnet_api_secret: str = ""
     symbol: str = "BTCUSDT"
     use_testnet: bool = False
     backend_host: str = "0.0.0.0"
