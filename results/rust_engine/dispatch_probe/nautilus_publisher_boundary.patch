@@ -1,0 +1,81 @@
+--- a/nautilus_trader/common/component.pyx
++++ b/nautilus_trader/common/component.pyx
+@@ -39,12 +39,13 @@
+ from cpython.object cimport PyObject
+ from cpython.pycapsule cimport PyCapsule_GetPointer
+ from libc.stdint cimport int64_t
+ from libc.stdint cimport uint32_t
+ from libc.stdint cimport uint64_t
+
++from nautilus_trader.model.data cimport TradeTick
+ from nautilus_trader.common.messages cimport ComponentStateChanged
+ from nautilus_trader.common.messages cimport ShutdownSystem
+ from nautilus_trader.core.correctness cimport Condition
+ from nautilus_trader.core.datetime cimport dt_to_unix_nanos
+ from nautilus_trader.core.datetime cimport maybe_dt_to_unix_nanos
+ from nautilus_trader.core.fsm cimport FiniteStateMachine
+@@ -2280,13 +2281,21 @@
+         Clock clock,
+         UUID4 instance_id = None,
+         str name = None,
+         Serializer serializer = None,
+         database: nautilus_pyo3.RedisMessageBusBacking | None = None,
+         config: Any | None = None,
++        experimental_trade_dispatcher = None,
+     ) -> None:
++        # Research only: the dispatcher owns the full captured walk, including
++        # original callbacks for unsupported topology. Only None means complete.
++        # Framework, order and failure-prefix semantics remain unproven.
++        if experimental_trade_dispatcher is not None:
++            Condition.callable(experimental_trade_dispatcher, "experimental_trade_dispatcher")
++        self._experimental_trade_dispatcher = experimental_trade_dispatcher
++
+         # Temporary fix for import error
+         from nautilus_trader.common.config import MessageBusConfig
+
+         if instance_id is None:
+             instance_id = UUID4()
+
+@@ -2826,15 +2835,23 @@
+             self._resolved = True
+
+         # Send message to all matched subscribers
+         cdef:
+             int i
+             Subscription sub
+-        for i in range(len(subs)):
+-            sub = subs[i]
+-            sub.handler(msg)
++            object dispatch_result
++        if self._experimental_trade_dispatcher is not None and type(msg) is TradeTick:
++            # This frame owns this snapshot; nested calls resolve independently.
++            # Exceptions propagate, never retry after partial execution.
++            dispatch_result = self._experimental_trade_dispatcher(tuple(subs), msg)
++            if dispatch_result is not None:
++                raise TypeError("experimental dispatcher must return None")
++        else:
++            for i in range(len(subs)):
++                sub = subs[i]
++                sub.handler(msg)
+
+         # Publish externally (if configured)
+         cdef bytes payload_bytes = None
+         if isinstance(msg, self._publishable_types):
+             if external_pub and self._database is not None and not self._database.is_closed():
+                 if isinstance(msg, bytes):
+--- a/nautilus_trader/common/component.pxd
++++ b/nautilus_trader/common/component.pxd
+@@ -279,12 +279,13 @@
+     cdef dict[str, Subscription[:]] _patterns
+     cdef dict[str, object] _endpoints
+     cdef dict[UUID4, object] _correlation_index
+     cdef tuple[type] _publishable_types
+     cdef set[type] _streaming_types
+     cdef bint _resolved
++    cdef object _experimental_trade_dispatcher
+
+     cdef readonly TraderId trader_id
+     """The trader ID associated with the bus.\n\n:returns: `TraderId`"""
+     cdef readonly Serializer serializer
+     """The serializer for the bus.\n\n:returns: `Serializer`"""
+     cdef readonly bint has_backing
