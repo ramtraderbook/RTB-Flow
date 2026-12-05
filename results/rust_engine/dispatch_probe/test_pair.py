@@ -279,6 +279,69 @@ class PairTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('SHARED_DISPATCH_TEST') == '1', 'explicit shared dispatch mode only')
 class SharedDispatchTests(unittest.TestCase):
+    def test_cvd_delta_order_sentinel_failure_and_recovery(self):
+        from nautilus_trader.model.enums import AggressorSide
+        from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
+
+        def run(combined, scenario):
+            engine = IndicatorEngine()
+            trace, writes = [], []
+            class Tick:
+                def __init__(self): self.calls = 0
+                @property
+                def trade_id(self):
+                    self.calls += 1
+                    trace.append(('id', self.calls))
+                    if scenario == 'first_failure' and self.calls == 1: raise ValueError('first')
+                    if scenario == 'second_failure' and self.calls == 2: raise ValueError('second')
+                    return 'NATIVE-CLOSE-x' if scenario == 'sentinel' or (scenario == 'second_skip' and self.calls == 2) else 'real'
+                @property
+                def ts_event(self): trace.append('time'); return 1_000_000_000
+                @property
+                def price(self): trace.append('price'); return 68000.0
+                @property
+                def size(self): trace.append('size'); return 2.0
+                @property
+                def aggressor_side(self): trace.append('side'); return AggressorSide.BUYER
+            def extract(tick, slot):
+                trace.append(slot)
+                if str(tick.trade_id).startswith('NATIVE-CLOSE-'): return None
+                return (_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size),
+                        tick.aggressor_side == AggressorSide.SELLER)
+            def deliver(slot, effects):
+                writes.extend((slot, key, value) for key, value in effects)
+            def dispatch(tick):
+                if combined:
+                    engine.experimental_cvd_delta_dispatch(tick, extract, deliver)
+                else:
+                    args = extract(tick, 'cvd')
+                    if args is not None: engine.cvd_on_trade(*args)
+                    args = extract(tick, 'delta')
+                    if args is not None:
+                        effects = engine.delta_on_trade(*args)
+                        if effects: deliver('delta', effects)
+            try: dispatch(Tick())
+            except ValueError as error: trace.append(('error', str(error)))
+            before = pickle.loads(engine.__getstate__())
+            cvd_bar = engine.cvd_on_bar('5m', 300_000_000_000, 300_000_000_000)
+            delta_bar = engine.delta_on_bar('5m', 300_000_000_000, 300_000_000_000)
+            snapshot = (engine.cvd_state(), engine.delta_state())
+            scenario = 'normal'
+            dispatch(Tick())
+            return trace, writes, before, cvd_bar, delta_bar, snapshot, pickle.loads(engine.__getstate__())
+
+        empty = run(False, 'sentinel')
+        for scenario in ('normal', 'sentinel', 'second_skip', 'first_failure', 'second_failure'):
+            with self.subTest(scenario=scenario):
+                direct, combined = run(False, scenario), run(True, scenario)
+                self.assertEqual(direct, combined)
+                if scenario == 'first_failure': self.assertEqual(direct[2], empty[2])
+                if scenario in ('normal', 'second_failure', 'second_skip'):
+                    self.assertNotEqual(direct[2], empty[2])
+                    self.assertNotEqual(direct[3], empty[3])
+                if scenario == 'second_failure': self.assertIn(('error', 'second'), direct[0])
+                if scenario == 'second_skip': self.assertEqual(direct[0].count('size'), 3)
+
     def run_case(self, combined, fail_tick=False, reenter=False):
         engine = IndicatorEngine()
         writes, observations = [], []

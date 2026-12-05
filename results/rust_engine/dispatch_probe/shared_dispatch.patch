@@ -1,10 +1,27 @@
 diff --git a/backend_nautilus/native/engine/src/lib.rs b/backend_nautilus/native/engine/src/lib.rs
 --- a/backend_nautilus/native/engine/src/lib.rs
 +++ b/backend_nautilus/native/engine/src/lib.rs
-@@ -409,6 +409,34 @@ impl IndicatorEngine {
+@@ -409,6 +409,51 @@ impl IndicatorEngine {
          let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
          Ok((false, effects))
      }
++    // Two Python extraction callbacks per tick preserve the host's independent
++    // sentinel checks and ordered conversions, at the cost of two crossings.
++    // No Python callback runs while the shared engine is borrowed.
++    fn experimental_cvd_delta_dispatch(slf: &Bound<'_, Self>, py: Python<'_>, tick: &Bound<'_, PyAny>, extract: &Bound<'_, PyAny>, deliver: &Bound<'_, PyAny>) -> PyResult<()> {
++        let args: Option<(i128, f64, f64, bool)> = extract.call1((tick, "cvd"))?.extract()?;
++        if let Some((ts, price, size, maker)) = args {
++            let ts = calendar_ms_i64(py, ts)?;
++            slf.borrow_mut().cvd.on_trade(ts, price, size, maker);
++        }
++        let args: Option<(i128, f64, f64, bool)> = extract.call1((tick, "delta"))?.extract()?;
++        if let Some((ts, _price, size, maker)) = args {
++            let ts = calendar_ms_i64(py, ts)?;
++            let effects = { slf.borrow_mut().delta.on_trade(py, ts, size, maker)? };
++            if !effects.is_empty() { deliver.call1(("delta", effects))?; }
++        }
++        Ok(())
++    }
 +    // Experimental only: callers deliver each non-empty slot before advancing.
 +    // No engine borrow spans Python delivery, so reentry sees the same prefix.
 +    fn experimental_extras_velocity_dispatch(slf: &Bound<'_, Self>, py: Python<'_>, event: i128, init: i128, price: f64, size: f64, maker: bool, tick: &Bound<'_, PyAny>, deliver: &Bound<'_, PyAny>) -> PyResult<()> {
