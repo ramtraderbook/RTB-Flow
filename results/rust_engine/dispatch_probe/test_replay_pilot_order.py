@@ -1,0 +1,119 @@
+"""Registered synthetic pilot dispatch; no fanout or operational input."""
+from collections import Counter
+from decimal import Decimal
+from fnmatch import fnmatchcase
+from pathlib import Path
+import sys
+
+import pytest
+from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common.config import LoggingConfig
+from nautilus_trader.model.currencies import USDT
+from nautilus_trader.model.data import TradeTick
+from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
+from nautilus_trader.model.objects import Money
+from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS, plan_for_strategies
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy, _canonical_actor_name
+from backend_nautilus.data.catalog_helpers import make_instrument
+from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.signals.strategy_loader import load_strategies
+from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+
+ROOT = Path(__file__).resolve().parents[3]
+STRATEGY = '05142026_test_generator_manual_vah_position_only'
+STAGE = ROOT / 'backend/signals/strategies'
+TOPIC = 'data.trades.BINANCE.BTCUSDT-PERP'
+START = 1785542400000000000
+
+
+def run_lane(monkeypatch, native):
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)) if native else '')
+    loaded = load_strategies(str(STAGE), strategy_name=STRATEGY, strict=True)
+    assert list(loaded) == [STRATEGY]
+    plan = plan_for_strategies(loaded.values(), mode='precise')
+    assert not plan.unsupported and len(plan.actors) == 8
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    config = BacktestConfig(strategy_file=str(STAGE / (STRATEGY + '.yaml')), strategy_name=STRATEGY,
+                            date_from='2026-08-01', date_to='2026-08-01', mode='precise',
+                            initial_capital=500, leverage=5, execution_mode='nautilus_trade_fill')
+    # Deliberately nonexistent synthetic data root: no historical seed inputs.
+    data_root = ROOT / 'results/rust_engine/dispatch_probe/nonexistent_synthetic_input'
+    assert not data_root.exists()
+    actors, strategy = build_raw_actors_and_strategy(RegistryAdapter(), data_root, instrument.id, START // 1000000,
+                                                     str(STAGE), config, actor_plan=plan)
+    names = [_canonical_actor_name(a) for a in actors]
+    assert names == plan.actors
+    labels = {id(a): name for a, name in zip(actors, names)}
+    labels[id(strategy)] = 'strategy'
+    slots = {name: a._native_slot for a, name in zip(actors, names) if isinstance(a, NativeEngineActor)}
+    assert len(slots) == (8 if native else 0)
+    engine = BacktestEngine(config=BacktestEngineConfig(trader_id=TraderId('PILOT-PROBE-001'), logging=LoggingConfig(bypass_logging=True)))
+    add_fidelity_venue(engine, venue=Venue('BINANCE'), oms_type=OmsType.NETTING,
+                       account_type=AccountType.MARGIN, base_currency=USDT,
+                       starting_balances=[Money(500, USDT)], default_leverage=Decimal('5'))
+    engine.add_instrument(instrument)
+    for actor in actors:
+        engine.add_actor(actor)
+    engine.add_strategy(strategy)
+    def tick(name, offset):
+        return TradeTick(instrument.id, instrument.make_price(68000), instrument.make_qty(0.1),
+                         AggressorSide.BUYER, TradeId(name), START + offset, START + offset)
+    trace = []
+    old = sys.getprofile()
+    def profile(frame, event, arg):
+        if event != 'call' or frame.f_code.co_name != 'on_trade_tick':
+            return
+        owner = frame.f_locals.get('self')
+        label = labels.get(id(owner))
+        value = frame.f_locals.get('tick')
+        if label and value is not None and str(value.trade_id) in ('one', 'two'):
+            trace.append((str(value.trade_id), label))
+    try:
+        engine.add_data([tick('warmup', 0)])
+        engine.run(streaming=True)
+        assert list(strategy._strategies) == [STRATEGY]
+        bus = actors[0].msgbus
+        subs = [s for s in bus.subscriptions() if fnmatchcase(TOPIC, s.topic)]
+        described = [(s.topic, s.priority, labels.get(id(getattr(s.handler, '__self__', None)),
+                      type(getattr(s.handler, '__self__', None)).__name__), getattr(s.handler, '__name__', repr(s.handler))) for s in subs]
+        print('LANE', 'native' if native else 'python', 'PLAN', names, 'SLOTS', slots, 'SUBSCRIPTIONS', described)
+        sys.setprofile(profile)
+        bus.publish(TOPIC, tick('one', 1000000000))
+        bus.publish(TOPIC, tick('two', 2000000000))
+    finally:
+        sys.setprofile(old)
+        engine.end()
+        engine.dispose()
+    orders = [[label for tick_id, label in trace if tick_id == t] for t in ('one', 'two')]
+    print('ORDERS', orders, 'COUNTS', [dict(Counter(order)) for order in orders])
+    return names, slots, described, orders
+
+
+def assert_trace(orders, expected):
+    assert orders == [expected, expected]
+    assert Counter(expected) == Counter(set(expected))
+
+
+def test_replay_pilot_order(monkeypatch):
+    off = run_lane(monkeypatch, False)
+    on = run_lane(monkeypatch, True)
+    assert off[0] == on[0]
+    assert off[3] == on[3]
+    expected = ['VWAPActor', 'OHLCVActor', 'BarStatsActor', 'GeneralAccumulatorsActor',
+                'VolumeProfileActor', 'CVDActor', 'DeltaActor', 'OISignalsActor', 'strategy']
+    assert off[0] == expected[:-1]
+    expected_subs = [(TOPIC, 0, label, 'handle_trade_tick') for label in expected]
+    assert off[2] == on[2] == expected_subs
+    assert on[1] == dict(zip(expected[:-1], ['vwap', 'ohlcv', 'bar_stats', 'general_accumulators',
+                                            'volume_profile', 'cvd', 'delta', 'oi_signals']))
+    assert_trace(off[3], expected)
+    assert_trace(on[3], expected)
+    swapped = expected.copy()
+    swapped[0], swapped[1] = swapped[1], swapped[0]
+    with pytest.raises(AssertionError):
+        assert_trace([swapped, expected], expected)
+    with pytest.raises(AssertionError):
+        assert_trace([expected[:-1], expected], expected)
