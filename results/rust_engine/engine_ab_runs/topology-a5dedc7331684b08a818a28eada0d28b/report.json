@@ -1,0 +1,215 @@
+{
+  "day": "2026-08-01",
+  "observation": {
+    "capital": 500,
+    "day": "2026-08-01",
+    "execution_mode": "nautilus_trade_fill",
+    "expected_host_count": 8,
+    "host_count": 8,
+    "lane": "on",
+    "leverage": 5,
+    "logical": [
+      "VWAPActor",
+      "OHLCVActor",
+      "BarStatsActor",
+      "GeneralAccumulatorsActor",
+      "VolumeProfileActor",
+      "CVDActor",
+      "DeltaActor",
+      "OISignalsActor"
+    ],
+    "plan": [
+      "VWAPActor",
+      "OHLCVActor",
+      "BarStatsActor",
+      "GeneralAccumulatorsActor",
+      "VolumeProfileActor",
+      "CVDActor",
+      "DeltaActor",
+      "OISignalsActor"
+    ],
+    "slots": [
+      "vwap",
+      "ohlcv",
+      "bar_stats",
+      "general_accumulators",
+      "volume_profile",
+      "cvd",
+      "delta",
+      "oi_signals"
+    ],
+    "strategy": [
+      "05142026_test_generator_manual_vah_position_only"
+    ],
+    "ticks": 399219,
+    "topology": {
+      "comparison": "stable",
+      "first": {
+        "observer_slot": "vwap",
+        "subscriptions": [
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526934592,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "vwap",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526932912,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "ohlcv",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526939632,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "bar_stats",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526935152,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "general_accumulators",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526962592,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "volume_profile",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798532640064,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "cvd",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798532633344,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "delta",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798532634464,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "oi_signals",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2797410071888,
+            "owner_type": "YAMLSignalStrategy",
+            "priority": 0,
+            "slot": null,
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          }
+        ],
+        "timestamp_ns": 1785542400081000000,
+        "trade_id": "T1785542400081-0"
+      },
+      "last": {
+        "observer_slot": "oi_signals",
+        "subscriptions": [
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526934592,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "vwap",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526932912,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "ohlcv",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526939632,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "bar_stats",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526935152,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "general_accumulators",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798526962592,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "volume_profile",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798532640064,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "cvd",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798532633344,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "delta",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2798532634464,
+            "owner_type": "NativeEngineActor",
+            "priority": 0,
+            "slot": "oi_signals",
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          },
+          {
+            "handler": "Actor.handle_trade_tick",
+            "owner_id": 2797410071888,
+            "owner_type": "YAMLSignalStrategy",
+            "priority": 0,
+            "slot": null,
+            "topic": "data.trades.BINANCE.BTCUSDT-PERP"
+          }
+        ],
+        "timestamp_ns": 1785628799912000000,
+        "trade_id": "T1785628799912-399218"
+      },
+      "limit": "Two snapshots do not prove an unchanged subscription epoch; list order is observed API order.",
+      "observed_callbacks": 3193752
+    },
+    "yaml_sha256": "efa55e9976dc161d519e829c8704e5ff0d198f20d7ac2bd7692149e90b84f1f2"
+  },
+  "pilot_after": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "pilot_before": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "status": "observed",
+  "yaml_revision": "faf29aa5e1b8a1a62611bc3a5748f37da7814f5d",
+  "yaml_sha256": "efa55e9976dc161d519e829c8704e5ff0d198f20d7ac2bd7692149e90b84f1f2"
+}

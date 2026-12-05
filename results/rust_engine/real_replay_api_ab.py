@@ -40,7 +40,7 @@ def check_revision():
             raise ValueError('tracked worktree or index differs from frozen revision')
 
 
-def register_lane(stage, lane, replay=False):
+def register_lane(stage, lane, replay=False, observe=False):
     from decimal import Decimal
     from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
     from nautilus_trader.common.config import LoggingConfig
@@ -98,13 +98,13 @@ def register_lane(stage, lane, replay=False):
                   'yaml_sha256': digest(stage / (STRATEGY + '.yaml')),
                   'day': DAY, 'capital': 500, 'leverage': 5, 'execution_mode': config.execution_mode}
         if replay:
-            record.update(replay_day(engine, instrument, strategy, start))
+            record.update(replay_day(engine, instrument, strategy, start, observe=observe))
         return record
     finally:
         engine.dispose()
 
 
-def replay_day(engine, instrument, strategy, start):
+def replay_day(engine, instrument, strategy, start, observe=False):
     """Use the shared feed seam; capture observations before and after finalization."""
     import pandas as pd
     import time
@@ -137,9 +137,36 @@ def replay_day(engine, instrument, strategy, start):
     starts = 0
     start_code, bar_code = type(strategy).on_start.__code__, type(strategy).on_bar.__code__
     evaluation_code = TriggerEvaluator.evaluate_strategy.__code__
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    trade_code = NativeEngineActor.on_trade_tick.__code__
+    final_ms = int(df.iloc[-1]['timestamp'])
+    topology = {'first': None, 'last': None, 'observed_callbacks': 0}
     prev = sys.getprofile()
     def profile(frame, event, arg):
         nonlocal starts
+        if observe and frame.f_code is trade_code and event == 'call':
+            actor, tick = frame.f_locals['self'], frame.f_locals['tick']
+            topology['observed_callbacks'] += 1
+            if topology['first'] is None or int(tick.ts_event) // 1000000 == final_ms:
+                from fnmatch import fnmatchcase
+                topic = f'data.trades.{instrument.id.venue}.{instrument.id.symbol}'
+                entries = []
+                for sub in actor.msgbus.subscriptions():
+                    if fnmatchcase(topic, sub.topic):
+                        handler = sub.handler
+                        owner = getattr(handler, '__self__', None)
+                        entries.append({'topic': sub.topic, 'priority': sub.priority,
+                                        'owner_type': type(owner).__qualname__,
+                                        'owner_id': id(owner), 'slot': getattr(owner, '_native_slot', None),
+                                        'handler': getattr(handler, '__qualname__', repr(handler))})
+                if not entries:
+                    raise ValueError(f'no subscriptions match actual trade topic: {topic}')
+                snapshot = {'timestamp_ns': int(tick.ts_event), 'trade_id': str(tick.trade_id),
+                            'observer_slot': actor._native_slot, 'subscriptions': entries}
+                if topology['first'] is None:
+                    topology['first'] = snapshot
+                topology['last'] = snapshot
+            return
         if frame.f_code not in (start_code, evaluation_code, bar_code):
             return
         if frame.f_code is start_code and event == 'call':
@@ -168,6 +195,13 @@ def replay_day(engine, instrument, strategy, start):
         replay_finalization_seconds = time.perf_counter() - timed_start
     finally:
         sys.setprofile(prev)
+    if observe:
+        if topology['first'] is None or topology['last']['timestamp_ns'] // 1000000 != final_ms:
+            raise ValueError('first or final timestamp trade callback not observed')
+        topology['comparison'] = ('stable' if topology['first']['subscriptions'] == topology['last']['subscriptions']
+                                  else 'changed')
+        topology['limit'] = 'Two snapshots do not prove an unchanged subscription epoch; list order is observed API order.'
+        return {'ticks': outcome.ticks, 'topology': topology}
     fills = []
     for order in engine.cache.orders():
         for event in order.events:
@@ -275,15 +309,51 @@ def preflight():
     print('preflight: registered both lanes; no replay or parity claim')
 
 
+def observe_pilot_topology():
+    """Observe native callbacks without changing dispatch or claiming financial parity."""
+    output = ROOT / 'results/rust_engine/engine_ab_runs' / ('topology-' + uuid.uuid4().hex)
+    output.mkdir(parents=True, exist_ok=False)
+    print('output:', output, flush=True)
+    report = {'status': 'error', 'yaml_revision': REVISION, 'day': DAY}
+    try:
+        report['pilot_before'] = pilot_fingerprint()
+        blob = subprocess.check_output(['git', 'show', REVISION + ':' + YAML], cwd=ROOT)
+        report['yaml_sha256'] = hashlib.sha256(blob).hexdigest()
+        with tempfile.TemporaryDirectory(prefix='topology-stage-') as tmp:
+            stage = Path(tmp)
+            (stage / (STRATEGY + '.yaml')).write_bytes(blob)
+            report['observation'] = register_lane(stage, 'on', replay=True, observe=True)
+        report['status'] = 'observed'
+    except Exception as exc:
+        report['error'] = f'{type(exc).__name__}: {exc}'
+        report['traceback'] = traceback.format_exc()
+    try:
+        report['pilot_after'] = pilot_fingerprint()
+        if report.get('pilot_before') != report['pilot_after']:
+            raise ValueError('pilot changed during observation')
+    except Exception as exc:
+        report['status'] = 'error'
+        report['postcheck_error'] = f'{type(exc).__name__}: {exc}'
+    (output / 'report.json').write_text(json.dumps(report, indent=2, sort_keys=True), encoding='utf-8')
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    if report['status'] != 'observed':
+        raise RuntimeError('observation incomplete; see report')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--observe-pilot-topology', action='store_true')
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--compare-day', action='store_true')
     parser.add_argument('--child', nargs=2, metavar=('STAGE', 'LANE'))
     parser.add_argument('--replay-child', nargs=2, metavar=('STAGE', 'LANE'))
     args = parser.parse_args()
     try:
-        if args.child and not args.preflight and not args.compare_day and not args.replay_child and args.child[1] in ('off', 'on'):
+        if args.observe_pilot_topology and not any((args.child, args.replay_child, args.preflight, args.compare_day)):
+            observe_pilot_topology()
+        elif args.observe_pilot_topology:
+            parser.error('--observe-pilot-topology cannot be combined with other modes')
+        elif args.child and not args.preflight and not args.compare_day and not args.replay_child and args.child[1] in ('off', 'on'):
             print(json.dumps(register_lane(Path(args.child[0]), args.child[1]), sort_keys=True))
         elif args.replay_child and not args.preflight and not args.compare_day and not args.child and args.replay_child[1] in ('off', 'on'):
             print(json.dumps(register_lane(Path(args.replay_child[0]), args.replay_child[1], replay=True), sort_keys=True))
