@@ -1,5 +1,6 @@
 """Static safety contract; this does not execute the hosted workflow."""
 from pathlib import Path
+import ast
 import hashlib
 import importlib.util
 import io
@@ -65,6 +66,23 @@ def test_wfo_staging_and_async_plugin_contract():
     assert 'pytest_asyncio.plugin' in text
     assert 'stage_windows_wfo_inputs.py' in text
     assert text.index('stage_windows_wfo_inputs.py') < text.index('-m pytest backend_nautilus/tests')
+
+
+def test_fixture_scope_and_stock_depth_nodes_propagate_exit_code():
+    text = WORKFLOW.read_text(encoding='utf-8')
+    steps = yaml.load(text, Loader=yaml.BaseLoader)['jobs']['full-suite']['steps']
+    gate = next(step for step in steps if step.get('name') == 'Run public PR fidelity gate in this checkout')
+    assert text.count('RTB_FLOW_FORCE_CI_FIXTURE_DATA') == 1
+    assert gate['env']['RTB_FLOW_FORCE_CI_FIXTURE_DATA'] == '1'
+    scoped = next(step for step in steps if step.get('name') == 'Run scoped Rust engine evidence tests')
+    script = scoped['run']
+    for node in ('test_unmodified_trapped_strategy_is_disabled',
+                 'test_expanded_composition_delivers_identical_depth'):
+        assert script.count('results/rust_engine/test_expanded_depth_reference.py::' + node) == 1
+    command = script.index('python -B -m pytest ')
+    capture = script.index('$code = $LASTEXITCODE', command)
+    propagate = script.index('if ($code -ne 0) { exit $code }', capture)
+    assert command < capture < propagate
 
 
 def test_public_pr_gate_precedes_wfo_and_rejects_stale_or_missing_summary():
@@ -235,7 +253,17 @@ def test_scoped_evidence_is_required_independently_of_stock_suite():
     assert 'if ($code -ne 0) { exit $code }' in script
     assert 'if' not in scoped and 'continue-on-error' not in scoped
     assert steps.index(scoped) < next(i for i, s in enumerate(steps) if s.get('name') == 'Run full Nautilus suite including slow tests')
-    assert 'test_expanded_composition_delivers_identical_depth' not in script
+    line = next(line for line in script.splitlines() if 'python -B -m pytest ' in line)
+    selectors = [token for token in shlex.split(line.split(' 2>&1')[0]) if '::' in token]
+    assert selectors
+    for selector in selectors:
+        path, node = selector.split('::', 1)
+        assert path == 'results/rust_engine/test_expanded_depth_reference.py'
+        source = subprocess.run(['git', 'show', f'HEAD:{path}'], check=True,
+                                capture_output=True, text=True).stdout
+        functions = {item.name for item in ast.parse(source).body
+                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        assert node.startswith('test_') and node in functions, selector
 
 
 @pytest.mark.parametrize('bad', ['missing', 'duplicate', 'nan', 'negative', 'symbol', 'odd_zip'])

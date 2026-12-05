@@ -97,7 +97,7 @@ jobs:
         run: |
           # Explicit bounded probes; no opt-in heavy tests or changed skips.
           $PSNativeCommandUseErrorActionPreference = $false
-          python -B -m pytest -o addopts= -rs -p no:asyncio -p pytest_asyncio.plugin results/rust_engine/test_publication_bus_wheel_contract.py results/rust_engine/test_offline_paper_native_assembly.py results/rust_engine/test_registry_write_observer.py results/rust_engine/test_expanded_depth_reference.py::test_unmodified_trapped_strategy_is_disabled results/rust_engine/test_expanded_depth_reference.py::test_original_disabled_composition_delivers_identical_depth results/rust_engine/test_isolated_windows_workflow.py results/rust_engine/test_win_scratch.py 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\rust-engine-pytest.log"
+          python -B -m pytest -o addopts= -rs -p no:asyncio -p pytest_asyncio.plugin results/rust_engine/test_publication_bus_wheel_contract.py results/rust_engine/test_offline_paper_native_assembly.py results/rust_engine/test_registry_write_observer.py results/rust_engine/test_expanded_depth_reference.py::test_unmodified_trapped_strategy_is_disabled results/rust_engine/test_expanded_depth_reference.py::test_expanded_composition_delivers_identical_depth results/rust_engine/test_isolated_windows_workflow.py results/rust_engine/test_win_scratch.py 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\rust-engine-pytest.log"
           $code = $LASTEXITCODE
           Write-Host "Rust engine pytest exit code: $code"
           if ($code -ne 0) { exit $code }

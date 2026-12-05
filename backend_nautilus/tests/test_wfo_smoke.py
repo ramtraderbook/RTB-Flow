@@ -1,9 +1,14 @@
 """E2E smoke tests for the Familia B WFO CLI (`scripts/run_wfo_nautilus.py`).
 
 CI-default: mocked end-to-end (`fake_run`), sub-second. NO real replay.
-One `@pytest.mark.slow` test performs a REAL 1-fold/1-day replay via the CLI
-and is excluded from the default scope (see `pytest.ini` marker config /
-manual invocation with `-m slow`).
+One opt-in `@pytest.mark.slow` test runs two real 1-fold CLI cases:
+`momentum_long` must fail closed as EXPERIMENTAL, while the fixed VAH strategy
+produces a WARNING report (exit 4), evidence of execution only, not promotion.
+It requires RTB_WFO_REAL_SMOKE=1, an absolute isolated system TEMP input root
+in RTB_WFO_SMOKE_DATA_DIR, and the fresh same-checkout PR gate summary SHA-256
+in RTB_WFO_SMOKE_GATE_SHA256. Stage verified aggTrades and OI into an empty
+TEMP directory with `python -B results/rust_engine/stage_windows_wfo_inputs.py
+--data-dir <absolute-empty-temp-directory>` before running `-m slow`.
 """
 
 from __future__ import annotations
@@ -455,13 +460,14 @@ def test_admission_validates_data_and_gate(tmp_path, monkeypatch):
     "requires real aggTrades data on disk and takes real wall-clock time",
 )
 def test_real_one_fold_one_day_replay_via_cli(tmp_path, monkeypatch, capsys):
-    """Manual/slow: real 1-fold, 1-IS-day/1-OOS-day replay via the CLI.
+    """Manual/slow: momentum fail-closed and VAH WARNING real CLI cases.
 
-    Excluded from the default pytest scope (skipped unless
-    RTB_WFO_REAL_SMOKE=1). Run explicitly with:
-        RTB_WFO_REAL_SMOKE=1 .venv-nautilus/Scripts/python.exe -m pytest \\
-            backend_nautilus/tests/test_wfo_smoke.py -m slow -v
-    Requires real aggTrades data on disk for the chosen window.
+    Set RTB_WFO_REAL_SMOKE=1 and RTB_WFO_SMOKE_DATA_DIR to the absolute
+    isolated TEMP directory staged with `python -B results/rust_engine/
+    stage_windows_wfo_inputs.py --data-dir <absolute-empty-temp-directory>`.
+    Set RTB_WFO_SMOKE_GATE_SHA256 to the SHA-256 of the fresh passing PR gate
+    summary from this checkout and interpreter. Run with `-m slow`; VAH's
+    WARNING exit 4 demonstrates execution only, not promotion or profitability.
     """
     cli = _load_cli_module()
     project = Path(cli.PROJECT_ROOT).resolve()

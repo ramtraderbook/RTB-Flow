@@ -1,7 +1,7 @@
-"""Stage checksum-verified Binance Futures aggTrades for the real WFO smoke.
+"""Stage checksum-verified Binance Futures aggTrades and OI for the WFO smoke.
 
-Only run in a disposable checkout. The disabled momentum_long strategy may
-produce no activity; this smoke tests execution mode, not signal evidence.
+Use an empty absolute system TEMP directory outside the checkout. The smoke
+provides execution evidence only, not production or promotion evidence.
 """
 from __future__ import annotations
 
@@ -143,8 +143,11 @@ def stage_day(day: str, archive: bytes, expected_sha256: str, data_root: Path) -
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--data-dir', required=True, type=Path)
+    parser = argparse.ArgumentParser(
+        description='Stage checksum-verified Binance Futures aggTrades and OI for the isolated WFO smoke.'
+    )
+    parser.add_argument('--data-dir', required=True, type=Path,
+                        help='existing empty absolute directory under system TEMP, outside the checkout')
     data_root = validate_data_root(parser.parse_args().data_dir)
     print(f'WFO isolated data root: {data_root}; no signal evidence', flush=True)
     with httpx.Client(timeout=300.0, follow_redirects=False, trust_env=False) as client:
