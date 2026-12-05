@@ -104,7 +104,8 @@ def run_lane(monkeypatch, native):
 
 
 @pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
-def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane=None):
+def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane=None,
+                                       ordered=False, interposed=False):
     from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
 
     path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
@@ -114,7 +115,8 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     cls = module.IndicatorEngine
-    method = 'experimental_cvd_delta_dispatch'
+    method = ('experimental_ordered_trade_dispatch' if ordered
+              else 'experimental_cvd_delta_dispatch')
     assert hasattr(cls, method)
 
     def lane(paired):
@@ -144,6 +146,8 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
         engine.add_instrument(instrument)
         original_start = NativeEngineActor.on_start
         events = []
+        trade_order = []
+        observer_states = []
         def float_bits(value):
             if isinstance(value, float):
                 return struct.pack('>d', value).hex()
@@ -159,6 +163,8 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
                     assert data.indicators
                 events.append((type(data), data.timeframe, canonical(data), float_bits(vars(data))))
         def extract(tick, slot):
+            if sys.getprofile() is profile:
+                trade_order.append((str(tick.trade_id), slot))
             if str(tick.trade_id).startswith('NATIVE-CLOSE-'):
                 return None
             return (_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size),
@@ -168,19 +174,40 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
             for key, value in effects:
                 hosts['delta']._registry.set(key, value)
         def receive(tick):
-            shared.experimental_cvd_delta_dispatch(tick, extract, deliver)
+            if ordered:
+                shared.experimental_ordered_trade_dispatch(
+                    ['cvd', 'delta'], tick.ts_event, tick.ts_init, float(tick.price),
+                    float(tick.size), tick.aggressor_side == AggressorSide.SELLER,
+                    tick, extract, deliver, lambda _: None)
+            else:
+                shared.experimental_cvd_delta_dispatch(tick, extract, deliver)
+        def between(tick):
+            trade_order.append((str(tick.trade_id), 'observer'))
+            observer_states.append(pickle.loads(shared.__getstate__()))
         def start_host(self):
             original_start(self)
             if with_bar and self._native_slot == 'cvd':
-                self.msgbus.subscribe('data.*', observe)
-            if paired and self._native_slot in ('cvd', 'delta'):
-                subs = [s for s in self.msgbus.subscriptions() if fnmatchcase(TOPIC, s.topic)
-                        and getattr(s.handler, '__self__', None) is self
-                        and getattr(s.handler, '__name__', '') == 'handle_trade_tick']
-                assert len(subs) == 1 and subs[0].priority == 0
-                self.msgbus.unsubscribe(subs[0].topic, subs[0].handler)
-                if self._native_slot == 'cvd':
+                self.msgbus.subscribe('data.CVDSnapshot*', observe)
+                self.msgbus.subscribe('data.DeltaSnapshot*', observe)
+            if interposed and self._native_slot == 'cvd':
+                self.msgbus.subscribe(TOPIC, between, priority=0)
+            if paired and self._native_slot == 'delta':
+                subs = [s for s in self.msgbus.subscriptions() if fnmatchcase(TOPIC, s.topic)]
+                owners = [getattr(s.handler, '__self__', None) for s in subs]
+                cvd_indexes = [i for i, owner in enumerate(owners) if owner is hosts['cvd']]
+                delta_indexes = [i for i, owner in enumerate(owners) if owner is hosts['delta']]
+                assert len(cvd_indexes) == len(delta_indexes) == 1
+                c, d = cvd_indexes[0], delta_indexes[0]
+                assert c < d
+                pair = [subs[c], subs[d]]
+                assert all(s.topic == TOPIC and s.priority == 0 and
+                           getattr(s.handler, '__name__', '') == 'handle_trade_tick' for s in pair)
+                if d == c + 1:
+                    for sub in pair:
+                        self.msgbus.unsubscribe(sub.topic, sub.handler)
                     self.msgbus.subscribe(TOPIC, receive, priority=0)
+                else:
+                    assert interposed and d == c + 2 and subs[c + 1].handler == between
         def tick(name, offset):
             return TradeTick(instrument.id, instrument.make_price(68000), instrument.make_qty(0.1),
                              AggressorSide.BUYER, TradeId(name), START + offset, START + offset)
@@ -189,6 +216,12 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
         def profile(frame, event, arg):
             if event == 'c_call' and getattr(arg, '__self__', None) is shared:
                 counts[getattr(arg, '__name__', '?')] += 1
+            if event == 'call' and frame.f_code.co_name == 'on_trade_tick':
+                owner = frame.f_locals.get('self')
+                tick = frame.f_locals.get('tick')
+                for slot in ('cvd', 'delta'):
+                    if owner is hosts[slot] and tick is not None:
+                        trade_order.append((str(tick.trade_id), slot))
         with monkeypatch.context() as patch:
             patch.setattr(NativeEngineActor, 'on_start', start_host)
             for actor in actors:
@@ -220,15 +253,19 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
                 selection = list(strategy._strategies)
             finally:
                 engine.dispose()
-        return counts, state, events, registry, selection
+        return counts, state, events, registry, selection, trade_order, observer_states
 
     if process_lane is not None:
         return lane(process_lane)
     baseline = lane(False)
     assert baseline[0][method] == 0  # Ordinary subscriptions are the RED control.
     candidate = lane(True)
-    assert candidate[0][method] == (3 if with_bar else 2), candidate[0]
+    assert candidate[0][method] == (0 if interposed else (3 if with_bar else 2)), candidate[0]
     assert candidate[1] == baseline[1]
+    assert candidate[3:] == baseline[3:]
+    ids = ['warmup', 'one', 'two'] if with_bar else ['one', 'two']
+    assert baseline[5] == [(name, slot) for name in ids for slot in
+                           (('cvd', 'observer', 'delta') if interposed else ('cvd', 'delta'))]
     if with_bar:
         print('ORDERED_DELIVERIES', baseline[2])
         assert [event[0] for event in baseline[2]] == [CVDSnapshot, DeltaSnapshot]
@@ -245,6 +282,16 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
 @pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
 def test_replay_shared_pair_bar_deliveries(monkeypatch):
     test_replay_shared_pair_checkpoint(monkeypatch, with_bar=True)
+
+
+@pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
+def test_replay_ordered_pair_bar_deliveries(monkeypatch):
+    test_replay_shared_pair_checkpoint(monkeypatch, with_bar=True, ordered=True)
+
+
+@pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
+def test_replay_ordered_pair_interposed_falls_back(monkeypatch):
+    test_replay_shared_pair_checkpoint(monkeypatch, with_bar=True, ordered=True, interposed=True)
 
 
 def test_replay_pilot_bar_deliveries(monkeypatch):
