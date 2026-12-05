@@ -15,6 +15,8 @@ from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER, PlannerMod
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 from backend_nautilus.data.catalog_helpers import make_instrument
+from backend_nautilus.indicators.native_engine_actor import NativeEngineActor, NATIVE_ACTOR_SLOTS
+from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.strategy_loader import load_strategies
 from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
@@ -59,11 +61,18 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(TriggerEvaluator, 'evaluate_strategy', observe)
-    def run(selected, quantities):
+    def run(selected, quantities, slots=frozenset()):
+        monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(slots)))
         evaluations.clear()
         tape = make_squeeze_tape(tmp_path, instrument, decision_variant=True, depth_quantities=quantities)
         registry = RegistryAdapter()
         actors, strategy = build_raw_actors_and_strategy(registry, tmp_path, instrument.id, tape['start_ns'] // 10**6, str(stage), config, actor_plan=selected)
+        hosts = [actor for actor in actors if isinstance(actor, NativeEngineActor)]
+        actual = [actor._native_slot for actor in hosts]
+        assert len(actual) == len(slots) and set(actual) == slots, (actual, slots)
+        assert len({id(actor._engine) for actor in hosts}) == (1 if slots else 0)
+        assert sum(type(actor) is DepthSnapshotActor for actor in actors) == 1
+        print('HOSTS', sorted(slots), len(hosts))
         engine = BacktestEngine(config=BacktestEngineConfig(trader_id=TraderId('DEPTH-CAUSALITY-001'), logging=LoggingConfig(bypass_logging=True)))
         add_fidelity_venue(engine, venue=Venue('BINANCE'), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN, base_currency=USDT, starting_balances=[Money(500, USDT)], default_leverage=Decimal('5'))
         engine.add_instrument(instrument)
@@ -122,3 +131,26 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
         assert positive[2].iloc[0]['avg_px'] == 67988.0
         assert negative[2].iloc[0]['avg_px'] == 68010.0
         assert (negative[2].iloc[0]['ts_last'] - positive[2].iloc[0]['ts_last']).total_seconds() == 300
+
+    # Opt in only the slots actually present in each plan; the depth actor stays Python.
+    expected_slots = {
+        'reduced': frozenset({'bar_stats', 'cvd', 'delta', 'liquidation', 'ohlcv',
+                              'oi_signals', 'trapped', 'volume_profile', 'vwap'}),
+        'expanded': frozenset({'absorption', 'aggressive', 'bar_stats', 'changepoint',
+            'cvd', 'delta', 'extras', 'flow_confluence', 'flow_ema', 'footprint',
+            'funding', 'general_accumulators', 'imbalance', 'level_rejection', 'liquidation',
+            'net_positions', 'ohlcv', 'oi_signals', 'oi_tracker', 'price_levels', 'sweep',
+            'technical', 'trapped', 'velocity', 'volume_profile', 'vwap', 'vwap_multiperiod'}),
+    }
+    for name, selected in [('reduced', plan), ('expanded', expanded)]:
+        slots = expected_slots[name]
+        assert slots == {slot for slot, actor_name in NATIVE_ACTOR_SLOTS.items()
+                         if actor_name in selected.actors}
+        for side, quantities in [('positive', (4.0, 1.0)), ('negative', (1.0, 4.0))]:
+            native = run(selected, quantities, slots)
+            baseline = runs[name, side]
+            print('NATIVE LANE', name, side, 'slots', sorted(slots), 'hosts', len(slots))
+            assert native[0] == baseline[0], (name, side, 'evaluations')
+            assert [list(row[2].items()) for row in native[0]] == [list(row[2].items()) for row in baseline[0]], (name, side, 'ordered inputs')
+            assert native[1] == baseline[1], (name, side, 'signals')
+            assert native[2].drop(columns=['init_id']).equals(baseline[2].drop(columns=['init_id'])), (name, side, 'fills')
