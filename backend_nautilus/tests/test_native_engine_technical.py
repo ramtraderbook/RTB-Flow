@@ -11,6 +11,7 @@ files or registry values, publish Data, or call Python while engine-borrowed.
 Unknown bar types are ignored. Warmup is natural, not kline-seeded.
 """
 import pickle
+import struct
 from datetime import datetime, timezone
 from decimal import InvalidOperation
 
@@ -173,6 +174,60 @@ def test_checkpoint_roundtrip(pair):
     for i in range(160, 205):
         for tf in ALL_TFS:
             feed(actor, registry, engine, tf, make_bar(tf, i))
+
+
+def test_mature_five_timeframe_checkpoint_continuation(pair):
+    actor, registry, engine = pair
+
+    def checked_bar(tf, value, target):
+        registry.events.clear()
+        actor.on_bar(value)
+        writes = target.technical_on_bar(
+            tf, value.ts_event, value.ts_init, value.open.as_double(),
+            value.high.as_double(), value.low.as_double(), value.close.as_double(),
+            value.volume.as_double(),
+        )
+        assert len(writes) == len(registry.events)
+        for (actual_key, actual), (expected_key, expected) in zip(writes, registry.events):
+            assert type(actual_key) is type(expected_key) and actual_key == expected_key
+            assert type(actual) is type(expected)
+            if type(actual) is float:
+                assert struct.pack('!d', actual) == struct.pack('!d', expected)
+            else:
+                assert actual == expected
+        return writes
+
+    # Different deterministic price histories; every timeframe reaches EMA200's
+    # actual 600-fed-bar convergence gate before the checkpoint.
+    for i in range(600):
+        for n, tf in enumerate(ALL_TFS):
+            checked_bar(tf, make_bar(tf, i + n * 29), engine)
+    for tf in ALL_TFS:
+        state = actor.get_indicators(tf)
+        assert state[f'ema_{tf}_200'] is not None
+        assert len(state) == 30 and sum(v is not None for v in state.values()) == 30
+
+    checkpoint = engine.__getstate__()
+    resumed = IndicatorEngine()
+    resumed.__setstate__(checkpoint)
+    # A second fresh restore receives a changed valid close: equality would make
+    # the oracle insensitive to the first post-checkpoint price.
+    control = IndicatorEngine()
+    control.__setstate__(checkpoint)
+    for i in range(600, 605):
+        for n, tf in enumerate(ALL_TFS):
+            value = make_bar(tf, i + n * 29)
+            writes = checked_bar(tf, value, resumed)
+            assert len(writes) == 30
+            if i == 600:
+                changed_close = value.close.as_double() + 1.0
+                changed = control.technical_on_bar(
+                    tf, value.ts_event, value.ts_init, value.open.as_double(),
+                    value.high.as_double(), value.low.as_double(), changed_close,
+                    value.volume.as_double(),
+                )
+                key = f'ema_{tf}_200'
+                assert dict(changed)[key] != dict(writes)[key]
 
 
 def test_malformed_checkpoint_by_slot_name():
