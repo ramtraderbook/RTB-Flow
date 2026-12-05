@@ -75,6 +75,35 @@ def test_public_callback_typedef():
     assert '+cpdef ' not in patch and '\n+def ' not in patch
 
 
+def test_typed_trade_access_and_single_callback_in_source():
+    patch = PATCH.read_text(encoding='utf-8')
+    method = patch.split('+cdef api int experimental_trade_c_abi(', 1)[1]
+    body = method.split('+    cdef Actor recipient\n', 1)[1]
+    assert body == (
+        '+    cdef TradeTick trade\n'
+        '+    cdef list indicators\n'
+        '+    if not isinstance(actor, Actor):\n'
+        '+        raise TypeError("actor must be an Actor")\n'
+        '+    if not isinstance(tick, TradeTick):\n'
+        '+        raise TypeError("tick must be a TradeTick")\n'
+        '+    if callback == NULL or ctx == NULL or not live_capability:\n'
+        '+        raise ValueError("unavailable live trade capability")\n'
+        '+    recipient = actor\n'
+        '+    trade = tick\n'
+        '+    indicators = recipient._indicators_for_trades.get(trade.instrument_id)\n'
+        '+    if indicators:\n'
+        '+        recipient._handle_indicators_for_trade(indicators, tick)\n'
+        '+    if recipient._fsm.state == ComponentState.RUNNING:\n'
+        '+        try:\n'
+        '+            if callback(ctx, tick) != 0:\n'
+        '+                raise RuntimeError("trade callback returned invalid ABI status")\n'
+        '+        except Exception as e:\n'
+        '+            recipient.log.exception(f"Error on handling {repr(tick)}", e)\n'
+        '+            raise\n'
+        '+    return 0\n'
+    )
+
+
 def test_typed_callback_rejects_nonzero_status_in_source():
     patch = PATCH.read_text(encoding='utf-8')
     method = patch.split('+cdef api int experimental_trade_c_abi(', 1)[1]
@@ -105,7 +134,7 @@ def test_patch_contract_and_preserved_handler(tree):
     assert 'ctypedef public int (*TradeSlotCallback)(void *ctx, object tick) except -1' in pxd
     assert 'cdef api int experimental_trade_c_abi(' in pxd
     assert 'cpdef ' not in method and '\n    def ' not in method
-    checks = ['isinstance(actor, Actor)', 'isinstance(tick, TradeTick)', 'callback == NULL', 'ctx == NULL', 'not live_capability', '_indicators_for_trades.get(tick.instrument_id)', '_handle_indicators_for_trade(indicators, tick)', '_fsm.state == ComponentState.RUNNING', 'try:', 'callback(ctx, tick)', 'except Exception as e:', 'log.exception(f"Error on handling {repr(tick)}", e)', '\n            raise']
+    checks = ['isinstance(actor, Actor)', 'isinstance(tick, TradeTick)', 'callback == NULL', 'ctx == NULL', 'not live_capability', '_indicators_for_trades.get(trade.instrument_id)', '_handle_indicators_for_trade(indicators, tick)', '_fsm.state == ComponentState.RUNNING', 'try:', 'callback(ctx, tick)', 'except Exception as e:', 'log.exception(f"Error on handling {repr(tick)}", e)', '\n            raise']
     positions = [method.index(item) for item in checks]
     assert positions == sorted(positions)
     assert 'handle_historical_data' not in method

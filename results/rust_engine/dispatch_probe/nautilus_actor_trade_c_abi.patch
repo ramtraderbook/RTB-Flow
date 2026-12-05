@@ -14,7 +14,7 @@
      cdef bint _log_events
 --- a/nautilus_trader/common/actor.pyx
 +++ b/nautilus_trader/common/actor.pyx
-@@ -5011,3 +5011,44 @@
+@@ -5011,3 +5011,46 @@
              self._log.info(f"{REQ}{SENT} {request}")
 
          self._msgbus.request(endpoint="DataEngine.request", request=request)
@@ -40,6 +40,7 @@
 +    No capsule creation or pointer deserialization is provided here.
 +    """
 +    cdef Actor recipient
++    cdef TradeTick trade
 +    cdef list indicators
 +    if not isinstance(actor, Actor):
 +        raise TypeError("actor must be an Actor")
@@ -48,7 +49,8 @@
 +    if callback == NULL or ctx == NULL or not live_capability:
 +        raise ValueError("unavailable live trade capability")
 +    recipient = actor
-+    indicators = recipient._indicators_for_trades.get(tick.instrument_id)
++    trade = tick
++    indicators = recipient._indicators_for_trades.get(trade.instrument_id)
 +    if indicators:
 +        recipient._handle_indicators_for_trade(indicators, tick)
 +    if recipient._fsm.state == ComponentState.RUNNING:
