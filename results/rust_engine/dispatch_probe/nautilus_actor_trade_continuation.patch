@@ -1,0 +1,39 @@
+diff --git a/nautilus_trader/common/actor.pxd b/nautilus_trader/common/actor.pxd
+--- a/nautilus_trader/common/actor.pxd
++++ b/nautilus_trader/common/actor.pxd
+@@ -387,6 +387,7 @@
+     cpdef void handle_quote_tick(self, QuoteTick tick, bint historical=*)
+     cpdef void handle_historical_trade_tick(self, TradeTick tick)
+     cpdef void handle_trade_tick(self, TradeTick tick, bint historical=*)
++    cpdef void _experimental_trade_continuation(self, TradeTick tick, object callback)
+     cpdef void handle_mark_price(self, MarkPriceUpdate mark_price)
+     cpdef void handle_index_price(self, IndexPriceUpdate index_price)
+     cpdef void handle_historical_funding_rate(self, FundingRateUpdate funding_rate)
+diff --git a/nautilus_trader/common/actor.pyx b/nautilus_trader/common/actor.pyx
+--- a/nautilus_trader/common/actor.pyx
++++ b/nautilus_trader/common/actor.pyx
+@@ -4470,6 +4470,24 @@
+                 self.log.exception(f"Error on handling {repr(tick)}", e)
+                 raise
+
++    cpdef void _experimental_trade_continuation(self, TradeTick tick, object callback):
++        # Live-only: the caller must not use this entry for historical ticks.
++        # Invoke for one recipient at a time; do not prepare later recipients.
++        # callback is a Python-callable slot body, not a single Rust/PyO3 entry.
++        # The callback ABI for such an entry remains open.
++        Condition.not_none(tick, "tick")
++
++        cdef list indicators = self._indicators_for_trades.get(tick.instrument_id)
++        if indicators:
++            self._handle_indicators_for_trade(indicators, tick)
++
++        if self._fsm.state == ComponentState.RUNNING:
++            try:
++                callback(tick)
++            except Exception as e:
++                self.log.exception(f"Error on handling {repr(tick)}", e)
++                raise
++
+     cpdef void _handle_indicators_for_trade(self, list indicators, TradeTick tick):
+         cdef Indicator indicator
+         for indicator in indicators:
