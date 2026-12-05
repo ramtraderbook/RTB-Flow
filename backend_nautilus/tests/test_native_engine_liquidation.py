@@ -10,6 +10,8 @@ timers, external registry reads, klines or published Data. on_start subscribes
 to trades and all five bars and publishes 145 None values before restore.
 """
 import pickle
+import struct
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -314,6 +316,88 @@ def test_host_malformed_recorded_row_fails_at_drain(monkeypatch, tmp_path, use_b
         result = host_call(actor, host, left, right, value, use_bar)
         assert result == ('error', ValueError, "could not convert string to float: 'bad future value'")
         assert left.events == []
+
+
+def test_recorded_checkpoint_first_close_differential(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.state_checkpoint import actor_names, capture_state, restore_state
+    from backend_nautilus.native.engine_native import load_native, PINNED_SHA256
+    from backend_nautilus.indicators.native_engine_actor import NATIVE_ENGINE_SHA256
+
+    assert PINNED_SHA256 == NATIVE_ENGINE_SHA256
+    assert load_native(PINNED_SHA256).IndicatorEngine is IndicatorEngine
+    rows = [event(START + 299000, 95000, 2, 'SELL'),
+            event(START + 600000, 95100, 3, 'BUY'),
+            event(START + 600500, 95200, 4, 'SELL')]
+    recorded_file(tmp_path, rows)
+    actor, host, left, right = start_pair(monkeypatch, tmp_path)
+    assert actor._events == host._events == rows
+    assert host_call(actor, host, left, right, tick(START + 298999, 100)) == ('ok', None)
+    assert left.events == []
+    assert host_call(actor, host, left, right, tick(START + 299000, 100)) == ('ok', None)
+    assert len(left.events) == 145
+    assert actor._next_idx == host._next_idx == 1
+
+    # Sensitivity: an altered recorded due row must change the observable stream.
+    altered_root = tmp_path / 'altered'
+    altered = [dict(row) for row in rows]
+    altered[0]['quantity'] = 7
+    recorded_file(altered_root, altered)
+    other = RecordingRegistry()
+    negative = NativeEngineActor(other, data_dir=altered_root, slot='liquidation', replay_start_ms=START)
+    negative.on_start(); other.events.clear()
+    negative.on_trade_tick(tick(START + 299000, 100))
+    with pytest.raises(AssertionError):
+        assert_writes_equal(other.events, left.events)
+
+    # The first recorded event belongs to a genuinely closed warmup period.
+    warmup = bar(START + 300000, '5m')
+    warmup.open = warmup.close
+    assert host_call(actor, host, left, right, warmup, True) == ('ok', None)
+    assert len(left.events) == 145
+    assert actor._next_idx == host._next_idx == 1
+    assert dict(left.events)['liq_history_bars_5m'] == 1
+
+    snapper = SimpleNamespace()
+    checkpoint = capture_state([host], right, snapper)
+    resumed_registry = RecordingRegistry()
+    resumed = NativeEngineActor(resumed_registry, data_dir=tmp_path, slot='liquidation', replay_start_ms=START)
+    resumed.on_start()
+    restore_state(checkpoint, [resumed], resumed_registry, SimpleNamespace(), expected_actor_names=actor_names([host]))
+    assert resumed._next_idx == 1
+    assert resumed._engine is not host._engine
+    value = bar(START + 600000, '5m')
+    value.open = Price.from_str('94900')
+    assert host_call(actor, resumed, left, resumed_registry, value, True) == ('ok', None)
+    assert len(left.events) == 145
+    values = dict(left.events)
+    # One event in the closed period fails the two-event threshold; the
+    # rolling feed includes both events and one prior history bar: 36.3.
+    assert values['liq_total_count_5m'] == 1
+    assert values['liq_history_bars_5m'] == 2
+    assert values['liq_recent_list'][-1]['summary_total_count'] == 2
+    assert values['liq_confidence_score_5m'] == 0.0
+    assert values['liq_recent_list'][-1]['confidence_score'] == 36.3
+    assert values['liq_confidence_score_5m'] != values['liq_recent_list'][-1]['confidence_score']
+
+    def bits(value):
+        if type(value) is float:
+            return (float, struct.pack('!d', value))
+        if type(value) is dict:
+            return (dict, [(bits(k), bits(v)) for k, v in value.items()])
+        if type(value) in (list, tuple):
+            return (type(value), [bits(v) for v in value])
+        return (type(value), value)
+    assert bits(resumed_registry.events) == bits(left.events)
+    assert actor._next_idx == resumed._next_idx == 2
+    for offset in (600249, 600499, 600500, 600750):
+        assert host_call(actor, resumed, left, resumed_registry, tick(START + offset, 100)) == ('ok', None)
+        assert bits(resumed_registry.events) == bits(left.events)
+        assert actor._next_idx == resumed._next_idx == (2 if offset < 600500 else 3)
+    next_bar = bar(START + 900000, '5m')
+    next_bar.open = next_bar.close
+    assert host_call(actor, resumed, left, resumed_registry, next_bar, True) == ('ok', None)
+    assert bits(resumed_registry.events) == bits(left.events)
+    assert actor._next_idx == resumed._next_idx == 3
 
 
 def test_registry_callback_reenters_host_during_recorded_drain(monkeypatch, tmp_path):
