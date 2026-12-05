@@ -62,6 +62,28 @@ def test_wfo_staging_and_async_plugin_contract():
     assert text.index('stage_windows_wfo_inputs.py') < text.index('-m pytest backend_nautilus/tests')
 
 
+def test_public_pr_gate_precedes_wfo_and_rejects_stale_or_missing_summary():
+    doc = yaml.load(WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    steps = doc['jobs']['full-suite']['steps']
+    gate_index = next(i for i, step in enumerate(steps)
+                      if 'scripts/run_fidelity_gates.py --gate-scope pr' in step.get('run', ''))
+    gate = steps[gate_index]['run']
+    stage_index = next(i for i, step in enumerate(steps)
+                       if 'stage_windows_wfo_inputs.py' in step.get('run', ''))
+    suite_index = next(i for i, step in enumerate(steps)
+                       if '-m pytest backend_nautilus/tests' in step.get('run', ''))
+    assert gate_index < stage_index < suite_index
+    assert "if (Test-Path 'fidelity_gates_summary.json')" in gate
+    assert gate.index("if (Test-Path 'fidelity_gates_summary.json')") < gate.index('scripts/run_fidelity_gates.py')
+    assert 'python -B scripts/run_fidelity_gates.py --gate-scope pr' in gate
+    assert 'Tee-Object' in gate and 'fidelity-pr.log' in gate
+    assert '$code = $LASTEXITCODE' in gate and 'if ($code -ne 0) { exit $code }' in gate
+    assert "if (-not (Test-Path 'fidelity_gates_summary.json'))" in gate
+    assert "ConvertFrom-Json" in gate
+    assert "$summary.gate_status -ne 'passed'" in gate
+    assert "$summary.gate_scope -ne 'pr'" in gate
+
+
 @pytest.fixture
 def private_pytest():
     with tempfile.TemporaryDirectory() as directory:

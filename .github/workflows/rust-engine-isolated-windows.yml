@@ -1,6 +1,6 @@
 name: Isolated Windows Nautilus suite (manual preparation)
 
-# Disposable hosted runner only. This is not a fidelity gate or a deployment.
+# Disposable hosted runner only. Runs the public PR gate; not a deployment.
 on:
   workflow_dispatch: {}
 
@@ -66,6 +66,19 @@ jobs:
           assert path == expected_path and digest == engine_native.PINNED_SHA256
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'BLOCKER: pinned binary or runtime identity unavailable' }
+      - name: Run public PR fidelity gate in this checkout
+        shell: pwsh
+        run: |
+          # A clean checkout must not supply a prior verdict; the gate writes its own.
+          if (Test-Path 'fidelity_gates_summary.json') { throw 'BLOCKER: pre-existing fidelity summary' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -B scripts/run_fidelity_gates.py --gate-scope pr 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\fidelity-pr.log"
+          $code = $LASTEXITCODE
+          Write-Host "PR fidelity gate exit code: $code"
+          if ($code -ne 0) { exit $code }
+          if (-not (Test-Path 'fidelity_gates_summary.json')) { throw 'BLOCKER: missing fidelity summary' }
+          $summary = Get-Content -Raw 'fidelity_gates_summary.json' | ConvertFrom-Json -ErrorAction Stop
+          if ($summary.gate_status -ne 'passed' -or $summary.gate_scope -ne 'pr') { throw 'BLOCKER: PR fidelity summary did not pass' }
       - name: Stage verified real WFO market input
         shell: pwsh
         run: |
