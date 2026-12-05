@@ -21,6 +21,78 @@ STRATEGY = '05142026_test_generator_manual_vah_position_only'
 YAML = 'backend/signals/strategies/' + STRATEGY + '.yaml'
 
 
+CALLBACK_ORDER = ('vwap', 'ohlcv', 'bar_stats', 'general_accumulators',
+                  'volume_profile', 'cvd', 'delta', 'oi_signals', 'strategy')
+
+
+class CallbackOrder:
+    """Streaming callback-entry observer; input IDs are supplied by the feed seam."""
+    def __init__(self, input_ids):
+        self.input_ids = iter(input_ids)
+        self.expected_id = next(self.input_ids, None)
+        self.current_id = None
+        self.slots = []
+        self.stack = []
+        self.counts = {slot: 0 for slot in CALLBACK_ORDER}
+        self.complete_ticks = 0
+        self.mismatches = []
+        self.missing = []
+        self.duplicates = []
+        self.boundary_errors = []
+        self.hasher = hashlib.sha256()
+
+    def finish_tick(self):
+        if self.current_id is None:
+            return
+        counts = {slot: self.slots.count(slot) for slot in CALLBACK_ORDER}
+        missing = [slot for slot, n in counts.items() if not n]
+        duplicate = {slot: n for slot, n in counts.items() if n > 1}
+        if missing:
+            self.missing.append({'id': self.current_id, 'slots': missing})
+        if duplicate:
+            self.duplicates.append({'id': self.current_id, 'slots': duplicate})
+        if not missing and not duplicate and len(self.slots) == len(CALLBACK_ORDER):
+            self.complete_ticks += 1
+        if self.current_id != self.expected_id:
+            self.boundary_errors.append({'expected_id': self.expected_id, 'actual_id': self.current_id})
+        self.expected_id = next(self.input_ids, None)
+
+    def enter(self, trade_id, slot):
+        if self.stack:
+            self.boundary_errors.append({'id': trade_id, 'nested_in': self.stack[-1], 'slot': slot})
+        self.stack.append({'id': trade_id, 'slot': slot})
+        if trade_id != self.current_id:
+            self.finish_tick()
+            self.current_id, self.slots = trade_id, []
+        index = len(self.slots)
+        expected = CALLBACK_ORDER[index] if index < len(CALLBACK_ORDER) else None
+        if slot != expected:
+            self.mismatches.append({'id': trade_id, 'index': index, 'expected': expected, 'actual': slot})
+        self.slots.append(slot)
+        if slot in self.counts:
+            self.counts[slot] += 1
+        self.hasher.update((json.dumps([trade_id, slot], separators=(',', ':'), ensure_ascii=True) + '\n').encode('ascii'))
+
+    def leave(self, trade_id, slot):
+        if not self.stack or self.stack[-1] != {'id': trade_id, 'slot': slot}:
+            self.boundary_errors.append({'id': trade_id, 'unbalanced_return': slot})
+        else:
+            self.stack.pop()
+
+    def finish(self):
+        self.finish_tick()
+        self.current_id = None
+        while self.expected_id is not None:
+            self.missing.append({'id': self.expected_id, 'slots': list(CALLBACK_ORDER)})
+            self.expected_id = next(self.input_ids, None)
+        if self.stack:
+            self.boundary_errors.append({'unclosed_callbacks': self.stack})
+        return {'complete_ticks': self.complete_ticks, 'counts_per_slot': self.counts,
+                'sequence_mismatches': self.mismatches, 'missing': self.missing,
+                'duplicates': self.duplicates, 'boundary_errors': self.boundary_errors,
+                'sha256': self.hasher.hexdigest()}
+
+
 def pilot_fingerprint():
     hashes = {name: digest(INPUT / name) for name in FILES}
     if len(hashes) != 13:
@@ -139,11 +211,33 @@ def replay_day(engine, instrument, strategy, start, observe=False):
     evaluation_code = TriggerEvaluator.evaluate_strategy.__code__
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     trade_code = NativeEngineActor.on_trade_tick.__code__
+    strategy_trade_code = type(strategy).on_trade_tick.__code__
+    comparator = None
+    if observe:
+        # Exercise the same comparator with an actual order inversion before replay.
+        negative = CallbackOrder(['negative'])
+        swapped = list(CALLBACK_ORDER)
+        swapped[0], swapped[1] = swapped[1], swapped[0]
+        for slot in swapped:
+            negative.enter('negative', slot)
+            negative.leave('negative', slot)
+        negative_result = negative.finish()
+        if negative_result['complete_ticks'] != 1 or len(negative_result['sequence_mismatches']) != 2:
+            raise ValueError('streaming comparator swapped-order negative control failed')
     final_ms = int(df.iloc[-1]['timestamp'])
     topology = {'first': None, 'last': None, 'observed_callbacks': 0}
     prev = sys.getprofile()
     def profile(frame, event, arg):
         nonlocal starts
+        if observe and frame.f_code in (trade_code, strategy_trade_code) and event in ('call', 'return'):
+            actor, tick = frame.f_locals['self'], frame.f_locals['tick']
+            slot = actor._native_slot if frame.f_code is trade_code else 'strategy'
+            if comparator is None:
+                raise ValueError('trade callback before input IDs were captured')
+            if event == 'call':
+                comparator.enter(str(tick.trade_id), slot)
+            else:
+                comparator.leave(str(tick.trade_id), slot)
         if observe and frame.f_code is trade_code and event == 'call':
             actor, tick = frame.f_locals['self'], frame.f_locals['tick']
             topology['observed_callbacks'] += 1
@@ -181,11 +275,17 @@ def replay_day(engine, instrument, strategy, start, observe=False):
                               'signals': len(strategy.signals)})
             balance = engine.cache.accounts()[0].balance_total(instrument.quote_currency)
             equity.append({'timestamp_ns': int(bar.ts_event), 'equity': float(balance.as_double())})
+    def ticks_with_ids(frame, instrument):
+        nonlocal comparator
+        ticks = trade_ticks_from_df(frame, instrument)
+        if observe:
+            comparator = CallbackOrder(str(tick.trade_id) for tick in ticks)
+        return ticks
     try:
         sys.setprofile(profile)
         timed_start = time.perf_counter()
         outcome = replay_one_day(engine=engine, snapper=Snapper(), instrument=instrument, df=df,
-                                 trade_ticks_from_df=trade_ticks_from_df, bars_from_df=bars,
+                                 trade_ticks_from_df=ticks_with_ids, bars_from_df=bars,
                                  bar_carry=BarCarry(), window_end_ms=start + 86400000)
         if not outcome.ok:
             raise RuntimeError(f'replay_one_day failed: {outcome.error}') from outcome.error
@@ -201,6 +301,14 @@ def replay_day(engine, instrument, strategy, start, observe=False):
         topology['comparison'] = ('stable' if topology['first']['subscriptions'] == topology['last']['subscriptions']
                                   else 'changed')
         topology['limit'] = 'Two snapshots do not prove an unchanged subscription epoch; list order is observed API order.'
+        callback_order = comparator.finish()
+        callback_order['scope'] = ('Python NativeEngineActor.on_trade_tick and strategy.on_trade_tick entries only; '
+                                   'other Python and native listeners are uninstrumented. Not a future topology guarantee.')
+        callback_order['negative_control'] = 'swapped first two slots detected'
+        topology['callback_order'] = callback_order
+        if (callback_order['complete_ticks'] != outcome.ticks or callback_order['sequence_mismatches']
+                or callback_order['missing'] or callback_order['duplicates'] or callback_order['boundary_errors']):
+            raise ValueError('callback order validation failed: ' + json.dumps(callback_order, sort_keys=True))
         return {'ticks': outcome.ticks, 'topology': topology}
     fills = []
     for order in engine.cache.orders():
