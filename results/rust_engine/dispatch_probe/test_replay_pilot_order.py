@@ -1,5 +1,6 @@
 """Registered synthetic pilot dispatch; no fanout or operational input."""
 from collections import Counter
+from copy import deepcopy
 import hashlib
 import importlib.util
 from importlib.machinery import ExtensionFileLoader
@@ -10,6 +11,7 @@ from decimal import Decimal
 from fnmatch import fnmatchcase
 from pathlib import Path
 import sys
+import struct
 
 import pytest
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
@@ -29,6 +31,7 @@ from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaS
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.strategy_loader import load_strategies
 from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+from backend_nautilus.tests.rust_engine_oracle.recorder import canonical
 
 ROOT = Path(__file__).resolve().parents[3]
 STRATEGY = '05142026_test_generator_manual_vah_position_only'
@@ -101,7 +104,7 @@ def run_lane(monkeypatch, native):
 
 
 @pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
-def test_replay_shared_pair_checkpoint(monkeypatch):
+def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False):
     from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
 
     path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
@@ -140,6 +143,21 @@ def test_replay_shared_pair_checkpoint(monkeypatch):
                            starting_balances=[Money(500, USDT)], default_leverage=Decimal('5'))
         engine.add_instrument(instrument)
         original_start = NativeEngineActor.on_start
+        events = []
+        def float_bits(value):
+            if isinstance(value, float):
+                return struct.pack('>d', value).hex()
+            if isinstance(value, dict):
+                return [(float_bits(k), float_bits(v)) for k, v in value.items()]
+            if isinstance(value, (tuple, list)):
+                return [float_bits(v) for v in value]
+            return None
+        def observe(data):
+            if type(data) in (CVDSnapshot, DeltaSnapshot):
+                assert vars(data)
+                if type(data) is DeltaSnapshot:
+                    assert data.indicators
+                events.append((type(data), data.timeframe, canonical(data), float_bits(vars(data))))
         def extract(tick, slot):
             if str(tick.trade_id).startswith('NATIVE-CLOSE-'):
                 return None
@@ -153,6 +171,8 @@ def test_replay_shared_pair_checkpoint(monkeypatch):
             shared.experimental_cvd_delta_dispatch(tick, extract, deliver)
         def start_host(self):
             original_start(self)
+            if with_bar and self._native_slot == 'cvd':
+                self.msgbus.subscribe('data.*', observe)
             if paired and self._native_slot in ('cvd', 'delta'):
                 subs = [s for s in self.msgbus.subscriptions() if fnmatchcase(TOPIC, s.topic)
                         and getattr(s.handler, '__self__', None) is self
@@ -175,27 +195,50 @@ def test_replay_shared_pair_checkpoint(monkeypatch):
                 engine.add_actor(actor)
             engine.add_strategy(strategy)
             engine.add_data([tick('warmup', 0)])
+            if with_bar:
+                engine.add_data([tick('one', 1000000000), tick('two', 2000000000)])
+                bt = BarType.from_str('BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL')
+                at = START + 300_000_000_000
+                p, q = instrument.make_price(68000), instrument.make_qty(1.0)
+                engine.add_data([Bar(bt, p, p, p, p, q, at, at)])
             try:
+                if with_bar:
+                    sys.setprofile(profile)
                 engine.run(streaming=True)
-                bus = hosts['cvd'].msgbus
-                sys.setprofile(profile)
-                try:
+                if not with_bar:
+                    bus = hosts['cvd'].msgbus
+                    sys.setprofile(profile)
                     bus.publish(TOPIC, tick('one', 1000000000))
                     bus.publish(TOPIC, tick('two', 2000000000))
-                finally:
-                    sys.setprofile(old)
+                sys.setprofile(old)
                 state = pickle.loads(shared.__getstate__())
             finally:
                 sys.setprofile(old)
                 engine.end()
                 engine.dispose()
-        return counts, state
+        return counts, state, events
 
     baseline = lane(False)
     assert baseline[0][method] == 0  # Ordinary subscriptions are the RED control.
     candidate = lane(True)
-    assert candidate[0][method] == 2, candidate[0]
+    assert candidate[0][method] == (3 if with_bar else 2), candidate[0]
     assert candidate[1] == baseline[1]
+    if with_bar:
+        print('ORDERED_DELIVERIES', baseline[2])
+        assert [event[0] for event in baseline[2]] == [CVDSnapshot, DeltaSnapshot]
+        assert baseline[2] == candidate[2]
+        assert [event[1] for event in baseline[2]] == ['5m', '5m']
+        changed = deepcopy(candidate[2])
+        fields = changed[0][2][2][1]
+        timeframe = next(pair for pair in fields if pair[0] == canonical('timeframe'))
+        timeframe[1] = canonical('15m')
+        with pytest.raises(AssertionError):
+            assert changed == baseline[2]
+
+
+@pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
+def test_replay_shared_pair_bar_deliveries(monkeypatch):
+    test_replay_shared_pair_checkpoint(monkeypatch, with_bar=True)
 
 
 def test_replay_pilot_bar_deliveries(monkeypatch):
