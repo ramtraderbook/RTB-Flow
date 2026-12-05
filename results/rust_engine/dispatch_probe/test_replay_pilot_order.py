@@ -1,5 +1,11 @@
 """Registered synthetic pilot dispatch; no fanout or operational input."""
 from collections import Counter
+import hashlib
+import importlib.util
+from importlib.machinery import ExtensionFileLoader
+import os
+import pickle
+from types import SimpleNamespace
 from decimal import Decimal
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -90,6 +96,104 @@ def run_lane(monkeypatch, native):
     orders = [[label for tick_id, label in trace if tick_id == t] for t in ('one', 'two')]
     print('ORDERS', orders, 'COUNTS', [dict(Counter(order)) for order in orders])
     return names, slots, described, orders
+
+
+@pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
+def test_replay_shared_pair_checkpoint(monkeypatch):
+    from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
+
+    path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == os.environ['SHARED_DISPATCH_SHA256'].lower()
+    loader = ExtensionFileLoader('rtb_indicator_engine', str(path))
+    spec = importlib.util.spec_from_file_location(loader.name, path, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    cls = module.IndicatorEngine
+    method = 'experimental_cvd_delta_dispatch'
+    assert hasattr(cls, method)
+
+    def lane(paired):
+        monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)))
+        loaded = load_strategies(str(STAGE), strategy_name=STRATEGY, strict=True)
+        plan = plan_for_strategies(loaded.values(), mode='precise')
+        assert not plan.unsupported and len(plan.actors) == 8
+        instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+        config = BacktestConfig(strategy_file=str(STAGE / (STRATEGY + '.yaml')), strategy_name=STRATEGY,
+                                date_from='2026-08-01', date_to='2026-08-01', mode='precise',
+                                initial_capital=500, leverage=5, execution_mode='nautilus_trade_fill')
+        data_root = ROOT / 'results/rust_engine/dispatch_probe/nonexistent_synthetic_input'
+        assert not data_root.exists()
+        with monkeypatch.context() as construction:
+            construction.setattr('backend_nautilus.indicators.native_engine_actor.load_native',
+                                 lambda *_: SimpleNamespace(IndicatorEngine=cls))
+            actors, strategy = build_raw_actors_and_strategy(RegistryAdapter(), data_root, instrument.id,
+                START // 1000000, str(STAGE), config, actor_plan=plan)
+        assert [_canonical_actor_name(a) for a in actors] == plan.actors
+        hosts = {a._native_slot: a for a in actors if isinstance(a, NativeEngineActor)}
+        assert len(hosts) == 8 and hosts['cvd']._engine is hosts['delta']._engine
+        shared = hosts['cvd']._engine
+        engine = BacktestEngine(config=BacktestEngineConfig(trader_id=TraderId('PAIR-PROBE-001'), logging=LoggingConfig(bypass_logging=True)))
+        add_fidelity_venue(engine, venue=Venue('BINANCE'), oms_type=OmsType.NETTING,
+                           account_type=AccountType.MARGIN, base_currency=USDT,
+                           starting_balances=[Money(500, USDT)], default_leverage=Decimal('5'))
+        engine.add_instrument(instrument)
+        original_start = NativeEngineActor.on_start
+        def extract(tick, slot):
+            if str(tick.trade_id).startswith('NATIVE-CLOSE-'):
+                return None
+            return (_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size),
+                    tick.aggressor_side == AggressorSide.SELLER)
+        def deliver(slot, effects):
+            assert slot == 'delta'
+            for key, value in effects:
+                hosts['delta']._registry.set(key, value)
+        def receive(tick):
+            shared.experimental_cvd_delta_dispatch(tick, extract, deliver)
+        def start_host(self):
+            original_start(self)
+            if paired and self._native_slot in ('cvd', 'delta'):
+                subs = [s for s in self.msgbus.subscriptions() if fnmatchcase(TOPIC, s.topic)
+                        and getattr(s.handler, '__self__', None) is self
+                        and getattr(s.handler, '__name__', '') == 'handle_trade_tick']
+                assert len(subs) == 1 and subs[0].priority == 0
+                self.msgbus.unsubscribe(subs[0].topic, subs[0].handler)
+                if self._native_slot == 'cvd':
+                    self.msgbus.subscribe(TOPIC, receive, priority=0)
+        def tick(name, offset):
+            return TradeTick(instrument.id, instrument.make_price(68000), instrument.make_qty(0.1),
+                             AggressorSide.BUYER, TradeId(name), START + offset, START + offset)
+        counts = Counter()
+        old = sys.getprofile()
+        def profile(frame, event, arg):
+            if event == 'c_call' and getattr(arg, '__self__', None) is shared:
+                counts[getattr(arg, '__name__', '?')] += 1
+        with monkeypatch.context() as patch:
+            patch.setattr(NativeEngineActor, 'on_start', start_host)
+            for actor in actors:
+                engine.add_actor(actor)
+            engine.add_strategy(strategy)
+            engine.add_data([tick('warmup', 0)])
+            try:
+                engine.run(streaming=True)
+                bus = hosts['cvd'].msgbus
+                sys.setprofile(profile)
+                try:
+                    bus.publish(TOPIC, tick('one', 1000000000))
+                    bus.publish(TOPIC, tick('two', 2000000000))
+                finally:
+                    sys.setprofile(old)
+                state = pickle.loads(shared.__getstate__())
+            finally:
+                sys.setprofile(old)
+                engine.end()
+                engine.dispose()
+        return counts, state
+
+    baseline = lane(False)
+    assert baseline[0][method] == 0  # Ordinary subscriptions are the RED control.
+    candidate = lane(True)
+    assert candidate[0][method] == 2, candidate[0]
+    assert candidate[1] == baseline[1]
 
 
 def assert_trace(orders, expected):
