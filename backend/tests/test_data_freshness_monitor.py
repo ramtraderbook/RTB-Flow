@@ -161,3 +161,119 @@ def test_http_failure_and_telegram_redaction(monkeypatch, capsys):
 
 def test_no_redirects():
     assert monitor.NoRedirect().redirect_request(None, None, 302, '', {}, 'https://example.invalid') is None
+
+
+def test_hf_recorder_classification_and_progress():
+    good = {'healthy': True, 'aggtrade_age_ms': 1, 'websocket': {'connected': True}}
+    assert monitor.classify(good, None, False, hf_recorder=None, expect_hf_recorder=True) == 'hf_recorder_unknown'
+    assert monitor.classify(good, None, False, hf_recorder={'running': False}, expect_hf_recorder=True) == 'hf_recorder_stopped'
+    assert monitor.classify(good, None, False, hf_recorder={'running': True}, expect_hf_recorder=True) == 'ok'
+
+    hf_progress = monitor.RecorderProgress('current_session_snapshots', 'hf_recorder_stalled', 'hf_recorder_unknown')
+    session = '2026-12-05T17:57:15+00:00'
+    assert hf_progress.observe({'recording_since': session, 'current_session_snapshots': 10}) == 'recorder_baseline'
+    assert hf_progress.observe({'recording_since': session, 'current_session_snapshots': 10}) == 'hf_recorder_stalled'
+    assert hf_progress.observe({'recording_since': session, 'current_session_snapshots': 11}) == 'ok'
+
+
+def test_escalating_repeat_alerts_and_timed_recovery():
+    now = [0.0]
+    sent = []
+    state = monitor.Incidents(
+        2,
+        lambda msg: sent.append(msg) or True,
+        repeat_intervals=(900.0, 3600.0, 7200.0),
+        clock=lambda: now[0],
+        context_fn=lambda: 'sup: cooldown activo (38)',
+    )
+    state.observe('health_unreachable')
+    assert sent == []
+    now[0] = 30.0
+    state.observe('health_unreachable')
+    assert sent == ['ALERT: health_unreachable | sup: cooldown activo (38)']
+
+    # Not yet 15m -> silent
+    now[0] = 900.0
+    state.observe('health_unreachable')
+    assert len(sent) == 1
+
+    # At +15m -> first escalation
+    now[0] = 930.0
+    state.observe('health_unreachable')
+    assert sent[-1] == 'ALERT (persistente 15m): health_unreachable | sup: cooldown activo (38)'
+
+    # At +1h 15m -> second escalation
+    now[0] = 930.0 + 3600.0
+    state.observe('health_unreachable')
+    assert sent[-1] == 'ALERT (persistente 1h 15m): health_unreachable | sup: cooldown activo (38)'
+
+    # At +3h 15m -> repeats at final 2h interval
+    now[0] = 930.0 + 3600.0 + 7200.0
+    state.observe('health_unreachable')
+    assert sent[-1] == 'ALERT (persistente 3h 15m): health_unreachable | sup: cooldown activo (38)'
+
+    # Recovery reports total downtime
+    now[0] += 60.0
+    state.observe('ok')
+    assert sent[-1] == 'RECOVERY (3h 16m): health_unreachable'
+
+
+def test_supervisor_context_and_secret_redaction(tmp_path):
+    (tmp_path / 'supervisor_state.json').write_text(
+        '{"in_cooldown": true, "cooldown_count": 38, "cooldown_until": "2026-12-05T18:00:41+00:00", '
+        '"session_restart_count": 105, "supervisor_heartbeat_at": "2026-12-05T17:48:43+00:00"}',
+        encoding='utf-8',
+    )
+    (tmp_path / 'backend.log').write_text(
+        "Traceback (most recent call last):\n"
+        "pydantic_core._pydantic_core.ValidationError: 2 validation errors for Settings\n"
+        "  Extra inputs are not permitted [input_value='ntD1JILmgrcvsphngqHY3ptw1234567890', input_type=str]\n"
+        "  For further information visit https://errors.pydantic.dev/2.12/v/extra_forbidden\n",
+        encoding='utf-8',
+    )
+    from datetime import datetime, timezone
+    now_utc = datetime(2026, 12, 5, 17, 49, 0, tzinfo=timezone.utc)
+    ctx = monitor.build_diagnostic_context(tmp_path, now_utc=now_utc, stale_seconds=180)
+    assert 'cooldown activo (38, hasta 18:00 UTC)' in ctx
+    assert 'reinicios=105' in ctx
+    assert 'ValidationError: 2 validation errors for Settings' in ctx
+    assert 'ntD1JILmgrcvsphngqHY3ptw' not in ctx
+
+    redacted = monitor.sanitize_diagnostic(
+        "ERROR token=1234567:ABCDEF_secret_token_99999 input_value='superSecret123' https://api.telegram.org/bot999:abc/sendMessage"
+    )
+    assert 'ABCDEF_secret_token_99999' not in redacted
+    assert 'superSecret123' not in redacted
+    assert 'bot999:abc' not in redacted
+
+
+def test_supervisor_stale_and_stopped_detection():
+    from datetime import datetime, timezone
+    now_utc = datetime(2026, 12, 5, 18, 0, 0, tzinfo=timezone.utc)
+    assert monitor.check_supervisor(None, now_utc=now_utc) == 'supervisor_unknown'
+    assert monitor.check_supervisor({'supervisor_intentionally_stopped': True}, now_utc=now_utc) == 'supervisor_stopped'
+    assert monitor.check_supervisor({'supervisor_heartbeat_at': '2026-12-05T17:50:00+00:00'}, now_utc=now_utc, stale_seconds=180) == 'supervisor_stale'
+    assert monitor.check_supervisor({'supervisor_heartbeat_at': '2026-12-05T17:58:30+00:00'}, now_utc=now_utc, stale_seconds=180) == 'ok'
+
+
+def test_daily_heartbeat_fires_once_per_scheduled_hour_and_event_log(tmp_path):
+    from datetime import datetime
+    times = iter([
+        datetime(2026, 12, 5, 7, 59),
+        datetime(2026, 12, 5, 8, 0),
+        datetime(2026, 12, 5, 8, 30),
+        datetime(2026, 12, 5, 20, 1),
+        datetime(2026, 12, 6, 8, 0),
+    ])
+    hb = monitor.DailyHeartbeat((8, 20), now_fn=lambda: next(times))
+    assert hb.due() is None
+    assert hb.due().hour == 8
+    assert hb.due() is None
+    assert hb.due().hour == 20
+    assert hb.due().day == 6
+
+    log_path = tmp_path / 'monitor.log'
+    monitor.append_event_log(log_path, 'SENT', 'ALERT: health_unreachable token=1234567:secretTokenValue123456')
+    content = log_path.read_text(encoding='utf-8')
+    assert 'SENT | ALERT: health_unreachable' in content
+    assert 'secretTokenValue123456' not in content

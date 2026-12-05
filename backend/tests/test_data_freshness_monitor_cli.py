@@ -197,3 +197,77 @@ def test_invalid_origin_is_generic_cli_error(monkeypatch, capsys, url):
         m.main()
     assert exc.value.code == 2
     assert 'Traceback' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('flag, bad', [('--heartbeat-hours', '24'), ('--heartbeat-hours', 'abc'), ('--repeat-intervals', '0'), ('--repeat-intervals', '-5')])
+def test_invalid_new_cli_flags_exit_2(monkeypatch, capsys, flag, bad):
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(sys, 'argv', ['monitor', flag, bad])
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2
+    assert 'Traceback' not in capsys.readouterr().err
+
+
+def test_cli_full_monitoring_with_hf_logs_repeat_and_heartbeat(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    logs_dir = tmp_path / 'logs'
+    logs_dir.mkdir()
+    (logs_dir / 'supervisor_state.json').write_text(
+        json.dumps({
+            'in_cooldown': True,
+            'cooldown_count': 4,
+            'cooldown_until': '2026-12-05T18:00:41+00:00',
+            'session_restart_count': 6,
+            'supervisor_heartbeat_at': datetime.now(timezone.utc).isoformat(),
+        }),
+        encoding='utf-8',
+    )
+    (logs_dir / 'backend.log').write_text(
+        'ValueError: simulated startup crash\n',
+        encoding='utf-8',
+    )
+    log_file = logs_dir / 'monitor.log'
+
+    responses = iter([
+        None, None,  # tick 1: hot-path unreachable, l2 None (hf also None)
+        None,
+        None, None, None,  # tick 2 -> triggers ALERT
+        GOOD, {'running': True, 'recording_since': '2026-12-05T18:00:00+00:00', 'current_session_diffs': 5},
+        {'running': True, 'recording_since': '2026-12-05T18:00:00+00:00', 'current_session_snapshots': 3},
+    ])
+    sent = []
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(
+        sys, 'argv',
+        [
+            'monitor', '--failures', '2',
+            '--expect-l2-recorder', '--expect-hf-recorder',
+            '--logs-dir', str(logs_dir),
+            '--repeat-intervals', '900,3600',
+            '--heartbeat-hours', '8',
+            '--log-file', str(log_file),
+        ],
+    )
+    monkeypatch.setattr(m, 'read_json', lambda url, timeout: next(responses))
+    monkeypatch.setattr(m, 'telegram', lambda token, chat, msg, timeout: sent.append(msg) or True)
+    hb_times = iter([datetime(2026, 12, 5, 7, 59), datetime(2026, 12, 5, 7, 59), datetime(2026, 12, 5, 8, 0)])
+    monkeypatch.setattr(m, 'DailyHeartbeat', lambda hours: m.DailyHeartbeat.__new__(m.DailyHeartbeat) if False else type('HB', (), {
+        'hours': frozenset(hours),
+        'last_slot': None,
+        'due': lambda self: (lambda n: n if n.hour in self.hours and self.last_slot != (n.date(), n.hour) and not setattr(self, 'last_slot', (n.date(), n.hour)) else None)(next(hb_times)),
+    })())
+    ticks = iter([1, 2, 3])
+    def sleep(_):
+        if next(ticks) == 3:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(m.time, 'sleep', sleep)
+
+    assert m.main() == 0
+    assert any(msg.startswith('ALERT: health_unreachable | sup: cooldown activo (4, hasta 18:00 UTC), reinicios=6 | err: ValueError: simulated startup crash') for msg in sent)
+    assert any(msg.startswith('RECOVERY (') and msg.endswith('): health_unreachable') for msg in sent)
+    assert any('RTB-Flow heartbeat (08:00): Data OK | HF: 3 snaps | L2: 5 diffs | reinicios: 6' in msg for msg in sent)
+    assert log_file.exists()
+    assert '123:fake' not in log_file.read_text(encoding='utf-8')
