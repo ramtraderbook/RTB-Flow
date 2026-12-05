@@ -73,10 +73,34 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: false
-      - name: Install upstream Windows Cap'n Proto prerequisites
-        uses: ./.github/actions/install-capnp
-        with:
-          cache-enabled: 'false'
+      - name: Stage official Windows Cap'n Proto 1.5.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = (& bash scripts/tool-version.sh capnp).Trim()
+          if ($LASTEXITCODE -ne 0 -or $expected -ne '1.5.0') { throw 'Unexpected upstream capnp pin' }
+          $root = Join-Path $env:RUNNER_TEMP 'publisher-control'
+          $archive = Join-Path $root 'capnp-1.5.0.zip'
+          $stage = Join-Path $root 'capnp-1.5.0'
+          if ((Test-Path $archive) -or (Test-Path $stage)) { throw 'Capnp staging already exists' }
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Invoke-WebRequest -Uri 'https://capnproto.org/capnproto-c++-win32-1.5.0.zip' -OutFile $archive
+          # Project-pinned observed official HTTPS bytes, not an upstream signed checksum.
+          $archiveHash = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($archiveHash -ne '21501909dc051347563d4e83394eb848204f558e959501c8061dbeaaf0651988') { throw 'Capnp archive SHA256 mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $stage
+          $bin = Join-Path $stage 'capnproto-tools-win32-1.5.0'
+          $exe = Join-Path $bin 'capnp.exe'
+          foreach ($required in @($exe, (Join-Path $bin 'capnpc-c++.exe'), (Join-Path $stage 'capnproto-c++-1.5.0/src/capnp/stream.capnp'))) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Official capnp component missing: $required" }
+          }
+          # Core schema imports require the source include directory to be passed with -I;
+          # presence alone does not establish that the upstream build supplies that flag.
+          $actual = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne "Cap'n Proto version $expected") { throw "capnp version mismatch: expected $expected, got $actual" }
+          Write-Host "Staged capnp=$exe version=$actual archive SHA256=$archiveHash"
+          "PUBLISHER_CAPNP=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Verify compiler, SDK and declared tools
         shell: pwsh
         run: |
@@ -104,9 +128,11 @@ jobs:
           cargo --version
           $expected = (& bash scripts/tool-version.sh capnp).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $expected) { throw 'upstream capnp version unavailable' }
-          $actual = (& capnp --version | Out-String).Trim()
-          if ($actual -ne "Cap'n Proto version $expected") { throw "capnp version mismatch: expected $expected, got $actual" }
-          Write-Host "MSVC=$vs SDK=$sdk $actual Python=$python"
+          $selected = (Get-Command capnp -CommandType Application).Source
+          if ($selected -ne $env:PUBLISHER_CAPNP) { throw "capnp executable selection mismatch: $selected" }
+          $actual = (& $selected --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne "Cap'n Proto version $expected") { throw "capnp version mismatch: expected $expected, got $actual" }
+          Write-Host "MSVC=$vs SDK=$sdk capnp=$selected $actual Python=$python"
       - name: Prefetch locked Rust dependencies
         run: |
           set -euo pipefail

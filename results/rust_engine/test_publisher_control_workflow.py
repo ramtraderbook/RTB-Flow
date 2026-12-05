@@ -51,7 +51,7 @@ def test_manual_recipe_is_pinned_and_fail_closed():
     assert 'working-directory: upstream' not in text
     assert 'working-directory: ${{ github.workspace }}' in text
     assert text.index('Checkout public upstream tag') < text.index('Checkout verifier')
-    assert 'uses: ./.github/actions/install-capnp' in text
+    assert 'uses: ./.github/actions/install-capnp' not in text
     assert 'uses: ./upstream/.github/actions/install-capnp' not in text
     assert 'path: upstream' not in text
     assert '$source = $env:GITHUB_WORKSPACE' in text
@@ -60,6 +60,43 @@ def test_manual_recipe_is_pinned_and_fail_closed():
                       'pip install nautilus', 'uv sync'):
         assert forbidden not in text, forbidden
 
+
+
+def test_windows_capnp_is_staged_and_selected_before_build():
+    text = WORKFLOW.read_text(encoding='utf-8')
+    assert 'https://capnproto.org/capnproto-c++-win32-1.5.0.zip' in text
+    assert 'capnproto-tools-win32-1.5.0' in text
+    assert '$env:PUBLISHER_CAPNP' in text
+    assert '(Get-Command capnp -CommandType Application).Source' in text
+    assert '$actual -ne "Cap\'n Proto version $expected"' in text
+    assert 'capnp executable selection mismatch' in text
+    assert text.index('capnp executable selection mismatch') < text.index('cargo fetch --locked')
+
+
+def test_capnp_archive_digest_rejected_before_extraction(tmp_path):
+    text = WORKFLOW.read_text(encoding='utf-8')
+    stage = text[text.index('- name: Stage official Windows Cap\'n Proto 1.5.0'):text.index('- name: Verify compiler, SDK and declared tools')]
+    digest = '21501909dc051347563d4e83394eb848204f558e959501c8061dbeaaf0651988'
+    assert digest in stage
+    assert stage.index('Get-FileHash $archive -Algorithm SHA256') < stage.index('Expand-Archive')
+    assert "throw 'Capnp archive SHA256 mismatch'" in stage
+    assert 'capnpc-c++.exe' in stage
+    assert 'capnproto-c++-1.5.0/src/capnp/stream.capnp' in stage
+    # Execute the actual guard on modified bytes, intercepting extraction.
+    start = stage.index('$archiveHash =')
+    end = stage.index('\n          $bin =', start)
+    fragment = stage[start:end]
+    archive = tmp_path / 'tampered.zip'
+    archive.write_bytes(b'not the verified archive')
+    marker = tmp_path / 'extracted'
+    script = ("$ErrorActionPreference = 'Stop'\n"
+              f"$archive = '{archive.as_posix()}'\n$stage = '{tmp_path.as_posix()}'\n"
+              f"function Expand-Archive {{ Set-Content -LiteralPath '{marker.as_posix()}' -Value extracted }}\n"
+              + fragment)
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert 'Capnp archive SHA256 mismatch' in result.stderr
+    assert not marker.exists()
 
 
 def test_locked_build_launcher_wiring():
