@@ -92,6 +92,64 @@ def test_failed_set_does_not_record_and_preserves_return_and_error():
     assert obj._store == {'a': 3}
 
 
+def test_snapshot_assignment_order_and_overwrite_are_observed():
+    def run(writes):
+        mod = observer()
+        cls = adapter()
+        def snapshot(self, tf, values):
+            for key, value in values:
+                self._store[key] = value
+        cls.set_snapshot = snapshot
+        mod.attach(cls)
+        obj = cls()
+        obj.set_snapshot('5m', writes)
+        return obj._store, mod.report()
+
+    forward = [('a', 1), ('b', 2)]
+    reverse = list(reversed(forward))
+    first, first_report = run(forward)
+    second, second_report = run(reverse)
+    third, third_report = run([('a', 0), *forward])
+    assert first == second == third == {'a': 1, 'b': 2}
+    assert first_report == digest(forward)
+    assert second_report == digest(reverse)
+    assert first_report['sha256'] != second_report['sha256']
+    assert third_report == digest([('a', 0), *forward])
+    assert third_report['total'] == 3
+    assert third_report['sha256'] != first_report['sha256']
+
+
+def test_failed_snapshot_keeps_successful_prefix():
+    mod = observer()
+    cls = adapter()
+    def snapshot(self, tf, values):
+        self._store['a'] = 1
+        self._store['b'] = 2
+        raise ValueError('snapshot failed')
+    cls.set_snapshot = snapshot
+    mod.attach(cls)
+    obj = cls()
+    with pytest.raises(ValueError, match='snapshot failed'):
+        obj.set_snapshot('5m', None)
+    assert obj._store == {'a': 1, 'b': 2}
+    assert mod.report() == digest([('a', 1), ('b', 2)])
+
+
+def test_direct_mapping_operations_and_dict_bypass_rejection():
+    mod = observer()
+    cls = adapter()
+    mod.attach(cls)
+    obj = cls()
+    obj._store.update({'a': 1, 'b': 2})
+    obj._store['a'] = 3
+    assert dict(obj._store) == {'a': 3, 'b': 2}
+    assert obj._store.copy() == {'a': 3, 'b': 2}
+    with pytest.raises(TypeError):
+        dict.__setitem__(obj._store, 'c', 4)
+    assert mod.report() == digest([('a', 1), ('b', 2), ('a', 3)])
+    assert digest([('a', 1), ('b', 2)])['sha256'] == '9824dc89d20f219163d94ca3df325df65d4687a9da5e4d211cfd6d3c53fdcbea'
+
+
 def test_unknown_type_rejected():
     with pytest.raises(TypeError):
         digest([('x', object())])

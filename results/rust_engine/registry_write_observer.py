@@ -1,13 +1,17 @@
 """Experimental process-local write trace; not a publication or timing oracle.
 
-Load by path, call attach(RegistryAdapter) once, then report(). A report with
-zero total is not evidence. Unsupported values raise TypeError after the
-original successful write, so discard that run. Snapshot observation assumes
-the documented direct-write implementation and plain production values.
+Load by path, call attach(RegistryAdapter) before constructing fresh adapters,
+then report(). A zero total is not evidence. Python-level store assignments are
+recorded after mutation; unsupported values raise TypeError and invalidate the
+run. The mapping proxy rejects dict-specific C APIs, but cannot detect store
+replacement or writes through retained references or arbitrary C extensions;
+such runs are outside this probe. No checkpoint, Data publication or timing
+claim is made. Framing and plain set digests are unchanged; snapshot digests now
+represent actual writes, so earlier L60 hashes are not comparable evidence.
 """
 import functools
 import hashlib
-import inspect
+from collections.abc import MutableMapping
 import struct
 
 _hash = hashlib.sha256()
@@ -57,41 +61,46 @@ def _record(key, value):
     _total += 1
 
 
+class _ObservedStore(MutableMapping):
+    """Mapping proxy: ordinary assignments and update go through one hook."""
+
+    def __init__(self, store):
+        self._data = store
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+        _record(key, value)
+
+    def __delitem__(self, key):
+        del self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+    def copy(self):
+        return self._data.copy()
+
+
 def attach(adapter_class):
-    """Wrap the two documented writers on this class in this process only."""
+    """Instrument fresh instances of this class in this process only."""
     if adapter_class in _attached:
         raise ValueError('adapter class already attached')
-    original_set = adapter_class.set
-    original_snapshot = adapter_class.set_snapshot
-    set_signature = inspect.signature(original_set)
-    snapshot_signature = inspect.signature(original_snapshot)
+    original_init = adapter_class.__init__
 
-    @functools.wraps(original_set)
-    def observed_set(*args, **kwargs):
-        result = original_set(*args, **kwargs)
-        bound = set_signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        _record(bound.arguments['key'], bound.arguments['value'])
-        return result
+    @functools.wraps(original_init)
+    def observed_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        if type(self._store) is not dict or self._store:
+            raise TypeError('observer requires a fresh empty plain dict store')
+        self._store = _ObservedStore(self._store)
 
-    @functools.wraps(original_snapshot)
-    def observed_snapshot(*args, **kwargs):
-        result = original_snapshot(*args, **kwargs)
-        bound = snapshot_signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        obj = bound.arguments['self']
-        tf = bound.arguments['tf']
-        keys = (f'cvd_{tf}', f'cvd_percentile_{tf}', f'cvd_change_{tf}',
-                f'cvd_direction_{tf}', f'cvd_divergence_{tf}',
-                f'cvd_divergence_{tf}_bars_ago', f'cvd_divergence_{tf}_strength',
-                f'cvd_divergence_hidden_{tf}', f'cvd_divergence_hidden_{tf}_bars_ago',
-                f'cvd_divergence_hidden_{tf}_strength', f'cvd_history_{tf}')
-        for key in keys:
-            _record(key, obj._store[key])
-        return result
-
-    adapter_class.set = observed_set
-    adapter_class.set_snapshot = observed_snapshot
+    adapter_class.__init__ = observed_init
     _attached.add(adapter_class)
 
 
