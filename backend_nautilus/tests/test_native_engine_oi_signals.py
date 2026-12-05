@@ -171,6 +171,63 @@ def test_bar_timestamp_boundaries(pair, ns):
     close(actor, registry, engine, '5m', ns, 1000.0, 1.0)
 
 
+def test_mature_active_squeeze_first_close_after_restore(monkeypatch, tmp_path):
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = OISignalsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='oi_signals')
+    actor._oi_lookup, host._oi_lookup = Lookup(), Lookup()
+    for cls in (OISignalsActor, NativeEngineActor):
+        monkeypatch.setattr(cls, 'subscribe_trade_ticks', lambda *_: None)
+        monkeypatch.setattr(cls, 'subscribe_bars', lambda *_: None)
+    actor.on_start(); host.on_start()
+    base = START // 300000 * 300000
+
+    def deliver(target, registry, index, oi, close_price):
+        ts = base + index * 300000
+        target._oi_lookup.values[ts] = oi
+        registry.set('delta_5m', 1.0)
+        registry.events.clear()
+        value = bar(ts, '5m')
+        value.open, value.close = 100.0, close_price
+        target.on_bar(value)
+        return list(registry.events)
+
+    for i in range(23):
+        oi = 1000.0 + i if i < 20 else 1019.0 - (i - 19)
+        price = 110.0 if i < 20 else 101.0
+        expected = deliver(actor, left, i, oi, price)
+        actual = deliver(host, right, i, oi, price)
+        assert_writes_equal(actual, expected)
+        if i == 19:
+            assert dict(expected)['oi_alignment_5m'] == 'BULLISH'
+            assert dict(expected)['oi_squeeze_5m'] is False
+        if i == 22:
+            assert dict(expected)['oi_squeeze_5m'] is True
+            assert dict(expected)['oi_squeeze_5m_bars'] == 3
+
+    checkpoint = pickle.dumps(host._engine)
+    resumed = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='oi_signals')
+    resumed._oi_lookup = Lookup()
+    resumed.on_start()
+    resumed._engine = pickle.loads(checkpoint)
+    negative = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='oi_signals')
+    negative._oi_lookup = Lookup()
+    negative.on_start()
+    negative._engine = pickle.loads(checkpoint)
+    expected = deliver(actor, left, 23, 1015.0, 101.0)
+    actual = deliver(resumed, resumed._registry, 23, 1015.0, 101.0)
+    assert_writes_equal(actual, expected)
+    assert len(actual) == 9
+    assert dict(actual)['oi_squeeze_5m'] is True
+    assert dict(actual)['oi_squeeze_5m_bars'] == 4
+    assert dict(actual)['oi_shorts_exiting_5m'] is True
+    changed = deliver(negative, negative._registry, 23, 1020.0, 101.0)
+    assert dict(changed)['oi_squeeze_5m'] is False
+    assert dict(changed)['oi_alignment_5m'] == 'BULLISH'
+    with pytest.raises(AssertionError):
+        assert_writes_equal(changed, expected)
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     checkpoint = list(pickle.loads(engine.__getstate__()))
