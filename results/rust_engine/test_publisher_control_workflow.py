@@ -73,7 +73,8 @@ def test_windows_capnp_is_staged_and_selected_before_build():
     assert text.index('capnp executable selection mismatch') < text.index('cargo fetch --locked')
 
 
-def test_capnp_archive_digest_rejected_before_extraction(tmp_path):
+def test_capnp_archive_digest_rejected_before_extraction(tmp_path, monkeypatch):
+    monkeypatch.setenv('PATH', str(Path(os.environ['SystemRoot']) / 'System32'))
     text = WORKFLOW.read_text(encoding='utf-8')
     stage = text[text.index('- name: Stage official Windows Cap\'n Proto 1.5.0'):text.index('- name: Verify compiler, SDK and declared tools')]
     digest = '21501909dc051347563d4e83394eb848204f558e959501c8061dbeaaf0651988'
@@ -93,7 +94,8 @@ def test_capnp_archive_digest_rejected_before_extraction(tmp_path):
               f"$archive = '{archive.as_posix()}'\n$stage = '{tmp_path.as_posix()}'\n"
               f"function Expand-Archive {{ Set-Content -LiteralPath '{marker.as_posix()}' -Value extracted }}\n"
               + fragment)
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], capture_output=True, text=True)
+    powershell = Path(os.environ['SystemRoot']) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+    result = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-Command', script], capture_output=True, text=True)
     assert result.returncode != 0
     assert 'Capnp archive SHA256 mismatch' in result.stderr
     assert not marker.exists()
