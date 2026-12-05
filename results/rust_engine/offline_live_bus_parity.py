@@ -3,12 +3,13 @@ import hashlib
 import socket
 from contextlib import contextmanager
 from collections.abc import MutableMapping
+from fnmatch import fnmatchcase
 
 import nautilus_trader
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import MessageBus, TestClock
 from nautilus_trader.data.engine import DataEngine
-from nautilus_trader.model.data import TradeTick
+from nautilus_trader.model.data import Bar, TradeTick
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
@@ -108,17 +109,25 @@ def offline_fence(monkeypatch):
         yield guard
 
 
-def run_probe(ticks, monkeypatch, tmp_path):
+def run_probe(ticks, monkeypatch, tmp_path, *, mixed=False):
     with offline_fence(monkeypatch) as guard:
-        return _run_probe(ticks, guard, tmp_path)
+        return _run_probe(ticks, guard, tmp_path, mixed=mixed)
 
 
-def _run_probe(ticks, monkeypatch, tmp_path):
+def _run_probe(ticks, monkeypatch, tmp_path, *, mixed=False):
     assert nautilus_trader.__version__ == '1.231.0', 'requires Nautilus 1.231.0'
     ticks = tuple(ticks)
-    if not ticks or any(type(t) is not TradeTick or t.instrument_id != INSTRUMENT for t in ticks):
-        raise ValueError('expected nonempty BTCUSDT-PERP.BINANCE TradeTick tape')
-    if any(t.ts_event != t.ts_init for t in ticks) or any(a.ts_event > b.ts_event for a, b in zip(ticks, ticks[1:])):
+    if not ticks or any(
+        not ((type(t) is TradeTick and t.instrument_id == INSTRUMENT) or
+             (mixed and type(t) is Bar and t.bar_type.instrument_id == INSTRUMENT
+              and str(t.bar_type).endswith('-EXTERNAL')))
+        for t in ticks
+    ):
+        raise ValueError('expected nonempty BTCUSDT-PERP.BINANCE TradeTick tape or external bars in mixed mode')
+    if (any(t.ts_event - t.ts_init not in ((0, 1) if type(t) is Bar else (0,))
+            for t in ticks)
+            or any(a.ts_event > b.ts_event or a.ts_init > b.ts_init
+                   for a, b in zip(ticks, ticks[1:]))):
         raise ValueError('incompatible or nonmonotone timestamp tape')
     start = ticks[0].ts_event
     results = {}
@@ -162,13 +171,33 @@ def _run_probe(ticks, monkeypatch, tmp_path):
             before = store.count
             checkpoints = []
             delta = []
+            event_writes = []
+            topics = {}
+            subscriber_counts = []
             for tick in ticks:
+                if mixed:
+                    topic = (f'data.bars.{tick.bar_type}' if type(tick) is Bar else
+                             f'data.trades.{INSTRUMENT.venue}.{INSTRUMENT.symbol}')
+                    matches = [s for s in bus.subscriptions() if fnmatchcase(topic, s.topic)
+                               and getattr(s.handler, '__self__', None) in actors]
+                    if not matches:
+                        raise ValueError(f'no live actor subscription for {topic}')
+                    topics[str(tick.bar_type) if type(tick) is Bar else 'trades'] = topic
+                    subscriber_counts.append(len(matches))
                 for handler in clock.advance_time(tick.ts_event): handler.handle()
-                bus.publish(topic=f'data.trades.{INSTRUMENT.venue}.{INSTRUMENT.symbol}', msg=tick)
+                event_before = store.count
+                if mixed:
+                    data_engine.process(tick)
+                else:
+                    bus.publish(topic=f'data.trades.{INSTRUMENT.venue}.{INSTRUMENT.symbol}', msg=tick)
+                event_writes.append(store.count - event_before)
                 checkpoints.append(store.hash.hexdigest())
                 delta.append(_encode(registry.get('delta_current_5m')).hex())
             _assert_isolated(bus, data_engine, strategy)
             results['on' if enabled else 'off'] = {'writes': store.count, 'tick_writes': store.count - before, 'digest': store.hash.hexdigest(), 'checkpoints': checkpoints, 'delta': delta, 'hosts': len(actors) if enabled else 0}
+            if mixed:
+                results['on' if enabled else 'off'].update(event_writes=event_writes, topics=topics,
+                                                           subscriber_counts=subscriber_counts)
         finally:
             for actor in reversed(started): actor.stop()
             _assert_isolated(bus, data_engine, strategy)
