@@ -8,6 +8,8 @@ publications and exception propagation; this is neither a patch nor eligibility.
 """
 import pytest
 
+from results.rust_engine.dispatch_probe.test_pair import IndicatorEngine
+
 
 class Publisher:
     def __init__(self, fused):
@@ -61,6 +63,113 @@ def exercise(fused, layout, mutate=False, fail=None):
     except ValueError as exc:
         result = (type(exc).__name__, str(exc))
     return effects, result, p.pairs
+
+
+def exercise_native(fused, scenario):
+    from nautilus_trader.model.enums import AggressorSide
+    from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
+
+    engine = IndicatorEngine()
+    publisher = Publisher(fused)
+    trace = []
+    active = {'nested': False}
+    paired_events = []
+
+    def checkpoint(label):
+        trace.append((label, engine.__getstate__()))
+
+    class Tick:
+        def __init__(self, name, timestamp):
+            self.name, self.timestamp = name, timestamp
+            self.calls = 0
+
+        @property
+        def trade_id(self):
+            self.calls += 1
+            trace.append((self.name, 'id', self.calls))
+            if scenario == 'error' and self.name == 'outer' and self.calls == 2:
+                raise ValueError('second')
+            return 'real'
+
+        @property
+        def ts_event(self): return self.timestamp
+        @property
+        def price(self): return 68000.0
+        @property
+        def size(self): return 2.0
+        @property
+        def aggressor_side(self): return AggressorSide.BUYER
+
+    def extract(tick, slot):
+        trace.append((tick.name, 'extract', slot))
+        checkpoint((tick.name, 'before', slot))
+        if scenario == 'nested' and tick.name == 'outer' and slot == 'delta' and not active['nested']:
+            active['nested'] = True
+            publisher.handlers[:] = [handlers['C'], handlers['observer'], handlers['D']]
+            publisher.publish(Tick('nested', 2_000_000_000))
+            checkpoint(('outer', 'after_nested'))
+        if str(tick.trade_id).startswith('NATIVE-CLOSE-'):
+            return None
+        return (_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size),
+                tick.aggressor_side == AggressorSide.SELLER)
+
+    def deliver(slot, effects):
+        trace.extend((slot, key, value) for key, value in effects)
+
+    def handler(slot):
+        def receive(tick):
+            args = extract(tick, slot)
+            if args is not None:
+                effects = getattr(engine, slot + '_on_trade')(*args)
+                if slot == 'delta' and effects:
+                    deliver(slot, effects)
+            if slot == 'delta':
+                checkpoint((tick.name, 'after', slot))
+        return receive
+
+    def observer(tick):
+        trace.append((tick.name, 'observer'))
+        checkpoint((tick.name, 'observer'))
+
+    handlers = {'C': handler('cvd'), 'D': handler('delta'), 'observer': observer}
+    publisher.supported = (handlers['C'], handlers['D'])
+    publisher.handlers[:] = ([handlers['C'], handlers['observer'], handlers['D']]
+                             if scenario == 'interposed' else
+                             [handlers['C'], handlers['D'], handlers['observer']])
+
+    def pair(first, second, tick):
+        publisher.pairs += 1
+        paired_events.append(tick.name)
+        engine.experimental_ordered_trade_dispatch(
+            ['cvd', 'delta'], 0, 0, 0.0, 0.0, False, tick, extract, deliver, lambda _: None)
+        checkpoint((tick.name, 'after', 'delta'))
+    publisher.pair = pair
+
+    try:
+        publisher.publish(Tick('outer', 1_000_000_000))
+        outcome = ('returned',)
+    except ValueError as error:
+        outcome = (type(error).__name__, str(error))
+    checkpoint('after_outer')
+    publisher.publish(Tick('recovery', 3_000_000_000))
+    checkpoint('after_recovery')
+    return trace, outcome, paired_events
+
+
+@pytest.mark.parametrize('scenario', ['nested', 'interposed', 'error'])
+def test_native_publication_owned_scenarios(scenario):
+    reference = exercise_native(False, scenario)
+    candidate = exercise_native(True, scenario)
+    assert reference[:2] == candidate[:2]
+    assert reference[2] == []
+    assert candidate[2] == ([] if scenario == 'interposed' else
+                            (['outer'] if scenario == 'nested' else ['outer', 'recovery']))
+    assert candidate[1] == (('ValueError', 'second') if scenario == 'error' else ('returned',))
+    if scenario == 'nested':
+        assert ('nested', 'observer') in candidate[0]
+        assert candidate[0].index(('nested', 'observer')) < candidate[0].index(('outer', 'id', 2))
+    if scenario == 'error':
+        assert ('recovery', 'extract', 'delta') in candidate[0]
 
 
 def test_nested_replacement_same_count_independently_resolves():
