@@ -104,7 +104,7 @@ def run_lane(monkeypatch, native):
 
 
 @pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
-def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False):
+def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane=None):
     from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
 
     path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
@@ -211,13 +211,19 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False):
                     bus.publish(TOPIC, tick('one', 1000000000))
                     bus.publish(TOPIC, tick('two', 2000000000))
                 sys.setprofile(old)
-                state = pickle.loads(shared.__getstate__())
             finally:
                 sys.setprofile(old)
                 engine.end()
+            try:
+                state = pickle.loads(shared.__getstate__())
+                registry = deepcopy(hosts['cvd']._registry._store)
+                selection = list(strategy._strategies)
+            finally:
                 engine.dispose()
-        return counts, state, events
+        return counts, state, events, registry, selection
 
+    if process_lane is not None:
+        return lane(process_lane)
     baseline = lane(False)
     assert baseline[0][method] == 0  # Ordinary subscriptions are the RED control.
     candidate = lane(True)
