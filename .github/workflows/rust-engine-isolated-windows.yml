@@ -13,7 +13,6 @@ jobs:
     timeout-minutes: 360
     env:
       RTB_WFO_REAL_SMOKE: '1'
-      RTB_FLOW_FORCE_CI_FIXTURE_DATA: '1'
       PYTHONDONTWRITEBYTECODE: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
       PIP_INDEX_URL: 'https://pypi.org/simple'
@@ -67,6 +66,8 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'BLOCKER: pinned binary or runtime identity unavailable' }
       - name: Run public PR fidelity gate in this checkout
+        env:
+          RTB_FLOW_FORCE_CI_FIXTURE_DATA: '1'
         shell: pwsh
         run: |
           # A clean checkout must not supply a prior verdict; the gate writes its own.
@@ -78,14 +79,28 @@ jobs:
           if ($code -ne 0) { exit $code }
           if (-not (Test-Path 'fidelity_gates_summary.json')) { throw 'BLOCKER: missing fidelity summary' }
           $summary = Get-Content -Raw 'fidelity_gates_summary.json' | ConvertFrom-Json -ErrorAction Stop
-          if ($summary.gate_status -ne 'passed' -or $summary.gate_scope -ne 'pr') { throw 'BLOCKER: PR fidelity summary did not pass' }
+          if ($summary.gate_status -ne 'passed' -or $summary.gate_scope -ne 'pr' -or $summary.returncode -ne 0 -or $summary.failed_gates.Count -ne 0 -or $summary.untested_gates.Count -ne 0) { throw 'BLOCKER: PR fidelity summary did not pass' }
+          $python = (python -c "import sys; print(sys.executable)")
+          if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath($summary.cwd) -ne [IO.Path]::GetFullPath((Get-Location).Path) -or [IO.Path]::GetFullPath($summary.python_executable) -ne [IO.Path]::GetFullPath($python)) { throw 'BLOCKER: gate identity mismatch' }
+          $digest = (Get-FileHash -Algorithm SHA256 'fidelity_gates_summary.json').Hash.ToLowerInvariant()
+          "RTB_WFO_SMOKE_GATE_SHA256=$digest" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Stage verified real WFO market input
         shell: pwsh
         run: |
-          # The CLI defaults to checkout/data, not the fixture helper root.
-          # momentum_long is disabled; the smoke asserts execution mode, not signals.
-          python -B results/rust_engine/stage_windows_wfo_inputs.py
+          $dataDir = Join-Path $env:TEMP ("rtb-wfo-" + [guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $dataDir -ErrorAction Stop | Out-Null
+          python -B results/rust_engine/stage_windows_wfo_inputs.py --data-dir $dataDir
           if ($LASTEXITCODE -ne 0) { throw 'BLOCKER: verified WFO inputs unavailable or invalid' }
+          "RTB_WFO_SMOKE_DATA_DIR=$dataDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run scoped Rust engine evidence tests
+        shell: pwsh
+        run: |
+          # Explicit bounded probes; no opt-in heavy tests or changed skips.
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -B -m pytest -o addopts= -rs -p no:asyncio -p pytest_asyncio.plugin results/rust_engine/test_publication_bus_wheel_contract.py results/rust_engine/test_offline_paper_native_assembly.py results/rust_engine/test_registry_write_observer.py results/rust_engine/test_expanded_depth_reference.py::test_unmodified_trapped_strategy_is_disabled results/rust_engine/test_expanded_depth_reference.py::test_original_disabled_composition_delivers_identical_depth results/rust_engine/test_isolated_windows_workflow.py results/rust_engine/test_win_scratch.py 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\rust-engine-pytest.log"
+          $code = $LASTEXITCODE
+          Write-Host "Rust engine pytest exit code: $code"
+          if ($code -ne 0) { exit $code }
       - name: Run full Nautilus suite including slow tests
         shell: pwsh
         run: |

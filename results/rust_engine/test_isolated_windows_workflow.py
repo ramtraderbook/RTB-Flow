@@ -54,7 +54,12 @@ def test_wfo_staging_and_async_plugin_contract():
     doc = yaml.load(WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
     job = doc['jobs']['full-suite']
     assert job['env']['RTB_WFO_REAL_SMOKE'] == '1'
-    assert 'FORCE_CI_FIXTURE_DATA' not in job['env']
+    assert 'RTB_FLOW_FORCE_CI_FIXTURE_DATA' not in job['env']
+    gate = next(step for step in job['steps'] if step.get('name') == 'Run public PR fidelity gate in this checkout')
+    assert gate['env']['RTB_FLOW_FORCE_CI_FIXTURE_DATA'] == '1'
+    text = WORKFLOW.read_text(encoding='utf-8')
+    for value in ('RTB_WFO_SMOKE_DATA_DIR', 'RTB_WFO_SMOKE_GATE_SHA256', '$env:TEMP', '--data-dir', 'python_executable', 'summary.cwd'):
+        assert value in text
     text = WORKFLOW.read_text(encoding='utf-8')
     assert 'pytest-asyncio' in text
     assert 'pytest_asyncio.plugin' in text
@@ -177,6 +182,122 @@ def test_verified_archive_uses_canonical_parquet_contract(tmp_path):
     assert df['price'].tolist() == [100.0]
     assert df['quantity'].tolist() == [0.5]
     assert df['is_buyer_maker'].tolist() == [False]
+
+
+def test_oi_contract_and_unsafe_destination(tmp_path):
+    stager = _stager()
+    root = tmp_path / 'empty'
+    root.mkdir()
+    assert stager.validate_data_root(root) == root.resolve()
+    with pytest.raises(ValueError):
+        stager.validate_data_root(Path('relative'))
+    (root / 'existing').touch()
+    with pytest.raises(ValueError):
+        stager.validate_data_root(root)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as archive:
+        rows = ['create_time,symbol,sum_open_interest,sum_open_interest_value']
+        rows += [f'{t:%Y-%m-%d %H:%M:%S},BTCUSDT,123.5,1000' for t in pd.date_range('2026-03-01', periods=288, freq='5min')]
+        archive.writestr('BTCUSDT-metrics-2026-03-01.csv', '\n'.join(rows))
+    data = buf.getvalue()
+    with pytest.raises(ValueError, match='checksum'):
+        stager.stage_oi_day('2026-03-01', data, '0' * 64, tmp_path)
+    assert not (tmp_path / 'btcusdt/oi_history/2026-03-01.parquet').exists()
+    stager.stage_oi_day('2026-03-01', data, hashlib.sha256(data).hexdigest(), tmp_path)
+    df = pd.read_parquet(tmp_path / 'btcusdt/oi_history/2026-03-01.parquet')
+    assert len(df) == 288 and df.timestamp.dtype == 'int64' and df.sum_open_interest.dtype == 'float64'
+    assert df.timestamp.iloc[0] == 1772323200000 and (df.sum_open_interest == 123.5).all()
+
+
+def test_oi_rejects_noncanonical_utc_text(tmp_path):
+    stager = _stager()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as archive:
+        rows = ['create_time,symbol,sum_open_interest']
+        rows += [f'{t:%Y-%m-%d %H:%M:%S},BTCUSDT,123.5' for t in pd.date_range('2026-03-01', periods=288, freq='5min')]
+        rows[1] = '2026-3-1 00:00:00,BTCUSDT,123.5'
+        archive.writestr('BTCUSDT-metrics-2026-03-01.csv', '\n'.join(rows))
+    data = buf.getvalue()
+    with pytest.raises(ValueError):
+        stager.stage_oi_day('2026-03-01', data, hashlib.sha256(data).hexdigest(), tmp_path)
+    assert not (tmp_path / 'btcusdt/oi_history/2026-03-01.parquet').exists()
+
+
+def test_scoped_evidence_is_required_independently_of_stock_suite():
+    steps = yaml.load(WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs']['full-suite']['steps']
+    scoped = next(s for s in steps if s.get('name') == 'Run scoped Rust engine evidence tests')
+    script = scoped['run']
+    for name in ('test_publication_bus_wheel_contract.py', 'test_offline_paper_native_assembly.py',
+                 'test_registry_write_observer.py', 'test_expanded_depth_reference.py',
+                 'test_isolated_windows_workflow.py', 'test_win_scratch.py'):
+        assert 'results/rust_engine/' + name in script
+    assert 'rust-engine-pytest.log' in script and '$code = $LASTEXITCODE' in script
+    assert 'if ($code -ne 0) { exit $code }' in script
+    assert 'if' not in scoped and 'continue-on-error' not in scoped
+    assert steps.index(scoped) < next(i for i, s in enumerate(steps) if s.get('name') == 'Run full Nautilus suite including slow tests')
+    assert 'test_expanded_composition_delivers_identical_depth' not in script
+
+
+@pytest.mark.parametrize('bad', ['missing', 'duplicate', 'nan', 'negative', 'symbol', 'odd_zip'])
+def test_oi_rejects_invalid_archive_before_writing(tmp_path, bad):
+    stager = _stager()
+    rows = [f'{t:%Y-%m-%d %H:%M:%S},BTCUSDT,123.5' for t in pd.date_range('2026-03-01', periods=288, freq='5min')]
+    if bad == 'missing': rows.pop()
+    if bad == 'duplicate': rows[1] = rows[0]
+    if bad == 'nan': rows[0] = rows[0].replace('123.5', 'NaN')
+    if bad == 'negative': rows[0] = rows[0].replace('123.5', '-1')
+    if bad == 'symbol': rows[0] = rows[0].replace('BTCUSDT', 'ETHUSDT')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as archive:
+        archive.writestr('BTCUSDT-metrics-2026-03-01.csv', 'create_time,symbol,sum_open_interest\n' + '\n'.join(rows))
+        if bad == 'odd_zip': archive.writestr('extra.csv', 'unexpected')
+    data = buf.getvalue()
+    with pytest.raises(ValueError):
+        stager.stage_oi_day('2026-03-01', data, hashlib.sha256(data).hexdigest(), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('published', ['', '0' * 64 + ' *wrong.zip'])
+def test_main_rejects_bad_published_oi_checksum(tmp_path, monkeypatch, published):
+    import httpx
+    stager = _stager()
+    root = tmp_path / 'stage'
+    root.mkdir()
+    trade = _archive(1772323200000)
+    requested = []
+    def respond(request):
+        url = str(request.url)
+        requested.append(url)
+        if 'aggTrades' in url:
+            body = (hashlib.sha256(trade).hexdigest() + ' *BTCUSDT-aggTrades-2026-03-01.zip').encode() if url.endswith('.CHECKSUM') else trade
+        else:
+            body = published.encode()
+        return httpx.Response(200, content=body, request=request)
+    client = httpx.Client
+    monkeypatch.setattr(stager.httpx, 'Client', lambda **kwargs: client(transport=httpx.MockTransport(respond), trust_env=False))
+    monkeypatch.setattr(sys, 'argv', ['stage', '--data-dir', str(root)])
+    with pytest.raises(ValueError, match='published checksum'):
+        stager.main()
+    assert requested[-1].endswith('BTCUSDT-metrics-2026-03-01.zip.CHECKSUM')
+    assert not (root / 'btcusdt/oi_history/2026-03-01.parquet').exists()
+
+
+def test_root_reparse_preflight_and_outside_temp(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    stager = _stager()
+    with pytest.raises(ValueError):
+        stager.validate_data_root(stager.ROOT)
+    root = tmp_path / 'reparse'
+    root.mkdir()
+    original = Path.lstat
+    def fake_lstat(path):
+        if path == root:
+            return SimpleNamespace(st_file_attributes=0x400, st_mode=original(path).st_mode)
+        return original(path)
+    monkeypatch.setattr(Path, 'lstat', fake_lstat)
+    with pytest.raises(ValueError, match='reparse'):
+        stager.validate_data_root(root)
+    assert not list(root.iterdir())
 
 
 def test_rejects_bad_checksum_and_wrong_day(tmp_path):
