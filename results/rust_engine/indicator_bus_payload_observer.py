@@ -1,8 +1,11 @@
-"""Experimental subscriber for CVD/Delta constructor arguments and deliveries.
+"""Experimental typed-Data subscriber; not evidence that a publisher emitted.
 
-Install before construction; close restores the two constructors. This captures
-constructor arguments, not public timestamp accessors or all publications.
-Overlapping observers are unsupported. Unsupported values fail closed.
+Default covers CVD/Delta. Expanded adds OHLCV, PriceLevels, VWAP, Volume,
+Trades and aggTrade extras. Other classes/topics are not observed. Metadata:
+OHLCV/Volume/Trades use five tf values; PriceLevels uses 5m/15m/1h;
+VWAP has none; extras use source vpin or the five timeframes. Install before
+construction; close restores constructors. Captures constructor arguments, not
+public timestamp accessors. Overlapping observers and unsupported values fail.
 """
 import hashlib
 import importlib.util
@@ -24,7 +27,7 @@ _CLASSES = (CVDSnapshot, DeltaSnapshot)
 
 
 class _Observer:
-    def __init__(self, bus):
+    def __init__(self, bus, expanded=False):
         self._bus = bus
         self._events = []
         self._hash = hashlib.sha256()
@@ -33,7 +36,20 @@ class _Observer:
         self._captured = {}
         self._closed = False
         try:
-            for cls in _CLASSES:
+            specs = [(cls, 'tf', _TIMEFRAMES) for cls in _CLASSES]
+            if expanded:
+                from backend_nautilus.indicators.general.ohlcv_actor import OHLCVSnapshot
+                from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsSnapshot
+                from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
+                from backend_nautilus.indicators.general.general_accumulators_actor import VolumeSnapshot, TradesSnapshot
+                from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasSnapshot
+                specs += [(OHLCVSnapshot, 'tf', _TIMEFRAMES),
+                          (PriceLevelsSnapshot, 'tf', _TIMEFRAMES[:3]),
+                          (VWAPSnapshot, None, (None,)),
+                          (VolumeSnapshot, 'tf', _TIMEFRAMES),
+                          (TradesSnapshot, 'tf', _TIMEFRAMES),
+                          (AggTradeOrderFlowExtrasSnapshot, 'source', ('vpin',) + _TIMEFRAMES)]
+            for cls, _, _ in specs:
                 original = cls.__new__
                 if getattr(original, '_indicator_observer_wrapper', False):
                     raise RuntimeError('overlapping indicator observers are unsupported')
@@ -41,6 +57,8 @@ class _Observer:
                 def wrapper(subcls, *args, _original=original, _signature=signature, **kwargs):
                     bound = _signature.bind(subcls, *args, **kwargs)
                     obj = _original(subcls, *args, **kwargs)
+                    if expanded and (type(bound.arguments['ts_event']) is not int or type(bound.arguments['ts_init']) is not int):
+                        raise TypeError('unsupported constructor timestamps')
                     identity = id(obj)
                     def cleanup(ref, identity=identity):
                         entry = self._captured.get(identity)
@@ -53,9 +71,10 @@ class _Observer:
                 self._originals[cls] = original
                 cls.__new__ = staticmethod(wrapper)
             topics = []
-            for cls in _CLASSES:
-                for tf in _TIMEFRAMES:
-                    topic = 'data.' + DataType(cls, metadata={'tf': tf}).topic
+            for cls, axis, values in specs:
+                for value in values:
+                    metadata = {axis: value} if axis is not None else None
+                    topic = 'data.' + DataType(cls, metadata=metadata).topic
                     def handler(payload, topic=topic, cls=cls):
                         if type(payload) is not cls:
                             raise TypeError('unexpected payload class on indicator topic')
@@ -94,5 +113,7 @@ class _Observer:
                 'events': tuple(self._events), 'public_timestamp_accessors': 'not demonstrated'}
 
 
-def attach(bus):
-    return _Observer(bus)
+def attach(bus, *, expanded=False):
+    if type(expanded) is not bool:
+        raise TypeError('expanded must be bool')
+    return _Observer(bus, expanded=expanded)

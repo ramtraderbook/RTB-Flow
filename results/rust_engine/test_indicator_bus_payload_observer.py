@@ -102,6 +102,61 @@ def test_constructor_kwargs_and_cleanup():
     assert DeltaSnapshot.__new__ is original
 
 
+def test_expanded_stock_topics_order_and_cleanup():
+    from backend_nautilus.indicators.general.ohlcv_actor import OHLCVSnapshot
+    from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsSnapshot
+    from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
+    from backend_nautilus.indicators.general.general_accumulators_actor import VolumeSnapshot, TradesSnapshot
+    from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasSnapshot
+    classes = (OHLCVSnapshot, PriceLevelsSnapshot, VWAPSnapshot, VolumeSnapshot, TradesSnapshot, AggTradeOrderFlowExtrasSnapshot)
+    originals = [cls.__new__ for cls in classes]
+    b = bus()
+    with observer_module().attach(b, expanded=True) as probe:
+        objects = [OHLCVSnapshot('X', '5m', 10, 11, {'close': 1.0}),
+                   PriceLevelsSnapshot('X', 10, 11, {'high': 2.0}, '5m'),
+                   VWAPSnapshot('X', 10, 11, {'vwap': 3.0}),
+                   VolumeSnapshot('X', '5m', 10, 11, {'volume': 4.0}),
+                   TradesSnapshot('X', '5m', 10, 11, {'trades': 5}),
+                   AggTradeOrderFlowExtrasSnapshot('X', 10, 11, {'vpin': 6.0}, 'vpin')]
+        topics = [topic(OHLCVSnapshot), topic(PriceLevelsSnapshot),
+                  'data.' + DataType(VWAPSnapshot).topic, topic(VolumeSnapshot), topic(TradesSnapshot),
+                  'data.' + DataType(AggTradeOrderFlowExtrasSnapshot, metadata={'source': 'vpin'}).topic]
+        for t, obj in zip(topics, objects):
+            b.publish(t, obj)
+        assert [event[0] for event in probe.report()['events']] == topics
+        assert probe.report()['total'] == 6
+        with pytest.raises(TypeError):
+            b.publish(topic(OHLCVSnapshot), objects[1])
+        objects[0].bar_dict['bad'] = object()
+        with pytest.raises(TypeError):
+            b.publish(topic(OHLCVSnapshot), objects[0])
+        assert probe.report()['total'] == 6
+    assert [cls.__new__ for cls in classes] == originals
+
+
+def test_expanded_digests_and_constructor_failure_cleanup():
+    from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
+    b = bus()
+    t = 'data.' + DataType(VWAPSnapshot).topic
+    original = VWAPSnapshot.__new__
+    def run(events):
+        with observer_module().attach(b, expanded=True) as probe:
+            for event, init, value in events:
+                b.publish(t, VWAPSnapshot('X', event, init, {'v': value}))
+            return probe.report()['sha256']
+    baseline = run([(10, 11, 1.0), (12, 13, 2.0)])
+    for variant in ([(12, 13, 2.0), (10, 11, 1.0)],
+                    [(9, 11, 1.0), (12, 13, 2.0)],
+                    [(10, 9, 1.0), (12, 13, 2.0)],
+                    [(10, 11, 1), (12, 13, 2.0)]):
+        assert run(variant) != baseline
+    with observer_module().attach(b, expanded=True) as probe:
+        with pytest.raises((TypeError, OverflowError)):
+            VWAPSnapshot('X', 1.5, 11, {})
+        assert not probe._captured
+    assert VWAPSnapshot.__new__ is original
+
+
 def test_unobserved_and_unknown_values_fail_closed():
     unobserved = delta()
     b = bus()
