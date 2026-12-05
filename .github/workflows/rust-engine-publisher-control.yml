@@ -1,0 +1,180 @@
+name: Rust engine publisher control (manual only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ github.workspace }}
+    env:
+      BUILD_MODE: release
+      COPY_TO_SOURCE: 'true'
+      CARGO_INCREMENTAL: '0'
+      HIGH_PRECISION: 'false'
+      PARALLEL_BUILD: 'false'
+    steps:
+      - name: Isolate tool state
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'publisher-control'
+          foreach ($entry in @('CARGO_HOME=cargo', 'RUSTUP_HOME=rustup', 'CARGO_TARGET_DIR=target', 'UV_CACHE_DIR=uv-cache', 'UV_PYTHON_INSTALL_DIR=uv-python', 'PIP_CACHE_DIR=pip-cache')) {
+            $pair = $entry.Split('=')
+            "$($pair[0])=$(Join-Path $root $pair[1])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+      - name: Checkout public upstream tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: nautechsystems/nautilus_trader
+          ref: refs/tags/v1.231.0
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout verifier
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          path: project
+      - name: Verify source identity and tracked cleanliness before build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse refs/tags/v1.231.0)" = d3e1685e979925d7b0ffacd1b3f442547686e18f
+          test "$(git cat-file -t refs/tags/v1.231.0)" = tag
+          test "$(git rev-parse refs/tags/v1.231.0^{commit})" = 27a8e54e7ac3c57d6cbf8891f0283dfbaee97317
+          test "$(git rev-parse HEAD)" = 27a8e54e7ac3c57d6cbf8891f0283dfbaee97317
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git log -1 --format='source commit %H%nsource subject %s'
+          git show -s --format='tag object %H%n%contents' refs/tags/v1.231.0
+          test "$(bash scripts/rust-toolchain.sh)" = 1.97.1
+          uv_version="$(bash scripts/uv-version.sh)"
+          test -n "$uv_version"
+          echo "UV_VERSION=$uv_version" >> "$GITHUB_ENV"
+      - name: Set up x64 CPython
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.4'
+          architecture: x64
+      - name: Set up pinned Rust MSVC toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6
+        with:
+          toolchain: '1.97.1'
+          target: x86_64-pc-windows-msvc
+          cache: false
+          override: false
+      - name: Set up upstream-pinned uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Install upstream Windows Cap'n Proto prerequisites
+        uses: ./.github/actions/install-capnp
+        with:
+          cache-enabled: 'false'
+      - name: Verify compiler, SDK and declared tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python).Source
+          & $python -c "import platform,struct,sys; assert platform.python_version() == '3.14.4' and struct.calcsize('P') == 8; print(sys.executable)"
+          if ($LASTEXITCODE -ne 0) { throw 'Wrong CPython' }
+          "PYO3_PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC x64 tools not installed' }
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+          if (-not (Test-Path $sdk) -or -not (Get-ChildItem $sdk -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'um\Windows.h') })) { throw 'Windows SDK headers not found' }
+          $clang = (Get-Command clang -ErrorAction Silently).Source
+          if (-not $clang) { throw 'clang missing' }
+          $llvmBin = Split-Path $clang
+          if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) { throw 'libclang.dll missing alongside clang' }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not (Get-Command capnp -ErrorAction Silently)) { throw 'capnp missing' }
+          if (-not (Get-Command rg -ErrorAction Silently)) { throw 'ripgrep missing' }
+          clang --version
+          $rustVersion = (& rustc --version --verbose | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $rustVersion -notmatch 'release: 1\.97\.1' -or $rustVersion -notmatch 'host: x86_64-pc-windows-msvc') { throw "Wrong Rust toolchain: $rustVersion" }
+          Write-Host $rustVersion
+          cargo --version
+          $expected = (& bash scripts/tool-version.sh capnp).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $expected) { throw 'upstream capnp version unavailable' }
+          $actual = (& capnp --version | Out-String).Trim()
+          if ($actual -ne "Cap'n Proto version $expected") { throw "capnp version mismatch: expected $expected, got $actual" }
+          Write-Host "MSVC=$vs SDK=$sdk $actual Python=$python"
+      - name: Prefetch locked Rust dependencies
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          cargo metadata --locked --offline --format-version 1 > /dev/null
+      - name: Build source wheel with Rust dependencies offline and immutable lock
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Upstream build.py accepts only its default 'stable' marker; rustup
+          # must choose the pinned rust-toolchain.toml rather than an env override.
+          Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+          $lock = (Resolve-Path Cargo.lock).Path
+          $before = (Get-FileHash $lock -Algorithm SHA256).Hash
+          # Capture the real executable before installing the isolated cargo shim.
+          $env:PUBLISHER_REAL_CARGO = (Get-Command cargo -CommandType Application).Source
+          if (-not [IO.Path]::IsPathRooted($env:PUBLISHER_REAL_CARGO)) { throw 'Cargo path is not absolute' }
+          $root = Join-Path $env:RUNNER_TEMP 'publisher-control'
+          $source = Join-Path $root 'shim-source'
+          $shim = Join-Path $root 'shim'
+          New-Item -ItemType Directory -Path $source, $shim | Out-Null
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'project/results/rust_engine/publisher_locked_cargo.py') (Join-Path $source 'cargo.py')
+          & $env:PYO3_PYTHON -c "import sys; from pip._vendor.distlib.scripts import ScriptMaker; m=ScriptMaker(sys.argv[1], sys.argv[2]); m.variants={''}; m.make('cargo.py')" $source $shim
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $shim 'cargo.exe'))) { throw 'Cargo shim creation failed' }
+          $env:PUBLISHER_CHECKOUT = (Resolve-Path $env:GITHUB_WORKSPACE).Path
+          $env:PUBLISHER_CARGO_LOG = Join-Path $root 'cargo-receipt.jsonl'
+          if (Test-Path $env:PUBLISHER_CARGO_LOG) { throw 'Cargo receipt already exists' }
+          $env:PATH = "$shim;$env:PATH"
+          (Get-Item $lock).IsReadOnly = $true
+          try {
+            uv build --wheel --python "$env:PYO3_PYTHON" --out-dir "$env:RUNNER_TEMP/publisher-control/wheels"
+            if ($LASTEXITCODE -ne 0) { throw 'Offline source wheel build failed' }
+            if (-not (Test-Path $env:PUBLISHER_CARGO_LOG)) { throw 'Nested cargo build evidence missing' }
+            $adapter = Join-Path $env:GITHUB_WORKSPACE 'project/results/rust_engine/publisher_locked_cargo.py'
+            & $env:PYO3_PYTHON -I $adapter --verify-receipt $env:PUBLISHER_CARGO_LOG $env:PUBLISHER_CHECKOUT
+            if ($LASTEXITCODE -ne 0) { throw 'Nested cargo build evidence missing or mismatched' }
+          } finally {
+            (Get-Item $lock).IsReadOnly = $false
+            if ((Get-FileHash $lock -Algorithm SHA256).Hash -ne $before) { throw 'Cargo.lock changed' }
+          }
+      - name: Verify source identity and tracked cleanliness after build
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 27a8e54e7ac3c57d6cbf8891f0283dfbaee97317
+          test "$(git rev-parse refs/tags/v1.231.0)" = d3e1685e979925d7b0ffacd1b3f442547686e18f
+          git status --porcelain --untracked-files=no
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Install freshly built wheel and verify imported extensions
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'publisher-control'
+          $wheels = @(Get-ChildItem (Join-Path $root 'wheels') -Filter 'nautilus_trader-*.whl')
+          if ($wheels.Count -ne 1) { throw "Expected exactly one fresh Nautilus wheel, got $($wheels.Count)" }
+          $venv = Join-Path $root 'verify-venv'
+          if (Test-Path $venv) { throw 'Verification venv already exists' }
+          & $env:PYO3_PYTHON -m venv $venv
+          if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
+          $verifyPython = Join-Path $venv 'Scripts/python.exe'
+          $env:PUBLISHER_VERIFY_VENV = $venv
+          & $verifyPython -I -c "import os,platform,struct,sys; assert os.path.samefile(sys.prefix, os.environ['PUBLISHER_VERIFY_VENV']); assert os.path.samefile(sys._base_executable, os.environ['PYO3_PYTHON']); assert platform.python_version() == '3.14.4' and struct.calcsize('P') == 8"
+          if ($LASTEXITCODE -ne 0) { throw 'Verification interpreter identity mismatch' }
+          uv pip install --python $verifyPython $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'fresh wheel installation failed' }
+          $verifier = Join-Path $env:GITHUB_WORKSPACE 'project/results/rust_engine/verify_publisher_wheel.py'
+          $source = $env:GITHUB_WORKSPACE
+          & $verifyPython -I $verifier $wheels[0].FullName --source-root $source
+          if ($LASTEXITCODE -ne 0) { throw 'wheel origin verification failed' }
