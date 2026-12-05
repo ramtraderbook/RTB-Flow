@@ -13,6 +13,11 @@ VERIFIER = Path(__file__).with_name('verify_publisher_wheel.py')
 WORKFLOW = Path(__file__).resolve().parents[2] / '.github/workflows/rust-engine-publisher-control.yml'
 
 
+def test_control_job_has_60_minute_timeout():
+    text = WORKFLOW.read_text(encoding='utf-8')
+    assert 'jobs:\n  control:\n    timeout-minutes: 60\n' in text
+
+
 def test_manual_recipe_is_pinned_and_fail_closed():
     text = WORKFLOW.read_text(encoding='utf-8')
     for required in (

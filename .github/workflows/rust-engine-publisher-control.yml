@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   control:
+    timeout-minutes: 60
     runs-on: windows-2022
     defaults:
       run:
