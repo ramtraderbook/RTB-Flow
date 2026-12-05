@@ -1,7 +1,9 @@
 """Synthetic feasibility probe; not a replacement for raw-identity parity."""
 from copy import deepcopy
 from decimal import Decimal
+from datetime import datetime, timezone
 from pathlib import Path
+import sys
 
 import yaml
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
@@ -9,6 +11,7 @@ from nautilus_trader.common.config import LoggingConfig
 from nautilus_trader.model.currencies import USDT
 from nautilus_trader.model.enums import AccountType, OmsType
 from nautilus_trader.model.identifiers import ClientId, TraderId, Venue
+from nautilus_trader.model.events import OrderFilled
 from nautilus_trader.model.objects import Money
 
 from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER, PlannerMode, plan_for_strategies
@@ -79,12 +82,39 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
         for actor in actors:
             engine.add_actor(actor)
         engine.add_strategy(strategy)
+        cash = []
+        previous_profile = sys.getprofile()
+
+        def settled_cash():
+            # Public account balance_total: settled USDT cash, not marked equity.
+            accounts = engine.cache.accounts()
+            assert len(accounts) == 1, f'expected one venue account, got {len(accounts)}'
+            balance = accounts[0].balance_total(USDT)
+            assert balance is not None, 'public USDT balance_total unavailable'
+            return Decimal(str(balance.as_double()))
+
+        def profile(frame, event, arg):
+            if (event == 'return' and frame.f_code is type(strategy).on_bar.__code__
+                    and frame.f_locals['self'] is strategy):
+                bar = frame.f_locals['bar']
+                if bar.bar_type == strategy._bar_type_5m:
+                    cash.append((int(bar.ts_event) // 1_000_000, settled_cash()))
+
         try:
             engine.add_data(tape['ticks'])
             engine.add_data(tape['bars'])
             engine.add_data(tape['depths'], client_id=ClientId('BINANCE'))
-            engine.run()
-            return list(evaluations), deepcopy(strategy.signals), engine.trader.generate_order_fills_report().copy()
+            try:
+                sys.setprofile(profile)
+                engine.run()
+            finally:
+                sys.setprofile(previous_profile)
+            final_cash = settled_cash()
+            fees = [Decimal(str(event.commission.as_double()))
+                    for order in engine.cache.orders() for event in order.events
+                    if isinstance(event, OrderFilled)]
+            return (list(evaluations), deepcopy(strategy.signals),
+                    engine.trader.generate_order_fills_report().copy(), cash, final_cash, fees)
         finally:
             engine.dispose()
 
@@ -93,11 +123,20 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
             for side, quantities in [('positive', (4.0, 1.0)), ('negative', (1.0, 4.0))]}
     target = 1785888300000
     # Establish the registered values in every lane before comparing causality.
-    for lane, (rows, signals, fills) in runs.items():
+    for lane, (rows, signals, fills, cash, final_cash, fees) in runs.items():
+        times = [timestamp for timestamp, _ in cash]
+        assert times and times == sorted(set(times)), (lane, times)
+        assert all(timestamp % 300_000 == 0 for timestamp in times), (lane, times)
+        assert set(row[0] for row in rows) <= set(times), (lane, rows, times)
+        assert all(value > 0 for _, value in cash) and final_cash > 0, (lane, cash, final_cash)
+        assert len({value for _, value in cash}) > 1, (lane, cash)
+        assert fees and all(fee > 0 for fee in fees), (lane, fees)
+        assert cash[0][1] == Decimal('500.0') and min(value for _, value in cash) < cash[0][1], (lane, cash, fees)
+        print(lane, 'settled USDT cash at 5m boundaries', cash, 'after engine completion', final_cash, 'fill commissions', fees)
         row = next(row for row in rows if row[0] == target)
         print(lane, 'registered VWAP/close/flag', row[2]['vwap_session'], row[2]['ohlcv_close'], row[2]['price_above_vwap_session'])
         print(lane, 'signals (timestamp, type)', [(s.timestamp, s.type) for s in signals], 'fills', fills.to_string())
-    for lane, (rows, _, _) in runs.items():
+    for lane, (rows, _, _, _, _, _) in runs.items():
         values = next(row[2] for row in rows if row[0] == target)
         assert values['vwap_session'] == 67991.33, (lane, values)
         assert values['ohlcv_close'] == 67988.0, (lane, values)
@@ -107,6 +146,13 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
         p = next(row for row in positive[0] if row[0] == target)
         n = next(row for row in negative[0] if row[0] == target)
         print(name, 'target positive', p, 'negative', n)
+        pc, nc = positive[3], negative[3]
+        assert [x for x in pc if x[0] < target] == [x for x in nc if x[0] < target], (name, pc, nc)
+        first = next(((a, b) for a, b in zip(pc, nc) if a != b), None)
+        if first:
+            print(name, 'first settled cash divergence UTC', datetime.fromtimestamp(first[0][0] / 1000, timezone.utc).isoformat(), 'samples', first)
+        else:
+            print(name, 'no settled cash divergence at observed 5m boundaries')
         assert [row for row in positive[0] if row[0] < target] == [row for row in negative[0] if row[0] < target]
         assert {k: v for k, v in p[2].items() if not k.startswith('dom_')} == {k: v for k, v in n[2].items() if not k.startswith('dom_')}
         assert len(p[1].required_met) == len(n[1].required_met) == 5
@@ -119,6 +165,7 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
     assert runs['reduced', 'negative'][0] == runs['expanded', 'negative'][0]
     for side in ('positive', 'negative'):
         assert runs['reduced', side][1] == runs['expanded', side][1]
+        assert runs['reduced', side][3:5] == runs['expanded', side][3:5], (side, 'settled cash')
         # Nautilus generates a fresh init UUID per run; compare every other field.
         assert runs['reduced', side][2].drop(columns=['init_id']).equals(
             runs['expanded', side][2].drop(columns=['init_id'])
@@ -153,4 +200,5 @@ def test_depth_causality_feasibility(tmp_path, monkeypatch):
             assert native[0] == baseline[0], (name, side, 'evaluations')
             assert [list(row[2].items()) for row in native[0]] == [list(row[2].items()) for row in baseline[0]], (name, side, 'ordered inputs')
             assert native[1] == baseline[1], (name, side, 'signals')
+            assert native[3:5] == baseline[3:5], (name, side, 'settled cash')
             assert native[2].drop(columns=['init_id']).equals(baseline[2].drop(columns=['init_id'])), (name, side, 'fills')
