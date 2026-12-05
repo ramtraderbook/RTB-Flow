@@ -1,0 +1,14 @@
+diff --git a/backend_nautilus/native/engine/src/footprint.rs b/backend_nautilus/native/engine/src/footprint.rs
+--- a/backend_nautilus/native/engine/src/footprint.rs
++++ b/backend_nautilus/native/engine/src/footprint.rs
+@@ -106,7 +106,9 @@ impl Footprint {
+         self.publish(py, None)
+     }
+     fn publish(&self, py: Python<'_>, only: Option<usize>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+-        let mut writes = Vec::new();
++        // Allocation exhaustion is outside the supported operating domain.
++        // Seven scalars per frame; the three longer frames add 17 entries each.
++        let mut writes = Vec::with_capacity(match only { None => 86, Some(i) if i < 2 => 7, Some(i) if i < 5 => 24, Some(_) => 0 });
+         let names = ["5m", "15m", "1h", "4h", "1D"];
+         for (i, tf) in names.iter().enumerate() {
+             if only.is_some_and(|x| x != i) { continue; }
