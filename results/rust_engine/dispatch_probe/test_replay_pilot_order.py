@@ -15,7 +15,7 @@ import pytest
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common.config import LoggingConfig
 from nautilus_trader.model.currencies import USDT
-from nautilus_trader.model.data import TradeTick
+from nautilus_trader.model.data import Bar, BarType, TradeTick
 from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
 from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
 from nautilus_trader.model.objects import Money
@@ -24,6 +24,8 @@ from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy, _canonical_actor_name
 from backend_nautilus.data.catalog_helpers import make_instrument
 from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot
+from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.signals.strategy_loader import load_strategies
 from backend_nautilus.tests._venue_helpers import add_fidelity_venue
@@ -194,6 +196,65 @@ def test_replay_shared_pair_checkpoint(monkeypatch):
     candidate = lane(True)
     assert candidate[0][method] == 2, candidate[0]
     assert candidate[1] == baseline[1]
+
+
+def test_replay_pilot_bar_deliveries(monkeypatch):
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    loaded = load_strategies(str(STAGE), strategy_name=STRATEGY, strict=True)
+    plan = plan_for_strategies(loaded.values(), mode='precise')
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.0002)
+    config = BacktestConfig(strategy_file=str(STAGE / (STRATEGY + '.yaml')), strategy_name=STRATEGY,
+                            date_from='2026-08-01', date_to='2026-08-01', mode='precise',
+                            initial_capital=500, leverage=5, execution_mode='nautilus_trade_fill')
+    data_root = ROOT / 'results/rust_engine/dispatch_probe/nonexistent_synthetic_input'
+    assert not data_root.exists()
+    actors, strategy = build_raw_actors_and_strategy(RegistryAdapter(), data_root, instrument.id,
+        START // 1000000, str(STAGE), config, actor_plan=plan)
+    hosts = [a for a in actors if isinstance(a, (CVDActor, DeltaActor))]
+    assert len(hosts) == 2
+    events, callbacks, subscriptions = [], Counter(), []
+    original_start = CVDActor.on_start
+    def observe(data):
+        if isinstance(data, (CVDSnapshot, DeltaSnapshot)):
+            events.append((type(data).__name__, data.timeframe))
+    def start(self):
+        original_start(self)
+        self.msgbus.subscribe('data.*', observe)
+    old = sys.getprofile()
+    def profile(frame, event, arg):
+        if event == 'call' and frame.f_code.co_name == 'on_bar':
+            owner = frame.f_locals.get('self')
+            if any(owner is host for host in hosts):
+                callbacks[type(owner).__name__] += 1
+    engine = BacktestEngine(config=BacktestEngineConfig(trader_id=TraderId('BAR-PROBE-001'), logging=LoggingConfig(bypass_logging=True)))
+    add_fidelity_venue(engine, venue=Venue('BINANCE'), oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN, base_currency=USDT,
+        starting_balances=[Money(500, USDT)], default_leverage=Decimal('5'))
+    engine.add_instrument(instrument)
+    monkeypatch.setattr(CVDActor, 'on_start', start)
+    for actor in actors:
+        engine.add_actor(actor)
+    engine.add_strategy(strategy)
+    tick = TradeTick(instrument.id, instrument.make_price(68000), instrument.make_qty(0.1),
+        AggressorSide.BUYER, TradeId('one'), START, START)
+    bt = BarType.from_str('BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL')
+    at = START + 300_000_000_000
+    p, q = instrument.make_price(68000), instrument.make_qty(1.0)
+    bar = Bar(bt, p, p, p, p, q, at, at)
+    try:
+        engine.add_data([tick])
+        engine.add_data([bar])
+        sys.setprofile(profile)
+        engine.run(streaming=True)
+        subscriptions = [(s.topic, getattr(s.handler, '__name__', '')) for s in hosts[0].msgbus.subscriptions()
+                         if 'bars' in s.topic or fnmatchcase('data.CVDSnapshot.tf=5m', s.topic)
+                         or fnmatchcase('data.DeltaSnapshot.tf=5m', s.topic)]
+    finally:
+        sys.setprofile(old)
+        engine.end()
+        engine.dispose()
+    print('BAR_DELIVERIES', events, 'CALLBACKS', dict(callbacks), 'SUBSCRIPTIONS', subscriptions)
+    assert Counter(events) == Counter({('CVDSnapshot', '5m'): 1, ('DeltaSnapshot', '5m'): 1}), (events, callbacks, subscriptions)
 
 
 def assert_trace(orders, expected):
