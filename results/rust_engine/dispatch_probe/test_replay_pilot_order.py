@@ -40,6 +40,16 @@ TOPIC = 'data.trades.BINANCE.BTCUSDT-PERP'
 START = 1785542400000000000
 
 
+def fusion_eligible(bus, adjacent):
+    """No closed subscription lifecycle is enforced by this harness.
+
+    An ordinary MessageBus permits mutations and nested publishes after startup;
+    adjacency and caller-supplied assertions cannot establish exclusive authority.
+    Live additionally needs lifecycle and cross-thread ownership enforcement.
+    """
+    return False
+
+
 def run_lane(monkeypatch, native):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', ','.join(sorted(SUPPORTED_NATIVE_SLOTS)) if native else '')
     loaded = load_strategies(str(STAGE), strategy_name=STRATEGY, strict=True)
@@ -105,7 +115,7 @@ def run_lane(monkeypatch, native):
 
 @pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
 def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane=None,
-                                       ordered=False, interposed=False):
+                                       ordered=False, interposed=False, dynamic=False):
     from backend_nautilus.indicators.native_engine_actor import _calendar_day_ms
 
     path = Path(os.environ['SHARED_DISPATCH_PYD']).resolve(strict=True)
@@ -184,6 +194,16 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
         def between(tick):
             trade_order.append((str(tick.trade_id), 'observer'))
             observer_states.append(pickle.loads(shared.__getstate__()))
+        def dynamic_observer(tick):
+            trade_order.append((str(tick.trade_id), 'dynamic_observer'))
+            registry = hosts['cvd']._registry
+            observer_states.append((pickle.loads(shared.__getstate__()),
+                                    deepcopy({key: registry.get(key) for key in registry._store})))
+        def trigger(tick):
+            trade_order.append((str(tick.trade_id), 'trigger'))
+            if str(tick.trade_id) == 'one':
+                hosts['cvd'].msgbus.subscribe(TOPIC, dynamic_observer, priority=2)
+                hosts['cvd'].msgbus.publish(TOPIC, tick_for_nested())
         def start_host(self):
             original_start(self)
             if with_bar and self._native_slot == 'cvd':
@@ -202,15 +222,18 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
                 pair = [subs[c], subs[d]]
                 assert all(s.topic == TOPIC and s.priority == 0 and
                            getattr(s.handler, '__name__', '') == 'handle_trade_tick' for s in pair)
-                if d == c + 1:
+                adjacent = d == c + 1
+                if not adjacent:
+                    assert interposed and d == c + 2 and subs[c + 1].handler == between
+                if fusion_eligible(self.msgbus, adjacent):
                     for sub in pair:
                         self.msgbus.unsubscribe(sub.topic, sub.handler)
                     self.msgbus.subscribe(TOPIC, receive, priority=0)
-                else:
-                    assert interposed and d == c + 2 and subs[c + 1].handler == between
         def tick(name, offset):
             return TradeTick(instrument.id, instrument.make_price(68000), instrument.make_qty(0.1),
                              AggressorSide.BUYER, TradeId(name), START + offset, START + offset)
+        def tick_for_nested():
+            return tick('nested', 1500000000)
         counts = Counter()
         old = sys.getprofile()
         def profile(frame, event, arg):
@@ -240,6 +263,8 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
                 engine.run(streaming=True)
                 if not with_bar:
                     bus = hosts['cvd'].msgbus
+                    if dynamic:
+                        bus.subscribe(TOPIC, trigger, priority=1)
                     sys.setprofile(profile)
                     bus.publish(TOPIC, tick('one', 1000000000))
                     bus.publish(TOPIC, tick('two', 2000000000))
@@ -249,7 +274,8 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
                 engine.end()
             try:
                 state = pickle.loads(shared.__getstate__())
-                registry = deepcopy(hosts['cvd']._registry._store)
+                public_registry = hosts['cvd']._registry
+                registry = deepcopy({key: public_registry.get(key) for key in public_registry._store})
                 selection = list(strategy._strategies)
             finally:
                 engine.dispose()
@@ -260,12 +286,18 @@ def test_replay_shared_pair_checkpoint(monkeypatch, with_bar=False, process_lane
     baseline = lane(False)
     assert baseline[0][method] == 0  # Ordinary subscriptions are the RED control.
     candidate = lane(True)
-    assert candidate[0][method] == (0 if interposed else (3 if with_bar else 2)), candidate[0]
+    assert candidate[0][method] == 0, candidate[0]
     assert candidate[1] == baseline[1]
     assert candidate[3:] == baseline[3:]
     ids = ['warmup', 'one', 'two'] if with_bar else ['one', 'two']
-    assert baseline[5] == [(name, slot) for name in ids for slot in
-                           (('cvd', 'observer', 'delta') if interposed else ('cvd', 'delta'))]
+    if not dynamic:
+        assert baseline[5] == [(name, slot) for name in ids for slot in
+                               (('cvd', 'observer', 'delta') if interposed else ('cvd', 'delta'))]
+    else:
+        assert baseline[5] == [('one', 'trigger'), ('nested', 'dynamic_observer'),
+                               ('nested', 'trigger'), ('nested', 'cvd'), ('nested', 'delta'),
+                               ('one', 'cvd'), ('one', 'delta'), ('two', 'dynamic_observer'),
+                               ('two', 'trigger'), ('two', 'cvd'), ('two', 'delta')]
     if with_bar:
         print('ORDERED_DELIVERIES', baseline[2])
         assert [event[0] for event in baseline[2]] == [CVDSnapshot, DeltaSnapshot]
@@ -292,6 +324,11 @@ def test_replay_ordered_pair_bar_deliveries(monkeypatch):
 @pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
 def test_replay_ordered_pair_interposed_falls_back(monkeypatch):
     test_replay_shared_pair_checkpoint(monkeypatch, with_bar=True, ordered=True, interposed=True)
+
+
+@pytest.mark.skipif(os.environ.get('SHARED_DISPATCH_TEST') != '1', reason='isolated scratch engine opt-in')
+def test_replay_dynamic_subscription_falls_back(monkeypatch):
+    test_replay_shared_pair_checkpoint(monkeypatch, ordered=True, dynamic=True)
 
 
 def test_replay_pilot_bar_deliveries(monkeypatch):
