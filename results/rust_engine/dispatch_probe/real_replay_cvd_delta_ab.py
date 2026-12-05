@@ -24,7 +24,7 @@ TOPIC = 'data.trades.BINANCE.BTCUSDT-PERP'
 ORDER = api.CALLBACK_ORDER
 
 
-def lane(stage, fused, plain=False):
+def lane(stage, fused, plain=False, day=None):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor, _calendar_day_ms
     from nautilus_trader.model.enums import AggressorSide
     from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
@@ -158,6 +158,46 @@ def lane(stage, fused, plain=False):
             callback(frame, event, arg)
         real_setprofile(combined)
 
+    if day is not None:
+        # Reuse the multiday feed, bounds, cold-start seeding and public outputs.
+        sys.path.insert(0, str(ROOT / 'results/rust_engine'))
+        import multiday_replay_parity as multiday
+        from backend_nautilus.backtest.metrics import BacktestMetrics
+        original_trade = NativeEngineActor.on_trade_tick
+        counts = {'cvd': 0, 'delta': 0}
+        def counted_trade(self, tick):
+            if self._native_slot in counts:
+                counts[self._native_slot] += 1
+            return original_trade(self, tick)
+        original_strategy_start = YAMLSignalStrategy.on_start
+        def strategy_start(self):
+            nonlocal topology
+            original_strategy_start(self)
+            topology = subscriptions(self.msgbus)
+        api.DAY = day
+        multiday.api.DAY = day
+        def financial_replay(engine, instrument, strategy, start, observe=False):
+            if observe:
+                raise ValueError('financial lane cannot observe callbacks')
+            result = multiday.replay_day(engine, instrument, strategy, start)
+            result['metrics_without_equity_series'] = BacktestMetrics.calculate_from_event_ledger(result['trades'], 500, [])
+            return result
+        with patch('backend_nautilus.indicators.native_engine_actor.load_native',
+                   lambda *_: SimpleNamespace(IndicatorEngine=module.IndicatorEngine)), \
+             patch.object(NativeEngineActor, 'on_start', start), \
+             patch.object(NativeEngineActor, 'on_trade_tick', counted_trade), \
+             patch.object(YAMLSignalStrategy, 'on_start', strategy_start), \
+             patch.object(api, 'replay_day', financial_replay):
+            result = api.register_lane(stage, 'on', replay=True)
+        ticks = result['ticks']
+        expected_counts = {'cvd': 0, 'delta': 0} if fused else {'cvd': ticks, 'delta': ticks}
+        if topology is None or counts != expected_counts or calls != (ticks if fused else 0):
+            raise ValueError(f'dispatch invocation mismatch: {counts}, pair={calls}, ticks={ticks}')
+        result['dispatch_evidence'] = {'initial_topology': topology, 'host_invocations': counts,
+                                       'pair_invocations': calls, 'order': expected,
+                                       'not_checked': 'subsequent topology changes and callback order'}
+        return result
+
     if plain:
         # The strategy starts after the hosts; validate the entire initial topology
         # before the first replay trade, without a per-tick observer.
@@ -250,13 +290,20 @@ def plain_run(name):
 
 
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] == '--child' and sys.argv[3] in ('separate', 'fused'):
-        print(json.dumps(lane(Path(sys.argv[2]), sys.argv[3] == 'fused'), sort_keys=True, allow_nan=False))
+    if len(sys.argv) in (4, 5) and sys.argv[1] == '--child' and sys.argv[3] in ('separate', 'fused'):
+        day = sys.argv[4] if len(sys.argv) == 5 else None
+        if day is not None and day not in ('2026-08-02', '2026-08-04'):
+            raise ValueError('unsupported day')
+        print(json.dumps(lane(Path(sys.argv[2]), sys.argv[3] == 'fused', day=day), sort_keys=True, allow_nan=False))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plain-lane', choices=('separate', 'fused'),
                         help='run one unprofiled lane; default runs the legacy comparison')
+    parser.add_argument('--day', choices=('2026-08-02', '2026-08-04'),
+                        help='financial-only cold-start comparison for a supported day')
     args = parser.parse_args()
+    if args.day and args.plain_lane:
+        parser.error('--day cannot be combined with --plain-lane')
     if args.plain_lane:
         plain_run(args.plain_lane)
         return
@@ -272,8 +319,10 @@ def main():
             (stage / (api.STRATEGY + '.yaml')).write_bytes(blob)
             results = []
             for name in ('separate', 'fused'):
-                proc = subprocess.run([sys.executable, '-B', str(Path(__file__)), '--child', str(stage), name],
-                                      cwd=ROOT, text=True, capture_output=True)
+                command = [sys.executable, '-B', str(Path(__file__)), '--child', str(stage), name]
+                if args.day:
+                    command.append(args.day)
+                proc = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
                 (output / (name + '.stdout')).write_text(proc.stdout, encoding='utf-8')
                 (output / (name + '.stderr')).write_text(proc.stderr, encoding='utf-8')
                 if proc.returncode:
@@ -282,8 +331,27 @@ def main():
                 (output / (name + '.json')).write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), encoding='utf-8')
                 results.append(result)
                 print(name, 'ticks', result['ticks'], 'signals', len(result['signals']), 'fills', len(result['fills']), 'trades', len(result['trades']), flush=True)
-        for key in ('strategy', 'plan', 'logical', 'yaml_sha256', 'ticks', 'bar_counts', 'on_start_count',
-                    'decisions', 'evaluations', 'signals', 'fills', 'trades', 'equity', 'metrics'):
+        if args.day:
+            fields = ('strategy', 'plan', 'logical', 'yaml_sha256', 'ticks', 'input_ticks', 'bounds',
+                      'bar_counts', 'decision_counts', 'signals', 'fills', 'trades', 'final_equity',
+                      'metrics_without_equity_series')
+            reference_path = ROOT / 'results/rust_engine/engine_ab_runs/multiday-replay-6348aa56dcf748b0ba7658d825782db6' / (args.day + '-on.json')
+            reference = json.loads(reference_path.read_text(encoding='utf-8'))
+            prior_fields = tuple(key for key in fields if key != 'metrics_without_equity_series')
+            for result in results:
+                for key in prior_fields:
+                    if result[key] != reference[key]:
+                        raise ValueError('prior day mismatch: ' + key)
+            report.update(day=args.day, prior_reference=str(reference_path), prior_compared_fields=prior_fields,
+                          compared_fields=fields, scope='cold-start registered Replay API; final venue equity and metrics without equity series; not master/CLI parity or timing; no callback order proof',
+                          counts={key: len(results[0][key]) for key in ('signals', 'fills', 'trades')},
+                          ticks=results[0]['ticks'], bounds=results[0]['bounds'],
+                          final_equity=results[0]['final_equity'],
+                          dispatch={name: result['dispatch_evidence'] for name, result in zip(('separate', 'fused'), results)})
+        else:
+            fields = ('strategy', 'plan', 'logical', 'yaml_sha256', 'ticks', 'bar_counts', 'on_start_count',
+                      'decisions', 'evaluations', 'signals', 'fills', 'trades', 'equity', 'metrics')
+        for key in fields:
             if json.dumps(results[0][key], sort_keys=True, allow_nan=False) != json.dumps(results[1][key], sort_keys=True, allow_nan=False):
                 raise ValueError('financial mismatch: ' + key)
         if not all(results[0][key] for key in ('signals', 'fills', 'trades')):

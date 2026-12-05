@@ -1,0 +1,197 @@
+{
+  "bounds": [
+    1785628800039,
+    1785715199941
+  ],
+  "compared_fields": [
+    "strategy",
+    "plan",
+    "logical",
+    "yaml_sha256",
+    "ticks",
+    "input_ticks",
+    "bounds",
+    "bar_counts",
+    "decision_counts",
+    "signals",
+    "fills",
+    "trades",
+    "final_equity",
+    "metrics_without_equity_series"
+  ],
+  "counts": {
+    "fills": 14,
+    "signals": 5,
+    "trades": 5
+  },
+  "day": "2026-08-02",
+  "dispatch": {
+    "fused": {
+      "host_invocations": {
+        "cvd": 0,
+        "delta": 0
+      },
+      "initial_topology": [
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "vwap",
+          1605979442208
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "ohlcv",
+          1605979441088
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "bar_stats",
+          1605979422048
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "general_accumulators",
+          1605979431568
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "volume_profile",
+          1605979420368
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "pair",
+          1605968242544
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "oi_signals",
+          1605979436048
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "strategy",
+          1604854914960
+        ]
+      ],
+      "not_checked": "subsequent topology changes and callback order",
+      "order": [
+        "vwap",
+        "ohlcv",
+        "bar_stats",
+        "general_accumulators",
+        "volume_profile",
+        "pair",
+        "oi_signals",
+        "strategy"
+      ],
+      "pair_invocations": 559325
+    },
+    "separate": {
+      "host_invocations": {
+        "cvd": 559325,
+        "delta": 559325
+      },
+      "initial_topology": [
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "vwap",
+          1865778069456
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "ohlcv",
+          1865778045376
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "bar_stats",
+          1865778052656
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "general_accumulators",
+          1865778041456
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "volume_profile",
+          1865778067776
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "cvd",
+          1865778042016
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "delta",
+          1865778054336
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "oi_signals",
+          1865778061616
+        ],
+        [
+          "data.trades.BINANCE.BTCUSDT-PERP",
+          0,
+          "strategy",
+          1865776051648
+        ]
+      ],
+      "not_checked": "subsequent topology changes and callback order",
+      "order": [
+        "vwap",
+        "ohlcv",
+        "bar_stats",
+        "general_accumulators",
+        "volume_profile",
+        "cvd",
+        "delta",
+        "oi_signals",
+        "strategy"
+      ],
+      "pair_invocations": 0
+    }
+  },
+  "final_equity": 482.68386684,
+  "pilot_after": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "pilot_before": "6a1754e86744d3e1413ed239da5f685278893ea59fc303db459f2a47691024f0",
+  "prior_compared_fields": [
+    "strategy",
+    "plan",
+    "logical",
+    "yaml_sha256",
+    "ticks",
+    "input_ticks",
+    "bounds",
+    "bar_counts",
+    "decision_counts",
+    "signals",
+    "fills",
+    "trades",
+    "final_equity"
+  ],
+  "prior_reference": "C:\\Users\\Administrator\\orca\\workspaces\\RTB-Flow-v1.0\\master\\.worktrees\\rust-engine\\results\\rust_engine\\engine_ab_runs\\multiday-replay-6348aa56dcf748b0ba7658d825782db6\\2026-08-02-on.json",
+  "scope": "cold-start registered Replay API; final venue equity and metrics without equity series; not master/CLI parity or timing; no callback order proof",
+  "scratch_sha256": "a35fb397a750ef159b2e96d93da8216b457f571a1858941caf2abaeed313b538",
+  "status": "match",
+  "ticks": 559325,
+  "yaml_revision": "faf29aa5e1b8a1a62611bc3a5748f37da7814f5d"
+}
