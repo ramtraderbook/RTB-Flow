@@ -1,0 +1,3935 @@
+{
+  "bar_counts": {
+    "BTCUSDT-PERP.BINANCE-1-DAY-LAST-EXTERNAL": 1,
+    "BTCUSDT-PERP.BINANCE-1-HOUR-LAST-EXTERNAL": 24,
+    "BTCUSDT-PERP.BINANCE-15-MINUTE-LAST-EXTERNAL": 96,
+    "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL": 6,
+    "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL": 288
+  },
+  "capital": 500,
+  "day": "2026-08-01",
+  "decisions": [
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 0,
+      "timestamp_ns": 1785542700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 0,
+      "timestamp_ns": 1785543000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 0,
+      "timestamp_ns": 1785543300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 0,
+      "timestamp_ns": 1785543600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785543900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785544200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785544500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785544800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785545100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785545400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785545700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785546000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785546300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785546600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785546900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785547200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785547500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785547800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785548100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 1,
+      "timestamp_ns": 1785548400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 2,
+      "timestamp_ns": 1785548700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 2,
+      "timestamp_ns": 1785549000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 2,
+      "timestamp_ns": 1785549300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 2,
+      "timestamp_ns": 1785549600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 2,
+      "timestamp_ns": 1785549900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 2,
+      "timestamp_ns": 1785550200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785550500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785550800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785551100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785551400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785551700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785552000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785552300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785552600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785552900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785553200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785553500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785553800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785554100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 3,
+      "timestamp_ns": 1785554400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785554700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785555000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785555300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785555600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785555900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785556200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785556500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785556800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785556800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785557100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785557400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 4,
+      "timestamp_ns": 1785557700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785558000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785558300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785558600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785558900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785559200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785559500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785559800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785560100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785560400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785560700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785561000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785561300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785561600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785561900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785562200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785562500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785562800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785563100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785563400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785563700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785564000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785564300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785564600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785564900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785565200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785565500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785565800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785566100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785566400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785566700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785567000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785567300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785567600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785567900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785568200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785568500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785568800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785569100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785569400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785569700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785570000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785570300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785570600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785570900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785571200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785571200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785571500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785571800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785572100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785572400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785572700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785573000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785573300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785573600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785573900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785574200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785574500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785574800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785575100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785575400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785575700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785576000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785576300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785576600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785576900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785577200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785577500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785577800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785578100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785578400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785578700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785579000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785579300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785579600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785579900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785580200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785580500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785580800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785581100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785581400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785581700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785582000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785582300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785582600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785582900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785583200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785583500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785583800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785584100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785584400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785584700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785585000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785585300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785585600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785585600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785585900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785586200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785586500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785586800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785587100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785587400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785587700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785588000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785588300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785588600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785588900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785589200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785589500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785589800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785590100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785590400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785590700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785591000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785591300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785591600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785591900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785592200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785592500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785592800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785593100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785593400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785593700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785594000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785594300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785594600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785594900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785595200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785595500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785595800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785596100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785596400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785596700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785597000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785597300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785597600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785597900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785598200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785598500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785598800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785599100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785599400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785599700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785600000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785600000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785600300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785600600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785600900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785601200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785601500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785601800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785602100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785602400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785602700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785603000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785603300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785603600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785603900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785604200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785604500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785604800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785605100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785605400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785605700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785606000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785606300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785606600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785606900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785607200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785607500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785607800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785608100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785608400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785608700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785609000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785609300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785609600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785609900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785610200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785610500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785610800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785611100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785611400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785611700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785612000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785612300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785612600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785612900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785613200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785613500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785613800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785614100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785614400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785614400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785614700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785615000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785615300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785615600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785615900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785616200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785616500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785616800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785617100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785617400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785617700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785618000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785618300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785618600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785618900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785619200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785619500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785619800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785620100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785620400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785620700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785621000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785621300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785621600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785621900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785622200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785622500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785622800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785623100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785623400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785623700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785624000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785624300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785624600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785624900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785625200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785625500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785625800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785626100000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785626400000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785626700000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785627000000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785627300000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785627600000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785627900000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785628200000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785628500000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785628800000000000
+    },
+    {
+      "bar_type": "BTCUSDT-PERP.BINANCE-4-HOUR-LAST-EXTERNAL",
+      "signals": 5,
+      "timestamp_ns": 1785628800000000000
+    }
+  ],
+  "dispatch_evidence": {
+    "complete_ticks": 399219,
+    "order": [
+      "vwap",
+      "ohlcv",
+      "bar_stats",
+      "general_accumulators",
+      "volume_profile",
+      "cvd",
+      "delta",
+      "oi_signals",
+      "strategy"
+    ],
+    "pair_invocations": 0,
+    "topology": [
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "vwap",
+        2079233884304
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "ohlcv",
+        2079233905584
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "bar_stats",
+        2079233878704
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "general_accumulators",
+        2079233879264
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "volume_profile",
+        2079233897184
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "cvd",
+        2079233898864
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "delta",
+        2079233884864
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "oi_signals",
+        2079233889904
+      ],
+      [
+        "data.trades.BINANCE.BTCUSDT-PERP",
+        0,
+        "strategy",
+        2079229330880
+      ]
+    ]
+  },
+  "equity": [
+    {
+      "equity": 500.0,
+      "timestamp_ns": 1785542700000000000
+    },
+    {
+      "equity": 500.0,
+      "timestamp_ns": 1785543000000000000
+    },
+    {
+      "equity": 500.0,
+      "timestamp_ns": 1785543300000000000
+    },
+    {
+      "equity": 500.0,
+      "timestamp_ns": 1785543600000000000
+    },
+    {
+      "equity": 500.0,
+      "timestamp_ns": 1785543900000000000
+    },
+    {
+      "equity": 499.09992263,
+      "timestamp_ns": 1785544200000000000
+    },
+    {
+      "equity": 499.09992263,
+      "timestamp_ns": 1785544500000000000
+    },
+    {
+      "equity": 499.09992263,
+      "timestamp_ns": 1785544800000000000
+    },
+    {
+      "equity": 499.09992263,
+      "timestamp_ns": 1785545100000000000
+    },
+    {
+      "equity": 499.09992263,
+      "timestamp_ns": 1785545400000000000
+    },
+    {
+      "equity": 499.09992263,
+      "timestamp_ns": 1785545700000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785546000000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785546300000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785546600000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785546900000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785547200000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785547500000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785547800000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785548100000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785548400000000000
+    },
+    {
+      "equity": 498.17735764,
+      "timestamp_ns": 1785548700000000000
+    },
+    {
+      "equity": 497.27724342,
+      "timestamp_ns": 1785549000000000000
+    },
+    {
+      "equity": 496.14985427,
+      "timestamp_ns": 1785549300000000000
+    },
+    {
+      "equity": 496.14985427,
+      "timestamp_ns": 1785549600000000000
+    },
+    {
+      "equity": 496.14985427,
+      "timestamp_ns": 1785549900000000000
+    },
+    {
+      "equity": 496.14985427,
+      "timestamp_ns": 1785550200000000000
+    },
+    {
+      "equity": 496.14985427,
+      "timestamp_ns": 1785550500000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785550800000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785551100000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785551400000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785551700000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785552000000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785552300000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785552600000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785552900000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785553200000000000
+    },
+    {
+      "equity": 495.24906581,
+      "timestamp_ns": 1785553500000000000
+    },
+    {
+      "equity": 494.89397705,
+      "timestamp_ns": 1785553800000000000
+    },
+    {
+      "equity": 494.89397705,
+      "timestamp_ns": 1785554100000000000
+    },
+    {
+      "equity": 494.89397705,
+      "timestamp_ns": 1785554400000000000
+    },
+    {
+      "equity": 494.89397705,
+      "timestamp_ns": 1785554700000000000
+    },
+    {
+      "equity": 493.99271955,
+      "timestamp_ns": 1785555000000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785555300000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785555600000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785555900000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785556200000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785556500000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785556800000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785556800000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785557100000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785557400000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785557700000000000
+    },
+    {
+      "equity": 492.0390412,
+      "timestamp_ns": 1785558000000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785558300000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785558600000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785558900000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785559200000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785559500000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785559800000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785560100000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785560400000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785560700000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785561000000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785561300000000000
+    },
+    {
+      "equity": 491.13803268,
+      "timestamp_ns": 1785561600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785561900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785562200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785562500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785562800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785563100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785563400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785563700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785564000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785564300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785564600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785564900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785565200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785565500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785565800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785566100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785566400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785566700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785567000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785567300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785567600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785567900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785568200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785568500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785568800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785569100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785569400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785569700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785570000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785570300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785570600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785570900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785571200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785571200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785571500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785571800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785572100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785572400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785572700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785573000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785573300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785573600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785573900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785574200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785574500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785574800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785575100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785575400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785575700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785576000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785576300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785576600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785576900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785577200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785577500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785577800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785578100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785578400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785578700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785579000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785579300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785579600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785579900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785580200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785580500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785580800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785581100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785581400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785581700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785582000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785582300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785582600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785582900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785583200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785583500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785583800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785584100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785584400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785584700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785585000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785585300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785585600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785585600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785585900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785586200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785586500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785586800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785587100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785587400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785587700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785588000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785588300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785588600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785588900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785589200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785589500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785589800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785590100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785590400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785590700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785591000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785591300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785591600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785591900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785592200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785592500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785592800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785593100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785593400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785593700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785594000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785594300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785594600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785594900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785595200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785595500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785595800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785596100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785596400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785596700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785597000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785597300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785597600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785597900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785598200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785598500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785598800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785599100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785599400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785599700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785600000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785600000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785600300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785600600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785600900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785601200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785601500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785601800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785602100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785602400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785602700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785603000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785603300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785603600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785603900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785604200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785604500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785604800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785605100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785605400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785605700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785606000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785606300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785606600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785606900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785607200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785607500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785607800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785608100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785608400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785608700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785609000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785609300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785609600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785609900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785610200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785610500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785610800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785611100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785611400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785611700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785612000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785612300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785612600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785612900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785613200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785613500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785613800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785614100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785614400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785614400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785614700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785615000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785615300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785615600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785615900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785616200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785616500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785616800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785617100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785617400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785617700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785618000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785618300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785618600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785618900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785619200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785619500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785619800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785620100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785620400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785620700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785621000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785621300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785621600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785621900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785622200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785622500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785622800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785623100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785623400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785623700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785624000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785624300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785624600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785624900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785625200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785625500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785625800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785626100000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785626400000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785626700000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785627000000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785627300000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785627600000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785627900000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785628200000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785628500000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785628800000000000
+    },
+    {
+      "equity": 491.65914157,
+      "timestamp_ns": 1785628800000000000
+    }
+  ],
+  "evaluations": [
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785542700000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785543000000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785543300000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785543600000
+    },
+    {
+      "all_conditions_met": true,
+      "conditions_passed": 1,
+      "conditions_total": 2,
+      "convergence_score": 1,
+      "entry_price": 62942.4,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": -1.0,
+      "reason": "Trade \u2014 LONG en modo RANGE",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": true
+      },
+      "risk_reward_ratio": 0.6,
+      "signal": "LONG",
+      "stop_loss_price": 62312.976,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": 63697.7088,
+      "take_profit_price": 63320.0544,
+      "timestamp": 1785543900000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785545700000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785546000000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785546300000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785546600000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785546900000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785547200000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785547500000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785547800000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785548100000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785548400000
+    },
+    {
+      "all_conditions_met": true,
+      "conditions_passed": 1,
+      "conditions_total": 2,
+      "convergence_score": 1,
+      "entry_price": 62945.0,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": -1.0,
+      "reason": "Trade \u2014 LONG en modo RANGE",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": true
+      },
+      "risk_reward_ratio": 0.6,
+      "signal": "LONG",
+      "stop_loss_price": 62315.55,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": 63700.34,
+      "take_profit_price": 63322.67,
+      "timestamp": 1785548700000
+    },
+    {
+      "all_conditions_met": true,
+      "conditions_passed": 1,
+      "conditions_total": 2,
+      "convergence_score": 1,
+      "entry_price": 62992.2,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": -1.0,
+      "reason": "Trade \u2014 LONG en modo RANGE",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": true
+      },
+      "risk_reward_ratio": 0.5999999999999954,
+      "signal": "LONG",
+      "stop_loss_price": 62362.278,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": 63748.1064,
+      "take_profit_price": 63370.15319999999,
+      "timestamp": 1785550500000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785553500000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785553800000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785554100000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785554400000
+    },
+    {
+      "all_conditions_met": true,
+      "conditions_passed": 1,
+      "conditions_total": 2,
+      "convergence_score": 1,
+      "entry_price": 63025.0,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": -1.0,
+      "reason": "Trade \u2014 LONG en modo RANGE",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": true
+      },
+      "risk_reward_ratio": 0.6000000000000023,
+      "signal": "LONG",
+      "stop_loss_price": 62394.75,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": 63781.3,
+      "take_profit_price": 63403.15,
+      "timestamp": 1785554700000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785556500000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785556800000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785557100000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785557400000
+    },
+    {
+      "all_conditions_met": false,
+      "conditions_passed": 0,
+      "conditions_total": 2,
+      "convergence_score": 0,
+      "entry_price": null,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": null,
+      "reason": "HOLD \u2014 Condiciones insuficientes (modo: RANGE)",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": false
+      },
+      "risk_reward_ratio": null,
+      "signal": "HOLD",
+      "stop_loss_price": null,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": null,
+      "take_profit_price": null,
+      "timestamp": 1785557700000
+    },
+    {
+      "all_conditions_met": true,
+      "conditions_passed": 1,
+      "conditions_total": 2,
+      "convergence_score": 1,
+      "entry_price": 63007.5,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "market_mode_allows": true,
+      "optional_met": {
+        "Participacion de mayor tamano relativo durante el retest": false
+      },
+      "optional_passed": 0,
+      "optional_required": 0,
+      "position_size_pct": -1.0,
+      "reason": "Trade \u2014 LONG en modo RANGE",
+      "required_met": {
+        "Aceptacion sobre VAH diario aproximada por evaluacion/cierre en 15m": true
+      },
+      "risk_reward_ratio": 0.6,
+      "signal": "LONG",
+      "stop_loss_price": 62377.425,
+      "strategy_name": "05142026_test_generator_manual_vah_position_only",
+      "take_profit_2_price": 63763.59,
+      "take_profit_price": 63385.545,
+      "timestamp": 1785558000000
+    }
+  ],
+  "execution_mode": "nautilus_trade_fill",
+  "expected_host_count": 8,
+  "feed": "cold start; actor on_start seeds from pilot; stable timestamp sort; replay_one_day sort_data",
+  "fills": [
+    {
+      "commission": "0.24232824 USDT",
+      "price": "62942.4",
+      "quantity": "0.007",
+      "side": "BUY",
+      "timestamp_ns": 1785543899999999999
+    },
+    {
+      "commission": "0.65774913 USDT",
+      "price": "62942.5",
+      "quantity": "0.019",
+      "side": "BUY",
+      "timestamp_ns": 1785543899999999999
+    },
+    {
+      "commission": "0.83082912 USDT",
+      "price": "62941.6",
+      "quantity": "0.024",
+      "side": "SELL",
+      "timestamp_ns": 1785545699999999999
+    },
+    {
+      "commission": "0.06923587 USDT",
+      "price": "62941.7",
+      "quantity": "0.002",
+      "side": "SELL",
+      "timestamp_ns": 1785545699999999999
+    },
+    {
+      "commission": "0.45005675 USDT",
+      "price": "62945.0",
+      "quantity": "0.013",
+      "side": "BUY",
+      "timestamp_ns": 1785548699999999999
+    },
+    {
+      "commission": "0.45005747 USDT",
+      "price": "62945.1",
+      "quantity": "0.013",
+      "side": "BUY",
+      "timestamp_ns": 1785548699999999999
+    },
+    {
+      "commission": "0.86537413 USDT",
+      "price": "62936.3",
+      "quantity": "0.025",
+      "side": "SELL",
+      "timestamp_ns": 1785548999999999999
+    },
+    {
+      "commission": "0.03461502 USDT",
+      "price": "62936.4",
+      "quantity": "0.001",
+      "side": "SELL",
+      "timestamp_ns": 1785548999999999999
+    },
+    {
+      "commission": "0.90078846 USDT",
+      "price": "62992.2",
+      "quantity": "0.026",
+      "side": "BUY",
+      "timestamp_ns": 1785550499999999999
+    },
+    {
+      "commission": "0.90108876 USDT",
+      "price": "63013.2",
+      "quantity": "0.026",
+      "side": "SELL",
+      "timestamp_ns": 1785553499999999999
+    },
+    {
+      "commission": "0.90125750 USDT",
+      "price": "63025.0",
+      "quantity": "0.026",
+      "side": "BUY",
+      "timestamp_ns": 1785554699999999999
+    },
+    {
+      "commission": "0.90067835 USDT",
+      "price": "62984.5",
+      "quantity": "0.026",
+      "side": "SELL",
+      "timestamp_ns": 1785554999999999999
+    },
+    {
+      "commission": "0.10396238 USDT",
+      "price": "63007.5",
+      "quantity": "0.003",
+      "side": "BUY",
+      "timestamp_ns": 1785557999999999999
+    },
+    {
+      "commission": "0.79704614 USDT",
+      "price": "63007.6",
+      "quantity": "0.023",
+      "side": "BUY",
+      "timestamp_ns": 1785557999999999999
+    },
+    {
+      "commission": "0.76305383 USDT",
+      "price": "63062.3",
+      "quantity": "0.022",
+      "side": "SELL",
+      "timestamp_ns": 1785561599999999999
+    },
+    {
+      "commission": "0.13873728 USDT",
+      "price": "63062.4",
+      "quantity": "0.004",
+      "side": "SELL",
+      "timestamp_ns": 1785561599999999999
+    }
+  ],
+  "host_count": 8,
+  "lane": "on",
+  "leverage": 5,
+  "logical": [
+    "VWAPActor",
+    "OHLCVActor",
+    "BarStatsActor",
+    "GeneralAccumulatorsActor",
+    "VolumeProfileActor",
+    "CVDActor",
+    "DeltaActor",
+    "OISignalsActor"
+  ],
+  "metrics": {
+    "_source": "event_ledger",
+    "avg_duration_seconds": 1800.0,
+    "avg_loser_duration_seconds": 1800.0,
+    "avg_loss": -1.6681716859999998,
+    "avg_rr": 0.0,
+    "avg_trade": -1.6681716859999998,
+    "avg_win": 0,
+    "avg_winner_duration_seconds": 0,
+    "by_convergence_score": {
+      "1": {
+        "avg_pnl": -1.6681716859999998,
+        "total_pnl": -8.340858429999999,
+        "trades": 5,
+        "win_rate": 0.0
+      }
+    },
+    "by_exit_reason": {
+      "exit_condition": {
+        "avg_duration_seconds": 1350.0,
+        "avg_pnl": -1.9902396999999998,
+        "count": 4,
+        "total_pnl": -7.960958799999999,
+        "win_rate": 0.0
+      },
+      "max_hold_time": {
+        "avg_duration_seconds": 3600.0,
+        "avg_pnl": -0.37989963,
+        "count": 1,
+        "total_pnl": -0.37989963,
+        "win_rate": 0.0
+      }
+    },
+    "by_market_mode": {
+      "RANGE": {
+        "avg_pnl": -1.6681716859999998,
+        "total_pnl": -8.340858429999999,
+        "trades": 5,
+        "win_rate": 0.0
+      }
+    },
+    "calmar_ratio": 0,
+    "equity_floor_masked": false,
+    "expectancy": -1.6681716859999998,
+    "final_capital": 491.65914157,
+    "gross_loss": 8.340858429999999,
+    "gross_profit": 0,
+    "initial_capital": 500,
+    "liquidated": false,
+    "liquidation_halts": 0,
+    "losers": 5,
+    "macro_trade_entry_decision_counts": {
+      "BYPASSED": 0,
+      "ENFORCED_ALLOWED": 5,
+      "ENFORCED_BLOCKED": 0
+    },
+    "max_consecutive_losses": 5,
+    "max_consecutive_wins": 0,
+    "max_drawdown_abs": 0.0,
+    "max_drawdown_abs_peak": 0.0,
+    "max_drawdown_pct": 0.0,
+    "max_stagnation_days": 0.0,
+    "median_duration_seconds": 1800.0,
+    "median_loser_duration_seconds": 1800.0,
+    "median_winner_duration_seconds": 0.0,
+    "profit_factor": 0.0,
+    "sharpe_ratio": -34.614010261433435,
+    "sharpe_ratio_compound": -34.56959500085884,
+    "sortino_ratio": -17.131141961641916,
+    "sortino_ratio_compound": -17.126827785824812,
+    "sqn": -4.051263470056805,
+    "sqn_compound": -4.046065057006139,
+    "total_fees": 9.00685843,
+    "total_funding": 0.0,
+    "total_pnl": -8.340858430000026,
+    "total_pnl_pct": -1.6681716860000053,
+    "total_trades": 5,
+    "win_rate": 0.0,
+    "winners": 0
+  },
+  "on_start_count": 1,
+  "plan": [
+    "VWAPActor",
+    "OHLCVActor",
+    "BarStatsActor",
+    "GeneralAccumulatorsActor",
+    "VolumeProfileActor",
+    "CVDActor",
+    "DeltaActor",
+    "OISignalsActor"
+  ],
+  "signals": [
+    {
+      "market_mode": "RANGE",
+      "price": 62942.4,
+      "timestamp": 1785543900000,
+      "type": "LONG"
+    },
+    {
+      "market_mode": "RANGE",
+      "price": 62945.0,
+      "timestamp": 1785548700000,
+      "type": "LONG"
+    },
+    {
+      "market_mode": "RANGE",
+      "price": 62992.2,
+      "timestamp": 1785550500000,
+      "type": "LONG"
+    },
+    {
+      "market_mode": "RANGE",
+      "price": 63025.0,
+      "timestamp": 1785554700000,
+      "type": "LONG"
+    },
+    {
+      "market_mode": "RANGE",
+      "price": 63007.5,
+      "timestamp": 1785558000000,
+      "type": "LONG"
+    }
+  ],
+  "slots": [
+    "vwap",
+    "ohlcv",
+    "bar_stats",
+    "general_accumulators",
+    "volume_profile",
+    "cvd",
+    "delta",
+    "oi_signals"
+  ],
+  "strategy": [
+    "05142026_test_generator_manual_vah_position_only"
+  ],
+  "ticks": 399219,
+  "trades": [
+    {
+      "accrued_funding": 0.0,
+      "capital_at_entry": 500.0,
+      "client_order_id": "O-20260801-002459-001-000-1",
+      "convergence_score": 1,
+      "direction": "LONG",
+      "duration_seconds": 1800.0,
+      "entry_fee": 0.90007737,
+      "entry_fill_delta": 0.07307692307949765,
+      "entry_intended_price": 62942.4,
+      "entry_price": 62942.47307692308,
+      "entry_time": 1785543899999999999,
+      "eod_fee_booked_to_equity": false,
+      "eod_funding_booked_to_equity": false,
+      "exit_fee": 0.90006499,
+      "exit_fill_delta": -0.09999999999854481,
+      "exit_intended_price": 62941.7,
+      "exit_price": 62941.6,
+      "exit_reason": "exit_condition",
+      "exit_signal_fill_delta": -0.09999999999854481,
+      "exit_signal_price": 62941.7,
+      "exit_source": "nautilus_position_closed",
+      "exit_time": 1785545700000000000,
+      "id": 1,
+      "is_partial": false,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "pnl_gross": -0.022499999999999964,
+      "pnl_net": -1.82264236,
+      "position_id": "BTCUSDT-PERP.BINANCE-YAMLSignalStrategy-000",
+      "position_size_usdt": 1636.5043,
+      "source": "nautilus_order_filled",
+      "status": "CLOSED",
+      "strategy_name": "05142026_test_generator_manual_vah_position_only"
+    },
+    {
+      "accrued_funding": 0.0,
+      "capital_at_entry": 498.17735764,
+      "client_order_id": "O-20260801-014459-001-000-6",
+      "convergence_score": 1,
+      "direction": "LONG",
+      "duration_seconds": 300.0,
+      "entry_fee": 0.9001142200000001,
+      "entry_fill_delta": 0.05000000000291038,
+      "entry_intended_price": 62945.0,
+      "entry_price": 62945.05,
+      "entry_time": 1785548699999999999,
+      "eod_fee_booked_to_equity": false,
+      "eod_funding_booked_to_equity": false,
+      "exit_fee": 0.89998915,
+      "exit_fill_delta": -0.09999999999854481,
+      "exit_intended_price": 62936.4,
+      "exit_price": 62936.3,
+      "exit_reason": "exit_condition",
+      "exit_signal_fill_delta": -0.09999999999854481,
+      "exit_signal_price": 62936.4,
+      "exit_source": "nautilus_position_closed",
+      "exit_time": 1785549000000000000,
+      "id": 2,
+      "is_partial": false,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "pnl_gross": -0.2273999999999997,
+      "pnl_net": -2.02750337,
+      "position_id": "BTCUSDT-PERP.BINANCE-YAMLSignalStrategy-000",
+      "position_size_usdt": 1636.5713,
+      "source": "nautilus_order_filled",
+      "status": "CLOSED",
+      "strategy_name": "05142026_test_generator_manual_vah_position_only"
+    },
+    {
+      "accrued_funding": 0.0,
+      "capital_at_entry": 496.14985427000005,
+      "client_order_id": "O-20260801-021459-001-000-11",
+      "convergence_score": 1,
+      "direction": "LONG",
+      "duration_seconds": 3000.0,
+      "entry_fee": 0.90078846,
+      "entry_fill_delta": 0.0,
+      "entry_intended_price": 62992.2,
+      "entry_price": 62992.2,
+      "entry_time": 1785550499999999999,
+      "eod_fee_booked_to_equity": false,
+      "eod_funding_booked_to_equity": false,
+      "exit_fee": 0.90108876,
+      "exit_fill_delta": 0.0,
+      "exit_intended_price": 63013.2,
+      "exit_price": 63013.2,
+      "exit_reason": "exit_condition",
+      "exit_signal_fill_delta": 0.0,
+      "exit_signal_price": 63013.2,
+      "exit_source": "nautilus_position_closed",
+      "exit_time": 1785553500000000000,
+      "id": 3,
+      "is_partial": false,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "pnl_gross": 0.5460000000000002,
+      "pnl_net": -1.25587722,
+      "position_id": "BTCUSDT-PERP.BINANCE-YAMLSignalStrategy-000",
+      "position_size_usdt": 1637.7971999999997,
+      "source": "nautilus_order_filled",
+      "status": "CLOSED",
+      "strategy_name": "05142026_test_generator_manual_vah_position_only"
+    },
+    {
+      "accrued_funding": 0.0,
+      "capital_at_entry": 494.89397705000005,
+      "client_order_id": "O-20260801-032459-001-000-16",
+      "convergence_score": 1,
+      "direction": "LONG",
+      "duration_seconds": 300.0,
+      "entry_fee": 0.9012575,
+      "entry_fill_delta": 0.0,
+      "entry_intended_price": 63025.0,
+      "entry_price": 63025.0,
+      "entry_time": 1785554699999999999,
+      "eod_fee_booked_to_equity": false,
+      "eod_funding_booked_to_equity": false,
+      "exit_fee": 0.90067835,
+      "exit_fill_delta": 0.0,
+      "exit_intended_price": 62984.5,
+      "exit_price": 62984.5,
+      "exit_reason": "exit_condition",
+      "exit_signal_fill_delta": 0.0,
+      "exit_signal_price": 62984.5,
+      "exit_source": "nautilus_position_closed",
+      "exit_time": 1785555000000000000,
+      "id": 4,
+      "is_partial": false,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "pnl_gross": -1.053,
+      "pnl_net": -2.85493585,
+      "position_id": "BTCUSDT-PERP.BINANCE-YAMLSignalStrategy-000",
+      "position_size_usdt": 1638.6499999999999,
+      "source": "nautilus_order_filled",
+      "status": "CLOSED",
+      "strategy_name": "05142026_test_generator_manual_vah_position_only"
+    },
+    {
+      "accrued_funding": 0.0,
+      "capital_at_entry": 492.03904120000004,
+      "client_order_id": "O-20260801-041959-001-000-21",
+      "convergence_score": 1,
+      "direction": "LONG",
+      "duration_seconds": 3600.0,
+      "entry_fee": 0.90100852,
+      "entry_fill_delta": 0.08846153846388916,
+      "entry_intended_price": 63007.5,
+      "entry_price": 63007.588461538464,
+      "entry_time": 1785557999999999999,
+      "eod_fee_booked_to_equity": false,
+      "eod_funding_booked_to_equity": false,
+      "exit_fee": 0.90179111,
+      "exit_fill_delta": -0.09999999999854481,
+      "exit_intended_price": 63062.4,
+      "exit_price": 63062.3,
+      "exit_reason": "max_hold_time",
+      "exit_signal_fill_delta": -0.09999999999854481,
+      "exit_signal_price": 63062.4,
+      "exit_source": "nautilus_position_closed",
+      "exit_time": 1785561600000000000,
+      "id": 5,
+      "is_partial": false,
+      "macro_entry_decision": "ENFORCED_ALLOWED",
+      "market_mode": "RANGE",
+      "pnl_gross": 1.4229,
+      "pnl_net": -0.37989963,
+      "position_id": "BTCUSDT-PERP.BINANCE-YAMLSignalStrategy-000",
+      "position_size_usdt": 1638.1973,
+      "source": "nautilus_order_filled",
+      "status": "CLOSED",
+      "strategy_name": "05142026_test_generator_manual_vah_position_only"
+    }
+  ],
+  "yaml_sha256": "efa55e9976dc161d519e829c8704e5ff0d198f20d7ac2bd7692149e90b84f1f2"
+}
