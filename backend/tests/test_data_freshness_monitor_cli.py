@@ -271,3 +271,28 @@ def test_cli_full_monitoring_with_hf_logs_repeat_and_heartbeat(monkeypatch, tmp_
     assert any('RTB-Flow heartbeat (08:00): Data OK | HF: 3 snaps | L2: 5 diffs | reinicios: 6' in msg for msg in sent)
     assert log_file.exists()
     assert '123:fake' not in log_file.read_text(encoding='utf-8')
+
+
+def test_heartbeat_tick_does_not_double_retry_after_failed_delivery(monkeypatch, tmp_path):
+    from datetime import datetime
+    log_file = tmp_path / 'monitor.log'
+    attempts = []
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
+    monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
+    monkeypatch.setattr(
+        sys, 'argv',
+        ['monitor', '--failures', '1', '--heartbeat-hours', '8', '--log-file', str(log_file)],
+    )
+    monkeypatch.setattr(m, 'read_json', lambda url, timeout: None)
+    monkeypatch.setattr(m, 'telegram', lambda token, chat, msg, timeout: attempts.append(msg) and False or False)
+    hb_times = iter([datetime(2026, 12, 5, 8, 0)])
+    monkeypatch.setattr(m, 'DailyHeartbeat', lambda hours: type('HB', (), {
+        'due': lambda self: next(hb_times, None),
+    })())
+    def sleep(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(m.time, 'sleep', sleep)
+
+    assert m.main() == 0
+    assert attempts == ['ALERT: health_unreachable']
+    assert log_file.read_text(encoding='utf-8').count('SEND_FAILED') == 1

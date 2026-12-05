@@ -23,10 +23,29 @@ DEFAULT_SUPERVISOR_STALE_SECONDS = 180.0
 _REDACT_PATTERNS = (
     (re.compile(r"(input_value\s*=\s*)(?:'[^']*'|\"[^\"]*\"|\S+)", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"([a-z][a-z0-9+.-]*://[^\s'\",)]+)", re.IGNORECASE), "[REDACTED_URL]"),
-    (re.compile(r"((?:token|secret|api[_-]?key|password|authorization)\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|\S+)", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:proxy-)?authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?(?:'[^']*'|\"[^\"]*\"|[^\s'\",)]+)", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:token|secret|api[_-]?key|password)\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|\S+)", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b[0-9]{6,}:[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"\b[A-Za-z0-9_-]{32,}\b"), "[REDACTED]"),
 )
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _format_utc_hhmm(raw_iso):
+    if not isinstance(raw_iso, str) or not raw_iso.strip():
+        return ''
+    try:
+        parsed = datetime.fromisoformat(raw_iso)
+    except ValueError:
+        return ''
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.strftime('%H:%M UTC')
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -156,14 +175,19 @@ def build_diagnostic_context(logs_dir, now_utc=None, stale_seconds=DEFAULT_SUPER
         if sup_status != 'ok':
             sup_parts.append(sup_status)
         if state.get('in_cooldown') is True:
+            cd_details = []
             cd_count = state.get('cooldown_count')
-            cd_until = state.get('cooldown_until')
-            until_short = ''
-            if isinstance(cd_until, str) and len(cd_until) >= 16:
-                until_short = f', hasta {cd_until[11:16]} UTC'
-            sup_parts.append(f'cooldown activo ({cd_count}{until_short})')
+            if _is_int(cd_count):
+                cd_details.append(str(cd_count))
+            until_utc = _format_utc_hhmm(state.get('cooldown_until'))
+            if until_utc:
+                cd_details.append(f'hasta {until_utc}')
+            if cd_details:
+                sup_parts.append(f"cooldown activo ({', '.join(cd_details)})")
+            else:
+                sup_parts.append('cooldown activo')
         restarts = state.get('session_restart_count')
-        if isinstance(restarts, int) and not isinstance(restarts, bool):
+        if _is_int(restarts):
             sup_parts.append(f'reinicios={restarts}')
         if sup_parts:
             parts.append('sup: ' + ', '.join(sup_parts))
@@ -391,7 +415,7 @@ def monitor_credentials(path):
     return tuple(os.environ.get(key, values.get(key, '')) for key in keys)
 
 
-def _format_heartbeat(now_local, state_obj, hf_recorder, l2_recorder, logs_dir, stale_seconds):
+def _format_heartbeat(now_local, state_obj, hf_recorder, l2_recorder, logs_dir, stale_seconds, current_result='ok'):
     hhmm = now_local.strftime('%H:%M')
     if state_obj.incident is not None:
         elapsed = ''
@@ -400,13 +424,18 @@ def _format_heartbeat(now_local, state_obj, hf_recorder, l2_recorder, logs_dir, 
         ctx = build_diagnostic_context(logs_dir, stale_seconds=stale_seconds)
         suffix = f' | {ctx}' if ctx else ''
         return f'⚠️ RTB-Flow heartbeat ({hhmm}): INCIDENTE ACTIVO ({state_obj.incident}{elapsed}){suffix}'
+    if current_result != 'ok' or state_obj.count > 0:
+        reason = current_result if current_result != 'ok' else 'degraded'
+        ctx = build_diagnostic_context(logs_dir, stale_seconds=stale_seconds)
+        suffix = f' | {ctx}' if ctx else ''
+        return f'⚠️ RTB-Flow heartbeat ({hhmm}): fallo transitorio ({reason}, {state_obj.count}/{state_obj.threshold}){suffix}'
     details = ['Data OK']
-    if isinstance(hf_recorder, dict) and isinstance(hf_recorder.get('current_session_snapshots'), int):
+    if isinstance(hf_recorder, dict) and _is_int(hf_recorder.get('current_session_snapshots')):
         details.append(f"HF: {hf_recorder['current_session_snapshots']} snaps")
-    if isinstance(l2_recorder, dict) and isinstance(l2_recorder.get('current_session_diffs'), int):
+    if isinstance(l2_recorder, dict) and _is_int(l2_recorder.get('current_session_diffs')):
         details.append(f"L2: {l2_recorder['current_session_diffs']} diffs")
     sup_state = read_supervisor_state(logs_dir) if logs_dir else None
-    if isinstance(sup_state, dict) and isinstance(sup_state.get('session_restart_count'), int):
+    if isinstance(sup_state, dict) and _is_int(sup_state.get('session_restart_count')):
         details.append(f"reinicios: {sup_state['session_restart_count']}")
     return f'✅ RTB-Flow heartbeat ({hhmm}): ' + ' | '.join(details)
 
@@ -512,9 +541,14 @@ def main():
             state.observe(result)
             due_now = heartbeat.due()
             if due_now is not None:
-                hb_msg = _format_heartbeat(due_now, state, hf_recorder, recorder, args.logs_dir, args.supervisor_stale_seconds)
+                had_pending = bool(state.queue)
+                hb_msg = _format_heartbeat(
+                    due_now, state, hf_recorder, recorder, args.logs_dir, args.supervisor_stale_seconds,
+                    current_result=result,
+                )
                 state.enqueue(hb_msg)
-                state.flush_one()
+                if not had_pending:
+                    state.flush_one()
             time.sleep(args.interval)
     except KeyboardInterrupt:
         return 0

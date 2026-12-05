@@ -277,3 +277,64 @@ def test_daily_heartbeat_fires_once_per_scheduled_hour_and_event_log(tmp_path):
     content = log_path.read_text(encoding='utf-8')
     assert 'SENT | ALERT: health_unreachable' in content
     assert 'secretTokenValue123456' not in content
+
+
+def test_authorization_header_redaction_and_cooldown_iso_parsing(tmp_path):
+    redacted = monitor.sanitize_diagnostic(
+        "ERROR Authorization: Basic dXNlcjpwYXNz Proxy-Authorization: Bearer eyJ.abc.def"
+    )
+    assert 'dXNlcjpwYXNz' not in redacted
+    assert 'eyJ.abc.def' not in redacted
+    assert 'Authorization: [REDACTED]' in redacted
+    assert 'Proxy-Authorization: [REDACTED]' in redacted
+
+    # Non-UTC offset is normalized to UTC; bool cooldown_count is excluded
+    (tmp_path / 'supervisor_state.json').write_text(
+        '{"in_cooldown": true, "cooldown_count": true, "cooldown_until": "2026-12-05T13:00:41-05:00", '
+        '"session_restart_count": 2, "supervisor_heartbeat_at": "2026-12-05T17:48:43+00:00"}',
+        encoding='utf-8',
+    )
+    from datetime import datetime, timezone
+    ctx = monitor.build_diagnostic_context(tmp_path, now_utc=datetime(2026, 12, 5, 17, 49, 0, tzinfo=timezone.utc))
+    assert 'cooldown activo (hasta 18:00 UTC)' in ctx
+    assert 'True' not in ctx
+
+    # Malformed cooldown_until is ignored cleanly
+    (tmp_path / 'supervisor_state.json').write_text(
+        '{"in_cooldown": true, "cooldown_count": 5, "cooldown_until": "not-an-iso-timestamp-value", '
+        '"supervisor_heartbeat_at": "2026-12-05T17:48:43+00:00"}',
+        encoding='utf-8',
+    )
+    ctx_bad = monitor.build_diagnostic_context(tmp_path, now_utc=datetime(2026, 12, 5, 17, 49, 0, tzinfo=timezone.utc))
+    assert 'cooldown activo (5)' in ctx_bad
+    assert 'hasta' not in ctx_bad
+
+
+def test_heartbeat_subthreshold_failure_and_bool_counter_exclusion(tmp_path):
+    from datetime import datetime
+    state = monitor.Incidents(3, lambda _: True)
+    state.observe('health_unreachable')  # 1/3 sub-threshold -> incident is still None
+    msg = monitor._format_heartbeat(
+        datetime(2026, 12, 5, 8, 0),
+        state,
+        hf_recorder={'current_session_snapshots': True},
+        l2_recorder={'current_session_diffs': False},
+        logs_dir='',
+        stale_seconds=180,
+        current_result='health_unreachable',
+    )
+    assert 'Data OK' not in msg
+    assert 'fallo transitorio (health_unreachable, 1/3)' in msg
+
+    state_ok = monitor.Incidents(3, lambda _: True)
+    (tmp_path / 'supervisor_state.json').write_text('{"session_restart_count": true}', encoding='utf-8')
+    msg_ok = monitor._format_heartbeat(
+        datetime(2026, 12, 5, 8, 0),
+        state_ok,
+        hf_recorder={'current_session_snapshots': True},
+        l2_recorder={'current_session_diffs': False},
+        logs_dir=tmp_path,
+        stale_seconds=180,
+        current_result='ok',
+    )
+    assert msg_ok == '✅ RTB-Flow heartbeat (08:00): Data OK'
