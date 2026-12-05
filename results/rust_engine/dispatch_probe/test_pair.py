@@ -312,7 +312,10 @@ class SharedDispatchTests(unittest.TestCase):
                 writes.extend((slot, key, value) for key, value in effects)
             def dispatch(tick):
                 if combined:
-                    engine.experimental_cvd_delta_dispatch(tick, extract, deliver)
+                    if combined == 'ordered':
+                        engine.experimental_ordered_trade_dispatch(['cvd', 'delta'], 0, 0, 0.0, 0.0, False, tick, extract, deliver, lambda tick: None)
+                    else:
+                        engine.experimental_cvd_delta_dispatch(tick, extract, deliver)
                 else:
                     args = extract(tick, 'cvd')
                     if args is not None: engine.cvd_on_trade(*args)
@@ -335,6 +338,7 @@ class SharedDispatchTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 direct, combined = run(False, scenario), run(True, scenario)
                 self.assertEqual(direct, combined)
+                self.assertEqual(combined, run('ordered', scenario))
                 if scenario == 'first_failure': self.assertEqual(direct[2], empty[2])
                 if scenario in ('normal', 'second_failure', 'second_skip'):
                     self.assertNotEqual(direct[2], empty[2])
@@ -432,7 +436,11 @@ class SharedDispatchTests(unittest.TestCase):
                 effects = engine.level_rejection_on_trade(*extract(tick))
                 if effects: apply('level_rejection', effects)
             try:
-                if combined:
+                if combined == 'ordered':
+                    engine.experimental_ordered_trade_dispatch(
+                        ['extras', 'velocity', 'level_rejection'], 10_000_000_000, 10_000_000_000,
+                        68000.0, 50.0, False, tick, lambda *args: None, apply, extract)
+                elif combined:
                     engine.experimental_extras_velocity_level_rejection_dispatch(
                         10_000_000_000, 10_000_000_000, 68000.0, 50.0, False, tick, apply, extract)
                 else: direct()
@@ -445,12 +453,68 @@ class SharedDispatchTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 direct, combined = run(False, failure), run(True, failure)
                 self.assertEqual(direct, combined)
+                self.assertEqual(combined, run('ordered', failure))
                 if failure is None:
                     self.assertTrue(direct[4]['level_rejection_watching'])
                     self.assertEqual(direct[1].count('extract'), 1)
                     self.assertLess(direct[1].index('velocity'), direct[1].index('extract'))
                 elif failure in ('extras', 'velocity'):
                     self.assertNotIn('extract', direct[1])
+
+    def test_ordered_reentry_matches_dedicated(self):
+        def run(plan, ordered):
+            engine = IndicatorEngine()
+            events = []
+            nested = False
+            def extract(tick, slot):
+                nonlocal nested
+                events.append(('extract', slot))
+                if plan[0] == 'cvd' and slot == 'delta' and not nested:
+                    nested = True
+                    dispatch(2_000_000_000, 1.0)
+                return (tick.ts_event // 1_000_000, 68000.0, 1.0, False)
+            def level(tick):
+                events.append(('level', tick.ts_event))
+                return (tick.ts_event, 68000.0, 1.0, False)
+            def deliver(slot, effects):
+                nonlocal nested
+                events.append((slot, [(key, type(value).__name__ if key == '__data__' else value) for key, value in effects]))
+                if plan[0] == 'extras' and slot == 'extras' and not nested:
+                    nested = True
+                    dispatch(11_000_000_000, 0.1)
+            def dispatch(ts, size):
+                tick = SimpleNamespace(ts_event=ts)
+                if ordered:
+                    engine.experimental_ordered_trade_dispatch(plan, ts, ts, 68000.0, size, False, tick, extract, deliver, level)
+                elif plan[0] == 'cvd':
+                    engine.experimental_cvd_delta_dispatch(tick, extract, deliver)
+                else:
+                    engine.experimental_extras_velocity_level_rejection_dispatch(ts, ts, 68000.0, size, False, tick, deliver, level)
+            if plan[0] == 'extras': dispatch(9_000_000_000, 49.9)
+            dispatch(10_000_000_000, 0.1)
+            return events, engine.__getstate__(), nested
+        for plan in (['cvd', 'delta'], ['extras', 'velocity', 'level_rejection']):
+            with self.subTest(plan=plan):
+                expected = run(plan, False)
+                self.assertTrue(expected[2])
+                self.assertEqual(expected, run(plan, True))
+
+    def test_ordered_plan_rejects_before_any_effect(self):
+        engine = IndicatorEngine()
+        original = engine.__getstate__()
+        calls = []
+        def callback(*args):
+            calls.append(args)
+            raise AssertionError('unexpected callback')
+        for plan in ([], ['cvd'], ['delta', 'cvd'], ['cvd', 'delta', 'unknown'],
+                     ['cvd', 'delta', 'delta'], ['extras', 'velocity', 'unknown'],
+                     ['extras', 'level_rejection', 'velocity'], ['extras', 'velocity', 'level_rejection', 'bad']):
+            with self.subTest(plan=plan):
+                with self.assertRaises(ValueError):
+                    engine.experimental_ordered_trade_dispatch(plan, 1, 1, 68000.0, 1.0, False,
+                                                               object(), callback, callback, callback)
+                self.assertEqual(original, engine.__getstate__())
+                self.assertEqual(calls, [])
 
     def test_delayed_timestamp_and_coincident_effects(self):
         expected = self.run_case(False)

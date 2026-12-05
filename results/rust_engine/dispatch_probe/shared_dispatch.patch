@@ -1,10 +1,49 @@
 diff --git a/backend_nautilus/native/engine/src/lib.rs b/backend_nautilus/native/engine/src/lib.rs
 --- a/backend_nautilus/native/engine/src/lib.rs
 +++ b/backend_nautilus/native/engine/src/lib.rs
-@@ -409,6 +409,51 @@ impl IndicatorEngine {
+@@ -409,6 +409,90 @@ impl IndicatorEngine {
          let effects = slf.borrow_mut().velocity.on_trade(py, ts)?;
          Ok((false, effects))
      }
++    // Supported sequences are not proof that a caller's subscriber topology permits fusion.
++    fn experimental_ordered_trade_dispatch(slf: &Bound<'_, Self>, py: Python<'_>, plan: Vec<String>, event: i128, init: i128, price: f64, size: f64, maker: bool, tick: &Bound<'_, PyAny>, extract: &Bound<'_, PyAny>, deliver: &Bound<'_, PyAny>, extract_level: &Bound<'_, PyAny>) -> PyResult<()> {
++        let slots: Vec<&str> = plan.iter().map(String::as_str).collect();
++        if !matches!(slots.as_slice(), ["cvd", "delta"] | ["extras", "velocity", "level_rejection"]) {
++            return Err(pyo3::exceptions::PyValueError::new_err("unsupported ordered trade dispatch plan"));
++        }
++        for slot in slots {
++            match slot {
++                "cvd" | "delta" => {
++                    let args: Option<(i128, f64, f64, bool)> = extract.call1((tick, slot))?.extract()?;
++                    if let Some((ts, price, size, maker)) = args {
++                        let ts = calendar_ms_i64(py, ts)?;
++                        if slot == "cvd" {
++                            slf.borrow_mut().cvd.on_trade(ts, price, size, maker);
++                        } else {
++                            let effects = { slf.borrow_mut().delta.on_trade(py, ts, size, maker)? };
++                            if !effects.is_empty() { deliver.call1((slot, effects))?; }
++                        }
++                    }
++                }
++                "extras" => {
++                    let effects = { slf.borrow_mut().extras.on_trade(py, event, init, price, size, maker)? };
++                    if !effects.is_empty() { deliver.call1((slot, effects))?; }
++                }
++                "velocity" => {
++                    let ts: i128 = tick.getattr("ts_event")?.extract()?;
++                    let effects = { slf.borrow_mut().velocity.on_trade(py, ts)? };
++                    if !effects.is_empty() { deliver.call1((slot, effects))?; }
++                }
++                "level_rejection" => {
++                    let (ts, price, size, maker): (i128, f64, f64, bool) = extract_level.call1((tick,))?.extract()?;
++                    let effects = { slf.borrow_mut().level_rejection.on_trade(py, ts, price, size, maker)? };
++                    if !effects.is_empty() { deliver.call1((slot, effects))?; }
++                }
++                _ => unreachable!(),
++            }
++        }
++        Ok(())
++    }
 +    // Two Python extraction callbacks per tick preserve the host's independent
 +    // sentinel checks and ordered conversions, at the cost of two crossings.
 +    // No Python callback runs while the shared engine is borrowed.
