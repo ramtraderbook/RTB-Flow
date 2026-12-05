@@ -3,7 +3,7 @@ use std::ffi::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use pyo3::{ffi, prelude::*};
 use pyo3::exceptions::PyRuntimeError;
-use pyo3::types::PyModule;
+use pyo3::types::{PyModule, PyTuple, PyType};
 use super::actor_c_abi_resolver::resolve;
 
 const SIGNATURE: &[u8] = b"int (PyObject *, PyObject *, TradeSlotCallback, void *, int)\0";
@@ -68,22 +68,26 @@ where F: FnOnce() -> PyResult<()> {
 }
 
 /// The unsafe caller has preverified the exact compiled module and per-recipient
-/// live recipient identity and capability, not merely a capsule name. Actor and
-/// tick are borrowed owners held attached on this thread throughout; no mutable
-/// engine/frame borrow is held here or across Python, callback or reentry.
-/// The trusted C function must synchronously call at most with this ctx, never
-/// retain it, and obey the ABI. Each recursive invocation gets its own frame.
-/// The Python error indicator must be clear on entry. No public attestation API.
-unsafe fn invoke_one<'py, F>(
-    py: Python<'py>, module: &Bound<'py, PyModule>, actor: &Bound<'py, PyAny>,
-    tick: &Bound<'py, PyAny>, slot: F,
-) -> Result<Outcome, Failure>
-where F: FnOnce() -> PyResult<()> {
+/// live recipient identity and capability, not merely a capsule name. Preparation
+/// requires the genuine module and actual capsule provenance, and a simultaneously
+/// owning interpreter/thread with the GIL held on normal CPython 3.14 throughout
+/// preparation and use. The trusted function is synchronous, does not retain ctx,
+/// and obeys the ABI. Each recursive invocation has a separate frame. No public
+/// attestation API; no engine/frame borrow across Python, callback or reentry.
+struct Prepared<'py> {
+    module: Bound<'py, PyModule>,
+    capsule: Bound<'py, PyAny>,
+    function: ActorCall,
+}
+
+/// Resolve once before any recipients. Only genuine absence is None; retain the
+/// module and exact owned capsule to keep the attested binding alive.
+unsafe fn prepare<'py>(py: Python<'py>, module: &Bound<'py, PyModule>) -> Result<Option<Prepared<'py>>, Failure> {
     if unsafe { !ffi::PyErr_Occurred().is_null() } {
         return Err(Failure::Python(PyErr::fetch(py)));
     }
     let capsule = match resolve(module).map_err(Failure::Python)? {
-        None => return Ok(Outcome::Unavailable),
+        None => return Ok(None),
         Some(capsule) => capsule,
     };
     let pointer = unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), SIGNATURE.as_ptr().cast()) };
@@ -93,6 +97,28 @@ where F: FnOnce() -> PyResult<()> {
         } else { Err(Failure::Malformed { status: -1, error: None }) };
     }
     let function: ActorCall = unsafe { std::mem::transmute(pointer) };
+    Ok(Some(Prepared { module: module.clone(), capsule, function }))
+}
+
+unsafe fn invoke_one<'py, F>(
+    py: Python<'py>, module: &Bound<'py, PyModule>, actor: &Bound<'py, PyAny>,
+    tick: &Bound<'py, PyAny>, slot: F,
+) -> Result<Outcome, Failure>
+where F: FnOnce() -> PyResult<()> {
+    let prepared = unsafe { prepare(py, module)? };
+    unsafe { invoke_prepared(py, &prepared, actor, tick, slot) }
+}
+
+unsafe fn invoke_prepared<'py, F>(
+    py: Python<'py>, prepared: &Option<Prepared<'py>>, actor: &Bound<'py, PyAny>,
+    tick: &Bound<'py, PyAny>, slot: F,
+) -> Result<Outcome, Failure>
+where F: FnOnce() -> PyResult<()> {
+    if unsafe { !ffi::PyErr_Occurred().is_null() } {
+        return Err(Failure::Python(PyErr::fetch(py)));
+    }
+    let binding = match prepared { Some(binding) => binding, None => return Ok(Outcome::Unavailable) };
+    let function = binding.function;
     let mut frame = Frame { py, expected_tick: tick.as_ptr(), slot: Some(slot), called: false, callback_failed: false };
     // One single synchronous call; capsule, actor, tick and frame remain alive.
     // Once started there is no fallback, including errors and malformed pairs.
@@ -103,4 +129,64 @@ where F: FnOnce() -> PyResult<()> {
         (-1, Some(error)) => Err(Failure::Python(error)),
         (status, error) => Err(Failure::Malformed { status, error }),
     }
+}
+
+// These are attached strong references, not persisted raw pointers. The slot is
+// supplied by the unsafe integrator; this experiment provides no slot provider.
+struct Capability<'py, S> {
+    original: Bound<'py, PyAny>,
+    actor: Bound<'py, PyAny>,
+    slot: S,
+}
+
+/// Unregistered, unsafe source-only join. The unsafe caller must attest the
+/// simultaneously owning interpreter/thread and GIL held for normal CPython 3.14,
+/// the prepared binding's provenance as above, the actual stock resolved exact
+/// tuple, and the genuine upstream Subscription exact type and stock handler
+/// descriptor provenance. Generic introspection is not side-effect-free; only
+/// that verified member is read, with no mutable engine/table borrow. Capability
+/// binds original identity to trusted actor/slot; a capsule is not provenance.
+/// Each recursive publication needs independently attested inputs. Preparation
+/// must happen before any recipient callbacks and remain pinned throughout.
+unsafe fn invoke_ordered<'py, S, F>(
+    py: Python<'py>, prepared: &Option<Prepared<'py>>,
+    resolved: &Bound<'py, PyTuple>, subscription_type: &Bound<'py, PyType>,
+    capabilities: &[Capability<'py, S>], tick: &Bound<'py, PyAny>, slot: F,
+) -> Result<(), Failure>
+where F: Fn(&Bound<'py, PyAny>, &S, &Bound<'py, PyAny>) -> PyResult<()> {
+    if unsafe { !ffi::PyErr_Occurred().is_null() } {
+        return Err(Failure::Python(PyErr::fetch(py)));
+    }
+    // Validate the immutable table and every exact type before any recipient.
+    // Pointer identity only; no Python effects or mutable engine/table borrow.
+    for (index, capability) in capabilities.iter().enumerate() {
+        if capabilities[..index].iter().any(|previous| previous.original.as_ptr() == capability.original.as_ptr()) {
+            // duplicate capability bindings fail before the first recipient
+            return Err(Failure::Malformed { status: -1, error: None });
+        }
+    }
+    for subscription in resolved.iter() {
+        if subscription.get_type().as_ptr() != subscription_type.as_ptr() {
+            return Err(Failure::Malformed { status: -1, error: None });
+        }
+    }
+    // Bind at each turn: an earlier listener can change a later record's handler.
+    for subscription in resolved.iter() {
+        let original = subscription.getattr("handler").map_err(Failure::Python)?;
+        let admitted = capabilities.iter().find(|capability| original.as_ptr() == capability.original.as_ptr());
+        if let Some(capability) = admitted {
+            let outcome = unsafe { invoke_prepared(py, prepared, &capability.actor, tick, || {
+                slot(&capability.actor, &capability.slot, tick)
+            }) };
+            match outcome {
+                Ok(Outcome::Unavailable) => { original.call1((tick,)).map_err(Failure::Python)?; }
+                Ok(Outcome::Called) | Ok(Outcome::NoCallback) => {}
+                Err(Failure::Python(error)) => return Err(Failure::Python(error)),
+                Err(Failure::Malformed { status, error }) => return Err(Failure::Malformed { status, error }),
+            }
+        } else {
+            original.call1((tick,)).map_err(Failure::Python)?;
+        }
+    }
+    Ok(())
 }
