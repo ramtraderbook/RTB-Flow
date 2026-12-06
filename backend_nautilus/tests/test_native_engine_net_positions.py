@@ -327,6 +327,74 @@ def test_malformed_checkpoint_by_slot_name():
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 
 
+def test_host_seed_events_matches_python_without_touching_liquidation(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    engine = IndicatorEngine()
+    actor = NetPositionsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions', engine=engine)
+    liquidation_before = engine.liquidation_state()
+    events = [row(START, 1.1), row(START + 3600000, 1.2)]
+    actor.seed_events(events)
+    host.seed_events(events)
+    assert_writes_equal(right.events, left.events)
+    assert all(not key.startswith('liq_') for key, _ in right.events)
+    assert_writes_equal([('liquidation', engine.liquidation_state())], [('liquidation', liquidation_before)])
+    value = tick(START + 7200000, 120.0)
+    actor.on_trade_tick(value)
+    host.on_trade_tick(value)
+    assert_writes_equal(right.events, left.events)
+
+
+@pytest.mark.parametrize('empty', [[], (), None])
+def test_empty_seed_fails_closed_without_mutation(monkeypatch, tmp_path, empty):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = NetPositionsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions')
+    actor.seed_events([row(START)])
+    host.seed_events([row(START)])
+    before_state = host._engine.__getstate__()
+    before_writes = list(right.events)
+    actor.seed_events(empty)
+    with pytest.raises(NotImplementedError, match='empty net positions seed'):
+        host.seed_events(empty)
+    assert host._engine.__getstate__() == before_state
+    assert right.events == before_writes
+    assert all(value is None for value in actor._get_current_indicators().values())
+
+
+@pytest.mark.parametrize('events', [
+    [row(float(START), 1)],
+    (row(str(START), 1.2),),
+    [{'timestamp': START}],
+    [dict(timestamp=True, longAccount=1, shortAccount=0.25, longShortRatio='1.5', price=100)],
+])
+def test_seed_accepted_shapes_match_python(monkeypatch, tmp_path, events):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = NetPositionsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions')
+    actor.seed_events(events)
+    host.seed_events(events)
+    assert_writes_equal(right.events, left.events)
+
+
+def test_seed_method_visibility_matches_reference(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
+    from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    for slot, cls in [('net_positions', NetPositionsActor), ('liquidation', LiquidationActor),
+                      ('changepoint', ChangepointActor)]:
+        host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot=slot)
+        assert hasattr(host, 'seed_events') == hasattr(cls, 'seed_events')
+
+
 def test_host_full_start_pre_restore_and_resume(monkeypatch, tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

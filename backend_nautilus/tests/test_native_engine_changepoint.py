@@ -223,6 +223,20 @@ def test_malformed_checkpoint_by_slot_name():
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
 
 
+def test_host_degraded_list_advances_posterior(tmp_path):
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = ChangepointActor(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='changepoint')
+    for i, delta in enumerate(([1], 3.0, [])):
+        left.set('delta_5m', delta)
+        right.set('delta_5m', delta)
+        value = bar(START + i * 1000, '5m')
+        actor.on_bar(value)
+        host.on_bar(value)
+        assert_writes_equal(right.events, left.events)
+    assert host._engine.changepoint_state()['posterior'][0][5] == 3
+
+
 def test_host_start_resume_and_no_published_data(monkeypatch, tmp_path):
     left, right = RecordingRegistry(), RecordingRegistry()
     actor = ChangepointActor(left)

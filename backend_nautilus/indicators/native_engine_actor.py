@@ -88,7 +88,7 @@ def _oi_signals_values(oi, delta_get, bar):
 
 def _changepoint_delta(value):
     """Normalize the reference actor's delta before borrowing the engine."""
-    if type(value) not in (int, float, str, bool, type(None)):
+    if type(value) not in (int, float, str, bool, type(None), list, dict, tuple):
         raise TypeError("changepoint delta requires a plain builtin value")
     try:
         number = float(value)
@@ -436,7 +436,34 @@ class NativeEngineActor(OHLCVActor):
             self._next_idx += 1
         return due
 
-    def seed_events(self, events):
+    @property
+    def seed_events(self):
+        if self._native_slot not in ("net_positions", "liquidation"):
+            raise AttributeError(f"'{NATIVE_ACTOR_SLOTS[self._native_slot]}' object has no attribute 'seed_events'")
+        return self._seed_events
+
+    def _seed_events(self, events):
+        if self._native_slot == "net_positions":
+            if not events:
+                raise NotImplementedError("empty net positions seed cannot safely reset native has_data while preserving shared engine state")
+            writes = []
+            for event in events:
+                if type(event) is not dict or any(type(key) is not str for key in event):
+                    raise TypeError("net positions requires plain builtin events")
+                values = {}
+                for key in ("longAccount", "shortAccount", "longShortRatio", "price"):
+                    value = event.get(key, 0.0)
+                    if type(value) not in (int, float, str, bool, type(None)):
+                        raise TypeError("net positions requires plain builtin values")
+                    values[key] = float(value)
+                timestamp = event["timestamp"]
+                if type(timestamp) not in (int, float, str, bool):
+                    raise TypeError("net positions requires a plain builtin timestamp")
+                values["timestamp"] = int(timestamp)
+                writes = self._engine.net_positions_on_data(values)
+            for key, value in writes:
+                self._registry.set(key, value)
+            return
         if type(events) is not list:
             raise TypeError("liquidation requires a plain builtin event list")
         self._liquidation_apply(self._engine.liquidation_seed([_liquidation_event(event) for event in events]))
