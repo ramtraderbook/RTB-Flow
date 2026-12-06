@@ -339,9 +339,6 @@ class NodeSupervisor:
         os.makedirs(self._session_dir, exist_ok=True)
 
         cmd = self._build_cmd()
-        from backend_nautilus.native.engine_provenance import engine_provenance
-        provenance = engine_provenance()
-        self._log.info("[%s] indicator_engine selection=%s artifact_sha256=%s", self.spec.name, provenance["selection"], provenance["artifact_sha256"])
         self._log.info("[%s] spawn: %s", self.spec.name, " ".join(cmd))
         # Reset state before attempt so _on_crash has a consistent baseline.
         self._spawn_time = now
@@ -351,6 +348,9 @@ class NodeSupervisor:
         self._restart_due_at = None
         self._stopping_since = None
         try:
+            from backend_nautilus.native.engine_provenance import engine_provenance
+            provenance = engine_provenance()
+            self._log.info("[%s] indicator_engine selection=%s artifact_sha256=%s", self.spec.name, provenance["selection"], provenance["artifact_sha256"])
             self._process = self._spawn_fn(cmd)
         except Exception as exc:
             self._log.error(

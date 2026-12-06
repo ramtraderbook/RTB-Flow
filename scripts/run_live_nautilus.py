@@ -2842,15 +2842,20 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
     # so we sanitize the whole state dict before the atomic write.
-    from backend_nautilus.native.engine_provenance import engine_provenance
-    state = _sanitize_finite({
-        "indicator_engine": engine_provenance(),
-        "strategy": strategy,
-        "capital": round(capital, 4),
-        "position": position,
-        "saved_at": datetime.now(timezone.utc).isoformat(),
-    })
     try:
+        from backend_nautilus.native.engine_provenance import engine_provenance
+        provenance = engine_provenance()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Indicator engine provenance unavailable: %s", exc)
+        provenance = None
+    try:
+        state = _sanitize_finite({
+            "indicator_engine": provenance,
+            "strategy": strategy,
+            "capital": round(capital, 4),
+            "position": position,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        })
         _atomic_write_json(state_file, state)
         logging.getLogger(__name__).info(
             "Paper state saved: capital=%.2f position=%s", capital, position
