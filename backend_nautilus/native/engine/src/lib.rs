@@ -241,8 +241,19 @@ impl IndicatorEngine {
         }
         slf.borrow_mut().footprint.seed(value); Ok(())
     }
-    fn footprint_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_trade(py, ts_ns, price, qty, maker) }
-    fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_bar(py, tf, ts_ns, close) }
+    fn footprint_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_trade(py, ts_ns, price, qty, maker, &mut Vec::new()) }
+    fn footprint_trade_with_discards(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<(Vec<(String, Py<PyAny>)>, Vec<(i128, String, i128, i128)>)> {
+        let mut discarded = Vec::new();
+        let writes = self.footprint.on_trade(py, ts_ns, price, qty, maker, &mut discarded)?;
+        Ok((writes, discarded))
+    }
+    fn footprint_close(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<(bool, Vec<(String, Py<PyAny>)>)> { self.footprint.close(py, tf, ts_ns, close) }
+    fn footprint_open_next(&mut self, py: Python<'_>, tf: &str, ts_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.open_next(py, tf, ts_ns) }
+    fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let (open, mut writes) = self.footprint.close(py, tf, ts_ns, close)?;
+        if open { writes.extend(self.footprint.open_next(py, tf, ts_ns)?); }
+        Ok(writes)
+    }
     fn footprint_state(&self) -> footprint::FootprintState { self.footprint.state() }
     fn footprint_naked_len(&self, tf: &str) -> usize { self.footprint.naked_len(tf) }
     fn sweep_seed(&mut self, start_ms: i64) { self.sweep.seed(start_ms); }

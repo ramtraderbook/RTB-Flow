@@ -37,6 +37,7 @@ struct PendingTrade {
 pub(crate) struct Footprint {
     active: Vec<Option<ActiveBar>>,
     pending: Vec<std::collections::VecDeque<PendingTrade>>,
+    pending_order: Vec<usize>,
     pending_count: usize,
     pending_sequence: u64,
     check_counter: u8,
@@ -49,7 +50,7 @@ pub(crate) struct Footprint {
 type BucketState = (i64, f64, f64, u64);
 type ActiveState = (i128, i128, Vec<BucketState>, bool, i64);
 type PendingState = (i128, f64, f64, bool, u64);
-pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i128, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>);
+pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i128, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>, Vec<usize>);
 
 pub(crate) fn roundtrip_overflows(ms: i128) -> bool {
     ms > 0 && ((ms as f64 / 1000.0) * 1000.0) >= (i128::MAX as f64)
@@ -63,22 +64,28 @@ impl Footprint {
     pub(crate) fn state(&self) -> FootprintState {
         let active = self.active.iter().map(|bar| bar.as_ref().map(|b| (b.start_ms, b.end_ms, b.levels.iter().map(|(&price, v)| (price, v.buy, v.sell, v.count)).collect(), b.awaiting, b.last_trade_ms))).collect();
         let pending = self.pending.iter().map(|q| q.iter().map(|t| (t.timestamp_ms, t.price, t.quantity, t.buyer_maker, t.sequence)).collect()).collect();
-        (active, pending, self.pending_count, self.pending_sequence, self.check_counter, self.last_publish_ms, self.seen.to_vec(), self.naked.clone(), self.seeded.to_vec())
+        (active, pending, self.pending_count, self.pending_sequence, self.check_counter, self.last_publish_ms, self.seen.to_vec(), self.naked.clone(), self.seeded.to_vec(), self.pending_order.clone())
     }
     pub(crate) fn restore(&mut self, state: FootprintState) -> PyResult<()> {
-        let (active, pending, count, sequence, check, last_publish_ms, seen, naked, seeded) = state;
+        let (active, pending, count, sequence, check, last_publish_ms, seen, naked, seeded, order) = state;
         if seen.len() != 5 || seeded.len() != 5 || ![0, 5].contains(&active.len()) || pending.len() != active.len() || naked.len() != active.len() {
             return Err(pyo3::exceptions::PyValueError::new_err("invalid footprint state"));
+        }
+        let mut unique = order.clone();
+        unique.sort_unstable();
+        if unique != pending.iter().enumerate().filter_map(|(i, q)| (!q.is_empty()).then_some(i)).collect::<Vec<_>>() {
+            return Err(pyo3::exceptions::PyValueError::new_err("invalid footprint pending order"));
         }
         if active.iter().flatten().any(|bar| roundtrip_overflows(bar.0) || roundtrip_overflows(bar.1)) {
             return Err(pyo3::exceptions::PyValueError::new_err("footprint timestamp exceeds float precision"));
         }
         self.active = active.into_iter().map(|bar| bar.map(|(start_ms, end_ms, levels, awaiting, last_trade_ms)| ActiveBar { start_ms, end_ms, levels: levels.into_iter().map(|(price, buy, sell, count)| (price, Bucket { buy, sell, count })).collect(), awaiting, last_trade_ms })).collect();
         self.pending = pending.into_iter().map(|q| q.into_iter().map(|(timestamp_ms, price, quantity, buyer_maker, sequence)| PendingTrade { timestamp_ms, price, quantity, buyer_maker, sequence }).collect()).collect();
+        self.pending_order = order;
         self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap(); self.naked = naked; self.seeded = seeded.try_into().unwrap();
         Ok(())
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool, discarded: &mut Vec<(i128, String, i128, i128)>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts = ts_ns.div_euclid(1_000_000);
         if self.active.first().is_none_or(|bar| bar.is_none()) { self.seed(ts); }
@@ -89,12 +96,21 @@ impl Footprint {
             let needed = self.active.iter().filter(|b| b.as_ref().is_some_and(|b| ts > b.end_ms)).count();
             while self.pending_count + needed > 50_000 {
                 let sequence = self.pending.iter().filter_map(|q| q.front().map(|t| t.sequence)).min().unwrap();
-                for q in &mut self.pending { if q.front().is_some_and(|t| t.sequence == sequence) { q.pop_front(); self.pending_count -= 1; } }
+                for &i in &self.pending_order {
+                    let q = &mut self.pending[i];
+                    if q.front().is_some_and(|t| t.sequence == sequence) {
+                        let trade = q.pop_front().unwrap();
+                        self.pending_count -= 1;
+                        let bar = self.active[i].as_ref().unwrap();
+                        discarded.push((trade.timestamp_ms, ["5m", "15m", "1h", "4h", "1D"][i].to_string(), bar.start_ms, bar.end_ms));
+                    }
+                }
+                self.pending_order.retain(|&i| !self.pending[i].is_empty());
             }
             if needed > 0 { self.pending_sequence += 1; }
             for i in 0..self.active.len() {
                 if let Some(bar) = &mut self.active[i] {
-                    if ts > bar.end_ms { self.pending[i].push_back(PendingTrade { timestamp_ms: ts, price, quantity: qty, buyer_maker: maker, sequence: self.pending_sequence }); self.pending_count += 1; }
+                    if ts > bar.end_ms { if self.pending[i].is_empty() { self.pending_order.push(i); } self.pending[i].push_back(PendingTrade { timestamp_ms: ts, price, quantity: qty, buyer_maker: maker, sequence: self.pending_sequence }); self.pending_count += 1; }
                     else if ts >= bar.start_ms { let bucket = bar.levels.entry(level).or_default(); if maker { bucket.sell += qty; } else { bucket.buy += qty; } bucket.count += 1; bar.awaiting = false; bar.last_trade_ms = ts as i64; }
                 }
             }
@@ -143,9 +159,9 @@ impl Footprint {
         }
         Ok(writes)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn close(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<(bool, Vec<(String, Py<PyAny>)>)> {
         let names = ["5m", "15m", "1h", "4h", "1D"]; let durations = [300_000,900_000,3_600_000,14_400_000,86_400_000];
-        let Some(i) = names.iter().position(|&n| n == tf) else { return Ok(Vec::new()); };
+        let Some(i) = names.iter().position(|&n| n == tf) else { return Ok((false, Vec::new())); };
         // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts = ts_ns.div_euclid(1_000_000); let duration: i128 = durations[i]; let start = ((ts as f64 / duration as f64).ceil() as i128 - 1) * duration;
         if self.active.is_empty() {
@@ -154,7 +170,7 @@ impl Footprint {
             self.pending = (0..5).map(|_| std::collections::VecDeque::new()).collect();
             self.naked = vec![Vec::new(); 5];
         }
-        if self.active[i].as_ref().is_some_and(|b| start < b.start_ms) { return Ok(Vec::new()); }
+        if self.active[i].as_ref().is_some_and(|b| start < b.start_ms) { return Ok((false, Vec::new())); }
         let cold = self.active[i].as_ref().is_some_and(|b| start > b.start_ms && !self.seen[i] && b.awaiting && b.levels.is_empty()) && self.pending[i].iter().any(|t| start <= t.timestamp_ms && t.timestamp_ms < start+duration);
         if cold { self.active[i] = Some(ActiveBar {start_ms:start,end_ms:start+duration,levels:Default::default(),awaiting:true,last_trade_ms:0}); self.ingest(i, true, py, &mut Vec::new(), false)?; }
         self.seen[i] = true;
@@ -180,9 +196,20 @@ impl Footprint {
                 }
             }
         }
+        if !writes.is_empty() { self.active[i] = None; }
+        Ok((true, writes))
+    }
+    pub(crate) fn open_next(&mut self, py: Python<'_>, tf: &str, ts_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let names = ["5m", "15m", "1h", "4h", "1D"];
+        let durations: [i128; 5] = [300_000,900_000,3_600_000,14_400_000,86_400_000];
+        let Some(i) = names.iter().position(|&n| n == tf) else { return Ok(Vec::new()); };
+        let ts = ts_ns.div_euclid(1_000_000);
+        let duration = durations[i];
+        let start = ((ts as f64 / duration as f64).ceil() as i128 - 1) * duration;
+        let mut writes = Vec::new();
         self.active[i] = Some(ActiveBar {start_ms:start+duration,end_ms:start+2*duration,levels:Default::default(),awaiting:true,last_trade_ms:0});
         self.ingest(i, false, py, &mut writes, true)?;
-        if i == 0 { for q in &mut self.pending { let before=q.len(); q.retain(|t| t.timestamp_ms > start+duration); self.pending_count -= before-q.len(); } }
+        if i == 0 { for q in &mut self.pending { let before=q.len(); q.retain(|t| t.timestamp_ms > start+duration); self.pending_count -= before-q.len(); } self.pending_order.retain(|&i| !self.pending[i].is_empty()); }
         Ok(writes)
     }
     fn ingest(&mut self, i: usize, include_start: bool, py: Python<'_>, writes: &mut Vec<(String, Py<PyAny>)>, publish: bool) -> PyResult<()> {
@@ -195,7 +222,9 @@ impl Footprint {
             let level = (t.price/10.0).floor() as i64 * 10; let bucket=bar.levels.entry(level).or_default(); if t.buyer_maker {bucket.sell+=t.quantity;} else {bucket.buy+=t.quantity;} bucket.count+=1; bar.awaiting=false; bar.last_trade_ms=t.timestamp_ms as i64;
             if publish && t.timestamp_ms <= self.last_publish_ms && !at_published { writes.extend(self.publish(py,Some(i))?); at_published=t.timestamp_ms == self.last_publish_ms; }
         }
-        self.pending[i] = remaining; Ok(())
+        self.pending[i] = remaining;
+        if self.pending[i].is_empty() { self.pending_order.retain(|&index| index != i); }
+        Ok(())
     }
     pub(crate) fn seed(&mut self, start_ms: i128) {
         const DURATIONS: [i128; 5] = [300_000, 900_000, 3_600_000, 14_400_000, 86_400_000];
