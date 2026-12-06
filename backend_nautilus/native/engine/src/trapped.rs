@@ -39,14 +39,22 @@ impl Trapped {
         }
         Ok(())
     }
-    pub(crate) fn close_period(&mut self, tf: usize) {
+    pub(crate) fn close_period(&mut self, py: Python<'_>, tf: usize) -> PyResult<()> {
         let buf = &self.state.0[tf];
         if buf.is_empty() {
             self.state.2[tf] += 1;
-            return;
+            return Ok(());
         }
         let mut volumes: Vec<f64> = buf.iter().map(|(_, buy, sell)| buy + sell).collect();
-        volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if volumes.iter().any(|v| v.is_nan()) {
+            // Only Python's stable list.sort reproduces its non-total NaN ordering.
+            let values = PyList::new(py, &volumes)?;
+            values.call_method0("sort")?;
+            volumes = values.extract()?;
+        } else {
+            // Stable sorting retains Python's input order for equal values, including signed zero.
+            volumes.sort_by(|a, b| a.partial_cmp(b).expect("NaN excluded"));
+        }
         let p75 = volumes[(volumes.len() * 3 / 4).min(volumes.len() - 1)];
         self.state.3[tf].push(p75);
         let max_age = [96, 64, 24, 42, 30][tf];
@@ -65,6 +73,7 @@ impl Trapped {
         self.state.1[tf].retain(|v| current - v.3 <= max_age);
         self.state.0[tf].clear();
         self.state.2[tf] += 1;
+        Ok(())
     }
     fn zones(&self, tf: usize) -> PyResult<(Vec<Zone>, Vec<Zone>)> {
         let price = self.state.6;
@@ -116,8 +125,8 @@ impl Trapped {
             else { d.set_item(format!("trapped_{side}_volume_{name}"), super::pynum::py_round(super::pynum::py_fsum_builtin(&values, 0.0), 4)?)?; }
             let list = PyList::empty(py);
             for z in zones.iter().take(10) { list.append(Self::zone_dict(py, z)?)?; }
+            let nearest = if list.is_empty() { py.None().into_bound(py) } else { list.get_item(0)? };
             d.set_item(format!("trapped_{side}_zones_{name}"), list)?;
-            let nearest = match zones.first() { Some(z) => Self::zone_dict(py, z)?.into_any(), None => py.None().into_bound(py) };
             d.set_item(format!("trapped_{side}_nearest_{name}"), nearest)?;
         }
         let hist = if tf < 3 { &self.state.4[tf][..] } else { &[][..] };
@@ -142,9 +151,9 @@ impl Trapped {
         d.set_item(format!("trapped_max_loss_pct_{name}"), super::pynum::py_round(loss, 2)?)?;
         Ok(d)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name, _)| *name == tf) else { return Ok(Vec::new()); };
-        self.close_period(i);
+        self.close_period(py, i)?;
         let (longs, shorts) = self.zones(i)?;
         self.snapshot(i, event as f64 / 1e9, &longs, &shorts)?;
         let indicators = self.indicators(py, i)?;
@@ -160,6 +169,13 @@ impl Trapped {
     pub(crate) fn restore(&mut self, state: TrappedState) -> PyResult<()> {
         if state.0.len() != 5 || state.1.len() != 5 || state.2.len() != 5 || state.3.len() != 5 || state.4.len() != 3 || state.5.len() != 3 || state.3.iter().zip([96, 64, 24, 42, 30]).any(|(h, n)| h.len() > n) || state.4.iter().zip([96, 64, 24]).any(|(h, n)| h.len() > n) {
             return Err(PyValueError::new_err("invalid trapped state"));
+        }
+        // Both collections model Python price-keyed dictionaries.
+        for prices in state.0.iter().map(|entries| entries.iter().map(|e| e.0).collect::<Vec<_>>())
+            .chain(state.1.iter().map(|entries| entries.iter().map(|e| e.0).collect::<Vec<_>>())) {
+            if prices.iter().enumerate().any(|(i, price)| prices[..i].contains(price)) {
+                return Err(PyValueError::new_err("invalid trapped state"));
+            }
         }
         self.state = state;
         Ok(())

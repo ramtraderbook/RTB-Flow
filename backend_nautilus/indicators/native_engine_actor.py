@@ -19,6 +19,11 @@ from backend_nautilus.indicators.general.bar_stats_actor import logger as bar_st
 from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
+from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
+from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor, VolumeSnapshot, TradesSnapshot
+from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor, logger as oi_logger
+from backend_nautilus.indicators.general.funding_actor import _make_bar_type_agg as _funding_bar, _bar_type_to_tf as _funding_tf
+from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor, _make_bar_type_agg as _net_bar, _bar_type_to_tf as _net_tf
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
 from backend_nautilus.indicators.general.volume_profile_history import daily_refresh_windows
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
@@ -36,9 +41,10 @@ from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarm
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
+from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "7ea6e55980bce3d384100df0ff0a5f46148235485a9eb7d5cdc25b0e65e83677"
+NATIVE_ENGINE_SHA256 = '02d25a84b4b281f058ae5e66e802e4db1b6e86a4cda945b04198bfe0428be0a1'
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -93,7 +99,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -106,6 +112,7 @@ class NativeEngineActor(OHLCVActor):
             self._imbalance_warmup_result = None
             if imbalance_warmup_trades is not None:
                 self.seed_from_aggtrades(imbalance_warmup_trades, replay_start_ms=replay_start_ms)
+        self._general_accumulators_seeded = False
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
         self._vp_bars_1h = None
@@ -113,7 +120,10 @@ class NativeEngineActor(OHLCVActor):
         self._vp_hour_bar = None
         self._vp_day_bar = None
         self._vp_refreshed_day_ms = 0
-        if slot == "bar_stats":
+        if slot == "net_positions":
+            reference = NetPositionsActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            self._engine.net_positions_seed(reference._events)
+        if slot in ("bar_stats", "oi_tracker"):
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
             self._warned_missing_oi = False
 
@@ -133,7 +143,31 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "trapped":
+        if self._native_slot == "net_positions":
+            self._bar_types["1h"] = _net_bar(self._instrument_id, "1h")
+            self.subscribe_trade_ticks(self._instrument_id)
+            self.subscribe_bars(self._bar_types["1h"])
+            if all(value is None for value in self._engine.net_positions_state().values()):
+                self._publish_none()
+        elif self._native_slot == "funding":
+            self._bar_types["1h"] = _funding_bar(self._instrument_id, "1h")
+            self.subscribe_trade_ticks(self._instrument_id)
+            self.subscribe_bars(self._bar_types["1h"])
+            if all(value is None for value in self._engine.funding_state().values()):
+                self._publish_none()
+        elif self._native_slot == "oi_tracker":
+            self.subscribe_trade_ticks(self._instrument_id)
+            self._seed_from_oi_lookup()
+        elif self._native_slot == "general_accumulators":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._seed_all(self._replay_start_ms)
+        elif self._native_slot == "vwap":
+            self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
+            self._seed_from_klines()
+            self.subscribe_trade_ticks(self._instrument_id)
+            self.subscribe_bars(self._bar_type_1d)
+        elif self._native_slot == "trapped":
             TrappedActor.on_start(self)
         elif self._native_slot in ("level_rejection", "flow_confluence"):
             self._setup_bar_types()
@@ -168,7 +202,7 @@ class NativeEngineActor(OHLCVActor):
             self._schedule_resets()
             self._seed_all_from_parquet(self._replay_start_ms)
         elif self._native_slot == "sweep":
-            self._engine.sweep_seed(self._replay_start_ms)
+            # SweepActor has no replay-start seed; the native seed is unused.
             SweepActor.on_start(self)
         elif self._native_slot == "footprint":
             self._setup_bar_types()
@@ -189,6 +223,39 @@ class NativeEngineActor(OHLCVActor):
         else:
             super().on_start()
 
+    def seed_mark_events(self, events):
+        for key, value in self._engine.funding_seed(events):
+            self._registry.set(key, value)
+
+    def _publish_none(self):
+        state = self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
+        for key, value in state.items():
+            self._registry.set(key, value)
+
+    def _get_current_indicators(self):
+        return self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
+
+    def inject_net_live(self, event):
+        for key, value in self._engine.net_positions_on_data(event):
+            self._registry.set(key, value)
+
+    def _seed_from_oi_lookup(self):
+        if self._engine.oi_tracker_state()[8]:
+            return
+        reference = OITrackerActor(self._registry, data_dir=self._data_dir, date_from_ms=self._replay_start_ms)
+        reference._oi_lookup = self._oi_lookup
+        reference._seed_from_oi_lookup()
+        for key, value in self._engine.oi_tracker_seed(self._replay_start_ms, dict(self._oi_lookup.map)):
+            self._registry.set(key, value)
+
+    def inject_oi_live(self, oi_value, ts_ms):
+        period = (int(ts_ms) // 300_000) * 300_000
+        if period <= self._engine.oi_tracker_state()[7]:
+            return
+        for key, value in self._engine.oi_tracker_inject_live(oi_value, ts_ms):
+            self._registry.set(key, value)
+        oi_logger.debug("OITrackerActor.inject_oi_live: oi=%.4f ts_ms=%d — indicators updated.", oi_value, ts_ms)
+
     def seed_history(self, tf, klines, replay_start_ms):
         self._engine.absorption_seed(tf, klines, replay_start_ms)
 
@@ -205,6 +272,22 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "general_accumulators":
+            if self._general_accumulators_seeded:
+                return
+            reference = GeneralAccumulatorsActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            df = reference._load_klines_df(replay_start_ms)
+            if df is not None and replay_start_ms is not None:
+                df = df[df['open_time'] + 60_000 <= replay_start_ms]
+            counts = reference._load_aggtrade_counts(replay_start_ms)
+            for tf in self._tfs:
+                rows = [] if df is None else reference._resample_klines(df, tf, sum_cols=['volume'], end_ms=replay_start_ms)
+                volumes = [{'volume': float(row.get('volume', 0.0))} for row in rows]
+                for key, value in self._engine.general_accumulators_seed(tf, volumes, counts.get(tf, [])):
+                    self._registry.set(key, value)
+                self._is_warmed_up[tf] = True
+            self._general_accumulators_seeded = True
+            return
         if self._native_slot == "flow_confluence":
             self._engine.flow_confluence_seed()
             for tf in self._tfs:
@@ -268,8 +351,12 @@ class NativeEngineActor(OHLCVActor):
     def _seed_footprint(self):
         if self._replay_start_ms <= 0:
             return
+        if self._replay_start_ms >= 2**127:
+            raise ValueError("footprint seed timestamp exceeds i128")
         reference = FootprintActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
         reference._open_all_periods(self._replay_start_ms)
+        if any(bar is not None and bar.period_end_ms >= 2**127 for bar in reference._calc._active.values()):
+            raise ValueError("footprint seed timestamp exceeds i128")
         reference._seed_live_bars()
         self._engine.footprint_seed_calculator(reference._calc)
 
@@ -290,9 +377,18 @@ class NativeEngineActor(OHLCVActor):
         if self._replay_start_ms > 0:
             hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
             daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+            if self._replay_start_ms > 2**63 - 1:
+                from datetime import datetime, timezone
+                datetime.fromtimestamp(self._replay_start_ms / 1000, tz=timezone.utc)
             self._engine.seed_vwap_multiperiod(self._replay_start_ms, hourly, daily)
 
     def _seed_from_klines(self):
+        if self._native_slot == "vwap":
+            if self._replay_start_ms > 0:
+                rows = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+                if rows:
+                    self._engine.vwap_seed(rows)
+            return
         if self._replay_start_ms > 0:
             klines = aggregate_klines_1d(self._data_dir, self._replay_start_ms, max_days=800)
             if klines:
@@ -330,6 +426,38 @@ class NativeEngineActor(OHLCVActor):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "net_positions":
+            for key, value in self._engine.net_positions_on_trade(tick.ts_event, float(tick.price), float(tick.size)):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "funding":
+            for key, value in self._engine.funding_on_trade(tick.ts_event):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "oi_tracker":
+            ts = tick.ts_event // 1_000_000
+            price = float(tick.price)
+            period = (ts // 300_000) * 300_000
+            state = self._engine.oi_tracker_state()
+            oi = None
+            if period > state[7]:
+                oi = self._oi_lookup.get(period)
+                if oi is None and not state[9]:
+                    oi_logger.warning(
+                        "OITrackerActor: no OI data for period_ms=%d - skipping OI "
+                        "update for this period (NOT fabricating 0.0). Further gaps "
+                        "in this contiguous window are silenced until data resumes.", period,
+                    )
+            for key, value in self._engine.oi_tracker_on_trade(ts, price, oi):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "general_accumulators":
+            self._engine.general_accumulators_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            return
+        if self._native_slot == "vwap":
+            for key, value in self._engine.vwap_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "flow_confluence":
             return
         if self._native_slot == "trapped":
@@ -354,8 +482,6 @@ class NativeEngineActor(OHLCVActor):
             self._apply_extras(self._engine.extras_on_trade(tick.ts_event, tick.ts_init, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
             return
         if self._native_slot == "absorption":
-            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
-                return
             for key, value in self._engine.absorption_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
             return
@@ -420,13 +546,44 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "net_positions":
+            tf = _net_tf(bar.bar_type)
+            if tf is not None:
+                for key, value in self._engine.net_positions_on_bar(tf, bar.ts_event):
+                    self._registry.set(key, value)
+            return
+        if self._native_slot == "funding":
+            tf = _funding_tf(bar.bar_type)
+            if tf is not None:
+                for key, value in self._engine.funding_on_bar(tf, bar.ts_event):
+                    self._registry.set(key, value)
+            return
+        if self._native_slot == "oi_tracker":
+            return
+        if self._native_slot == "general_accumulators":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.general_accumulators_on_bar(tf, bar.ts_event, bar.ts_init, float(bar.volume)):
+                if key == '__data__':
+                    name, kwargs = value
+                    cls = VolumeSnapshot if name == 'VolumeSnapshot' else TradesSnapshot
+                    self.publish_data(DataType(cls, metadata={'tf': tf}), cls(**kwargs))
+                else:
+                    self._registry.set(key, value)
+            return
+        if self._native_slot == "vwap":
+            if self._bar_type_1d is None or bar.bar_type != self._bar_type_1d:
+                return
+            for key, value in self._engine.vwap_on_bar("1D", bar.ts_event, bar.ts_init, float(bar.open), float(bar.high), float(bar.low), float(bar.close), float(bar.volume)):
+                if key == "__data__":
+                    self.publish_data(DataType(VWAPSnapshot), VWAPSnapshot(**value))
+                else:
+                    self._registry.set(key, value)
+            return
         if self._native_slot == "flow_confluence":
-            keys = ("cvd_direction_1h", "cvd_direction_4h", "delta_dominance_15m",
-                    "value_area_state_4h", "vwap_session_position", "absorption_active_15m")
-            values = {key: self._registry.get(key) for key in keys}
-            if values["absorption_active_15m"] is None:
-                values["volume_15m_unusual"] = self._registry.get("volume_15m_unusual")
-            for key, value in self._engine.flow_confluence_on_bar("", bar.ts_event, bar.ts_init, values):
+            long, short, signal = flow_confluence_score(self._registry.get)
+            for key, value in self._engine.flow_confluence_emit(long, short, signal):
                 self._registry.set(key, value)
             return
         if self._native_slot == "trapped":
@@ -444,12 +601,27 @@ class NativeEngineActor(OHLCVActor):
             tf = _bar_type_to_tf(bar.bar_type)
             if tf not in ("1h", "4h"):
                 return
-            keys = [f"footprint_{kind}_{tf}" for kind in ("vpoc", "vah", "val")]
-            keys += [f"naked_vpoc_nearest_{side}_{tf}" for side in ("above", "below")]
-            keys.append("vwap_session")
-            values = {key: self._registry.get(key) for key in keys}
-            for key, value in self._engine.level_rejection_on_bar(tf, bar.ts_event, values):
-                self._registry.set(key, value)
+            levels = []
+            for level_type, key in (
+                ("VPOC", f"footprint_vpoc_{tf}"),
+                ("VAH", f"footprint_vah_{tf}"),
+                ("VAL", f"footprint_val_{tf}"),
+            ):
+                price = self._registry.get(key)
+                if price and float(price) > 0:
+                    levels.append((float(price), level_type))
+            for side in ("above", "below"):
+                price = self._registry.get(f"naked_vpoc_nearest_{side}_{tf}")
+                if price and float(price) > 0:
+                    levels.append((float(price), "NAKED_VPOC"))
+            if levels:
+                self._engine.level_rejection_set_levels(levels)
+            vwap = self._registry.get("vwap_session")
+            if vwap and float(vwap) > 0:
+                self._engine.level_rejection_set_vwap(float(vwap))
+            if self._engine.level_rejection_has_price():
+                for key, value in self._engine.level_rejection_finish_bar(bar.ts_event):
+                    self._registry.set(key, value)
             return
         if self._native_slot == "flow_ema":
             return

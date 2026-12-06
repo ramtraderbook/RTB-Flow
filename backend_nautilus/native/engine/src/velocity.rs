@@ -60,7 +60,7 @@ impl Velocity {
         self.state.5 = z;
         Ok((rate, z))
     }
-    pub(crate) fn on_bar(&mut self, _tf: &str, _event: i64, _init: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    pub(crate) fn on_bar(&mut self, _tf: &str, _event: i128, _init: i128) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     pub(crate) fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("trade_velocity_rate", self.state.4)?;

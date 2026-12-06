@@ -17,13 +17,31 @@ mod imbalance;
 mod absorption;
 mod level_rejection;
 mod trapped;
+mod vwap;
 mod extras;
 mod velocity;
 mod flow_ema;
 mod flow_confluence;
+mod general_accumulators;
+mod oi_tracker;
+mod funding;
+mod net_positions;
 
 const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
 type BarState = (f64, f64, f64, f64, f64, u64, i64);
+
+fn calendar_ms_i64(py: Python<'_>, ts_ms: i128) -> PyResult<i64> {
+    match i64::try_from(ts_ms) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            // Python's datetime rejects these values; preserve its platform-specific exception.
+            let datetime = py.import("datetime")?;
+            let seconds = py.import("operator")?.getattr("truediv")?.call1((ts_ms, 1000))?;
+            datetime.getattr("datetime")?.call_method1("fromtimestamp", (seconds, datetime.getattr("timezone")?.getattr("utc")?))?;
+            Err(pyo3::exceptions::PyOverflowError::new_err("timestamp out of range"))
+        }
+    }
+}
 
 // Same exact-binary-significand algorithm as the BarStats native port.
 fn rounded(x: f64) -> f64 {
@@ -58,20 +76,39 @@ impl Bar {
 }
 
 #[pyclass(module = "rtb_indicator_engine")]
-struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence }
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod, volume_profile: volume_profile::VolumeProfile, bar_stats: bar_stats::BarStatsCalculator, footprint: footprint::Footprint, sweep: sweep::Sweep, cvd: cvd::Cvd, delta: delta::Delta, imbalance: imbalance::Imbalance, absorption: absorption::Absorption, extras: extras::Extras, velocity: velocity::Velocity, flow_ema: flow_ema::FlowEma, level_rejection: level_rejection::LevelRejection, trapped: trapped::Trapped, flow_confluence: flow_confluence::FlowConfluence, vwap: vwap::Vwap, general_accumulators: general_accumulators::GeneralAccumulators, oi_tracker: oi_tracker::OiTracker, funding: funding::Funding, net_positions: net_positions::NetPositions }
+fn drain_net_positions(slf: &Py<IndicatorEngine>, py: Python<'_>, ns: i128) -> PyResult<()> {
+    let ms = ns.div_euclid(1_000_000);
+    loop {
+        let pending = slf.borrow(py).net_positions.pending(py);
+        let Some((events, index, price)) = pending else { break; };
+        let events = events.bind(py);
+        if index >= events.len() { break; }
+        let event = events.get_item(index)?;
+        let timestamp = event.get_item("timestamp")?;
+        if !timestamp.rich_compare(ms, pyo3::basic::CompareOp::Le)?.is_truthy()? { break; }
+        let copied = py.import("builtins")?.getattr("dict")?.call1((event,))?.cast_into::<PyDict>()?;
+        copied.set_item("price", price)?;
+        let row = net_positions::NetPositions::parse_row(copied.as_any())?;
+        slf.borrow_mut(py).net_positions.feed_recorded(row)?;
+    }
+    Ok(())
+}
+
 #[pymethods]
 impl IndicatorEngine {
     #[new]
-    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default() } }
-    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence"] }
+    fn new(py: Python<'_>) -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new(), volume_profile: volume_profile::VolumeProfile::default(), bar_stats: bar_stats::BarStatsCalculator::new(py), footprint: footprint::Footprint::default(), sweep: sweep::Sweep::default(), cvd: cvd::Cvd::default(), delta: delta::Delta::default(), imbalance: imbalance::Imbalance::default(), absorption: absorption::Absorption::default(), extras: extras::Extras::default(), velocity: velocity::Velocity::default(), flow_ema: flow_ema::FlowEma::default(), level_rejection: level_rejection::LevelRejection::default(), trapped: trapped::Trapped::default(), flow_confluence: flow_confluence::FlowConfluence::default(), vwap: vwap::Vwap::default(), general_accumulators: general_accumulators::GeneralAccumulators::default(), oi_tracker: oi_tracker::OiTracker::default(), funding: funding::Funding::default(), net_positions: net_positions::NetPositions::default() } }
+    fn checkpoint_slot_names(&self) -> Vec<&'static str> { vec!["bars", "history", "price_levels", "aggressive", "vwap_multiperiod", "volume_profile", "bar_stats", "footprint", "sweep", "cvd", "delta", "imbalance", "extras", "velocity", "flow_ema", "absorption", "level_rejection", "trapped", "flow_confluence", "vwap", "general_accumulators", "oi_tracker", "funding", "net_positions"] }
     fn key_table(&self) -> Vec<String> {
         let mut keys = Vec::new();
         for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
         keys.push("ohlcv_close".into()); keys.extend(price_levels::keys()); keys.extend(aggressive::keys()); keys.extend(vwap_multiperiod::keys()); keys
     }
-    fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, is_buyer_maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+    fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, is_buyer_maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         let _ = is_buyer_maker;
-        let ts_ms = ts_ns.div_euclid(1_000_000);
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+        let ts_ms = ts_ns.div_euclid(1_000_000) as i64;
         let mut writes = Vec::with_capacity(30);
         for (i, (_, seconds)) in TF.iter().enumerate() {
             let start = ts_ms.div_euclid(1000).div_euclid(*seconds) * seconds * 1000;
@@ -91,7 +128,7 @@ impl IndicatorEngine {
         }
         Ok(writes)
     }
-    fn on_bar(&self, tf_code: &str, _ts_event_ns: i64, o: f64, h: f64, l: f64, c: f64, v: f64) -> PyResult<Vec<(usize, f64)>> {
+    fn on_bar(&self, tf_code: &str, _ts_event_ns: i128, o: f64, h: f64, l: f64, c: f64, v: f64) -> PyResult<Vec<(usize, f64)>> {
         let Some(i) = TF.iter().position(|(tf, _)| *tf == tf_code) else { return Ok(Vec::new()); };
         let mut w = Vec::new();
         if c > 0.0 { w.push((30, c)); } if h > 0.0 { w.push((i*6+1, h)); }
@@ -99,17 +136,17 @@ impl IndicatorEngine {
         if c > 0.0 { w.push((i*6+3, c)); } if v >= 0.0 { w.push((i*6+4, v)); } Ok(w)
     }
     fn seed_price_levels(&mut self, py: Python<'_>, klines: &Bound<'_, PyAny>) -> PyResult<()> { self.price_levels.seed(py, klines) }
-    fn price_levels_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.price_levels.tick(py, ts_ns, price) }
-    fn price_levels_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i64, close: f64, high: f64, low: f64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.price_levels.bar(py, tf, ts_ns, close, high, low) }
-    fn aggressive_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.aggressive.tick(py, ts_ns, price, qty, maker) }
-    fn aggressive_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.aggressive.bar(py, tf, ts_ns) }
+    fn price_levels_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.price_levels.tick(py, ts_ns, price) }
+    fn price_levels_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i128, close: f64, high: f64, low: f64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.price_levels.bar(py, tf, ts_ns, close, high, low) }
+    fn aggressive_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.aggressive.tick(py, ts_ns, price, qty, maker) }
+    fn aggressive_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i128) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.aggressive.bar(py, tf, ts_ns) }
     fn seed_vwap_multiperiod(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
         self.vwap_multiperiod.seed(py, anchor_ms, hourly, daily)
     }
-    fn vwap_multiperiod_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+    fn vwap_multiperiod_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         self.vwap_multiperiod.tick(py, ts_ns, price, qty)
     }
-    fn vwap_multiperiod_on_bar(&mut self, py: Python<'_>, ts_ns: i64, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+    fn vwap_multiperiod_on_bar(&mut self, py: Python<'_>, ts_ns: i128, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
         self.vwap_multiperiod.bar(py, ts_ns, high, low, close, qty)
     }
     fn vwap_multiperiod_python_pow(&self, py: Python<'_>, base: f64, exponent: f64) -> PyResult<f64> {
@@ -128,39 +165,47 @@ impl IndicatorEngine {
     fn volume_profile_seed_klines(&mut self, hourly: &Bound<'_, PyList>, daily: &Bound<'_, PyList>) -> PyResult<()> {
         self.volume_profile.seed_klines(hourly, daily)
     }
-    fn volume_profile_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
+    fn volume_profile_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
         self.volume_profile.on_trade(py, ts_ns, price, qty, maker)
     }
     fn volume_profile_debug_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.volume_profile.debug(py)
     }
     fn bar_stats_seed(&mut self, oi: &Bound<'_, PyAny>) -> PyResult<()> { self.bar_stats.update_oi(oi) }
-    fn bar_stats_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, price: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> { self.bar_stats.actor_trade(py, ts_ns, price, qty, maker, lookup) }
+    fn bar_stats_on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, price: f64, qty: f64, maker: bool, lookup: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> { self.bar_stats.actor_trade(py, ts_ns, price, qty, maker, lookup) }
     fn bar_stats_on_bar(&self) {}
     fn bar_stats_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> { self.bar_stats.state(py) }
     fn bar_stats_history<'py>(&self, py: Python<'py>, tf: &str, bars: i64) -> PyResult<Bound<'py, PyList>> { self.bar_stats.get_history(py, tf, bars) }
     fn footprint_build_profile<'py>(&self, py: Python<'py>, fp: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyDict>>> { footprint::build_profile(py, fp) }
     fn footprint_seed_calculator(&mut self, calc: &Bound<'_, PyAny>) -> PyResult<()> { self.footprint.seed_calculator(calc) }
-    fn footprint_seed(&mut self, start_ms: i64) { self.footprint.seed(start_ms); }
-    fn footprint_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_trade(py, ts_ns, price, qty, maker) }
-    fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_bar(py, tf, ts_ns, close) }
+    fn footprint_seed(&mut self, start_ms: &Bound<'_, PyAny>) -> PyResult<()> {
+        let value: i128 = start_ms.extract().map_err(|e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(start_ms.py()) { PyValueError::new_err("footprint seed timestamp exceeds i128") } else { e })?;
+        for duration in [300_000_i128, 900_000, 3_600_000, 14_400_000, 86_400_000] {
+            let start = value.div_euclid(duration).checked_mul(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
+            start.checked_add(duration).ok_or_else(|| PyValueError::new_err("footprint seed timestamp exceeds i128"))?;
+        }
+        self.footprint.seed(value); Ok(())
+    }
+    fn footprint_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_trade(py, ts_ns, price, qty, maker) }
+    fn footprint_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.footprint.on_bar(py, tf, ts_ns, close) }
     fn footprint_state(&self) -> footprint::FootprintState { self.footprint.state() }
     fn footprint_naked_len(&self, tf: &str) -> usize { self.footprint.naked_len(tf) }
     fn sweep_seed(&mut self, start_ms: i64) { self.sweep.seed(start_ms); }
-    fn sweep_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_trade(py, ts_ns, price, qty, maker) }
-    fn sweep_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_bar(py, tf, ts_ns, close) }
+    fn sweep_on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_trade(py, ts_ns, price, qty, maker) }
+    fn sweep_on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.sweep.on_bar(py, tf, ts_ns, close) }
     fn sweep_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.sweep.snapshot(py) }
     fn cvd_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>) -> PyResult<()> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
         self.cvd.seed(i, klines)
     }
-    fn cvd_on_trade(&mut self, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { self.cvd.on_trade(ts_ms, price, size, is_buyer_maker); Vec::new() }
+    fn cvd_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.cvd.on_trade(calendar_ms_i64(py, ts_ms)?, price, size, is_buyer_maker); Ok(Vec::new()) }
     #[pyo3(signature = (tf, ts_event_ns, ts_init_ns, regular=None, hidden=None))]
-    fn cvd_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64, regular: Option<Vec<Option<String>>>, hidden: Option<Vec<Option<String>>>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    fn cvd_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, regular: Option<Vec<Option<String>>>, hidden: Option<Vec<Option<String>>>) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid cvd timeframe"))?;
         self.cvd.on_bar(py, i, ts_event_ns, ts_init_ns, regular, hidden)
     }
-    fn cvd_reset_timer(&mut self, group: &str, ts_ns: i64) -> PyResult<()> { self.cvd.reset_timer(group, ts_ns.div_euclid(86_400_000_000_000)) }
+    // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+    fn cvd_reset_timer(&mut self, group: &str, ts_ns: i128) -> PyResult<()> { self.cvd.reset_timer(group, ts_ns.div_euclid(86_400_000_000_000) as i64) }
     fn cvd_confluence(&self, regular: Vec<Option<String>>, hidden: Vec<Option<String>>) -> PyResult<(bool, bool)> {
         if regular.len() != 3 || hidden.len() != 3 { return Err(PyValueError::new_err("invalid cvd confluence inputs")); }
         let count = |direction: &str| (0..3).filter(|&i| regular[i].as_deref() == Some(direction) || hidden[i].as_deref() == Some(direction)).count() >= 2;
@@ -175,20 +220,21 @@ impl IndicatorEngine {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid delta timeframe"))?;
         self.delta.seed(i, klines)
     }
-    fn delta_on_trade(&mut self, py: Python<'_>, ts_ms: i64, _price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.delta.on_trade(py, ts_ms, size, is_buyer_maker) }
-    fn delta_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    fn delta_on_trade(&mut self, py: Python<'_>, ts_ms: i128, _price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.delta.on_trade(py, calendar_ms_i64(py, ts_ms)?, size, is_buyer_maker) }
+    fn delta_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid delta timeframe"))?;
         self.delta.on_bar(py, i, ts_event_ns, ts_init_ns)
     }
-    fn delta_reset_timer(&mut self, ts_ns: i64) { self.delta.reset_timer(ts_ns.div_euclid(86_400_000_000_000)); }
+    // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+    fn delta_reset_timer(&mut self, ts_ns: i128) { self.delta.reset_timer(ts_ns.div_euclid(86_400_000_000_000) as i64); }
     fn delta_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.delta.indicators(py, i)?)?; }
         Ok(result)
     }
-    fn imbalance_seed(&mut self, trades: &Bound<'_, PyAny>, replay_start_ms: i64, timeframes: Vec<String>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.seed(trades, replay_start_ms, timeframes) }
-    fn imbalance_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_trade(py, ts_ms, price, size, is_buyer_maker) }
-    fn imbalance_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+    fn imbalance_seed(&mut self, trades: &Bound<'_, PyAny>, replay_start_ms: &Bound<'_, PyAny>, timeframes: Vec<String>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.seed(trades, replay_start_ms, timeframes) }
+    fn imbalance_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_trade(py, ts_ms, price, size, is_buyer_maker) }
+    fn imbalance_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.imbalance.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn imbalance_current_indicators<'py>(&self, py: Python<'py>, tf: &str) -> PyResult<Bound<'py, PyDict>> {
         let i = TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(tf.to_owned()))?;
         self.imbalance.current_indicators(py, i)
@@ -198,46 +244,90 @@ impl IndicatorEngine {
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.imbalance.indicators(py, i)?)?; }
         Ok(result)
     }
-    fn absorption_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, replay_start_ms: i64) -> PyResult<()> { self.absorption.seed(tf, klines, replay_start_ms) }
-    fn absorption_on_trade(&mut self, py: Python<'_>, ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_trade(py, ts_ms, price, size, is_buyer_maker) }
-    fn absorption_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+    fn absorption_seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, replay_start_ms: &Bound<'_, PyAny>) -> PyResult<()> { self.absorption.seed(tf, klines, replay_start_ms) }
+    fn absorption_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_trade(py, ts_ms, price, size, is_buyer_maker) }
+    fn absorption_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.absorption.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn absorption_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.absorption.indicators(py, i)?)?; }
         Ok(result)
     }
     fn trapped_seed(&mut self) { self.trapped.seed(); }
-    fn trapped_on_trade(&mut self, _ts_ms: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    fn trapped_on_trade(&mut self, _ts_ms: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         self.trapped.on_trade(price, size, is_buyer_maker)?;
         Ok(Vec::new())
     }
-    fn trapped_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.trapped.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+    fn trapped_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.trapped.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn trapped_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let result = PyDict::new(py);
         for (i, (tf, _)) in TF.iter().enumerate() { result.set_item(tf, self.trapped.indicators(py, i)?)?; }
         Ok(result)
     }
     fn level_rejection_seed(&mut self) { self.level_rejection.seed(); }
-    fn level_rejection_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_trade(py, ts_event_ns, price, size, is_buyer_maker) }
-    fn level_rejection_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, registry_values: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_bar(py, tf, ts_event_ns, registry_values) }
+    fn level_rejection_set_levels(&mut self, levels: Vec<(f64, String)>) { self.level_rejection.set_levels(levels); }
+    fn level_rejection_set_vwap(&mut self, price: f64) { self.level_rejection.set_vwap(price); }
+    fn level_rejection_has_price(&self) -> bool { self.level_rejection.has_price() }
+    fn level_rejection_finish_bar(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.finish_bar(py, ts_event_ns) }
+    fn level_rejection_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.level_rejection.on_trade(py, ts_event_ns, price, size, is_buyer_maker) }
     fn level_rejection_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.level_rejection.indicators(py) }
     fn extras_seed(&mut self) { self.extras.seed(); }
-    fn extras_on_trade(&mut self, py: Python<'_>, ts_event_ns: i64, ts_init_ns: i64, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_trade(py, ts_event_ns, ts_init_ns, price, size, is_buyer_maker) }
-    fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
+    fn extras_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128, ts_init_ns: i128, price: f64, size: f64, is_buyer_maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_trade(py, ts_event_ns, ts_init_ns, price, size, is_buyer_maker) }
+    fn extras_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.extras.on_bar(py, tf, ts_event_ns, ts_init_ns) }
     fn extras_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.extras.indicators(py) }
     fn velocity_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.velocity.seed() }
     fn velocity_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.velocity.on_trade(py, ts_event_ns) }
-    fn velocity_on_bar(&mut self, tf: &str, ts_event_ns: i64, ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { self.velocity.on_bar(tf, ts_event_ns, ts_init_ns) }
+    fn velocity_on_bar(&mut self, tf: &str, ts_event_ns: i128, ts_init_ns: i128) -> Vec<(String, Py<PyAny>)> { self.velocity.on_bar(tf, ts_event_ns, ts_init_ns) }
     fn velocity_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.velocity.snapshot(py) }
     fn flow_confluence_seed(&mut self) -> Vec<(String, Py<PyAny>)> { self.flow_confluence.seed(); Vec::new() }
-    fn flow_confluence_on_trade(&self, _ts_ns: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn flow_confluence_on_bar(&self, py: Python<'_>, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64, inputs: &Bound<'_, PyDict>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_confluence.on_bar(py, inputs) }
+    fn flow_confluence_emit(&self, py: Python<'_>, long: i64, short: i64, signal: &str) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        Ok(vec![("flow_confluence_long".into(), long.into_pyobject(py)?.into_any().unbind()), ("flow_confluence_short".into(), short.into_pyobject(py)?.into_any().unbind()), ("flow_confluence_signal".into(), signal.into_pyobject(py)?.into_any().unbind())])
+    }
+    fn flow_confluence_on_trade(&self, _ts_ns: i128, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
     fn flow_confluence_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_confluence.snapshot(py) }
     fn flow_ema_seed(&mut self) {}
-    fn flow_ema_on_trade(&self, _ts_event_ns: i64, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn flow_ema_on_bar(&self, _tf: &str, _ts_event_ns: i64, _ts_init_ns: i64) -> Vec<(String, Py<PyAny>)> { Vec::new() }
-    fn flow_ema_on_data(&mut self, py: Python<'_>, tf: &str, indicators: &Bound<'_, PyAny>, _ts_event_ns: i64, _ts_init_ns: i64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_ema.on_data(py, tf, indicators) }
+    fn flow_ema_on_trade(&self, _ts_event_ns: i128, _price: f64, _size: f64, _is_buyer_maker: bool) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn flow_ema_on_bar(&self, _tf: &str, _ts_event_ns: i128, _ts_init_ns: i128) -> Vec<(String, Py<PyAny>)> { Vec::new() }
+    fn flow_ema_on_data(&mut self, py: Python<'_>, tf: &Bound<'_, PyAny>, indicators: &Bound<'_, PyAny>, _ts_event_ns: i128, _ts_init_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.flow_ema.on_data(py, tf, indicators) }
     fn flow_ema_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.flow_ema.snapshot(py) }
+    fn vwap_seed(&mut self, klines: Vec<std::collections::HashMap<String, f64>>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.seed(klines)?; Ok(Vec::new()) }
+    fn vwap_on_trade(&mut self, py: Python<'_>, ts_ms: i128, price: f64, size: f64, seller: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        self.vwap.on_trade(py, calendar_ms_i64(py, ts_ms)?, price, size, seller)
+    }
+    fn vwap_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, open: f64, high: f64, low: f64, close: f64, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.vwap.on_bar(py, tf, ts_event_ns, ts_init_ns, open, high, low, close, volume) }
+    fn vwap_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { let out = PyDict::new(py); for (key, value) in self.vwap.indicators(py)? { out.set_item(key, value)?; } Ok(out) }
+    fn general_accumulators_seed(&mut self, py: Python<'_>, tf: &str, volume_rows: Vec<std::collections::HashMap<String, f64>>, count_rows: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        // Counts exceeding u64 cannot occur in a realizable tick stream; reject before mutation.
+        let rows = count_rows.extract::<Vec<std::collections::HashMap<String, u64>>>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { e })?;
+        self.general_accumulators.seed(py, tf, volume_rows, rows)
+    }
+    fn general_accumulators_on_trade(&mut self, _ts_ns: i128, _price: f64, _size: f64, _seller: bool) -> Vec<(String, Py<PyAny>)> { self.general_accumulators.on_trade(); Vec::new() }
+    fn general_accumulators_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128, ts_init_ns: i128, volume: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.general_accumulators.on_bar(py, tf, ts_event_ns, ts_init_ns, volume) }
+    fn general_accumulators_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.general_accumulators.snapshot(py) }
+    fn oi_tracker_seed(&mut self, date_from_ms: u64, lookup_map: std::collections::HashMap<u64, f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.seed(date_from_ms, lookup_map)?; Ok(Vec::new()) }
+    fn oi_tracker_on_trade(&mut self, py: Python<'_>, ts_ms: u64, price: f64, oi_or_none: Option<f64>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.on_trade(py, ts_ms, price, oi_or_none) }
+    fn oi_tracker_inject_live(&mut self, py: Python<'_>, oi: f64, ts_ms: f64) -> PyResult<Vec<(String, Py<PyAny>)>> { self.oi_tracker.inject_live(py, oi, ts_ms) }
+    fn oi_tracker_state(&self) -> oi_tracker::OiState { self.oi_tracker.state() }
+    fn funding_seed(&mut self, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.seed(py, events) }
+    fn funding_on_trade(&mut self, py: Python<'_>, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.trade(py, ts_event_ns) }
+    fn funding_on_bar(&mut self, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> { self.funding.bar(py, tf, ts_event_ns) }
+    fn funding_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.funding.snapshot(py) }
+    fn net_positions_seed(slf: Py<Self>, py: Python<'_>, events: &Bound<'_, PyList>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        Ok(slf.borrow_mut(py).net_positions.seed(events.clone().unbind()))
+    }
+    fn net_positions_on_trade(slf: Py<Self>, py: Python<'_>, ts_event_ns: i128, price: f64, _size: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        slf.borrow_mut(py).net_positions.set_price(price);
+        drain_net_positions(&slf, py, ts_event_ns)?;
+        slf.borrow_mut(py).net_positions.trade(py, ts_event_ns, price)
+    }
+    fn net_positions_on_bar(slf: Py<Self>, py: Python<'_>, tf: &str, ts_event_ns: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        if tf == "1h" { drain_net_positions(&slf, py, ts_event_ns)?; }
+        slf.borrow_mut(py).net_positions.bar(py, tf, ts_event_ns)
+    }
+    fn net_positions_on_data(slf: Py<Self>, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let row = net_positions::NetPositions::parse_row(event)?;
+        slf.borrow_mut(py).net_positions.data(py, row)
+    }
+    fn net_positions_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> { self.net_positions.snapshot(py) }
     fn history_lengths(&self) -> Vec<usize> {
         self.history.iter().map(VecDeque::len).collect()
     }
@@ -259,17 +349,36 @@ impl IndicatorEngine {
         slots.push(self.level_rejection.state().into_pyobject(py)?.into_any());
         slots.push(self.trapped.state().into_pyobject(py)?.into_any());
         slots.push(self.flow_confluence.state().into_pyobject(py)?.into_any());
+        slots.push(self.vwap.state().into_pyobject(py)?.into_any());
+        slots.push(self.general_accumulators.state().into_pyobject(py)?.into_any());
+        slots.push(self.oi_tracker.state().into_pyobject(py)?.into_any());
+        slots.push(self.funding.state().into_pyobject(py)?.into_any());
+        slots.push(self.net_positions.state(py).into_pyobject(py)?.into_any());
         let state = PyTuple::new(py, slots)?;
         Ok(py.import("pickle")?.call_method1("dumps", (state,))?.cast_into::<PyBytes>()?)
     }
     fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let state = py.import("pickle")?.call_method1("loads", (data,))?.cast_into::<PyTuple>()?;
-        if state.len() != 19 { return Err(PyValueError::new_err("invalid engine state")); }
+        let state = py.import("pickle")?.call_method1("loads", (data,))
+            .map_err(|_| PyValueError::new_err("invalid engine state"))?
+            .cast_into::<PyTuple>().map_err(|_| PyValueError::new_err("invalid engine state"))?;
+        if state.len() != 24 { return Err(PyValueError::new_err("invalid engine state")); }
+        let net_positions: net_positions::NetPositionsState = state.get_item(23)?.extract().map_err(|_| PyValueError::new_err("invalid net_positions state"))?;
+        let funding: funding::FundingState = state.get_item(22)?.extract().map_err(|_| PyValueError::new_err("invalid funding state"))?;
+        let oi_tracker: oi_tracker::OiState = state.get_item(21)?.extract().map_err(|_| PyValueError::new_err("invalid oi_tracker state"))?;
+        let general: general_accumulators::GeneralState = state.get_item(20)?.extract::<general_accumulators::GeneralState>().map_err(|e| if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) { PyValueError::new_err("general_accumulators count exceeds u64") } else { PyValueError::new_err("invalid general_accumulators state") })?;
+        let vwap_state: vwap::VwapState = state.get_item(19)?.extract().map_err(|_| PyValueError::new_err("invalid vwap state"))?;
         let flow_confluence: Vec<bool> = state.get_item(18)?.extract().map_err(|_| PyValueError::new_err("invalid flow_confluence state"))?;
         if flow_confluence.len() != 5 { return Err(PyValueError::new_err("invalid flow_confluence state")); }
         let trapped: trapped::TrappedState = state.get_item(17)?.extract().map_err(|_| PyValueError::new_err("invalid trapped state"))?;
         let level_rejection: level_rejection::LevelRejectionState = state.get_item(16)?.extract().map_err(|_| PyValueError::new_err("invalid level_rejection state"))?;
-        let absorption: absorption::AbsorptionState = state.get_item(15)?.extract().map_err(|_| PyValueError::new_err("invalid absorption state"))?;
+        let absorption_item = state.get_item(15)?;
+        let absorption: absorption::AbsorptionState = match absorption_item.extract() {
+            Ok(value) => value,
+            Err(_) => {
+                let (buffers, history, last, seeded): (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i128, Vec<bool>) = absorption_item.extract().map_err(|_| PyValueError::new_err("invalid absorption state"))?;
+                (buffers, history, last, seeded, Vec::new())
+            }
+        };
         let flow_ema = state.get_item(14)?.cast_into::<PyList>().map_err(|_| PyValueError::new_err("invalid flow_ema state"))?;
         if flow_ema.len() != 5 { return Err(PyValueError::new_err("invalid flow_ema state")); }
         let velocity: velocity::VelocityState = state.get_item(13)?.extract().map_err(|_| PyValueError::new_err("invalid velocity state"))?;
@@ -279,8 +388,12 @@ impl IndicatorEngine {
         let delta: delta::DeltaState = delta.extract(py).map_err(|_| PyValueError::new_err("invalid delta state"))?;
         let imbalance: imbalance::ImbalanceState = imbalance.extract(py).map_err(|_| PyValueError::new_err("invalid imbalance state"))?;
         if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
-        self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
-        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; self.volume_profile.restore(vp.bind(py))?; self.bar_stats.restore(py, bar_stats.bind(py))?; self.footprint.restore(footprint)?; self.sweep.restore(sweep)?; self.cvd.restore(cvd)?; self.delta.restore(delta)?; self.imbalance.restore(imbalance)?; self.extras.restore(extras)?; self.velocity.restore(velocity)?; self.flow_ema.restore(&flow_ema)?; self.absorption.restore(absorption)?; self.level_rejection.restore(level_rejection)?; self.trapped.restore(trapped)?; self.flow_confluence.restore(flow_confluence)?; Ok(())
+        // Restore into a detached engine: a later slot may still reject its state.
+        let mut candidate = Self::new(py);
+        candidate.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
+        candidate.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); candidate.price_levels.restore(levels)?; candidate.aggressive.restore(aggressive)?; candidate.vwap_multiperiod.restore(py, vwap)?; candidate.volume_profile.restore(vp.bind(py))?; candidate.bar_stats.restore(py, bar_stats.bind(py))?; candidate.footprint.restore(footprint)?; candidate.sweep.restore(sweep)?; candidate.cvd.restore(cvd)?; candidate.delta.restore(delta)?; candidate.imbalance.restore(imbalance)?; candidate.extras.restore(extras)?; candidate.velocity.restore(velocity)?; candidate.flow_ema.restore(&flow_ema)?; candidate.absorption.restore(absorption)?; candidate.level_rejection.restore(level_rejection)?; candidate.trapped.restore(trapped)?; candidate.flow_confluence.restore(flow_confluence)?; candidate.vwap.restore(vwap_state)?; candidate.general_accumulators.restore(general)?; candidate.oi_tracker.restore(oi_tracker)?; candidate.funding.restore(funding)?; candidate.net_positions.restore(py, net_positions)?;
+        *self = candidate;
+        Ok(())
     }
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;
@@ -289,4 +402,4 @@ impl IndicatorEngine {
 }
 
 #[pymodule]
-fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { module.add_class::<IndicatorEngine>()?; module.add_function(wrap_pyfunction!(pynum::pynum_round, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_sum, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_pow, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_stddev, module)?)?; Ok(()) }
+fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { vwap::init_exception(module.py())?; module.add_class::<IndicatorEngine>()?; module.add_function(wrap_pyfunction!(pynum::pynum_round, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_sum, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_pow, module)?)?; module.add_function(wrap_pyfunction!(pynum::pynum_stddev, module)?)?; Ok(()) }

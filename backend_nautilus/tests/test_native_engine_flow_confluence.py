@@ -2,9 +2,8 @@
 
 flow_confluence_seed() marks all five timeframes warmed, with no writes.
 flow_confluence_on_trade(ts_ns, price, size, is_buyer_maker) returns no writes;
-flow_confluence_on_bar(tf, ts_event_ns, ts_init_ns, inputs) returns the three
-ordered flat writes. inputs is a dict of the seven current registry values,
-including the absorption fallback; missing keys are None. The actor is pure,
+The host reads the registry and emits the three ordered flat writes.
+The actor is pure,
 reads no trade/bar fields, consumes and publishes no Data objects, and has no
 calendar timers. flow_confluence_state() returns the per-TF warmup flags.
 The host must subscribe exactly like full Python on_start (including trades),
@@ -39,6 +38,11 @@ class RecordingRegistry(RegistryAdapter):
         self.events.append((key, value))
 
 
+@pytest.mark.parametrize('name', ['level_rejection_on_bar', 'flow_confluence_on_bar'])
+def test_cross_read_bar_getter_interfaces_are_not_exposed(name):
+    assert not hasattr(IndicatorEngine(), name)
+
+
 def pair():
     registry = RecordingRegistry()
     return FlowConfluenceActor(registry), registry, IndicatorEngine()
@@ -52,9 +56,15 @@ def close(actor, registry, engine, tf, ts):
     value = bar(ts // 1_000_000, tf)
     value.ts_event = ts
     registry.events.clear()
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    native_registry = RecordingRegistry()
+    for key, item in inputs(registry).items():
+        native_registry.set(key, item)
+    native_registry.events.clear()
+    host = NativeEngineActor(native_registry, slot='flow_confluence', engine=engine)
     actor.on_bar(value)
-    actual = engine.flow_confluence_on_bar(tf, value.ts_event, value.ts_init, inputs(registry))
-    assert_writes_equal(actual, registry.events)
+    host.on_bar(value)
+    assert_writes_equal(native_registry.events, registry.events)
 
 
 def outcome(fn):
@@ -158,6 +168,54 @@ def test_rejects_malformed_checkpoint():
     state[engine.checkpoint_slot_names().index('flow_confluence')] = ()
     with pytest.raises(ValueError, match='invalid flow_confluence state'):
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
+def test_registry_read_can_reenter_shared_level_rejection_tick(tmp_path):
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class ReentrantRegistry(RecordingRegistry):
+        def get(self, key):
+            if key == 'cvd_direction_1h' and not self.triggered:
+                self.triggered = True
+                self.actor.on_trade_tick(tick(1000, 100.))
+            return super().get(key)
+
+    left, right = ReentrantRegistry(), ReentrantRegistry()
+    py_level = LevelRejectionActor(left, data_dir=tmp_path)
+    native_level = NativeEngineActor(right, data_dir=tmp_path, slot='level_rejection')
+    actor = FlowConfluenceActor(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_confluence', engine=native_level._engine)
+    for registry, instance in ((left, py_level), (right, native_level)):
+        registry.actor = instance
+        registry.triggered = False
+    actor.on_bar(bar(2000, '5m'))
+    assert len(left.events) == 39
+    host.on_bar(bar(2000, '5m'))
+    assert_writes_equal(right.events, left.events)
+
+
+def test_host_interleaves_registry_reads_and_comparisons(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    class Trigger(str):
+        def __new__(cls, registry):
+            obj = super().__new__(cls, 'RISING')
+            obj.registry = registry
+            return obj
+        def __eq__(self, other):
+            self.registry.set('delta_dominance_15m', 'BUYERS')
+            return super().__eq__(other)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    for registry in (left, right):
+        registry.set('cvd_direction_1h', Trigger(registry))
+        registry.set('cvd_direction_4h', 'RISING')
+        registry.set('vwap_session_position', 'ABOVE')
+        registry.events.clear()
+    actor = FlowConfluenceActor(left)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_confluence')
+    actor.on_bar(bar(1000, '5m')); host.on_bar(bar(1000, '5m'))
+    assert_writes_equal(right.events, left.events)
+    assert left.events[-3:] == [('flow_confluence_long', 3), ('flow_confluence_short', 0), ('flow_confluence_signal', 'LONG')]
 
 
 def test_host_lifecycle_cross_reads_and_resume(monkeypatch, tmp_path):

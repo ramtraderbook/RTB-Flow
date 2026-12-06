@@ -104,6 +104,51 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "net_positions" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="net_positions", replay_start_ms=replay_start_ms, engine=engine)
+    from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
+    return NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
+def _make_funding_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "funding" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="funding", engine=engine)
+    from backend_nautilus.indicators.general.funding_actor import FundingActor
+    return FundingActor(registry=registry, data_dir=data_dir)
+
+
+def _make_oi_tracker_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "oi_tracker" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="oi_tracker", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
+    return OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=replay_start_ms)
+
+
+def _make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "general_accumulators" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="general_accumulators", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor
+    return GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
+def _make_vwap_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "vwap" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="vwap", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.vwap_actor import VWAPActor
+    return VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "vwap_multiperiod" in native_engine_selection():
@@ -244,9 +289,19 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "net_positions" and "net_positions" in selection:
+                return "NetPositionsActor"
+            if actor._native_slot == "funding" and "funding" in selection:
+                return "FundingActor"
+            if actor._native_slot == "oi_tracker" and "oi_tracker" in selection:
+                return "OITrackerActor"
+            if actor._native_slot == "general_accumulators" and "general_accumulators" in selection:
+                return "GeneralAccumulatorsActor"
+            if actor._native_slot == "vwap" and "vwap" in selection:
+                return "VWAPActor"
             if actor._native_slot == "flow_confluence" and "flow_confluence" in selection:
                 return "FlowConfluenceActor"
             if actor._native_slot == "trapped" and "trapped" in selection:
@@ -1230,9 +1285,7 @@ def build_registry_and_actors(
     # ── 1. VWAPActor ──────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding VWAPActor...", flush=True)
-    vwap_actor = reg(VWAPActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    vwap_actor = reg(_make_vwap_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     vwap_actor._seed_from_klines()
     vwap_actor._last_publish_ts_ms = -VWAP_PUBLISH_THROTTLE_MS
     vwap_actor._bar_type_1d = _make_bar_type_1d(instrument_id)
@@ -1255,18 +1308,14 @@ def build_registry_and_actors(
     # ── 4. GeneralAccumulatorsActor ───────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding GeneralAccumulatorsActor...", flush=True)
-    gen_accum_actor = reg(GeneralAccumulatorsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    gen_accum_actor = reg(_make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     gen_accum_actor._setup_bar_types()
     gen_accum_actor._seed_all(replay_start_ms)
 
     # ── 5. OITrackerActor ─────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OITrackerActor...", flush=True)
-    oi_tracker_actor = reg(OITrackerActor(
-        registry=registry, data_dir=data_dir, date_from_ms=replay_start_ms,
-    ))
+    oi_tracker_actor = reg(_make_oi_tracker_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     oi_tracker_actor._seed_from_oi_lookup()
 
     # ── 6. VolumeProfileActor ─────────────────────────────────────────────────
@@ -1310,18 +1359,14 @@ def build_registry_and_actors(
     # ── 9. FundingActor ───────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Wiring FundingActor...", flush=True)
-    funding_actor = reg(FundingActor(
-        registry=registry, data_dir=data_dir,
-    ))
+    funding_actor = reg(_make_funding_actor(registry, data_dir, engine=shared_engine))
     # No seeding needed — default absent-data contract publishes None for all keys.
     # When funding mark history is available, seed_mark_events() is called externally.
 
     # ── 10. NetPositionsActor ─────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Wiring NetPositionsActor...", flush=True)
-    net_positions_actor = reg(NetPositionsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    net_positions_actor = reg(_make_net_positions_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     # Passive-load + as-of cursor contract (see NetPositionsActor module/class
     # docstrings): recorded topLongShortPositionRatio rows are loaded once in
     # __init__, filtered to timestamp >= replay_start_ms (drops pre-window
@@ -1847,19 +1892,19 @@ def build_raw_actors_and_strategy(
     shared_engine = shared_engine or getattr(sweep_actor, "_engine", None)
     footprint_actor = _make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
-        ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("VWAPActor", _make_vwap_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("OHLCVActor", ohlcv_actor),
         ("BarStatsActor", bar_stats_actor),
-        ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("GeneralAccumulatorsActor", _make_general_accumulators_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.
-        ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
+        ("OITrackerActor", _make_oi_tracker_actor(registry, data_dir, (0 if live_mode else replay_start_ms), engine=shared_engine)),
         ("VolumeProfileActor", vol_profile_actor),
         ("VwapMultiperiodActor", vwap_mp_actor),
         ("PriceLevelsActor", price_levels_actor),
-        ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
-        ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("FundingActor", _make_funding_actor(registry, data_dir, engine=shared_engine)),
+        ("NetPositionsActor", _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),

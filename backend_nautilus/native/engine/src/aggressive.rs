@@ -104,15 +104,17 @@ impl Aggressive {
         Ok(d)
     }
     fn writes(py:Python<'_>,d:&Bound<'_,PyDict>)->PyResult<Vec<(usize,Py<PyAny>)>> {let mut out=Vec::new();for (i,k) in KEYS.iter().enumerate(){out.push((OFFSET+i,d.get_item(k)?.unwrap().unbind()));}let _=py;Ok(out)}
-    pub fn tick(&mut self,py:Python<'_>,ts_ns:i64,price:f64,qty:f64,maker:bool)->PyResult<Vec<(usize,Py<PyAny>)>> {
-        let ts=ts_ns.div_euclid(1_000_000);self.add(py,ts,price,qty,maker)?;
+    pub fn tick(&mut self,py:Python<'_>,ts_ns:i128,price:f64,qty:f64,maker:bool)->PyResult<Vec<(usize,Py<PyAny>)>> {
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+        let ts=(ts_ns.div_euclid(1_000_000) as i64);self.add(py,ts,price,qty,maker)?;
         if ts-self.last_publish<250 {return Ok(Vec::new());}self.last_publish=ts;
         let d=self.indicators(py,ts_ns as f64/1e9)?;Self::writes(py,&d)
     }
-    pub fn bar<'py>(&mut self,py:Python<'py>,tf:&str,ts_ns:i64)->PyResult<(Vec<(usize,Py<PyAny>)>,Bound<'py,PyDict>)> {
+    pub fn bar<'py>(&mut self,py:Python<'py>,tf:&str,ts_ns:i128)->PyResult<(Vec<(usize,Py<PyAny>)>,Bound<'py,PyDict>)> {
         let now=ts_ns as f64/1e9;let d=self.indicators(py,now)?;
         if let Some(w)=["5m","15m","1h"].iter().position(|x|*x==tf) {if now-self.last_snap[w]>=10.0 {let raw=self.raw(w,now);if self.history[w].len()==CAPS[w]{self.history[w].pop_front();}self.history[w].push_back(raw);self.last_snap[w]=now;self.rebuild_sorted(w);}}
-        self.last_publish=ts_ns.div_euclid(1_000_000);Ok((Self::writes(py,&d)?,d))
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+        self.last_publish=(ts_ns.div_euclid(1_000_000) as i64);Ok((Self::writes(py,&d)?,d))
     }
     pub fn state(&self)->AggState {(self.buckets.iter().map(|v|v.iter().copied().collect()).collect(),self.recent.iter().copied().collect(),self.burst.iter().copied().collect(),self.windows.iter().map(|v|v.iter().copied().collect()).collect(),self.sums.to_vec(),self.history.iter().map(|v|v.iter().copied().collect()).collect(),self.last_snap.to_vec(),self.cache.to_vec(),self.last_publish,self.whale_sum.to_vec(),self.burst_warned)}
     pub fn restore(&mut self,s:AggState)->PyResult<()> {if [s.0.len(),s.3.len(),s.4.len(),s.5.len(),s.6.len(),s.7.len(),s.9.len()]!=[4,12,12,3,3,3,2] {return Err(pyo3::exceptions::PyValueError::new_err("invalid aggressive state"));}for i in 0..4 {self.buckets[i]=s.0[i].iter().copied().collect();}self.recent=s.1.into();self.recent_objects.clear();self.burst=s.2.into();for i in 0..12 {self.windows[i]=s.3[i].iter().copied().collect();self.sums[i]=s.4[i];}for i in 0..3 {self.history[i]=s.5[i].iter().copied().collect();self.rebuild_sorted(i);self.last_snap[i]=s.6[i];self.cache[i]=s.7[i];}self.last_publish=s.8;self.whale_sum=[s.9[0],s.9[1]];self.burst_warned=s.10;Ok(())}
