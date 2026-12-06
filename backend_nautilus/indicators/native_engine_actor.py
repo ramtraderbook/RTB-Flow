@@ -1,5 +1,6 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from dataclasses import replace
+import pickle
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
@@ -29,13 +30,15 @@ from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapsho
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, TIMEFRAMES as CVD_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _ALL_TFS, _bar_type_to_tf as _imbalance_tf
+from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor, AbsorptionSnapshot, _make_bar_type_agg as _absorption_bar, _bar_type_to_tf as _absorption_tf
+from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor, TrappedSnapshot, _bar_type_to_tf as _trapped_tf
 from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "41f4caca67fef9171b7f2dd0e4cf3df51860a5447c4163db4b1a690a4e86a6aa"
+NATIVE_ENGINE_SHA256 = "7ea6e55980bce3d384100df0ff0a5f46148235485a9eb7d5cdc25b0e65e83677"
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -55,19 +58,30 @@ class _NativeImbalanceCalculatorView:
 
     def __init__(self, host):
         self._host = host
+        self._detached_engine = None
+
+    @property
+    def _engine(self):
+        return self._host._engine if self._detached_engine is None else self._detached_engine
+
+    def detach(self):
+        self._detached_engine = pickle.loads(pickle.dumps(self._host._engine))
 
     def get_all_indicators(self, timeframe):
-        return self._host._engine.imbalance_state()[timeframe]
+        return self._engine.imbalance_state()[timeframe]
+
+    def get_current_indicators(self, timeframe):
+        return self._engine.imbalance_current_indicators(timeframe)
 
     def add_trade(self, trade):
-        self._host._engine.imbalance_on_trade(
+        self._engine.imbalance_on_trade(
             -1000, trade["price"], trade["quantity"], trade["is_buyer_maker"]
         )
 
     def close_period(self, timeframe):
         if timeframe not in IMBALANCE_TIMEFRAMES:
             raise KeyError(timeframe)
-        self._host._engine.imbalance_on_bar(timeframe, 0, 0)
+        self._engine.imbalance_on_bar(timeframe, 0, 0)
         indicators = self.get_all_indicators(timeframe)
         fields = ("buy_zones", "sell_zones", "buy_count", "sell_count",
                   "stacked_buy", "stacked_sell", "stacked_buy_count", "stacked_sell_count",
@@ -79,7 +93,7 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -110,17 +124,37 @@ class NativeEngineActor(OHLCVActor):
         """Reseed the native calculator and return the reference warmup result."""
         rows = list(trades)
         result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
+        previous = self._imbalance_warmup_result
+        if previous is not None:
+            previous.calculator.detach()
         self._engine.imbalance_seed(rows, replay_start_ms, list(timeframes))
         result = replace(result, calculator=_NativeImbalanceCalculatorView(self))
         self._imbalance_warmup_result = result
         return result
 
     def on_start(self):
-        if self._native_slot == "velocity":
+        if self._native_slot == "trapped":
+            TrappedActor.on_start(self)
+        elif self._native_slot in ("level_rejection", "flow_confluence"):
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._seed_all()
+        elif self._native_slot == "flow_ema":
+            for tf in CVD_TIMEFRAMES:
+                data_type = DataType(DeltaSnapshot, metadata={"tf": tf})
+                self.msgbus.subscribe(topic=f"data.{data_type.topic}", handler=self.handle_data)
+        elif self._native_slot == "velocity":
             TradeVelocityActor.on_start(self)
         elif self._native_slot == "extras":
             # The Python actor starts unseeded and does not reset on resume.
             AggTradeOrderFlowExtrasActor.on_start(self)
+        elif self._native_slot == "absorption":
+            for tf in _ALL_TFS:
+                self._bar_types[tf] = _absorption_bar(self._instrument_id, tf)
+            self._seed_all_from_klines()
+            self.subscribe_trade_ticks(self._instrument_id)
+            for bar_type in self._bar_types.values():
+                self.subscribe_bars(bar_type)
         elif self._native_slot == "imbalance":
             ImbalanceActor.on_start(self)
         elif self._native_slot == "delta":
@@ -155,6 +189,14 @@ class NativeEngineActor(OHLCVActor):
         else:
             super().on_start()
 
+    def seed_history(self, tf, klines, replay_start_ms):
+        self._engine.absorption_seed(tf, klines, replay_start_ms)
+
+    def _seed_all_from_klines(self):
+        reference = AbsorptionActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
+        reference.seed_history = self.seed_history
+        reference._seed_all_from_klines()
+
     _schedule_daily_reset = DeltaActor._schedule_daily_reset
     _schedule_delta_alert = DeltaActor._schedule_delta_alert
 
@@ -163,6 +205,16 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "flow_confluence":
+            self._engine.flow_confluence_seed()
+            for tf in self._tfs:
+                self._is_warmed_up[tf] = True
+            return
+        if self._native_slot == "level_rejection":
+            self._engine.level_rejection_seed()
+            for tf in self._tfs:
+                self._is_warmed_up[tf] = True
+            return
         if self._native_slot != "delta":
             return super()._seed_all()
         reference = DeltaActor(self._registry, data_dir=self._data_dir,
@@ -272,7 +324,24 @@ class NativeEngineActor(OHLCVActor):
             else:
                 self._registry.set(key, value)
 
+    def on_data(self, data):
+        if self._native_slot == "flow_ema" and isinstance(data, DeltaSnapshot):
+            for key, value in self._engine.flow_ema_on_data(data.timeframe, data.indicators, 0, 0):
+                self._registry.set(key, value)
+
     def on_trade_tick(self, tick):
+        if self._native_slot == "flow_confluence":
+            return
+        if self._native_slot == "trapped":
+            for key, value in self._engine.trapped_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "level_rejection":
+            for key, value in self._engine.level_rejection_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "flow_ema":
+            return
         if self._native_slot == "velocity":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
@@ -283,6 +352,12 @@ class NativeEngineActor(OHLCVActor):
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
             self._apply_extras(self._engine.extras_on_trade(tick.ts_event, tick.ts_init, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
+            return
+        if self._native_slot == "absorption":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.absorption_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
             return
         if self._native_slot == "imbalance":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
@@ -345,12 +420,56 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "flow_confluence":
+            keys = ("cvd_direction_1h", "cvd_direction_4h", "delta_dominance_15m",
+                    "value_area_state_4h", "vwap_session_position", "absorption_active_15m")
+            values = {key: self._registry.get(key) for key in keys}
+            if values["absorption_active_15m"] is None:
+                values["volume_15m_unusual"] = self._registry.get("volume_15m_unusual")
+            for key, value in self._engine.flow_confluence_on_bar("", bar.ts_event, bar.ts_init, values):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "trapped":
+            tf = _trapped_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.trapped_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = TrappedSnapshot(**value)
+                    self.publish_data(DataType(TrappedSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
+            return
+        if self._native_slot == "level_rejection":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf not in ("1h", "4h"):
+                return
+            keys = [f"footprint_{kind}_{tf}" for kind in ("vpoc", "vah", "val")]
+            keys += [f"naked_vpoc_nearest_{side}_{tf}" for side in ("above", "below")]
+            keys.append("vwap_session")
+            values = {key: self._registry.get(key) for key in keys}
+            for key, value in self._engine.level_rejection_on_bar(tf, bar.ts_event, values):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "flow_ema":
+            return
         if self._native_slot == "velocity":
             return
         if self._native_slot == "extras":
             tf = _extras_tf(bar.bar_type)
             if tf is not None:
                 self._apply_extras(self._engine.extras_on_bar(tf, bar.ts_event, bar.ts_init))
+            return
+        if self._native_slot == "absorption":
+            tf = _absorption_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.absorption_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = AbsorptionSnapshot(**value)
+                    self.publish_data(DataType(AbsorptionSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
             return
         if self._native_slot == "imbalance":
             tf = _imbalance_tf(bar.bar_type)

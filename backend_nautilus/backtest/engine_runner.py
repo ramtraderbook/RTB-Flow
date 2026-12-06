@@ -131,6 +131,42 @@ def _make_delta_actor(registry, data_dir, replay_start_ms, engine=None):
     return DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms)
 
 
+def _make_level_rejection_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "level_rejection" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="level_rejection", engine=engine)
+    from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    return LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+
+
+def _make_flow_confluence_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "flow_confluence" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="flow_confluence", engine=engine)
+    from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
+    return FlowConfluenceActor(registry=registry)
+
+
+def _make_trapped_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "trapped" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="trapped", engine=engine)
+    from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
+    return TrappedActor(registry=registry, data_dir=data_dir)
+
+
+def _make_absorption_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "absorption" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="absorption", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
+    return AbsorptionActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_imbalance_actor(registry, data_dir, replay_start_ms, imbalance_warmup_trades, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "imbalance" in native_engine_selection():
@@ -140,6 +176,15 @@ def _make_imbalance_actor(registry, data_dir, replay_start_ms, imbalance_warmup_
     from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
     return ImbalanceActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
                           imbalance_warmup_trades=imbalance_warmup_trades)
+
+
+def _make_flow_ema_actor(registry, data_dir, instrument_id, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "flow_ema" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="flow_ema", engine=engine)
+    from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
+    return FlowEmaActor(registry=registry, instrument_id=instrument_id)
 
 
 def _make_velocity_actor(registry, data_dir, engine=None):
@@ -199,13 +244,23 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "extras" in selection or "velocity" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "flow_confluence" and "flow_confluence" in selection:
+                return "FlowConfluenceActor"
+            if actor._native_slot == "trapped" and "trapped" in selection:
+                return "TrappedActor"
+            if actor._native_slot == "level_rejection" and "level_rejection" in selection:
+                return "LevelRejectionActor"
+            if actor._native_slot == "flow_ema" and "flow_ema" in selection:
+                return "FlowEmaActor"
             if actor._native_slot == "velocity" and "velocity" in selection:
                 return "TradeVelocityActor"
             if actor._native_slot == "extras" and "extras" in selection:
                 return "AggTradeOrderFlowExtrasActor"
+            if actor._native_slot == "absorption" and "absorption" in selection:
+                return "AbsorptionActor"
             if actor._native_slot == "imbalance" and "imbalance" in selection:
                 return "ImbalanceActor"
             if actor._native_slot == "delta" and "delta" in selection:
@@ -1302,7 +1357,7 @@ def build_registry_and_actors(
     # call) so handle_data() forwards messages once the FSM is RUNNING.
     if verbose:
         print("[RUNNER] Starting FlowEmaActor...", flush=True)
-    flow_ema_actor = reg(FlowEmaActor(registry=registry, instrument_id=instrument_id))
+    flow_ema_actor = reg(_make_flow_ema_actor(registry, data_dir, instrument_id, engine=shared_engine))
     flow_ema_actor.start()
 
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
@@ -1315,9 +1370,7 @@ def build_registry_and_actors(
     # ── 12. AbsorptionActor ───────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AbsorptionActor...", flush=True)
-    absorption_actor = reg(AbsorptionActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    absorption_actor = reg(_make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     try:
         for tf in _ALL_TFS:
             absorption_actor._bar_types[tf] = _abs_bar(instrument_id, tf)
@@ -1352,7 +1405,7 @@ def build_registry_and_actors(
     # ── 14. TrappedActor ──────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding TrappedActor...", flush=True)
-    trapped_actor = reg(TrappedActor(registry=registry, data_dir=data_dir))
+    trapped_actor = reg(_make_trapped_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         trapped_actor._bar_types[tf] = _trap_bar(instrument_id, tf)
 
@@ -1397,9 +1450,7 @@ def build_registry_and_actors(
     # ── 18. LevelRejectionActor ───────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding LevelRejectionActor...", flush=True)
-    level_rej_actor = reg(LevelRejectionActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
+    level_rej_actor = reg(_make_level_rejection_actor(registry, data_dir, engine=shared_engine))
     level_rej_actor._setup_bar_types()
     level_rej_actor._seed_all()
 
@@ -1411,7 +1462,7 @@ def build_registry_and_actors(
     # near the END of actors_with_bar, after level_rej_actor's slot.
     if verbose:
         print("[RUNNER] Seeding FlowConfluenceActor...", flush=True)
-    flow_confluence_actor = reg(FlowConfluenceActor(registry=registry))
+    flow_confluence_actor = reg(_make_flow_confluence_actor(registry, data_dir, engine=shared_engine))
     flow_confluence_actor._setup_bar_types()
     flow_confluence_actor._seed_all()
 
@@ -1522,7 +1573,7 @@ def build_registry_and_actors(
     # included here explicitly so the canonical set stays complete.
     _bar_names = {_canonical_actor_name(a) for a in actors_with_bar}
     _tick_names = {_canonical_actor_name(a) for a in actors_tick}
-    _constructed_names = _bar_names | _tick_names | {flow_ema_actor.__class__.__name__}
+    _constructed_names = _bar_names | _tick_names | {_canonical_actor_name(flow_ema_actor)}
     _assert_canonical_actor_set(list(_constructed_names), context="build_registry_and_actors")
 
     # L1 follow-up: per-actor bar/tick routing guard — catches an actor
@@ -1812,20 +1863,18 @@ def build_raw_actors_and_strategy(
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
-        ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),
+        ("FlowEmaActor", _make_flow_ema_actor(registry, data_dir, instrument_id, engine=shared_engine)),
         ("AggressiveOrderTrackerActor", aggressive_actor),
-        ("AbsorptionActor", AbsorptionActor(
-            registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-        )),
+        ("AbsorptionActor", _make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("ImbalanceActor", _make_imbalance_actor(registry, data_dir, replay_start_ms,
                                                   resolved_imbalance_warmup_trades, engine=shared_engine)),
-        ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
+        ("TrappedActor", _make_trapped_actor(registry, data_dir, engine=shared_engine)),
         ("SweepActor", sweep_actor),
         ("FootprintActor", footprint_actor),
         ("AggTradeOrderFlowExtrasActor", _make_extras_actor(registry, data_dir, engine=shared_engine)),
         ("TradeVelocityActor", _make_velocity_actor(registry, data_dir, engine=shared_engine)),
-        ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
-        ("FlowConfluenceActor", FlowConfluenceActor(registry=registry)),
+        ("LevelRejectionActor", _make_level_rejection_actor(registry, data_dir, engine=shared_engine)),
+        ("FlowConfluenceActor", _make_flow_confluence_actor(registry, data_dir, engine=shared_engine)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry)),

@@ -1,0 +1,202 @@
+"""TrappedActor parity contract before the native slot exists.
+
+trapped_seed() initializes the actor's empty, unseeded detector; on_start only
+subscribes. trapped_on_trade(ts_ms, price, size, is_buyer_maker) returns
+ordered writes (always empty: this actor has no live throttle). trapped_on_bar
+(tf, ts_event_ns, ts_init_ns) returns ordered writes followed by
+('__data__', TrappedSnapshot constructor kwargs). trapped_state() maps each
+TF to its get_all_indicators dict. No registry keys or Data objects are
+consumed, and there are no calendar timers. Bar time uses the full ns value.
+"""
+import pickle
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import pytest
+from nautilus_trader.model.enums import AggressorSide
+
+from backend_nautilus.indicators.orderflow.trapped import TIMEFRAMES, MAX_BARS_AGE
+from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor, TrappedSnapshot
+from backend_nautilus.native.engine_native import IndicatorEngine
+from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.tests.native_parity_helpers import assert_writes_equal
+from backend_nautilus.tests.test_footprint_live_boundary import START, bar, tick
+
+
+class RecordingRegistry(RegistryAdapter):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def set(self, key, value):
+        super().set(key, value)
+        self.events.append((key, value))
+
+
+def pair():
+    registry = RecordingRegistry()
+    actor = TrappedActor(registry)
+    engine = IndicatorEngine()
+    engine.trapped_seed()
+    return actor, registry, engine
+
+
+def trade(actor, registry, engine, ts, price=95000.0, size=1.0, seller=False):
+    value = tick(ts, price)
+    value.size = size
+    value.aggressor_side = AggressorSide.SELLER if seller else AggressorSide.BUYER
+    registry.events.clear()
+    actor.on_trade_tick(value)
+    assert_writes_equal(engine.trapped_on_trade(ts, price, size, seller), registry.events)
+    assert registry.events == []
+
+
+def close(actor, registry, engine, ts, tf, ns=None):
+    value = bar(ts, tf)
+    if ns is not None:
+        value.ts_event = ns
+        value.ts_init = ns + 17
+    captured = []
+
+    class CaptureSnapshot(TrappedSnapshot):
+        def __new__(cls, **kwargs):
+            captured.append(kwargs.copy())
+            return super().__new__(cls, **kwargs)
+
+    registry.events.clear()
+    actor.publish_data = lambda *_: registry.events.append(('__data__', captured[-1]))
+    with patch('backend_nautilus.indicators.orderflow.trapped_actor.TrappedSnapshot', CaptureSnapshot):
+        actor.on_bar(value)
+    assert_writes_equal(engine.trapped_on_bar(tf, value.ts_event, value.ts_init), registry.events)
+    assert len(registry.events) == 17
+    assert registry.events[-1][1]['tf'] == tf
+    assert_writes_equal([(tf, engine.trapped_state()[tf])],
+                        [(tf, actor._calc.get_all_indicators(tf))])
+
+
+def test_ordered_trade_writes_without_throttle():
+    actor, registry, engine = pair()
+    for i, offset in enumerate((0, 1, 249, 250, 999, 1000, 1001)):
+        trade(actor, registry, engine, START + offset, 95000 + 50 * i, 0.25, bool(i % 2))
+    close(actor, registry, engine, START + 300000, '5m')
+
+
+@pytest.mark.parametrize('tf', list(TIMEFRAMES))
+def test_bars_zones_percentiles_and_expiry(tf):
+    actor, registry, engine = pair()
+    period = TIMEFRAMES[tf] * 1000
+    for i in range(MAX_BARS_AGE[tf] + 3):
+        for j in range(4):
+            trade(actor, registry, engine, START + i * period + j,
+                  95000 + ((i + j) % 5) * 100, 0.25 + j, bool(j % 2))
+        close(actor, registry, engine, START + (i + 1) * period, tf)
+
+
+def test_empty_bars_and_snapshot_debounce():
+    actor, registry, engine = pair()
+    for tf in TIMEFRAMES:
+        for offset in (0, 9999, 10000, 10001, 20000):
+            close(actor, registry, engine, offset, tf)
+
+
+def test_checkpoint_mid_window_and_resume():
+    actor, registry, engine = pair()
+    for i in range(8):
+        trade(actor, registry, engine, START + i, 95000 + i * 50, i + 1, bool(i % 2))
+    close(actor, registry, engine, START + 300000, '5m')
+    trade(actor, registry, engine, START + 300001, 94000, 3)
+    engine = pickle.loads(pickle.dumps(engine))
+    for tf, seconds in TIMEFRAMES.items():
+        close(actor, registry, engine, START + seconds * 1000, tf)
+    trade(actor, registry, engine, START + 90000000, 96000, 2, True)
+    close(actor, registry, engine, START + 90001000, '5m')
+
+
+def test_rejects_malformed_checkpoint():
+    engine = IndicatorEngine()
+    engine.trapped_seed()
+    state = list(pickle.loads(engine.__getstate__()))
+    state[engine.checkpoint_slot_names().index('trapped')] = ()
+    with pytest.raises(ValueError, match='invalid trapped state'):
+        IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
+@pytest.mark.parametrize('ts,price,size', [
+    (0, 95000.0, 1.0), (START + 1, float('nan'), 1.0),
+    (START + 1, float('inf'), 1.0), (START + 1, -float('inf'), 1.0),
+    (START + 1, 95000.0, float('nan')), (START + 1, 95000.0, float('inf')),
+    (START + 1, 95000.0, -float('inf')), (START + 1, 95000.0, 0.0),
+    (START + 1, -0.0, -0.0),
+])
+def test_edge_trade_exception_or_writes(ts, price, size):
+    actor, registry, engine = pair()
+    value = tick(ts, price)
+    value.size = size
+
+    def outcome(call):
+        try:
+            return ('ok', call())
+        except Exception as exc:
+            return ('error', type(exc), str(exc))
+
+    expected = outcome(lambda: actor.on_trade_tick(value))
+    actual = outcome(lambda: engine.trapped_on_trade(ts, price, size, False))
+    if expected[0] == 'error':
+        assert actual == expected
+        assert registry.events == []
+    else:
+        assert actual[0] == 'ok', actual
+        assert_writes_equal(actual[1], registry.events)
+        close(actor, registry, engine, ts + 300000, '5m')
+
+
+@pytest.mark.parametrize('offset', [-1000, -501, -500, -128, -1, 1, 999])
+def test_submicrosecond_midnight_bar(offset):
+    actor, registry, engine = pair()
+    midnight = int(datetime(2026, 8, 3, tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+    trade(actor, registry, engine, midnight // 1_000_000 - 1000, 95000)
+    close(actor, registry, engine, midnight // 1_000_000, '5m', midnight + offset)
+    close(actor, registry, engine, midnight // 1_000_000 + 10000, '5m', midnight + offset + 10_000_000_000)
+
+
+def test_host_full_on_start_publication_and_resume(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = TrappedActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='trapped')
+    calls, snapshots, kwargs = [], [], []
+    for cls in (TrappedActor, NativeEngineActor):
+        monkeypatch.setattr(cls, 'subscribe_trade_ticks', lambda self, instrument: calls.append(('trade', instrument)))
+        monkeypatch.setattr(cls, 'subscribe_bars', lambda self, bt: calls.append(('bar', bt)))
+
+    class CaptureSnapshot(TrappedSnapshot):
+        def __new__(cls, **kw):
+            kwargs.append(kw.copy())
+            return super().__new__(cls, **kw)
+
+    monkeypatch.setattr('backend_nautilus.indicators.orderflow.trapped_actor.TrappedSnapshot', CaptureSnapshot)
+    monkeypatch.setattr('backend_nautilus.indicators.native_engine_actor.TrappedSnapshot', CaptureSnapshot)
+    actor.publish_data = lambda dt, snap: snapshots.append(('python', dt, snap, list(left.events)))
+    monkeypatch.setattr(NativeEngineActor, 'publish_data', lambda self, dt, snap: snapshots.append(('native', dt, snap, list(right.events))))
+    actor.on_start()
+    host.on_start()
+    assert [kind for kind, _ in calls] == (['trade'] + ['bar'] * 5) * 2
+    for i in range(8):
+        value = tick(START + i * 250, 95000 + 50 * i)
+        value.aggressor_side = AggressorSide.SELLER if i % 2 else AggressorSide.BUYER
+        actor.on_trade_tick(value)
+        host.on_trade_tick(value)
+        assert_writes_equal(right.events, left.events)
+    host._engine = pickle.loads(pickle.dumps(host._engine))
+    for tf, seconds in TIMEFRAMES.items():
+        value = bar(START + seconds * 1000, tf)
+        actor.on_bar(value)
+        host.on_bar(value)
+    assert_writes_equal(right.events, left.events)
+    assert len(snapshots) == len(kwargs) == 10
+    for p, n, pk, nk in zip(snapshots[::2], snapshots[1::2], kwargs[::2], kwargs[1::2]):
+        assert p[0] == 'python' and n[0] == 'native'
+        assert isinstance(n[2], TrappedSnapshot)
+        assert p[1] == n[1]
+        assert_writes_equal([('data', nk), ('before', n[3])], [('data', pk), ('before', p[3])])
