@@ -93,8 +93,9 @@ class BaseAccumulatorActor(Actor):
         strict_warmup: bool = False,
         tfs: list[str] | None = None,
         enable_daily_reset: bool = False,
+        actor_config: Any = None,
     ) -> None:
-        super().__init__()
+        super().__init__(actor_config)
         self._registry = registry
         self._data_dir = Path(data_dir)
         self._strict_warmup = strict_warmup

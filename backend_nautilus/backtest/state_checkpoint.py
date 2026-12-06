@@ -139,8 +139,12 @@ class Checkpoint:
 # ──────────────────────────────────────────────────────────────────────────
 
 def actor_names(actors: list[Any]) -> tuple[str, ...]:
-    """Stable keys: position + class name (two actors may share a class)."""
-    return tuple(f"{i:02d}:{type(a).__name__}" for i, a in enumerate(actors))
+    """Stable keys include the native slot when several actors share a class."""
+    return tuple(
+        f"{i:02d}:{type(a).__name__}"
+        + (f":{a._native_slot}" if type(a).__name__ == "NativeEngineActor" else "")
+        for i, a in enumerate(actors)
+    )
 
 
 class _ConstFactory:

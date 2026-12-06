@@ -1,0 +1,273 @@
+{
+  "case": "boundaries",
+  "days": [
+    "2026-03-10"
+  ],
+  "coverage": {
+    "registry_writes": 930721,
+    "attributed_registry_writes": 930721,
+    "unattributed_registry_writes": 0,
+    "registry_writes_by_actor": {
+      "VWAPActor": 45025,
+      "OHLCVActor": 56490,
+      "BarStatsActor": 82800,
+      "GeneralAccumulatorsActor": 8300,
+      "OITrackerActor": 0,
+      "VolumeProfileActor": 99000,
+      "VwapMultiperiodActor": 108060,
+      "PriceLevelsActor": 132660,
+      "FundingActor": 10,
+      "NetPositionsActor": 8,
+      "CVDActor": 5395,
+      "DeltaActor": 14810,
+      "ChangepointActor": 1245,
+      "FlowEmaActor": 415,
+      "AggressiveOrderTrackerActor": 34595,
+      "AbsorptionActor": 15777,
+      "ImbalanceActor": 9244,
+      "TrappedActor": 6640,
+      "SweepActor": 52910,
+      "FootprintActor": 172645,
+      "AggTradeOrderFlowExtrasActor": 4171,
+      "TradeVelocityActor": 5397,
+      "LevelRejectionActor": 65340,
+      "FlowConfluenceActor": 1245,
+      "OISignalsActor": 0,
+      "LiquidationActor": 145,
+      "TechnicalIndicatorsActor": 8394,
+      "restore": 0,
+      "engine": 0
+    }
+  },
+  "global_registry": {
+    "writes": 930721,
+    "sha256": "5f68bb17d132a88c3802ffe84607b1b5c5baf8df80defbf1c237ffbbf84d186f"
+  },
+  "format_version": 2,
+  "actors": {
+    "VWAPActor": {
+      "writes": 45026,
+      "callback_writes": {
+        "on_trade_tick": 45000,
+        "on_bar": 26
+      },
+      "sha256": "b5076434f655ddd4fd71673f59c8fa984da6d36e2be5f772817daeef0cb3a8f4",
+      "checkpoints": []
+    },
+    "OHLCVActor": {
+      "writes": 56900,
+      "callback_writes": {
+        "on_trade_tick": 54000,
+        "on_bar": 2900
+      },
+      "sha256": "9b06fa6b6bf9a6af4fd9e776214cf7ad85bd4963139e3cfbb12c203c0d5cdc1e",
+      "checkpoints": []
+    },
+    "BarStatsActor": {
+      "writes": 82800,
+      "callback_writes": {
+        "on_trade_tick": 82800
+      },
+      "sha256": "4c6d9d16b4a4daa31f67d4a871ef608cc6b8be90b5d2e5ce2de35a332c0fc208",
+      "checkpoints": []
+    },
+    "GeneralAccumulatorsActor": {
+      "writes": 9130,
+      "callback_writes": {
+        "on_bar": 9130
+      },
+      "sha256": "5c3eb03cc9bc11d176b7b7285e45cea08d986f5129554a721fb9b9b6da4eeff1",
+      "checkpoints": []
+    },
+    "OITrackerActor": {
+      "writes": 0,
+      "callback_writes": {},
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "checkpoints": []
+    },
+    "VolumeProfileActor": {
+      "writes": 99000,
+      "callback_writes": {
+        "on_trade_tick": 99000
+      },
+      "sha256": "4dbcd6660d63237a1f7acd3a57b2b9dc3532a1a305d33c8baa7e0eac01c8cbd7",
+      "checkpoints": []
+    },
+    "VwapMultiperiodActor": {
+      "writes": 108060,
+      "callback_writes": {
+        "on_trade_tick": 108000,
+        "on_bar": 60
+      },
+      "sha256": "e14bbab094f15832735ed2fafa9011b5b7bdc323e926d4f385c7296d7371203e",
+      "checkpoints": []
+    },
+    "PriceLevelsActor": {
+      "writes": 133068,
+      "callback_writes": {
+        "on_trade_tick": 117972,
+        "on_bar": 15096
+      },
+      "sha256": "b4ddd415f4fc4c6c29bd9149f9e81eb89a6d34a75e7d406f412091983e0fb098",
+      "checkpoints": []
+    },
+    "FundingActor": {
+      "writes": 10,
+      "callback_writes": {
+        "on_start": 10
+      },
+      "sha256": "2206264aa5286031233982cbfe7acd8179f5dca05fab8d79a4001619717c083a",
+      "checkpoints": []
+    },
+    "NetPositionsActor": {
+      "writes": 8,
+      "callback_writes": {
+        "on_start": 8
+      },
+      "sha256": "ecafd12b173c518c3fdc3e0e2303a193883ea1c066588811887c07d689a5c3b6",
+      "checkpoints": []
+    },
+    "CVDActor": {
+      "writes": 5810,
+      "callback_writes": {
+        "on_bar": 5810
+      },
+      "sha256": "dbcdaa31c0a713b90528390ad3367b0b820693e3b41678814403c097d543f55d",
+      "checkpoints": []
+    },
+    "DeltaActor": {
+      "writes": 15225,
+      "callback_writes": {
+        "on_trade_tick": 9000,
+        "on_bar": 6225
+      },
+      "sha256": "1d0b4bc3dfa18802c8947eddd3dc144c25ac4f146d303c1394ec34afdb4ea244",
+      "checkpoints": []
+    },
+    "ChangepointActor": {
+      "writes": 1245,
+      "callback_writes": {
+        "on_bar": 1245
+      },
+      "sha256": "550e9182309ad80d0573b9b5537880bef2dda0a23742e8bdcefe5b181c9de431",
+      "checkpoints": []
+    },
+    "FlowEmaActor": {
+      "writes": 415,
+      "callback_writes": {
+        "on_data": 415
+      },
+      "sha256": "c60bdfde483fd4f28d7a7b76d27d706c9ca0aabf5204fe0ac6d67534a4ec5050",
+      "checkpoints": []
+    },
+    "AggressiveOrderTrackerActor": {
+      "writes": 35003,
+      "callback_writes": {
+        "on_trade_tick": 27659,
+        "on_bar": 7344
+      },
+      "sha256": "64956864b4f1d84a98b98fff7b5d3fa5395edaaaba859bf5c13280713c3bfc54",
+      "checkpoints": []
+    },
+    "AbsorptionActor": {
+      "writes": 16192,
+      "callback_writes": {
+        "on_bar": 5810,
+        "on_trade_tick": 10382
+      },
+      "sha256": "c89844bba4d2cb58e500c7dfa7003a21a3a79394140cf2c3c6873702e71f478b",
+      "checkpoints": []
+    },
+    "ImbalanceActor": {
+      "writes": 9659,
+      "callback_writes": {
+        "on_bar": 7055,
+        "on_trade_tick": 2604
+      },
+      "sha256": "f93e85045c77f4ec32f2082603ca48ae0cf014425eeb2ca37d3a1aae1cdd6d32",
+      "checkpoints": []
+    },
+    "TrappedActor": {
+      "writes": 7055,
+      "callback_writes": {
+        "on_bar": 7055
+      },
+      "sha256": "386fd8eb3e5af5c5deae2bba4ffd4638af5e8115510eeb27ced4e4df0fb46980",
+      "checkpoints": []
+    },
+    "SweepActor": {
+      "writes": 53318,
+      "callback_writes": {
+        "on_trade_tick": 42302,
+        "on_bar": 11016
+      },
+      "sha256": "70daecca8bacf4c6c11c4fb971bf9eddb684b0a277052affeb967cb88ad38e01",
+      "checkpoints": []
+    },
+    "FootprintActor": {
+      "writes": 173060,
+      "callback_writes": {
+        "on_trade_tick": 154800,
+        "on_bar": 18260
+      },
+      "sha256": "86e8d3ec8b72023e4cd407b75f88aec99d7b08c0088bfab97c524d8015619872",
+      "checkpoints": []
+    },
+    "AggTradeOrderFlowExtrasActor": {
+      "writes": 4589,
+      "callback_writes": {
+        "on_bar": 4565,
+        "on_trade_tick": 24
+      },
+      "sha256": "6458e84fee07cc5a47a873a0127d2aaaaa74e0f49c00dbec057f271d39cd1e50",
+      "checkpoints": []
+    },
+    "TradeVelocityActor": {
+      "writes": 5397,
+      "callback_writes": {
+        "on_trade_tick": 5397
+      },
+      "sha256": "8f37cd25375c8a405da9b9866265412d7f2907e9f63dc035fbc293e611b7346d",
+      "checkpoints": []
+    },
+    "LevelRejectionActor": {
+      "writes": 65340,
+      "callback_writes": {
+        "on_trade_tick": 64260,
+        "on_bar": 1080
+      },
+      "sha256": "fc4c5ad735678a4dec81d87215d180a48eed564dada0250e8823471069ab683e",
+      "checkpoints": []
+    },
+    "FlowConfluenceActor": {
+      "writes": 1245,
+      "callback_writes": {
+        "on_bar": 1245
+      },
+      "sha256": "41630c472f0343380a96e8fe75f0b0a23606614808bcbdf3ef90d595acd37dc0",
+      "checkpoints": []
+    },
+    "OISignalsActor": {
+      "writes": 0,
+      "callback_writes": {},
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "checkpoints": []
+    },
+    "LiquidationActor": {
+      "writes": 145,
+      "callback_writes": {
+        "on_start": 145
+      },
+      "sha256": "ade994d85240186c00d2f24fe05cd003ca65ec456e6ce1a5d7f32d531554cf7d",
+      "checkpoints": []
+    },
+    "TechnicalIndicatorsActor": {
+      "writes": 8394,
+      "callback_writes": {
+        "on_bar": 8394
+      },
+      "sha256": "1cdd98cc0e35804069269541fc4d85682cf5c997cbde8c853cae8f55b5b524fd",
+      "checkpoints": []
+    }
+  }
+}
