@@ -4,7 +4,7 @@ import logging
 import pytest
 
 
-@pytest.mark.parametrize("selection", ["", "ohlcv,vwap_multiperiod"])
+@pytest.mark.parametrize("selection", ["", "ohlcv,vwap_multiperiod", "delta", "extras", "velocity"])
 def test_replay_live_and_supervisor_provenance(monkeypatch, tmp_path, caplog, selection):
     from scripts import run_backtest_nautilus as replay, run_live_nautilus as live, trading_supervisor as supervisor
     from backend_nautilus.native.engine_native import PINNED_SHA256

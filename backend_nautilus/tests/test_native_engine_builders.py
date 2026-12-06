@@ -1,22 +1,119 @@
 """Both actor builders share one engine for partial native selections."""
-from itertools import combinations
+import random
 from types import SimpleNamespace
 
 import pytest
 from nautilus_trader.model.identifiers import InstrumentId
 
 from backend_nautilus.backtest import engine_runner
-from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER, SUPPORTED_NATIVE_SLOTS
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.indicators import native_engine_actor as host
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 
-@pytest.mark.parametrize('selection', [
-    ','.join(group)
-    for count in range(1, len(SUPPORTED_NATIVE_SLOTS) + 1)
-    for group in combinations(sorted(SUPPORTED_NATIVE_SLOTS), count)
-])
+def test_cvd_is_a_supported_native_slot():
+    assert 'cvd' in SUPPORTED_NATIVE_SLOTS
+
+
+def test_delta_is_a_supported_native_slot():
+    assert 'delta' in SUPPORTED_NATIVE_SLOTS
+
+
+def test_velocity_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
+    assert 'velocity' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_velocity_actor(RegistryAdapter(), tmp_path), TradeVelocityActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'velocity')
+    native = engine_runner._make_velocity_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'velocity'
+    assert engine_runner._canonical_actor_name(native) == 'TradeVelocityActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
+def test_extras_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
+    assert 'extras' in SUPPORTED_NATIVE_SLOTS
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_extras_actor(RegistryAdapter(), tmp_path), AggTradeOrderFlowExtrasActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'extras')
+    native = engine_runner._make_extras_actor(RegistryAdapter(), tmp_path)
+    assert native._native_slot == 'extras'
+    assert engine_runner._canonical_actor_name(native) == 'AggTradeOrderFlowExtrasActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
+def test_imbalance_is_a_supported_native_slot():
+    assert 'imbalance' in SUPPORTED_NATIVE_SLOTS
+
+
+def test_imbalance_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_imbalance_actor(RegistryAdapter(), tmp_path, 1, None), ImbalanceActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'imbalance')
+    native = engine_runner._make_imbalance_actor(RegistryAdapter(), tmp_path, 1, None)
+    assert native._native_slot == 'imbalance'
+    assert engine_runner._canonical_actor_name(native) == 'ImbalanceActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
+def test_delta_factory_switch_and_cache_identity(monkeypatch, tmp_path):
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
+    monkeypatch.delenv('RTB_NATIVE_ENGINE', raising=False)
+    python_hash = _compute_hash_for_backend_nautilus()
+    assert isinstance(engine_runner._make_delta_actor(RegistryAdapter(), tmp_path, 1), DeltaActor)
+    monkeypatch.setenv('RTB_NATIVE_ENGINE', 'delta')
+    native = engine_runner._make_delta_actor(RegistryAdapter(), tmp_path, 1)
+    assert native._native_slot == 'delta'
+    assert engine_runner._canonical_actor_name(native) == 'DeltaActor'
+    assert _compute_hash_for_backend_nautilus() != python_hash
+
+
+def _representative_selections():
+    actor_slots = {
+        'OHLCVActor': 'ohlcv', 'PriceLevelsActor': 'price_levels',
+        'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
+        'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats',
+        'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
+        'DeltaActor': 'delta', 'ImbalanceActor': 'imbalance',
+        'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
+    }
+    ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
+    assert set(ordered) == SUPPORTED_NATIVE_SLOTS
+    groups = [(slot,) for slot in ordered]
+    groups += list(zip(ordered, ordered[1:]))
+    groups.append(tuple(ordered))
+    groups += [tuple(s for s in ordered if s != slot) for slot in ordered]
+    rng = random.Random(30309)
+    for _ in range(64):
+        mask = rng.randrange(1, 1 << len(ordered))
+        groups.append(tuple(slot for i, slot in enumerate(ordered) if mask & (1 << i)))
+    return ordered, [','.join(group) for group in groups]
+
+
+def test_representative_selections_cover_required_groups():
+    ordered, subsets = _representative_selections()
+    assert set(ordered) == SUPPORTED_NATIVE_SLOTS
+    assert len(ordered) == len(SUPPORTED_NATIVE_SLOTS)
+    groups = {frozenset(s.split(',')) for s in subsets}
+    assert all(frozenset([slot]) in groups for slot in ordered)
+    assert all(frozenset(pair) in groups for pair in zip(ordered, ordered[1:]))
+    assert frozenset(ordered) in groups
+    assert all(frozenset(ordered) - {slot} in groups for slot in ordered)
+    assert len(subsets) == len(ordered) * 2 + len(ordered) - 1 + 1 + 64
+    assert _representative_selections() == (ordered, subsets)
+
+
+@pytest.mark.parametrize('selection', _representative_selections()[1])
 @pytest.mark.parametrize('builder', ['registered', 'raw'])
 def test_builder_shares_one_engine(monkeypatch, tmp_path, selection, builder):
     monkeypatch.setenv('RTB_NATIVE_ENGINE', selection)
