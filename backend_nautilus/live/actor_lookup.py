@@ -1,4 +1,6 @@
 """Resolve live actors by canonical native-engine slot, not class names."""
+import sys
+
 from backend_nautilus.indicators.depth.layering_actor import LayeringActor
 from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
 from backend_nautilus.indicators.general.funding_actor import FundingActor
@@ -10,7 +12,6 @@ from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsAc
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
 from backend_nautilus.indicators.general.vwap_actor import VWAPActor
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
-from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
 from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
@@ -56,9 +57,13 @@ _PYTHON_ACTORS = {
 def find_actor(actors, slot):
     """Return the first actor owning slot, including native hosts and subclasses."""
     actor_type = _PYTHON_ACTORS.get(slot)
+    # An existing native host implies its module is already loaded. Never import it
+    # here: the Python-only rollback must not depend on the native artifact.
+    native_module = sys.modules.get("backend_nautilus.indicators.native_engine_actor")
+    native_type = getattr(native_module, "NativeEngineActor", None)
     for actor in actors:
         # NativeEngineActor subclasses OHLCVActor regardless of its hosted slot.
-        if isinstance(actor, NativeEngineActor):
+        if native_type is not None and isinstance(actor, native_type):
             if actor._native_slot == slot:
                 return actor
         elif actor_type is not None and isinstance(actor, actor_type):

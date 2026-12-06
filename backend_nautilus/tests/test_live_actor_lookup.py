@@ -1,12 +1,46 @@
 """Live actor discovery uses canonical slots across Python and native hosts."""
 
 import ast
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 from backend_nautilus.indicators.depth.layering_actor import LayeringActor
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
 from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 from backend_nautilus.live.actor_lookup import find_actor
+
+
+def test_python_lookup_does_not_load_native_modules():
+    root = Path(__file__).resolve().parents[2]
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+forbidden = {
+    'backend_nautilus.native.engine_native',
+    'backend_nautilus.indicators.native_engine_actor',
+    'rtb_indicator_engine',
+}
+class BlockNative:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in forbidden:
+            raise AssertionError('native loader invoked: ' + fullname)
+sys.meta_path.insert(0, BlockNative())
+from backend_nautilus.live.actor_lookup import find_actor
+from backend_nautilus.indicators.depth.layering_actor import LayeringActor
+actor = LayeringActor(registry=None)
+assert find_actor([actor], 'layering') is actor
+assert find_actor([actor], 'ohlcv') is None
+assert not forbidden.intersection(sys.modules)
+"""
+    env = os.environ.copy()
+    env.pop("RTB_NATIVE_ENGINE", None)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script, str(root)],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 class DerivedOITracker(OITrackerActor):
