@@ -111,5 +111,6 @@ def test_existing_actors_keep_order_ownership_and_canonical_fallback(tmp_path):
         RegistryAdapter(), tmp_path, make_instrument().id, 0, str(tmp_path),
         BacktestConfig(strategy_file='', execution_mode='nautilus_trade_fill'),
     )
-    assert [type(actor).__name__ for actor in actors] == list(FULL_ACTOR_ORDER)
+    from backend_nautilus.backtest.engine_runner import _canonical_actor_name
+    assert [_canonical_actor_name(actor) for actor in actors] == list(FULL_ACTOR_ORDER)
     assert type(strategy).__name__ == 'YAMLSignalStrategy'

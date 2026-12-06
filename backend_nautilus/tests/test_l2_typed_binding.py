@@ -27,7 +27,8 @@ def test_l2_binder_constructs_exact_preloaded_native_config_without_discovery(tm
     strategy = bind_l2_composition(composition, actors, registry)
     cfg, execution = strategy._config, composition.context.execution_identity
 
-    assert [type(actor).__name__ for actor in actors] == [
+    from backend_nautilus.backtest.engine_runner import _canonical_actor_name
+    assert [_canonical_actor_name(actor) for actor in actors] == [
         "OHLCVActor", "TechnicalIndicatorsActor"
     ]
     assert cfg.execution_mode == "nautilus_l2_fill"
