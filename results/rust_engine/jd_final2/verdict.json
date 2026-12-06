@@ -1,0 +1,11 @@
+{
+  "target": {"commit": "509271073ea0c335ce4711688e2b3c218c13ac55", "tree": "c6db109ad42032a1bd214b12e4f8c29e980afbf2"},
+  "round1_rows_sha256": "bf7129e7caf20f4e68d6aeabfdc90f8c5fda626b9b9eaa3fdeb72bfe683639ac",
+  "severe_ids": ["JD-A-001"],
+  "fix_rounds_used": 1,
+  "fix": {"round": "1 of 2", "dispatched_rows_sha256": "1a0705d6fa4d626a19d4647b9250758333e82b453b10ab93814b926a844fa348", "commit": "1902bbf8e973c0eef2948badbdeca6fdf136b39a", "tree": "9e0a40f84cd9b2152ecaac91055df561645e05a8"},
+  "rejudgment": {"JD-A-001": "verified"},
+  "final_verification": {"job": "job-456", "off": "416 passed, 17 deselected", "on": "416 passed, 17 deselected", "python_only_live_import_native_modules": []},
+  "informational_rows": ["JD-A-002","JD-A-003","JD-A-004","JD-A-005","JD-A-006","JD-A-007","JD-B-001","JD-B-002","JD-B-003","JD-B-004","JD-B-005","JD-B-006"],
+  "judgment": "APPROVED"
+}
