@@ -5886,7 +5886,8 @@ def main() -> None:
     oi_poller: Optional[_OIPollerThread] = None
     # Find OITrackerActor in the actors list (index 4 by convention, but search to be safe)
     _oi_actor_inst = next(
-        (a for a in actors_all if type(a).__name__ == "OITrackerActor"), None
+        (a for a in actors_all if type(a).__name__ == "OITrackerActor"
+         or (type(a).__name__ == "NativeEngineActor" and getattr(a, "_native_slot", None) == "oi_tracker")), None
     )
     if _oi_actor_inst is not None:
         oi_poller = _OIPollerThread(

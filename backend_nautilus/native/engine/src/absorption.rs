@@ -1,32 +1,38 @@
 //! Absorption calculator state; behavior is implemented in subsequent steps.
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 // Current buffers, per-timeframe history, last live publication and seeded flags.
-pub(crate) type AbsorptionState = (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i64, Vec<bool>);
+pub(crate) type AbsorptionState = (Vec<(f64, f64, f64, f64, bool)>, Vec<Vec<(f64, f64, f64, f64, f64, Option<f64>, Option<f64>, bool, bool)>>, i128, Vec<bool>, Vec<String>);
 
 pub(crate) struct Absorption { state: AbsorptionState }
 impl Default for Absorption {
     fn default() -> Self {
-        Self { state: (vec![(0.0, 0.0, 0.0, 0.0, false); 5], vec![Vec::new(); 5], -1000, vec![false; 5]) }
+        Self { state: (vec![(0.0, 0.0, 0.0, 0.0, false); 5], vec![Vec::new(); 5], -1000, vec![false; 5], Vec::new()) }
     }
 }
 impl Absorption {
-    pub(crate) fn seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, start: i64) -> PyResult<()> {
-        let i = super::TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyValueError::new_err("invalid absorption timeframe"))?;
-        if self.state.3[i] { return Ok(()); }
+    pub(crate) fn seed(&mut self, tf: &str, klines: &Bound<'_, PyAny>, start: &Bound<'_, PyAny>) -> PyResult<()> {
+        let index = super::TF.iter().position(|(name, _)| *name == tf);
+        if index.is_some_and(|i| self.state.3[i]) || self.state.4.iter().any(|name| name == tf) { return Ok(()); }
+        let duration = index.map_or(300_000, |i| super::TF[i].1 * 1000);
         let py = klines.py();
         let builtins = py.import("builtins")?;
         // Actor filtering converts every accepted row before mutating history.
         let mut rows = Vec::new();
         for row in klines.try_iter()? {
             let row = row?;
-            let time: i64 = builtins.getattr("int")?.call1((row.call_method1("get", ("open_time_ms", 0))?,))?.extract()?;
-            if time + super::TF[i].1 * 1000 > start { break; }
+            let time = builtins.getattr("int")?.call1((row.call_method1("get", ("open_time_ms", 0))?,))?;
+            if time.add(duration)?.gt(start)? { break; }
             let number = |name: &str| -> PyResult<f64> { builtins.getattr("float")?.call1((row.call_method1("get", (name, 0.0))?,))?.extract() };
             rows.push((number("volume")?, number("taker_buy_base_vol")?, number("open")?, number("close")?));
         }
+        let Some(i) = index else {
+            if !rows.is_empty() { return Err(PyKeyError::new_err(tf.to_owned())); }
+            self.state.4.push(tf.to_owned());
+            return Ok(());
+        };
         for (total, buy, open, close) in rows {
             let diff = total - buy;
             let sell = if diff > 0.0 { diff } else { 0.0 };
@@ -49,7 +55,7 @@ impl Absorption {
         self.state.3[i] = true;
         Ok(())
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i64, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: i128, price: f64, size: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
         for current in &mut self.state.0 {
             if !current.4 { current.2 = price; current.4 = true; }
             current.3 = price;
@@ -102,7 +108,7 @@ impl Absorption {
         d.set_item(format!("absorption_active_{tf}"), buy_streak >= 2 || sell_streak >= 2)?;
         Ok(d)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i64, init: i64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, event: i128, init: i128) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let Some(i) = super::TF.iter().position(|(name, _)| *name == tf) else { return Ok(Vec::new()); };
         let current = self.state.0[i];
         let (buy, sell) = (current.0, current.1);
@@ -134,7 +140,7 @@ impl Absorption {
     }
     pub(crate) fn state(&self) -> AbsorptionState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: AbsorptionState) -> PyResult<()> {
-        if state.0.len() != 5 || state.1.len() != 5 || state.3.len() != 5 || state.1.iter().zip([96, 64, 24, 42, 30]).any(|(h, n)| h.len() > n) {
+        if state.0.len() != 5 || state.1.len() != 5 || state.3.len() != 5 || state.1.iter().zip([96, 64, 24, 42, 30]).any(|(h, n)| h.len() > n) || state.4.iter().any(|name| super::TF.iter().any(|(tf, _)| name == tf)) {
             return Err(PyValueError::new_err("invalid absorption state"));
         }
         self.state = state;

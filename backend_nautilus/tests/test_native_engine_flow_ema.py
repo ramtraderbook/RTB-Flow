@@ -70,6 +70,45 @@ def deliver(actor, registry, engine, tf, indicators, ns):
     return expected
 
 
+@pytest.mark.parametrize('tf', [None, 42, ('x',), ['x']])
+@pytest.mark.parametrize('present', [False, True])
+def test_non_string_timeframe_matches_actor(tf, present, tmp_path):
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = FlowEmaActor(left, INSTRUMENT)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_ema')
+    indicators = {f'delta_{tf}': 1.0} if present else {}
+    obj = snapshot(tf, indicators, 1)
+    def outcome(instance):
+        try:
+            instance.on_data(obj)
+            return ('ok',)
+        except Exception as exc:
+            return (type(exc), exc.args)
+    assert outcome(host) == outcome(actor)
+    assert_writes_equal(right.events, left.events)
+
+
+def test_timeframe_formatting_occurs_for_each_key(tmp_path):
+    class ChangingFormat(str):
+        def __new__(cls):
+            value = super().__new__(cls, '5m')
+            value.calls = 0
+            return value
+
+        def __format__(self, spec):
+            self.calls += 1
+            return 'alternate' if self.calls == 1 else '5m'
+
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = FlowEmaActor(left, INSTRUMENT)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='flow_ema')
+    indicators = {'delta_alternate': 1, 'delta_5m': 1}
+    actor.on_data(snapshot(ChangingFormat(), indicators, 1))
+    host.on_data(snapshot(ChangingFormat(), indicators, 1))
+    assert left.events == [('flow_ema_5m', 1)]
+    assert right.events == left.events
+
+
 def test_cold_state_and_start_seed():
     actor, registry, engine = pair()
     engine.flow_ema_seed()

@@ -17,8 +17,8 @@ struct Bucket {
 
 #[derive(Clone)]
 struct ActiveBar {
-    start_ms: i64,
-    end_ms: i64,
+    start_ms: i128,
+    end_ms: i128,
     levels: std::collections::BTreeMap<i64, Bucket>,
     awaiting: bool,
     last_trade_ms: i64,
@@ -26,7 +26,7 @@ struct ActiveBar {
 
 #[derive(Clone)]
 struct PendingTrade {
-    timestamp_ms: i64,
+    timestamp_ms: i128,
     price: f64,
     quantity: f64,
     buyer_maker: bool,
@@ -40,16 +40,16 @@ pub(crate) struct Footprint {
     pending_count: usize,
     pending_sequence: u64,
     check_counter: u8,
-    last_publish_ms: i64,
+    last_publish_ms: i128,
     seen: [bool; 5],
     naked: Vec<Vec<(f64, u64, bool)>>,
     seeded: [bool; 5],
 }
 
 type BucketState = (i64, f64, f64, u64);
-type ActiveState = (i64, i64, Vec<BucketState>, bool, i64);
-type PendingState = (i64, f64, f64, bool, u64);
-pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i64, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>);
+type ActiveState = (i128, i128, Vec<BucketState>, bool, i64);
+type PendingState = (i128, f64, f64, bool, u64);
+pub(crate) type FootprintState = (Vec<Option<ActiveState>>, Vec<Vec<PendingState>>, usize, u64, u8, i128, Vec<bool>, Vec<Vec<(f64, u64, bool)>>, Vec<bool>);
 
 impl Footprint {
     pub(crate) fn naked_len(&self, tf: &str) -> usize {
@@ -71,7 +71,8 @@ impl Footprint {
         self.pending_count = count; self.pending_sequence = sequence; self.check_counter = check; self.last_publish_ms = last_publish_ms; self.seen = seen.try_into().unwrap(); self.naked = naked; self.seeded = seeded.try_into().unwrap();
         Ok(())
     }
-    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_trade(&mut self, py: Python<'_>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
         let ts = ts_ns.div_euclid(1_000_000);
         if self.active.first().is_none_or(|bar| bar.is_none()) { self.seed(ts); }
         if ts > 0 && !(price <= 0.0) && !(qty <= 0.0) {
@@ -87,7 +88,7 @@ impl Footprint {
             for i in 0..self.active.len() {
                 if let Some(bar) = &mut self.active[i] {
                     if ts > bar.end_ms { self.pending[i].push_back(PendingTrade { timestamp_ms: ts, price, quantity: qty, buyer_maker: maker, sequence: self.pending_sequence }); self.pending_count += 1; }
-                    else if ts >= bar.start_ms { let bucket = bar.levels.entry(level).or_default(); if maker { bucket.sell += qty; } else { bucket.buy += qty; } bucket.count += 1; bar.awaiting = false; bar.last_trade_ms = ts; }
+                    else if ts >= bar.start_ms { let bucket = bar.levels.entry(level).or_default(); if maker { bucket.sell += qty; } else { bucket.buy += qty; } bucket.count += 1; bar.awaiting = false; bar.last_trade_ms = ts as i64; }
                 }
             }
             self.check_counter = (self.check_counter + 1) % 10;
@@ -125,8 +126,8 @@ impl Footprint {
             let mut add = |name: &str, v: Py<PyAny>| writes.push((format!("footprint_live_{name}_{tf}"), v));
             add("profile", get("profile")?); add("vpoc", get("vpoc")?); add("poc_delta", get("poc_delta")?);
             add("state", if bar.is_none_or(|b| b.awaiting) { "AWAITING_TRADES" } else { "ACTIVE" }.into_pyobject(py)?.into_any().unbind());
-            add("start_ts", if start > 0.0 { Some((start*1000.0) as i64) } else { None }.into_pyobject(py)?.into_any().unbind());
-            add("end_ts", if end > 0.0 { Some((end*1000.0) as i64) } else { None }.into_pyobject(py)?.into_any().unbind());
+            add("start_ts", if start > 0.0 { Some((start*1000.0) as i128) } else { None }.into_pyobject(py)?.into_any().unbind());
+            add("end_ts", if end > 0.0 { Some((end*1000.0) as i128) } else { None }.into_pyobject(py)?.into_any().unbind());
             add("elapsed_s", round(elapsed,1)?); add("remaining_s", round(remaining,1)?); add("progress_pct", round(progress,1)?); add("duration_s", round(duration,1)?);
             add("trade_count", bar.map_or(0, |b| b.levels.values().map(|v| v.count).sum::<u64>()).into_pyobject(py)?.into_any().unbind());
             for name in ["total_buy", "total_sell", "total_vol"] { let v: f64 = get(name)?.bind(py).extract()?; add(name,round(v,6)?); }
@@ -135,10 +136,11 @@ impl Footprint {
         }
         Ok(writes)
     }
-    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i64, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
+    pub(crate) fn on_bar(&mut self, py: Python<'_>, tf: &str, ts_ns: i128, close: f64) -> PyResult<Vec<(String, Py<PyAny>)>> {
         let names = ["5m", "15m", "1h", "4h", "1D"]; let durations = [300_000,900_000,3_600_000,14_400_000,86_400_000];
         let Some(i) = names.iter().position(|&n| n == tf) else { return Ok(Vec::new()); };
-        let ts = ts_ns.div_euclid(1_000_000); let duration = durations[i]; let start = ((ts as f64 / duration as f64).ceil() as i64 - 1) * duration;
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+        let ts = ts_ns.div_euclid(1_000_000); let duration: i128 = durations[i]; let start = ((ts as f64 / duration as f64).ceil() as i128 - 1) * duration;
         if self.active.is_empty() {
             self.last_publish_ms = -1000;
             self.active = vec![None; 5];
@@ -183,7 +185,7 @@ impl Footprint {
             if t.timestamp_ms > bar.end_ms { remaining.push_back(t); continue; }
             self.pending_count -= 1;
             if t.timestamp_ms < bar.start_ms || (t.timestamp_ms == bar.start_ms && !include_start) { continue; }
-            let level = (t.price/10.0).floor() as i64 * 10; let bucket=bar.levels.entry(level).or_default(); if t.buyer_maker {bucket.sell+=t.quantity;} else {bucket.buy+=t.quantity;} bucket.count+=1; bar.awaiting=false; bar.last_trade_ms=t.timestamp_ms;
+            let level = (t.price/10.0).floor() as i64 * 10; let bucket=bar.levels.entry(level).or_default(); if t.buyer_maker {bucket.sell+=t.quantity;} else {bucket.buy+=t.quantity;} bucket.count+=1; bar.awaiting=false; bar.last_trade_ms=t.timestamp_ms as i64;
             if publish && t.timestamp_ms <= self.last_publish_ms && !at_published { writes.extend(self.publish(py,Some(i))?); at_published=t.timestamp_ms == self.last_publish_ms; }
         }
         self.pending[i] = remaining; Ok(())
@@ -209,8 +211,8 @@ impl Footprint {
         }
         Ok(())
     }
-    pub(crate) fn seed(&mut self, start_ms: i64) {
-        const DURATIONS: [i64; 5] = [300_000, 900_000, 3_600_000, 14_400_000, 86_400_000];
+    pub(crate) fn seed(&mut self, start_ms: i128) {
+        const DURATIONS: [i128; 5] = [300_000, 900_000, 3_600_000, 14_400_000, 86_400_000];
         if self.active.is_empty() {
             self.last_publish_ms = -1000;
             self.active = vec![None; 5];

@@ -106,8 +106,9 @@ impl VolumeProfile {
         }
         Ok(())
     }
-    pub fn on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
-        let ms=ts_ns.div_euclid(1_000_000);
+    pub fn on_trade<'py>(&mut self, py: Python<'py>, ts_ns: i128, price: f64, qty: f64, maker: bool) -> PyResult<Bound<'py, PyAny>> {
+        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
+        let ms=(ts_ns.div_euclid(1_000_000) as i64);
         self.update(py,ms,price,qty,maker)?;
         let result=PyList::empty(py);
         if ms-self.last_publish < 250 { return Ok(result.into_any()); }

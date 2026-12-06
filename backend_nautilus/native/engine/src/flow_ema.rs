@@ -27,10 +27,13 @@ impl FlowEma {
         }
         Ok(result)
     }
-    pub(crate) fn on_data(&mut self, py: Python<'_>, tf: &str, indicators: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let value = indicators.call_method1("get", (format!("delta_{tf}"),))?;
+    pub(crate) fn on_data(&mut self, py: Python<'_>, tf: &Bound<'_, PyAny>, indicators: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let formatted: String = py.import("builtins")?.getattr("format")?.call1((tf,))?.extract()?;
+        let value = indicators.call_method1("get", (format!("delta_{formatted}"),))?;
         if value.is_none() { return Ok(Vec::new()); }
-        let i = super::TF.iter().position(|(name, _)| *name == tf).ok_or_else(|| PyKeyError::new_err(tf.to_owned()))?;
+        let indices = PyDict::new(py);
+        for (i, (name, _)) in super::TF.iter().enumerate() { indices.set_item(name, i)?; }
+        let i: usize = indices.get_item(tf)?.ok_or_else(|| PyKeyError::new_err((tf.clone().unbind(),)))?.extract()?;
         let alpha = 2.0 / ([96.0, 64.0, 24.0, 42.0, 30.0][i] + 1.0);
         let next = match &self.values[i] {
             None => value,
@@ -45,6 +48,7 @@ impl FlowEma {
             }
         };
         self.values[i] = Some(next.clone().unbind());
-        Ok(vec![(format!("flow_ema_{tf}"), next.unbind())])
+        let formatted: String = py.import("builtins")?.getattr("format")?.call1((tf,))?.extract()?;
+        Ok(vec![(format!("flow_ema_{formatted}"), next.unbind())])
     }
 }
