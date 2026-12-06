@@ -19,19 +19,12 @@ from backend_nautilus.tests.rust_engine_oracle.tapes import generate_tape
 from backend_nautilus.tests.rust_engine_oracle.recorder import canonical
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
 
-from results.rust_engine.test_paired_receiver_experiment import run_pair
+from backend_nautilus.tests._native_test_support import run_pair
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 from backend_nautilus.data.catalog_helpers import make_instrument
 from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 from backend_nautilus.registry.adapter import RegistryAdapter
-
-
-@pytest.fixture(scope='session', autouse=True)
-def _nautilus_logging_guard():
-    # The preceding standalone experiment has already initialized logging.
-    # If run alone, BacktestEngine initializes it normally.
-    yield
 
 
 def _full_composition(tmp_path, monkeypatch, paired):

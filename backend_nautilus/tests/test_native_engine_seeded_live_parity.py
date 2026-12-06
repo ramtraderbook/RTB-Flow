@@ -15,8 +15,7 @@ from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import build_registry_and_actors, build_strategy, run_replay_loop
 from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 from backend_nautilus.registry.adapter import RegistryAdapter
-from results.rust_engine.registry_write_observer import _encode
-from results.rust_engine.offline_live_bus_parity import offline_fence, register_order_guards, _assert_isolated
+from backend_nautilus.tests._native_test_support import _encode, offline_fence, register_order_guards, _assert_isolated
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import MessageBus, TestClock
 from nautilus_trader.data.engine import DataEngine
