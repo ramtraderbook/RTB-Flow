@@ -1,18 +1,26 @@
 """E2E smoke tests for the Familia B WFO CLI (`scripts/run_wfo_nautilus.py`).
 
 CI-default: mocked end-to-end (`fake_run`), sub-second. NO real replay.
-One `@pytest.mark.slow` test performs a REAL 1-fold/1-day replay via the CLI
-and is excluded from the default scope (see `pytest.ini` marker config /
-manual invocation with `-m slow`).
+One opt-in `@pytest.mark.slow` test runs two real 1-fold CLI cases:
+`momentum_long` must fail closed as EXPERIMENTAL, while the fixed VAH strategy
+produces a WARNING report (exit 4), evidence of execution only, not promotion.
+It requires RTB_WFO_REAL_SMOKE=1, an absolute isolated system TEMP input root
+in RTB_WFO_SMOKE_DATA_DIR, and the fresh same-checkout PR gate summary SHA-256
+in RTB_WFO_SMOKE_GATE_SHA256. Stage verified aggTrades and OI into an empty
+TEMP directory with `python -B results/rust_engine/stage_windows_wfo_inputs.py
+--data-dir <absolute-empty-temp-directory>` before running `-m slow`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -347,39 +355,155 @@ def test_eof_on_stdin_without_yes_aborts_and_launches_nothing(monkeypatch):
     assert rc != 0
 
 
+def _admit_smoke_inputs(data_dir, project_root, expected_digest):
+    """Bind the smoke to explicitly staged inputs and this checkout's gate."""
+    if not data_dir:
+        raise ValueError('RTB_WFO_SMOKE_DATA_DIR is required')
+    if not Path(data_dir).is_absolute():
+        raise ValueError('data root must be absolute')
+    root = Path(data_dir).resolve()
+    temp = Path(tempfile.gettempdir()).resolve()
+    if root == temp or not root.is_relative_to(temp) or not root.is_dir():
+        raise ValueError('data root must be an isolated directory under system temp')
+    for kind in ('aggTrades', 'oi_history'):
+        for day in range(1, 4):
+            path = root / 'btcusdt' / kind / f'2026-03-0{day}.parquet'
+            if not path.resolve().is_relative_to(root) or not path.is_file():
+                raise ValueError(f'missing or unsafe input: {path}')
+    try:
+        project = Path(project_root).resolve()
+        gate_path = project / 'fidelity_gates_summary.json'
+        if not gate_path.resolve().is_relative_to(project):
+            raise ValueError('gate path escapes checkout')
+        raw = gate_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected_digest:
+            raise ValueError('gate digest mismatch')
+        gate = json.loads(raw)
+        if not isinstance(gate.get('cwd'), str) or Path(gate['cwd']).resolve() != Path(project_root).resolve():
+            raise ValueError('gate cwd mismatch')
+        if (not isinstance(gate.get('python_executable'), str)
+                or not gate['python_executable']
+                or Path(gate['python_executable']).resolve() != Path(sys.executable).resolve()):
+            raise ValueError('gate python_executable mismatch')
+        required = {'gate_scope': 'pr', 'gate_status': 'passed', 'returncode': 0,
+                    'failed_gates': [], 'untested_gates': [], 'nautilus_trader_version': '1.231.0'}
+        if any(gate.get(key) != value for key, value in required.items()) or type(gate.get('returncode')) is not int:
+            raise ValueError('gate fields invalid')
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+        raise ValueError('gate unavailable or invalid') from exc
+    return root
+
+
+def test_admission_rejects_missing_and_unsafe_roots(tmp_path):
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs('', tmp_path, '0' * 64)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(tempfile.gettempdir(), tmp_path, '0' * 64)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(str(Path(_SCRIPT_PATH).resolve().parent), tmp_path, '0' * 64)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(str(tmp_path / 'missing'), tmp_path, '0' * 64)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs('.', tmp_path, '0' * 64)
+
+
+def test_admission_validates_data_and_gate(tmp_path, monkeypatch):
+    root = tmp_path / 'data'
+    root.mkdir()
+    project = tmp_path / 'project'
+    project.mkdir()
+    gate = project / 'fidelity_gates_summary.json'
+    summary = dict(cwd=str(project), python_executable=sys.executable, gate_scope='pr',
+                   gate_status='passed', returncode=0, failed_gates=[], untested_gates=[],
+                   nautilus_trader_version='1.231.0')
+    gate.write_text(json.dumps(summary), encoding='utf-8')
+    digest = hashlib.sha256(gate.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(str(root), project, digest)
+    for kind in ('aggTrades', 'oi_history'):
+        folder = root / 'btcusdt' / kind
+        folder.mkdir(parents=True)
+        for day in range(1, 4):
+            (folder / f'2026-03-0{day}.parquet').write_bytes(b'data')
+    assert _admit_smoke_inputs(str(root), project, digest) == root.resolve()
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs('data', project, digest)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(str(root), tmp_path / 'no-gate', digest)
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(str(root), project, '0' * 64)
+    for key, value in [('cwd', str(root)), ('python_executable', ''),
+                       ('python_executable', str(tmp_path / 'wrong-python')), ('gate_scope', 'nightly'),
+                       ('gate_status', 'failed'), ('returncode', 1), ('failed_gates', ['x']),
+                       ('untested_gates', ['x']), ('nautilus_trader_version', 'wrong')]:
+        bad = dict(summary, **{key: value})
+        gate.write_text(json.dumps(bad), encoding='utf-8')
+        with pytest.raises(ValueError):
+            _admit_smoke_inputs(str(root), project, hashlib.sha256(gate.read_bytes()).hexdigest())
+    linked_project = tmp_path / 'linked-project'
+    linked_project.mkdir()
+    external = tmp_path / 'external-gate.json'
+    external.write_text(json.dumps(dict(summary, cwd=str(linked_project))), encoding='utf-8')
+    try:
+        (linked_project / 'fidelity_gates_summary.json').symlink_to(external)
+    except OSError:
+        pytest.skip('symlink creation unavailable')
+    with pytest.raises(ValueError):
+        _admit_smoke_inputs(str(root), linked_project, hashlib.sha256(external.read_bytes()).hexdigest())
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(
     os.environ.get("RTB_WFO_REAL_SMOKE") != "1",
     reason="real (non-mocked) replay — opt-in only via RTB_WFO_REAL_SMOKE=1, "
     "requires real aggTrades data on disk and takes real wall-clock time",
 )
-def test_real_one_fold_one_day_replay_via_cli(tmp_path):
-    """Manual/slow: real 1-fold, 1-IS-day/1-OOS-day replay via the CLI.
+def test_real_one_fold_one_day_replay_via_cli(tmp_path, monkeypatch, capsys):
+    """Manual/slow: momentum fail-closed and VAH WARNING real CLI cases.
 
-    Excluded from the default pytest scope (skipped unless
-    RTB_WFO_REAL_SMOKE=1). Run explicitly with:
-        RTB_WFO_REAL_SMOKE=1 .venv-nautilus/Scripts/python.exe -m pytest \\
-            backend_nautilus/tests/test_wfo_smoke.py -m slow -v
-    Requires real aggTrades data on disk for the chosen window.
+    Set RTB_WFO_REAL_SMOKE=1 and RTB_WFO_SMOKE_DATA_DIR to the absolute
+    isolated TEMP directory staged with `python -B results/rust_engine/
+    stage_windows_wfo_inputs.py --data-dir <absolute-empty-temp-directory>`.
+    Set RTB_WFO_SMOKE_GATE_SHA256 to the SHA-256 of the fresh passing PR gate
+    summary from this checkout and interpreter. Run with `-m slow`; VAH's
+    WARNING exit 4 demonstrates execution only, not promotion or profitability.
     """
     cli = _load_cli_module()
-    output_path = str(tmp_path / "wfo.json")
-    rc = cli.main(
-        [
-            "--strategy", "momentum_long",
-            "--from", "2026-03-01",
-            "--to", "2026-03-03",
-            "--k-folds", "1",
-            "--is-days", "1",
-            "--oos-days", "1",
-            "--purge-days", "0",
-            "--embargo-days", "0",
-            "--yes",
-            "--output", output_path,
-        ]
-    )
-    assert rc == 0
-    with open(output_path, encoding="utf-8") as fh:
-        report = json.load(fh)
-    assert report["folds"][0]["is_metrics"]["execution_mode"] == "nautilus_trade_fill"
-    assert report["folds"][0]["oos_metrics"]["execution_mode"] == "nautilus_trade_fill"
+    project = Path(cli.PROJECT_ROOT).resolve()
+    data = _admit_smoke_inputs(os.environ.get('RTB_WFO_SMOKE_DATA_DIR'), project,
+                               os.environ.get('RTB_WFO_SMOKE_GATE_SHA256'))
+    strategies = tmp_path / 'strategies'
+    strategies.mkdir()
+    strategy = '05142026_test_generator_manual_vah_position_only'
+    expected_sha = 'efa55e9976dc161d519e829c8704e5ff0d198f20d7ac2bd7692149e90b84f1f2'
+    for name in (strategy, 'momentum_long'):
+        blob = subprocess.run(
+            ['git', 'show', f'HEAD:backend/signals/strategies/{name}.yaml'],
+            cwd=project, check=True, capture_output=True,
+        ).stdout
+        (strategies / f'{name}.yaml').write_bytes(blob)
+        assert (strategies / f'{name}.yaml').read_bytes() == blob
+    assert hashlib.sha256((strategies / f'{strategy}.yaml').read_bytes()).hexdigest() == expected_sha
+    monkeypatch.setattr(cli, 'PROJECT_ROOT', str(tmp_path))
+    common = ['--from', '2026-03-01', '--to', '2026-03-03', '--k-folds', '1',
+              '--is-days', '1', '--oos-days', '1', '--purge-days', '0',
+              '--embargo-days', '0', '--yes', '--data-dir', str(data),
+              '--strategies-dir', str(strategies)]
+    negative = tmp_path / 'momentum.json'
+    rc = cli.main(['--strategy', 'momentum_long', *common, '--output', str(negative)])
+    captured = capsys.readouterr()
+    assert rc == 5
+    assert "result_class='EXPERIMENTAL'" in captured.err
+    assert 'non-promotable actor plan' in captured.err
+    assert not negative.exists()
+    output = tmp_path / 'vah.json'
+    rc = cli.main(['--strategy', strategy, *common, '--output', str(output)])
+    assert rc == 4
+    report = json.loads(output.read_text(encoding='utf-8'))
+    assert report['verdict'] == 'WARNING'
+    assert report['strategy_yaml_sha256'] == expected_sha
+    assert len(report['folds']) == 1
+    for segment, trades in [('is_metrics', 1), ('oos_metrics', 8)]:
+        assert report['folds'][0][segment]['execution_mode'] == 'nautilus_trade_fill'
+        assert report['folds'][0][segment]['total_trades'] == trades

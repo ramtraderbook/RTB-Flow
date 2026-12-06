@@ -90,6 +90,15 @@ def close(actor, registry, engine, ts, tf='1D', volume=5.0, ns=None):
         assert_writes_equal(actual[1], registry.events)
 
 
+def test_cold_getter_matches_reference_after_checkpoint():
+    actor, _, engine = pair()
+    expected = outcome(actor._calc.get_indicators)
+    assert expected[0] == 'error'
+    assert outcome(engine.vwap_state) == expected
+    restored = pickle.loads(pickle.dumps(engine))
+    assert outcome(restored.vwap_state) == expected
+
+
 def test_trade_order_throttle_and_state():
     actor, registry, engine = pair()
     for i, offset in enumerate((0, 1, 249, 250, 251, 499, 500, 300000, 600000, 900000)):
@@ -116,6 +125,19 @@ def test_checkpoint_and_calendar_resume(date):
     engine = pickle.loads(pickle.dumps(engine))
     trade(actor, registry, engine, boundary + 1000, 102.0, 3.0)
     close(actor, registry, engine, boundary + 86400000)
+
+
+def test_judge_invalid_reclaim_restore_is_atomic():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    index = engine.checkpoint_slot_names().index('vwap')
+    vwap = list(slots[index])
+    vwap[5] = ('SIDEWAYS', 'BOGUS_RECLAIM', 0.0)
+    slots[index] = tuple(vwap)
+    with pytest.raises(ValueError, match='^invalid vwap state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
 
 
 def test_malformed_checkpoint():

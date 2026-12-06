@@ -21,11 +21,12 @@ def test_delta_checkpoint_session_matches_continuous(tmp_path, first_trade):
         start = int(pd.Timestamp(day, tz='UTC').value // 1_000_000)
         pd.DataFrame({'timestamp': [start+offset], 'price': [95000.+i*10],
                       'quantity': [.125*(i+1)], 'is_buyer_maker': [i == 0]}).to_parquet(agg / f'{day}.parquet', index=False)
-    wrapper = '''import json,sys
+    wrapper = '''import json,pickle,sys
 from pathlib import Path
 from nautilus_trader.common.actor import Actor
 from backend_nautilus.data.catalog_helpers import bar_types_for,make_instrument
 from backend_nautilus.backtest import cache_build_core as core
+from backend_nautilus.backtest.engine_runner import _canonical_actor_name
 from scripts import build_cache_nautilus as mod
 mode=sys.argv.pop(1); trace=[]; hits=[]; path=Path(sys.argv[sys.argv.index('--cache-dir')+1]); old=mod._wait_for_memory
 if mode=='interrupt':
@@ -39,8 +40,12 @@ class Observer(Actor):
   for b in bar_types_for(make_instrument()): self.subscribe_bars(b)
  def on_bar(self,b):
   if str(b.bar_type.spec)=='5-MINUTE-LAST':
-   delta=next(a for a in self.peers if type(a).__name__=='DeltaActor')
-   trace.append([b.ts_event,delta._delta_calc._session_delta])
+   delta=next(a for a in self.peers if _canonical_actor_name(a)=='DeltaActor')
+   # Native checkpoint state exposes the same session accumulator (slot 10, field 2).
+   value = (pickle.loads(delta._engine.__getstate__())[10][2]
+            if getattr(delta, '_native_slot', None)=='delta'
+            else delta._delta_calc._session_delta)
+   trace.append([b.ts_event,value])
 def run_day(**kwargs):
  if not hits:
   e=kwargs['engine']; e.add_actor(Observer(e.trader.actors()))

@@ -80,6 +80,42 @@ def close(actor, registry, engine, tf, ns):
                  lambda: engine.net_positions_on_bar(tf, ns))
 
 
+def test_net_sampling_rejects_large_timestamp_before_mutation():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    for i in range(24):
+        event = row(2**53 + 32 + 3600000 * i - (1 if i else 0), i)
+        with pytest.raises(ValueError, match='precision'):
+            engine.net_positions_on_data(event)
+        assert engine.__getstate__() == before
+
+
+@pytest.mark.parametrize('timestamp', [2**53 + 32, float(2**53 + 32), str(2**53 + 32)])
+def test_pending_large_timestamp_rejected_before_seed_mutation(timestamp):
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    with pytest.raises(ValueError, match='precision'):
+        engine.net_positions_seed([row(START), row(timestamp)])
+    assert engine.__getstate__() == before
+
+
+def test_cached_divergence_mutation_republished_and_checkpointed(monkeypatch, tmp_path):
+    actor, registry, engine = pair(monkeypatch, tmp_path)
+    event = row(START)
+    compare_call(registry, lambda: actor.inject_net_live(event), lambda: engine.net_positions_on_data(event))
+    python_div = registry.get('net_divergence')
+    native_div = engine.net_positions_state()['net_divergence']
+    python_div['signal'] = 'changed'
+    native_div['signal'] = 'changed'
+    trade(actor, registry, engine, (START + 500) * 1_000_000)
+    assert engine.net_positions_state()['net_divergence'] is native_div
+    with pytest.raises(ValueError, match='^invalid net_positions state$'):
+        pickle.loads(pickle.dumps(engine))
+    event = row(START + 1000, 1.2)
+    compare_call(registry, lambda: actor.inject_net_live(event), lambda: engine.net_positions_on_data(event))
+    assert engine.net_positions_state()['net_divergence']['signal'] != 'changed'
+
+
 def test_cursor_order_throttle_and_bar_drain(monkeypatch, tmp_path):
     rows = [row(START - 1), row(START, 1.0), row(START + 1, 1.1),
             row(START + 500, 1.2), row(START + 3600000, 1.3)]
@@ -227,6 +263,61 @@ def test_live_input_conversion_can_reenter_engine(monkeypatch, tmp_path):
                  lambda: engine.net_positions_on_data(event))
 
 
+@pytest.mark.parametrize('bad_kind', ['old_shape', 'labels', 'pending'])
+def test_restore_rejects_bad_net_state_atomically(bad_kind):
+    engine = IndicatorEngine()
+    engine.net_positions_on_data(row(START))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    net = list(slots[23])
+    if bad_kind == 'old_shape':
+        net.pop()
+    elif bad_kind == 'labels':
+        result = list(net[5])
+        result[3] = 'sideways'
+        net[5] = tuple(result)
+    else:
+        net[9] = [1, 'x', None]
+        net[10] = 0
+    slots[23] = tuple(net)
+    with pytest.raises(ValueError, match='^invalid net_positions state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
+@pytest.mark.parametrize('timestamp', [True, None])
+def test_judge_host_rejects_bad_recorded_timestamp_before_seed(monkeypatch, tmp_path, timestamp):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events',
+                        lambda self: setattr(self, '_events', [row(timestamp)]))
+    with pytest.raises(TypeError):
+        NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='net_positions', engine=engine)
+    assert engine.__getstate__() == before
+
+
+@pytest.mark.parametrize('bad_cache', [
+    {'x': 1},
+    {'net_trend_1h': 'sideways'},
+    {'net_divergence': {'type': 'X', 'signal': 'Y'}},
+])
+def test_judge_cached_net_restore_rejects_atomically(bad_cache):
+    engine = IndicatorEngine()
+    engine.net_positions_on_data(row(START))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    net = list(slots[23])
+    if 'x' in bad_cache:
+        net[11] = bad_cache
+    else:
+        net[11].update(bad_cache)
+    slots[23] = tuple(net)
+    with pytest.raises(ValueError, match='^invalid net_positions state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     engine.net_positions_seed([])
@@ -234,6 +325,74 @@ def test_malformed_checkpoint_by_slot_name():
     state[engine.checkpoint_slot_names().index('net_positions')] = ()
     with pytest.raises(ValueError, match='invalid net_positions state'):
         IndicatorEngine().__setstate__(pickle.dumps(tuple(state)))
+
+
+def test_host_seed_events_matches_python_without_touching_liquidation(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    engine = IndicatorEngine()
+    actor = NetPositionsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions', engine=engine)
+    liquidation_before = engine.liquidation_state()
+    events = [row(START, 1.1), row(START + 3600000, 1.2)]
+    actor.seed_events(events)
+    host.seed_events(events)
+    assert_writes_equal(right.events, left.events)
+    assert all(not key.startswith('liq_') for key, _ in right.events)
+    assert_writes_equal([('liquidation', engine.liquidation_state())], [('liquidation', liquidation_before)])
+    value = tick(START + 7200000, 120.0)
+    actor.on_trade_tick(value)
+    host.on_trade_tick(value)
+    assert_writes_equal(right.events, left.events)
+
+
+@pytest.mark.parametrize('empty', [[], (), None])
+def test_empty_seed_fails_closed_without_mutation(monkeypatch, tmp_path, empty):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = NetPositionsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions')
+    actor.seed_events([row(START)])
+    host.seed_events([row(START)])
+    before_state = host._engine.__getstate__()
+    before_writes = list(right.events)
+    actor.seed_events(empty)
+    with pytest.raises(NotImplementedError, match='empty net positions seed'):
+        host.seed_events(empty)
+    assert host._engine.__getstate__() == before_state
+    assert right.events == before_writes
+    assert all(value is None for value in actor._get_current_indicators().values())
+
+
+@pytest.mark.parametrize('events', [
+    [row(float(START), 1)],
+    (row(str(START), 1.2),),
+    [{'timestamp': START}],
+    [dict(timestamp=True, longAccount=1, shortAccount=0.25, longShortRatio='1.5', price=100)],
+])
+def test_seed_accepted_shapes_match_python(monkeypatch, tmp_path, events):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = NetPositionsActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot='net_positions')
+    actor.seed_events(events)
+    host.seed_events(events)
+    assert_writes_equal(right.events, left.events)
+
+
+def test_seed_method_visibility_matches_reference(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
+    from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
+    monkeypatch.setattr(NetPositionsActor, '_load_recorded_events', lambda self: None)
+    for slot, cls in [('net_positions', NetPositionsActor), ('liquidation', LiquidationActor),
+                      ('changepoint', ChangepointActor)]:
+        host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot=slot)
+        assert hasattr(host, 'seed_events') == hasattr(cls, 'seed_events')
 
 
 def test_host_full_start_pre_restore_and_resume(monkeypatch, tmp_path):

@@ -104,6 +104,24 @@ def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None)
     return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_technical_actor(registry, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "technical" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, slot="technical", engine=engine)
+    from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+    return TechnicalIndicatorsActor(registry=registry)
+
+
+def _make_liquidation_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "liquidation" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="liquidation", replay_start_ms=replay_start_ms, engine=engine)
+    from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
+    return LiquidationActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "net_positions" in native_engine_selection():
@@ -192,6 +210,24 @@ def _make_flow_confluence_actor(registry, data_dir, engine=None):
         return NativeEngineActor(registry=registry, data_dir=data_dir, slot="flow_confluence", engine=engine)
     from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
     return FlowConfluenceActor(registry=registry)
+
+
+def _make_oi_signals_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "oi_signals" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="oi_signals", engine=engine)
+    from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
+    return OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+
+
+def _make_changepoint_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "changepoint" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="changepoint", engine=engine)
+    from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
+    return ChangepointActor(registry=registry, strict_warmup=False)
 
 
 def _make_trapped_actor(registry, data_dir, engine=None):
@@ -286,12 +322,25 @@ def _is_selected_ohlcv_actor(actor):
     return type(actor) is OHLCVActor
 
 
+def _is_selected_technical_actor(actor):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "technical" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return type(actor) is NativeEngineActor and actor._native_slot == "technical"
+    from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+    return type(actor) is TechnicalIndicatorsActor
+
+
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "flow_confluence" in selection:
+    if "technical" in selection or "liquidation" in selection or "oi_signals" in selection or "net_positions" in selection or "funding" in selection or "oi_tracker" in selection or "general_accumulators" in selection or "vwap" in selection or "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection or "cvd" in selection or "delta" in selection or "imbalance" in selection or "absorption" in selection or "extras" in selection or "velocity" in selection or "flow_ema" in selection or "level_rejection" in selection or "trapped" in selection or "changepoint" in selection or "flow_confluence" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "technical" and "technical" in selection:
+                return "TechnicalIndicatorsActor"
+            if actor._native_slot == "liquidation" and "liquidation" in selection:
+                return "LiquidationActor"
             if actor._native_slot == "net_positions" and "net_positions" in selection:
                 return "NetPositionsActor"
             if actor._native_slot == "funding" and "funding" in selection:
@@ -306,6 +355,10 @@ def _canonical_actor_name(actor):
                 return "FlowConfluenceActor"
             if actor._native_slot == "trapped" and "trapped" in selection:
                 return "TrappedActor"
+            if actor._native_slot == "oi_signals" and "oi_signals" in selection:
+                return "OISignalsActor"
+            if actor._native_slot == "changepoint" and "changepoint" in selection:
+                return "ChangepointActor"
             if actor._native_slot == "level_rejection" and "level_rejection" in selection:
                 return "LevelRejectionActor"
             if actor._native_slot == "flow_ema" and "flow_ema" in selection:
@@ -437,7 +490,7 @@ def bind_l2_composition(
         tuple(composition.actor_plan.actors) != expected
         or len(actor_tuple) != 2
         or not _is_selected_ohlcv_actor(actor_tuple[0])
-        or type(actor_tuple[1]) is not TechnicalIndicatorsActor
+        or not _is_selected_technical_actor(actor_tuple[1])
         or any(getattr(actor, "_registry", None) is not registry for actor in actor_tuple)
     ):
         raise ValueError("bound L2 actor order or registry is invalid")
@@ -1391,7 +1444,7 @@ def build_registry_and_actors(
     # ── 10a. ChangepointActor ─────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding ChangepointActor...", flush=True)
-    changepoint_actor = reg(ChangepointActor(registry=registry, strict_warmup=False))
+    changepoint_actor = reg(_make_changepoint_actor(registry, data_dir, engine=shared_engine))
     changepoint_actor._setup_bar_types()
     changepoint_actor._seed_all(replay_start_ms)
 
@@ -1514,18 +1567,14 @@ def build_registry_and_actors(
     # ── 18. OISignalsActor ────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OISignalsActor...", flush=True)
-    oi_signals_actor = reg(OISignalsActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
+    oi_signals_actor = reg(_make_oi_signals_actor(registry, data_dir, engine=shared_engine))
     oi_signals_actor._setup_bar_types()
     oi_signals_actor._seed_all()
 
     # ── 19. LiquidationActor ───────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Wiring LiquidationActor...", flush=True)
-    liquidation_actor = reg(LiquidationActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    liquidation_actor = reg(_make_liquidation_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     # Passive-load + as-of cursor contract (see LiquidationActor module/class
     # docstrings): recorded forceOrder events are loaded once in __init__,
     # filtered to timestamp >= replay_start_ms (drops pre-window backlog so
@@ -1536,7 +1585,7 @@ def build_registry_and_actors(
     # ── 20. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
     if verbose:
         print("[RUNNER] Wiring TechnicalIndicatorsActor (Módulo 3.3)...", flush=True)
-    technical_actor = reg(TechnicalIndicatorsActor(registry=registry))
+    technical_actor = reg(_make_technical_actor(registry, engine=shared_engine))
     # Pre-build bar_type_map without calling on_start() (no msgbus available here)
     from backend_nautilus.indicators.technical.technical_actor import _TF_TO_BAR_SPEC
     for tf_key, (step, agg) in _TF_TO_BAR_SPEC.items():
@@ -1801,11 +1850,15 @@ def build_raw_actors_and_strategy(
         missing = [name for name in plan.actors if requirements.get(name, {"external"}) - satisfied]
         if missing:
             raise ValueError("bound L2 actor requires unbound external data: " + ", ".join(missing))
+        from backend_nautilus.backtest.actor_planner import native_engine_selection
+        shared_engine = None
+        if native_engine_selection():
+            from backend_nautilus.indicators.native_engine_actor import load_native, NATIVE_ENGINE_SHA256
+            shared_engine = load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         def make_ohlcv():
-            return _make_ohlcv_actor(registry)
+            return _make_ohlcv_actor(registry, engine=shared_engine)
         def make_technical():
-            from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
-            return TechnicalIndicatorsActor(registry=registry)
+            return _make_technical_actor(registry, engine=shared_engine)
         factories = {"OHLCVActor": make_ohlcv, "TechnicalIndicatorsActor": make_technical}
         return [factories[name]() for name in plan.actors], BoundL2Composition(
             validated_l2, validated_l2.loaded_strategy, plan, _BOUND_L2_COMPOSITION_PROVENANCE,
@@ -1907,7 +1960,7 @@ def build_raw_actors_and_strategy(
         ("NetPositionsActor", _make_net_positions_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
         ("CVDActor", _make_cvd_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
         ("DeltaActor", _make_delta_actor(registry, data_dir, None if live_mode else replay_start_ms, engine=shared_engine)),
-        ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
+        ("ChangepointActor", _make_changepoint_actor(registry, data_dir, engine=shared_engine)),
         ("FlowEmaActor", _make_flow_ema_actor(registry, data_dir, instrument_id, engine=shared_engine)),
         ("AggressiveOrderTrackerActor", aggressive_actor),
         ("AbsorptionActor", _make_absorption_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
@@ -1920,9 +1973,9 @@ def build_raw_actors_and_strategy(
         ("TradeVelocityActor", _make_velocity_actor(registry, data_dir, engine=shared_engine)),
         ("LevelRejectionActor", _make_level_rejection_actor(registry, data_dir, engine=shared_engine)),
         ("FlowConfluenceActor", _make_flow_confluence_actor(registry, data_dir, engine=shared_engine)),
-        ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
-        ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry)),
+        ("OISignalsActor", _make_oi_signals_actor(registry, data_dir, engine=shared_engine)),
+        ("LiquidationActor", _make_liquidation_actor(registry, data_dir, replay_start_ms, engine=shared_engine)),
+        ("TechnicalIndicatorsActor", _make_technical_actor(registry, engine=shared_engine)),
     ]
 
     # H2 guard: catch drift between this factory list, _RAW_ACTOR_FACTORY_NAMES,

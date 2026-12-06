@@ -45,10 +45,38 @@ def project_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
+def _copy_native_engine_inputs_to(dest_root: Path, real_root: Path) -> None:
+    """Mirror the exact native source inputs consumed by source_sha256."""
+    relative = Path("backend_nautilus/native/engine")
+    source = real_root / relative
+    destination = dest_root / relative
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copy2(source / name, destination / name)
+    shutil.copytree(source / "src", destination / "src")
+
+    # The ON identity also hashes the host, loaders and pinned native artifact;
+    # OFF must not require an installed native artifact.
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if not native_engine_selection():
+        return
+    from backend_nautilus.indicators.native_engine_actor import NATIVE_ENGINE_SHA256
+    for relative_path in (
+        "backend_nautilus/indicators/native_engine_actor.py",
+        "backend_nautilus/native/engine_native.py",
+        "backend_nautilus/native/footprint_native.py",
+        f"backend_nautilus/native/artifacts/{NATIVE_ENGINE_SHA256[:16]}/rtb_indicator_engine.pyd",
+    ):
+        dst = dest_root / relative_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_root / relative_path, dst)
+
+
 def _copy_hashed_inputs_to(dest_root: Path, real_root: Path) -> None:
     """Mirror every ``_HASHED_INDICATOR_DIRS`` subdir + ``_HASHED_SPECIFIC_FILES``
     entry from *real_root* into *dest_root*, preserving the
     ``backend_nautilus/...`` relative layout."""
+    _copy_native_engine_inputs_to(dest_root, real_root)
     for subdir in _HASHED_INDICATOR_DIRS:
         src_dir = real_root / "backend_nautilus" / "indicators" / subdir
         if not src_dir.exists():

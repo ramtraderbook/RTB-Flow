@@ -34,8 +34,12 @@ impl Default for GeneralAccumulators {
 impl GeneralAccumulators {
     // The Python actor increments each timeframe on every trade, independently
     // of timestamp, price, quantity and aggressor, without publishing writes.
-    pub(crate) fn on_trade(&mut self) {
+    pub(crate) fn on_trade(&mut self) -> PyResult<()> {
+        if self.state.6.iter().any(|&count| count >= (1_u64 << 53)) {
+            return Err(PyValueError::new_err("general_accumulators count exceeds float precision"));
+        }
         for count in &mut self.state.6 { *count += 1; }
+        Ok(())
     }
     // A u64 counter cannot overflow with any practically attainable tick stream.
     // Volume computation must complete before consuming the trade count: it can fail.
@@ -141,6 +145,9 @@ impl GeneralAccumulators {
     pub(crate) fn restore(&mut self, state: GeneralState) -> PyResult<()> {
         let limits = [912, 1488, 408, 228, 138];
         if state.0.len() != 5 || state.1.len() != 5 || state.2.len() != 5 || state.3.len() != 5 || state.4.len() != 5 || state.5.len() != 5 || state.6.len() != 5 || state.7.len() != 5 || state.0.iter().zip(limits).any(|(v, n)| v.len() > n) || state.3.iter().zip(limits).any(|(v, n)| v.len() > n) || state.7.iter().zip(limits).any(|(v, n)| v.len() > n) { return Err(PyValueError::new_err("invalid general_accumulators state")); }
+        if state.3.iter().flatten().chain(state.4.iter()).chain(state.6.iter()).any(|&count| count > (1_u64 << 53)) {
+            return Err(PyValueError::new_err("general_accumulators count exceeds float precision"));
+        }
         self.state = state;
         Ok(())
     }

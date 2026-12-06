@@ -24,22 +24,20 @@ fn entry<'py>(py: Python<'py>, v: &Naked) -> PyResult<Bound<'py, PyDict>> {
 }
 fn age_days(py: Python<'_>, ms: i64, date: &str, nearest: bool) -> PyResult<i64> {
     if ms <= 0 {
-        let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
         let message = if nearest {
             "VolumeProfileCalculator.get_nearest() requiere now_ts_s (sim-time) > 0. El Actor siempre lo inyecta desde current_ts_ms/1000 — recibir None/0 indica un wiring bug."
         } else {
             "VolumeProfileCalculator._calc_age_days() requiere _current_ts_ms > 0 (sim-time del último trade procesado). El Actor siempre lo inyecta vía update_trade() antes de llamar este método — recibir <=0 indica un wiring bug."
         };
-        return Err(PyErr::from_value(error.call1((message,))?));
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(message));
     }
     let calculate = || -> PyResult<i64> {
         let datetime = py.import("datetime")?;
         let dt = datetime.getattr("datetime")?;
-        let formed = if nearest {
-            dt.call_method1("fromisoformat", (date.replace('Z', "+00:00"),))?
-        } else {
-            py.import("backend_nautilus.indicators.general.volume_profile")?.getattr("_parse_date_formed")?.call1((date,))?
-        };
+        // _parse_date_formed is exactly datetime.fromisoformat on this
+        // normalized builtin string. Call the C implementation directly so
+        // no Python bytecode runs while the engine is borrowed.
+        let formed = dt.call_method1("fromisoformat", (date.replace('Z', "+00:00"),))?;
         let now = dt.call_method1("fromtimestamp", (ms as f64 / 1000.0, datetime.getattr("timezone")?.getattr("utc")?))?;
         now.call_method1("__sub__", (formed,))?.getattr("days")?.extract()
     };
@@ -65,26 +63,13 @@ fn compute<'py>(py: Python<'py>, profile: &[Level], include_profile: bool) -> Py
     if include_profile { let rows=PyList::empty(py); for v in sorted { let row=PyDict::new(py); row.set_item("price",v.0)?; row.set_item("volume",round(py,v.1,4)?)?; row.set_item("buy_vol",round(py,v.2,4)?)?; row.set_item("sell_vol",round(py,v.3,4)?)?; rows.append(row)?; } out.set_item("profile",rows)?; } Ok(Some(out))
 }
 impl VolumeProfile {
-    pub fn seed_trade_state(&mut self, calcs: &Bound<'_, PyDict>, starts: &Bound<'_, PyDict>, naked: &Bound<'_, PyDict>) -> PyResult<()> {
-        for (i, tf) in ["4h", "1D", "1W"].iter().enumerate() {
-            let calc=calcs.get_item(*tf)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(*tf))?;
-            let profile=calc.getattr("_profile")?.cast_into::<PyDict>()?;
-            let mut rows=Vec::new();
-            for (p, data) in profile.iter() {
-                let data=data.cast::<PyDict>()?;
-                let get=|key| -> PyResult<f64> { data.get_item(key)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(key))?.extract() };
-                rows.push((p.extract()?,get("vol")?,get("buy")?,get("sell")?));
-            }
-            self.profiles[i]=rows;
-            self.starts[i]=starts.get_item(*tf)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(*tf))?.extract()?;
+    pub fn seed_trade_state(&mut self, profiles: Vec<Vec<Level>>, starts: Vec<i64>, naked: Vec<Vec<Naked>>) -> PyResult<()> {
+        if profiles.len() != 3 || starts.len() != 3 || naked.len() != 4 {
+            return Err(pyo3::exceptions::PyValueError::new_err("invalid volume profile seed"));
         }
-        for (i, name) in ["4h", "daily", "weekly", "monthly"].iter().enumerate() {
-            let entries=naked.get_item(*name)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(*name))?;
-            let mut rows=Vec::new(); for item in entries.try_iter()? { let item=item?; let d=item.cast::<PyDict>()?;
-                let get=|key| d.get_item(key)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(key));
-                rows.push((get("price")?.extract()?,get("timeframe")?.extract()?,get("date_formed")?.extract()?,get("volume")?.extract()?));
-            } self.naked[i]=rows;
-        }
+        self.profiles = profiles.try_into().unwrap();
+        self.starts = starts.try_into().unwrap();
+        self.naked = naked.try_into().unwrap();
         Ok(())
     }
     pub fn seed_klines(&mut self, hourly: &Bound<'_, PyList>, daily: &Bound<'_, PyList>) -> PyResult<()> {

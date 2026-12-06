@@ -203,8 +203,7 @@ impl VwapMultiperiod {
         let ms = (ts_ns.div_euclid(1_000_000) as i64);
         self.current_price = price;
         let now_s = if ms != 0 { ms as f64 / 1000.0 } else if self.last_ts_s > 0.0 { self.last_ts_s } else {
-            let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
-            return Err(PyErr::from_value(error.call1(("MultiPeriodVWAPCalculator.update_with_trade() requiere trade_timestamp_ms (sim-time) o un _last_ts_s previo. El Actor siempre lo inyecta — recibir 0/None en el primer trade indica un wiring bug, no una condición de runtime válida.",))?));
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("MultiPeriodVWAPCalculator.update_with_trade() requiere trade_timestamp_ms (sim-time) o un _last_ts_s previo. El Actor siempre lo inyecta — recibir 0/None en el primer trade indica un wiring bug, no una condición de runtime válida."));
         };
         self.last_ts_s = now_s;
         let effective_ms = (now_s * 1000.0) as i64;

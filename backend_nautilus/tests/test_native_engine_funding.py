@@ -71,6 +71,21 @@ def events(count=50):
             for i in range(count)]
 
 
+def test_cached_history_mutation_republished_and_checkpointed():
+    actor, registry, engine = pair()
+    seed(actor, registry, engine, events(1))
+    python_history = registry.get('funding_history')
+    native_history = engine.funding_state()['funding_history']
+    python_history[0]['rate'] = 33.0
+    native_history[0]['rate'] = 33.0
+    trade(actor, registry, engine, START + 500)
+    assert engine.funding_state()['funding_history'] is native_history
+    engine = pickle.loads(pickle.dumps(engine))
+    assert engine.funding_state()['funding_history'][0]['rate'] == 33.0
+    seed(actor, registry, engine, events(2))
+    assert engine.funding_state()['funding_history'][0]['rate'] != 33.0
+
+
 def test_absent_data_and_empty_seed():
     actor, registry, engine = pair()
     seed(actor, registry, engine, [])
@@ -274,3 +289,44 @@ def test_host_full_start_seed_checkpoint_resume(monkeypatch, tmp_path):
     resumed.on_trade_tick(tick(START + 3_600_500, 100))
     assert_writes_equal(resumed_registry.events, left.events)
     assert published == []
+
+
+@pytest.mark.parametrize('bad', [b'not a pickle', pickle.dumps([1, 2, 3]),
+                                 pickle.dumps({'funding_rate_current': 'bogus'})])
+def test_restore_rejects_invalid_funding_schema_atomically(bad):
+    engine = IndicatorEngine()
+    engine.funding_seed(events(1))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    funding = list(slots[22])
+    funding[7] = bad
+    slots[22] = tuple(funding)
+    with pytest.raises(ValueError, match='^invalid funding state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
+def test_restore_rejects_invalid_funding_next_time_atomically():
+    engine = IndicatorEngine()
+    engine.funding_seed(events(1))
+    before = engine.__getstate__()
+    slots = list(pickle.loads(before))
+    funding = list(slots[22])
+    funding[3] = 'not-an-int'
+    slots[22] = tuple(funding)
+    with pytest.raises(ValueError, match='^invalid funding state$'):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.__getstate__() == before
+
+
+def test_restore_rejects_malformed_cached_result_atomically():
+    engine = IndicatorEngine()
+    engine.funding_seed(events(1))
+    before = engine.funding_state()
+    slots = list(pickle.loads(engine.__getstate__()))
+    funding = list(slots[22])
+    funding[7] = b""
+    slots[22] = tuple(funding)
+    with pytest.raises(ValueError, match="invalid funding state"):
+        engine.__setstate__(pickle.dumps(tuple(slots)))
+    assert engine.funding_state() == before

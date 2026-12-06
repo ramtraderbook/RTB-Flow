@@ -22,6 +22,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.engine_runner import (
+    _canonical_actor_name,
     build_registry_and_actors,
     build_strategy,
     run_replay_loop,
@@ -175,8 +176,8 @@ def _run_for_plan(
         verbose=False,
     )
     if actor_names is not None:
-        actors_with_bar = [a for a in actors_with_bar if a.__class__.__name__ in actor_names]
-        actors_tick = [a for a in actors_tick if a.__class__.__name__ in actor_names]
+        actors_with_bar = [a for a in actors_with_bar if _canonical_actor_name(a) in actor_names]
+        actors_tick = [a for a in actors_tick if _canonical_actor_name(a) in actor_names]
 
     config = BacktestConfig(
         strategy_file=str(STRATEGIES_DIR),
@@ -416,14 +417,38 @@ def test_volume_profile_actor_publish_interval_is_canonical():
     vps = [
         a
         for a in (actors_with_bar + actors_tick)
-        if a.__class__.__name__ == "VolumeProfileActor"
+        if _canonical_actor_name(a) == "VolumeProfileActor"
     ]
     assert vps, "VolumeProfileActor must be present in the canonical actor set"
-    interval = getattr(vps[0], "_publish_interval_ms", None)
-    assert interval == 250, (
-        f"VolumeProfileActor publish interval drifted from canonical 250ms: {interval} "
-        f"(root cause of the prior experimental minimal-plan divergence)"
-    )
+    vp = vps[0]
+    if getattr(vp, "_native_slot", None) == "volume_profile":
+        from types import SimpleNamespace
+        from nautilus_trader.model.enums import AggressorSide
+
+        class Recorder:
+            def __init__(self):
+                self.writes = []
+
+            def set(self, key, value):
+                self.writes.append((key, value))
+
+        recorder = Recorder()
+        vp._registry = recorder
+        counts = []
+        for offset in (0, 249, 250):
+            recorder.writes.clear()
+            vp.on_trade_tick(SimpleNamespace(
+                ts_event=(REPLAY_START_MS + offset) * 1_000_000,
+                price=100_000.0, size=1.0, aggressor_side=AggressorSide.BUYER,
+            ))
+            counts.append(len(recorder.writes))
+        assert counts[0] > 0 and counts[1] == 0 and counts[2] > 0
+    else:
+        interval = getattr(vp, "_publish_interval_ms", None)
+        assert interval == 250, (
+            f"VolumeProfileActor publish interval drifted from canonical 250ms: {interval} "
+            f"(root cause of the prior experimental minimal-plan divergence)"
+        )
 
 
 # ── Comparator self-tests (fast, no replay) — prove the gate actually gates ────

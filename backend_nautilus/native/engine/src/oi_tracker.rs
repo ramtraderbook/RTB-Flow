@@ -88,8 +88,8 @@ fn extrema(values: &[f64], fallback: f64) -> (f64, f64) {
 
 // short history (OI, timestamp, optional price), long history, weekly OI,
 // price history, sampling timestamps, current price, period and actor flags.
-pub(crate) type OiState = (Vec<(f64, f64, Option<f64>)>, Vec<(f64, f64)>, Vec<f64>, Vec<(f64, f64)>, f64, f64, f64, u64, bool, bool);
-#[derive(Default)]
+pub(crate) type OiState = (Vec<(f64, f64, Option<f64>)>, Vec<(f64, f64)>, Vec<f64>, Vec<(f64, f64)>, f64, f64, f64, i128, bool, bool);
+#[derive(Clone, Default)]
 pub(crate) struct OiTracker { state: OiState }
 impl OiTracker {
     pub(crate) fn seed(&mut self, date_from_ms: u64, lookup: std::collections::HashMap<u64, f64>) -> PyResult<()> {
@@ -116,23 +116,43 @@ impl OiTracker {
         Ok(())
     }
     pub(crate) fn on_trade(&mut self, py: Python<'_>, ts: u64, price: f64, oi: Option<f64>) -> PyResult<Writes> {
+        if !self.begin_trade(ts, price) { return Ok(Vec::new()); }
+        self.finish_trade(py, ts, oi)
+    }
+    pub(crate) fn begin_trade(&mut self, ts: u64, price: f64) -> bool {
         self.state.6 = price;
-        let period = ts / 300_000 * 300_000;
-        if period <= self.state.7 { return Ok(Vec::new()); }
+        let period = (ts / 300_000 * 300_000) as i128;
+        if period <= self.state.7 { return false; }
         self.state.7 = period;
+        true
+    }
+    pub(crate) fn finish_trade(&mut self, py: Python<'_>, ts: u64, oi: Option<f64>) -> PyResult<Writes> {
         match oi {
             None => { self.state.9 = true; Ok(Vec::new()) }
             Some(oi) => { self.state.9 = false; self.sample(oi, ts as f64)?; self.compute_indicators(py, oi, ts as f64) }
         }
     }
-    pub(crate) fn inject_live(&mut self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
-        let period = (ts as u64) / 300_000 * 300_000;
-        if period <= self.state.7 { return Ok(Vec::new()); }
+    pub(crate) fn claim_live(&mut self, period: i128) -> bool {
+        if period <= self.state.7 { return false; }
         self.state.7 = period;
-        self.sample(oi, ts)?;
-        self.compute_indicators(py, oi, ts)
+        true
     }
-    fn sample(&mut self, oi: f64, t: f64) -> PyResult<()> {
+    pub(crate) fn push_short(&mut self, oi: f64, ts: f64) {
+        let price = self.state.6;
+        self.state.0.push((oi, ts, if price > 0.0 { Some(price) } else { None }));
+        if self.state.0.len() > 60 { self.state.0.remove(0); }
+    }
+    pub(crate) fn push_price(&mut self, ts: f64) {
+        self.state.3.push((self.state.6, ts));
+        if self.state.3.len() > 60 { self.state.3.remove(0); }
+    }
+    pub(crate) fn push_long(&mut self, oi: f64, ts: f64) {
+        self.state.1.push((oi, ts));
+        if self.state.1.len() > 48 { self.state.1.remove(0); }
+    }
+    pub(crate) fn set_long_ts(&mut self, ts: f64) { self.state.4 = ts; }
+    pub(crate) fn push_week(&mut self, oi: f64, ts: f64) { self.feed_history_week(oi, ts); }
+    pub(crate) fn sample(&mut self, oi: f64, t: f64) -> PyResult<()> {
         let price = self.state.6;
         self.state.0.push((crate::pynum::py_round(oi, 4)?, t, if price > 0.0 { Some(price) } else { None }));
         if self.state.0.len() > 60 { self.state.0.remove(0); }
@@ -153,7 +173,7 @@ impl OiTracker {
             self.state.5 = ts;
         }
     }
-    fn compute_indicators(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
+    pub(crate) fn compute_indicators(&self, py: Python<'_>, oi: f64, ts: f64) -> PyResult<Writes> {
         let short: Vec<(f64, f64)> = self.state.0.iter().map(|x| (x.0, x.1)).collect();
         let long = &self.state.1;
         let t1 = trend(&window(&short, ts - 3_600_000.0, ts))?;
@@ -190,6 +210,7 @@ impl OiTracker {
         d.set_item("oi_flush", calc_flush(py, &self.state.0, self.state.6, oi, ts)?)?;
         d.iter().map(|(k, v)| Ok((k.extract::<String>()?, v.unbind()))).collect()
     }
+    pub(crate) fn period_warning(&self) -> (i128, bool) { (self.state.7, self.state.9) }
     pub(crate) fn state(&self) -> OiState { self.state.clone() }
     pub(crate) fn restore(&mut self, state: OiState) -> PyResult<()> {
         if state.0.len() > 60 || state.1.len() > 48 || state.2.len() > 336 || state.3.len() > 60 {
