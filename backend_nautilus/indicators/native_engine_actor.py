@@ -1,4 +1,8 @@
 """OHLCV actor backed by the pinned native indicator engine."""
+from dataclasses import replace
+from datetime import datetime, timezone
+from typing import Iterable, Sequence
+
 from nautilus_trader.model.data import DataType
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import ComponentId
@@ -21,16 +25,61 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
 )
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
+from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
+from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, TIMEFRAMES as CVD_TIMEFRAMES
+from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor, DeltaSnapshot
+from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor, ImbalanceSnapshot, _ALL_TFS, _bar_type_to_tf as _imbalance_tf
+from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
+from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
+from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
+from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "fcde75bc95c49dbeebef4aa7b5c68b1f8bf672ce31be487c3977d673bc50c956"
+NATIVE_ENGINE_SHA256 = "41f4caca67fef9171b7f2dd0e4cf3df51860a5447c4163db4b1a690a4e86a6aa"
+
+
+def _check_pre_epoch_bar(bar, tf):
+    start = bar.ts_event // 1_000_000 - CVD_TIMEFRAMES[tf] * 1000
+    if start < 0:
+        datetime.fromtimestamp(start / 1000, tz=timezone.utc)
+
+
+def _calendar_day_ms(ts_ns):
+    """Use the reference actors' float-second datetime rounding for UTC dates."""
+    date = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).date()
+    return (date.toordinal() - datetime(1970, 1, 1).date().toordinal()) * 86_400_000
+
+
+class _NativeImbalanceCalculatorView:
+    """Calculator interface over the host's shared native imbalance state."""
+
+    def __init__(self, host):
+        self._host = host
+
+    def get_all_indicators(self, timeframe):
+        return self._host._engine.imbalance_state()[timeframe]
+
+    def add_trade(self, trade):
+        self._host._engine.imbalance_on_trade(
+            -1000, trade["price"], trade["quantity"], trade["is_buyer_maker"]
+        )
+
+    def close_period(self, timeframe):
+        if timeframe not in IMBALANCE_TIMEFRAMES:
+            raise KeyError(timeframe)
+        self._host._engine.imbalance_on_bar(timeframe, 0, 0)
+        indicators = self.get_all_indicators(timeframe)
+        fields = ("buy_zones", "sell_zones", "buy_count", "sell_count",
+                  "stacked_buy", "stacked_sell", "stacked_buy_count", "stacked_sell_count",
+                  "stacked_buy_zone", "stacked_sell_zone", "dominant", "diagonal_buy", "diagonal_sell")
+        return {field: indicators[f"imbalance_{field}_{timeframe}"] for field in fields}
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
-    def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor"}
+    def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -39,6 +88,10 @@ class NativeEngineActor(OHLCVActor):
         self._engine = engine if engine is not None else load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         self._keys = self._engine.key_table()
         self._replay_start_ms = replay_start_ms
+        if slot == "imbalance":
+            self._imbalance_warmup_result = None
+            if imbalance_warmup_trades is not None:
+                self.seed_from_aggtrades(imbalance_warmup_trades, replay_start_ms=replay_start_ms)
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
         self._vp_bars_1h = None
@@ -50,8 +103,37 @@ class NativeEngineActor(OHLCVActor):
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
             self._warned_missing_oi = False
 
+    def seed_from_aggtrades(
+        self, trades: Iterable[dict], *, replay_start_ms: int,
+        timeframes: Sequence[str] = _ALL_TFS,
+    ) -> ImbalanceWarmupResult:
+        """Reseed the native calculator and return the reference warmup result."""
+        rows = list(trades)
+        result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
+        self._engine.imbalance_seed(rows, replay_start_ms, list(timeframes))
+        result = replace(result, calculator=_NativeImbalanceCalculatorView(self))
+        self._imbalance_warmup_result = result
+        return result
+
     def on_start(self):
-        if self._native_slot == "sweep":
+        if self._native_slot == "velocity":
+            TradeVelocityActor.on_start(self)
+        elif self._native_slot == "extras":
+            # The Python actor starts unseeded and does not reset on resume.
+            AggTradeOrderFlowExtrasActor.on_start(self)
+        elif self._native_slot == "imbalance":
+            ImbalanceActor.on_start(self)
+        elif self._native_slot == "delta":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._schedule_daily_reset()
+            self._seed_all(self._replay_start_ms)
+        elif self._native_slot == "cvd":
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._schedule_resets()
+            self._seed_all_from_parquet(self._replay_start_ms)
+        elif self._native_slot == "sweep":
             self._engine.sweep_seed(self._replay_start_ms)
             SweepActor.on_start(self)
         elif self._native_slot == "footprint":
@@ -72,6 +154,64 @@ class NativeEngineActor(OHLCVActor):
             AggressiveOrderTrackerActor.on_start(self)
         else:
             super().on_start()
+
+    _schedule_daily_reset = DeltaActor._schedule_daily_reset
+    _schedule_delta_alert = DeltaActor._schedule_delta_alert
+
+    def _on_daily_reset(self, event):
+        self._engine.delta_reset_timer(_calendar_day_ms(event.ts_event) * 1_000_000)
+        self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
+
+    def _seed_all(self, replay_start_ms=None):
+        if self._native_slot != "delta":
+            return super()._seed_all()
+        reference = DeltaActor(self._registry, data_dir=self._data_dir,
+                               strict_warmup=self._strict_warmup, replay_start_ms=replay_start_ms)
+        original = reference._delta_calc.seed_from_klines
+        def seed(tf, klines):
+            original(tf, klines)
+            self._engine.delta_seed(tf, klines)
+        reference._delta_calc.seed_from_klines = seed
+        now = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+        reference._seed_all(now)
+        self._is_warmed_up.update(reference._is_warmed_up)
+
+    _schedule_resets = CVDActor._schedule_resets
+    _schedule_next_daily_alert = CVDActor._schedule_next_daily_alert
+    _schedule_next_weekly_alert = CVDActor._schedule_next_weekly_alert
+    _schedule_next_quarterly_alert = CVDActor._schedule_next_quarterly_alert
+
+    def _on_daily_reset_timer(self, event):
+        self._engine.cvd_reset_timer("daily", _calendar_day_ms(event.ts_event) * 1_000_000)
+        self._schedule_next_daily_alert(event.ts_event + 86_400 * 1_000_000_000)
+
+    def _on_weekly_reset_timer(self, event):
+        self._engine.cvd_reset_timer("weekly", _calendar_day_ms(event.ts_event) * 1_000_000)
+        self._schedule_next_weekly_alert(event.ts_event + 7 * 86_400 * 1_000_000_000)
+
+    def _on_quarterly_reset_timer(self, event):
+        self._engine.cvd_reset_timer("quarterly", _calendar_day_ms(event.ts_event) * 1_000_000)
+        self._schedule_next_quarterly_alert(_next_utc_quarter_start_ns(event.ts_event + 1_000_000_000))
+
+    def _seed_all_from_parquet(self, replay_start_ms=None):
+        reference = CVDActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+        original = reference._cvd_calc.seed_from_klines
+        def seed(tf, klines):
+            original(tf, klines)
+            converted = []
+            for kline in klines:
+                row = dict(kline)
+                for key in ("volume", "taker_buy_base_vol", "timestamp", "close"):
+                    try:
+                        row[key] = float(row.get(key, 0.0))
+                    except (TypeError, ValueError):
+                        pass  # The native seed skips this field at the same stage.
+                converted.append(row)
+            self._engine.cvd_seed(tf, converted)
+        reference._cvd_calc.seed_from_klines = seed
+        now = replay_start_ms if replay_start_ms is not None else self.clock.timestamp_ms()
+        reference._seed_all_from_parquet(now)
+        self._is_warmed_up.update(reference._is_warmed_up)
 
     def _seed_footprint(self):
         if self._replay_start_ms <= 0:
@@ -124,7 +264,43 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = True
         return value
 
+    def _apply_extras(self, writes):
+        for key, value in writes:
+            if key == "__data__":
+                snapshot = AggTradeOrderFlowExtrasSnapshot(**value)
+                self.publish_data(DataType(AggTradeOrderFlowExtrasSnapshot, metadata={"source": value["source"]}), snapshot)
+            else:
+                self._registry.set(key, value)
+
     def on_trade_tick(self, tick):
+        if self._native_slot == "velocity":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.velocity_on_trade(tick.ts_event):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "extras":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            self._apply_extras(self._engine.extras_on_trade(tick.ts_event, tick.ts_init, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
+            return
+        if self._native_slot == "imbalance":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.imbalance_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "delta":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.delta_on_trade(_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "cvd":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            self._engine.cvd_on_trade(_calendar_day_ms(tick.ts_event), float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            return
         if self._native_slot == "sweep":
             for key, value in self._engine.sweep_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
@@ -169,6 +345,57 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "velocity":
+            return
+        if self._native_slot == "extras":
+            tf = _extras_tf(bar.bar_type)
+            if tf is not None:
+                self._apply_extras(self._engine.extras_on_bar(tf, bar.ts_event, bar.ts_init))
+            return
+        if self._native_slot == "imbalance":
+            tf = _imbalance_tf(bar.bar_type)
+            if tf is None:
+                return
+            for key, value in self._engine.imbalance_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = ImbalanceSnapshot(**value)
+                    self.publish_data(DataType(ImbalanceSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
+            return
+        if self._native_slot == "delta":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            _check_pre_epoch_bar(bar, tf)
+            for key, value in self._engine.delta_on_bar(tf, bar.ts_event, bar.ts_init):
+                if key == "__data__":
+                    snapshot = DeltaSnapshot(**value)
+                    self.publish_data(DataType(DeltaSnapshot, metadata={"tf": tf}), snapshot)
+                else:
+                    self._registry.set(key, value)
+            return
+        if self._native_slot == "cvd":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            _check_pre_epoch_bar(bar, tf)
+            writes = self._engine.cvd_on_bar(tf, bar.ts_event, bar.ts_init)
+            snapshot = CVDSnapshot(**writes[-1][1])
+            self._registry.set_snapshot(tf, snapshot)
+            def direction(value):
+                if value == "BULLISH":
+                    return "BULLISH"
+                if value == "BEARISH":
+                    return "BEARISH"
+                return None
+            regular = [direction(self._registry.get(f"cvd_divergence_{t}")) for t in CONFLUENCE_TFS]
+            hidden = [direction(self._registry.get(f"cvd_divergence_hidden_{t}")) for t in CONFLUENCE_TFS]
+            bullish, bearish = self._engine.cvd_confluence(regular, hidden)
+            self._registry.set("cvd_divergence_bullish_confluence", bullish)
+            self._registry.set("cvd_divergence_bearish_confluence", bearish)
+            self.publish_data(DataType(CVDSnapshot, metadata={"tf": tf}), snapshot)
+            return
         if self._native_slot == "sweep":
             tf = _sweep_tf(bar.bar_type)
             if tf is None:
