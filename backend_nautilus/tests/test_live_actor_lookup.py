@@ -74,6 +74,48 @@ def test_finds_layering_and_absent():
     assert find_actor([], "oi_tracker") is None
 
 
+def test_all_canonical_slots_resolve_in_python_and_native_assembly(monkeypatch, tmp_path):
+    import socket
+    from nautilus_trader.model.identifiers import InstrumentId
+    from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.engine_runner import _canonical_actor_name
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    import scripts.run_live_nautilus as live
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("offline assembly attempted network or dotenv access")
+
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(live, "_load_dotenv", forbidden)
+    strategies = tmp_path / "strategies"
+    strategies.mkdir()
+    config = BacktestConfig(strategy_file="", data_dir=str(tmp_path),
+                            output_dir=str(tmp_path), imbalance_warmup_enabled=False)
+
+    def assemble():
+        return live._build_actors_and_strategy(
+            registry=RegistryAdapter(), data_dir=tmp_path,
+            instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+            now_ms=1785542400000, strategies_dir=str(strategies), sim_config=config)[0]
+
+    monkeypatch.delenv("RTB_NATIVE_ENGINE", raising=False)
+    python_actors = assemble()
+    monkeypatch.setenv("RTB_NATIVE_ENGINE", ",".join(sorted(SUPPORTED_NATIVE_SLOTS)))
+    native_actors = assemble()
+    assert len(python_actors) == len(native_actors) == len(SUPPORTED_NATIVE_SLOTS) == 27
+    assert {actor._native_slot for actor in native_actors} == SUPPORTED_NATIVE_SLOTS
+    mismatches = []
+    for python_actor, native_actor in zip(python_actors, native_actors):
+        slot = native_actor._native_slot
+        if (find_actor(python_actors, slot) is not python_actor
+                or find_actor(native_actors, slot) is not native_actor
+                or _canonical_actor_name(python_actor) != _canonical_actor_name(native_actor)):
+            mismatches.append(slot)
+    assert mismatches == []
+
+
 def _launcher_expression(name):
     launcher = Path(__file__).resolve().parents[2] / "scripts/run_live_nautilus.py"
     tree = ast.parse(launcher.read_text(encoding="utf-8"))

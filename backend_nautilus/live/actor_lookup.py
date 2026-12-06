@@ -15,6 +15,7 @@ from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMulti
 from backend_nautilus.indicators.orderflow.absorption_actor import AbsorptionActor
 from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
+from backend_nautilus.indicators.orderflow.changepoint_actor import ChangepointActor
 from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor
 from backend_nautilus.indicators.orderflow.delta_actor import DeltaActor
 from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
@@ -22,9 +23,12 @@ from backend_nautilus.indicators.orderflow.flow_ema_actor import FlowEmaActor
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
 from backend_nautilus.indicators.orderflow.imbalance_actor import ImbalanceActor
 from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor
+from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
 from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
+from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
 
 _PYTHON_ACTORS = {
     "layering": LayeringActor,
@@ -41,6 +45,7 @@ _PYTHON_ACTORS = {
     "absorption": AbsorptionActor,
     "aggressive": AggressiveOrderTrackerActor,
     "extras": AggTradeOrderFlowExtrasActor,
+    "changepoint": ChangepointActor,
     "cvd": CVDActor,
     "delta": DeltaActor,
     "flow_confluence": FlowConfluenceActor,
@@ -48,9 +53,12 @@ _PYTHON_ACTORS = {
     "footprint": FootprintActor,
     "imbalance": ImbalanceActor,
     "level_rejection": LevelRejectionActor,
+    "liquidation": LiquidationActor,
+    "oi_signals": OISignalsActor,
     "sweep": SweepActor,
     "velocity": TradeVelocityActor,
     "trapped": TrappedActor,
+    "technical": TechnicalIndicatorsActor,
 }
 
 
