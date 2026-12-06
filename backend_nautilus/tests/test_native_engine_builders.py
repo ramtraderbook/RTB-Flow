@@ -209,10 +209,11 @@ def _representative_selections():
         'AggressiveOrderTrackerActor': 'aggressive', 'VwapMultiperiodActor': 'vwap_multiperiod',
         'VolumeProfileActor': 'volume_profile', 'BarStatsActor': 'bar_stats', 'GeneralAccumulatorsActor': 'general_accumulators', 'OITrackerActor': 'oi_tracker',
         'FootprintActor': 'footprint', 'SweepActor': 'sweep', 'CVDActor': 'cvd',
-        'DeltaActor': 'delta', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
+        'DeltaActor': 'delta', 'OISignalsActor': 'oi_signals', 'ChangepointActor': 'changepoint', 'FlowEmaActor': 'flow_ema', 'ImbalanceActor': 'imbalance', 'AbsorptionActor': 'absorption',
         'AggTradeOrderFlowExtrasActor': 'extras', 'TradeVelocityActor': 'velocity',
         'LevelRejectionActor': 'level_rejection', 'TrappedActor': 'trapped',
-        'FlowConfluenceActor': 'flow_confluence',
+        'FlowConfluenceActor': 'flow_confluence', 'LiquidationActor': 'liquidation',
+        'TechnicalIndicatorsActor': 'technical',
     }
     ordered = [actor_slots[name] for name in FULL_ACTOR_ORDER if name in actor_slots]
     assert set(ordered) == SUPPORTED_NATIVE_SLOTS
@@ -234,6 +235,7 @@ def test_representative_selections_cover_required_groups():
     groups = {frozenset(s.split(',')) for s in subsets}
     assert all(frozenset([slot]) in groups for slot in ordered)
     assert all(frozenset(pair) in groups for pair in zip(ordered, ordered[1:]))
+    assert frozenset(('delta', 'changepoint')) in groups
     assert frozenset(ordered) in groups
     assert all(frozenset(ordered) - {slot} in groups for slot in ordered)
     assert len(subsets) == len(ordered) * 2 + len(ordered) - 1 + 1 + 64

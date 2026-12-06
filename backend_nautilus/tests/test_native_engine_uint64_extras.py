@@ -173,6 +173,8 @@ SLOTS = {
     "sweep": ("orderflow.sweep_actor", "SweepActor"),
     "cvd": ("orderflow.cvd_actor", "CVDActor"),
     "delta": ("orderflow.delta_actor", "DeltaActor"),
+    "changepoint": ("orderflow.changepoint_actor", "ChangepointActor"),
+    "oi_signals": ("orderflow.oi_signals_actor", "OISignalsActor"),
     "imbalance": ("orderflow.imbalance_actor", "ImbalanceActor"),
     "absorption": ("orderflow.absorption_actor", "AbsorptionActor"),
     "extras": ("orderflow.aggtrade_extras_actor", "AggTradeOrderFlowExtrasActor"),
@@ -186,6 +188,8 @@ SLOTS = {
     "oi_tracker": ("general.oi_tracker_actor", "OITrackerActor"),
     "funding": ("general.funding_actor", "FundingActor"),
     "net_positions": ("general.net_positions_actor", "NetPositionsActor"),
+    "liquidation": ("orderflow.liquidations_actor", "LiquidationActor"),
+    "technical": ("technical.technical_actor", "TechnicalIndicatorsActor"),
 }
 
 
@@ -212,7 +216,7 @@ def test_all_slots_uint64_parity(tmp_path, slot, event, init, kind):
     py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
     if slot == "flow_ema":
         py_actor = cls(py_registry, instrument)
-    elif slot in ("velocity", "flow_confluence"):
+    elif slot in ("velocity", "flow_confluence", "changepoint", "technical"):
         py_actor = cls(py_registry)
     else:
         py_actor = cls(py_registry, data_dir=tmp_path)
@@ -292,7 +296,7 @@ def test_all_slots_uint64_sequence(tmp_path, slot):
     py_registry, native_registry = RegistryAdapter(), RegistryAdapter()
     if slot == "flow_ema":
         py_actor = cls(py_registry, instrument)
-    elif slot in ("velocity", "flow_confluence"):
+    elif slot in ("velocity", "flow_confluence", "changepoint", "technical"):
         py_actor = cls(py_registry)
     else:
         py_actor = cls(py_registry, data_dir=tmp_path)

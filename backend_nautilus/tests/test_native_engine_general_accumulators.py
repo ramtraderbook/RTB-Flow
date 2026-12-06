@@ -87,6 +87,15 @@ def test_trades_and_bars_all_timeframes(monkeypatch, tf):
         close(actor, registry, engine, tf, (START + (i + 1) * TIMEFRAMES[tf] * 1000) * 1_000_000, float(i % 7))
 
 
+def test_p99_rejects_unrepresentable_seed_counts_atomically():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    rows = [{'num_trades': 2**53 + 4}] * 30 + [{'num_trades': 2**53 + 3}]
+    with pytest.raises(ValueError, match='precision'):
+        engine.general_accumulators_seed('1D', [{'volume': 7.0}], rows)
+    assert engine.__getstate__() == before
+
+
 def test_bar_statistics_with_history(monkeypatch):
     actor, registry, engine = pair()
     capture(actor, registry, monkeypatch)

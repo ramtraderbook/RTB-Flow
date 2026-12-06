@@ -198,7 +198,8 @@ def test_bound_composition_builds_compatible_rsi_plan_without_directory(tmp_path
     bundle, authority, _ = _write_producer_bundle(tmp_path, strategy_fixture="l2_aggtrade_rsi_long.yaml")
     context = validate_replay_bundle(bundle, authority, project_id="rtb")
     actors, composition = build_raw_actors_and_strategy(SimpleNamespace(), None, None, 10, None, SimpleNamespace(), validated_l2=context)
-    assert [type(actor).__name__ for actor in actors] == ["OHLCVActor", "TechnicalIndicatorsActor"]
+    from backend_nautilus.backtest.engine_runner import _canonical_actor_name
+    assert [_canonical_actor_name(actor) for actor in actors] == ["OHLCVActor", "TechnicalIndicatorsActor"]
     assert composition.context is context and composition.loaded_strategy is context.loaded_strategy and composition.actor_plan.actors == ["OHLCVActor", "TechnicalIndicatorsActor"]
 
 
@@ -218,7 +219,8 @@ def test_bound_composition_imports_only_selected_actor_modules(tmp_path, monkeyp
         return original_import(name, *args, **kwargs)
     monkeypatch.setattr(builtins, "__import__", guarded_import)
     actors, _ = build_raw_actors_and_strategy(SimpleNamespace(), None, None, 10, None, SimpleNamespace(), validated_l2=context)
-    assert [type(actor).__name__ for actor in actors] == selected
+    from backend_nautilus.backtest.engine_runner import _canonical_actor_name
+    assert [_canonical_actor_name(actor) for actor in actors] == selected
 
 
 @pytest.mark.parametrize("field,value", [("stop_loss_pct", 99), ("take_profit_pct", 98)])

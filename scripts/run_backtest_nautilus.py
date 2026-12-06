@@ -44,11 +44,6 @@ from typing import Any, Optional
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 
-# Nautilus worktree root — only needed so nautilus_trader (installed in .venv-nautilus)
-# is on sys.path. backend_nautilus itself lives in PROJECT_ROOT.
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
-
-
 def _fidelity_summary_path(
     project_root: str, environ: dict[str, str] | None = None
 ) -> str:
@@ -258,13 +253,9 @@ def _validate_slippage_pct(slippage_pct: float) -> None:
             "execution cost is meaningless and would silently INFLATE PnL."
         )
 
-# Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
-# backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
-# '' which resolves to the worktree dir). Insert both explicitly, PROJECT_ROOT first.
-for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
-    if _p in sys.path:
-        sys.path.remove(_p)
-sys.path.insert(0, NAUTILUS_ROOT)
+# Prefer this checkout; third-party packages come from the active interpreter.
+if PROJECT_ROOT in sys.path:
+    sys.path.remove(PROJECT_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
 
 from backend_nautilus.signals.models import MACRO_ENTRY_DECISION_ABSENT, MacroEntryDecision

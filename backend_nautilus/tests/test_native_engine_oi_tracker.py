@@ -184,6 +184,29 @@ def test_checkpoint_roundtrip_and_resume(make_pair, monkeypatch):
         compare_trade(actor, registry, engine, base + i * 300000, 100 + i)
 
 
+def test_oi_live_rejects_integer_bucket_before_mutation(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='oi_tracker')
+    before = host._engine.__getstate__()
+    for ts in (9007199254799999, 9007199254800000):
+        with pytest.raises(TypeError, match='inject_oi_live: oi_value/ts_ms must be float'):
+            host.inject_oi_live(1.0, ts)
+        assert host._engine.__getstate__() == before
+    assert host._registry.events == []
+
+
+def test_oi_period_warning_getter_matches_checkpoint(make_pair, monkeypatch):
+    actor, registry, engine = make_pair()
+    start(actor, engine, monkeypatch)
+    for ts, oi in [(START, None), (START + 300000, 1000.0)]:
+        engine.oi_tracker_on_trade(ts, 100.0, oi)
+        state = engine.oi_tracker_state()
+        assert engine.oi_tracker_period_warning() == (state[7], state[9])
+    restored = pickle.loads(pickle.dumps(engine))
+    state = restored.oi_tracker_state()
+    assert restored.oi_tracker_period_warning() == (state[7], state[9])
+
+
 def test_malformed_checkpoint_by_slot_name():
     engine = IndicatorEngine()
     state = list(pickle.loads(engine.__getstate__()))
@@ -251,6 +274,7 @@ def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
     from pathlib import Path
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
     from backend_nautilus.backtest.actor_planner import SUPPORTED_NATIVE_SLOTS
+    from backend_nautilus.live.actor_lookup import find_actor
     from scripts import run_live_nautilus as live
 
     # Evaluate the actual discovery expression from the launcher, without starting
@@ -268,8 +292,8 @@ def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
                  else OITrackerActor(registry, data_dir=tmp_path))
         others = [NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot=slot)
                   for slot in sorted(SUPPORTED_NATIVE_SLOTS - {'oi_tracker'})]
-        assert eval(discovery, {'actors_all': others}) is None
-        found = eval(discovery, {'actors_all': [*others, actor]})
+        assert eval(discovery, {'actors_all': others, 'find_actor': find_actor}) is None
+        found = eval(discovery, {'actors_all': [*others, actor], 'find_actor': find_actor})
         assert found is actor
         poller = live._OIPollerThread(found)
         monkeypatch.setattr(poller, '_fetch_oi', lambda: (1000.0, float(START)))
@@ -279,6 +303,31 @@ def test_live_poller_discovers_python_and_native_oi_only(monkeypatch, tmp_path):
         assert len(registry.events) == 12
         registries.append(registry.events)
     assert_writes_equal(registries[0], registries[1])
+
+
+def test_host_start_reads_each_lookup_file_once(monkeypatch, tmp_path):
+    import pandas as pd
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    directory = tmp_path / 'btcusdt' / 'oi_history'
+    directory.mkdir(parents=True)
+    base = START // 300000 * 300000
+    for i in range(2):
+        pd.DataFrame({'timestamp': [base - (i + 1) * 1800000],
+                      'sum_open_interest': [1000.0 + i]}).to_parquet(directory / f'{i}.parquet')
+    original = pd.read_parquet
+    reads = []
+    def counted(path, *args, **kwargs):
+        reads.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(pd, 'read_parquet', counted)
+    monkeypatch.setattr(NativeEngineActor, 'subscribe_trade_ticks', lambda *_: None)
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='oi_tracker', replay_start_ms=base)
+    host.on_start()
+    host._seed_from_oi_lookup()
+    assert len(reads) == 2
+    assert len(set(reads)) == 2
+    assert len(host._engine.oi_tracker_state()[1]) == 2
 
 
 def test_host_full_start_and_pre_restore_writes(make_pair, monkeypatch, tmp_path):
@@ -307,4 +356,24 @@ def test_host_full_start_and_pre_restore_writes(make_pair, monkeypatch, tmp_path
     compare = tick(base + 1800000, 111.0)
     actor.on_trade_tick(compare)
     host.on_trade_tick(compare)
+    assert_writes_equal(right.events, left.events)
+
+
+def test_lookup_live_injection_same_period_matches_reference(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    left, right = RecordingRegistry(), RecordingRegistry()
+    actor = OITrackerActor(left, data_dir=tmp_path)
+    host = NativeEngineActor(right, data_dir=tmp_path, slot="oi_tracker")
+    class InjectingLookup:
+        def __init__(self, target):
+            self.target = target
+        def get(self, ts):
+            self.target.inject_oi_live(22.0, float(ts))
+            return 11.0
+    actor._oi_lookup = InjectingLookup(actor)
+    host._oi_lookup = InjectingLookup(host)
+    value = tick(300000, 100)
+    actor.on_trade_tick(value)
+    host.on_trade_tick(value)
+    assert left.get("oi_current") == 11.0
     assert_writes_equal(right.events, left.events)

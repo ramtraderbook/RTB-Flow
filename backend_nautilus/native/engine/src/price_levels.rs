@@ -38,22 +38,6 @@ pub fn keys() -> Vec<String> {
     }
     keys
 }
-fn bounds(py: Python<'_>, ts: i64) -> PyResult<([i64;6],[i64;6])> {
-    let datetime = py.import("datetime")?;
-    let tz = datetime.getattr("timezone")?.getattr("utc")?;
-    let now = datetime.getattr("datetime")?.call_method1("fromtimestamp", (ts as f64 / 1000.0, tz))?;
-    let calc = py.import("backend_nautilus.indicators.general.price_levels")?.getattr("_current_period_start")?;
-    let delta = datetime.getattr("timedelta")?.call1((0,0,1000))?;
-    let mut current = [0;6]; let mut previous = [0;6];
-    for (i,p) in PERIODS.iter().enumerate() {
-        let cur = calc.call1((*p, &now))?;
-        let prev = calc.call1((*p, cur.call_method1("__sub__", (&delta,))?))?;
-        // Python UTC datetimes span years 1..9999, whose millisecond timestamps fit i64.
-        current[i] = (cur.call_method0("timestamp")?.extract::<f64>()? * 1000.0) as i64;
-        previous[i] = (prev.call_method0("timestamp")?.extract::<f64>()? * 1000.0) as i64;
-    }
-    Ok((current,previous))
-}
 fn push_float(py: Python<'_>, out: &mut Writes, id: usize, value: Option<f64>) -> PyResult<()> {
     out.push((id, match value { Some(v) => v.into_pyobject(py)?.into_any().unbind(), None => py.None() })); Ok(())
 }
@@ -64,35 +48,21 @@ fn exact_round(_py: Python<'_>, value: f64, digits: u8) -> PyResult<f64> {
     super::pynum::py_round(value, digits.into())
 }
 impl PriceLevels {
-    pub fn seed(&mut self, py: Python<'_>, klines: &Bound<'_, PyAny>) -> PyResult<()> {
-        if klines.len()? == 0 { return Ok(()); }
-        let tracker = py.import("backend_nautilus.indicators.general.price_levels")?.getattr("PriceLevelTracker")?.call0()?;
-        tracker.call_method1("seed_from_daily_klines", (klines,))?;
-        for (i, p) in PERIODS.iter().enumerate() {
-            self.high[i] = tracker.getattr("_high")?.get_item(*p)?.extract()?;
-            self.low[i] = tracker.getattr("_low")?.get_item(*p)?.extract()?;
-            self.prev_high[i] = tracker.getattr("_prev_high")?.get_item(*p)?.extract()?;
-            self.prev_low[i] = tracker.getattr("_prev_low")?.get_item(*p)?.extract()?;
-            self.complete[i] = tracker.getattr("_current_complete")?.get_item(*p)?.extract()?;
-            self.breakout[i] = [Breakout::default(); 2];
-            let starts = tracker.getattr("_period_start")?;
-            // Seed period starts are UTC datetimes (years 1..9999), so milliseconds fit i64.
-            if let Ok(start) = starts.get_item(*p) { self.start[i] = (start.call_method0("timestamp")?.extract::<f64>()? * 1000.0) as i64; }
-        }
-        Ok(())
+    pub fn seed(&mut self, high: [f64;6], low: [f64;6], prev_high: [f64;6], prev_low: [f64;6], start: [i64;6], complete: [bool;6]) {
+        self.high = high; self.low = low; self.prev_high = prev_high; self.prev_low = prev_low;
+        self.start = start; self.complete = complete;
+        self.breakout = [[Breakout::default(); 2]; 6];
     }
-    pub fn tick(&mut self, py: Python<'_>, ts_ns: i128, price: f64) -> PyResult<Writes> {
-        // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
-        let ts = (ts_ns.div_euclid(1_000_000) as i64);
+    pub fn begin_tick(&mut self, ts_ns: i128, price: f64) -> bool {
+        let ts = ts_ns.div_euclid(1_000_000) as i64;
         self.price = price;
-        if ts == 0 {
-            let error = py.import("backend_nautilus.indicators.errors")?.getattr("MissingSimTimeError")?;
-            return Err(PyErr::from_value(error.call1(("PriceLevelTracker.update() requiere ts_ms (sim-time) > 0. El Actor siempre lo inyecta desde tick.ts_event — recibir 0/None indica un wiring bug, no una condición de runtime válida.",))?));
-        }
+        if ts == 0 { return false; }
         let day = ts.div_euclid(DAY);
-        if day != self.day {
-            self.day = day;
-            let (cur,prev) = bounds(py, ts)?;
+        if day != self.day { self.day = day; true } else { false }
+    }
+    pub fn tick(&mut self, py: Python<'_>, ts_ns: i128, price: f64, bounds: Option<([i64;6],[i64;6])>) -> PyResult<Writes> {
+        let ts = ts_ns.div_euclid(1_000_000) as i64;
+        if let Some((cur,prev)) = bounds {
             for i in 0..6 {
                 if self.start[i] != cur[i] {
                     let observed = self.high[i] > 0.0 && self.low[i] != f64::INFINITY;

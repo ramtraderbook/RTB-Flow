@@ -176,7 +176,8 @@ def test_flow_confluence_actor_present_in_raw_actor_build():
         ),
         actor_plan=None,
     )
-    class_names = {a.__class__.__name__ for a in actors}
+    from backend_nautilus.backtest.engine_runner import _canonical_actor_name
+    class_names = {_canonical_actor_name(a) for a in actors}
     assert "FlowConfluenceActor" in class_names, (
         f"FlowConfluenceActor missing from build_raw_actors_and_strategy actor set: {class_names}"
     )

@@ -92,6 +92,45 @@ def test_naked_distance_threshold_uses_unrounded_value(vpoc, close, key, expecte
     assert dict(writes)[key] == expected
 
 
+def test_populated_seed_snapshot_matches_reference(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.orderflow import footprint_actor as source
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    start = START + 60_000
+    monkeypatch.setattr(source, 'seed_footprint_naked', lambda *args, **kwargs: {})
+    monkeypatch.setattr(source.FootprintActor, '_load_klines_1m_in_range', lambda *args: [
+        {'low': 94990.0, 'high': 95010.0, 'volume': 3.0, 'taker_buy_base_vol': 2.0}])
+    left, right = RecordingRegistry(), RecordingRegistry()
+    reference = source.FootprintActor(left, data_dir=tmp_path, replay_start_ms=start)
+    reference._open_all_periods(start)
+    reference._seed_live_bars()
+    assert any(bar.fp for bar in reference._calc._active.values() if bar is not None)
+    host = NativeEngineActor(right, data_dir=tmp_path, replay_start_ms=start, slot='footprint')
+    host._seed_footprint()
+    reference.on_trade_tick(tick(start + 1))
+    host.on_trade_tick(tick(start + 1))
+    assert_writes_equal(right.writes, left.writes)
+
+
+def test_footprint_seed_rejects_nonbuiltin_level_before_engine_mutation(monkeypatch, tmp_path):
+    from backend_nautilus.indicators.orderflow import footprint_actor as source
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+    host = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, replay_start_ms=START + 1, slot='footprint')
+    calls = []
+    class Hook(float):
+        def __int__(self):
+            calls.append('int')
+            return super().__int__()
+    def seed(actor):
+        actor._calc._active['5m'].fp[Hook(95000)] = {'buy_vol': 1.0, 'sell_vol': 0.0, 'trade_count': 1}
+    monkeypatch.setattr(source.FootprintActor, '_seed_live_bars', seed)
+    before = host._engine.__getstate__()
+    with pytest.raises(TypeError):
+        host._seed_footprint()
+    assert not calls
+    assert host._engine.__getstate__() == before
+    assert host._registry.writes == []
+
+
 class RecordingRegistry:
     def __init__(self):
         self.writes = []
@@ -276,6 +315,38 @@ def test_host_publishes_same_footprint_snapshot(monkeypatch, tmp_path):
                 getattr(item, attribute)
 
 
+def test_footprint_rejects_i128_roundtrip_overflow_before_mutation():
+    engine = IndicatorEngine()
+    before = engine.__getstate__()
+    with pytest.raises(ValueError, match='precision'):
+        engine.footprint_seed(2**127 - 200000000)
+    assert engine.__getstate__() == before
+
+
+def test_footprint_seed_rejects_nonbuiltin_timestamp_before_mutation():
+    engine = IndicatorEngine()
+    calls = []
+    class Hook:
+        def __index__(self):
+            calls.append('index')
+            return START
+    before = engine.__getstate__()
+    with pytest.raises(TypeError):
+        engine.footprint_seed(Hook())
+    assert calls == []
+    assert engine.__getstate__() == before
+
+
+def test_build_profile_rejects_nonbuiltin_nested_dict_without_mutation():
+    engine = IndicatorEngine()
+    class Row(dict):
+        pass
+    before = engine.__getstate__()
+    with pytest.raises(TypeError):
+        engine.footprint_build_profile({95000.0: Row(buy_vol=1.0, sell_vol=0.0, trade_count=1)})
+    assert engine.__getstate__() == before
+
+
 def test_zero_volume_profile_fallback_matches_calculator():
     fp = {95000.0: {'buy_vol': 0.0, 'sell_vol': 0.0, 'trade_count': 0},
           95010.0: {'buy_vol': 0.0, 'sell_vol': 0.0, 'trade_count': 0}}
@@ -428,6 +499,108 @@ def test_nan_price_raises_like_actor():
         reference.on_trade_tick(value)
     with pytest.raises(ValueError):
         native.footprint_on_trade(value.ts_event, float('nan'), 1.0, False)
+
+
+def test_pending_cap_log_records_match_reference(tmp_path, caplog):
+    import logging
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    native = NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, replay_start_ms=START, slot='footprint')
+    native._engine.footprint_seed(START)
+    value = tick(START + 2 * 86_400_000)
+    records = []
+    with caplog.at_level(logging.WARNING, logger='backend_nautilus.indicators.orderflow.footprint'):
+        for actor in (reference, native):
+            caplog.clear()
+            for _ in range(10_002):
+                actor.on_trade_tick(value)
+            records.append([(r.name, r.levelno, r.getMessage()) for r in caplog.records])
+    assert len(records[0]) == 11
+    assert records[0] == records[1]
+
+
+@pytest.mark.parametrize('checkpoint', [False, True])
+def test_pending_cap_log_order_after_timeframe_queue_reopens(tmp_path, caplog, checkpoint):
+    import logging
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class CaptureNative(NativeEngineActor):
+        def publish_data(self, data_type, data):
+            pass
+
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    native = CaptureNative(RecordingRegistry(), data_dir=tmp_path, replay_start_ms=START, slot='footprint')
+    native._engine.footprint_seed(START)
+    records = []
+    with caplog.at_level(logging.WARNING, logger='backend_nautilus.indicators.orderflow.footprint'):
+        for actor in (reference, native):
+            actor.on_trade_tick(tick(START + 3 * P + 1))
+            for offset in (P, 2 * P, 3 * P):
+                actor.on_bar(bar(START + offset))
+            actor.on_trade_tick(tick(START + 4 * P + 1))
+            if checkpoint:
+                if actor is reference:
+                    import io
+                    from backend_nautilus.backtest import state_checkpoint as ckpt
+                    buf = io.BytesIO()
+                    ckpt._Pickler(buf, registry=actor._registry, actors=[], snapper=object()).dump(actor._calc)
+                    buf.seek(0)
+                    actor._calc = ckpt._Unpickler(buf, registry=actor._registry, actors=[], snapper=None).load()
+                else:
+                    actor._engine = pickle.loads(pickle.dumps(actor._engine))
+            caplog.clear()
+            for _ in range(25_001):
+                actor.on_trade_tick(tick(START + 4 * P + 1))
+            records.append([(r.levelno, r.getMessage()) for r in caplog.records])
+    assert len(records[0]) >= 3
+    assert records[0] == records[1]
+
+
+@pytest.mark.parametrize('raises', [False, True])
+def test_snapshot_subscriber_observes_same_transition_state(tmp_path, raises):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    observed = [[], []]
+
+    def reference_state():
+        active = reference._calc._active['5m']
+        return reference._calc._pending_count, active.period_start_ms if active else None
+
+    def native_state():
+        state = native._engine.footprint_state()
+        active = state[0][0]
+        return state[2], active[0] if active else None
+
+    def subscriber(index, state):
+        def publish(data_type, data):
+            observed[index].append(state())
+            if raises:
+                raise RuntimeError('subscriber failure')
+        return publish
+
+    reference.publish_data = subscriber(0, reference_state)
+    # Nautilus Actor methods are overridden on a subclass rather than an instance.
+    class CaptureNative(NativeEngineActor):
+        def publish_data(self, data_type, data):
+            subscriber(1, native_state)(data_type, data)
+    native = CaptureNative(RecordingRegistry(), data_dir=tmp_path, replay_start_ms=START, slot='footprint')
+    native._engine.footprint_seed(START)
+    for value in (tick(START + 1), tick(START + P + 1001)):
+        reference.on_trade_tick(value)
+        native.on_trade_tick(value)
+    for actor in (reference, native):
+        if raises:
+            with pytest.raises(RuntimeError, match='subscriber failure'):
+                actor.on_bar(bar(START + P))
+        else:
+            actor.on_bar(bar(START + P))
+    assert observed[0] == observed[1] == [(1, None)]
+    assert reference_state() == native_state()
 
 
 def test_snapshot_observes_registry_before_recovered_writes(tmp_path):

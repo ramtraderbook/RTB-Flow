@@ -18,7 +18,7 @@ from nautilus_trader.model.objects import Money
 
 from backend_nautilus.backtest.actor_planner import plan_for_strategies
 from backend_nautilus.backtest.config import BacktestConfig
-from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
+from backend_nautilus.backtest.engine_runner import _canonical_actor_name, build_raw_actors_and_strategy
 from backend_nautilus.data.catalog_helpers import make_instrument
 from backend_nautilus.data.depth_data import RawL2Snapshot
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -76,7 +76,7 @@ exit_config: {{tp1_close_pct: 100, context_invalidation: true}}
         actor_plan=plan,
     )
     assert type(strategy) is YAMLSignalStrategy
-    assert {type(actor).__name__ for actor in actors} == set(plan.actors)
+    assert {_canonical_actor_name(actor) for actor in actors} == set(plan.actors)
     engine = BacktestEngine(config=BacktestEngineConfig(
         trader_id=TraderId('DEPTH-STRATEGY-E2E-001'),
         logging=LoggingConfig(bypass_logging=True),

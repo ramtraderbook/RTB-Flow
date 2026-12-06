@@ -1,7 +1,8 @@
 """OHLCV actor backed by the pinned native indicator engine."""
 from dataclasses import replace
+import math
 import pickle
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Sequence
 
 from nautilus_trader.model.data import DataType
@@ -22,6 +23,8 @@ from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar
 from backend_nautilus.indicators.general.vwap_actor import VWAPSnapshot
 from backend_nautilus.indicators.general.general_accumulators_actor import GeneralAccumulatorsActor, VolumeSnapshot, TradesSnapshot
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor, logger as oi_logger
+from backend_nautilus.indicators.general.open_interest import OITracker
+from types import MappingProxyType, SimpleNamespace
 from backend_nautilus.indicators.general.funding_actor import _make_bar_type_agg as _funding_bar, _bar_type_to_tf as _funding_tf
 from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor, _make_bar_type_agg as _net_bar, _bar_type_to_tf as _net_tf
 from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
@@ -30,6 +33,7 @@ from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
 )
 from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
+from backend_nautilus.indicators.orderflow.footprint import logger as footprint_logger
 from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
 from backend_nautilus.indicators.orderflow.cvd_actor import CVDActor, CVDSnapshot, _next_utc_quarter_start_ns
 from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, TIMEFRAMES as CVD_TIMEFRAMES
@@ -40,11 +44,104 @@ from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor, Tr
 from backend_nautilus.indicators.orderflow.imbalance_warmup import ImbalanceWarmupResult, warm_imbalance_from_aggtrades
 from backend_nautilus.indicators.orderflow.imbalance import TIMEFRAMES as IMBALANCE_TIMEFRAMES
 from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor, AggTradeOrderFlowExtrasSnapshot, _bar_type_to_tf as _extras_tf
+from backend_nautilus.indicators.technical.technical_actor import _TF_TO_BAR_SPEC
+from nautilus_trader.model.data import BarSpecification, BarType
+from nautilus_trader.model.enums import PriceType
 from backend_nautilus.indicators.orderflow.trade_velocity_actor import TradeVelocityActor
+from backend_nautilus.indicators.orderflow.liquidations_actor import LiquidationActor, _make_bar_type_agg as _liquidation_bar, _bar_type_to_tf as _liquidation_tf, logger as liquidation_logger
+from backend.indicators.orderflow.liquidations import logger as liquidation_tracker_logger, CASCADE_WINDOW_MAXLEN, WINDOW_MAXLEN_BY_TF
+from backend_nautilus.indicators.orderflow.oi_signals_actor import logger as oi_signals_logger
 from backend_nautilus.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = '02d25a84b4b281f058ae5e66e802e4db1b6e86a4cda945b04198bfe0428be0a1'
+NATIVE_ACTOR_SLOTS = MappingProxyType({"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "changepoint": "ChangepointActor", "oi_signals": "OISignalsActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor", "liquidation": "LiquidationActor", "technical": "TechnicalIndicatorsActor"})
+
+NATIVE_ENGINE_SHA256 = '835274a452383e44419fe032c9ae8614d715e9aaaeeb45327ca0f3ebe590a1ed'
+
+
+def _liquidation_event(data):
+    """Normalize a plain forceOrder event before borrowing the engine."""
+    if type(data) is not dict or any(
+        type(value) not in (float, int, str, type(None)) for value in data.values()
+    ):
+        raise TypeError("liquidation requires a plain dict of builtin values")
+    quantity = float(data.get("quantity", 0.0) or 0.0)
+    price = float(data.get("price", 0.0) or 0.0)
+    timestamp = int(data.get("timestamp", 0) or 0)
+    if not -(1 << 63) <= timestamp < (1 << 63):
+        raise ValueError("liquidation timestamp outside i64 range")
+    side = str(data.get("side", "SELL") or "SELL").upper()
+    return quantity, price, timestamp, side
+
+
+def _oi_signals_values(oi, delta_get, bar):
+    """Normalize external values in the reference actor's statement order."""
+    if type(oi) not in (float, type(None)):
+        raise TypeError("oi signals OI requires exact float or None")
+    if oi is None:
+        return None
+    delta = delta_get()
+    if type(delta) not in (int, float, str, bool, type(None)):
+        raise TypeError("oi signals delta requires a plain builtin value")
+    delta = 0.0 if delta is None else float(delta)
+    return (oi, delta, float(bar.open), float(bar.close))
+
+
+def _changepoint_delta(value):
+    """Normalize the reference actor's delta before borrowing the engine."""
+    if type(value) not in (int, float, str, bool, type(None), list, dict, tuple):
+        raise TypeError("changepoint delta requires a plain builtin value")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _check_net_event(event):
+    if type(event) is not dict or any(type(key) is not str for key in event):
+        raise TypeError("net positions requires plain builtin events")
+    if type(event.get("timestamp")) is not int:
+        raise TypeError("net positions requires an integer timestamp")
+    if any(type(event[key]) not in (int, float, str, bool, type(None))
+           for key in ("longAccount", "shortAccount", "longShortRatio", "price") if key in event):
+        raise TypeError("net positions requires plain builtin values")
+
+
+def _volume_profile_seed_trade_state(engine, calc):
+    profiles = []
+    for tf in ('4h', '1D', '1W'):
+        profile = calc._trade_calcs[tf]._profile
+        rows = []
+        for price, values in profile.items():
+            if type(price) not in (int, float) or type(values) is not dict or any(type(key) is not str for key in values):
+                raise TypeError("volume profile seed requires plain builtin levels")
+            numbers = (price, values['vol'], values['buy'], values['sell'])
+            if any(type(value) not in (int, float) for value in numbers):
+                raise TypeError("volume profile seed requires plain builtin numbers")
+            rows.append(numbers)
+        profiles.append(rows)
+    starts = [calc._bar_starts[tf] for tf in ('4h', '1D', '1W')]
+    if any(type(start) is not int for start in starts):
+        raise TypeError("volume profile seed requires builtin start times")
+    naked = calc._naked.get_all_by_category()
+    if type(naked) is not dict or any(type(key) is not str for key in naked):
+        raise TypeError("volume profile seed requires plain builtin groups")
+    groups = []
+    for name in ('4h', 'daily', 'weekly', 'monthly'):
+        group = naked[name]
+        if type(group) is not list:
+            raise TypeError("volume profile seed requires plain builtin groups")
+        rows = []
+        for row in group:
+            if type(row) is not dict or any(type(key) is not str for key in row):
+                raise TypeError("volume profile seed requires plain builtin rows")
+            price, timeframe, date, volume = (row['price'], row['timeframe'], row['date_formed'], row['volume'])
+            if type(price) not in (int, float) or type(volume) not in (int, float) or type(timeframe) is not str or type(date) is not str:
+                raise TypeError("volume profile seed requires plain builtin values")
+            rows.append((price, timeframe, date, volume))
+        groups.append(rows)
+    engine.volume_profile_seed_trade_state(profiles, starts, groups)
 
 
 def _check_pre_epoch_bar(bar, tf):
@@ -57,6 +154,54 @@ def _calendar_day_ms(ts_ns):
     """Use the reference actors' float-second datetime rounding for UTC dates."""
     date = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).date()
     return (date.toordinal() - datetime(1970, 1, 1).date().toordinal()) * 86_400_000
+
+
+def _price_levels_seed(engine, rows):
+    if type(rows) is not list or any(
+        type(row) is not dict or any(type(k) is not str or type(v) not in (int, float, str, bool, type(None))
+                                    for k, v in row.items())
+        for row in rows
+    ):
+        raise TypeError("price levels seed requires plain builtin rows")
+    if not rows:
+        return
+    from backend_nautilus.indicators.general.price_levels import PERIODS, PriceLevelTracker
+    tracker = PriceLevelTracker()
+    tracker.seed_from_daily_klines(rows)
+    engine.seed_price_levels(
+        [tracker._high[p] for p in PERIODS], [tracker._low[p] for p in PERIODS],
+        [tracker._prev_high[p] for p in PERIODS], [tracker._prev_low[p] for p in PERIODS],
+        [int(tracker._period_start[p].timestamp() * 1000) for p in PERIODS],
+        [tracker._current_complete[p] for p in PERIODS],
+    )
+
+
+def _price_levels_trade(engine, ts_ns, price):
+    if type(ts_ns) is int and type(price) is float and 1_000_000 <= ts_ns <= (1 << 64) - 1:
+        writes = engine.price_levels_start_trade(ts_ns, price)
+        if writes is not None:
+            return writes
+        needs_bounds = True
+    else:
+        needs_bounds = engine.price_levels_begin_trade(ts_ns, price)
+    ts = ts_ns // 1_000_000
+    if ts == 0:
+        from backend_nautilus.indicators.errors import MissingSimTimeError
+        raise MissingSimTimeError(
+            "PriceLevelTracker.update() requiere ts_ms (sim-time) > 0. El Actor siempre lo inyecta desde tick.ts_event — recibir 0/None indica un wiring bug, no una condición de runtime válida."
+        )
+    bounds = None
+    if needs_bounds:
+        from backend_nautilus.indicators.general.price_levels import PERIODS, _current_period_start
+        now = datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc)
+        current, previous = [], []
+        for period in PERIODS:
+            cur = _current_period_start(period, now)
+            prev = _current_period_start(period, cur - timedelta(milliseconds=1))
+            current.append(int(cur.timestamp() * 1000))
+            previous.append(int(prev.timestamp() * 1000))
+        bounds = (current, previous)
+    return engine.price_levels_on_trade(ts_ns, price, bounds)
 
 
 class _NativeImbalanceCalculatorView:
@@ -99,11 +244,11 @@ class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, imbalance_warmup_trades=None, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor", "cvd": "CVDActor", "delta": "DeltaActor", "imbalance": "ImbalanceActor", "absorption": "AbsorptionActor", "extras": "AggTradeOrderFlowExtrasActor", "velocity": "TradeVelocityActor", "flow_ema": "FlowEmaActor", "level_rejection": "LevelRejectionActor", "trapped": "TrappedActor", "flow_confluence": "FlowConfluenceActor", "vwap": "VWAPActor", "general_accumulators": "GeneralAccumulatorsActor", "oi_tracker": "OITrackerActor", "funding": "FundingActor", "net_positions": "NetPositionsActor"}
-        if slot not in slots:
+        if slot not in NATIVE_ACTOR_SLOTS:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
-        super().__init__(*args, actor_config=ActorConfig(component_id=ComponentId(f"NativeEngine-{slots[slot]}")), **kwargs)
+        self._footprint_pending_cap_warned = False
+        super().__init__(*args, actor_config=ActorConfig(component_id=ComponentId(f"NativeEngine-{NATIVE_ACTOR_SLOTS[slot]}")), **kwargs)
         del self._ohlcv_calc
         self._engine = engine if engine is not None else load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
         self._keys = self._engine.key_table()
@@ -120,19 +265,35 @@ class NativeEngineActor(OHLCVActor):
         self._vp_hour_bar = None
         self._vp_day_bar = None
         self._vp_refreshed_day_ms = 0
+        if slot == "technical":
+            self._bar_type_map = {}
+        if slot == "liquidation":
+            reference = LiquidationActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            self._events = reference._events
+            self._next_idx = 0
         if slot == "net_positions":
             reference = NetPositionsActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
+            if type(reference._events) is not list:
+                raise TypeError("net positions requires a plain builtin event list")
+            for event in reference._events:
+                _check_net_event(event)
             self._engine.net_positions_seed(reference._events)
-        if slot in ("bar_stats", "oi_tracker"):
+        if slot in ("bar_stats", "oi_tracker", "oi_signals"):
             self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
-            self._warned_missing_oi = False
+            self._warned_missing_oi = {tf: False for tf in self._tfs} if slot == "oi_signals" else False
 
     def seed_from_aggtrades(
         self, trades: Iterable[dict], *, replay_start_ms: int,
         timeframes: Sequence[str] = _ALL_TFS,
     ) -> ImbalanceWarmupResult:
         """Reseed the native calculator and return the reference warmup result."""
+        if type(replay_start_ms) is not int or type(timeframes) not in (list, tuple) or any(type(tf) is not str for tf in timeframes):
+            raise TypeError("imbalance seed requires a builtin timestamp and timeframes")
         rows = list(trades)
+        if any(type(row) is not dict or any(type(key) is not str for key in row) or any(
+            key in row and type(row[key]) not in (int, float) for key in ('timestamp', 'price', 'quantity')
+        ) or ('is_buyer_maker' in row and type(row['is_buyer_maker']) is not bool) for row in rows):
+            raise TypeError("imbalance seed requires plain builtin rows")
         result = warm_imbalance_from_aggtrades(rows, replay_start_ms=replay_start_ms, timeframes=timeframes)
         previous = self._imbalance_warmup_result
         if previous is not None:
@@ -143,7 +304,23 @@ class NativeEngineActor(OHLCVActor):
         return result
 
     def on_start(self):
-        if self._native_slot == "net_positions":
+        if self._native_slot == "technical":
+            for tf, (step, agg) in _TF_TO_BAR_SPEC.items():
+                bar_type = BarType(self._instrument_id, BarSpecification(step, agg, PriceType.LAST))
+                self._bar_type_map[str(bar_type)] = tf
+                self.subscribe_bars(bar_type)
+            for key, value in self._engine.technical_seed():
+                self._registry.set(key, value)
+        elif self._native_slot == "liquidation":
+            for tf in ("5m", "15m", "1h", "4h", "1D"):
+                self._bar_types[tf] = _liquidation_bar(self._instrument_id, tf)
+            self.subscribe_trade_ticks(self._instrument_id)
+            for bar_type in self._bar_types.values():
+                self.subscribe_bars(bar_type)
+            if all(value is None for value in self._engine.liquidation_state().values()):
+                liquidation_logger.info("LiquidationsActor: no forceOrder/liquidation reference data loaded — all liq_* keys will degrade to None for this run.")
+                self._publish_none()
+        elif self._native_slot == "net_positions":
             self._bar_types["1h"] = _net_bar(self._instrument_id, "1h")
             self.subscribe_trade_ticks(self._instrument_id)
             self.subscribe_bars(self._bar_types["1h"])
@@ -167,6 +344,10 @@ class NativeEngineActor(OHLCVActor):
             self._seed_from_klines()
             self.subscribe_trade_ticks(self._instrument_id)
             self.subscribe_bars(self._bar_type_1d)
+        elif self._native_slot in ("changepoint", "oi_signals"):
+            self._setup_bar_types()
+            self._subscribe_all()
+            self._seed_all()
         elif self._native_slot == "trapped":
             TrappedActor.on_start(self)
         elif self._native_slot in ("level_rejection", "flow_confluence"):
@@ -224,39 +405,126 @@ class NativeEngineActor(OHLCVActor):
             super().on_start()
 
     def seed_mark_events(self, events):
+        def plain(value):
+            if type(value) is dict:
+                return all(type(key) is str and plain(item) for key, item in value.items())
+            if type(value) in (list, tuple):
+                return all(plain(item) for item in value)
+            return type(value) in (int, float, str, bool, type(None))
+        if type(events) is not list or not plain(events):
+            raise TypeError("seed_mark_events requires plain builtin events")
         for key, value in self._engine.funding_seed(events):
             self._registry.set(key, value)
 
+    def _liquidation_apply(self, result):
+        writes, warnings = result
+        if warnings[0]:
+            liquidation_tracker_logger.warning("LiquidationTracker: _cascade_window reached maxlen=%d — events older than the newest %d may have been evicted before the 60s cutoff could prune them (stalled-timestamp feed?).", CASCADE_WINDOW_MAXLEN, CASCADE_WINDOW_MAXLEN)
+        if warnings[1]:
+            liquidation_tracker_logger.warning("LiquidationTracker: a per-timeframe window reached its maxlen (stalled-timestamp feed?).")
+        for key, value in writes:
+            self._registry.set(key, value)
+
+    def _liquidation_due(self, ts_ms):
+        due = []
+        while self._next_idx < len(self._events) and self._events[self._next_idx]["timestamp"] <= ts_ms:
+            try:
+                due.append(_liquidation_event(self._events[self._next_idx]))
+            except Exception:
+                if due:
+                    _, warnings = self._engine.liquidation_seed(due)
+                    self._liquidation_apply(([], warnings))
+                raise
+            self._next_idx += 1
+        return due
+
+    @property
+    def seed_events(self):
+        if self._native_slot not in ("net_positions", "liquidation"):
+            raise AttributeError(f"'{NATIVE_ACTOR_SLOTS[self._native_slot]}' object has no attribute 'seed_events'")
+        return self._seed_events
+
+    def _seed_events(self, events):
+        if self._native_slot == "net_positions":
+            if not events:
+                raise NotImplementedError("empty net positions seed cannot safely reset native has_data while preserving shared engine state")
+            writes = []
+            for event in events:
+                if type(event) is not dict or any(type(key) is not str for key in event):
+                    raise TypeError("net positions requires plain builtin events")
+                values = {}
+                for key in ("longAccount", "shortAccount", "longShortRatio", "price"):
+                    value = event.get(key, 0.0)
+                    if type(value) not in (int, float, str, bool, type(None)):
+                        raise TypeError("net positions requires plain builtin values")
+                    values[key] = float(value)
+                timestamp = event["timestamp"]
+                if type(timestamp) not in (int, float, str, bool):
+                    raise TypeError("net positions requires a plain builtin timestamp")
+                values["timestamp"] = int(timestamp)
+                writes = self._engine.net_positions_on_data(values)
+            for key, value in writes:
+                self._registry.set(key, value)
+            return
+        if type(events) is not list:
+            raise TypeError("liquidation requires a plain builtin event list")
+        self._liquidation_apply(self._engine.liquidation_seed([_liquidation_event(event) for event in events]))
+
+    def inject_liquidation_live(self, event):
+        self._liquidation_apply(self._engine.liquidation_inject_live(_liquidation_event(event)))
+
     def _publish_none(self):
-        state = self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
+        state = self._engine.liquidation_state() if self._native_slot == "liquidation" else self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
         for key, value in state.items():
             self._registry.set(key, value)
 
     def _get_current_indicators(self):
-        return self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
+        return self._engine.liquidation_state() if self._native_slot == "liquidation" else self._engine.net_positions_state() if self._native_slot == "net_positions" else self._engine.funding_state()
 
     def inject_net_live(self, event):
+        _check_net_event(event)
         for key, value in self._engine.net_positions_on_data(event):
             self._registry.set(key, value)
 
     def _seed_from_oi_lookup(self):
         if self._engine.oi_tracker_state()[8]:
             return
-        reference = OITrackerActor(self._registry, data_dir=self._data_dir, date_from_ms=self._replay_start_ms)
-        reference._oi_lookup = self._oi_lookup
-        reference._seed_from_oi_lookup()
+        reference = SimpleNamespace(_seeded=False, _oi_lookup=self._oi_lookup,
+                                    _date_from_ms=self._replay_start_ms,
+                                    _oi_tracker=OITracker(rest_client=None))
+        OITrackerActor._seed_from_oi_lookup(reference)
         for key, value in self._engine.oi_tracker_seed(self._replay_start_ms, dict(self._oi_lookup.map)):
             self._registry.set(key, value)
 
     def inject_oi_live(self, oi_value, ts_ms):
-        period = (int(ts_ms) // 300_000) * 300_000
+        if type(oi_value) is not float or type(ts_ms) is not float:
+            raise TypeError("inject_oi_live: oi_value/ts_ms must be float")
+        timestamp_int = int(ts_ms)
+        if not -(1 << 127) <= timestamp_int < (1 << 127):
+            raise ValueError("inject_oi_live: timestamp outside i128 range")
+        period = (timestamp_int // 300_000) * 300_000
         if period <= self._engine.oi_tracker_state()[7]:
             return
-        for key, value in self._engine.oi_tracker_inject_live(oi_value, ts_ms):
+        if not self._engine.oi_tracker_claim_period(period):
+            return
+        self._engine.oi_tracker_push_short(round(oi_value, 4), float(ts_ms))
+        self._engine.oi_tracker_push_price(float(ts_ms))
+        if ts_ms - self._engine.oi_tracker_state()[4] >= 1_800_000:
+            self._engine.oi_tracker_push_long(round(oi_value, 4), float(ts_ms))
+            self._engine.oi_tracker_set_long_ts(float(ts_ms))
+            self._engine.oi_tracker_push_week(oi_value, float(ts_ms))
+        for key, value in self._engine.oi_tracker_compute(oi_value, float(ts_ms)):
             self._registry.set(key, value)
         oi_logger.debug("OITrackerActor.inject_oi_live: oi=%.4f ts_ms=%d — indicators updated.", oi_value, ts_ms)
 
     def seed_history(self, tf, klines, replay_start_ms):
+        if type(tf) is not str or type(replay_start_ms) is not int or type(klines) is not list or any(
+            type(row) is not dict or any(
+                type(key) is not str or type(value) not in (int, float, str, bool, type(None))
+                for key, value in row.items()
+            ) for row in klines
+        ):
+            raise TypeError("absorption seed requires plain builtin rows")
         self._engine.absorption_seed(tf, klines, replay_start_ms)
 
     def _seed_all_from_klines(self):
@@ -272,6 +540,14 @@ class NativeEngineActor(OHLCVActor):
         self._schedule_delta_alert(event.ts_event + 86_400_000_000_000)
 
     def _seed_all(self, replay_start_ms=None):
+        if self._native_slot == "oi_signals":
+            self._engine.oi_signals_seed()
+            for tf in self._tfs:
+                self._is_warmed_up[tf] = True
+            return
+        if self._native_slot == "changepoint":
+            self._engine.changepoint_seed()
+            return
         if self._native_slot == "general_accumulators":
             if self._general_accumulators_seeded:
                 return
@@ -304,6 +580,13 @@ class NativeEngineActor(OHLCVActor):
                                strict_warmup=self._strict_warmup, replay_start_ms=replay_start_ms)
         original = reference._delta_calc.seed_from_klines
         def seed(tf, klines):
+            if type(tf) is not str or type(klines) is not list or any(
+                type(row) is not dict or any(
+                    type(key) is not str or type(value) not in (int, float, str, bool, type(None))
+                    for key, value in row.items()
+                ) for row in klines
+            ):
+                raise TypeError("delta seed requires plain builtin rows")
             original(tf, klines)
             self._engine.delta_seed(tf, klines)
         reference._delta_calc.seed_from_klines = seed
@@ -332,6 +615,13 @@ class NativeEngineActor(OHLCVActor):
         reference = CVDActor(self._registry, data_dir=self._data_dir, replay_start_ms=replay_start_ms)
         original = reference._cvd_calc.seed_from_klines
         def seed(tf, klines):
+            if type(tf) is not str or type(klines) is not list or any(
+                type(row) is not dict or any(
+                    type(key) is not str or type(value) not in (int, float, str, bool, type(None))
+                    for key, value in row.items()
+                ) for row in klines
+            ):
+                raise TypeError("cvd seed requires plain builtin rows")
             original(tf, klines)
             converted = []
             for kline in klines:
@@ -358,7 +648,33 @@ class NativeEngineActor(OHLCVActor):
         if any(bar is not None and bar.period_end_ms >= 2**127 for bar in reference._calc._active.values()):
             raise ValueError("footprint seed timestamp exceeds i128")
         reference._seed_live_bars()
-        self._engine.footprint_seed_calculator(reference._calc)
+        calc = reference._calc
+        active, seeded, naked = calc._active, calc._seeded_from_klines, calc.naked_vpoc_tracker._vpocs
+        names = ('5m', '15m', '1h', '4h', '1D')
+        bars = []
+        for tf in names:
+            bar = active[tf]
+            if bar is None:
+                bars.append(None)
+                continue
+            levels = []
+            for price, value in bar.fp.items():
+                if type(price) not in (int, float) or type(value) is not dict or any(type(key) is not str for key in value):
+                    raise TypeError("footprint seed requires plain builtin levels")
+                levels.append((int(price), value['buy_vol'], value['sell_vol'], value['trade_count']))
+            bars.append((bar.period_start_ms, bar.period_end_ms, levels,
+                         bar.awaiting, bar.last_trade_ts_ms))
+        naked_rows = [[(entry['price'], entry['bars_ago'], entry['visited'])
+                       for entry in naked[tf]] for tf in names]
+        state = (bars, [[] for _ in names], 0, 0, 0, -1000,
+                 [False for _ in names], naked_rows, [seeded[tf] for tf in names], [])
+        def plain(value):
+            if type(value) in (tuple, list):
+                return all(plain(item) for item in value)
+            return type(value) in (int, float, bool, type(None))
+        if not plain(state):
+            raise TypeError("footprint seed requires plain builtin values")
+        self._engine.footprint_seed_calculator(state)
 
     def _seed(self):
         if self._native_slot == "volume_profile":
@@ -367,7 +683,7 @@ class NativeEngineActor(OHLCVActor):
             reference = VolumeProfileActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
             reference._seed()
             calc = reference._calc
-            self._engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts, calc._naked.get_all_by_category())
+            _volume_profile_seed_trade_state(self._engine, calc)
             self._vp_bars_1h, self._vp_bars_1d = reference._bars_1h, reference._bars_1d
             self._vp_hour_bar, self._vp_day_bar = reference._hour_bar, reference._day_bar
             self._vp_refreshed_day_ms = reference._refreshed_day_ms
@@ -377,6 +693,15 @@ class NativeEngineActor(OHLCVActor):
         if self._replay_start_ms > 0:
             hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
             daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
+            if type(self._replay_start_ms) is not int or any(
+                type(rows) is not list or any(
+                    type(row) is not dict or any(type(key) is not str for key in row) or any(
+                        key in row and type(row[key]) not in (int, float)
+                        for key in ('timestamp', 'high', 'low', 'close', 'volume')
+                    ) for row in rows
+                ) for rows in (hourly, daily)
+            ):
+                raise TypeError("vwap multiperiod seed requires plain builtin rows")
             if self._replay_start_ms > 2**63 - 1:
                 from datetime import datetime, timezone
                 datetime.fromtimestamp(self._replay_start_ms / 1000, tz=timezone.utc)
@@ -392,7 +717,7 @@ class NativeEngineActor(OHLCVActor):
         if self._replay_start_ms > 0:
             klines = aggregate_klines_1d(self._data_dir, self._replay_start_ms, max_days=800)
             if klines:
-                self._engine.seed_price_levels(klines)
+                _price_levels_seed(self._engine, klines)
 
     def _apply(self, writes):
         for key_id, value in writes:
@@ -412,6 +737,25 @@ class NativeEngineActor(OHLCVActor):
             self._warned_missing_oi = True
         return value
 
+    def on_paired_trade_tick(self, velocity, tick):
+        """Explicit opt-in dispatch; callers own the closed subscription set."""
+        if (self._native_slot != 'extras' or not isinstance(velocity, NativeEngineActor)
+                or velocity._native_slot != 'velocity'
+                or self._engine is not velocity._engine
+                or self._registry is not velocity._registry):
+            raise ValueError('extras/velocity pair requires shared engine and registry')
+        if str(tick.trade_id).startswith('NATIVE-CLOSE-'):
+            return
+        pending, writes = self._engine.extras_velocity_begin(
+            tick.ts_event, tick.ts_init, float(tick.price), float(tick.size),
+            tick.aggressor_side == AggressorSide.SELLER, tick,
+        )
+        if pending:
+            self._apply_extras(writes)
+            writes = self._engine.extras_velocity_finish(tick.ts_event)
+        for key, value in writes:
+            self._registry.set(key, value)
+
     def _apply_extras(self, writes):
         for key, value in writes:
             if key == "__data__":
@@ -422,10 +766,21 @@ class NativeEngineActor(OHLCVActor):
 
     def on_data(self, data):
         if self._native_slot == "flow_ema" and isinstance(data, DeltaSnapshot):
-            for key, value in self._engine.flow_ema_on_data(data.timeframe, data.indicators, 0, 0):
+            tf, indicators = data.timeframe, data.indicators
+            if type(tf) is not str or type(indicators) is not dict or any(type(key) is not str for key in indicators):
+                raise TypeError("flow_ema requires an exact timeframe and indicator dict")
+            value = indicators.get(f"delta_{tf}")
+            if type(value) not in (int, float, bool, type(None)):
+                raise TypeError("flow_ema delta must be a builtin number")
+            for key, value in self._engine.flow_ema_on_data(tf, indicators, 0, 0):
                 self._registry.set(key, value)
 
     def on_trade_tick(self, tick):
+        if self._native_slot == "technical":
+            return
+        if self._native_slot == "liquidation":
+            self._liquidation_apply(self._engine.liquidation_on_trade(tick.ts_event, self._liquidation_due(tick.ts_event // 1_000_000)))
+            return
         if self._native_slot == "net_positions":
             for key, value in self._engine.net_positions_on_trade(tick.ts_event, float(tick.price), float(tick.size)):
                 self._registry.set(key, value)
@@ -437,19 +792,18 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "oi_tracker":
             ts = tick.ts_event // 1_000_000
             price = float(tick.price)
-            period = (ts // 300_000) * 300_000
-            state = self._engine.oi_tracker_state()
-            oi = None
-            if period > state[7]:
+            pending = self._engine.oi_tracker_begin_trade_period(ts, price)
+            if pending is not None:
+                period, warned = pending
                 oi = self._oi_lookup.get(period)
-                if oi is None and not state[9]:
+                if oi is None and not warned:
                     oi_logger.warning(
                         "OITrackerActor: no OI data for period_ms=%d - skipping OI "
                         "update for this period (NOT fabricating 0.0). Further gaps "
                         "in this contiguous window are silenced until data resumes.", period,
                     )
-            for key, value in self._engine.oi_tracker_on_trade(ts, price, oi):
-                self._registry.set(key, value)
+                for key, value in self._engine.oi_tracker_finish_trade(ts, oi):
+                    self._registry.set(key, value)
             return
         if self._native_slot == "general_accumulators":
             self._engine.general_accumulators_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
@@ -458,7 +812,7 @@ class NativeEngineActor(OHLCVActor):
             for key, value in self._engine.vwap_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
                 self._registry.set(key, value)
             return
-        if self._native_slot == "flow_confluence":
+        if self._native_slot in ("flow_confluence", "changepoint", "oi_signals"):
             return
         if self._native_slot == "trapped":
             for key, value in self._engine.trapped_on_trade(tick.ts_event // 1_000_000, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
@@ -509,14 +863,21 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "footprint":
             if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
                 return
-            for key, value in self._engine.footprint_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+            writes, discarded = self._engine.footprint_trade_with_discards(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            if discarded and not self._footprint_pending_cap_warned:
+                footprint_logger.warning("Footprint pending trade cap reached; discarding oldest copies")
+                self._footprint_pending_cap_warned = True
+            for ts, tf, start, end in discarded:
+                footprint_logger.error("Trade ts %d fuera del periodo activo [%s] (%d-%d) — descartado", ts, tf, start, end)
+            for key, value in writes:
                 self._registry.set(key, value)
             return
         if self._native_slot == "bar_stats":
-            for key, value in self._engine.bar_stats_on_trade(
-                tick.ts_event, float(tick.price), float(tick.size),
-                tick.aggressor_side == AggressorSide.SELLER, self._lookup_bar_stats_oi,
-            ):
+            ts, price, size = tick.ts_event, float(tick.price), float(tick.size)
+            maker = tick.aggressor_side == AggressorSide.SELLER
+            lookup_ts = self._engine.bar_stats_lookup_timestamp(ts)
+            oi = self._lookup_bar_stats_oi(lookup_ts) if lookup_ts is not None else None
+            for key, value in self._engine.bar_stats_on_trade(ts, price, size, maker, oi):
                 self._registry.set(key, value)
             return
         if self._native_slot == "volume_profile":
@@ -536,16 +897,43 @@ class NativeEngineActor(OHLCVActor):
             self._apply(self._engine.vwap_multiperiod_on_trade(tick.ts_event, float(tick.price), float(tick.size)))
             return
         if self._native_slot == "aggressive":
-            self._apply(self._engine.aggressive_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER))
+            warned = self._engine.aggressive_begin_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER)
+            if warned:
+                from backend_nautilus.indicators.orderflow.aggressive import logger, BURST_WINDOW_MAXLEN
+                logger.warning(
+                    "AggressiveOrderTracker: _burst_window reached maxlen=%d — the "
+                    "heuristic cap (BURST_WINDOW_MAXLEN) was hit; events older than "
+                    "the newest %d may have been evicted before the 60s cutoff could "
+                    "prune them.", BURST_WINDOW_MAXLEN, BURST_WINDOW_MAXLEN,
+                )
+            self._apply(self._engine.aggressive_finish_trade(tick.ts_event))
             return
         if self._native_slot == "price_levels":
-            self._apply(self._engine.price_levels_on_trade(tick.ts_event, float(tick.price)))
+            self._apply(_price_levels_trade(self._engine, tick.ts_event, float(tick.price)))
             return
         self._apply(self._engine.on_trade(tick.ts_event, float(tick.price), float(tick.size), False))
         for tf, length in zip(self._tfs, self._engine.history_lengths()):
             self._history_len[tf] = length
 
+    def get_indicators(self, tf):
+        return self._engine.technical_state(tf)
+
     def on_bar(self, bar):
+        if self._native_slot == "technical":
+            tf = self._bar_type_map.get(str(bar.bar_type))
+            if tf is None:
+                return
+            args = (tf, int(bar.ts_event), int(bar.ts_init), float(bar.open),
+                    float(bar.high), float(bar.low), float(bar.close), float(bar.volume))
+            for key, value in self._engine.technical_on_bar(*args):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "liquidation":
+            tf = _liquidation_tf(bar.bar_type)
+            if tf is not None:
+                due = self._liquidation_due(bar.ts_event // 1_000_000)
+                self._liquidation_apply(self._engine.liquidation_on_bar(tf, bar.ts_event, float(bar.open), float(bar.close), due))
+            return
         if self._native_slot == "net_positions":
             tf = _net_tf(bar.bar_type)
             if tf is not None:
@@ -584,6 +972,36 @@ class NativeEngineActor(OHLCVActor):
         if self._native_slot == "flow_confluence":
             long, short, signal = flow_confluence_score(self._registry.get)
             for key, value in self._engine.flow_confluence_emit(long, short, signal):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "oi_signals":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            ms = bar.ts_event // 1_000_000
+            oi = self._oi_lookup.get(ms)
+            if type(oi) not in (float, type(None)):
+                raise TypeError("oi signals OI requires exact float or None")
+            if oi is None:
+                if not self._warned_missing_oi.get(tf, False):
+                    oi_signals_logger.warning(
+                        "OISignalsActor: no OI data for bar_close_ms=%d (tf=%s) - "
+                        "skipping OI signal computation for this bar (NOT fabricating "
+                        "0.0). Further gaps in this contiguous window are silenced "
+                        "until data resumes.", ms, tf)
+                    self._warned_missing_oi[tf] = True
+                return
+            self._warned_missing_oi[tf] = False
+            values = _oi_signals_values(oi, lambda: self._registry.get(f"delta_{tf}"), bar)
+            for key, value in self._engine.oi_signals_on_bar(tf, bar.ts_event, *values):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "changepoint":
+            tf = _bar_type_to_tf(bar.bar_type)
+            if tf is None:
+                return
+            delta = _changepoint_delta(self._registry.get(f"delta_{tf}"))
+            for key, value in self._engine.changepoint_on_bar(tf, bar.ts_event, delta):
                 self._registry.set(key, value)
             return
         if self._native_slot == "trapped":
@@ -701,17 +1119,16 @@ class NativeEngineActor(OHLCVActor):
             tf = _footprint_tf(bar.bar_type)
             if tf is None:
                 return
-            writes = self._engine.footprint_on_bar(tf, bar.ts_event, float(bar.close))
-            closed = bool(writes and writes[0][0] == f"footprint_vpoc_{tf}")
-            boundary = 8 + 5 * 7 if closed else len(writes)
-            for key, value in writes[:boundary]:
+            open_next, writes = self._engine.footprint_close(tf, bar.ts_event, float(bar.close))
+            for key, value in writes:
                 self._registry.set(key, value)
-            if closed:
+            if writes:
                 indicators = dict(writes[:8])
                 snapshot = FootprintSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=indicators, tf=tf)
                 self.publish_data(DataType(FootprintSnapshot, metadata={"tf": tf}), snapshot)
-            for key, value in writes[boundary:]:
-                self._registry.set(key, value)
+            if open_next:
+                for key, value in self._engine.footprint_open_next(tf, bar.ts_event):
+                    self._registry.set(key, value)
             return
         if self._native_slot in ("volume_profile", "bar_stats"):
             return

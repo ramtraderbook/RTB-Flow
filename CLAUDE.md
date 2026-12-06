@@ -629,6 +629,17 @@ Fuente de verdad: `_HASHED_INDICATOR_DIRS` / `_HASHED_SPECIFIC_FILES` y
 
 ### ⛔ Invalida el cache
 
+Con `RTB_NATIVE_ENGINE` vacío (Python por default), se hashean los directorios y
+archivos listados abajo, además de los campos relevantes de config, la versión
+esquema y la versión de NautilusTrader. Esta rama modifica cuatro inputs de esa
+superficie: `backend_nautilus/backtest/engine_runner.py`,
+`backend_nautilus/backtest/actor_planner.py`,
+`backend_nautilus/indicators/base_accumulator_actor.py` y
+`backend_nautilus/indicators/general/ohlcv_actor.py`. Al integrar la rama cambia
+también el `code_hash` por default: todos los días de cache construidos antes
+quedan invalidados. Es consistente con la decisión del owner de hacer un único
+rebuild después de la migración.
+
 **Directorios completos** (walkeados con `rglob('*.py')`):
 
 ```
@@ -653,6 +664,21 @@ backend_nautilus/data/oi_lookup.py
 backend_nautilus/indicators/base_accumulator_actor.py
 backend_nautilus/indicators/errors.py
 ```
+
+**Selección nativa:** si `RTB_NATIVE_ENGINE` selecciona slots, la identidad
+agrega la selección ordenada y, además de la superficie Python anterior:
+
+- `backend_nautilus/indicators/native_engine_actor.py`;
+- `backend_nautilus/native/engine_native.py` y `backend_nautilus/native/footprint_native.py`;
+- `backend_nautilus/native/artifacts/<primeros-16-del-SHA256>/rtb_indicator_engine.pyd`,
+  cuyo SHA256 se verifica contra el pin;
+- el SHA256 de `backend_nautilus/native/engine/Cargo.toml`, `Cargo.lock` y
+  todos los archivos bajo `engine/src/**`, con rutas relativas y contenidos
+  normalizados a LF. El digest debe coincidir con `SOURCE_SHA256` o falla cerrado.
+
+La selección nativa tiene identidad separada; no implica que la paridad ya esté
+probada. Los archivos Python y el `.pyd` de esa lista se leen obligatoriamente
+cuando hay selección nativa.
 
 **Más dos palancas menos obvias:**
 
@@ -691,10 +717,16 @@ forma parte de `FULL_ACTOR_ORDER`. **Pero ojo:** registrar un actor depth NUEVO 
 ### Verificar el hash y la cobertura antes/después
 
 ```bash
-.venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
+# Python default (vacío), y selección nativa de los 27 slots; usar el Python del entorno instalado.
+RTB_NATIVE_ENGINE='' .venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
+RTB_NATIVE_ENGINE='absorption,aggressive,bar_stats,changepoint,cvd,delta,extras,flow_confluence,flow_ema,footprint,funding,general_accumulators,imbalance,level_rejection,liquidation,net_positions,ohlcv,oi_signals,oi_tracker,price_levels,sweep,technical,trapped,velocity,volume_profile,vwap,vwap_multiperiod' .venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
 
-.venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('2026-01-01','2026-10-26'); print(r.resolved_context.code_hash); print('uncovered:', len(r.uncovered_dates))"
+RTB_NATIVE_ENGINE='' .venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('2026-01-01','2026-10-26'); print(r.resolved_context.code_hash); print('uncovered:', len(r.uncovered_dates))"
 ```
+
+Para consultar cobertura nativa, ejecutar el comando de cobertura con la misma
+selección `RTB_NATIVE_ENGINE` del build. Estos ejemplos usan sintaxis de shell;
+en Windows `cmd` configurar la variable con `set` antes de invocar Python.
 
 Si el `code_hash` cambió y no lo esperabas, alguien tocó la superficie de arriba.
 

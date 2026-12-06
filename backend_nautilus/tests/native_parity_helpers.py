@@ -1,14 +1,11 @@
-"""Type-strict, NaN-stable comparison of ordered registry writes."""
-import math
+"""Type-strict, bit-exact comparison of ordered registry writes."""
+import struct
 
 
 def _normalize(value):
     kind = type(value).__name__
     if isinstance(value, float):
-        if math.isnan(value):
-            return kind, 'NaN'
-        if value == 0.0:
-            return kind, value, math.copysign(1.0, value)
+        return kind, struct.pack('>d', value)
     if isinstance(value, dict):
         return kind, [(_normalize(k), _normalize(v)) for k, v in value.items()]
     if isinstance(value, (list, tuple)):

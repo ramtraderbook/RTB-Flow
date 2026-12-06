@@ -24,8 +24,8 @@ impl Default for Aggressive {
     fn default() -> Self { Self { buckets: std::array::from_fn(|_|VecDeque::new()), recent:VecDeque::new(), recent_objects:VecDeque::new(), burst:VecDeque::new(), windows:std::array::from_fn(|_|VecDeque::new()), sums:[0.0;12], history:std::array::from_fn(|_|VecDeque::new()), sorted:std::array::from_fn(|_|std::array::from_fn(|_|Vec::new())), last_snap:[0.0;3], cache:[None;3], last_publish:-250, whale_sum:[0.0;2], burst_warned:false } }
 }
 impl Aggressive {
-    fn add(&mut self, py:Python<'_>, ts:i64, price:f64, qty:f64, maker:bool) -> PyResult<()> {
-        if qty < 0.01 {return Ok(());}
+    fn add(&mut self, py:Python<'_>, ts:i64, price:f64, qty:f64, maker:bool) -> PyResult<bool> {
+        if qty < 0.01 {return Ok(false);}
         let bucket = if qty >= 0.1 {if maker {1} else {0}} else if maker {3} else {2};
         let order=(ts,price,qty,bucket);
         self.buckets[bucket].push_back(order);
@@ -46,9 +46,9 @@ impl Aggressive {
         self.burst.push_back((now,bucket));
         if self.burst.len()==120000 && !self.burst_warned {
             self.burst_warned=true;
-            py.import("backend_nautilus.indicators.orderflow.aggressive")?.getattr("logger")?.call_method1("warning", ("AggressiveOrderTracker: _burst_window reached maxlen=%d — the heuristic cap (BURST_WINDOW_MAXLEN) was hit; events older than the newest %d may have been evicted before the 60s cutoff could prune them.",120000,120000))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
     fn raw(&mut self, w:usize, now:f64) -> Raw {
         let floor=now as i64;
@@ -104,9 +104,13 @@ impl Aggressive {
         Ok(d)
     }
     fn writes(py:Python<'_>,d:&Bound<'_,PyDict>)->PyResult<Vec<(usize,Py<PyAny>)>> {let mut out=Vec::new();for (i,k) in KEYS.iter().enumerate(){out.push((OFFSET+i,d.get_item(k)?.unwrap().unbind()));}let _=py;Ok(out)}
-    pub fn tick(&mut self,py:Python<'_>,ts_ns:i128,price:f64,qty:f64,maker:bool)->PyResult<Vec<(usize,Py<PyAny>)>> {
+    pub fn begin_tick(&mut self,py:Python<'_>,ts_ns:i128,price:f64,qty:f64,maker:bool)->PyResult<bool> {
+        let ts=ts_ns.div_euclid(1_000_000) as i64;
+        self.add(py,ts,price,qty,maker)
+    }
+    pub fn tick(&mut self,py:Python<'_>,ts_ns:i128)->PyResult<Vec<(usize,Py<PyAny>)>> {
         // For u64 nanosecond timestamps, milliseconds (and days) are < 2**63.
-        let ts=(ts_ns.div_euclid(1_000_000) as i64);self.add(py,ts,price,qty,maker)?;
+        let ts=ts_ns.div_euclid(1_000_000) as i64;
         if ts-self.last_publish<250 {return Ok(Vec::new());}self.last_publish=ts;
         let d=self.indicators(py,ts_ns as f64/1e9)?;Self::writes(py,&d)
     }

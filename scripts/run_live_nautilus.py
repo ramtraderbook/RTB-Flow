@@ -2842,15 +2842,20 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
     # so we sanitize the whole state dict before the atomic write.
-    from backend_nautilus.native.engine_provenance import engine_provenance
-    state = _sanitize_finite({
-        "indicator_engine": engine_provenance(),
-        "strategy": strategy,
-        "capital": round(capital, 4),
-        "position": position,
-        "saved_at": datetime.now(timezone.utc).isoformat(),
-    })
     try:
+        from backend_nautilus.native.engine_provenance import engine_provenance
+        provenance = engine_provenance()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Indicator engine provenance unavailable: %s", exc)
+        provenance = None
+    try:
+        state = _sanitize_finite({
+            "indicator_engine": provenance,
+            "strategy": strategy,
+            "capital": round(capital, 4),
+            "position": position,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        })
         _atomic_write_json(state_file, state)
         logging.getLogger(__name__).info(
             "Paper state saved: capital=%.2f position=%s", capital, position
@@ -5867,9 +5872,8 @@ def main() -> None:
     # Resolve the public owning loop before starting producer/watchdog threads.
     # New raw detectors never reach this point: the startup gate rejects them.
     l2_dispatcher = None
-    _layering_actor_inst = next(
-        (a for a in actors_all if type(a).__name__ == "LayeringActor"), None
-    ) if _layering_needed else None
+    from backend_nautilus.live.actor_lookup import find_actor
+    _layering_actor_inst = find_actor(actors_all, "layering") if _layering_needed else None
     if _layering_actor_inst is not None:
         from backend_nautilus.live.raw_l2_dispatch import create_layering_dispatcher
         l2_dispatcher = create_layering_dispatcher(node, _layering_actor_inst, registry, log)
@@ -5884,11 +5888,8 @@ def main() -> None:
     # Polls Binance Futures /fapi/v1/openInterest every 60s and injects the value
     # into OITrackerActor so OI indicators stay live beyond the initial parquet seed.
     oi_poller: Optional[_OIPollerThread] = None
-    # Find OITrackerActor in the actors list (index 4 by convention, but search to be safe)
-    _oi_actor_inst = next(
-        (a for a in actors_all if type(a).__name__ == "OITrackerActor"
-         or (type(a).__name__ == "NativeEngineActor" and getattr(a, "_native_slot", None) == "oi_tracker")), None
-    )
+    # The canonical slot works for both Python and native-hosted actors.
+    _oi_actor_inst = find_actor(actors_all, "oi_tracker")
     if _oi_actor_inst is not None:
         oi_poller = _OIPollerThread(
             _oi_actor_inst,
