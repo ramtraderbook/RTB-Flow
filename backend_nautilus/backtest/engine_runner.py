@@ -64,6 +64,71 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _BOUND_L2_COMPOSITION_PROVENANCE = object()
 
+
+def _make_ohlcv_actor(registry, data_dir=None):
+    """Select the OHLCV slot without changing its canonical plan name."""
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "ohlcv" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        cls = NativeEngineActor
+    else:
+        from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
+        cls = OHLCVActor
+    return cls(registry=registry, **({"data_dir": data_dir} if data_dir is not None else {}))
+
+
+def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "price_levels" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="price_levels", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.price_levels_actor import PriceLevelsActor
+    return PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
+def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "vwap_multiperiod" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="vwap_multiperiod", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
+    return VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
+def _make_aggressive_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "aggressive" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="aggressive", engine=engine)
+    from backend_nautilus.indicators.orderflow.aggressive_actor import AggressiveOrderTrackerActor
+    return AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+
+
+def _is_selected_ohlcv_actor(actor):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "ohlcv" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return type(actor) is NativeEngineActor and actor._native_slot == "ohlcv"
+    from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
+    return type(actor) is OHLCVActor
+
+
+def _canonical_actor_name(actor):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    selection = native_engine_selection()
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection:
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        if type(actor) is NativeEngineActor:
+            if actor._native_slot == "price_levels" and "price_levels" in selection:
+                return "PriceLevelsActor"
+            if actor._native_slot == "aggressive" and "aggressive" in selection:
+                return "AggressiveOrderTrackerActor"
+            if actor._native_slot == "vwap_multiperiod" and "vwap_multiperiod" in selection:
+                return "VwapMultiperiodActor"
+    if _is_selected_ohlcv_actor(actor):
+        return "OHLCVActor"
+    return type(actor).__name__
+
 # Canonical construction order for build_raw_actors_and_strategy's
 # actor_factories — kept as a standalone constant (not derived from the
 # factory list itself) so a test can assert the two stay in sync without
@@ -142,7 +207,7 @@ def bind_l2_composition(
             if self.bound_config() is not config or self._snapshot is None: raise ValueError("validated L2 binding identity is invalid")
             (registry, context, bundle, loaded, execution, mapping, mapping_items, macros, plan, plan_actors, actors, backtest, directory, name, mode, instrument, venue, sizing, bracket, maker, taker, base, insert, cancel) = self._snapshot
             required = {"registry", "backtest_config", "preloaded_strategies", "l2_execution_identity", "l2_actor_instances", "l2_instrument_id", "l2_venue", "l2_binding_capability"}
-            if (not required <= vars(config).keys() or config.l2_binding_capability is not self or config.registry is not registry or config.backtest_config is not backtest or config.preloaded_strategies is not mapping or config.l2_execution_identity is not execution or config.l2_actor_instances is not actors or (config.strategies_dir, config.strategy_name, config.execution_mode, config.l2_instrument_id, config.l2_venue) != (directory, name, mode, instrument, venue) or self._composition.context is not context or context.bundle is not bundle or self._composition.loaded_strategy is not loaded or context.loaded_strategy is not loaded or bundle.loaded_strategy is not loaded or context.execution_identity is not execution or tuple(loaded.strategies.items()) != mapping_items or tuple(item.macro_entry_gate_enabled for item in loaded.strategies.values()) != macros or self._composition.actor_plan is not plan or tuple(plan.actors) != plan_actors or tuple(type(actor).__name__ for actor in actors) != ("OHLCVActor", "TechnicalIndicatorsActor") or any(getattr(actor, "_registry", None) is not registry for actor in actors) or backtest.execution_mode != mode or (backtest.maker_fee, backtest.taker_fee) != (maker, taker) or (backtest.sizing_mode_override, backtest.fixed_usd_amount_override) != (sizing["mode"], sizing["value"]) or execution["sizing"] is not sizing or execution["bracket"] is not bracket or (execution["base_latency_ms"], execution["insert_latency_ms"], execution["cancel_latency_ms"]) != (base, insert, cancel)): raise ValueError("validated L2 binding was mutated")
+            if (not required <= vars(config).keys() or config.l2_binding_capability is not self or config.registry is not registry or config.backtest_config is not backtest or config.preloaded_strategies is not mapping or config.l2_execution_identity is not execution or config.l2_actor_instances is not actors or (config.strategies_dir, config.strategy_name, config.execution_mode, config.l2_instrument_id, config.l2_venue) != (directory, name, mode, instrument, venue) or self._composition.context is not context or context.bundle is not bundle or self._composition.loaded_strategy is not loaded or context.loaded_strategy is not loaded or bundle.loaded_strategy is not loaded or context.execution_identity is not execution or tuple(loaded.strategies.items()) != mapping_items or tuple(item.macro_entry_gate_enabled for item in loaded.strategies.values()) != macros or self._composition.actor_plan is not plan or tuple(plan.actors) != plan_actors or tuple(_canonical_actor_name(actor) for actor in actors) != ("OHLCVActor", "TechnicalIndicatorsActor") or any(getattr(actor, "_registry", None) is not registry for actor in actors) or backtest.execution_mode != mode or (backtest.maker_fee, backtest.taker_fee) != (maker, taker) or (backtest.sizing_mode_override, backtest.fixed_usd_amount_override) != (sizing["mode"], sizing["value"]) or execution["sizing"] is not sizing or execution["bracket"] is not bracket or (execution["base_latency_ms"], execution["insert_latency_ms"], execution["cancel_latency_ms"]) != (base, insert, cancel)): raise ValueError("validated L2 binding was mutated")
             return self._composition, actors
 
     if not isinstance(composition, BoundL2Composition):
@@ -159,7 +224,9 @@ def bind_l2_composition(
     actor_tuple = tuple(actors)
     if (
         tuple(composition.actor_plan.actors) != expected
-        or tuple(type(actor) for actor in actor_tuple) != (OHLCVActor, TechnicalIndicatorsActor)
+        or len(actor_tuple) != 2
+        or not _is_selected_ohlcv_actor(actor_tuple[0])
+        or type(actor_tuple[1]) is not TechnicalIndicatorsActor
         or any(getattr(actor, "_registry", None) is not registry for actor in actor_tuple)
     ):
         raise ValueError("bound L2 actor order or registry is invalid")
@@ -1012,7 +1079,7 @@ def build_registry_and_actors(
     # ── 2. OHLCVActor ─────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OHLCVActor...", flush=True)
-    ohlcv_actor = reg(OHLCVActor(registry=registry, data_dir=data_dir))
+    ohlcv_actor = reg(_make_ohlcv_actor(registry, data_dir))
     ohlcv_actor._setup_bar_types()
     for tf in _ALL_TFS:
         ohlcv_actor._is_warmed_up[tf] = True
@@ -1056,8 +1123,8 @@ def build_registry_and_actors(
     # ── 7. VwapMultiperiodActor ───────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding VwapMultiperiodActor...", flush=True)
-    vwap_mp_actor = reg(VwapMultiperiodActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    vwap_mp_actor = reg(_make_vwap_multiperiod_actor(
+        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None),
     ))
     try:
         vwap_mp_actor._seed()
@@ -1069,8 +1136,8 @@ def build_registry_and_actors(
     # ── 8. PriceLevelsActor ───────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding PriceLevelsActor...", flush=True)
-    price_levels_actor = reg(PriceLevelsActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    price_levels_actor = reg(_make_price_levels_actor(
+        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None),
     ))
     try:
         price_levels_actor._seed_from_klines()
@@ -1135,9 +1202,8 @@ def build_registry_and_actors(
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AggressiveOrderTrackerActor...", flush=True)
-    aggressive_actor = reg(AggressiveOrderTrackerActor(
-        registry=registry, data_dir=data_dir, strict_warmup=False,
-    ))
+    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
+    aggressive_actor = reg(_make_aggressive_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         aggressive_actor._bar_types[tf] = _agg_bar(instrument_id, tf)
 
@@ -1354,8 +1420,8 @@ def build_registry_and_actors(
     # actor_planner.FULL_ACTOR_ORDER. flow_ema_actor is constructed above but
     # deliberately absent from BOTH lists (message-bus consumer, FR-CF-1) —
     # included here explicitly so the canonical set stays complete.
-    _bar_names = {a.__class__.__name__ for a in actors_with_bar}
-    _tick_names = {a.__class__.__name__ for a in actors_tick}
+    _bar_names = {_canonical_actor_name(a) for a in actors_with_bar}
+    _tick_names = {_canonical_actor_name(a) for a in actors_tick}
     _constructed_names = _bar_names | _tick_names | {flow_ema_actor.__class__.__name__}
     _assert_canonical_actor_set(list(_constructed_names), context="build_registry_and_actors")
 
@@ -1540,8 +1606,7 @@ def build_raw_actors_and_strategy(
         if missing:
             raise ValueError("bound L2 actor requires unbound external data: " + ", ".join(missing))
         def make_ohlcv():
-            from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
-            return OHLCVActor(registry=registry)
+            return _make_ohlcv_actor(registry)
         def make_technical():
             from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
             return TechnicalIndicatorsActor(registry=registry)
@@ -1612,9 +1677,15 @@ def build_raw_actors_and_strategy(
         return needed is None or name in needed
 
     # ── Actor factory in canonical order ──
+    ohlcv_actor = _make_ohlcv_actor(registry, data_dir)
+    price_levels_actor = _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None))
+    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
+    aggressive_actor = _make_aggressive_actor(registry, data_dir, engine=shared_engine)
+    shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None)
+    vwap_mp_actor = _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("OHLCVActor", OHLCVActor(registry=registry, data_dir=data_dir)),
+        ("OHLCVActor", ohlcv_actor),
         ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
         ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
@@ -1622,15 +1693,15 @@ def build_raw_actors_and_strategy(
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.
         ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
         ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("VwapMultiperiodActor", VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
-        ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("VwapMultiperiodActor", vwap_mp_actor),
+        ("PriceLevelsActor", price_levels_actor),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
         ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=None if live_mode else replay_start_ms)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),
-        ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("AggressiveOrderTrackerActor", aggressive_actor),
         ("AbsorptionActor", AbsorptionActor(
             registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
         )),

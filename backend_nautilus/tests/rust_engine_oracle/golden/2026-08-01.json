@@ -1,0 +1,627 @@
+{
+  "day": "2026-08-01",
+  "coverage": {
+    "registry_writes": 91788993,
+    "attributed_registry_writes": 91788993,
+    "unattributed_registry_writes": 0,
+    "registry_writes_by_actor": {
+      "VWAPActor": 3281050,
+      "OHLCVActor": 11979060,
+      "BarStatsActor": 18364074,
+      "GeneralAccumulatorsActor": 8355,
+      "OITrackerActor": 3456,
+      "VolumeProfileActor": 12730377,
+      "VwapMultiperiodActor": 7874520,
+      "PriceLevelsActor": 17908628,
+      "FundingActor": 10,
+      "NetPositionsActor": 8,
+      "CVDActor": 5395,
+      "DeltaActor": 2001905,
+      "ChangepointActor": 1245,
+      "FlowEmaActor": 415,
+      "AggressiveOrderTrackerActor": 2235687,
+      "AbsorptionActor": 488731,
+      "ImbalanceActor": 1492278,
+      "TrappedActor": 6640,
+      "SweepActor": 3419286,
+      "FootprintActor": 5213707,
+      "AggTradeOrderFlowExtrasActor": 11710,
+      "TradeVelocityActor": 25917,
+      "LevelRejectionActor": 4723020,
+      "FlowConfluenceActor": 1245,
+      "OISignalsActor": 3735,
+      "LiquidationActor": 145,
+      "TechnicalIndicatorsActor": 8394,
+      "restore": 0,
+      "engine": 0
+    }
+  },
+  "global_registry": {
+    "writes": 91788993,
+    "sha256": "e4503519c5cd8afe48bb3766e228f2fc9a2207111b1e7e32fa35fb46cfa46997"
+  },
+  "format_version": 2,
+  "actors": {
+    "VWAPActor": {
+      "writes": 3281051,
+      "callback_writes": {
+        "on_trade_tick": 3281025,
+        "on_bar": 26
+      },
+      "sha256": "40e84adac81d3bc77ea520eb3abae7bf3bccab4ec8a6a76d4ae8017f84ca4a34",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "e33efcfded217a16c1c885eb9f09d909c6001a56d355625ac2eeff537c8270fe"
+        },
+        {
+          "write": 2000000,
+          "sha256": "abc871628854cdc6bc85e0f163f74ee9a11cfd81547b7f6a3276c06d2abacf45"
+        },
+        {
+          "write": 3000000,
+          "sha256": "38b6febd16154ebf368ce24e779e20624a0b5cae2d21877884d9e4e2bc7d108d"
+        }
+      ]
+    },
+    "OHLCVActor": {
+      "writes": 11979470,
+      "callback_writes": {
+        "on_trade_tick": 11976570,
+        "on_bar": 2900
+      },
+      "sha256": "3c143644287a5a43f9181ee3bbe08bb7f29621bea9ca9248a0e6f8ef6c8e365b",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "8348ad92970d21ab9f382dca063bb94983ac61fa2785283431387f3d51e2c2f4"
+        },
+        {
+          "write": 2000000,
+          "sha256": "2e4388d10363aee09a85ea2a6314e4ea78f7fd9850c104c43f1b8384ac8f9ca6"
+        },
+        {
+          "write": 3000000,
+          "sha256": "354a280580e4bdff626b56413894dbe95ad90caab628e5ee369465bbc706ddd8"
+        },
+        {
+          "write": 4000000,
+          "sha256": "f60fea87dce95f3402d0a85b289f7966bb5c6fb48279a9cd35994fb73901b0ec"
+        },
+        {
+          "write": 5000000,
+          "sha256": "bca4593a77005cd85267cc21bd20f3dd257a42e210c895cf89f7b386eb828801"
+        },
+        {
+          "write": 6000000,
+          "sha256": "2a02ec7b4e3eefaa64f59cb8ce21ba79469a7dabce562eed211d4ce5808ef68b"
+        },
+        {
+          "write": 7000000,
+          "sha256": "0e36909099a0d999fade1aad3936b667553553969a98610c0fbd4c3f95855a26"
+        },
+        {
+          "write": 8000000,
+          "sha256": "f3ff15a6ff67bd1fda8f4d2ff80ae09dbeb9ee1ef43a28113b84938100bf3a85"
+        },
+        {
+          "write": 9000000,
+          "sha256": "0e8fbe0042c08d803651bfc55cc2a71485709e81e8a0b43f5f31696849934149"
+        },
+        {
+          "write": 10000000,
+          "sha256": "b6c97f4d67ae939a1f80a9c4902b4c17180aebebc87713ca74345f38e1d63680"
+        },
+        {
+          "write": 11000000,
+          "sha256": "90ee236def87364b2097be99df7cdb0012e8f41d3c2b4533e0bb82d132cc09cb"
+        }
+      ]
+    },
+    "BarStatsActor": {
+      "writes": 18364074,
+      "callback_writes": {
+        "on_trade_tick": 18364074
+      },
+      "sha256": "2cb6282b0453927a5794c971063465b2a40e7a3df44b2d036bc0270cabb038cd",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "b4745334ea7214e79d420152c7b35b42d480914621c943be30fb6eaa28d10a94"
+        },
+        {
+          "write": 2000000,
+          "sha256": "72a014dc66e5d815444574544f12618abb85ff92787e16611d0b632ef3716975"
+        },
+        {
+          "write": 3000000,
+          "sha256": "e333976aaf5a873d6914a5601b7daada8b898ce8b225d5baf8f2de4ce0504335"
+        },
+        {
+          "write": 4000000,
+          "sha256": "0a2a1b8b4ae779abaff72f99b4a603ae288bbc2ca8d3e8c252af3699f4118130"
+        },
+        {
+          "write": 5000000,
+          "sha256": "ac8ec4c86c75cc81d428c45f03099ec1ddc2071c00bee1fdc8e51296cfe828d2"
+        },
+        {
+          "write": 6000000,
+          "sha256": "76090c3b870d70d194ee25777daae538bdb78a4ed335795e0f442aca4abc047c"
+        },
+        {
+          "write": 7000000,
+          "sha256": "13a4687d2d8375751bf7a7d4f339082c96f81f0f92b23380d78ed0939a0a5367"
+        },
+        {
+          "write": 8000000,
+          "sha256": "c300f9fdc191950b218ceb23974ce12fd7befd154dd99cb0e796d921dd608d58"
+        },
+        {
+          "write": 9000000,
+          "sha256": "61b0df52f185dce291528379e50306682885226fd341ef1215c7453dcc166d1a"
+        },
+        {
+          "write": 10000000,
+          "sha256": "96a49b2384ef0be2e212b88026aea916c342edc58d07ef2613ae272fb5568a71"
+        },
+        {
+          "write": 11000000,
+          "sha256": "c9c09e55beae34b63a0e928d0575ef41be4a382331e957bb633a9e539d5aaa7a"
+        },
+        {
+          "write": 12000000,
+          "sha256": "c70a980a6da47e7c59e3af0917de4c661a88dfb2ac56a66d9ba2feeb3c97b805"
+        },
+        {
+          "write": 13000000,
+          "sha256": "8abf54a894f288199b7226d69b5be7b72e774d7dff626083f497718069d0a88c"
+        },
+        {
+          "write": 14000000,
+          "sha256": "36978ff76301fa3caab954b991168e550a9b31ec823d2524590a358b455c5b02"
+        },
+        {
+          "write": 15000000,
+          "sha256": "0801904107529992e2ad03f3f27edd724cacaaa0894b807afb8ab66e9dc6c553"
+        },
+        {
+          "write": 16000000,
+          "sha256": "7271a047d873bc088ebf5f56279423f53b900ed6333c267658fba3d703815bf8"
+        },
+        {
+          "write": 17000000,
+          "sha256": "7e537ad91496b47c538aeef56a6554007a8ca005902e986cea82e69e0958f644"
+        },
+        {
+          "write": 18000000,
+          "sha256": "3464fcc6e466780e01de4d0013496438fdc5d68c9167e269b1119627c5e59534"
+        }
+      ]
+    },
+    "GeneralAccumulatorsActor": {
+      "writes": 9185,
+      "callback_writes": {
+        "on_start": 55,
+        "on_bar": 9130
+      },
+      "sha256": "d2b2fb063c5ea9670f62130280eae486142883d0a1628def323f2b3b5065bea7",
+      "checkpoints": []
+    },
+    "OITrackerActor": {
+      "writes": 3456,
+      "callback_writes": {
+        "on_trade_tick": 3456
+      },
+      "sha256": "65c2d6c7a895a1e00dade970d3fbcbfa2e03432a7443fa941bfb3415360da674",
+      "checkpoints": []
+    },
+    "VolumeProfileActor": {
+      "writes": 12730377,
+      "callback_writes": {
+        "on_trade_tick": 12730377
+      },
+      "sha256": "dd8c635ff0ce7134506d807232e49e35da90c702fb160bb4f4dbfcbbdc0afb20",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "2a88cd47cc613354400ca4b114bd2fbb6497ab82a8438abff0745010f0bf33e4"
+        },
+        {
+          "write": 2000000,
+          "sha256": "83c002e9ba89504bdba2e5be3e135aa46f640673047f3d0a6a62d2a1f6a815dc"
+        },
+        {
+          "write": 3000000,
+          "sha256": "6ff7e40f481381225d502e281db88cadc7c556743c769839721270e02ae41d73"
+        },
+        {
+          "write": 4000000,
+          "sha256": "2ae9ec7235e4f9bbcf911688c0b86b311a1f789971076fa636b6270c6c246fc0"
+        },
+        {
+          "write": 5000000,
+          "sha256": "59de3008b4dd81bc5aeb2c0ce3e9076a197bc90f263c656e2b0e023520257786"
+        },
+        {
+          "write": 6000000,
+          "sha256": "a4bf7fc178a7100d01cdafcb2497a0167e5a23c10ee518fb7eb2500ee00f940d"
+        },
+        {
+          "write": 7000000,
+          "sha256": "bba23ba0cc215c7cffddd4765e676a93d8d7826af63718bbbac955c266903ecd"
+        },
+        {
+          "write": 8000000,
+          "sha256": "163dbb15999fdf7259e15dc019d5c9a3cd0544f95668d867e809285e8f00e3ac"
+        },
+        {
+          "write": 9000000,
+          "sha256": "d3a8cc4b041a78023da6eb6d417252bc587b916faaad20c7c38e7c79b6a27255"
+        },
+        {
+          "write": 10000000,
+          "sha256": "c0831a7436ad1f89296ef09f92fe42c2db7f7df6fa2a14caa7ff784e40b8b83c"
+        },
+        {
+          "write": 11000000,
+          "sha256": "f18c7027af3aa4f9b10b8c5cee8088c07229489f785e59249794a20d795aa08b"
+        },
+        {
+          "write": 12000000,
+          "sha256": "0c882a779991ada68bfce2d93202c165d158cf74edab7558a36598ef9fd07240"
+        }
+      ]
+    },
+    "VwapMultiperiodActor": {
+      "writes": 7874520,
+      "callback_writes": {
+        "on_trade_tick": 7874460,
+        "on_bar": 60
+      },
+      "sha256": "318b2e677623047fcc967b3dc7659c0f8809c7d6a561aad2e457ca0a1414e479",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "4516cbaa078a4a8e151a8f06c2801fa774ddbb47ee903cb51a4ad4f10ea76fa2"
+        },
+        {
+          "write": 2000000,
+          "sha256": "2e667f9890cd3df28e03336e8588fee2e76240e9c1641065bd2319bc27d7bdb9"
+        },
+        {
+          "write": 3000000,
+          "sha256": "5aeed2eff8ea7ad4e85a054809141dbc94d7ee6012cd959cacc32c10b7806083"
+        },
+        {
+          "write": 4000000,
+          "sha256": "0cb522974debfd75eb3f59fcfea67bf6809fce5811b1d81ec0006efab09694ff"
+        },
+        {
+          "write": 5000000,
+          "sha256": "1ce13019a52867afa7007ac75826b02e665c27debfc53db2995fa2432de74ea5"
+        },
+        {
+          "write": 6000000,
+          "sha256": "e413ed2da4024506213c26f8fa23aa8f11cd982d3459f564808fc7348097f612"
+        },
+        {
+          "write": 7000000,
+          "sha256": "b8b438bba6f24e429b16118939f2029e64a0ea6e1aecdeec198f79ebc57733df"
+        }
+      ]
+    },
+    "PriceLevelsActor": {
+      "writes": 17909036,
+      "callback_writes": {
+        "on_trade_tick": 17893935,
+        "on_bar": 15101
+      },
+      "sha256": "457c09523ef5051fc2fbd24730632197efcb9e6c8d98a1451d8ae10349e0fd6e",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "b02cfb39bda4154de4eb16da5614a106848df754865e8a03ef6fbf61af2a6020"
+        },
+        {
+          "write": 2000000,
+          "sha256": "f6cf8e921666fbebab13809ba31724bfaaba6c9cf35d2ed7b5f615dfdbdaaca6"
+        },
+        {
+          "write": 3000000,
+          "sha256": "7d298cb0ec4cc0570ee9da0c9ca90691c18f20d037b851c5c3b271ef0e65d8c6"
+        },
+        {
+          "write": 4000000,
+          "sha256": "f8ca63bdadba81cfcdb4f11d88391d8426c2e8aa525bbc991e6ec1d7c45d1c2e"
+        },
+        {
+          "write": 5000000,
+          "sha256": "558d4c5e5a1abaa13abfff82ced96b5f450a79beb0abf88e51e762f3ff9d3392"
+        },
+        {
+          "write": 6000000,
+          "sha256": "12cda4d211e2cffa29bd01eebb58fa9d57e2a27980c60a9508d0a01d444ae9e0"
+        },
+        {
+          "write": 7000000,
+          "sha256": "26b840702224f73f3781b38b61cb926306b6fb93a650e7b41da8869a7b2a9d3e"
+        },
+        {
+          "write": 8000000,
+          "sha256": "0ac17441b359acbbfe986b0590b121bd7072a3ce4b30e85467def5fcd27388e4"
+        },
+        {
+          "write": 9000000,
+          "sha256": "01d9e804a0f7c6a00c7b407f1db1e889a0ef41d187cb04bcb59c4e2e7390a13d"
+        },
+        {
+          "write": 10000000,
+          "sha256": "901ed6e8d6c47a7e0d887f30e1d563d55018a6bbec563f2740a3f91a2dc1f826"
+        },
+        {
+          "write": 11000000,
+          "sha256": "568ed9234c69e5e8686c26e19c06c43c40e34456c97523bccb4e241e023b6f24"
+        },
+        {
+          "write": 12000000,
+          "sha256": "69837cfebdddf37cc552dff092180cd30767e9658e6912509aa8e17c8fc9d3a8"
+        },
+        {
+          "write": 13000000,
+          "sha256": "bf90209f52e45a6313eb96d0aeae4c872da2c7b54229c6fc8f36961c418f1b02"
+        },
+        {
+          "write": 14000000,
+          "sha256": "9fe69eb8287d06daad9bb9ed7246fbc86a79c0504e1748f8203041289dde96cb"
+        },
+        {
+          "write": 15000000,
+          "sha256": "4ee65a899db23069046e3bfe60b6e66d03dfe4036be086e163226397cc053c41"
+        },
+        {
+          "write": 16000000,
+          "sha256": "8e2067dd986aa27e75cef9f178da10cf1394c86e7b0372a0286ce592c44e014c"
+        },
+        {
+          "write": 17000000,
+          "sha256": "2db96c48609e120e0d0de8e0c19e60d9e7cef3b777e5256014a966dcd7735387"
+        }
+      ]
+    },
+    "FundingActor": {
+      "writes": 10,
+      "callback_writes": {
+        "on_start": 10
+      },
+      "sha256": "9a8c2c84628685d6941402aa2dffb5c9de15597fe1260ca9fa2e59d0915d31d8",
+      "checkpoints": []
+    },
+    "NetPositionsActor": {
+      "writes": 8,
+      "callback_writes": {
+        "on_start": 8
+      },
+      "sha256": "28c44217a89d98214e5f8f7cb3a5e9ef03472f2167223bbf5345058618224976",
+      "checkpoints": []
+    },
+    "CVDActor": {
+      "writes": 5810,
+      "callback_writes": {
+        "on_bar": 5810
+      },
+      "sha256": "ef228993edfcbe541a0080adfe1c7eb4ed97ec89578258108f7fb4ee7e549df2",
+      "checkpoints": []
+    },
+    "DeltaActor": {
+      "writes": 2002320,
+      "callback_writes": {
+        "on_trade_tick": 1996095,
+        "on_bar": 6225
+      },
+      "sha256": "e93cac2a37051826417aeb25d061ca4deed7623ed34af96e1e2f0d0d8f9baeb3",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "bb0df7a18ce31864a39d0342e358d70ede0fa088c216a2ec488dbc126f2ea98f"
+        },
+        {
+          "write": 2000000,
+          "sha256": "3b7049dc0a19be726536d3da6d0c802e6ac5d58dab9894dba0ed4f70119700a9"
+        }
+      ]
+    },
+    "ChangepointActor": {
+      "writes": 1245,
+      "callback_writes": {
+        "on_bar": 1245
+      },
+      "sha256": "4342efbf1da1b670802c3b45ae0a94b675df9dbe033bb2d46e019edba92af6da",
+      "checkpoints": []
+    },
+    "FlowEmaActor": {
+      "writes": 415,
+      "callback_writes": {
+        "on_data": 415
+      },
+      "sha256": "fbbabc426aaa4bbc2fe8a1e11789d53354e669e17e163a0ee7154ebe64992565",
+      "checkpoints": []
+    },
+    "AggressiveOrderTrackerActor": {
+      "writes": 2236095,
+      "callback_writes": {
+        "on_trade_tick": 2228751,
+        "on_bar": 7344
+      },
+      "sha256": "92f60bd6a85354eaf14863946e53a6f1b3b7303a5ae9b1b5a45ac09e0d525550",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "8ccb02f5de793ff2cc40da8d5da8483b2600477a4eed503dea13276efa6106ef"
+        },
+        {
+          "write": 2000000,
+          "sha256": "f9838ee2bf9cf1bd5a26af66466bbbc817b3d7bcb0bca6ec2895bf29bb2b5b61"
+        }
+      ]
+    },
+    "AbsorptionActor": {
+      "writes": 489146,
+      "callback_writes": {
+        "on_trade_tick": 483336,
+        "on_bar": 5810
+      },
+      "sha256": "e0da758f59c84a6ec4e9fa5f260c49893b0a34624ceef7aa7a86f447171f5d8c",
+      "checkpoints": []
+    },
+    "ImbalanceActor": {
+      "writes": 1492693,
+      "callback_writes": {
+        "on_trade_tick": 1485638,
+        "on_bar": 7055
+      },
+      "sha256": "f0a07b48b412621c6bd43050f704fb05776438aa3a0645dd00423071d30e2706",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "f1476770c25790e40b5c4d3f9c8add6eeeda410ed7aec2ae6acf73b77d13c34a"
+        }
+      ]
+    },
+    "TrappedActor": {
+      "writes": 7055,
+      "callback_writes": {
+        "on_bar": 7055
+      },
+      "sha256": "2f28ebb895461fa738324213a50405d56e70b3072a396f9377abda353cd31cf2",
+      "checkpoints": []
+    },
+    "SweepActor": {
+      "writes": 3419694,
+      "callback_writes": {
+        "on_trade_tick": 3408678,
+        "on_bar": 11016
+      },
+      "sha256": "3d91b98eca99a49e926978f0e01ee03cc5f946d0152b2552bf0ec31bcc90e4f4",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "b2d70d743bf70f2807982c80761061c725ec260a5736cd79ec84089d0117e458"
+        },
+        {
+          "write": 2000000,
+          "sha256": "c6f59a3cdd5ea71a1c04406b5e1db1e9e7f5a6f2e4aa1fc0319ebb0f89b956b9"
+        },
+        {
+          "write": 3000000,
+          "sha256": "c6bf40e91ef1ae4fc0d32391382b64286a7c2a7601ab833e288945a74e8a54cf"
+        }
+      ]
+    },
+    "FootprintActor": {
+      "writes": 5214122,
+      "callback_writes": {
+        "on_trade_tick": 5195862,
+        "on_bar": 18260
+      },
+      "sha256": "e63e7560b77049f8cd5120296c900b48cb51958f462b590c673700bdb8852d9f",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "ddef88839dd2a52ca0e0b5b22abe016166ab15082aeecbd4dc4443204177552f"
+        },
+        {
+          "write": 2000000,
+          "sha256": "de651ebab6001fd35c82d5360ca452eddd1a79b8c0c4df9549e2dda1c5efcc34"
+        },
+        {
+          "write": 3000000,
+          "sha256": "0007299d27aeaa4aaa62c411e3b91b02ca5188868e1d99889b8b1dc98631acb8"
+        },
+        {
+          "write": 4000000,
+          "sha256": "7e620395616fad9a8ad32c24cdf349dfa06fc640fc625cdf3ac7e5055799ced6"
+        },
+        {
+          "write": 5000000,
+          "sha256": "213a759e20532e4e3c3e09382943eea034e27bc719cb7928690a4273dbd2ee69"
+        }
+      ]
+    },
+    "AggTradeOrderFlowExtrasActor": {
+      "writes": 13205,
+      "callback_writes": {
+        "on_trade_tick": 8640,
+        "on_bar": 4565
+      },
+      "sha256": "33113eb4acab3c9f39346983df643585edf3a20b6d13858f4f52ae62d61257d5",
+      "checkpoints": []
+    },
+    "TradeVelocityActor": {
+      "writes": 25917,
+      "callback_writes": {
+        "on_trade_tick": 25917
+      },
+      "sha256": "e694b564f2f81d5d60e53cbaed192d97183ba4803a42e7ad702e3ddd7456406d",
+      "checkpoints": []
+    },
+    "LevelRejectionActor": {
+      "writes": 4723020,
+      "callback_writes": {
+        "on_trade_tick": 4721940,
+        "on_bar": 1080
+      },
+      "sha256": "13d08e1707d06e1086f8ba6a20edc70c176561ece52a3ccc5b549a4851849a79",
+      "checkpoints": [
+        {
+          "write": 1000000,
+          "sha256": "85f695b3bea5764e41ee986b2cb9fca8884f7b49176bb5b00886174a24127307"
+        },
+        {
+          "write": 2000000,
+          "sha256": "29f1607fb6393205081aecee467ebb47ea36024a02e1c6ed3c1ee65f762010e8"
+        },
+        {
+          "write": 3000000,
+          "sha256": "9f64ea8c9d6517e449124fe2ae4e65d8925666627437748597c3a6616be75c66"
+        },
+        {
+          "write": 4000000,
+          "sha256": "45bee4f6d91058f3b279845d1b4d0eb2684d9f885102ccae0c49a30b9965838c"
+        }
+      ]
+    },
+    "FlowConfluenceActor": {
+      "writes": 1245,
+      "callback_writes": {
+        "on_bar": 1245
+      },
+      "sha256": "b095364480707e30af748b32c07d58ae32e7df6c1a4164c218ea3dcfea8660c8",
+      "checkpoints": []
+    },
+    "OISignalsActor": {
+      "writes": 3735,
+      "callback_writes": {
+        "on_bar": 3735
+      },
+      "sha256": "58dd7022a21d3a83ee7cdb7f1829846f373329757855b922d9118ea45f6a7b41",
+      "checkpoints": []
+    },
+    "LiquidationActor": {
+      "writes": 145,
+      "callback_writes": {
+        "on_start": 145
+      },
+      "sha256": "d4dbb94261c62429186797bca09764e8ab956f4b1e185aa1bc740fe59e8f902d",
+      "checkpoints": []
+    },
+    "TechnicalIndicatorsActor": {
+      "writes": 8394,
+      "callback_writes": {
+        "on_bar": 8394
+      },
+      "sha256": "ece930fb96b8a5067874e0f927407a118e6f33c3ebd7d03c86bcbc354e61e47a",
+      "checkpoints": []
+    }
+  }
+}

@@ -2842,7 +2842,9 @@ def _save_state(state_file: str, strategy: str, capital: float, position: Any) -
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
     # so we sanitize the whole state dict before the atomic write.
+    from backend_nautilus.native.engine_provenance import engine_provenance
     state = _sanitize_finite({
+        "indicator_engine": engine_provenance(),
         "strategy": strategy,
         "capital": round(capital, 4),
         "position": position,
@@ -3030,6 +3032,8 @@ class _PublisherThread(threading.Thread):
         signing_key: Optional[tuple[str, bytes]] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
+        from backend_nautilus.native.engine_provenance import engine_provenance
+        self._indicator_engine = engine_provenance()
         self._strategy = strategy
         self._registry = registry
         self._args = args
@@ -3666,6 +3670,7 @@ class _PublisherThread(threading.Thread):
             _mode = "paper"
 
         snapshot = {
+            "indicator_engine": self._indicator_engine,
             "status": _status,
             "strategy": self._args.strategy,
             "symbol": "BTCUSDT-PERP",

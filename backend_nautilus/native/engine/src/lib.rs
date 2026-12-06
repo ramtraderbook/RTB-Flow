@@ -1,0 +1,132 @@
+//! Ordered OHLCV registry writes, matching the Python OHLCV actor.
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyTuple};
+use std::collections::VecDeque;
+mod price_levels;
+mod aggressive;
+mod vwap_multiperiod;
+
+const TF: [(&str, i64); 5] = [("5m", 300), ("15m", 900), ("1h", 3600), ("4h", 14400), ("1D", 86400)];
+type BarState = (f64, f64, f64, f64, f64, u64, i64);
+
+// Same exact-binary-significand algorithm as the BarStats native port.
+fn rounded(x: f64) -> f64 {
+    if !x.is_finite() { return x; }
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as u32;
+    if exponent >= 1075 { return x; }
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (significand, shift) = if exponent == 0 { (fraction, 1074) } else { ((1_u64 << 52) | fraction, 1075 - exponent) };
+    let scaled = u128::from(significand) * 10_000;
+    if shift >= 128 { return 0.0_f64.copysign(x); }
+    let whole = scaled >> shift;
+    let remainder = scaled - (whole << shift);
+    let half = 1_u128 << (shift - 1);
+    let integer = whole + u128::from(remainder > half || (remainder == half && whole & 1 == 1));
+    if integer <= 1_u128 << 53 { return (integer as f64 / 10_000.0).copysign(x); }
+    format!("{x:.4}").parse().expect("finite float")
+}
+
+#[derive(Clone)]
+struct Bar { open: f64, high: f64, low: f64, close: f64, volume: f64, count: u64, start: i64 }
+impl Bar {
+    fn new(price: f64, qty: f64, start: i64) -> Self { Self { open: price, high: price, low: price, close: price, volume: qty, count: 1, start } }
+    fn state(&self) -> BarState { (self.open, self.high, self.low, self.close, self.volume, self.count, self.start) }
+    fn from_state(s: BarState) -> Self { Self { open:s.0, high:s.1, low:s.2, close:s.3, volume:s.4, count:s.5, start:s.6 } }
+    fn dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("open", self.open)?; d.set_item("high", self.high)?; d.set_item("low", self.low)?;
+        d.set_item("close", self.close)?; d.set_item("volume", self.volume)?; d.set_item("trade_count", self.count)?;
+        d.set_item("period_start_ms", self.start)?; Ok(d)
+    }
+}
+
+#[pyclass(module = "rtb_indicator_engine")]
+struct IndicatorEngine { bars: Vec<Option<Bar>>, history: Vec<VecDeque<Bar>>, price_levels: price_levels::PriceLevels, aggressive: aggressive::Aggressive, vwap_multiperiod: vwap_multiperiod::VwapMultiperiod }
+#[pymethods]
+impl IndicatorEngine {
+    #[new]
+    fn new() -> Self { Self { bars: vec![None; 5], history: vec![VecDeque::new(); 5], price_levels: price_levels::PriceLevels::default(), aggressive: aggressive::Aggressive::default(), vwap_multiperiod: vwap_multiperiod::VwapMultiperiod::new() } }
+    fn key_table(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (tf, _) in TF { for suffix in ["open", "high", "low", "close", "volume", "current"] { keys.push(format!("ohlcv_{tf}_{suffix}")); } }
+        keys.push("ohlcv_close".into()); keys.extend(price_levels::keys()); keys.extend(aggressive::keys()); keys.extend(vwap_multiperiod::keys()); keys
+    }
+    fn on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, is_buyer_maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+        let _ = is_buyer_maker;
+        let ts_ms = ts_ns.div_euclid(1_000_000);
+        let mut writes = Vec::with_capacity(30);
+        for (i, (_, seconds)) in TF.iter().enumerate() {
+            let start = ts_ms.div_euclid(1000).div_euclid(*seconds) * seconds * 1000;
+            match &mut self.bars[i] {
+                None => self.bars[i] = Some(Bar::new(price, qty, start)),
+                Some(bar) if start > bar.start => {
+                    if self.history[i].len() == 100 { self.history[i].pop_front(); }
+                    self.history[i].push_back(bar.clone()); self.bars[i] = Some(Bar::new(price, qty, start));
+                }
+                Some(bar) => { if price > bar.high { bar.high = price; } if price < bar.low { bar.low = price; } bar.close = price; bar.volume += qty; bar.count += 1; }
+            }
+            let b = self.bars[i].as_ref().unwrap();
+            for (j, value) in [b.open, b.high, b.low, b.close, rounded(b.volume)].iter().enumerate() {
+                writes.push((i * 6 + j, value.into_pyobject(py)?.into_any().unbind()));
+            }
+            writes.push((i * 6 + 5, b.dict(py)?.into_any().unbind()));
+        }
+        Ok(writes)
+    }
+    fn on_bar(&self, tf_code: &str, _ts_event_ns: i64, o: f64, h: f64, l: f64, c: f64, v: f64) -> PyResult<Vec<(usize, f64)>> {
+        let Some(i) = TF.iter().position(|(tf, _)| *tf == tf_code) else { return Ok(Vec::new()); };
+        let mut w = Vec::new();
+        if c > 0.0 { w.push((30, c)); } if h > 0.0 { w.push((i*6+1, h)); }
+        if l > 0.0 { w.push((i*6+2, l)); } if o > 0.0 { w.push((i*6, o)); }
+        if c > 0.0 { w.push((i*6+3, c)); } if v >= 0.0 { w.push((i*6+4, v)); } Ok(w)
+    }
+    fn seed_price_levels(&mut self, py: Python<'_>, klines: &Bound<'_, PyAny>) -> PyResult<()> { self.price_levels.seed(py, klines) }
+    fn price_levels_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.price_levels.tick(py, ts_ns, price) }
+    fn price_levels_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i64, close: f64, high: f64, low: f64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.price_levels.bar(py, tf, ts_ns, close, high, low) }
+    fn aggressive_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64, maker: bool) -> PyResult<Vec<(usize, Py<PyAny>)>> { self.aggressive.tick(py, ts_ns, price, qty, maker) }
+    fn aggressive_on_bar<'py>(&mut self, py: Python<'py>, tf: &str, ts_ns: i64) -> PyResult<(Vec<(usize, Py<PyAny>)>, Bound<'py, PyDict>)> { self.aggressive.bar(py, tf, ts_ns) }
+    fn seed_vwap_multiperiod(&mut self, py: Python<'_>, anchor_ms: i64, hourly: &Bound<'_, PyAny>, daily: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.vwap_multiperiod.seed(py, anchor_ms, hourly, daily)
+    }
+    fn vwap_multiperiod_on_trade(&mut self, py: Python<'_>, ts_ns: i64, price: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+        self.vwap_multiperiod.tick(py, ts_ns, price, qty)
+    }
+    fn vwap_multiperiod_on_bar(&mut self, py: Python<'_>, ts_ns: i64, high: f64, low: f64, close: f64, qty: f64) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+        self.vwap_multiperiod.bar(py, ts_ns, high, low, close, qty)
+    }
+    fn vwap_multiperiod_python_pow(&self, py: Python<'_>, base: f64, exponent: f64) -> PyResult<f64> {
+        vwap_multiperiod::python_pow(py, base, exponent)
+    }
+    fn vwap_multiperiod_west_step(&self, mu: f64, m2: f64, weight: f64, price: f64, qty: f64) -> (f64, f64) {
+        vwap_multiperiod::west_step(mu, m2, weight, price, qty)
+    }
+    fn history_lengths(&self) -> Vec<usize> {
+        self.history.iter().map(VecDeque::len).collect()
+    }
+    fn get_history<'py>(&self, py: Python<'py>, tf: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        match TF.iter().position(|(name, _)| *name == tf) { Some(i) => self.history[i].iter().map(|b| b.dict(py)).collect(), None => Ok(Vec::new()) }
+    }
+    fn on_period_close<'py>(&self, py: Python<'py>, tf: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match TF.iter().position(|(name, _)| *name == tf) { Some(i) => self.history[i].back().map(|b| b.dict(py)).transpose(), None => Ok(None) }
+    }
+    fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let bars: Vec<Option<BarState>> = self.bars.iter().map(|b| b.as_ref().map(Bar::state)).collect();
+        let hist: Vec<Vec<BarState>> = self.history.iter().map(|h| h.iter().map(Bar::state).collect()).collect();
+        Ok(py.import("pickle")?.call_method1("dumps", ((bars, hist, self.price_levels.state(), self.aggressive.state(), self.vwap_multiperiod.state()),))?.cast_into::<PyBytes>()?)
+    }
+    fn __setstate__(&mut self, py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+        let (bars, hist, levels, aggressive, vwap): (Vec<Option<BarState>>, Vec<Vec<BarState>>, price_levels::LevelState, aggressive::AggState, vwap_multiperiod::VwapState) = py.import("pickle")?.call_method1("loads", (data,))?.extract()?;
+        if bars.len() != 5 || hist.len() != 5 || hist.iter().any(|h| h.len() > 100) { return Err(PyValueError::new_err("invalid engine state")); }
+        self.bars = bars.into_iter().map(|b| b.map(Bar::from_state)).collect();
+        self.history = hist.into_iter().map(|h| h.into_iter().map(Bar::from_state).collect()).collect(); self.price_levels.restore(levels)?; self.aggressive.restore(aggressive)?; self.vwap_multiperiod.restore(py, vwap)?; Ok(())
+    }
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let restore = py.import("backend_nautilus.native.engine_native")?.getattr("_restore_engine")?;
+        PyTuple::new(py, [restore, PyTuple::new(py, [self.__getstate__(py)?])?.into_any()])
+    }
+}
+
+#[pymodule]
+fn rtb_indicator_engine(module: &Bound<'_, PyModule>) -> PyResult<()> { module.add_class::<IndicatorEngine>()?; Ok(()) }

@@ -1347,6 +1347,8 @@ def _save_outputs(
     # downstream --skip-existing fingerprint checks (e.g. scripts/latency_stress_sweep.py)
     # that reuse a cell's metrics.json and must be able to detect a stale/mismatched
     # cell (strategy, capital, leverage, date window). Metadata-only — no PnL/fill logic.
+    from backend_nautilus.native.engine_provenance import engine_provenance
+    metrics["indicator_engine"] = engine_provenance()
     metrics["execution_mode"] = execution_mode
     metrics["strategy"] = strategy_name
     metrics["capital"] = capital
