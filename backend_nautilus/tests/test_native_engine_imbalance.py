@@ -236,6 +236,23 @@ def test_host_seed_result_calculator_mutations_match_python(monkeypatch, tmp_pat
     assert actual.get_all_indicators('5m') == expected.get_all_indicators('5m')
 
 
+def test_reseed_detached_calculator_mutates_independently(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    actors = [ImbalanceActor(RecordingRegistry(), data_dir=tmp_path),
+              NativeEngineActor(RecordingRegistry(), data_dir=tmp_path, slot='imbalance')]
+    old = [a.seed_from_aggtrades([], replay_start_ms=300000, timeframes=('5m',)).calculator for a in actors]
+    new = [a.seed_from_aggtrades([], replay_start_ms=300000, timeframes=('5m',)).calculator for a in actors]
+    for i in range(5):
+        trade = dict(price=100. + i * 10, quantity=1., is_buyer_maker=False)
+        for calc in old:
+            calc.add_trade(trade)
+    assert old[1].get_current_indicators('5m') == old[0].get_current_indicators('5m')
+    assert new[1].get_current_indicators('5m') == new[0].get_current_indicators('5m') == {}
+    assert old[1].close_period('5m') == old[0].close_period('5m')
+    assert new[1].get_all_indicators('5m') == new[0].get_all_indicators('5m')
+
+
 def test_negative_zero_price_level_matches_python_bits():
     import math
     actor, registry, engine = pair()
