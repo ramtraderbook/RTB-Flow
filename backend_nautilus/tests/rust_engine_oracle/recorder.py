@@ -7,6 +7,8 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
+import struct
 from contextlib import contextmanager
 
 
@@ -19,6 +21,9 @@ def canonical(value):
     if isinstance(value, int):
         return ["int", str(value)]
     if isinstance(value, float):
+        # Preserve existing golden digests for non-NaNs; repr is injective there.
+        if math.isnan(value):
+            return ["float", "nan:" + struct.pack(">d", value).hex()]
         return ["float", repr(value)]
     if isinstance(value, str):
         return ["str", value]
