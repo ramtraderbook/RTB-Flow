@@ -79,7 +79,7 @@ impl Aggressive {
         if n<5 {for k in keys {d.set_item(k,py.None())?;} d.set_item("regime",py.None())?;d.set_item("dominant","NEUTRAL")?;d.set_item("bars_history",n)?;return Ok(d);}
         let cur=[raw.0 as f64,raw.1 as f64,raw.2 as f64,raw.3 as f64,(raw.0+raw.1) as f64,(raw.2+raw.3) as f64,raw.4,raw.5];
         let mut ranks=[0.0;8];
-        for j in 0..8 {ranks[j]=self.sorted[w][j].partition_point(|x|*x<cur[j]) as f64 / n as f64 * 100.0;let rounded=py.import("builtins")?.getattr("round")?.call1((ranks[j],1))?;d.set_item(keys[j],rounded)?;}
+        for j in 0..8 {ranks[j]=self.sorted[w][j].partition_point(|x|*x<cur[j]) as f64 / n as f64 * 100.0;let rounded=super::pynum::py_round(ranks[j],1)?;d.set_item(keys[j],rounded)?;}
         let regime=if ranks[4]>=95.0 {"EXTREME"} else if ranks[4]>=80.0 {"HIGH"} else if ranks[4]>=60.0 {"ABOVE_AVG"} else if ranks[4]>=40.0 {"NORMAL"} else {"LOW"};
         let dominant=if raw.4>raw.5*1.3 {"BUY"} else if raw.5>raw.4*1.3 {"SELL"} else {"NEUTRAL"};
         d.set_item("regime",regime)?;d.set_item("dominant",dominant)?;d.set_item("bars_history",n)?;d.set_item("whale_buy_now",raw.0)?;d.set_item("whale_sell_now",raw.1)?;d.set_item("whale_vol_buy",raw.4)?;d.set_item("whale_vol_sell",raw.5)?;Ok(d)

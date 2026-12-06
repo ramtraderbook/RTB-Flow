@@ -65,16 +65,25 @@ logger = logging.getLogger(__name__)
 _BOUND_L2_COMPOSITION_PROVENANCE = object()
 
 
-def _make_ohlcv_actor(registry, data_dir=None):
+def _make_ohlcv_actor(registry, data_dir=None, engine=None):
     """Select the OHLCV slot without changing its canonical plan name."""
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "ohlcv" in native_engine_selection():
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
-        cls = NativeEngineActor
+        return NativeEngineActor(registry=registry, engine=engine, **({"data_dir": data_dir} if data_dir is not None else {}))
     else:
         from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
         cls = OHLCVActor
     return cls(registry=registry, **({"data_dir": data_dir} if data_dir is not None else {}))
+
+
+def _make_bar_stats_actor(registry, data_dir, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "bar_stats" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="bar_stats", engine=engine)
+    from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
+    return BarStatsActor(registry=registry, data_dir=data_dir)
 
 
 def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
@@ -86,6 +95,15 @@ def _make_price_levels_actor(registry, data_dir, replay_start_ms, engine=None):
     return PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
+def _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "volume_profile" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="volume_profile", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
+    return VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
 def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=None):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     if "vwap_multiperiod" in native_engine_selection():
@@ -93,6 +111,24 @@ def _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=Non
         return NativeEngineActor(registry=registry, data_dir=data_dir, slot="vwap_multiperiod", engine=engine, replay_start_ms=replay_start_ms)
     from backend_nautilus.indicators.general.vwap_multiperiod_actor import VwapMultiperiodActor
     return VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
+
+
+def _make_sweep_actor(registry, data_dir, engine=None, replay_start_ms=0):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "sweep" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="sweep", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
+    return SweepActor(registry=registry, data_dir=data_dir)
+
+
+def _make_footprint_actor(registry, data_dir, replay_start_ms, engine=None):
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    if "footprint" in native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+        return NativeEngineActor(registry=registry, data_dir=data_dir, slot="footprint", engine=engine, replay_start_ms=replay_start_ms)
+    from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
+    return FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)
 
 
 def _make_aggressive_actor(registry, data_dir, engine=None):
@@ -116,15 +152,23 @@ def _is_selected_ohlcv_actor(actor):
 def _canonical_actor_name(actor):
     from backend_nautilus.backtest.actor_planner import native_engine_selection
     selection = native_engine_selection()
-    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection:
+    if "price_levels" in selection or "aggressive" in selection or "vwap_multiperiod" in selection or "volume_profile" in selection or "bar_stats" in selection or "footprint" in selection or "sweep" in selection:
         from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
         if type(actor) is NativeEngineActor:
+            if actor._native_slot == "sweep" and "sweep" in selection:
+                return "SweepActor"
+            if actor._native_slot == "footprint" and "footprint" in selection:
+                return "FootprintActor"
+            if actor._native_slot == "bar_stats" and "bar_stats" in selection:
+                return "BarStatsActor"
             if actor._native_slot == "price_levels" and "price_levels" in selection:
                 return "PriceLevelsActor"
             if actor._native_slot == "aggressive" and "aggressive" in selection:
                 return "AggressiveOrderTrackerActor"
             if actor._native_slot == "vwap_multiperiod" and "vwap_multiperiod" in selection:
                 return "VwapMultiperiodActor"
+            if actor._native_slot == "volume_profile" and "volume_profile" in selection:
+                return "VolumeProfileActor"
     if _is_selected_ohlcv_actor(actor):
         return "OHLCVActor"
     return type(actor).__name__
@@ -1065,6 +1109,11 @@ def build_registry_and_actors(
         return actor
 
     registry = RegistryAdapter()
+    from backend_nautilus.backtest.actor_planner import native_engine_selection
+    shared_engine = None
+    if native_engine_selection():
+        from backend_nautilus.indicators.native_engine_actor import load_native, NATIVE_ENGINE_SHA256
+        shared_engine = load_native(NATIVE_ENGINE_SHA256).IndicatorEngine()
 
     # ── 1. VWAPActor ──────────────────────────────────────────────────────────
     if verbose:
@@ -1079,7 +1128,7 @@ def build_registry_and_actors(
     # ── 2. OHLCVActor ─────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OHLCVActor...", flush=True)
-    ohlcv_actor = reg(_make_ohlcv_actor(registry, data_dir))
+    ohlcv_actor = reg(_make_ohlcv_actor(registry, data_dir, engine=shared_engine))
     ohlcv_actor._setup_bar_types()
     for tf in _ALL_TFS:
         ohlcv_actor._is_warmed_up[tf] = True
@@ -1087,7 +1136,7 @@ def build_registry_and_actors(
     # ── 3. BarStatsActor ──────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding BarStatsActor...", flush=True)
-    bar_stats_actor = reg(BarStatsActor(registry=registry, data_dir=data_dir))
+    bar_stats_actor = reg(_make_bar_stats_actor(registry, data_dir, engine=shared_engine))
     bar_stats_actor._setup_bar_types()
     bar_stats_actor._seed_all()
 
@@ -1111,8 +1160,8 @@ def build_registry_and_actors(
     # ── 6. VolumeProfileActor ─────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding VolumeProfileActor...", flush=True)
-    vol_profile_actor = reg(VolumeProfileActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    vol_profile_actor = reg(_make_volume_profile_actor(
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms, engine=shared_engine,
     ))
     try:
         vol_profile_actor._seed()
@@ -1124,7 +1173,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding VwapMultiperiodActor...", flush=True)
     vwap_mp_actor = reg(_make_vwap_multiperiod_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=shared_engine,
     ))
     try:
         vwap_mp_actor._seed()
@@ -1137,7 +1186,7 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Seeding PriceLevelsActor...", flush=True)
     price_levels_actor = reg(_make_price_levels_actor(
-        registry, data_dir, replay_start_ms, engine=getattr(ohlcv_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None),
+        registry, data_dir, replay_start_ms, engine=shared_engine,
     ))
     try:
         price_levels_actor._seed_from_klines()
@@ -1202,7 +1251,6 @@ def build_registry_and_actors(
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AggressiveOrderTrackerActor...", flush=True)
-    shared_engine = getattr(ohlcv_actor, "_engine", None) or getattr(vwap_mp_actor, "_engine", None) or getattr(price_levels_actor, "_engine", None)
     aggressive_actor = reg(_make_aggressive_actor(registry, data_dir, engine=shared_engine))
     for tf in _AGG_TFS:
         aggressive_actor._bar_types[tf] = _agg_bar(instrument_id, tf)
@@ -1258,7 +1306,7 @@ def build_registry_and_actors(
     # ── 15. SweepActor ────────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding SweepActor...", flush=True)
-    sweep_actor = reg(SweepActor(registry=registry, data_dir=data_dir))
+    sweep_actor = reg(_make_sweep_actor(registry, data_dir, engine=shared_engine, replay_start_ms=replay_start_ms))
     for tf in _AGG_TFS:
         sweep_actor._bar_types[tf] = _sweep_bar(instrument_id, tf)
 
@@ -1269,12 +1317,13 @@ def build_registry_and_actors(
     # publish the current-period values before LevelRejection consumes them.
     if verbose:
         print("[RUNNER] Seeding FootprintActor...", flush=True)
-    footprint_actor = reg(FootprintActor(
-        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
-    ))
+    footprint_actor = reg(_make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine))
     try:
-        footprint_actor._open_all_periods(replay_start_ms)
-        footprint_actor._seed_live_bars()
+        if getattr(footprint_actor, "_native_slot", None) == "footprint":
+            footprint_actor._seed_footprint()
+        else:
+            footprint_actor._open_all_periods(replay_start_ms)
+            footprint_actor._seed_live_bars()
     except Exception as exc:
         logger.debug("FootprintActor seed warn: %s", exc)
     for tf in _ALL_TFS:
@@ -1683,16 +1732,24 @@ def build_raw_actors_and_strategy(
     aggressive_actor = _make_aggressive_actor(registry, data_dir, engine=shared_engine)
     shared_engine = shared_engine or getattr(aggressive_actor, "_engine", None)
     vwap_mp_actor = _make_vwap_multiperiod_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
+    shared_engine = shared_engine or getattr(vwap_mp_actor, "_engine", None)
+    bar_stats_actor = _make_bar_stats_actor(registry, data_dir, engine=shared_engine)
+    shared_engine = shared_engine or getattr(bar_stats_actor, "_engine", None)
+    vol_profile_actor = _make_volume_profile_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
+    shared_engine = shared_engine or getattr(vol_profile_actor, "_engine", None)
+    sweep_actor = _make_sweep_actor(registry, data_dir, engine=shared_engine, replay_start_ms=replay_start_ms)
+    shared_engine = shared_engine or getattr(sweep_actor, "_engine", None)
+    footprint_actor = _make_footprint_actor(registry, data_dir, replay_start_ms, engine=shared_engine)
     actor_factories: list[tuple[str, Any]] = [
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("OHLCVActor", ohlcv_actor),
-        ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
+        ("BarStatsActor", bar_stats_actor),
         ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.
         ("OITrackerActor", OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=(0 if live_mode else replay_start_ms))),
-        ("VolumeProfileActor", VolumeProfileActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("VolumeProfileActor", vol_profile_actor),
         ("VwapMultiperiodActor", vwap_mp_actor),
         ("PriceLevelsActor", price_levels_actor),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
@@ -1712,8 +1769,8 @@ def build_raw_actors_and_strategy(
             replay_start_ms=replay_start_ms,
         )),
         ("TrappedActor", TrappedActor(registry=registry, data_dir=data_dir)),
-        ("SweepActor", SweepActor(registry=registry, data_dir=data_dir)),
-        ("FootprintActor", FootprintActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
+        ("SweepActor", sweep_actor),
+        ("FootprintActor", footprint_actor),
         ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
         ("TradeVelocityActor", TradeVelocityActor(registry=registry)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),

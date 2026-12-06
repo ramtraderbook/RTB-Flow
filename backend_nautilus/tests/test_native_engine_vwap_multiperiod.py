@@ -97,28 +97,19 @@ def test_vwap_nan_stretch_matches_reference():
     assert values["vwap_semiannual_stretch"] == _stretch(float("nan"), 100.0, 10.0)
 
 
-def test_vwap_daily_statistics_recomputed_only_at_daily_close(monkeypatch):
-    import builtins
-
+def test_vwap_daily_statistics_recomputed_only_at_daily_close():
     anchor = ns("2026-12-30T12:00:00") // 1_000_000
-    original_pow = builtins.pow
-    calls = []
-    def count_pow(base, exponent):
-        calls.append((base, exponent))
-        return original_pow(base, exponent)
-    monkeypatch.setattr(builtins, "pow", count_pow)
     for days in (2, 180, 364):
         daily = [{"timestamp": anchor - 86400000 * i, "high": 90.0 + i % 2 * 20, "low": 90.0 + i % 2 * 20, "close": 90.0 + i % 2 * 20, "volume": 1.0} for i in range(1, days + 1)]
         engine = IndicatorEngine()
         engine.seed_vwap_multiperiod(anchor, [], daily)
-        calls.clear()
+        before = engine.vwap_multiperiod_daily_recomputes()
         for i in range(100):
             engine.vwap_multiperiod_on_trade((anchor + i * 250) * 1_000_000, 100.0, 0.0)
-        assert calls == []
+        assert engine.vwap_multiperiod_daily_recomputes() == before
         for day in (1, 2):
-            calls.clear()
             engine.vwap_multiperiod_on_bar((anchor + day * 86400000) * 1_000_000, 101.0, 99.0, 100.0, 1.0)
-            assert len(calls) == 2
+            assert engine.vwap_multiperiod_daily_recomputes() == before + day
 
 
 

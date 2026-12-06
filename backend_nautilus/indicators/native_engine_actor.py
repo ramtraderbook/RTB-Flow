@@ -9,22 +9,28 @@ from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor, OHLCVSna
 from backend_nautilus.indicators.general.price_levels_actor import (
     PriceLevelsActor, PriceLevelsSnapshot, _bar_type_to_tf as _price_tf,
 )
+from backend_nautilus.data.oi_lookup import OILookup
+from backend_nautilus.indicators.general.bar_stats_actor import logger as bar_stats_logger
 from backend_nautilus.data.klines import aggregate_klines_1h
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import _make_bar_type_1d
+from backend_nautilus.indicators.general.volume_profile_actor import VolumeProfileActor
+from backend_nautilus.indicators.general.volume_profile_history import daily_refresh_windows
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor, AggressiveSnapshot, _bar_type_to_snapshot_tf,
 )
+from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor, FootprintSnapshot, _bar_type_to_tf as _footprint_tf
+from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor, SweepSnapshot, _bar_type_to_tf as _sweep_tf
 from backend_nautilus.native.engine_native import load_native
 
-NATIVE_ENGINE_SHA256 = "6272cd2b5b08d25cdafad7b9b690d76859eb6891031339a296dc316f7d88fd19"
+NATIVE_ENGINE_SHA256 = "fcde75bc95c49dbeebef4aa7b5c68b1f8bf672ce31be487c3977d673bc50c956"
 
 
 class NativeEngineActor(OHLCVActor):
     """Use the same subscriptions and published data as OHLCVActor."""
 
     def __init__(self, *args, slot="ohlcv", engine=None, replay_start_ms=0, **kwargs):
-        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor"}
+        slots = {"ohlcv": "OHLCVActor", "price_levels": "PriceLevelsActor", "aggressive": "AggressiveOrderTrackerActor", "vwap_multiperiod": "VwapMultiperiodActor", "volume_profile": "VolumeProfileActor", "bar_stats": "BarStatsActor", "footprint": "FootprintActor", "sweep": "SweepActor"}
         if slot not in slots:
             raise ValueError(f"unknown native engine slot: {slot}")
         self._native_slot = slot
@@ -35,9 +41,27 @@ class NativeEngineActor(OHLCVActor):
         self._replay_start_ms = replay_start_ms
         self._last_publish_ts_ms = -250
         self._bar_type_1d = None
+        self._vp_bars_1h = None
+        self._vp_bars_1d = None
+        self._vp_hour_bar = None
+        self._vp_day_bar = None
+        self._vp_refreshed_day_ms = 0
+        if slot == "bar_stats":
+            self._oi_lookup = OILookup(data_dir=self._data_dir, symbol="btcusdt")
+            self._warned_missing_oi = False
 
     def on_start(self):
-        if self._native_slot == "vwap_multiperiod":
+        if self._native_slot == "sweep":
+            self._engine.sweep_seed(self._replay_start_ms)
+            SweepActor.on_start(self)
+        elif self._native_slot == "footprint":
+            self._setup_bar_types()
+            self._seed_footprint()
+            self._subscribe_all()
+        elif self._native_slot == "volume_profile":
+            self._seed()
+            self.subscribe_trade_ticks(self._instrument_id)
+        elif self._native_slot == "vwap_multiperiod":
             self._bar_type_1d = _make_bar_type_1d(self._instrument_id)
             self._seed()
             self.subscribe_trade_ticks(self._instrument_id)
@@ -49,7 +73,28 @@ class NativeEngineActor(OHLCVActor):
         else:
             super().on_start()
 
+    def _seed_footprint(self):
+        if self._replay_start_ms <= 0:
+            return
+        reference = FootprintActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
+        reference._open_all_periods(self._replay_start_ms)
+        reference._seed_live_bars()
+        self._engine.footprint_seed_calculator(reference._calc)
+
     def _seed(self):
+        if self._native_slot == "volume_profile":
+            if self._replay_start_ms <= 0:
+                return
+            reference = VolumeProfileActor(self._registry, data_dir=self._data_dir, replay_start_ms=self._replay_start_ms)
+            reference._seed()
+            calc = reference._calc
+            self._engine.volume_profile_seed_trade_state(calc._trade_calcs, calc._bar_starts, calc._naked.get_all_by_category())
+            self._vp_bars_1h, self._vp_bars_1d = reference._bars_1h, reference._bars_1d
+            self._vp_hour_bar, self._vp_day_bar = reference._hour_bar, reference._day_bar
+            self._vp_refreshed_day_ms = reference._refreshed_day_ms
+            hourly, daily = daily_refresh_windows(self._vp_bars_1h or [], self._vp_bars_1d or [], self._vp_refreshed_day_ms)
+            self._engine.volume_profile_seed_klines(hourly, daily)
+            return
         if self._replay_start_ms > 0:
             hourly = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
             daily = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
@@ -65,7 +110,51 @@ class NativeEngineActor(OHLCVActor):
         for key_id, value in writes:
             self._registry.set(self._keys[key_id], value)
 
+    def _lookup_bar_stats_oi(self, period_start_ms):
+        value = self._oi_lookup.get(period_start_ms)
+        if value is not None:
+            self._warned_missing_oi = False
+        elif not self._warned_missing_oi:
+            bar_stats_logger.warning(
+                "BarStatsActor: no OI data for period_start_ms=%d - "
+                "skipping OI injection (NOT fabricating 0.0). Further "
+                "gaps in this contiguous window are silenced until "
+                "data resumes.", period_start_ms,
+            )
+            self._warned_missing_oi = True
+        return value
+
     def on_trade_tick(self, tick):
+        if self._native_slot == "sweep":
+            for key, value in self._engine.sweep_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "footprint":
+            if str(tick.trade_id).startswith("NATIVE-CLOSE-"):
+                return
+            for key, value in self._engine.footprint_on_trade(tick.ts_event, float(tick.price), float(tick.size), tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "bar_stats":
+            for key, value in self._engine.bar_stats_on_trade(
+                tick.ts_event, float(tick.price), float(tick.size),
+                tick.aggressor_side == AggressorSide.SELLER, self._lookup_bar_stats_oi,
+            ):
+                self._registry.set(key, value)
+            return
+        if self._native_slot == "volume_profile":
+            ms, price, qty = tick.ts_event // 1_000_000, float(tick.price), float(tick.size)
+            if self._vp_bars_1d is not None:
+                hour_ms, day_ms = ms - ms % 3_600_000, ms - ms % 86_400_000
+                self._vp_hour_bar = VolumeProfileActor._roll_bar(self._vp_hour_bar, hour_ms, price, qty, self._vp_bars_1h)
+                self._vp_day_bar = VolumeProfileActor._roll_bar(self._vp_day_bar, day_ms, price, qty, self._vp_bars_1d)
+                if day_ms > self._vp_refreshed_day_ms:
+                    hourly, daily = daily_refresh_windows(self._vp_bars_1h or [], self._vp_bars_1d or [], day_ms)
+                    self._engine.volume_profile_seed_klines(hourly, daily)
+                    self._vp_refreshed_day_ms = day_ms
+            for key, value in self._engine.volume_profile_on_trade(tick.ts_event, price, qty, tick.aggressor_side == AggressorSide.SELLER):
+                self._registry.set(key, value)
+            return
         if self._native_slot == "vwap_multiperiod":
             self._apply(self._engine.vwap_multiperiod_on_trade(tick.ts_event, float(tick.price), float(tick.size)))
             return
@@ -80,6 +169,34 @@ class NativeEngineActor(OHLCVActor):
             self._history_len[tf] = length
 
     def on_bar(self, bar):
+        if self._native_slot == "sweep":
+            tf = _sweep_tf(bar.bar_type)
+            if tf is None:
+                return
+            writes = self._engine.sweep_on_bar(tf, bar.ts_event, float(bar.close))
+            for key, value in writes:
+                self._registry.set(key, value)
+            snapshot = SweepSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=dict(writes), tf=tf)
+            self.publish_data(DataType(SweepSnapshot, metadata={"tf": tf}), snapshot)
+            return
+        if self._native_slot == "footprint":
+            tf = _footprint_tf(bar.bar_type)
+            if tf is None:
+                return
+            writes = self._engine.footprint_on_bar(tf, bar.ts_event, float(bar.close))
+            closed = bool(writes and writes[0][0] == f"footprint_vpoc_{tf}")
+            boundary = 8 + 5 * 7 if closed else len(writes)
+            for key, value in writes[:boundary]:
+                self._registry.set(key, value)
+            if closed:
+                indicators = dict(writes[:8])
+                snapshot = FootprintSnapshot(instrument_id=INSTRUMENT_ID_STR, ts_event=bar.ts_event, ts_init=bar.ts_init, indicators=indicators, tf=tf)
+                self.publish_data(DataType(FootprintSnapshot, metadata={"tf": tf}), snapshot)
+            for key, value in writes[boundary:]:
+                self._registry.set(key, value)
+            return
+        if self._native_slot in ("volume_profile", "bar_stats"):
+            return
         if self._native_slot == "vwap_multiperiod":
             if self._bar_type_1d is not None and bar.bar_type == self._bar_type_1d:
                 self._apply(self._engine.vwap_multiperiod_on_bar(bar.ts_event, float(bar.high), float(bar.low), float(bar.close), float(bar.volume)))
@@ -112,7 +229,9 @@ class NativeEngineActor(OHLCVActor):
                                      ts_event=bar.ts_event, ts_init=bar.ts_init, bar_dict=closed)
             self.publish_data(DataType(OHLCVSnapshot, metadata={"tf": tf}), snapshot)
 
-    def get_history(self, tf):
+    def get_history(self, tf, bars=24):
+        if self._native_slot == "bar_stats":
+            return self._engine.bar_stats_history(tf, bars)
         return self._engine.get_history(tf)
 
     def on_period_close(self, tf):
