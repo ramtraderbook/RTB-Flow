@@ -1,0 +1,1123 @@
+{
+  "consumer": "rest_endpoints",
+  "timeframes": [
+    "5m",
+    "15m",
+    "1h",
+    "4h",
+    "1D",
+    "1W",
+    "1M",
+    "6M",
+    "1Y"
+  ],
+  "keys": [
+    {
+      "key": "naked_vpocs_daily",
+      "source": "backend/api/routes.py:572",
+      "note": "renamed to daily; optional; default on falsy"
+    },
+    {
+      "key": "naked_vpocs_weekly",
+      "source": "backend/api/routes.py:573",
+      "note": "renamed to weekly; optional; default on falsy"
+    },
+    {
+      "key": "naked_vpocs_monthly",
+      "source": "backend/api/routes.py:574",
+      "note": "renamed to monthly; optional; default on falsy"
+    },
+    {
+      "key": "naked_vpoc_nearest",
+      "source": "backend/api/routes.py:575",
+      "note": "renamed to nearest; optional"
+    },
+    {
+      "key": "naked_vpoc_daily_tap",
+      "source": "backend/api/routes.py:577",
+      "note": "renamed to daily; optional; default on falsy"
+    },
+    {
+      "key": "naked_vpoc_weekly_tap",
+      "source": "backend/api/routes.py:578",
+      "note": "renamed to weekly; optional; default on falsy"
+    },
+    {
+      "key": "naked_vpoc_monthly_tap",
+      "source": "backend/api/routes.py:579",
+      "note": "renamed to monthly; optional; default on falsy"
+    },
+    {
+      "key": "oi_current",
+      "source": "backend/api/routes.py:645",
+      "note": "optional"
+    },
+    {
+      "key": "oi_trend_1h",
+      "source": "backend/api/routes.py:646",
+      "note": "optional"
+    },
+    {
+      "key": "oi_trend_4h",
+      "source": "backend/api/routes.py:647",
+      "note": "optional"
+    },
+    {
+      "key": "oi_change_1h_pct",
+      "source": "backend/api/routes.py:648",
+      "note": "optional"
+    },
+    {
+      "key": "oi_change_4h_pct",
+      "source": "backend/api/routes.py:649",
+      "note": "optional"
+    },
+    {
+      "key": "oi_change_day_pct",
+      "source": "backend/api/routes.py:650",
+      "note": "optional"
+    },
+    {
+      "key": "oi_high_24h",
+      "source": "backend/api/routes.py:651",
+      "note": "optional"
+    },
+    {
+      "key": "oi_low_24h",
+      "source": "backend/api/routes.py:652",
+      "note": "optional"
+    },
+    {
+      "key": "oi_percentile_24h",
+      "source": "backend/api/routes.py:653",
+      "note": "optional"
+    },
+    {
+      "key": "oi_percentile_week",
+      "source": "backend/api/routes.py:654",
+      "note": "optional"
+    },
+    {
+      "key": "oi_divergence",
+      "source": "backend/api/routes.py:655",
+      "note": "optional"
+    },
+    {
+      "key": "oi_flush",
+      "source": "backend/api/routes.py:656",
+      "note": "optional"
+    },
+    {
+      "key": "timestamp",
+      "source": "backend/api/routes.py:657",
+      "note": "optional"
+    },
+    {
+      "key": "vwap_weekly_tap",
+      "source": "backend/api/routes.py:771",
+      "note": "renamed to weekly; optional; default on falsy"
+    },
+    {
+      "key": "vwap_monthly_tap",
+      "source": "backend/api/routes.py:772",
+      "note": "renamed to monthly; optional; default on falsy"
+    },
+    {
+      "key": "vwap_semiannual_tap",
+      "source": "backend/api/routes.py:773",
+      "note": "renamed to semiannual; optional; default on falsy"
+    },
+    {
+      "key": "vwap_annual_tap",
+      "source": "backend/api/routes.py:774",
+      "note": "renamed to annual; optional; default on falsy"
+    },
+    {
+      "key": "vpoc_{tf}_position",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:691",
+      "note": "renamed to vpoc_position; optional; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "vah_{tf}_position",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:692",
+      "note": "renamed to vah_position; optional; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "val_{tf}_position",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:693",
+      "note": "renamed to val_position; optional; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "vpoc_{tf}_tap",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:694",
+      "note": "renamed to vpoc_tap; optional; default on falsy; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "vah_{tf}_tap",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:695",
+      "note": "renamed to vah_tap; optional; default on falsy; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "val_{tf}_tap",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:696",
+      "note": "renamed to val_tap; optional; default on falsy; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "vpoc_{tf}",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:713",
+      "note": "renamed to vpoc; optional; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "vah_{tf}",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:714",
+      "note": "renamed to vah; optional; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "val_{tf}",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "backend/api/routes.py:715",
+      "note": "renamed to val; optional; VP timeframes 4h, 1D, 1W, 1M, 6M, 1Y"
+    },
+    {
+      "key": "vwap_weekly",
+      "source": "backend/api/routes.py:753",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_weekly_dev",
+      "source": "backend/api/routes.py:753",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_weekly_position",
+      "source": "backend/api/routes.py:753",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_weekly_1sd_upper",
+      "source": "backend/api/routes.py:744",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_weekly_1sd_lower",
+      "source": "backend/api/routes.py:745",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_weekly_2sd_upper",
+      "source": "backend/api/routes.py:746",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_weekly_2sd_lower",
+      "source": "backend/api/routes.py:747",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_monthly",
+      "source": "backend/api/routes.py:756",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_monthly_dev",
+      "source": "backend/api/routes.py:756",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_monthly_position",
+      "source": "backend/api/routes.py:756",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_monthly_1sd_upper",
+      "source": "backend/api/routes.py:744",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_monthly_1sd_lower",
+      "source": "backend/api/routes.py:745",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_monthly_2sd_upper",
+      "source": "backend/api/routes.py:746",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_monthly_2sd_lower",
+      "source": "backend/api/routes.py:747",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_semiannual",
+      "source": "backend/api/routes.py:759",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_semiannual_dev",
+      "source": "backend/api/routes.py:759",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_semiannual_position",
+      "source": "backend/api/routes.py:759",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_semiannual_1sd_upper",
+      "source": "backend/api/routes.py:744",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_semiannual_1sd_lower",
+      "source": "backend/api/routes.py:745",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_semiannual_2sd_upper",
+      "source": "backend/api/routes.py:746",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_semiannual_2sd_lower",
+      "source": "backend/api/routes.py:747",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_annual",
+      "source": "backend/api/routes.py:762",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_annual_dev",
+      "source": "backend/api/routes.py:762",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_annual_position",
+      "source": "backend/api/routes.py:762",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), nested period response"
+    },
+    {
+      "key": "vwap_annual_1sd_upper",
+      "source": "backend/api/routes.py:744",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_annual_1sd_lower",
+      "source": "backend/api/routes.py:745",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_annual_2sd_upper",
+      "source": "backend/api/routes.py:746",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "vwap_annual_2sd_lower",
+      "source": "backend/api/routes.py:747",
+      "note": "derived directly from vwap_multiperiod.get_indicators(price), optional nested SD response"
+    },
+    {
+      "key": "imbalance_buy_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:265",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_sell_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:266",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_buy_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:267",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_sell_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:268",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_buy_zones_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:269",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_sell_zones_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:270",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_stacked_buy_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:271",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_stacked_sell_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:272",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_stacked_buy_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:273",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_stacked_sell_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:274",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_stacked_buy_zone_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:275",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_stacked_sell_zone_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:276",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_dominant_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:277",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_diagonal_buy_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:278",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_diagonal_sell_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:279",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "imbalance_trend_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/imbalance.py:280",
+      "note": "returned by /indicators/orderflow/imbalances/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_buy_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:249",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_sell_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:250",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:251",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_avg_delta_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:252",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_buy_cluster_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:253",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_sell_cluster_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:254",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_buy_streak_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:255",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_sell_streak_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:256",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_buy_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:257",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_sell_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:258",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_buy_strength_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:259",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_sell_strength_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:260",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "absorption_active_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/absorption.py:261",
+      "note": "returned by /indicators/orderflow/absorption/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_vpoc_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:621",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_vah_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:622",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_val_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:623",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_profile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:624",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_single_prints_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:625",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_poc_delta_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:626",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_high_vol_nodes_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:627",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    },
+    {
+      "key": "footprint_low_vol_nodes_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "backend/indicators/orderflow/footprint.py:628",
+      "note": "returned by /indicators/orderflow/footprint/{timeframe}; derived calculator output"
+    }
+  ],
+  "depth_keys": [
+    {
+      "key": "dom_levels",
+      "source": "backend/api/routes.py:983",
+      "note": "renamed to levels; optional; default on falsy"
+    },
+    {
+      "key": "dom_bid_total",
+      "source": "backend/api/routes.py:984",
+      "note": "renamed to bid_total; optional; default on falsy"
+    },
+    {
+      "key": "dom_ask_total",
+      "source": "backend/api/routes.py:985",
+      "note": "renamed to ask_total; optional; default on falsy"
+    },
+    {
+      "key": "dom_ratio",
+      "source": "backend/api/routes.py:986",
+      "note": "renamed to ratio; optional; default on falsy"
+    },
+    {
+      "key": "dom_imbalance_pct",
+      "source": "backend/api/routes.py:987",
+      "note": "renamed to imbalance_pct; optional; default on falsy"
+    },
+    {
+      "key": "dom_pressure",
+      "source": "backend/api/routes.py:988",
+      "note": "renamed to pressure; optional; default on falsy"
+    },
+    {
+      "key": "dom_best_bid",
+      "source": "backend/api/routes.py:989",
+      "note": "renamed to best_bid; optional"
+    },
+    {
+      "key": "dom_best_ask",
+      "source": "backend/api/routes.py:990",
+      "note": "renamed to best_ask; optional"
+    },
+    {
+      "key": "dom_spread",
+      "source": "backend/api/routes.py:991",
+      "note": "renamed to spread; optional; default on falsy"
+    },
+    {
+      "key": "dom_mid_price",
+      "source": "backend/api/routes.py:992",
+      "note": "renamed to mid_price; optional; default on falsy"
+    },
+    {
+      "key": "pulling_bid_volume_5m",
+      "source": "backend/api/routes.py:1025",
+      "note": "renamed to bid_volume_5m; optional; default on falsy"
+    },
+    {
+      "key": "pulling_ask_volume_5m",
+      "source": "backend/api/routes.py:1026",
+      "note": "renamed to ask_volume_5m; optional; default on falsy"
+    },
+    {
+      "key": "pulling_bid_count_5m",
+      "source": "backend/api/routes.py:1027",
+      "note": "renamed to bid_count_5m; optional; default on falsy"
+    },
+    {
+      "key": "pulling_ask_count_5m",
+      "source": "backend/api/routes.py:1028",
+      "note": "renamed to ask_count_5m; optional; default on falsy"
+    },
+    {
+      "key": "pulling_dominant",
+      "source": "backend/api/routes.py:1029",
+      "note": "renamed to dominant; optional"
+    },
+    {
+      "key": "pulling_near_price",
+      "source": "backend/api/routes.py:1030",
+      "note": "renamed to near_price; optional; default on falsy"
+    },
+    {
+      "key": "pulling_direction_signal",
+      "source": "backend/api/routes.py:1031",
+      "note": "renamed to direction_signal; optional; default on falsy"
+    },
+    {
+      "key": "pulling_zones",
+      "source": "backend/api/routes.py:1032",
+      "note": "renamed to zones; optional; default on falsy"
+    },
+    {
+      "key": "pulling_significant_last",
+      "source": "backend/api/routes.py:1033",
+      "note": "renamed to significant_last; optional"
+    },
+    {
+      "key": "stacking_bid_volume_5m",
+      "source": "backend/api/routes.py:1046",
+      "note": "renamed to bid_volume_5m; optional; default on falsy"
+    },
+    {
+      "key": "stacking_ask_volume_5m",
+      "source": "backend/api/routes.py:1047",
+      "note": "renamed to ask_volume_5m; optional; default on falsy"
+    },
+    {
+      "key": "stacking_bid_count_5m",
+      "source": "backend/api/routes.py:1048",
+      "note": "renamed to bid_count_5m; optional; default on falsy"
+    },
+    {
+      "key": "stacking_ask_count_5m",
+      "source": "backend/api/routes.py:1049",
+      "note": "renamed to ask_count_5m; optional; default on falsy"
+    },
+    {
+      "key": "stacking_dominant",
+      "source": "backend/api/routes.py:1050",
+      "note": "renamed to dominant; optional"
+    },
+    {
+      "key": "stacking_near_price",
+      "source": "backend/api/routes.py:1051",
+      "note": "renamed to near_price; optional; default on falsy"
+    },
+    {
+      "key": "stacking_direction_signal",
+      "source": "backend/api/routes.py:1052",
+      "note": "renamed to direction_signal; optional; default on falsy"
+    },
+    {
+      "key": "stacking_zones",
+      "source": "backend/api/routes.py:1053",
+      "note": "renamed to zones; optional; default on falsy"
+    },
+    {
+      "key": "refreshing_active",
+      "source": "backend/api/routes.py:1054",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "refreshing_side",
+      "source": "backend/api/routes.py:1055",
+      "note": "optional"
+    },
+    {
+      "key": "sat_on_bid",
+      "source": "backend/api/routes.py:1056",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "sat_on_offer",
+      "source": "backend/api/routes.py:1057",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "bid_walls",
+      "source": "backend/api/routes.py:1070",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "ask_walls",
+      "source": "backend/api/routes.py:1071",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "bid_wall_count",
+      "source": "backend/api/routes.py:1072",
+      "note": "renamed to bid_count; optional; default on falsy"
+    },
+    {
+      "key": "ask_wall_count",
+      "source": "backend/api/routes.py:1073",
+      "note": "renamed to ask_count; optional; default on falsy"
+    },
+    {
+      "key": "nearest_bid_wall",
+      "source": "backend/api/routes.py:1074",
+      "note": "renamed to nearest_bid; optional"
+    },
+    {
+      "key": "nearest_ask_wall",
+      "source": "backend/api/routes.py:1075",
+      "note": "renamed to nearest_ask; optional"
+    },
+    {
+      "key": "wall_dominant",
+      "source": "backend/api/routes.py:1076",
+      "note": "renamed to dominant; optional"
+    },
+    {
+      "key": "thick_wall_bid",
+      "source": "backend/api/routes.py:1077",
+      "note": "renamed to thick_bid; optional; default on falsy"
+    },
+    {
+      "key": "thick_wall_ask",
+      "source": "backend/api/routes.py:1078",
+      "note": "renamed to thick_ask; optional; default on falsy"
+    },
+    {
+      "key": "ltht_bid_levels",
+      "source": "backend/api/routes.py:1091",
+      "note": "renamed to ltht_bid; optional; default on falsy"
+    },
+    {
+      "key": "ltht_ask_levels",
+      "source": "backend/api/routes.py:1092",
+      "note": "renamed to ltht_ask; optional; default on falsy"
+    },
+    {
+      "key": "stht_bid_levels",
+      "source": "backend/api/routes.py:1093",
+      "note": "renamed to stht_bid; optional; default on falsy"
+    },
+    {
+      "key": "stht_ask_levels",
+      "source": "backend/api/routes.py:1094",
+      "note": "renamed to stht_ask; optional; default on falsy"
+    },
+    {
+      "key": "ltht_count_bid",
+      "source": "backend/api/routes.py:1095",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "ltht_count_ask",
+      "source": "backend/api/routes.py:1096",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "channeling_active",
+      "source": "backend/api/routes.py:1097",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "channeling_high",
+      "source": "backend/api/routes.py:1098",
+      "note": "optional"
+    },
+    {
+      "key": "channeling_low",
+      "source": "backend/api/routes.py:1099",
+      "note": "optional"
+    },
+    {
+      "key": "channeling_range",
+      "source": "backend/api/routes.py:1100",
+      "note": "optional"
+    },
+    {
+      "key": "spoofing_detected",
+      "source": "backend/api/routes.py:1113",
+      "note": "renamed to detected; optional; default on falsy"
+    },
+    {
+      "key": "spoofing_last",
+      "source": "backend/api/routes.py:1114",
+      "note": "renamed to last; optional"
+    },
+    {
+      "key": "spoofing_count_5m",
+      "source": "backend/api/routes.py:1115",
+      "note": "renamed to count_5m; optional; default on falsy"
+    },
+    {
+      "key": "spoofing_bid_count_5m",
+      "source": "backend/api/routes.py:1116",
+      "note": "renamed to bid_count_5m; optional; default on falsy"
+    },
+    {
+      "key": "spoofing_ask_count_5m",
+      "source": "backend/api/routes.py:1117",
+      "note": "renamed to ask_count_5m; optional; default on falsy"
+    },
+    {
+      "key": "spoofing_direction",
+      "source": "backend/api/routes.py:1118",
+      "note": "renamed to direction; optional"
+    },
+    {
+      "key": "spoofing_recent",
+      "source": "backend/api/routes.py:1119",
+      "note": "renamed to recent; optional; default on falsy"
+    },
+    {
+      "key": "layering_static_bid",
+      "source": "backend/api/routes.py:1132",
+      "note": "renamed to static_bid; optional; default on falsy"
+    },
+    {
+      "key": "layering_static_ask",
+      "source": "backend/api/routes.py:1133",
+      "note": "renamed to static_ask; optional; default on falsy"
+    },
+    {
+      "key": "layering_static_bid_levels",
+      "source": "backend/api/routes.py:1134",
+      "note": "renamed to static_bid_levels; optional; default on falsy"
+    },
+    {
+      "key": "layering_static_ask_levels",
+      "source": "backend/api/routes.py:1135",
+      "note": "renamed to static_ask_levels; optional; default on falsy"
+    },
+    {
+      "key": "layering_dynamic_active",
+      "source": "backend/api/routes.py:1136",
+      "note": "renamed to dynamic_active; optional; default on falsy"
+    },
+    {
+      "key": "layering_dynamic_side",
+      "source": "backend/api/routes.py:1137",
+      "note": "renamed to dynamic_side; optional"
+    },
+    {
+      "key": "layering_dynamic_direction",
+      "source": "backend/api/routes.py:1138",
+      "note": "renamed to dynamic_direction; optional"
+    },
+    {
+      "key": "layering_signal",
+      "source": "backend/api/routes.py:1139",
+      "note": "renamed to signal; optional; default on falsy"
+    },
+    {
+      "key": "flipping_detected",
+      "source": "backend/api/routes.py:1152",
+      "note": "renamed to detected; optional; default on falsy"
+    },
+    {
+      "key": "flipping_last",
+      "source": "backend/api/routes.py:1153",
+      "note": "renamed to last; optional"
+    },
+    {
+      "key": "flipping_count_30m",
+      "source": "backend/api/routes.py:1154",
+      "note": "renamed to count_30m; optional; default on falsy"
+    },
+    {
+      "key": "flipping_to_support_count",
+      "source": "backend/api/routes.py:1155",
+      "note": "renamed to to_support_count; optional; default on falsy"
+    },
+    {
+      "key": "flipping_to_resistance_count",
+      "source": "backend/api/routes.py:1156",
+      "note": "renamed to to_resistance_count; optional; default on falsy"
+    },
+    {
+      "key": "flipping_direction",
+      "source": "backend/api/routes.py:1157",
+      "note": "renamed to direction; optional"
+    },
+    {
+      "key": "pay_up_detected",
+      "source": "backend/api/routes.py:1170",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "pay_up_last",
+      "source": "backend/api/routes.py:1171",
+      "note": "optional"
+    },
+    {
+      "key": "pay_up_count_5m",
+      "source": "backend/api/routes.py:1172",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "pay_down_detected",
+      "source": "backend/api/routes.py:1173",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "pay_down_last",
+      "source": "backend/api/routes.py:1174",
+      "note": "optional"
+    },
+    {
+      "key": "pay_down_count_5m",
+      "source": "backend/api/routes.py:1175",
+      "note": "optional; default on falsy"
+    },
+    {
+      "key": "pay_movement_direction",
+      "source": "backend/api/routes.py:1176",
+      "note": "renamed to direction; optional; default on falsy"
+    },
+    {
+      "key": "passive_absorption_active",
+      "source": "backend/api/routes.py:1189",
+      "note": "renamed to active; optional; default on falsy"
+    },
+    {
+      "key": "passive_absorption_levels",
+      "source": "backend/api/routes.py:1190",
+      "note": "renamed to levels; optional; default on falsy"
+    },
+    {
+      "key": "sat_on_bid_price",
+      "source": "backend/api/routes.py:1193",
+      "note": "optional"
+    },
+    {
+      "key": "sat_on_offer_price",
+      "source": "backend/api/routes.py:1194",
+      "note": "optional"
+    },
+    {
+      "key": "passive_absorption_volume_bid",
+      "source": "backend/api/routes.py:1195",
+      "note": "renamed to volume_bid; optional; default on falsy"
+    },
+    {
+      "key": "passive_absorption_volume_ask",
+      "source": "backend/api/routes.py:1196",
+      "note": "renamed to volume_ask; optional; default on falsy"
+    },
+    {
+      "key": "passive_absorption_direction",
+      "source": "backend/api/routes.py:1197",
+      "note": "renamed to direction; optional; default on falsy"
+    },
+    {
+      "key": "exhaustion_above",
+      "source": "backend/api/routes.py:1210",
+      "note": "renamed to above; optional; default on falsy"
+    },
+    {
+      "key": "exhaustion_below",
+      "source": "backend/api/routes.py:1211",
+      "note": "renamed to below; optional; default on falsy"
+    },
+    {
+      "key": "exhaustion_above_zones",
+      "source": "backend/api/routes.py:1212",
+      "note": "renamed to above_zones; optional; default on falsy"
+    },
+    {
+      "key": "exhaustion_below_zones",
+      "source": "backend/api/routes.py:1213",
+      "note": "renamed to below_zones; optional; default on falsy"
+    },
+    {
+      "key": "exhaustion_nearest_above",
+      "source": "backend/api/routes.py:1214",
+      "note": "renamed to nearest_above; optional"
+    },
+    {
+      "key": "exhaustion_nearest_below",
+      "source": "backend/api/routes.py:1215",
+      "note": "renamed to nearest_below; optional"
+    },
+    {
+      "key": "exhaustion_signal",
+      "source": "backend/api/routes.py:1216",
+      "note": "renamed to signal; optional; default on falsy"
+    },
+    {
+      "key": "heatmap_data",
+      "source": "backend/api/routes.py:1229",
+      "note": "renamed to data; optional; default on falsy"
+    },
+    {
+      "key": "heatmap_hot_zones_bid",
+      "source": "backend/api/routes.py:1230",
+      "note": "renamed to hot_zones_bid; optional; default on falsy"
+    },
+    {
+      "key": "heatmap_hot_zones_ask",
+      "source": "backend/api/routes.py:1231",
+      "note": "renamed to hot_zones_ask; optional; default on falsy"
+    },
+    {
+      "key": "heatmap_cold_zones",
+      "source": "backend/api/routes.py:1232",
+      "note": "renamed to cold_zones; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_bid_1pct",
+      "source": "backend/api/routes.py:1007",
+      "note": "renamed to bid; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_bid_2pct",
+      "source": "backend/api/routes.py:1007",
+      "note": "renamed to bid; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_bid_5pct",
+      "source": "backend/api/routes.py:1007",
+      "note": "renamed to bid; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_bid_10pct",
+      "source": "backend/api/routes.py:1007",
+      "note": "renamed to bid; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ask_1pct",
+      "source": "backend/api/routes.py:1008",
+      "note": "renamed to ask; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ask_2pct",
+      "source": "backend/api/routes.py:1008",
+      "note": "renamed to ask; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ask_5pct",
+      "source": "backend/api/routes.py:1008",
+      "note": "renamed to ask; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ask_10pct",
+      "source": "backend/api/routes.py:1008",
+      "note": "renamed to ask; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ratio_1pct",
+      "source": "backend/api/routes.py:1009",
+      "note": "renamed to ratio; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ratio_2pct",
+      "source": "backend/api/routes.py:1009",
+      "note": "renamed to ratio; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ratio_5pct",
+      "source": "backend/api/routes.py:1009",
+      "note": "renamed to ratio; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_ratio_10pct",
+      "source": "backend/api/routes.py:1009",
+      "note": "renamed to ratio; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_total_1pct",
+      "source": "backend/api/routes.py:1010",
+      "note": "renamed to total; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_total_2pct",
+      "source": "backend/api/routes.py:1010",
+      "note": "renamed to total; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_total_5pct",
+      "source": "backend/api/routes.py:1010",
+      "note": "renamed to total; optional; default on falsy"
+    },
+    {
+      "key": "ob_depth_total_10pct",
+      "source": "backend/api/routes.py:1010",
+      "note": "renamed to total; optional; default on falsy"
+    }
+  ],
+  "unresolved": [
+    "backend/api/routes.py:544-549 and :552-557, :795-802, :963-970 return every runtime-registered key, not a fixed list; named /{indicator_name} routes accept any runtime key. This inventory enumerates explicit reads and named calculator outputs, not the complete dynamically published registry; producer-wide enumeration is still required.",
+    "backend/api/routes.py:584-633, :806-837 and :866-877 return calculator histories or trapped zones rather than individual registry keys; those response shapes require separate compatibility mapping.",
+    "backend/api/routes.py:893-944 returns footprint naked-VPOC tracker lists and summaries, not registry keys; tracker response shape requires separate mapping.",
+    "backend/api/routes.py:1326-1339, :1356-1395 and :1398 onward return depth wall-persistence, passive-level tracker and recorded orderbook-change payloads rather than registry keys; their shapes remain Data-owned and require separate mapping.",
+    "backend/ai_analysis/routes.py:248-265 delegates /api/analysis/snapshot to the AI module; collector keys and compatibility are not resolved in this endpoint inventory.",
+    "scripts/data_freshness_monitor.py has no registry, get_snapshot, or indicator references; it checks health/timestamps and recorder progress, not indicator values.",
+    "No Nautilus key equivalence or output identity has been established by this endpoint inventory."
+  ]
+}

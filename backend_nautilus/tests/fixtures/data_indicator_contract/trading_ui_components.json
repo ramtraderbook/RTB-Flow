@@ -1,0 +1,1554 @@
+{
+  "consumer": "trading_ui_components",
+  "timeframes": [
+    "5m",
+    "15m",
+    "1h",
+    "4h",
+    "1D",
+    "1W",
+    "1M",
+    "6M",
+    "1Y"
+  ],
+  "keys": [
+    {
+      "key": "absorption_active_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:84",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_buy_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:87",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_sell_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:88",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_buy_streak_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:89",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_sell_streak_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:90",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_buy_cluster_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:91",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_sell_cluster_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:92",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_buy_strength_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:93",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_sell_strength_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:94",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "absorption_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/AbsorptionTable.tsx:95",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:119",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_current_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:120",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_accum_24bars_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:121",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_accum_24bars_{tf}_n",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:122",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_ratio_24bars_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:123",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_strength_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:124",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_dominance_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:125",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_buy_volume_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:126",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "delta_sell_volume_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/DeltaEnhancedTable.tsx:127",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "cvd_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/CVDTable.tsx:99",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "cvd_change_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/CVDTable.tsx:100",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "cvd_direction_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/CVDTable.tsx:101",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "cvd_divergence_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/CVDTable.tsx:102",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "cvd_divergence_{tf}_strength",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/CVDTable.tsx:103",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "cvd_divergence_{tf}_bars_ago",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/CVDTable.tsx:104",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "bar_stats_{tf}_current",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/BarStatsTable.tsx:30",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "bar_stats_{tf}_avg_delta",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/BarStatsTable.tsx:31",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "bar_stats_{tf}_avg_volume",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/BarStatsTable.tsx:32",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "bar_stats_1D_avg_delta",
+      "source": "frontend/src/components/BarStatsTable.tsx:68",
+      "note": "general registry value"
+    },
+    {
+      "key": "bar_stats_1D_avg_volume",
+      "source": "frontend/src/components/BarStatsTable.tsx:69",
+      "note": "general registry value"
+    },
+    {
+      "key": "footprint_live_total_buy_{tf}",
+      "timeframes": ["1h","4h","1D"],
+      "source": "frontend/src/components/FootprintLiveTable.tsx:232",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "footprint_live_total_sell_{tf}",
+      "timeframes": ["1h","4h","1D"],
+      "source": "frontend/src/components/FootprintLiveTable.tsx:233",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}",
+      "timeframes": ["1h","4h","1D"],
+      "source": "frontend/src/components/FootprintLiveTable.tsx:234",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "vpoc_",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:236",
+      "note": "general registry value"
+    },
+    {
+      "key": "vpoc_{tf}",
+      "timeframes": ["1h","4h","1D"],
+      "source": "frontend/src/components/FootprintLiveTable.tsx:238",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "footprint_live_vpoc_{tf}",
+      "timeframes": ["1h","4h","1D"],
+      "source": "frontend/src/components/FootprintLiveTable.tsx:239",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "aggressive_percentile_5m",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:268",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "aggressive_percentile_1h",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:269",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "funding_rate_current",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:286",
+      "note": "general registry value"
+    },
+    {
+      "key": "funding_direction",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:287",
+      "note": "general registry value"
+    },
+    {
+      "key": "vwap_session",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:299",
+      "note": "general registry value"
+    },
+    {
+      "key": "vwap_session_position",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:299",
+      "note": "general registry value"
+    },
+    {
+      "key": "vwap_weekly",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:300",
+      "note": "general registry value"
+    },
+    {
+      "key": "vwap_weekly_position",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:300",
+      "note": "general registry value"
+    },
+    {
+      "key": "vwap_monthly",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:301",
+      "note": "general registry value"
+    },
+    {
+      "key": "vwap_monthly_position",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:301",
+      "note": "general registry value"
+    },
+    {
+      "key": "vah_1D",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:309",
+      "note": "general registry value"
+    },
+    {
+      "key": "vpoc_1D",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:309",
+      "note": "general registry value"
+    },
+    {
+      "key": "val_1D",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:309",
+      "note": "general registry value"
+    },
+    {
+      "key": "vah_1W",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:310",
+      "note": "general registry value"
+    },
+    {
+      "key": "vpoc_1W",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:310",
+      "note": "general registry value"
+    },
+    {
+      "key": "val_1W",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:310",
+      "note": "general registry value"
+    },
+    {
+      "key": "vah_1M",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:311",
+      "note": "general registry value"
+    },
+    {
+      "key": "vpoc_1M",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:311",
+      "note": "general registry value"
+    },
+    {
+      "key": "val_1M",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:311",
+      "note": "general registry value"
+    },
+    {
+      "key": "net_long_pct",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:331",
+      "note": "general registry value"
+    },
+    {
+      "key": "net_short_pct",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:332",
+      "note": "general registry value"
+    },
+    {
+      "key": "net_ls_ratio",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:333",
+      "note": "general registry value"
+    },
+    {
+      "key": "next_funding_countdown_s",
+      "source": "frontend/src/components/Header.tsx:322",
+      "note": "general registry value"
+    },
+    {
+      "key": "imbalance_stacked_buy_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:97",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_stacked_sell_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:97",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_buy_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:101",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_sell_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:102",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_buy_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:103",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_sell_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:104",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_dominant_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:107",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_trend_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:108",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_diagonal_buy_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:109",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_diagonal_sell_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:110",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_stacked_buy_zone_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:298",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_stacked_sell_zone_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:299",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_stacked_buy_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:300",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "imbalance_stacked_sell_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/ImbalanceTable.tsx:301",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest_above_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:28",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest_below_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:29",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest_above_dist_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:30",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest_below_dist_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:31",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest_above_bars_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:32",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest_below_bars_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:33",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/NakedVpocsCrossTable.tsx:34",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_cascade_active",
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:122",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "liq_cascade_direction",
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:123",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "liq_cascade_count",
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:124",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "liq_cascade_volume",
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:125",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "liq_readiness_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:128",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_long_volume_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:129",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_short_volume_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:130",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_long_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:131",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_short_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:132",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_total_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:133",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_total_value_usd_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:134",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_imbalance_pct_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:135",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_dominant_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:136",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_signal_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:137",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_severity_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:138",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_context_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:139",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_above_avg_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:140",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_history_bars_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:141",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_window_label_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:142",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_price_direction_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:143",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_confidence_score_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:144",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_value_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:145",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_count_percentile_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:146",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "liq_percentile_ready_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/LiquidationsEnhanced.tsx:147",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "net_trend_1h",
+      "source": "frontend/src/components/NetPositionTable.tsx:116",
+      "note": "general registry value"
+    },
+    {
+      "key": "net_trend_4h",
+      "source": "frontend/src/components/NetPositionTable.tsx:117",
+      "note": "general registry value"
+    },
+    {
+      "key": "net_percentile_7d",
+      "source": "frontend/src/components/NetPositionTable.tsx:118",
+      "note": "general registry value"
+    },
+    {
+      "key": "net_divergence",
+      "source": "frontend/src/components/NetPositionTable.tsx:191",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_position_daily_pct",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:129",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_high_daily",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_high_weekly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_high_monthly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_high_quarterly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_high_semiannual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_high_annual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_low_daily",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_low_weekly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_low_monthly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_low_quarterly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_low_semiannual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_prev_low_annual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_daily_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:137",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_weekly_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:137",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_monthly_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:137",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_quarterly_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:137",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_semiannual_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:137",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_annual_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:137",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_daily_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:140",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_weekly_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:140",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_monthly_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:140",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_quarterly_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:140",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_semiannual_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:140",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_annual_breakout",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:140",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_daily_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:143",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_weekly_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:143",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_monthly_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:143",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_quarterly_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:143",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_semiannual_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:143",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_annual_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:143",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_daily_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:146",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_weekly_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:146",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_monthly_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:146",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_quarterly_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:146",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_semiannual_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:146",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_annual_breakout_false",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:146",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_daily_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:149",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_weekly_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:149",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_monthly_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:149",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_quarterly_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:149",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_semiannual_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:149",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_annual_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:149",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_daily_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:152",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_weekly_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:152",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_monthly_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:152",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_quarterly_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:152",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_semiannual_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:152",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_annual_tap",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:152",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_daily",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:205",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_weekly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:205",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_monthly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:205",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_quarterly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:205",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_semiannual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:205",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_high_annual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:205",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_daily",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:206",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_weekly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:206",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_monthly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:206",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_quarterly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:206",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_semiannual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:206",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_low_annual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:206",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_range_daily",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:207",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_range_weekly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:207",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_range_monthly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:207",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_range_quarterly",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:207",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_range_semiannual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:207",
+      "note": "general registry value"
+    },
+    {
+      "key": "price_range_annual",
+      "source": "frontend/src/components/PriceLevelsTable.tsx:207",
+      "note": "general registry value"
+    },
+    {
+      "key": "sweep_detected",
+      "source": "frontend/src/components/SweepTable.tsx:96",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "sweep_direction",
+      "source": "frontend/src/components/SweepTable.tsx:97",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "sweep_volume",
+      "source": "frontend/src/components/SweepTable.tsx:98",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "sweep_price_range",
+      "source": "frontend/src/components/SweepTable.tsx:99",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "sweep_levels",
+      "source": "frontend/src/components/SweepTable.tsx:100",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "sweep_intensity",
+      "source": "frontend/src/components/SweepTable.tsx:101",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "sweep_recent_list",
+      "source": "frontend/src/components/SweepTable.tsx:102",
+      "note": "orderflow registry value"
+    },
+    {
+      "key": "trades_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:266",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_avg",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:267",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_zscore",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:268",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_percentile",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:269",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_unusual",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:270",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_increasing",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:271",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_regime",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:272",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_vol_divergence",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:273",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trades_{tf}_lookback",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/TradeActivityTable.tsx:274",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_longs_active_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:164",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_longs_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:165",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_longs_zones_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:166",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_shorts_active_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:167",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_shorts_count_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:168",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_shorts_zones_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:169",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_longs_count_pct_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:172",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_shorts_count_pct_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:173",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_severity_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:174",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_dominant_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:175",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "trapped_max_loss_pct_{tf}",
+      "timeframes": ["5m","15m","1h","4h","1D"],
+      "source": "frontend/src/components/TrappedTradersTable.tsx:176",
+      "note": "orderflow registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "naked_vpoc_nearest",
+      "source": "frontend/src/components/VolumeProfileTable.tsx:133",
+      "note": "general registry value"
+    },
+    {
+      "key": "naked_vpocs_daily",
+      "source": "frontend/src/components/VolumeProfileTable.tsx:134",
+      "note": "general registry value"
+    },
+    {
+      "key": "naked_vpocs_weekly",
+      "source": "frontend/src/components/VolumeProfileTable.tsx:135",
+      "note": "general registry value"
+    },
+    {
+      "key": "naked_vpocs_monthly",
+      "source": "frontend/src/components/VolumeProfileTable.tsx:136",
+      "note": "general registry value"
+    },
+    {
+      "key": "vah_{tf}",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "frontend/src/components/VolumeProfileTable.tsx:140",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "val_{tf}",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "frontend/src/components/VolumeProfileTable.tsx:141",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "vpoc_{tf}_position",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "frontend/src/components/VolumeProfileTable.tsx:142",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "vah_{tf}_position",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "frontend/src/components/VolumeProfileTable.tsx:143",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "val_{tf}_position",
+      "timeframes": ["4h","1D","1W","1M","6M","1Y"],
+      "source": "frontend/src/components/VolumeProfileTable.tsx:144",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_avg",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:274",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_zscore",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:275",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_percentile",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:276",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_unusual",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:277",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_increasing",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:278",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_regime",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:279",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "volume_{tf}_lookback",
+      "timeframes": ["5m","15m","1h","4h","1D","1W"],
+      "source": "frontend/src/components/VolumeAnalysisTable.tsx:280",
+      "note": "general registry value; timeframe domain varies by component"
+    },
+    {
+      "key": "aggressive_percentile_15m",
+      "source": "frontend/src/components/WhalePercentiles.tsx:274",
+      "note": "orderflow registry value"
+    }
+  ],
+  "depth_keys": [
+    {
+      "key": "pulling_bid_volume_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:24",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pulling_ask_volume_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:25",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pulling_dominant",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:26",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pulling_direction_signal",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:26",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pulling_near_price",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:27",
+      "note": "depth registry value"
+    },
+    {
+      "key": "stacking_bid_volume_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:49",
+      "note": "depth registry value"
+    },
+    {
+      "key": "stacking_ask_volume_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:50",
+      "note": "depth registry value"
+    },
+    {
+      "key": "stacking_direction_signal",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:51",
+      "note": "depth registry value"
+    },
+    {
+      "key": "stacking_near_price",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:52",
+      "note": "depth registry value"
+    },
+    {
+      "key": "bid_wall_count",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:74",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ask_wall_count",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:75",
+      "note": "depth registry value"
+    },
+    {
+      "key": "wall_dominant",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:76",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_bid_wall",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:77",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_ask_wall",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:78",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ltht_bid_levels",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:93",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ltht_ask_levels",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:94",
+      "note": "depth registry value"
+    },
+    {
+      "key": "spoofing_detected",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:116",
+      "note": "depth registry value"
+    },
+    {
+      "key": "spoofing_count_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:117",
+      "note": "depth registry value"
+    },
+    {
+      "key": "spoofing_direction",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:118",
+      "note": "depth registry value"
+    },
+    {
+      "key": "layering_signal",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:132",
+      "note": "depth registry value"
+    },
+    {
+      "key": "layering_static_bid",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:133",
+      "note": "depth registry value"
+    },
+    {
+      "key": "layering_static_ask",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:134",
+      "note": "depth registry value"
+    },
+    {
+      "key": "layering_dynamic_active",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:135",
+      "note": "depth registry value"
+    },
+    {
+      "key": "layering_dynamic_direction",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:136",
+      "note": "depth registry value"
+    },
+    {
+      "key": "flipping_detected",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:151",
+      "note": "depth registry value"
+    },
+    {
+      "key": "flipping_count_30m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:152",
+      "note": "depth registry value"
+    },
+    {
+      "key": "flipping_direction",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:153",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pay_up_count_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:166",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pay_down_count_5m",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:167",
+      "note": "depth registry value"
+    },
+    {
+      "key": "pay_movement_direction",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:168",
+      "note": "depth registry value"
+    },
+    {
+      "key": "passive_absorption_active",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:183",
+      "note": "depth registry value"
+    },
+    {
+      "key": "sat_on_bid",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:184",
+      "note": "depth registry value"
+    },
+    {
+      "key": "sat_on_offer",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:185",
+      "note": "depth registry value"
+    },
+    {
+      "key": "passive_absorption_direction",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:186",
+      "note": "depth registry value"
+    },
+    {
+      "key": "exhaustion_signal",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:202",
+      "note": "depth registry value"
+    },
+    {
+      "key": "exhaustion_above",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:203",
+      "note": "depth registry value"
+    },
+    {
+      "key": "exhaustion_below",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:204",
+      "note": "depth registry value"
+    },
+    {
+      "key": "channeling_active",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:221",
+      "note": "depth registry value"
+    },
+    {
+      "key": "channeling_high",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:222",
+      "note": "depth registry value"
+    },
+    {
+      "key": "channeling_low",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:223",
+      "note": "depth registry value"
+    },
+    {
+      "key": "channeling_range",
+      "source": "frontend/src/components/DepthSignalsPanel.tsx:224",
+      "note": "depth registry value"
+    },
+    {
+      "key": "dom_spread",
+      "source": "frontend/src/components/DomTable.tsx:194",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_pressure",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:317",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ratio_2pct",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:321",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ratio_5pct",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:322",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ratio_10pct",
+      "source": "frontend/src/components/FootprintLiveTable.tsx:323",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_bid_1pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:110",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_bid_2pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:110",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_bid_5pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:110",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_bid_10pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:110",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ask_1pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:111",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ask_2pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:111",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ask_5pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:111",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ask_10pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:111",
+      "note": "depth registry value"
+    },
+    {
+      "key": "ob_depth_ratio_1pct",
+      "source": "frontend/src/components/OBDepthTable.tsx:112",
+      "note": "depth registry value"
+    },
+    {
+      "key": "dom_mid_price",
+      "source": "frontend/src/components/OBDepthTable.tsx:160",
+      "note": "depth registry value"
+    },
+    {
+      "key": "dom_ratio",
+      "source": "frontend/src/components/OBDepthTable.tsx:167",
+      "note": "depth registry value"
+    },
+    {
+      "key": "persistent_analysis_quality",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:36",
+      "note": "depth registry value"
+    },
+    {
+      "key": "persistent_bid_walls_count",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:37",
+      "note": "depth registry value"
+    },
+    {
+      "key": "persistent_ask_walls_count",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:38",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_persistent_bid_price",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:45",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_persistent_bid_strength",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:46",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_persistent_bid_dist",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:47",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_persistent_ask_price",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:48",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_persistent_ask_strength",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:49",
+      "note": "depth registry value"
+    },
+    {
+      "key": "nearest_persistent_ask_dist",
+      "source": "frontend/src/components/PersistentWallsTable.tsx:50",
+      "note": "depth registry value"
+    }
+  ],
+  "unresolved": [
+    "Inventory incomplete: dynamic selector keys (including VWAP and volume profile taps, SweepTable window mappings, and useSparklineSampler tracked keys) require tracing.",
+    "Inventory incomplete: verify timeframe domains and coverage of passive levels, OB changes and heatmap; some use payloads other than indicator registry.",
+    "Parity against Nautilus keys and nested value shapes has not been assessed."
+  ]
+}

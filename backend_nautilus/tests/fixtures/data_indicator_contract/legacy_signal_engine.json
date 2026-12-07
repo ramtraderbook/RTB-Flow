@@ -1,0 +1,377 @@
+{
+  "consumer": "legacy_signal_engine",
+  "timeframes": [
+    "15m",
+    "1h",
+    "4h",
+    "5m"
+  ],
+  "keys": [
+    {
+      "key": "absorption_buy_cluster_{tf}",
+      "timeframes": ["4h","5m"],
+      "source": "backend/signals/strategies/absorption_fade_short.yaml:17",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h, 5m"
+    },
+    {
+      "key": "absorption_sell_cluster_{tf}",
+      "timeframes": ["4h","5m"],
+      "source": "backend/signals/strategies/absorption_fade_long.yaml:17",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h, 5m"
+    },
+    {
+      "key": "aggressive_burst_detected",
+      "source": "backend/signals/strategies/sweep_continuation_long.yaml:48",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "bar_stats_4h_history",
+      "source": "backend/signals/market_mode.py:36",
+      "note": "general; market mode"
+    },
+    {
+      "key": "cvd_direction_{tf}",
+      "timeframes": ["15m","1h","5m"],
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:47",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 15m, 1h, 5m"
+    },
+    {
+      "key": "cvd_divergence_1h_strength",
+      "source": "backend/signals/strategies/cvd_divergence_reversal_long.yaml:61",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "cvd_divergence_4h",
+      "source": "backend/signals/market_mode.py:42",
+      "note": "orderflow; market mode"
+    },
+    {
+      "key": "cvd_divergence_bullish_confluence",
+      "source": "backend/signals/strategies/p2b_cvd_confluence_reference.yaml:24",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "cvd_divergence_hidden_1h_strength",
+      "source": "backend/signals/strategies/p2_cvd_hidden_divergence_reference.yaml:35",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "cvd_divergence_hidden_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/signals/strategies/p2_cvd_hidden_divergence_reference.yaml:24",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 1h"
+    },
+    {
+      "key": "cvd_divergence_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/signals/strategies/cvd_divergence_reversal_long.yaml:27",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 1h"
+    },
+    {
+      "key": "cvd_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/signals/strategies/cvd_divergence_reversal_long.yaml:68",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 1h"
+    },
+    {
+      "key": "delta_accum_24bars_{tf}",
+      "timeframes": ["15m","4h"],
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:75",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 15m, 4h"
+    },
+    {
+      "key": "delta_current_{tf}",
+      "timeframes": ["15m","5m"],
+      "source": "backend/signals/strategies/enginetest_b_cvd_long.yaml:12",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 15m, 5m"
+    },
+    {
+      "key": "delta_dominance_{tf}",
+      "timeframes": ["15m"],
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:33",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 15m"
+    },
+    {
+      "key": "delta_ratio_24bars_{tf}",
+      "timeframes": ["4h"],
+      "source": "backend/signals/strategies/institutional_divergence_long.yaml:26",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h"
+    },
+    {
+      "key": "delta_ratio_{tf}",
+      "timeframes": ["15m","5m"],
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:40",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 15m, 5m"
+    },
+    {
+      "key": "delta_{tf}",
+      "source": "backend/signals/strategies/momentum_long.yaml:23",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 15m, 1h, 4h, 5m"
+    },
+    {
+      "key": "flow_confluence_long",
+      "source": "backend/signals/strategies/p3_flow_confluence_reference.yaml:41",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "flow_confluence_signal",
+      "source": "backend/signals/strategies/p3_flow_confluence_reference.yaml:48",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "footprint_vpoc_{tf}",
+      "timeframes": ["5m","15m"],
+      "source": "backend/signals/exit_manager.py:660",
+      "note": "orderflow; optional trailing; tf: 5m, 15m"
+    },
+    {
+      "key": "liq_cascade_active",
+      "source": "backend/signals/strategies/absorption_fade_long.yaml:59",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "liq_long_volume_{tf}",
+      "timeframes": ["5m"],
+      "source": "backend/signals/strategies/sweep_continuation_short.yaml:70",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 5m"
+    },
+    {
+      "key": "liq_short_volume_{tf}",
+      "timeframes": ["5m"],
+      "source": "backend/signals/strategies/sweep_continuation_long.yaml:73",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 5m"
+    },
+    {
+      "key": "ohlcv_4h_close",
+      "source": "backend/signals/engine.py:801",
+      "note": "general; fallback price"
+    },
+    {
+      "key": "ohlcv_close",
+      "source": "backend/signals/engine.py:798",
+      "note": "general; optional current price"
+    },
+    {
+      "key": "oi_alignment_{tf}",
+      "timeframes": ["4h"],
+      "source": "backend/signals/strategies/momentum_absorption_long.yaml:32",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h"
+    },
+    {
+      "key": "oi_longs_entering_{tf}",
+      "timeframes": ["1h","4h"],
+      "source": "backend/signals/strategies/absorption_fade_long.yaml:30",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 1h, 4h"
+    },
+    {
+      "key": "oi_shorts_entering_{tf}",
+      "timeframes": ["4h"],
+      "source": "backend/signals/strategies/absorption_fade_short.yaml:30",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h"
+    },
+    {
+      "key": "oi_squeeze_4h",
+      "source": "backend/signals/market_mode.py:41",
+      "note": "orderflow; market mode"
+    },
+    {
+      "key": "oi_squeeze_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/signals/strategies/squeeze_breakout.yaml:19",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 1h"
+    },
+    {
+      "key": "oi_trend_1h",
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:69",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "price_above_vwap_session",
+      "source": "backend/signals/strategies/absorption_fade_long.yaml:46",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "price_high_daily_breakout",
+      "source": "backend/signals/strategies/vpoc_daily_breakout_weekly_vwap_long.yaml:15",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "price_high_daily_breakout_false",
+      "source": "backend/signals/strategies/vpoc_daily_breakout_weekly_vwap_long.yaml:39",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "profile_shape_4h",
+      "source": "backend/signals/strategies/p2c_profile_shape_p_reference.yaml:36",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "rsi_5m",
+      "source": "backend/signals/strategies/enginetest_c_rsi_long.yaml:11",
+      "note": "technical; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "sweep_detected",
+      "source": "backend/signals/strategies/sweep_continuation_long.yaml:34",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "sweep_direction",
+      "source": "backend/signals/strategies/sweep_continuation_long.yaml:41",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "trades_15m_vol_divergence",
+      "source": "backend/signals/strategies/05142026_test_generator_manual_vah_position_only.yaml:24",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "trapped_longs_active_{tf}",
+      "timeframes": ["4h"],
+      "source": "backend/signals/strategies/trapped_squeeze_short.yaml:26",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h"
+    },
+    {
+      "key": "trapped_shorts_active_{tf}",
+      "timeframes": ["4h"],
+      "source": "backend/signals/strategies/trapped_squeeze_long.yaml:26",
+      "note": "orderflow; condition timeframe suffix; optional when strategy/condition is inactive; observed tf: 4h"
+    },
+    {
+      "key": "vah_1D_position",
+      "source": "backend/signals/strategies/05142026_test_generator_manual_vah_position_only.yaml:15",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vah_1D_tap",
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:57",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vah_4h",
+      "source": "backend/signals/market_mode.py:38",
+      "note": "general; market mode"
+    },
+    {
+      "key": "val_4h",
+      "source": "backend/signals/market_mode.py:39",
+      "note": "general; market mode"
+    },
+    {
+      "key": "value_area_state_1D",
+      "source": "backend/signals/strategies/cvd_divergence_reversal_long.yaml:54",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "volume_15m_percentile",
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:27",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "volume_15m_unusual",
+      "source": "backend/signals/strategies/vpoc_4h_breakout_long.yaml:36",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vpin_toxicity_active",
+      "source": "backend/signals/strategies/vpin_toxicity_gate_scalp_long.yaml:22",
+      "note": "orderflow; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vpoc_1D_position",
+      "source": "backend/signals/strategies/vpoc_daily_breakout_weekly_vwap_long.yaml:27",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vpoc_1D_tap",
+      "source": "backend/signals/strategies/vpoc_daily_breakout_weekly_vwap_long.yaml:21",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vpoc_4h_position",
+      "source": "backend/signals/strategies/vpoc_4h_breakout_long.yaml:18",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vpoc_4h_tap",
+      "source": "backend/signals/strategies/vpoc_4h_breakout_long.yaml:24",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vwap_session",
+      "source": "backend/signals/market_mode.py:37",
+      "note": "general; market mode and optional trailing"
+    },
+    {
+      "key": "vwap_session_position",
+      "source": "backend/signals/strategies/05142026_vah_daily_breakout_long.yaml:21",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vwap_session_reclaim",
+      "source": "backend/signals/strategies/p1b_vwap_session_reclaim_reference.yaml:17",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vwap_session_stretch",
+      "source": "backend/signals/strategies/p1b_vwap_session_reclaim_reference.yaml:26",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vwap_session_tap",
+      "source": "backend/signals/strategies/05152026_diagnostic_vwap_tap_fidelity.yaml:18",
+      "note": "general; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "vwap_weekly_position",
+      "source": "backend/signals/strategies/vpoc_4h_breakout_long.yaml:30",
+      "note": "general; optional when strategy/condition is inactive"
+    }
+  ],
+  "depth_keys": [
+    {
+      "key": "dom_imbalance_pct",
+      "source": "backend/signals/strategies/momentum_absorption_long.yaml:59",
+      "note": "depth; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "exhaustion_signal",
+      "source": "backend/signals/exit_manager.py:497",
+      "note": "depth; optional exhaustion exit"
+    },
+    {
+      "key": "nearest_ask_wall",
+      "source": "backend/signals/strategies/momentum_short.yaml:87",
+      "note": "depth; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "nearest_bid_wall",
+      "source": "backend/signals/strategies/momentum_long.yaml:87",
+      "note": "depth; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "passive_absorption_active",
+      "source": "backend/signals/strategies/absorption_fade_long.yaml:24",
+      "note": "depth; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "sat_on_bid",
+      "source": "backend/signals/strategies/absorption_fade_long.yaml:40",
+      "note": "depth; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "sat_on_offer",
+      "source": "backend/signals/strategies/absorption_fade_short.yaml:40",
+      "note": "depth; optional when strategy/condition is inactive"
+    },
+    {
+      "key": "stacking_direction_signal",
+      "source": "backend/signals/strategies/institutional_divergence_long.yaml:61",
+      "note": "depth; optional when strategy/condition is inactive"
+    }
+  ],
+  "unresolved": [
+    "Runtime strategy directory is mutable and loader accepts additional YAML/YML files; future or operator-provided strategy keys cannot be enumerated from this checkout.",
+    "Identity and shape parity with Nautilus producers have not been verified by this consumer-only inventory."
+  ]
+}
