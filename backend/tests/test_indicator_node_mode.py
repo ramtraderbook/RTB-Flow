@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -143,6 +144,96 @@ def test_initial_websocket_snapshot_legacy_preserved():
     asyncio.run(manager._send_initial_snapshot(socket))
     assert socket.messages[0] == {'type': 'snapshot', 'data': State().get_snapshot()}
     assert socket.messages[1] == {'type': 'indicator_update', 'data': FakeRegistry().get_frontend_snapshot()}
+
+
+class MarketRegistry(FakeRegistry):
+    def get(self, module, key):
+        return {'oi_current': 999, 'delta_dominance_1h': 'LEGACY', 'vwap_session': 900}.get(key)
+    def get_module(self, name):
+        return SimpleNamespace(get_value=lambda key: self.get(name, key)) if name == 'general' else None
+
+
+class MarketNode(FakeNode):
+    def snapshot(self, newest):
+        state, _ = super().snapshot(newest)
+        return state, ({'oi_current': 123, 'vwap_session': 45, 'delta_dominance_1h': 'BUYERS',
+                        'price_last': 80, 'sweep_recent_list': []} if self.fresh else {})
+
+
+@pytest.mark.parametrize('fresh', [True, False])
+def test_oi_snapshot_and_update_use_node(monkeypatch, fresh):
+    from backend import main
+    state = main.AppState()
+    state.indicator_registry = MarketRegistry()
+    node = MarketNode()
+    node.fresh = fresh
+    state.indicator_scheduler = IndicatorScheduler(indicator_registry=state.indicator_registry, indicator_source='node', node_client=node)
+    state.ws_manager_server = object()
+    messages = []
+    state.enqueue_ui_update = lambda kind, data: messages.append((kind, data))
+    monkeypatch.setattr(main, 'state', state)
+    oi = state.get_snapshot()['oi']
+    asyncio.run(main._oi_update_callback({'oi': 555, 'timestamp': 77}))
+    assert messages[0][0] == 'oi_update'
+    for payload in (oi, messages[0][1]):
+        assert payload['oi_current'] == (123 if fresh else None)
+        assert all(value is None for key, value in payload.items() if key not in ('oi_current', 'indicator_source'))
+        assert payload['indicator_source'] == {'mode': 'node', 'fresh': fresh, 'seq': 3, 'age_ms': 4}
+
+
+@pytest.mark.parametrize('fresh', [True, False])
+def test_ai_snapshot_route_uses_node_and_keeps_rename(monkeypatch, fresh):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.ai_analysis import routes
+    from backend.ai_analysis.module import AIAnalysisModule
+    node = MarketNode()
+    node.fresh = fresh
+    registry = MarketRegistry()
+    scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=node)
+    state = SimpleNamespace(indicator_scheduler=scheduler, last_price=777, last_mark_price=888,
+                            funding_rate=0.1, next_funding_time=100)
+    module = AIAnalysisModule(registry, None, state)
+    async def persistent_walls(price):
+        return {'total_snapshots': 1, 'analysis_quality': 'HIGH', 'walls': ['legacy-depth']}
+    module._fetch_persistent_walls = persistent_walls
+    monkeypatch.setattr(routes, '_ai_module', module)
+    app = FastAPI()
+    app.include_router(routes.snapshot_router)
+    with TestClient(app) as client:
+        response = client.get('/api/analysis/snapshot?include_persistence=true')
+    assert response.status_code == 200
+    assert response.json()['persistent_walls']['walls'] == ['legacy-depth']
+    snapshot = response.json()['snapshot']
+    assert snapshot['oi_current'] == (123 if fresh else None)
+    assert snapshot['vwap_session'] == (45 if fresh else None)
+    assert snapshot['delta_direction_1h'] == ('BUYERS' if fresh else None)
+    assert snapshot['price_last'] == (80 if fresh else None)
+    assert snapshot['price_mark'] is None
+    assert snapshot['indicator_source'] == {'mode': 'node', 'fresh': fresh, 'seq': 3, 'age_ms': 4}
+    assert snapshot['sweeps_recent'] == ([] if fresh else None)
+    assert snapshot['trapped_longs_zones_1h'] is None
+    assert snapshot['aggressive_recent_whales'] is None
+
+
+def test_legacy_collector_and_oi_keep_fallbacks(monkeypatch):
+    from backend import main
+    from backend.ai_analysis.collector import MarketDataCollector
+    state = main.AppState()
+    state.indicator_registry = MarketRegistry()
+    state.last_price = 777
+    state.ws_manager_server = object()
+    messages = []
+    state.enqueue_ui_update = lambda kind, data: messages.append((kind, data))
+    monkeypatch.setattr(main, 'state', state)
+    ai = MarketDataCollector(state.indicator_registry, state).collect()
+    assert ai['oi_current'] == 999 and ai['price_last'] == 777
+    assert ai['delta_direction_1h'] == 'LEGACY'
+    assert ai['sweeps_recent'] == [] and 'indicator_source' not in ai
+    assert state.get_snapshot()['oi']['oi_current'] == 999
+    asyncio.run(main._oi_update_callback({'oi': 555, 'timestamp': 77}))
+    assert messages[0][1]['oi_current'] == 999
+    assert 'indicator_source' not in messages[0][1]
 
 
 def test_failed_node_expires_even_when_exchange_timestamp_does_not_advance(monkeypatch):

@@ -87,6 +87,13 @@ def warn_if_live_api_unprotected(host: str, token: str) -> None:
     _warn_if_live_api_unprotected(host, token, logger)
 
 
+_NODE_OI_KEYS = (
+    'oi_current', 'oi_trend_1h', 'oi_trend_4h', 'oi_change_1h_pct',
+    'oi_change_4h_pct', 'oi_change_day_pct', 'oi_high_24h', 'oi_low_24h',
+    'oi_percentile_24h', 'oi_percentile_week', 'oi_divergence', 'oi_flush', 'timestamp',
+)
+
+
 class AppState:
     """Contenedor del estado global de la aplicación.
 
@@ -239,6 +246,15 @@ class AppState:
             return await self.telemetry.measure_async(stage, awaitable, metadata=metadata)
         return await awaitable
 
+    def node_oi_snapshot(self) -> dict | None:
+        """Returns node OI values with freshness, or None in legacy modes."""
+        scheduler = self.indicator_scheduler
+        captured = scheduler.node_snapshot() if scheduler is not None else None
+        if captured is None:
+            return None
+        metadata, values = captured
+        return {**{key: values.get(key) for key in _NODE_OI_KEYS}, 'indicator_source': metadata}
+
     def get_snapshot(self) -> dict:
         """Genera un snapshot completo del estado actual para nuevos clientes WS.
 
@@ -270,6 +286,9 @@ class AppState:
                 oi = self.oi_tracker.current if self.oi_tracker else {}
         else:
             oi = self.oi_tracker.current if self.oi_tracker else {}
+        node_oi = self.node_oi_snapshot()
+        if node_oi is not None:
+            oi = node_oi
         dom = self.dom_processor.last_snapshot
 
         return {
@@ -1962,6 +1981,10 @@ async def _oi_update_callback(oi_data: dict) -> None:
     if state.signal_engine:
         state.signal_engine.touch_source("open_interest", time.time() * 1000)
     if state.ws_manager_server:
+        node_oi = state.node_oi_snapshot()
+        if node_oi is not None:
+            state.enqueue_ui_update('oi_update', node_oi)
+            return
         # Preferir datos completos del GeneralModule si están disponibles
         if state.indicator_registry:
             general = state.indicator_registry.get_module("general")

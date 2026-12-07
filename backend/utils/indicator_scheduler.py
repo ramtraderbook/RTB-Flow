@@ -704,16 +704,22 @@ class IndicatorScheduler:
                         elif isinstance(v, _deque):
                             logger.info("[MEM-TRACK] book_tracker.%s: %s", attr, _fmt_deque(v, attr))
 
+    def node_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Atomically capture source metadata and values, or None in legacy modes."""
+        if self._indicator_source != 'node':
+            return None
+        state, values = (self._node_client.snapshot(self._newest_exchange_ts()) if self._node_client
+                         else ({'fresh': False, 'seq': None, 'age_ms': None}, {}))
+        metadata = {'mode': 'node', **{key: state.get(key) for key in ('fresh', 'seq', 'age_ms')}}
+        return metadata, values if state['fresh'] else {}
+
     def frontend_snapshot(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         """Produce the WS snapshot without replacing legacy depth."""
         if snapshot is None:
             snapshot = self._indicator_registry.get_frontend_snapshot() if self._indicator_registry else {}
         if self._indicator_source != 'node':
             return snapshot
-        state, values = (self._node_client.snapshot(self._newest_exchange_ts()) if self._node_client
-                         else ({'fresh': False, 'seq': None, 'age_ms': None}, {}))
-        if not state['fresh']:
-            values = {}
+        metadata, values = self.node_snapshot()
         result = dict(snapshot)
         all_values = (self._indicator_registry.get_snapshot()
                       if self._indicator_registry and hasattr(self._indicator_registry, 'get_snapshot') else snapshot)
@@ -722,8 +728,7 @@ class IndicatorScheduler:
                 self._node_keys[module].update(all_values.get(module, {}))
                 self._node_keys[module].update(snapshot.get(module, {}))
                 result[module] = {key: values.get(key) for key in self._node_keys[module]}
-        result['indicator_source'] = {key: state.get(key) for key in ('fresh', 'seq', 'age_ms')}
-        result['indicator_source']['mode'] = 'node'
+        result['indicator_source'] = metadata
         return result
 
     def get_latest_snapshot(self) -> dict[str, Any] | None:
