@@ -157,7 +157,11 @@ class MarketNode(FakeNode):
     def snapshot(self, newest):
         state, _ = super().snapshot(newest)
         return state, ({'oi_current': 123, 'vwap_session': 45, 'delta_dominance_1h': 'BUYERS',
-                        'price_last': 80, 'sweep_recent_list': []} if self.fresh else {})
+                        'price_last': 80, 'sweep_recent_list': [], 'price_high_daily': 42,
+                        'vpoc_1D': 35, 'vwap_weekly': 44, 'imbalance_buy_count_1h': 4,
+                        'absorption_buy_1h': True, 'footprint_vpoc_1h': 55,
+                        'delta_history_1h': [{'delta': 6}], 'cvd_history_1h': [{'cvd_value': 8}],
+                        'trapped_longs_zones_1h': [{'level': 10}]} if self.fresh else {})
 
 
 @pytest.mark.parametrize('fresh', [True, False])
@@ -212,7 +216,7 @@ def test_ai_snapshot_route_uses_node_and_keeps_rename(monkeypatch, fresh):
     assert snapshot['price_mark'] is None
     assert snapshot['indicator_source'] == {'mode': 'node', 'fresh': fresh, 'seq': 3, 'age_ms': 4}
     assert snapshot['sweeps_recent'] == ([] if fresh else None)
-    assert snapshot['trapped_longs_zones_1h'] is None
+    assert snapshot['trapped_longs_zones_1h'] == ([{'level': 10}] if fresh else None)
     assert snapshot['aggressive_recent_whales'] is None
 
 
@@ -234,6 +238,147 @@ def test_legacy_collector_and_oi_keep_fallbacks(monkeypatch):
     asyncio.run(main._oi_update_callback({'oi': 555, 'timestamp': 77}))
     assert messages[0][1]['oi_current'] == 999
     assert 'indicator_source' not in messages[0][1]
+
+
+def test_runtime_rest_contract_matches_inventory():
+    root = Path(__file__).resolve().parents[2]
+    inventory = json.loads((root / 'backend_nautilus/tests/fixtures/data_indicator_contract/rest_endpoints.json').read_text(encoding='utf-8'))
+    def expand(item):
+        key = item['key']
+        return {key.replace('{tf}', tf) for tf in item.get('timeframes', inventory['timeframes'])} if '{tf}' in key else {key}
+    expected = set().union(*(expand(item) for item in inventory['keys'])) - set().union(*(expand(item) for item in inventory['depth_keys']))
+    contract = json.loads((root / 'backend/indicators/data_rest_keys.json').read_text(encoding='utf-8'))
+    assert contract['keys'] == sorted(expected)
+    groups = {}
+    for item in inventory['keys']:
+        note, source = item.get('note', ''), item.get('source', '')
+        match = __import__('re').search(r'returned by (/indicators/orderflow/[^;]+)', note)
+        endpoint = match.group(1) if match else None
+        if endpoint is None and source.startswith('backend/api/routes.py:'):
+            line = int(source.rsplit(':', 1)[1])
+            endpoint = ('/indicators/general/naked-vpocs' if 572 <= line <= 579 else
+                        '/indicators/general/open-interest' if 645 <= line <= 657 else
+                        '/indicators/general/volume-profile/{timeframe}' if 691 <= line <= 696 else
+                        '/indicators/general/volume-profile-summary' if 713 <= line <= 721 else
+                        '/indicators/general/vwap-multiperiod' if 744 <= line <= 774 else None)
+        if endpoint:
+            groups.setdefault(endpoint, set()).update(expand(item) & expected)
+    profile = '/indicators/general/volume-profile/{timeframe}'
+    summary = '/indicators/general/volume-profile-summary'
+    groups[profile] = groups[profile] | groups[summary]
+    groups[summary] = groups[profile]
+    unresolved = ('/indicators/snapshot', '/indicators/general', '/indicators/orderflow',
+                  '/indicators/general/{indicator_name}', '/indicators/orderflow/{indicator_name}',
+                  '/indicators/general/bar-stats/{timeframe}', '/indicators/general/volume-analysis/{timeframe}',
+                  '/indicators/general/trade-activity/{timeframe}', '/indicators/orderflow/delta-history/{timeframe}',
+                  '/indicators/orderflow/cvd-history/{timeframe}', '/indicators/orderflow/trapped-traders',
+                  '/indicators/orderflow/naked-vpocs')
+    expected_endpoints = {key: sorted(value) for key, value in groups.items()}
+    expected_endpoints.update({key: None for key in unresolved})
+    assert contract['endpoints'] == expected_endpoints
+
+
+@pytest.mark.parametrize('path', [
+    '/snapshot', '/general', '/general/naked-vpocs', '/general/bar-stats/1h',
+    '/general/volume-analysis/1h', '/general/trade-activity/1h', '/general/open-interest',
+    '/general/volume-profile/1D', '/general/volume-profile-summary', '/general/vwap-multiperiod',
+    '/general/oi_current', '/orderflow', '/orderflow/delta-history/1h', '/orderflow/cvd-history/1h',
+    '/orderflow/imbalances/1h', '/orderflow/absorption/1h', '/orderflow/trapped-traders',
+    '/orderflow/footprint/1h', '/orderflow/naked-vpocs', '/orderflow/cvd_1h',
+])
+@pytest.mark.parametrize('fresh', [True, False])
+def test_rest_node_endpoints_never_use_legacy(monkeypatch, path, fresh):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import routes
+    node = MarketNode()
+    node.fresh = fresh
+    registry = MarketRegistry()
+    scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=node)
+    monkeypatch.setattr(routes, '_app_state', SimpleNamespace(indicator_registry=registry, indicator_scheduler=scheduler, last_price=999))
+    app = FastAPI()
+    app.include_router(routes.router)
+    with TestClient(app) as client:
+        response = client.get('/api/indicators' + path)
+    assert response.status_code == 200, (path, response.text)
+    body = response.json()
+    assert body['indicator_source']['fresh'] is fresh
+    assert 'LEGACY' not in response.text
+    if path == '/general/open-interest':
+        assert body['oi_current'] == (123 if fresh else None)
+    if path == '/snapshot':
+        assert body['depth'] == {'wall': 333}
+        assert body['general']['price_high_daily'] == (42 if fresh else None)
+    if path == '/general/oi_current':
+        assert body['value'] == (123 if fresh else None)
+    if path in ('/general/bar-stats/1h', '/general/volume-analysis/1h', '/general/trade-activity/1h'):
+        assert body['bars'] is None
+    if path == '/orderflow/delta-history/1h':
+        assert body['bars'] == ([{'delta': 6}] if fresh else None)
+    if path == '/orderflow/cvd-history/1h':
+        assert body['bars'] == ([{'cvd_value': 8}] if fresh else None)
+    if path == '/general/volume-profile/1D':
+        assert body['vpoc'] == (35 if fresh else None)
+    if path == '/general/vwap-multiperiod':
+        assert body['weekly']['value'] == (44 if fresh else None)
+    if path == '/orderflow/imbalances/1h':
+        assert body['imbalance_buy_count_1h'] == (4 if fresh else None)
+    if path == '/orderflow/absorption/1h':
+        assert body['absorption_buy_1h'] == (True if fresh else None)
+    if path == '/orderflow/footprint/1h':
+        assert body['footprint_vpoc_1h'] == (55 if fresh else None)
+    if path == '/orderflow/trapped-traders':
+        # Registry lists are capped at ten, unlike the endpoint's twenty.
+        assert body['1h']['longs'] is None
+        assert body['1h']['shorts'] is None
+
+
+@pytest.mark.parametrize('path', [
+    '/snapshot', '/general', '/general/naked-vpocs', '/general/bar-stats/1h',
+    '/general/volume-analysis/1h', '/general/trade-activity/1h', '/general/open-interest',
+    '/general/volume-profile/1D', '/general/volume-profile-summary', '/general/vwap-multiperiod',
+    '/general/oi_current', '/orderflow', '/orderflow/delta-history/1h', '/orderflow/cvd-history/1h',
+    '/orderflow/imbalances/1h', '/orderflow/absorption/1h', '/orderflow/trapped-traders',
+    '/orderflow/footprint/1h', '/orderflow/naked-vpocs', '/orderflow/cvd_1h',
+])
+def test_rest_legacy_shadow_preserve(monkeypatch, path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import routes
+    class Sub:
+        _history = {'1h': [1]}
+        _initialized_at = None
+        def get_history(self, *args): return [1]
+        def get_all_indicators(self, tf): return {'legacy': 1}
+        def get_trapped(self, tf): return {'longs': [], 'shorts': []}
+        def get_indicators(self, price):
+            return {f'vwap_{p}{suffix}': 1 for p in ('weekly', 'monthly', 'semiannual', 'annual') for suffix in ('', '_dev', '_position')}
+        def get_naked_vpocs(self, **kwargs): return []
+        def get_summary(self, price): return {}
+        @property
+        def naked_vpoc_tracker(self): return self
+    class Module:
+        def __init__(self):
+            self.bar_stats = self.volume_analyzer = self.trade_activity = self.delta = self.cvd = self.imbalance = self.absorption = self.trapped = self.footprint = self.vwap_multiperiod = Sub()
+        def get_all_values(self): return {'oi_current': 9, 'cvd_1h': 7}
+        def get_value(self, key): return self.get_all_values().get(key)
+        def get_indicator(self, key): return SimpleNamespace(name=key, value=9, timestamp=1, timeframe='1h')
+    class Registry:
+        def __init__(self): self.module = Module()
+        def get_module(self, name): return self.module
+        def get_snapshot(self): return {'general': self.module.get_all_values(), 'orderflow': self.module.get_all_values(), 'depth': {'wall': 7}}
+    registry = Registry()
+    app = FastAPI()
+    app.include_router(routes.router)
+    responses = []
+    with TestClient(app) as client:
+        for mode in ('legacy', 'shadow'):
+            scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source=mode, node_client=MarketNode())
+            monkeypatch.setattr(routes, '_app_state', SimpleNamespace(indicator_registry=registry, indicator_scheduler=scheduler, last_price=123))
+            response = client.get('/api/indicators' + path)
+            responses.append((response.status_code, response.json()))
+    assert responses[0][0] == 200
+    assert responses[0] == responses[1]
 
 
 def test_failed_node_expires_even_when_exchange_timestamp_does_not_advance(monkeypatch):
