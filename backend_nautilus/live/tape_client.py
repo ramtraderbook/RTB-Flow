@@ -113,6 +113,7 @@ class TapeClient(LiveMarketDataClient):
         self._error = None
         self._finished = False
         self._tape_task = None
+        self._cached_bound = False
 
     def state(self):
         return dict(next_expected=self._next_expected, dropped=self._dropped,
@@ -120,6 +121,8 @@ class TapeClient(LiveMarketDataClient):
                     gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished)
 
     async def _connect(self):
+        if not self._publish_instrument and not self._external_provider:
+            return  # Bot execution owns the instrument; it may load after connect.
         if self._external_provider:
             await self._provider.load_all_async()
             instrument = self._provider.find(self._instrument.id)
@@ -138,13 +141,33 @@ class TapeClient(LiveMarketDataClient):
         if self._tape_task is not None:
             self._tape_task.cancel()
 
+    def _bind_cached_instrument(self):
+        if self._stale:
+            return False
+        if self._publish_instrument or self._external_provider or self._cached_bound:
+            return True
+        instrument = self._cache.instrument(self._instrument.id)
+        if instrument is None:
+            self._stale = True
+            self._error = f'cached instrument unavailable: {self._instrument.id}'
+            self._log.error(self._error)
+            return False
+        self._instrument = instrument
+        self._bar_builder = TickBarBuilder(instrument, bar_types_for(instrument), self._carry)
+        self._cached_bound = True
+        return True
+
     async def _subscribe_trade_ticks(self, command):
+        if not self._bind_cached_instrument():
+            return
         if command.instrument_id != self._instrument.id:
             raise ValueError(f'unsupported instrument: {command.instrument_id}')
         if self._tape_task is None:
             self._tape_task = self.create_task(self._consume())
 
     async def _subscribe_bars(self, command):
+        if not self._bind_cached_instrument():
+            return
         if command.bar_type not in bar_types_for(self._instrument):
             raise ValueError(f'unsupported bar type: {command.bar_type}')
         self._bar_types.add(command.bar_type)

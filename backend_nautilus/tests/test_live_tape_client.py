@@ -196,6 +196,22 @@ def test_bar_and_tick_delivery_matches_backtest(split):
     assert actual == expected
 
 
+def test_bot_mode_requires_cached_instrument():
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('CACHE-001'), logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(publish_instrument=False)}), loop=asyncio.get_running_loop())
+        node.add_data_client_factory('BINANCE', TapeClientFactory)
+        node.build()
+        client = node.kernel.data_engine._clients[ClientId('BINANCE')]
+        from types import SimpleNamespace
+        await client._subscribe_trade_ticks(SimpleNamespace(instrument_id=make_instrument().id))
+        assert client.state()['stale'] and client.state()['error']
+        assert client.state()['published'] == 0
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+
+
 def test_explicit_default_bases_override_environment(monkeypatch):
     from backend_nautilus.live.tape_client import _resolve_bases
     monkeypatch.setenv('RTB_BINANCE_FUTURES_MARKET_WS', 'wss://override.test')

@@ -608,6 +608,20 @@ def _check_robustness_receipt(
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
+def _tape_data_selection(enabled, binance_config):
+    """Keep the normal client untouched; tape uses execution-owned instruments."""
+    from nautilus_trader.adapters.binance.factories import BinanceLiveDataClientFactory
+    if not enabled:
+        return binance_config, BinanceLiveDataClientFactory
+    from nautilus_trader.adapters.binance.factories import get_http_base_url, get_ws_base_url
+    from nautilus_trader.adapters.binance.common.enums import BinanceEnvironment
+    from backend_nautilus.live.tape_client import TapeClientConfig, TapeClientFactory
+    env = binance_config.environment or BinanceEnvironment.LIVE
+    ws = binance_config.base_url_ws or get_ws_base_url(binance_config.account_type, env, binance_config.us)
+    rest = binance_config.base_url_http or get_http_base_url(binance_config.account_type, env, binance_config.us)
+    return TapeClientConfig(ws_base=ws, rest_base=rest, cold_start=True, publish_instrument=False), TapeClientFactory
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="RTB-Flow v1.0 — Nautilus live paper trading (Fase 6.1a)",
@@ -677,6 +691,10 @@ NOTE: Must be run with .venv-nautilus Python:
             "Set TESTNET_EXEC_ENABLED=true + TESTNET_EXEC_DRY_RUN=false to "
             "allow actual order submission."
         ),
+    )
+    parser.add_argument(
+        "--tape-feed", action="store_true",
+        help="Use contiguous aggTrades and tick-built bars (paper/testnet only; cold start).",
     )
     parser.add_argument(
         "--native-brackets", action="store_true", dest="native_brackets",
@@ -789,6 +807,8 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument("--campaign-id", default=None, help="Optional campaign provenance identifier.")
     parser.add_argument("--candidate-id", default=None, help="Optional minted candidate identifier.")
     args = parser.parse_args()
+    if args.tape_feed and args.mainnet_exec:
+        parser.error("--tape-feed is restricted to paper/testnet; not --real/--mainnet-exec.")
     # Fail fast — before any client-build helper is called — when both testnet-exec
     # and mainnet-exec are requested together. These are mutually exclusive lanes.
     if getattr(args, "testnet_exec", False) and getattr(args, "mainnet_exec", False):
@@ -5461,6 +5481,9 @@ def main() -> None:
         data_client_kwargs["instrument_provider"] = instrument_provider_config
 
     data_client_config = BinanceDataClientConfig(**data_client_kwargs)
+    data_client_config, data_client_factory = _tape_data_selection(
+        getattr(args, "tape_feed", False), data_client_config,
+    )
 
     if getattr(args, "testnet_exec", False):
         # ── Testnet exec path (WU 4.5 / ADR-2, ADR-3, ADR-4, ADR-5) ─────────
@@ -5513,7 +5536,7 @@ def main() -> None:
         log.info("Building TradingNode for testnet execution (env=TESTNET)...")
         try:
             node = TradingNode(config=node_config)
-            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
+            node.add_data_client_factory("BINANCE", data_client_factory)
             node.add_exec_client_factory("BINANCE", BinanceLiveExecClientFactory)
             node.build()
         except Exception as exc:
@@ -5735,7 +5758,7 @@ def main() -> None:
         log.info("Building TradingNode (env=%s)...", environment_str)
         try:
             node = TradingNode(config=node_config)
-            node.add_data_client_factory("BINANCE", BinanceLiveDataClientFactory)
+            node.add_data_client_factory("BINANCE", data_client_factory)
             # G1/G2: factory __name__ == 'SandboxLiveExecClientFactory' is required
             # for TradingNodeBuilder to inject the portfolio into the exec client.
             node.add_exec_client_factory("BINANCE", SandboxLiveExecClientFactory)
