@@ -25,6 +25,39 @@ def test_node_config_has_only_data_client():
     assert list(config.data_clients) == ['BINANCE']
 
 
+def test_node_config_uses_tape_and_preserves_warm_boundary():
+    from backend_nautilus.live.tape_client import TapeClientConfig
+    from types import SimpleNamespace
+    prepared = SimpleNamespace(context=SimpleNamespace(last_trade_id=42), carry={'last': {}, 'pending': {}})
+    config = subject.make_node_config('BTCUSDT', 'INFO', prepared=prepared)
+    data = config.data_clients['BINANCE']
+    assert isinstance(data, TapeClientConfig)
+    assert data.last_replayed_id == 42
+    assert data.carry == prepared.carry
+    assert not config.exec_clients
+
+
+def test_cold_config_and_tape_health():
+    from backend_nautilus.live.tape_client import TapeClientConfig
+    data = subject.make_node_config('BTCUSDT', 'INFO').data_clients['BINANCE']
+    assert isinstance(data, TapeClientConfig) and data.cold_start
+    publisher = subject.SnapshotPublisher(type('Registry', (), {'_store': {}})(), [], lambda: None,
+                                          warm={'cold_start': True},
+                                          tape=lambda: {'published': 1, 'dropped_duplicates': 2, 'gap_fills': 3, 'stale': True})
+    health = publisher.health()
+    assert health['warm_start']['cold_start']
+    assert health['tape']['gap_fills'] == 3 and health['status'] == 'stale'
+
+
+def test_warm_failure_does_not_build_node(monkeypatch):
+    from backend_nautilus.live import warm_startup
+    monkeypatch.setattr(subject, 'configure_engine', lambda: [])
+    monkeypatch.setattr(warm_startup, 'prepare_warm_state', lambda *args: (_ for _ in ()).throw(ValueError('no checkpoint')))
+    monkeypatch.setattr(subject, 'build_node', lambda *args: pytest.fail('must fail closed'))
+    with pytest.raises(ValueError, match='no checkpoint'):
+        subject.run('BTCUSDT', 8002, 'INFO')
+
+
 def test_snapshot_server():
     registry = type('Registry', (), {'_store': {'tuple': (1, 2), 'nan': float('nan')}})()
     publisher = subject.SnapshotPublisher(registry, [], lambda: 123)
@@ -77,6 +110,29 @@ def test_build_reuses_full_live_actor_plan_without_registering_host(monkeypatch)
     node, registry, actors, instrument = subject.build_node('BTCUSDT', 'INFO')
     assert [type(actor).__name__ for actor in actors] == list(FULL_ACTOR_ORDER)
     assert node.trader.actors == actors
+
+
+def test_warm_restore_actor_is_registered_last(monkeypatch):
+    from types import SimpleNamespace
+    from nautilus_trader.live import node as node_module
+    from backend_nautilus.live import warm_state
+    prepared = SimpleNamespace(context=SimpleNamespace(last_trade_id=42), carry={'last': {}, 'pending': {}}, blob=b'fixture')
+    restored = []
+    monkeypatch.setattr(warm_state, 'restore_warm_state', lambda *args: restored.append(args))
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    subject.configure_engine()
+    class Trader:
+        def __init__(self): self.actors = []
+        def add_actor(self, actor): self.actors.append(actor)
+    class Node:
+        def __init__(self, config): self.trader = Trader()
+        def add_data_client_factory(self, name, factory): self.factory = factory
+        def build(self): pass
+    monkeypatch.setattr(node_module, 'TradingNode', Node)
+    node, registry, actors, _ = subject.build_node('BTCUSDT', 'INFO', prepared)
+    assert node.trader.actors[:-1] == actors
+    node.trader.actors[-1].on_start()
+    assert restored == [(actors, registry, b'fixture', prepared.context)]
 
 
 @pytest.mark.parametrize('native', [False, True])

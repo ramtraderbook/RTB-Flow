@@ -177,16 +177,15 @@ def test_launcher_cold_and_warm_options():
     assert parser.parse_args(['--cold-start']).cold_start
 
 
-def test_launcher_never_runs_ungated_node(monkeypatch):
+def test_launcher_passes_warm_and_cold_options(monkeypatch):
     import sys
     from scripts import run_indicator_node
     from backend_nautilus.live import indicator_node
     calls = []
-    monkeypatch.setattr(indicator_node, 'run', lambda *args: calls.append(args))
+    monkeypatch.setattr(indicator_node, 'run', lambda *args, **kwargs: calls.append((args, kwargs)))
     monkeypatch.setattr(sys, 'argv', ['run_indicator_node.py'])
-    with pytest.raises(RuntimeError, match='live.*boundary'):
-        run_indicator_node.main()
-    assert calls == []
+    run_indicator_node.main()
     monkeypatch.setattr(sys, 'argv', ['run_indicator_node.py', '--cold-start'])
     run_indicator_node.main()
-    assert calls == [('BTCUSDT', 8002, 'INFO')]
+    assert calls == [(('BTCUSDT', 8002, 'INFO'), {'warm_state_dir': 'data/indicator_node_state', 'cold_start': False}),
+                     (('BTCUSDT', 8002, 'INFO'), {'warm_state_dir': 'data/indicator_node_state', 'cold_start': True})]

@@ -22,10 +22,7 @@ def make_parser():
 def main():
     from backend_nautilus.live.indicator_node import run
     args = make_parser().parse_args()
-    if not args.cold_start:
-        from backend_nautilus.live.warm_startup import require_safe_live_boundary
-        require_safe_live_boundary()
-    run(args.symbol, args.port, args.log_level)
+    run(args.symbol, args.port, args.log_level, warm_state_dir=args.warm_state_dir, cold_start=args.cold_start)
 
 
 if __name__ == '__main__':

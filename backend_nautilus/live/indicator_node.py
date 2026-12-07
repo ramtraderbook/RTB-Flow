@@ -25,16 +25,15 @@ def configure_engine():
     return sorted(native_engine_selection())
 
 
-def make_node_config(symbol, log_level):
-    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType, BinanceEnvironment
-    from nautilus_trader.adapters.binance.config import BinanceDataClientConfig, BinanceInstrumentProviderConfig
+def make_node_config(symbol, log_level, prepared=None):
+    from backend_nautilus.live.tape_client import TapeClientConfig
     from nautilus_trader.common.config import LoggingConfig
     from nautilus_trader.live.config import TradingNodeConfig
     from nautilus_trader.model.identifiers import TraderId
-    instrument = f'{symbol.upper()}-PERP.BINANCE'
-    data = BinanceDataClientConfig(account_type=BinanceAccountType.USDT_FUTURES,
-        use_agg_trade_ticks=True, environment=BinanceEnvironment.LIVE,
-        instrument_provider=BinanceInstrumentProviderConfig(load_ids=frozenset({instrument})))
+    if symbol.upper() != 'BTCUSDT':
+        raise ValueError('canonical live actors support BTCUSDT only')
+    data = TapeClientConfig(last_replayed_id=prepared.context.last_trade_id if prepared else -1,
+                            carry=prepared.carry if prepared else None, cold_start=prepared is None)
     return TradingNodeConfig(trader_id=TraderId('INDICATOR-001'), data_clients={'BINANCE': data},
                              exec_clients={}, logging=LoggingConfig(log_level=log_level))
 
@@ -79,10 +78,11 @@ class LiveFeeds:
 
 
 class SnapshotPublisher:
-    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None):
+    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None, warm=None, tape=None):
         self.registry, self.slots, self.last_trade = registry, slots, last_trade
         self.binary_sha256 = binary_sha256
         self.feeds = feeds
+        self.warm, self.tape = warm, tape
         self._lock = threading.Lock()
         self._snapshot = None
         self._seq = 0
@@ -115,6 +115,12 @@ class SnapshotPublisher:
                       'last_trade_ts_ms': last, 'seq': snap['seq']}
         if self.feeds is not None:
             health['feeds'] = self.feeds.health()
+        if self.warm is not None:
+            health['warm_start'] = self.warm
+        if self.tape is not None:
+            health['tape'] = self.tape()
+            if health['tape'].get('stale'):
+                health['status'] = 'stale'
         return health
 
 
@@ -140,10 +146,12 @@ def make_server(publisher, port):
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
 
 
-def build_node(symbol, log_level):
+def build_node(symbol, log_level, prepared=None):
     if symbol.upper() != 'BTCUSDT':
         raise ValueError('canonical live actors support BTCUSDT only')
-    from nautilus_trader.adapters.binance.factories import BinanceLiveDataClientFactory
+    from backend_nautilus.live.tape_client import TapeClientFactory
+    from backend_nautilus.live.warm_state import restore_warm_state
+    from backend_nautilus.backtest.state_checkpoint import RestoreActor
     from nautilus_trader.live.node import TradingNode
     from nautilus_trader.model.identifiers import InstrumentId
     from backend_nautilus.backtest.config import BacktestConfig
@@ -159,15 +167,24 @@ def build_node(symbol, log_level):
             int(time.time() * 1000), empty_dir, config, preloaded_strategies={})
         if host._strategies or host._config.strategy_name:
             raise RuntimeError('indicator host must have no YAML strategies')
-    node = TradingNode(config=make_node_config(symbol, log_level))
-    node.add_data_client_factory('BINANCE', BinanceLiveDataClientFactory)
+    class NodeTapeFactory(TapeClientFactory):
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    node = TradingNode(config=make_node_config(symbol, log_level, prepared))
+    node.add_data_client_factory('BINANCE', NodeTapeFactory)
     node.build()
     for actor in actors:
         node.trader.add_actor(actor)
+    if prepared is not None:
+        node.trader.add_actor(RestoreActor(lambda: restore_warm_state(actors, registry, prepared.blob, prepared.context)))
+    node.tape_factory = NodeTapeFactory
     return node, registry, actors, instrument
 
 
-def run(symbol, port, log_level):
+def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', cold_start=False):
     from nautilus_trader.common.actor import Actor
     from backend_nautilus.native.engine_provenance import engine_provenance
     from backend_nautilus.live.actor_lookup import find_actor
@@ -177,7 +194,10 @@ def run(symbol, port, log_level):
 
     slots = configure_engine()
     print('Indicator engine:', ','.join(slots) if slots else 'python', flush=True)
-    node, registry, actors, instrument = build_node(symbol, log_level)
+    from backend_nautilus.live.warm_startup import prepare_warm_state, binance_rest_fetch
+    root = Path(__file__).resolve().parents[2]
+    prepared = None if cold_start else prepare_warm_state(warm_state_dir, root / 'data', int(time.time() * 1000), binance_rest_fetch)
+    node, registry, actors, instrument = build_node(symbol, log_level, prepared)
 
     class TradeObserver(Actor):
         def __init__(self):
@@ -194,8 +214,11 @@ def run(symbol, port, log_level):
     node.trader.add_actor(observer)
     provenance = engine_provenance()
     feeds = LiveFeeds(actors)
+    warm = ({'checkpoint_day': prepared.checkpoint_day, 'replayed_count': prepared.replayed_count,
+             'last_replayed_id': prepared.context.last_trade_id} if prepared else {'cold_start': True})
     publisher = SnapshotPublisher(registry, slots, lambda: observer.last_ms,
-        provenance.get('artifact_sha256') if slots else None, feeds=feeds)
+        provenance.get('artifact_sha256') if slots else None, feeds=feeds, warm=warm,
+        tape=lambda: node.tape_factory.client.state())
     server = make_server(publisher, port)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()

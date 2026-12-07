@@ -68,6 +68,7 @@ async def binance_ws_source(connect=websockets.connect):
 class TapeClientConfig(LiveDataClientConfig, frozen=True):
     last_replayed_id: int = -1
     carry: dict | None = None
+    cold_start: bool = False
 
 
 class TapeClient(LiveMarketDataClient):
@@ -90,6 +91,9 @@ class TapeClient(LiveMarketDataClient):
         self._rest_fetch = rest_fetch
         self._next_expected = last_replayed_id + 1
         self._dropped = 0
+        self._published = 0
+        self._gap_fills = 0
+        self._cold_start = config.cold_start
         self._stale = False
         self._error = None
         self._finished = False
@@ -97,7 +101,8 @@ class TapeClient(LiveMarketDataClient):
 
     def state(self):
         return dict(next_expected=self._next_expected, dropped=self._dropped,
-                    stale=self._stale, error=self._error, finished=self._finished)
+                    dropped_duplicates=self._dropped, published=self._published,
+                    gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished)
 
     async def _connect(self):
         self._handle_data(self._instrument)
@@ -135,6 +140,7 @@ class TapeClient(LiveMarketDataClient):
                 self._handle_data(bar)
         self._handle_data(tick)
         self._next_expected += 1
+        self._published += 1
 
     async def _fill(self, until):
         while self._next_expected < until:
@@ -161,11 +167,15 @@ class TapeClient(LiveMarketDataClient):
         try:
             async for row in self._source:
                 trade_id = int(row['agg_trade_id'])
+                if self._cold_start:
+                    self._next_expected = trade_id
+                    self._cold_start = False
                 if trade_id < self._next_expected:
                     self._dropped += 1
                     continue
                 if trade_id > self._next_expected:
                     await self._fill(trade_id)
+                    self._gap_fills += 1
                 self._publish(row)
         except asyncio.CancelledError:
             raise
