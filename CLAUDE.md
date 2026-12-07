@@ -93,7 +93,9 @@ Un repositorio, tres programas ([ADR-0015](docs/ADR/ADR-0015-rtb-flow-data-lab-s
 - **Lab** (API 8001, UI 5173 con `VITE_APP_PROFILE=lab`): Generator, generación/historial de IA, Probability, cache Cribado, backtest Nautilus, compare, robustez, campañas y LIVE/FLEET. Consume inputs privados de Data; reiniciar Lab no requiere reiniciar Data.
 - **Bots**: procesos independientes supervisados por `scripts/trading_supervisor.py`; el cliente de mercado live actual conecta directamente a Binance. Los indicadores de decisión se calculan en los actores Nautilus del bot/backtest, nunca con indicadores de visualización de Data.
 
-Arranque Windows: `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`. Para rollback all-in-one ver el runbook; antes de cambiar código detener el supervisor Lab (Aplica solo al checkout operativo que ejecuta Lab, `C:/Users/Administrator/Desktop/RTB-Flow-v1.0`; los worktrees aislados en `.worktrees/` no requieren detener Lab.). El monitor no prueba caída completa del host.
+Arranque Windows: `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`.
+Lab arranca con Rust (27 slots) por defecto; `set RTB_LAB_ENGINE=python` antes de `start_lab.cmd` vuelve a Python (rollback). Un `RTB_NATIVE_ENGINE` definido se respeta, salvo el rollback explícito.
+Construir el caché de Cribado con la misma selección que Lab: Python y Rust tienen hashes distintos. Para rollback all-in-one ver el runbook; antes de cambiar código detener el supervisor Lab (Aplica solo al checkout operativo que ejecuta Lab, `C:/Users/Administrator/Desktop/RTB-Flow-v1.0`; los worktrees aislados en `.worktrees/` no requieren detener Lab.). El monitor no prueba caída completa del host.
 
 El mismo set de indicadores y el mismo Motor de Señales corren en **live** (datos por WS) y en **backtest** (datos por replay de aggTrades parquet) — son AGNÓSTICOS al origen de datos. Lo que cambia es de dónde vienen los datos y a dónde van las órdenes.
 
