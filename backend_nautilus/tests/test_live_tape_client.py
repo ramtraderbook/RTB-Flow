@@ -78,6 +78,59 @@ def run_node(ids, rest):
     return received, state
 
 
+@pytest.mark.parametrize('release', [True, False])
+def test_release_gate_blocks_then_flushes_ordered(release):
+    instrument = make_instrument()
+    received = []
+    bars = []
+    async def source():
+        yield row(11)
+        later = row(13)
+        later['timestamp'] += 600000
+        yield later
+    class Factory(TapeClientFactory):
+        source_factory = staticmethod(source)
+        rest_fetch = staticmethod(lambda start: [row(12)])
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    class Probe(Actor):
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+            self.subscribe_bars(bar_types_for(instrument)[0])
+        def on_trade_tick(self, tick): received.append(str(tick.trade_id))
+        def on_bar(self, bar): bars.append(bar)
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('GATE-001'), logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(last_replayed_id=10, gate=True)},
+            timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=0.1), loop=asyncio.get_running_loop())
+        node.trader.add_actor(Probe())
+        node.add_data_client_factory('BINANCE', Factory)
+        node.build()
+        task = asyncio.create_task(node.run_async())
+        try:
+            async with asyncio.timeout(5):
+                while Factory.client._tape_task is None: await asyncio.sleep(.01)
+                await asyncio.sleep(.1)
+                assert not received and not bars and Factory.client.state()['published'] == 0
+                if release:
+                    Factory.client.release()
+                    while not Factory.client.state()['finished']: await asyncio.sleep(.01)
+                    await asyncio.sleep(.05)
+                    assert received == ['11', '12', '13'] and bars
+                else:
+                    await asyncio.sleep(.1)
+                    assert not received and not bars and Factory.client.state()['published'] == 0
+        finally:
+            await node.stop_async()
+            await task
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+
+
 def test_offline_node_delivers_watermarked_tape_once_in_order():
     received, state = run_node((9, 10, 11, 11, 12, 13, 12), lambda _: [])
     assert received == ['11', '12', '13']

@@ -76,6 +76,7 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
     rest_base: str | None = None
     instrument_provider: object = None
     publish_instrument: bool = True
+    gate: bool = False
 
 
 class TapeClient(LiveMarketDataClient):
@@ -114,11 +115,19 @@ class TapeClient(LiveMarketDataClient):
         self._finished = False
         self._tape_task = None
         self._cached_bound = False
+        self._release_gate = asyncio.Event()
+        if not config.gate:
+            self._release_gate.set()
+        self._source_task = None
 
     def state(self):
         return dict(next_expected=self._next_expected, dropped=self._dropped,
                     dropped_duplicates=self._dropped, published=self._published,
-                    gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished)
+                    gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished,
+                    gate_released=self._release_gate.is_set())
+
+    def release(self):
+        self._release_gate.set()
 
     async def _connect(self):
         if not self._publish_instrument and not self._external_provider:
@@ -140,6 +149,8 @@ class TapeClient(LiveMarketDataClient):
     async def _disconnect(self):
         if self._tape_task is not None:
             self._tape_task.cancel()
+        if self._source_task is not None:
+            self._source_task.cancel()
 
     def _bind_cached_instrument(self):
         if self._stale:
@@ -214,8 +225,27 @@ class TapeClient(LiveMarketDataClient):
                 self._publish(row)
 
     async def _consume(self):
+        queue = asyncio.Queue()
+        sentinel = object()
+        async def collect():
+            try:
+                async for item in self._source:
+                    await queue.put((item, None))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await queue.put((sentinel, exc))
+            else:
+                await queue.put((sentinel, None))
+        self._source_task = self.create_task(collect())
         try:
-            async for row in self._source:
+            await self._release_gate.wait()
+            while True:
+                row, error = await queue.get()
+                if row is sentinel:
+                    if error is not None:
+                        raise error
+                    break
                 trade_id = int(row['agg_trade_id'])
                 if self._cold_start:
                     self._next_expected = trade_id
@@ -234,6 +264,8 @@ class TapeClient(LiveMarketDataClient):
             self._error = f'{type(exc).__name__}: {exc}'
             self._log.error(f'Tape stopped stale: {self._error}')
         finally:
+            if self._source_task is not None:
+                self._source_task.cancel()
             self._finished = True
 
 
