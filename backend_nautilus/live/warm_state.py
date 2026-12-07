@@ -49,9 +49,28 @@ def capture_warm_state(actors, registry, context) -> bytes:
     return buf.getvalue()
 
 
-def restore_warm_state(actors, registry, blob, expected) -> WarmStateContext:
+def restore_warm_state(actors, registry, blob, expected, *, subset=False) -> WarmStateContext:
     try:
-        payload = _Unpickler(io.BytesIO(blob), registry=registry, actors=actors, snapper=None).load()
+        target_names = actor_names(actors)
+        mapping = {}
+        absent = {}
+        if subset:
+            # Canonical checkpoint names carry a plan-relative ordinal; identity is
+            # the class plus native slot, not the ordinal in either plan.
+            identities = [name.split(':', 1)[1] for name in expected.actor_names]
+            target_identities = [name.split(':', 1)[1] for name in target_names]
+            if len(set(identities)) != len(identities) or len(set(target_identities)) != len(target_identities):
+                raise ValueError('ambiguous actor identity')
+            target_by_identity = dict(zip(target_identities, actors))
+            if not set(target_by_identity) <= set(identities):
+                raise ValueError('actor names mismatch')
+            mapping = {name: target_by_identity[identity] for name, identity in zip(expected.actor_names, identities)
+                       if identity in target_by_identity}
+            absent = {name: object() for name in expected.actor_names if name not in mapping}
+        unpickler = _Unpickler(io.BytesIO(blob), registry=registry, actors=actors, snapper=None)
+        if subset:
+            unpickler._actors = {**mapping, **absent}
+        payload = unpickler.load()
         context = payload['context']
         if not isinstance(context, WarmStateContext):
             raise ValueError('invalid context')
@@ -60,8 +79,19 @@ def restore_warm_state(actors, registry, blob, expected) -> WarmStateContext:
                 raise ValueError(f'context mismatch: {field.name}')
         names = actor_names(actors)
         states = payload['actors']
-        if names != context.actor_names or tuple(states) != names:
+        if tuple(states) != context.actor_names or (not subset and names != context.actor_names):
             raise ValueError('actor names mismatch')
+        if subset:
+            names = tuple(name for name in context.actor_names if name in mapping)
+            actors = [mapping[name] for name in names]
+            omitted_ids = {id(value) for value in absent.values()}
+            class _ReferenceCheck(_Pickler):
+                def persistent_id(self, obj):
+                    if id(obj) in omitted_ids:
+                        raise ValueError('restored state references absent actor')
+                    return super().persistent_id(obj)
+            _ReferenceCheck(io.BytesIO(), registry=registry, actors=actors, snapper=None).dump(
+                [states[name] for name in names])
         for actor, name in zip(actors, names):
             if not isinstance(states[name], dict) or set(states[name]) - STATE_ATTRIBUTES:
                 raise ValueError(f'unknown state attributes: {name}')

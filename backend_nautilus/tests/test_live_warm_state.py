@@ -23,7 +23,7 @@ SLOTS = ('absorption,aggressive,bar_stats,changepoint,cvd,delta,extras,flow_conf
          'technical,trapped,velocity,volume_profile,vwap,vwap_multiperiod')
 
 
-def build(replay_start_ms=1773100800000):
+def build(replay_start_ms=1773100800000, plan=None):
     registry = RegistryAdapter()
     root = Path(__file__).resolve().parents[2]
     config = BacktestConfig(strategy_file='', strategy_name='', date_from='2026-01-01', date_to='2026-01-01',
@@ -31,7 +31,7 @@ def build(replay_start_ms=1773100800000):
     with patch('backend_nautilus.signals.strategy_loader.load_strategies', return_value=[]):
         actors, _ = build_raw_actors_and_strategy(registry, root / 'missing-offline-data',
             make_instrument().id, replay_start_ms, str(root / 'backend/signals/strategies'), config,
-            actor_plan=full_actor_plan(), cache_build=True)
+            actor_plan=plan or full_actor_plan(), cache_build=plan is None)
     return actors, registry
 
 
@@ -105,6 +105,16 @@ def test_real_roundtrip(lane, monkeypatch):
     registry._store['warm-test'] = 42
     target_runtime = [{key: value for key, value in vars(actor).items() if key in RUNTIME_ATTRIBUTES} for actor in target]
     blob = capture_warm_state(actors, registry, context)
+    class ReferenceInventory(_Unpickler):
+        references = None
+        def persistent_load(self, pid):
+            if isinstance(pid, tuple) and len(pid) == 2 and pid[0] == 'actor':
+                self.references.append(pid[1])
+            return super().persistent_load(pid)
+    inventory = ReferenceInventory(io.BytesIO(blob), registry=registry, actors=actors, snapper=None)
+    inventory.references = []
+    inventory.load()
+    print(f'CANONICAL_ACTOR_REFERENCES {lane}: {inventory.references}')
     for key, value in [('symbol', 'OTHER'), ('actor_names', tuple(reversed(context.actor_names))),
                        ('native_slots', ('wrong',)), ('native_binary_sha256', 'wrong'), ('code_hash', 'wrong')]:
         with pytest.raises(ValueError):
@@ -132,6 +142,28 @@ def test_real_roundtrip(lane, monkeypatch):
             if diff:
                 diffs.append(diff)
     assert not diffs, '\n'.join(diffs)
+
+
+def test_subset_rejects_reference_to_omitted_actor():
+    from backend_nautilus.live.warm_state import WarmStateContext, capture_warm_state, restore_warm_state
+    class First:
+        pass
+    class Second:
+        pass
+    first, second = First(), Second()
+    first._calc = {'linked': second}
+    second._calc = 1
+    source_registry = RegistryAdapter()
+    context = WarmStateContext('BTCUSDT', actor_names([first, second]), (), None, 'code', 1, 1)
+    blob = capture_warm_state([first, second], source_registry, context)
+    target = First()
+    target._calc = 'unchanged'
+    target_registry = RegistryAdapter()
+    target_registry._store['original'] = 1
+    with pytest.raises(ValueError, match='absent actor'):
+        restore_warm_state([target], target_registry, blob, context, subset=True)
+    assert target._calc == 'unchanged'
+    assert target_registry._store == {'original': 1}
 
 
 class RecordingStore(dict):
@@ -182,7 +214,8 @@ def feed(engine, ticks, bars):
 
 @pytest.mark.parametrize('lane', ['python', 'native'])
 @pytest.mark.parametrize('cut', ['midbar', 'boundary'])
-def test_warm_replay_writes_match(lane, cut, monkeypatch):
+@pytest.mark.parametrize('subset', [False, True])
+def test_warm_replay_writes_match(lane, cut, subset, monkeypatch):
     import pandas as pd
     from backend_nautilus.data.catalog_helpers import bars_from_df
     from nautilus_trader.model.data import TradeTick
@@ -214,7 +247,16 @@ def test_warm_replay_writes_match(lane, cut, monkeypatch):
     after_ticks = [x for x in ticks if x.ts_init >= split_ns]
     before_bars = [x for x in bars if x.ts_init < split_ns]
     after_bars = [x for x in bars if x.ts_init >= split_ns]
-    actors, registry = build(start)
+    plan = None
+    if subset:
+        from backend_nautilus.signals.strategy_loader import load_strategies
+        from backend_nautilus.backtest.actor_planner import plan_for_strategies
+        strategies_dir = Path(__file__).resolve().parents[2] / 'backend/signals/strategies'
+        strategies = load_strategies(str(strategies_dir))
+        canonical = set(full_actor_plan().actors)
+        plans = [plan_for_strategies([strategy]) for strategy in strategies.values()]
+        plan = next(p for p in plans if set(p.actors) < canonical)
+    actors, registry = build(start, plan)
     registry._store = RecordingStore()
     engine = replay_engine(actors, registry, instrument)
     feed(engine, before_ticks, before_bars)
@@ -232,10 +274,18 @@ def test_warm_replay_writes_match(lane, cut, monkeypatch):
                                NATIVE_ENGINE_SHA256 if lane == 'native' else None, 'code', int(last.timestamp), int(last.agg_trade_id))
     blob = capture_warm_state(actors, registry, context)
     prefix.dispose()
-    target, target_registry = build(start)
+    target, target_registry = build(start, plan)
     target_registry._store = RecordingStore()
+    if subset:
+        with pytest.raises(ValueError):
+            restore_warm_state(target, target_registry, blob, context)
+        with pytest.raises(ValueError):
+            restore_warm_state(target, target_registry, blob, replace(context, code_hash='wrong'), subset=True)
     def restore():
-        restore_warm_state(target, target_registry, blob, context)
+        if subset:
+            restore_warm_state(target, target_registry, blob, context, subset=True)
+        else:
+            restore_warm_state(target, target_registry, blob, context)
         target_registry._store.enabled = True
     resumed = replay_engine(target, target_registry, instrument, restore)
     try:
