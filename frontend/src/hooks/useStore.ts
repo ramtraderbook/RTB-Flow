@@ -79,6 +79,13 @@ interface IndicatorsState {
   [key: string]: any
 }
 
+export interface IndicatorSource {
+  mode: 'node' | 'legacy' | 'shadow'
+  fresh: boolean
+  seq: number | null
+  age_ms: number | null
+}
+
 interface SignalEngineState {
   market_mode: string
   mode_since: number
@@ -114,6 +121,8 @@ export interface State {
 
   // Indicadores — nested by module
   indicators: IndicatorsState
+  indicatorSource: IndicatorSource | null
+  setIndicatorSource: (source: IndicatorSource | null) => void
 
   // Alertas P1 (máx 20)
   orderflowAlerts: any[]
@@ -203,6 +212,9 @@ const useStore = create<State>()((set) => ({
     orderflow: {},
     depth: {},
   },
+
+  indicatorSource: null,
+  setIndicatorSource: (source) => set({ indicatorSource: source }),
 
   // Alertas P1 (máx 20)
   orderflowAlerts: [],
@@ -354,6 +366,7 @@ const useStore = create<State>()((set) => ({
     const now = Date.now()
     const update: Record<string, any> = { connected: true, lastUpdate: now }
     let hasMarketData = false
+    update.indicatorSource = data.indicatorSource ?? null
 
     if (data.price) {
       update.price = data.price

@@ -196,6 +196,7 @@ function toneSigned(val) {
 }
 
 export default function FootprintLiveTable() {
+  const nodeStale = useStore((s) => s.indicatorSource?.mode === 'node' && !s.indicatorSource.fresh)
   const connected = useStore((s) => s.connected)
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
@@ -372,7 +373,7 @@ export default function FootprintLiveTable() {
           {metricRows.map((metric, i) => {
             const rowBg = i % 2 === 1 ? 'rgba(30,41,59,0.3)' : 'transparent'
             return (
-              <div key={metric.label} className="grid px-3 py-1.5 items-center font-mono" style={{ gridTemplateColumns: GRID_COLUMNS, backgroundColor: rowBg, borderBottom: `1px solid ${C.borderDark}` }}>
+              <div key={metric.label} className="grid px-3 py-1.5 items-center font-mono" style={{ gridTemplateColumns: GRID_COLUMNS, backgroundColor: rowBg, borderBottom: `1px solid ${C.borderDark}`, opacity: nodeStale ? 0.55 : 1, transition: 'opacity 0.3s ease' }}>
                 <span style={{ color: typeof metric.color === 'function' ? C.label : metric.color, fontWeight: 800, fontSize: '10.5px' }}>{metric.label}</span>
                 {FOOTPRINT_TFS.map(({ key }) => {
                   const tfRow = byTf[key]
@@ -407,6 +408,8 @@ export default function FootprintLiveTable() {
                 key={row.label}
                 className="px-3 py-1.5 font-mono"
                 style={{
+                  opacity: nodeStale && row.label !== 'OrderBook' ? 0.55 : 1,
+                  transition: 'opacity 0.3s ease',
                   gridColumn: row.span === 2 ? 'span 2' : 'auto',
                   borderRight: row.span === 2 ? 'none' : (i % 2 === 0 ? `1px solid ${C.borderDark}` : 'none'),
                   borderBottom: i < globalRows.length - 1 ? `1px solid ${C.borderDark}` : 'none',
