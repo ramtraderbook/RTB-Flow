@@ -39,10 +39,50 @@ def make_node_config(symbol, log_level):
                              exec_clients={}, logging=LoggingConfig(log_level=log_level))
 
 
+class LiveFeeds:
+    """Manage live inputs on the node loop, independently of one another."""
+    def __init__(self, actors):
+        self.actors = actors
+        self.handles = {name: None for name in ('funding', 'net_positions', 'liquidation')}
+
+    def start(self):
+        import logging
+        from backend_nautilus.live.actor_lookup import find_actor
+        from backend_nautilus.live.feeds.funding_feed import start_funding_feed
+        from backend_nautilus.live.feeds.net_positions_feed import start_net_positions_feed
+        from backend_nautilus.live.feeds.liquidation_feed import start_liquidation_feed
+        for name, starter in zip(self.handles, (start_funding_feed, start_net_positions_feed, start_liquidation_feed)):
+            try:
+                actor = find_actor(self.actors, name)
+                if actor is None:
+                    raise RuntimeError(f'no actor for {name}')
+                self.handles[name] = starter(actor)
+            except Exception:
+                logging.getLogger(__name__).exception('Failed to start %s feed', name)
+
+    async def stop(self):
+        import logging
+        for name in reversed(self.handles):
+            handle = self.handles[name]
+            if handle is not None:
+                try:
+                    await handle.stop()
+                except Exception:
+                    logging.getLogger(__name__).exception('Failed to stop %s feed', name)
+
+    def health(self):
+        return {name: {'running': handle is not None and not handle.task.done(),
+                       'dropped_no_ts': handle.missing_timestamps if handle else 0,
+                       'malformed': handle.malformed if handle else 0,
+                       'events': getattr(handle, 'events', 0) if handle else 0}
+                for name, handle in self.handles.items()}
+
+
 class SnapshotPublisher:
-    def __init__(self, registry, slots, last_trade, binary_sha256=None):
+    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None):
         self.registry, self.slots, self.last_trade = registry, slots, last_trade
         self.binary_sha256 = binary_sha256
+        self.feeds = feeds
         self._lock = threading.Lock()
         self._snapshot = None
         self._seq = 0
@@ -66,12 +106,16 @@ class SnapshotPublisher:
     def health(self):
         raw = self.snapshot()
         if not raw:
-            return {'status': 'warming'}
-        snap = json.loads(raw)
-        last = snap['last_trade_ts_ms']
-        age = int(time.time() * 1000) - last if last else None
-        return {'status': 'warming' if last is None else 'stale' if age > 10000 else 'ok',
-                'last_trade_ts_ms': last, 'seq': snap['seq']}
+            health = {'status': 'warming'}
+        else:
+            snap = json.loads(raw)
+            last = snap['last_trade_ts_ms']
+            age = int(time.time() * 1000) - last if last else None
+            health = {'status': 'warming' if last is None else 'stale' if age > 10000 else 'ok',
+                      'last_trade_ts_ms': last, 'seq': snap['seq']}
+        if self.feeds is not None:
+            health['feeds'] = self.feeds.health()
+        return health
 
 
 def make_server(publisher, port):
@@ -149,8 +193,9 @@ def run(symbol, port, log_level):
     observer = TradeObserver()
     node.trader.add_actor(observer)
     provenance = engine_provenance()
+    feeds = LiveFeeds(actors)
     publisher = SnapshotPublisher(registry, slots, lambda: observer.last_ms,
-        provenance.get('artifact_sha256') if slots else None)
+        provenance.get('artifact_sha256') if slots else None, feeds=feeds)
     server = make_server(publisher, port)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
@@ -161,6 +206,7 @@ def run(symbol, port, log_level):
             publisher.publish()
             loop.call_later(2.0, publish)
     loop.call_soon(publish)
+    loop.call_soon(feeds.start)
     oi_actor = find_actor(actors, 'oi_tracker')
     poller = _OIPollerThread(oi_actor) if oi_actor else None
     if poller:
@@ -172,6 +218,7 @@ def run(symbol, port, log_level):
         node.run()
     finally:
         stopped.set()
+        loop.run_until_complete(feeds.stop())
         if poller:
             poller.stop()
             poller.join(timeout=30)
