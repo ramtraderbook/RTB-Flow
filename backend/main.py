@@ -1498,9 +1498,47 @@ async def _initialize_data_generator() -> bool:
     return True
 
 
+async def _indicator_shadow_loop(client):
+    """Observa ambos registros sin alterar el camino legacy de los consumidores."""
+    from backend.indicators.node_shadow import compare, consumed_keys, write_shadow_line
+
+    while True:
+        await asyncio.sleep(60)
+        try:
+            keys = consumed_keys()
+            newest = state.last_aggtrade_ts_ms or None
+            snapshot = state.indicator_registry.get_snapshot()
+            legacy = {key: value for module in ('general', 'orderflow')
+                      for key, value in snapshot.get(module, {}).items()}
+            # Una sola lectura bajo lock conserva tanto la ausencia como el None explícito.
+            with client._lock:
+                node_state = client._state_locked(newest)
+                node = dict(client._snapshot['values']) if node_state['fresh'] else {}
+            result = compare(legacy, node, keys)
+            record = {'ts_wall_ms': int(time.time() * 1000),
+                      'newest_exchange_ts_ms': newest, 'node_state': node_state, **result}
+            await asyncio.to_thread(write_shadow_line, 'logs', record)
+        except Exception:
+            logger.exception('Error en comparación shadow de indicadores')
+
+
+def _start_indicator_shadow(source=None):
+    from backend.indicators.node_source import NodeSnapshotClient, resolve_indicator_source
+
+    if source is None:
+        source = resolve_indicator_source()
+    if source != 'shadow':
+        return None, None
+    client = NodeSnapshotClient()
+    client.start()
+    return client, asyncio.create_task(_indicator_shadow_loop(client), name='indicator-shadow')
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
+    from backend.indicators.node_source import resolve_indicator_source
+    indicator_source = resolve_indicator_source()
     # Silenciar loggers de librerías externas que generan spam
     configure_noisy_loggers()
     warn_if_live_api_unprotected(
@@ -1756,6 +1794,10 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor"),
     ]
 
+    shadow_client, shadow_task = _start_indicator_shadow(indicator_source)
+    if shadow_task:
+        tasks.append(shadow_task)
+
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")
     logger.info("Streams: %s", " | ".join(settings.stream_urls))
     logger.info(
@@ -1773,6 +1815,8 @@ async def lifespan(app: FastAPI):
         if task and not task.done():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    if shadow_client:
+        await asyncio.to_thread(shadow_client.stop)
     if generator_enabled:
         await cancel_generator_watcher()
 
