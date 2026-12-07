@@ -3,7 +3,7 @@ use std::ffi::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use pyo3::{ffi, prelude::*};
 use pyo3::exceptions::PyRuntimeError;
-use pyo3::types::{PyModule, PyTuple, PyType};
+use pyo3::types::{PyBool, PyModule, PyTuple, PyType};
 use super::actor_c_abi_resolver::resolve;
 
 const SIGNATURE: &[u8] = b"int (PyObject *, PyObject *, TradeSlotCallback, void *, int)\0";
@@ -189,4 +189,128 @@ where F: Fn(&Bound<'py, PyAny>, &S, &Bound<'py, PyAny>) -> PyResult<()> {
         }
     }
     Ok(())
+}
+
+/// Private all-original callable; installation is Rust-private only.
+/// The trusted binder must attest exact stock MessageBus, TradeTick and Subscription
+/// types and descriptor provenance, on the owning interpreter/thread with the GIL
+/// held and no pending Python error. This source-only experiment is not an
+/// attestation or proof of cross-interpreter safety or publisher integration.
+#[pyclass(unsendable, frozen)]
+struct OrderedOriginalDispatcher {
+    owner: std::thread::ThreadId,
+    interpreter: usize,
+    tick_type: Py<PyType>,
+    subscription_type: Py<PyType>,
+}
+
+/// Trusted Rust-private materialization only; no Python constructor or export.
+/// Caller establishes the type and interpreter preconditions above.
+unsafe fn materialize_original_dispatcher(
+    py: Python<'_>, tick_type: Py<PyType>, subscription_type: Py<PyType>,
+) -> PyResult<Py<OrderedOriginalDispatcher>> {
+    if unsafe { !ffi::PyErr_Occurred().is_null() } {
+        return Err(PyErr::fetch(py));
+    }
+    let interpreter = unsafe { ffi::PyInterpreterState_Get() };
+    if interpreter.is_null() {
+        return Err(PyRuntimeError::new_err("missing owning interpreter"));
+    }
+    Py::new(py, OrderedOriginalDispatcher {
+        owner: std::thread::current().id(), interpreter: interpreter as usize,
+        tick_type, subscription_type,
+    })
+}
+
+#[pymethods]
+impl OrderedOriginalDispatcher {
+    fn __call__(&self, py: Python<'_>, resolved: &Bound<'_, PyAny>, tick: &Bound<'_, PyAny>) -> PyResult<()> {
+        if unsafe { !ffi::PyErr_Occurred().is_null() } {
+            return Err(PyErr::fetch(py));
+        }
+        if self.owner != std::thread::current().id()
+            || unsafe { ffi::PyInterpreterState_Get() } as usize != self.interpreter {
+            return Err(PyRuntimeError::new_err("dispatcher owner mismatch"));
+        }
+        let tick_type = self.tick_type.bind(py);
+        let subscription_type = self.subscription_type.bind(py);
+        if resolved.get_type().as_ptr() != py.get_type::<PyTuple>().as_ptr()
+            || tick.get_type().as_ptr() != tick_type.as_ptr() {
+            return Err(PyRuntimeError::new_err("malformed trade dispatch arguments"));
+        }
+        let resolved = resolved.cast::<PyTuple>()
+            .map_err(|_| PyRuntimeError::new_err("malformed resolved tuple"))?;
+        // No slot activation: invoke the existing ordered walk with an immutable
+        // empty capability table, binding each original handler only at its turn.
+        let capabilities: &[Capability<'_, ()>] = &[];
+        match unsafe { invoke_ordered(py, &None, resolved, subscription_type, capabilities, tick, |_, _, _| Ok(())) } {
+            Ok(()) => Ok(()),
+            Err(Failure::Python(error)) => Err(error),
+            Err(Failure::Malformed { .. }) => Err(PyRuntimeError::new_err("malformed trade dispatch")),
+        }
+    }
+}
+
+/// Strong Rust-owned identity token; no Drop unregisters the bus. The callback
+/// has no bus reference, so installation cannot make a bus/callback cycle.
+struct DispatcherInstallation {
+    owner: std::thread::ThreadId,
+    interpreter: usize,
+    bus: Py<PyAny>,
+    callable: Py<OrderedOriginalDispatcher>,
+}
+
+fn exact_swap_result(py: Python<'_>, result: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if result.get_type().as_ptr() != py.get_type::<PyBool>().as_ptr() {
+        return Err(PyRuntimeError::new_err("malformed dispatcher swap result"));
+    }
+    result.extract::<bool>()
+}
+
+/// Unsafe trusted source-only edge: caller attests the exact patched stock bus
+/// type and swap descriptor, exact stock tick/subscription types and descriptors,
+/// and that all objects belong to this owning interpreter/thread with the full
+/// GIL held. No generic dynamic type or Python-supplied capability is accepted.
+/// The trusted compare-and-swap is synchronous, identity-based and has the
+/// specified exact-bool ABI; this code does not prove that upstream contract.
+unsafe fn install_original_dispatcher(
+    py: Python<'_>, bus: Py<PyAny>, bus_type: &Bound<'_, PyType>,
+    tick_type: Py<PyType>, subscription_type: Py<PyType>,
+) -> PyResult<Option<DispatcherInstallation>> {
+    if unsafe { !ffi::PyErr_Occurred().is_null() } {
+        return Err(PyErr::fetch(py));
+    }
+    let interpreter = unsafe { ffi::PyInterpreterState_Get() };
+    if interpreter.is_null() {
+        return Err(PyRuntimeError::new_err("missing owning interpreter"));
+    }
+    let owner = std::thread::current().id();
+    if bus.bind(py).get_type().as_ptr() != bus_type.as_ptr() {
+        return Err(PyRuntimeError::new_err("unexpected message bus type"));
+    }
+    let callable = unsafe { materialize_original_dispatcher(py, tick_type, subscription_type)? };
+    let result = bus.bind(py).call_method1(
+        "_experimental_swap_trade_dispatcher", (py.None(), callable.bind(py)),
+    )?;
+    if !exact_swap_result(py, &result)? {
+        return Ok(None);
+    }
+    Ok(Some(DispatcherInstallation { owner, interpreter: interpreter as usize, bus, callable }))
+}
+
+/// Explicit removal never overwrites a successor; false means no ownership was
+/// removed. The token remains available to the Rust owner even after failure.
+/// Same GIL and patched descriptor provenance preconditions as installation.
+unsafe fn remove_original_dispatcher(py: Python<'_>, token: &DispatcherInstallation) -> PyResult<bool> {
+    if unsafe { !ffi::PyErr_Occurred().is_null() } {
+        return Err(PyErr::fetch(py));
+    }
+    if token.owner != std::thread::current().id()
+        || unsafe { ffi::PyInterpreterState_Get() } as usize != token.interpreter {
+        return Err(PyRuntimeError::new_err("dispatcher owner mismatch"));
+    }
+    let result = token.bus.bind(py).call_method1(
+        "_experimental_swap_trade_dispatcher", (token.callable.bind(py), py.None()),
+    )?;
+    exact_swap_result(py, &result)
 }

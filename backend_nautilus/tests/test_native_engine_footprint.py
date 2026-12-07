@@ -603,6 +603,50 @@ def test_snapshot_subscriber_observes_same_transition_state(tmp_path, raises):
     assert reference_state() == native_state()
 
 
+def test_long_empty_gap_keeps_host_state_bounded_and_matches_python(tmp_path):
+    from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
+
+    class CaptureNative(NativeEngineActor):
+        def publish_data(self, data_type, data):
+            self.published += 1
+
+    reference = Actor(FootprintCalculator)
+    reference._registry = RecordingRegistry()
+    published = []
+    reference.publish_data = lambda data_type, data: published.append(data.tf)
+    registry = RecordingRegistry()
+    native = CaptureNative(registry, data_dir=tmp_path, replay_start_ms=START, slot='footprint')
+    native.published = 0
+    native._engine.footprint_seed(START)
+    for actor in (reference, native):
+        actor.on_trade_tick(tick(START + 1))
+    assert_writes_equal(registry.writes, reference._registry.writes)
+    for n in range(1, 2001):
+        for tf, duration in (('5m', P), ('15m', 3*P), ('1h', 12*P), ('4h', 48*P), ('1D', 288*P)):
+            end = START + n * P
+            if end % duration:
+                continue
+            value = bar(end, tf)
+            value.ts_init = value.ts_event - 1
+            registry.writes.clear()
+            reference._registry.writes.clear()
+            reference.on_bar(value)
+            native.on_bar(value)
+            assert_writes_equal(registry.writes, reference._registry.writes)
+            state = native._engine.footprint_state()
+            assert state[2] == reference._calc._pending_count == 0
+            assert len(state[9]) == 0
+            assert [b is None for b in state[0]] == [reference._calc._active[t] is None for t in ('5m', '15m', '1h', '4h', '1D')]
+            assert [len(v) for v in state[7]] == [len(reference._calc.naked_vpoc_tracker._vpocs[t]) for t in ('5m', '15m', '1h', '4h', '1D')]
+    assert native.published == len(published)
+    assert len(native._engine.__getstate__()) < 100_000
+    registry.writes.clear()
+    reference._registry.writes.clear()
+    for actor in (reference, native):
+        actor.on_trade_tick(tick(START + 2000*P + 1))
+    assert_writes_equal(registry.writes, reference._registry.writes)
+
+
 def test_snapshot_observes_registry_before_recovered_writes(tmp_path):
     from backend_nautilus.indicators.native_engine_actor import NativeEngineActor
 

@@ -53,7 +53,7 @@ def test_patch_preserves_boundary_and_off_loop(upstream):
     body = pyx.split('    cdef void publish_c(', 1)[1].split('    cdef Subscription[:] _resolve_subscriptions', 1)[0]
     assert 'experimental_trade_dispatcher = None' in pyx
     assert 'cdef object _experimental_trade_dispatcher' in pxd
-    assert body.index('Condition.not_none(msg, "msg")') < body.index('subs = self._resolve_subscriptions(topic)') < body.index('self._experimental_trade_dispatcher(')
+    assert body.index('Condition.not_none(msg, "msg")') < body.index('subs = self._resolve_subscriptions(topic)') < body.index('dispatch_result = dispatcher(')
     assert 'type(msg) is TradeTick' in body
     assert 'tuple(subs)' in body
     dispatch = body.split('        if self._experimental_trade_dispatcher is not None and type(msg) is TradeTick:', 1)[1].split('        # Publish externally', 1)[0]
@@ -88,6 +88,63 @@ def test_applied_branch_rejects_false_without_replaying(upstream):
     with pytest.raises(TypeError, match='experimental dispatcher must return None'):
         namespace['walk'](Bus(), [Subscription()], msg, TradeTick)
     assert seen == [msg]
+
+
+def test_source_extracted_swap_lifecycle_and_reentrant_frame(upstream):
+    # Executable Python control extracted from source, not a Cython runtime test.
+    assert apply(upstream).returncode == 0
+    source = (upstream / 'nautilus_trader/common/component.pyx').read_text(encoding='utf-8')
+    method = source.split('    def _experimental_swap_trade_dispatcher(', 1)[1].split('\n    def ', 1)[0].split('\n    cdef ', 1)[0]
+    namespace = {}
+    class Condition:
+        @staticmethod
+        def callable(value, name):
+            if not callable(value):
+                raise TypeError(name)
+    namespace['Condition'] = Condition
+    exec('class Bus:\n    def _experimental_swap_trade_dispatcher(' + method + '\n', namespace)
+    bus = namespace['Bus']()
+    class Callback:
+        def __eq__(self, other):
+            return True
+        def __call__(self, subs, msg):
+            pass
+    owner, impostor, successor = Callback(), Callback(), Callback()
+    bus._experimental_trade_dispatcher = owner
+    assert bus._experimental_swap_trade_dispatcher(impostor, 42) is False
+    assert bus._experimental_trade_dispatcher is owner
+    with pytest.raises(TypeError):
+        bus._experimental_swap_trade_dispatcher(owner, 42)
+    assert bus._experimental_trade_dispatcher is owner
+    assert bus._experimental_swap_trade_dispatcher(owner, successor) is True
+    assert bus._experimental_swap_trade_dispatcher(owner, None) is False
+    assert bus._experimental_trade_dispatcher is successor
+    assert bus._experimental_swap_trade_dispatcher(successor, None) is True
+    assert bus._experimental_trade_dispatcher is None
+    assert bus._experimental_swap_trade_dispatcher(None, owner) is True
+
+    body = source.split('    cdef void publish_c(', 1)[1].split('    cdef Subscription[:] _resolve_subscriptions', 1)[0]
+    assert 'dispatcher = self._experimental_trade_dispatcher' in body
+    assert 'dispatch_result = dispatcher(tuple(subs), msg)' in body
+    assert body.index('dispatcher = self._experimental_trade_dispatcher') < body.index('dispatch_result = dispatcher(tuple(subs), msg)')
+    branch = body.split('        if self._experimental_trade_dispatcher is not None and type(msg) is TradeTick:', 1)[1].split('        # Publish externally', 1)[0]
+    branch = '        if self._experimental_trade_dispatcher is not None and type(msg) is TradeTick:' + branch
+    exec('def walk(self, subs, msg, TradeTick):\n' + textwrap.indent(textwrap.dedent(branch), '    '), namespace)
+    class TradeTick:
+        pass
+    seen = []
+    tick = TradeTick()
+    subs = [object()]
+    def later(snapshot, message):
+        seen.append(('later', snapshot, message))
+    def current(snapshot, message):
+        seen.append(('current', snapshot, message))
+        assert bus._experimental_swap_trade_dispatcher(current, later) is True
+        namespace['walk'](bus, subs, message, TradeTick)
+        seen.append(('finished', snapshot, message))
+    bus._experimental_trade_dispatcher = current
+    namespace['walk'](bus, subs, tick, TradeTick)
+    assert seen == [('current', tuple(subs), tick), ('later', tuple(subs), tick), ('finished', tuple(subs), tick)]
 
 
 def test_bridge_contract_model():

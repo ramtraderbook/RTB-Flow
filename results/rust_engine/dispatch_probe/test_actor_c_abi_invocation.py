@@ -10,7 +10,8 @@ def test_private_boundary_and_abi():
                   'int (PyObject *, PyObject *, TradeSlotCallback, void *, int)\\0',
                   'extern "C" fn', 'c_int', 'c_void', 'PyObject'):
         assert token in s
-    assert '#[pyfunction]' not in s and '#[pymethods]' not in s
+    assert '#[pyfunction]' not in s
+    assert '#[pymethods]' not in s[:s.index('struct OrderedOriginalDispatcher')]
     assert 'PyModule::import' not in s
     assert 'transmute(pointer)' in s
     assert s.index('resolve(module)') < s.index('PyCapsule_GetPointer') < s.index('function(actor.as_ptr()')
@@ -104,3 +105,60 @@ def test_panic_and_null_boundary_are_structurally_contained():
     assert 'PyRuntimeError::new_err' not in failure_tail
     assert 'b"Rust trade slot panicked\\0"' in s
     assert 'panic=abort' in s and 'OOM' in s
+
+
+def test_private_callable_has_no_constructor_or_slot_inputs():
+    s = SOURCE.read_text(encoding='utf-8')
+    join = s[s.index('struct OrderedOriginalDispatcher'):]
+    assert '#[pyclass(unsendable, frozen)]' in s
+    assert '#[new]' not in join and '#[pyfunction]' not in join
+    assert 'Py<PyType>' in join and 'Py<PyAny>' in join
+    assert 'std::thread::ThreadId' in join
+    assert 'unsafe fn materialize_original_dispatcher' in join
+    assert 'PyInterpreterState_Get' in join
+    assert 'get_type().as_ptr()' in join
+    assert 'let capabilities: &[Capability' in join
+    assert 'invoke_ordered(' in join and '&None' in join
+    assert 'Err(Failure::Python(error)) => Err(error)' in join
+    assert 'Failure::Malformed' in join and 'PyRuntimeError' in join
+    assert 'slot activation' in join
+
+
+def test_callable_rebinds_owned_types_and_requires_trusted_provenance():
+    s = SOURCE.read_text(encoding='utf-8')
+    join = s[s.index('struct OrderedOriginalDispatcher'):]
+    assert '.bind(py)' in join
+    assert 'exact stock' in s and 'GIL' in s
+    assert 'no Python constructor or export' in s
+    assert 'downcast' in join or 'cast::<PyTuple>' in join
+
+
+def test_private_install_owns_bus_without_callback_cycle():
+    s = SOURCE.read_text(encoding='utf-8')
+    callback = s[s.index('struct OrderedOriginalDispatcher'):s.index('/// Trusted Rust-private materialization')]
+    materialize = s[s.index('unsafe fn materialize_original_dispatcher'):s.index('#[pymethods]')]
+    assert 'bus:' not in callback and 'bus:' not in materialize
+    token = s[s.index('struct DispatcherInstallation'):s.index('unsafe fn install_original_dispatcher')]
+    assert 'bus: Py<PyAny>' in token and 'callable: Py<OrderedOriginalDispatcher>' in token
+    assert 'impl Drop' not in s
+    install = s[s.index('unsafe fn install_original_dispatcher'):s.index('unsafe fn remove_original_dispatcher')]
+    assert install.index('PyErr_Occurred') < install.index('bus.bind(py)')
+    assert install.index('get_type().as_ptr()') < install.index('materialize_original_dispatcher') < install.index('call_method1')
+    assert '_experimental_swap_trade_dispatcher' in install
+    assert 'py.None()' in install and 'callable.bind(py)' in install
+    assert 'exact_swap_result' in install and 'Ok(None)' in install
+
+
+def test_private_removal_is_owner_checked_identity_compare_and_exact_boolean():
+    s = SOURCE.read_text(encoding='utf-8')
+    remove = s[s.index('unsafe fn remove_original_dispatcher'):]
+    assert remove.index('PyErr_Occurred') < remove.index('token.bus.bind(py)')
+    assert remove.index('token.owner') < remove.index('token.bus.bind(py)')
+    assert remove.index('PyInterpreterState_Get') < remove.index('token.bus.bind(py)')
+    assert '_experimental_swap_trade_dispatcher' in remove
+    assert 'token.callable.bind(py)' in remove and 'py.None()' in remove
+    assert 'exact_swap_result' in remove
+    helper = s[s.index('fn exact_swap_result'):s.index('unsafe fn install_original_dispatcher')]
+    assert 'PyBool' in helper and 'get_type().as_ptr()' in helper
+    assert 'PyRuntimeError' in helper
+    assert helper.index('get_type().as_ptr()') < helper.index('result.extract::<bool>()')

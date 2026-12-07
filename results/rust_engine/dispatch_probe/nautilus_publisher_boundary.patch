@@ -14,7 +14,19 @@
  from nautilus_trader.core.datetime cimport dt_to_unix_nanos
  from nautilus_trader.core.datetime cimport maybe_dt_to_unix_nanos
  from nautilus_trader.core.fsm cimport FiniteStateMachine
-@@ -2280,13 +2281,21 @@
+@@ -2277,3 +2278,11 @@
++    def _experimental_swap_trade_dispatcher(self, expected, replacement):
++        if self._experimental_trade_dispatcher is not expected:
++            return False
++        if replacement is not None:
++            Condition.callable(replacement, "experimental_trade_dispatcher")
++        self._experimental_trade_dispatcher = replacement
++        return True
++
+     def __init__(
+         self,
+         TraderId trader_id not None,
+@@ -2280,13 +2289,21 @@
          Clock clock,
          UUID4 instance_id = None,
          str name = None,
@@ -36,7 +48,7 @@
          if instance_id is None:
              instance_id = UUID4()
 
-@@ -2826,15 +2835,23 @@
+@@ -2826,15 +2843,25 @@
              self._resolved = True
 
          # Send message to all matched subscribers
@@ -47,10 +59,12 @@
 -            sub = subs[i]
 -            sub.handler(msg)
 +            object dispatch_result
++            object dispatcher
 +        if self._experimental_trade_dispatcher is not None and type(msg) is TradeTick:
-+            # This frame owns this snapshot; nested calls resolve independently.
++            # This frame owns its callback and snapshot; nested calls resolve independently.
 +            # Exceptions propagate, never retry after partial execution.
-+            dispatch_result = self._experimental_trade_dispatcher(tuple(subs), msg)
++            dispatcher = self._experimental_trade_dispatcher
++            dispatch_result = dispatcher(tuple(subs), msg)
 +            if dispatch_result is not None:
 +                raise TypeError("experimental dispatcher must return None")
 +        else:
