@@ -72,8 +72,8 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
     last_replayed_id: int = -1
     carry: dict | None = None
     cold_start: bool = False
-    ws_base: str = _DEFAULT_BASE
-    rest_base: str = 'https://fapi.binance.com'
+    ws_base: str | None = None
+    rest_base: str | None = None
     instrument_provider: object = None
     publish_instrument: bool = True
 
@@ -214,6 +214,12 @@ class TapeClient(LiveMarketDataClient):
             self._finished = True
 
 
+def _resolve_bases(config):
+    """Explicit endpoint settings win; environment only supplies absent values."""
+    return (config.ws_base if config.ws_base is not None else os.environ.get('RTB_BINANCE_FUTURES_MARKET_WS', _DEFAULT_BASE),
+            config.rest_base if config.rest_base is not None else os.environ.get('RTB_BINANCE_FUTURES_REST', 'https://fapi.binance.com'))
+
+
 class TapeClientFactory(LiveDataClientFactory):
     source_factory: Callable[[], AsyncIterator[dict]] = staticmethod(binance_ws_source)
     rest_fetch: Callable = staticmethod(binance_rest_fetch)
@@ -223,8 +229,7 @@ class TapeClientFactory(LiveDataClientFactory):
         # Existing injected sources and fetchers take no base argument.
         source_params = inspect.signature(cls.source_factory).parameters
         rest_params = inspect.signature(cls.rest_fetch).parameters
-        ws_base = os.environ.get('RTB_BINANCE_FUTURES_MARKET_WS', config.ws_base) if config.ws_base == _DEFAULT_BASE else config.ws_base
-        rest_base = os.environ.get('RTB_BINANCE_FUTURES_REST', config.rest_base) if config.rest_base == 'https://fapi.binance.com' else config.rest_base
+        ws_base, rest_base = _resolve_bases(config)
         source = cls.source_factory(ws_base) if source_params else cls.source_factory()
         fetch = partial(cls.rest_fetch, base_url=rest_base) if 'base_url' in rest_params else cls.rest_fetch
         return TapeClient(loop=loop, name=name, config=config, msgbus=msgbus,

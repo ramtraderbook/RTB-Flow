@@ -196,6 +196,14 @@ def test_bar_and_tick_delivery_matches_backtest(split):
     assert actual == expected
 
 
+def test_explicit_default_bases_override_environment(monkeypatch):
+    from backend_nautilus.live.tape_client import _resolve_bases
+    monkeypatch.setenv('RTB_BINANCE_FUTURES_MARKET_WS', 'wss://override.test')
+    monkeypatch.setenv('RTB_BINANCE_FUTURES_REST', 'https://override.test')
+    assert _resolve_bases(TapeClientConfig(ws_base='wss://fstream.binance.com/market', rest_base='https://fapi.binance.com')) == ('wss://fstream.binance.com/market', 'https://fapi.binance.com')
+    assert _resolve_bases(TapeClientConfig()) == ('wss://override.test', 'https://override.test')
+
+
 def test_configured_bases_reach_source_and_gap_fill():
     seen = []
     async def source(base):
