@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import os
 import time
+from pathlib import Path
+import logging
 
 from backend_nautilus.live.warm_state import WarmStateContext, capture_warm_state
 
@@ -45,6 +47,13 @@ def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_
     day = datetime.fromisoformat(checkpoint_day).date() + timedelta(days=1)
     if day > today:
         raise ValueError('checkpoint is not before today')
+    missing = next((day + timedelta(days=i) for i in range((today - day).days)
+                    if not (Path(data_dir) / 'btcusdt' / 'aggTrades' /
+                            f'{(day + timedelta(days=i)).isoformat()}.parquet').exists()), None)
+    if missing is not None:
+        if now_ms - manifest['last_trade_ts_ms'] > 36 * 3600 * 1000:
+            raise ValueError(f'{missing}: missing aggTrades; REST gap exceeds 36 hours from checkpoint')
+        logging.getLogger(__name__).warning('Missing %s; catching up entire checkpoint gap from REST', missing)
     engine, actors, registry, instrument, snapper, strat = checkpoint._build(data_dir, start, today)
     carry = BarCarry()
     carry.last, carry.pending = payload['carry']['last'], payload['carry']['pending']
@@ -63,7 +72,7 @@ def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_
         if not result.ok:
             raise RuntimeError('warm replay failed') from result.error
     try:
-        while day < today:
+        while day < today and missing is None:
             frame, _ = checkpoint._day(data_dir, 'BTCUSDT', day.isoformat(), last_id)
             replay(frame, int(pd.Timestamp(day + timedelta(days=1), tz='UTC').value // 1000000))
             last_id, last_ts = int(frame.agg_trade_id.iloc[-1]), int(frame.timestamp.iloc[-1])
@@ -84,13 +93,16 @@ def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_
                     raise ValueError(f'REST expected id {last_id + 1}, actual {trade_id}')
                 if timestamp < last_ts or timestamp >= int(pd.Timestamp(today + timedelta(days=1), tz='UTC').value // 1000000):
                     raise ValueError('REST timestamp outside ordered current day')
-                if timestamp < int(pd.Timestamp(today, tz='UTC').value // 1000000):
-                    raise ValueError('REST timestamp outside ordered current day')
+                if timestamp < int(pd.Timestamp(day, tz='UTC').value // 1000000):
+                    raise ValueError('REST timestamp before checkpoint day boundary')
                 rows.append(row)
                 last_id, last_ts = trade_id, timestamp
         if rows:
             frame = pd.DataFrame(rows)
-            replay(frame, last_ts + 1)
+            day_ms = 86400000
+            for _, group in frame.groupby(frame['timestamp'] // day_ms, sort=True):
+                end = min((int(group.timestamp.iloc[0]) // day_ms + 1) * day_ms, last_ts + 1)
+                replay(group.reset_index(drop=True), end)
             count += len(frame)
         elif count == 0:
             # No engine run occurred, so RestoreActor.on_start has not fired.

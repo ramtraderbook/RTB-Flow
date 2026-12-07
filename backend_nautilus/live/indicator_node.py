@@ -78,11 +78,12 @@ class LiveFeeds:
 
 
 class SnapshotPublisher:
-    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None, warm=None, tape=None):
+    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None, warm=None, tape=None, maintenance=None):
         self.registry, self.slots, self.last_trade = registry, slots, last_trade
         self.binary_sha256 = binary_sha256
         self.feeds = feeds
         self.warm, self.tape = warm, tape
+        self.maintenance = maintenance
         self._lock = threading.Lock()
         self._snapshot = None
         self._seq = 0
@@ -117,6 +118,8 @@ class SnapshotPublisher:
             health['feeds'] = self.feeds.health()
         if self.warm is not None:
             health['warm_start'] = self.warm
+        if self.maintenance is not None:
+            health['maintenance'] = self.maintenance.health()
         if self.tape is not None:
             health['tape'] = self.tape()
             if health['tape'].get('stale'):
@@ -196,6 +199,10 @@ def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', col
     print('Indicator engine:', ','.join(slots) if slots else 'python', flush=True)
     from backend_nautilus.live.warm_startup import prepare_warm_state, binance_rest_fetch
     root = Path(__file__).resolve().parents[2]
+    from backend_nautilus.live.daily_maintenance import DailyMaintenance
+    maintenance = DailyMaintenance(root / 'data', warm_state_dir)
+    if not cold_start:
+        maintenance.download_before_startup()
     prepared = None if cold_start else prepare_warm_state(warm_state_dir, root / 'data', int(time.time() * 1000), binance_rest_fetch)
     node, registry, actors, instrument = build_node(symbol, log_level, prepared)
 
@@ -218,10 +225,11 @@ def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', col
              'last_replayed_id': prepared.context.last_trade_id} if prepared else {'cold_start': True})
     publisher = SnapshotPublisher(registry, slots, lambda: observer.last_ms,
         provenance.get('artifact_sha256') if slots else None, feeds=feeds, warm=warm,
-        tape=lambda: node.tape_factory.client.state())
+        tape=lambda: node.tape_factory.client.state(), maintenance=maintenance)
     server = make_server(publisher, port)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
+    maintenance.start()
     loop = node.kernel.loop
     stopped = threading.Event()
     def publish():
@@ -241,6 +249,7 @@ def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', col
         node.run()
     finally:
         stopped.set()
+        maintenance.stop()
         loop.run_until_complete(feeds.stop())
         if poller:
             poller.stop()

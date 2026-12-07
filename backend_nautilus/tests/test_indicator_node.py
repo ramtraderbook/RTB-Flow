@@ -58,6 +58,12 @@ def test_warm_failure_does_not_build_node(monkeypatch):
         subject.run('BTCUSDT', 8002, 'INFO')
 
 
+def test_maintenance_health_exposed():
+    maintenance = type('Maintenance', (), {'health': lambda self: {'checkpoint_day': '2026-01-01', 'pending_days': []}})()
+    publisher = subject.SnapshotPublisher(type('Registry', (), {'_store': {}})(), [], lambda: None, maintenance=maintenance)
+    assert publisher.health()['maintenance'] == {'checkpoint_day': '2026-01-01', 'pending_days': []}
+
+
 def test_snapshot_server():
     registry = type('Registry', (), {'_store': {'tuple': (1, 2), 'nan': float('nan')}})()
     publisher = subject.SnapshotPublisher(registry, [], lambda: 123)
