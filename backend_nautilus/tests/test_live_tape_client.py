@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from nautilus_trader.common.actor import Actor
+from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.config import LoggingConfig, TradingNodeConfig
 from nautilus_trader.live.node import TradingNode
 from nautilus_trader.model.identifiers import TraderId
@@ -16,7 +17,7 @@ from nautilus_trader.backtest.engine import BacktestEngine
 from nautilus_trader.model.currencies import USDT
 from nautilus_trader.model.data import TradeTick
 from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
-from nautilus_trader.model.identifiers import TradeId, Venue
+from nautilus_trader.model.identifiers import ClientId, TradeId, Venue
 from nautilus_trader.model.objects import Money
 from backend_nautilus.live.tape_client import TapeClientConfig, TapeClientFactory, parse_aggtrade
 
@@ -193,6 +194,79 @@ def test_bar_and_tick_delivery_matches_backtest(split):
     node = asyncio.run(run())
     node.dispose()
     assert actual == expected
+
+
+def test_configured_bases_reach_source_and_gap_fill():
+    seen = []
+    async def source(base):
+        seen.append(('ws', base))
+        yield row(12)
+    def rest(start, base_url=None):
+        seen.append(('rest', base_url))
+        return [row(11)]
+    class Factory(TapeClientFactory):
+        source_factory = staticmethod(source)
+        rest_fetch = staticmethod(rest)
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('BASE-001'),
+            logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(last_replayed_id=10, ws_base='wss://example.test', rest_base='https://example.test')},
+            timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=0.1), loop=asyncio.get_running_loop())
+        class Probe(Actor):
+            def on_start(self): self.subscribe_trade_ticks(make_instrument().id)
+        node.trader.add_actor(Probe())
+        node.add_data_client_factory('BINANCE', Factory)
+        node.build()
+        task = asyncio.create_task(node.run_async())
+        try:
+            async with asyncio.timeout(5):
+                while not Factory.client.state()['finished']: await asyncio.sleep(.01)
+        finally:
+            await node.stop_async()
+            await task
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+    assert seen == [('ws', 'wss://example.test'), ('rest', 'https://example.test')]
+
+
+@pytest.mark.parametrize('cached', ['none', 'equal', 'different', 'no_publish'])
+def test_provider_instrument_and_existing_cache(cached):
+    instrument = make_instrument(taker_fee=0.001)
+    class Provider(InstrumentProvider):
+        async def load_all_async(self, filters=None):
+            self.add(instrument)
+    provider = Provider()
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('PROVIDER-001'),
+            logging=LoggingConfig(log_level='ERROR'), data_clients={'BINANCE': TapeClientConfig(instrument_provider=provider, publish_instrument=cached != 'no_publish')}), loop=asyncio.get_running_loop())
+        node.add_data_client_factory('BINANCE', TapeClientFactory)
+        node.build()
+        if cached not in ('none', 'no_publish'):
+            node.kernel.cache.add_instrument(instrument if cached == 'equal' else make_instrument(taker_fee=0.002))
+        client = node.kernel.data_engine._clients[ClientId('BINANCE')]
+        node.kernel.data_engine.start()
+        if cached == 'different':
+            with pytest.raises(ValueError, match='instrument'):
+                await client._connect()
+        elif cached == 'no_publish':
+            await client._connect()
+            await asyncio.sleep(0.05)
+            assert node.kernel.cache.instrument(instrument.id) is None
+        else:
+            await client._connect()
+            await asyncio.sleep(0.05)
+            assert node.kernel.cache.instrument(instrument.id) == instrument
+            assert float(node.kernel.cache.instrument(instrument.id).taker_fee) == 0.001
+        node.kernel.data_engine.stop()
+        return node
+    node = asyncio.run(run())
+    node.dispose()
 
 
 def test_parse_combined_ws_envelope():

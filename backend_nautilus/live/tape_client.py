@@ -10,6 +10,9 @@ import logging
 import math
 import os
 from collections.abc import AsyncIterator, Callable
+from functools import partial
+import inspect
+import msgspec
 
 import websockets
 from nautilus_trader.common.providers import InstrumentProvider
@@ -46,13 +49,13 @@ def parse_aggtrade(raw):
     return result
 
 
-async def binance_ws_source(connect=websockets.connect):
+async def binance_ws_source(base=None, connect=websockets.connect):
     """Reconnect the public combined stream; only exchange timestamps enter ticks."""
     delay = 1.0
     while True:
         try:
-            base = os.environ.get('RTB_BINANCE_FUTURES_MARKET_WS', _DEFAULT_BASE).rstrip('/')
-            async with connect(f'{base}/stream?streams={_STREAM}') as socket:
+            resolved = (base or os.environ.get('RTB_BINANCE_FUTURES_MARKET_WS', _DEFAULT_BASE)).rstrip('/')
+            async with connect(f'{resolved}/stream?streams={_STREAM}') as socket:
                 async for raw in socket:
                     item = parse_aggtrade(raw)
                     delay = 1.0
@@ -69,22 +72,34 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
     last_replayed_id: int = -1
     carry: dict | None = None
     cold_start: bool = False
+    ws_base: str = _DEFAULT_BASE
+    rest_base: str = 'https://fapi.binance.com'
+    instrument_provider: object = None
+    publish_instrument: bool = True
 
 
 class TapeClient(LiveMarketDataClient):
     def __init__(self, *, loop, name, config, msgbus, cache, clock,
                  source: AsyncIterator[dict], last_replayed_id: int, rest_fetch: Callable):
         instrument = make_instrument()
-        provider = InstrumentProvider()
-        provider.add(instrument)
+        provider = config.instrument_provider
+        if provider is None:
+            provider = InstrumentProvider()
+            provider.add(instrument)
+        # Nautilus serializes component configs; runtime provider objects are not JSON.
+        serialized_config = msgspec.structs.replace(config, instrument_provider=None)
         super().__init__(loop=loop, client_id=ClientId(name), venue=Venue('BINANCE'),
                          msgbus=msgbus, cache=cache, clock=clock,
-                         instrument_provider=provider, config=config)
+                         instrument_provider=provider, config=serialized_config)
+        self._provider = provider
+        self._external_provider = config.instrument_provider is not None
+        self._publish_instrument = config.publish_instrument
         self._instrument = instrument
         carry = BarCarry()
         if config.carry is not None:
             carry.last = config.carry['last']
             carry.pending = config.carry['pending']
+        self._carry = carry
         self._bar_builder = TickBarBuilder(instrument, bar_types_for(instrument), carry)
         self._bar_types = set()
         self._source = source
@@ -105,7 +120,19 @@ class TapeClient(LiveMarketDataClient):
                     gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished)
 
     async def _connect(self):
-        self._handle_data(self._instrument)
+        if self._external_provider:
+            await self._provider.load_all_async()
+            instrument = self._provider.find(self._instrument.id)
+            if instrument is None:
+                raise ValueError(f'provider missing instrument {self._instrument.id}')
+            self._instrument = instrument
+            self._bar_builder = TickBarBuilder(instrument, bar_types_for(instrument), self._carry)
+        cached = self._cache.instrument(self._instrument.id)
+        if cached is not None:
+            if type(cached) is not type(self._instrument) or type(cached).to_dict(cached) != type(self._instrument).to_dict(self._instrument):
+                raise ValueError(f'cached instrument mismatch: {self._instrument.id}')
+        elif self._publish_instrument:
+            self._handle_data(self._instrument)
 
     async def _disconnect(self):
         if self._tape_task is not None:
@@ -193,6 +220,13 @@ class TapeClientFactory(LiveDataClientFactory):
 
     @classmethod
     def create(cls, loop, name, config, msgbus, cache, clock):
+        # Existing injected sources and fetchers take no base argument.
+        source_params = inspect.signature(cls.source_factory).parameters
+        rest_params = inspect.signature(cls.rest_fetch).parameters
+        ws_base = os.environ.get('RTB_BINANCE_FUTURES_MARKET_WS', config.ws_base) if config.ws_base == _DEFAULT_BASE else config.ws_base
+        rest_base = os.environ.get('RTB_BINANCE_FUTURES_REST', config.rest_base) if config.rest_base == 'https://fapi.binance.com' else config.rest_base
+        source = cls.source_factory(ws_base) if source_params else cls.source_factory()
+        fetch = partial(cls.rest_fetch, base_url=rest_base) if 'base_url' in rest_params else cls.rest_fetch
         return TapeClient(loop=loop, name=name, config=config, msgbus=msgbus,
-                          cache=cache, clock=clock, source=cls.source_factory(),
-                          last_replayed_id=config.last_replayed_id, rest_fetch=cls.rest_fetch)
+                          cache=cache, clock=clock, source=source,
+                          last_replayed_id=config.last_replayed_id, rest_fetch=fetch)
