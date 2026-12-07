@@ -608,7 +608,26 @@ def _check_robustness_receipt(
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
-def _tape_data_selection(enabled, binance_config):
+def _prepare_bot_warm(state_dir, data_dir, log):
+    from backend_nautilus.live.warm_startup import prepare_warm_state, binance_rest_fetch
+    try:
+        return prepare_warm_state(state_dir, data_dir, int(time.time() * 1000),
+                                  lambda trade_id: binance_rest_fetch(trade_id, base_url='https://fapi.binance.com'))
+    except Exception:
+        log.exception('Warm state preparation failed; refusing cold fallback')
+        sys.exit(3)
+
+
+def _bot_market_data(client, prepared):
+    state = client.state() if client is not None else {}
+    return dict(published=state.get('published'), gap_fills=state.get('gap_fills'),
+                dropped_duplicates=state.get('dropped_duplicates'), stale=state.get('stale'),
+                gate_open=state.get('gate_released', False),
+                checkpoint_day=prepared.checkpoint_day if prepared else None,
+                last_replayed_id=prepared.context.last_trade_id if prepared else None)
+
+
+def _tape_data_selection(enabled, binance_config, prepared=None):
     """Keep the normal client untouched; tape uses execution-owned instruments."""
     from nautilus_trader.adapters.binance.factories import BinanceLiveDataClientFactory
     if not enabled:
@@ -619,7 +638,18 @@ def _tape_data_selection(enabled, binance_config):
     env = binance_config.environment or BinanceEnvironment.LIVE
     ws = binance_config.base_url_ws or get_ws_base_url(binance_config.account_type, env, binance_config.us)
     rest = binance_config.base_url_http or get_http_base_url(binance_config.account_type, env, binance_config.us)
-    return TapeClientConfig(ws_base=ws, rest_base=rest, cold_start=True, publish_instrument=False), TapeClientFactory
+    class BotTapeFactory(TapeClientFactory):
+        client = None
+
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+
+    return TapeClientConfig(ws_base=ws, rest_base=rest, cold_start=prepared is None,
+                            publish_instrument=False, gate=prepared is not None,
+                            last_replayed_id=prepared.context.last_trade_id if prepared else -1,
+                            carry=prepared.carry if prepared else None), BotTapeFactory
 
 
 def parse_args() -> argparse.Namespace:
@@ -818,7 +848,6 @@ NOTE: Must be run with .venv-nautilus Python:
             parser.error("--warm-state-dir requires --tape-feed")
         if args.testnet or args.testnet_exec:
             parser.error("warm state is unavailable for testnet: checkpoints use mainnet trade IDs")
-        parser.error("warm state startup is not yet implemented; refusing cold fallback")
     # Fail fast — before any client-build helper is called — when both testnet-exec
     # and mainnet-exec are requested together. These are mutually exclusive lanes.
     if getattr(args, "testnet_exec", False) and getattr(args, "mainnet_exec", False):
@@ -3065,10 +3094,12 @@ class _PublisherThread(threading.Thread):
         flatten_watcher: Optional[Any] = None,
         instrument_id: Optional[Any] = None,
         signing_key: Optional[tuple[str, bytes]] = None,
+        market_data_getter: Optional[Any] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         from backend_nautilus.native.engine_provenance import engine_provenance
         self._indicator_engine = engine_provenance()
+        self._market_data_getter = market_data_getter
         self._strategy = strategy
         self._registry = registry
         self._args = args
@@ -3705,6 +3736,7 @@ class _PublisherThread(threading.Thread):
             _mode = "paper"
 
         snapshot = {
+            **({"market_data": self._market_data_getter()} if self._market_data_getter else {}),
             "indicator_engine": self._indicator_engine,
             "status": _status,
             "strategy": self._args.strategy,
@@ -5490,9 +5522,11 @@ def main() -> None:
     if instrument_provider_config is not None:
         data_client_kwargs["instrument_provider"] = instrument_provider_config
 
+    prepared_warm = (_prepare_bot_warm(args.warm_state_dir, args.data_dir, log)
+                     if getattr(args, 'warm_state_dir', None) is not None else None)
     data_client_config = BinanceDataClientConfig(**data_client_kwargs)
     data_client_config, data_client_factory = _tape_data_selection(
-        getattr(args, "tape_feed", False), data_client_config,
+        getattr(args, "tape_feed", False), data_client_config, prepared_warm,
     )
 
     if getattr(args, "testnet_exec", False):
@@ -5826,6 +5860,20 @@ def main() -> None:
     log.info("Registering %d actors + strategy...", len(actors_all))
     for actor in actors_all:
         node.trader.add_actor(actor)
+    _shutdown_requested = threading.Event()
+    _warm_restore_failed = threading.Event()
+    if prepared_warm is not None:
+        from backend_nautilus.live.warm_startup import WarmRestoreActor
+        def _warm_stop():
+            _shutdown_requested.set()
+            try:
+                node.kernel.loop.call_soon_threadsafe(node.stop)
+            except Exception:
+                log.exception('Could not schedule warm failure shutdown')
+                os.kill(os.getpid(), signal.SIGINT)
+        node.trader.add_actor(WarmRestoreActor(actors_all, registry, prepared_warm,
+                                              lambda: data_client_factory.client,
+                                              _warm_restore_failed, _warm_stop))
     node.trader.add_strategy(strategy_inst)
 
     # ── Position reconciliation (position-reconciliation spec, A+C invariant) ─
@@ -6066,7 +6114,7 @@ def main() -> None:
 
     # ── Shutdown coordination ──────────────────────────────────────────────────
     # MUST be initialized BEFORE the stop-file watcher so it sees a real Event object.
-    _shutdown_requested = threading.Event()
+    # The event was initialized before registering the warm restore actor.
 
     # ── Stop-file watcher ──────────────────────────────────────────────────────
     # Started BEFORE node.run() so it can detect a stop-file written by
@@ -6106,6 +6154,8 @@ def main() -> None:
         flatten_watcher=flatten_watcher,
         instrument_id=INSTRUMENT_ID,
         signing_key=_init_snapshot_signing(args, log),
+        market_data_getter=(lambda: _bot_market_data(data_client_factory.client, prepared_warm))
+        if getattr(args, 'tape_feed', False) else None,
     )
     publisher.start()
 
@@ -6366,6 +6416,8 @@ def main() -> None:
             _trade_count,
             len(strategy_inst.signals),
         )
+    if _warm_restore_failed.is_set():
+        sys.exit(3)
 
 
 # ── Actor factory (no TestClock) ───────────────────────────────────────────────

@@ -7,7 +7,34 @@ import time
 from pathlib import Path
 import logging
 
-from backend_nautilus.live.warm_state import WarmStateContext, capture_warm_state
+from backend_nautilus.live.warm_state import WarmStateContext, capture_warm_state, restore_warm_state
+from nautilus_trader.common.actor import Actor
+
+
+class WarmRestoreActor(Actor):
+    """Restore after canonical actor seeding; never release a failed restore."""
+
+    def __init__(self, actors, registry, prepared, client_getter, failure, request_stop):
+        super().__init__()
+        self._actors = actors
+        self._registry = registry
+        self._prepared = prepared
+        self._client_getter = client_getter
+        self._failure = failure
+        self._request_stop = request_stop
+
+    def on_start(self):
+        try:
+            client = self._client_getter()
+            if client is None:
+                raise RuntimeError('tape client unavailable')
+            restore_warm_state(self._actors, self._registry, self._prepared.blob,
+                               self._prepared.context, subset=True)
+            client.release()
+        except Exception:
+            logging.getLogger(__name__).exception('Warm restore failed; tape remains gated')
+            self._failure.set()
+            self._request_stop()
 
 
 @dataclass(frozen=True)
