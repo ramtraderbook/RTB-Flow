@@ -275,6 +275,12 @@ class ConnectionManager:
             if is_websocket_disconnected(websocket):
                 return
 
+            # En modo node, no enviar indicadores legacy en el snapshot inicial.
+            provider = getattr(self, '_indicator_snapshot_provider', None)
+            if provider:
+                snapshot = dict(snapshot)
+                snapshot['indicators'] = provider(snapshot.get('indicators', {}))
+
             # Serializar en executor para no bloquear el event loop
             loop = asyncio.get_event_loop()
             payload = {"type": "snapshot", "data": sanitize_json_payload(snapshot)}

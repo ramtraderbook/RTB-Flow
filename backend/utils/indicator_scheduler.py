@@ -88,19 +88,10 @@ class IndicatorScheduler:
         self._node_keys_lock = threading.Lock()
         self._node_keys = {'general': set(), 'orderflow': set()}
         if indicator_source == 'node':
-            root = Path(__file__).resolve().parents[2] / 'backend_nautilus/tests/fixtures/data_indicator_contract'
-            for name in ('trading_ui_components', 'trading_ui_signals'):
-                inventory = json.loads((root / (name + '.json')).read_text(encoding='utf-8'))
-                def expand(item):
-                    key = item['key']
-                    return ([key.replace('{tf}', tf) for tf in item.get('timeframes', inventory['timeframes'])]
-                            if '{tf}' in key else [key])
-                depth = {key for item in inventory['depth_keys'] for key in expand(item)}
-                for item in inventory['keys']:
-                    note = item.get('note', '')
-                    module = 'general' if note.startswith('general ') else 'orderflow' if note.startswith('orderflow ') else None
-                    if module:
-                        self._node_keys[module].update(set(expand(item)) - depth)
+            contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_indicator_keys.json'
+            contract = json.loads(contract_path.read_text(encoding='utf-8'))
+            for module in self._node_keys:
+                self._node_keys[module].update(contract[module])
 
         self._pending_depth: dict[str, Any] | None = None
         self._pending_mark_price: dict[str, Any] | None = None
