@@ -39,6 +39,7 @@ Throttle: 250ms sim-time (same as VwapMultiperiodActor and VWAPActor).
 from __future__ import annotations
 
 import logging
+import pickle
 from pathlib import Path
 
 from nautilus_trader.common.actor import Actor
@@ -104,9 +105,14 @@ class VolumeProfileActor(Actor):
         data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
         replay_start_ms: int = 0,
         publish_interval_ms: int = VP_PUBLISH_THROTTLE_MS,
+        lazy: bool = True,
     ) -> None:
         super().__init__()
         self._registry = registry
+        self._lazy = lazy
+        self._pending_publication = None
+        if lazy:
+            registry.register_lazy(self)
         self._data_dir = Path(data_dir)
         self._replay_start_ms = replay_start_ms
 
@@ -122,6 +128,19 @@ class VolumeProfileActor(Actor):
         self._day_bar: dict | None = None
         self._refreshed_day_ms: int = 0
         self._publish_interval_ms = publish_interval_ms
+
+    @staticmethod
+    def owns_publication_key(key: str) -> bool:
+        return key.startswith(("vpoc_", "vah_", "val_", "price_vs_vpoc_", "price_vs_vah_", "hvn_nearest_", "lvn_nearest_", "value_area_state_", "profile_shape_", "profile_bias_", "naked_vpoc_", "naked_vpocs_"))
+
+    def materialize_publication(self) -> None:
+        pending = self._pending_publication
+        if pending is None:
+            return
+        values = pickle.loads(pending).get_indicators()
+        for key, value in values.items():
+            self._registry.set(key, value)
+        self._pending_publication = None
 
     # ------------------------------------------------------------------
     # 5-source seed — exact recipe from explore #1058
@@ -235,7 +254,9 @@ class VolumeProfileActor(Actor):
         # Throttled publish at 250ms sim-time
         if sim_ts_ms - self._last_publish_ts_ms >= self._publish_interval_ms:
             self._last_publish_ts_ms = sim_ts_ms
-            # _current_ts_ms > 0 → get_nearest uses sim-time → datetime.now() fallback dead
-            all_ind = self._calc.get_indicators()
-            for key, val in all_ind.items():
-                self._registry.set(key, val)
+            if self._lazy:
+                self._pending_publication = pickle.dumps(self._calc, protocol=pickle.HIGHEST_PROTOCOL)
+                self._calc.advance_publication_taps()
+            else:
+                for key, val in self._calc.get_indicators().items():
+                    self._registry.set(key, val)

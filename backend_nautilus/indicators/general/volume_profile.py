@@ -1166,6 +1166,18 @@ class VolumeProfileCalculator:
 
     # ─── Indicadores ─────────────────────────────────────────────────────────
 
+    def advance_publication_taps(self) -> None:
+        """Advance the same cooldown state as an eager throttled publication."""
+        price = self._current_price
+        now_s = self._current_ts_ms / 1000 if self._current_ts_ms else 0.0
+        for tf in ("4h", "1D", "1W"):
+            vp = self._trade_calcs[tf].compute(include_profile=False)
+            if vp:
+                for level in ("vpoc", "vah", "val"):
+                    if abs(price - vp[level]) <= _TAP_TOLERANCE:
+                        self._tap.check_tap(f"{level}_{tf}", price, vp[level], _TAP_TOLERANCE, now_s)
+        self._naked.check_naked_vpoc_tap(price, now_s, self._tap)
+
     def get_indicators(self) -> dict:
         """Retorna todos los indicadores del Volume Profile.
 

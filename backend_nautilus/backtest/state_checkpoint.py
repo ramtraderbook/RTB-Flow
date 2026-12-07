@@ -245,6 +245,7 @@ class _Unpickler(pickle.Unpickler):
 
 def capture_state(actors: list[Any], registry: Any, snapper: Any, *, bar_carry: Any = None) -> bytes:
     """Serialize the Python state of actors + snapper + registry store (one stream)."""
+    registry_store = dict(registry._store)
     payload = {
         "actors": {name: dict(vars(a)) for a, name in zip(actors, actor_names(actors))},
         # The snapper's only per-day state is `snapshots`, which replay_one_day
@@ -252,7 +253,7 @@ def capture_state(actors: list[Any], registry: Any, snapper: Any, *, bar_carry: 
         # resumed day). Restoring it would re-append the previous day's rows,
         # so it is excluded from the checkpoint by design.
         "snapper": {k: v for k, v in vars(snapper).items() if k != "snapshots"},
-        "registry_store": dict(registry._store),
+        "registry_store": registry_store,
         "bar_carry": None if bar_carry is None else {"last": dict(bar_carry.last), "pending": dict(bar_carry.pending)},
     }
     buf = io.BytesIO()
