@@ -57,9 +57,9 @@ class NodeSnapshotClient:
         if snapshot is None:
             return {"fresh": False, "seq": None, "last_trade_ts_ms": None,
                     "age_ms": None, "error": self._error}
-        age = (int((time.monotonic() - self._last_success) * 1000)
-               if newest_exchange_ts_ms is None else
-               newest_exchange_ts_ms - snapshot["last_trade_ts_ms"])
+        poll_age = int((time.monotonic() - self._last_success) * 1000)
+        age = (poll_age if newest_exchange_ts_ms is None else
+               max(poll_age, newest_exchange_ts_ms - snapshot["last_trade_ts_ms"]))
         return {"fresh": age <= self.stale_s * 1000, "seq": snapshot["seq"],
                 "last_trade_ts_ms": snapshot["last_trade_ts_ms"], "age_ms": age,
                 "error": self._error}
