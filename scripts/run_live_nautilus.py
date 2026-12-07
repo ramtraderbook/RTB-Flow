@@ -622,7 +622,7 @@ def _bot_market_data(client, prepared):
     state = client.state() if client is not None else {}
     return dict(published=state.get('published'), gap_fills=state.get('gap_fills'),
                 dropped_duplicates=state.get('dropped_duplicates'), stale=state.get('stale'),
-                gate_open=state.get('gate_released', False),
+                error=state.get('error'), gate_open=state.get('gate_released', False),
                 checkpoint_day=prepared.checkpoint_day if prepared else None,
                 last_replayed_id=prepared.context.last_trade_id if prepared else None)
 
@@ -646,8 +646,10 @@ def _tape_data_selection(enabled, binance_config, prepared=None):
             cls.client = super().create(*args, **kwargs)
             return cls.client
 
+    testnet = env == BinanceEnvironment.TESTNET
     return TapeClientConfig(ws_base=ws, rest_base=rest, cold_start=prepared is None,
-                            publish_instrument=False, gate=prepared is not None,
+                            binance_data_config=binance_config if testnet else None,
+                            publish_instrument=testnet, gate=prepared is not None,
                             last_replayed_id=prepared.context.last_trade_id if prepared else -1,
                             carry=prepared.carry if prepared else None), BotTapeFactory
 

@@ -75,6 +75,7 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
     ws_base: str | None = None
     rest_base: str | None = None
     instrument_provider: object = None
+    binance_data_config: object = None
     publish_instrument: bool = True
     gate: bool = False
 
@@ -94,6 +95,7 @@ class TapeClient(LiveMarketDataClient):
                          instrument_provider=provider, config=serialized_config)
         self._provider = provider
         self._external_provider = config.instrument_provider is not None
+        self._binance_provider = config.binance_data_config is not None
         self._publish_instrument = config.publish_instrument
         self._instrument = instrument
         carry = BarCarry()
@@ -133,7 +135,10 @@ class TapeClient(LiveMarketDataClient):
         if not self._publish_instrument and not self._external_provider:
             return  # Bot execution owns the instrument; it may load after connect.
         if self._external_provider:
-            await self._provider.load_all_async()
+            if self._binance_provider:
+                await self._provider.initialize()
+            else:
+                await self._provider.load_all_async()
             instrument = self._provider.find(self._instrument.id)
             if instrument is None:
                 raise ValueError(f'provider missing instrument {self._instrument.id}')
@@ -285,6 +290,22 @@ class TapeClientFactory(LiveDataClientFactory):
         source_params = inspect.signature(cls.source_factory).parameters
         rest_params = inspect.signature(cls.rest_fetch).parameters
         ws_base, rest_base = _resolve_bases(config)
+        if config.binance_data_config is not None:
+            from nautilus_trader.adapters.binance.factories import (
+                get_cached_binance_http_client, get_cached_binance_futures_instrument_provider,
+            )
+            binance = config.binance_data_config
+            http = get_cached_binance_http_client(
+                clock=clock, account_type=binance.account_type, api_key=binance.api_key,
+                api_secret=binance.api_secret, key_type=binance.key_type,
+                base_url=binance.base_url_http, environment=binance.environment,
+                is_us=binance.us, proxy_url=binance.proxy_url,
+            )
+            provider = get_cached_binance_futures_instrument_provider(
+                client=http, clock=clock, account_type=binance.account_type,
+                config=binance.instrument_provider, venue=binance.venue,
+            )
+            config = msgspec.structs.replace(config, instrument_provider=provider)
         source = cls.source_factory(ws_base) if source_params else cls.source_factory()
         fetch = partial(cls.rest_fetch, base_url=rest_base) if 'base_url' in rest_params else cls.rest_fetch
         return TapeClient(loop=loop, name=name, config=config, msgbus=msgbus,

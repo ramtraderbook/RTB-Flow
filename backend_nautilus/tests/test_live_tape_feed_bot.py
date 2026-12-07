@@ -28,7 +28,10 @@ def test_data_client_selection_and_provider_config():
         assert on.rest_base == get_http_base_url(config.account_type, environment, False)
         from backend_nautilus.live.tape_client import TapeClientFactory
         assert issubclass(factory, TapeClientFactory)
-        assert on.instrument_provider is None and on.publish_instrument is False
+        if environment == BinanceEnvironment.TESTNET:
+            assert on.binance_data_config is config and on.publish_instrument is True
+        else:
+            assert on.instrument_provider is None and on.publish_instrument is False
         assert on.cold_start is True
         selected = TradingNodeConfig(data_clients={'BINANCE': on}, exec_clients={'BINANCE': execution})
         assert selected.exec_clients['BINANCE'] is execution
@@ -64,6 +67,13 @@ def test_paper_warm_flag_is_accepted(monkeypatch):
     args = parse_args()
     assert args.warm_state_dir == 'state'
     assert args.tape_feed
+
+
+def test_tape_status_includes_error():
+    from scripts.run_live_nautilus import _bot_market_data
+    from types import SimpleNamespace
+    client = SimpleNamespace(state=lambda: {'error': 'bad feed', 'stale': True})
+    assert _bot_market_data(client, None)['error'] == 'bad feed'
 
 
 def test_warm_prepare_failure_exits_three(monkeypatch):

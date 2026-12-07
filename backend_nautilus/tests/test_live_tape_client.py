@@ -346,6 +346,66 @@ def test_provider_instrument_and_existing_cache(cached):
     node.dispose()
 
 
+def test_testnet_provider_factory_publishes_before_subscription(monkeypatch):
+    from nautilus_trader.adapters.binance import factories
+    from nautilus_trader.adapters.binance.config import BinanceDataClientConfig
+    from nautilus_trader.adapters.binance.common.enums import BinanceAccountType, BinanceEnvironment
+    from nautilus_trader.common.config import InstrumentProviderConfig
+    instrument = make_instrument(taker_fee=0.001)
+    observed = []
+    class Provider(InstrumentProvider):
+        async def initialize(self, reload=False):
+            observed.append('initialize')
+            self.add(instrument)
+    provider = Provider()
+    monkeypatch.setattr(factories, 'get_cached_binance_http_client', lambda **kw: observed.append(('http', kw)) or object())
+    monkeypatch.setattr(factories, 'get_cached_binance_futures_instrument_provider', lambda **kw: observed.append(('provider', kw)) or provider)
+    cfg = BinanceDataClientConfig(account_type=BinanceAccountType.USDT_FUTURES,
+        environment=BinanceEnvironment.TESTNET, instrument_provider=InstrumentProviderConfig(load_all=True, filters={'contract_types': ['PERPETUAL']}))
+    received = []
+    async def source():
+        yield row(11)
+    class Factory(TapeClientFactory):
+        source_factory = staticmethod(source)
+        rest_fetch = staticmethod(lambda _: [])
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    class Probe(Actor):
+        def on_start(self):
+            self.subscribe_trade_ticks(instrument.id)
+        def on_trade_tick(self, tick):
+            received.append(str(tick.trade_id))
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('TESTNET-001'), logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(binance_data_config=cfg, publish_instrument=True, last_replayed_id=10)},
+            timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=0.1), loop=asyncio.get_running_loop())
+        node.trader.add_actor(Probe())
+        node.add_data_client_factory('BINANCE', Factory)
+        node.build()
+        assert node.kernel.cache.instrument(instrument.id) is None
+        task = asyncio.create_task(node.run_async())
+        try:
+            async with asyncio.timeout(5):
+                while not Factory.client.state()['finished']:
+                    await asyncio.sleep(.01)
+                await asyncio.sleep(.05)
+            assert node.kernel.cache.instrument(instrument.id) == instrument
+            assert not Factory.client.state()['stale']
+            assert received == ['11']
+        finally:
+            await node.stop_async()
+            await task
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+    assert observed[0][1]['environment'] == BinanceEnvironment.TESTNET
+    assert observed[1][1]['config'] == cfg.instrument_provider
+    assert observed[2] == 'initialize'
+
+
 def test_parse_combined_ws_envelope():
     raw = json.dumps({'stream': 'btcusdt@aggTrade', 'data': {'a': 12, 'p': '50000.0', 'q': '0.010', 'T': 12345, 'm': True}})
     assert parse_aggtrade(raw) == dict(agg_trade_id=12, price=50000.0, quantity=0.01,
