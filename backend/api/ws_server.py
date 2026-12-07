@@ -171,6 +171,9 @@ class ConnectionManager:
         """Registra el IndicatorRegistry para forzar indicator_update tras snapshot."""
         self._indicator_registry = registry
 
+    def set_indicator_snapshot_provider(self, provider: Any) -> None:
+        self._indicator_snapshot_provider = provider
+
     def set_telemetry(self, telemetry: Any) -> None:
         """Registra la telemetría runtime para medir broadcasts y snapshots."""
         self._telemetry = telemetry
@@ -290,7 +293,9 @@ class ConnectionManager:
 
             # Forzar indicator_update inmediato con indicadores completos
             if self._indicator_registry:
-                ind_snapshot = self._indicator_registry.get_frontend_snapshot()
+                provider = getattr(self, '_indicator_snapshot_provider', None)
+                ind_snapshot = (provider() if provider else
+                                self._indicator_registry.get_frontend_snapshot())
                 if ind_snapshot:
                     await asyncio.sleep(0.1)
                     await self._send_to_single(

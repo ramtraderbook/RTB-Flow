@@ -68,6 +68,13 @@ class NodeSnapshotClient:
         with self._lock:
             return self._state_locked(newest_exchange_ts_ms)
 
+    def snapshot(self, newest_exchange_ts_ms):
+        """Return freshness and values atomically, never stale values."""
+        with self._lock:
+            state = self._state_locked(newest_exchange_ts_ms)
+            values = dict(self._snapshot['values']) if state['fresh'] else {}
+            return state, values
+
     def values_or_none(self, keys, newest_exchange_ts_ms):
         with self._lock:
             state = self._state_locked(newest_exchange_ts_ms)

@@ -1527,11 +1527,13 @@ def _start_indicator_shadow(source=None):
 
     if source is None:
         source = resolve_indicator_source()
-    if source != 'shadow':
+    if source not in ('shadow', 'node'):
         return None, None
     client = NodeSnapshotClient()
     client.start()
-    return client, asyncio.create_task(_indicator_shadow_loop(client), name='indicator-shadow')
+    task = (asyncio.create_task(_indicator_shadow_loop(client), name='indicator-shadow')
+            if source == 'shadow' else None)
+    return client, task
 
 
 @asynccontextmanager
@@ -1655,6 +1657,7 @@ async def lifespan(app: FastAPI):
             "CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar."
         )
 
+    shadow_client, shadow_task = _start_indicator_shadow(indicator_source)
     state.indicator_scheduler = IndicatorScheduler(
         interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
         general_module=general_module,
@@ -1663,6 +1666,9 @@ async def lifespan(app: FastAPI):
         signal_engine=state.signal_engine,
         indicator_registry=state.indicator_registry,
         main_loop=runtime_loop,
+        indicator_source=indicator_source,
+        node_client=shadow_client,
+        newest_exchange_ts=lambda: state.last_aggtrade_ts_ms,
     )
     # B3 (live-only): el batch de 15 detectores de _on_book_changes corre en
     # el worker thread del scheduler bajo _compute_lock; el hook acota el
@@ -1676,6 +1682,8 @@ async def lifespan(app: FastAPI):
     state.ws_manager_server = ConnectionManager()
     state.ws_manager_server.set_state_provider(state)
     state.ws_manager_server.set_indicator_registry(state.indicator_registry)
+    if indicator_source == 'node':
+        state.ws_manager_server.set_indicator_snapshot_provider(state.indicator_scheduler.frontend_snapshot)
     state.ws_manager_server.set_telemetry(state.telemetry)
     state.ws_manager_server.set_broadcast_queue(state.broadcast_queue)
     state.set_frontend_broadcast_pressure_enabled(settings.frontend_broadcast_pressure_enabled)
@@ -1794,7 +1802,6 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor"),
     ]
 
-    shadow_client, shadow_task = _start_indicator_shadow(indicator_source)
     if shadow_task:
         tasks.append(shadow_task)
 
