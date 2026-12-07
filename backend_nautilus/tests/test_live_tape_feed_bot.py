@@ -46,6 +46,19 @@ def test_tape_feed_rejects_mainnet(monkeypatch, capsys, mainnet_flag):
     assert 'paper/testnet' in error
 
 
+@pytest.mark.parametrize('flags, message', [
+    (['--warm-state-dir', 'state'], '--warm-state-dir requires --tape-feed'),
+    (['--tape-feed', '--warm-state-dir', 'state', '--testnet'], 'warm state is unavailable for testnet'),
+    (['--tape-feed', '--warm-state-dir', 'state', '--testnet-exec'], 'warm state is unavailable for testnet'),
+])
+def test_warm_state_invalid_combinations(monkeypatch, capsys, flags, message):
+    monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'example', *flags])
+    with pytest.raises(SystemExit) as exc:
+        parse_args()
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
 def test_tape_feed_is_opt_in(monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['run_live_nautilus.py', '--strategy', 'example'])
     assert parse_args().tape_feed is False

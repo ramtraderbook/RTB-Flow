@@ -697,6 +697,10 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Use contiguous aggTrades and tick-built bars (paper/testnet only; cold start).",
     )
     parser.add_argument(
+        "--warm-state-dir", default=None,
+        help="Warm checkpoint directory (requires --tape-feed; testnet unavailable).",
+    )
+    parser.add_argument(
         "--native-brackets", action="store_true", dest="native_brackets",
         help=(
             "Paper/testnet only (default OFF): manage SL/TP as native reduce-only "
@@ -809,6 +813,12 @@ NOTE: Must be run with .venv-nautilus Python:
     args = parser.parse_args()
     if args.tape_feed and args.mainnet_exec:
         parser.error("--tape-feed is restricted to paper/testnet; not --real/--mainnet-exec.")
+    if args.warm_state_dir is not None:
+        if not args.tape_feed:
+            parser.error("--warm-state-dir requires --tape-feed")
+        if args.testnet or args.testnet_exec:
+            parser.error("warm state is unavailable for testnet: checkpoints use mainnet trade IDs")
+        parser.error("warm state startup is not yet implemented; refusing cold fallback")
     # Fail fast — before any client-build helper is called — when both testnet-exec
     # and mainnet-exec are requested together. These are mutually exclusive lanes.
     if getattr(args, "testnet_exec", False) and getattr(args, "mainnet_exec", False):
