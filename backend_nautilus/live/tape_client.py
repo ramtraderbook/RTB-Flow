@@ -1,12 +1,17 @@
-"""Offline-capable, trade-only Nautilus tape client.
+"""Trade-only Binance tape client with a fail-closed replay/live boundary.
 
-The source must yield trades in ascending exchange ID order. This narrow client
-has no gap recovery or bars and is not wired into the indicator launcher.
+This client is not yet wired into the indicator launcher and does not emit bars.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import math
+import os
 from collections.abc import AsyncIterator, Callable
 
+import websockets
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.config import LiveDataClientConfig
 from nautilus_trader.live.data_client import LiveMarketDataClient
@@ -16,6 +21,47 @@ from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import ClientId, TradeId, Venue
 
 from backend_nautilus.data.catalog_helpers import make_instrument
+from backend_nautilus.live.warm_startup import binance_rest_fetch
+
+_LOG = logging.getLogger(__name__)
+_STREAM = 'btcusdt@aggTrade'
+_DEFAULT_BASE = 'wss://fstream.binance.com/market'
+
+
+def parse_aggtrade(raw):
+    envelope = json.loads(raw)
+    if not isinstance(envelope, dict) or envelope.get('stream') != _STREAM:
+        raise ValueError('unexpected aggTrade envelope')
+    data = envelope['data']
+    if not isinstance(data['m'], bool):
+        raise ValueError('invalid maker flag')
+    result = dict(agg_trade_id=int(data['a']), price=float(data['p']),
+                  quantity=float(data['q']), timestamp=int(data['T']),
+                  is_buyer_maker=data['m'])
+    if (result['agg_trade_id'] < 0 or result['timestamp'] <= 0 or
+            not math.isfinite(result['price']) or result['price'] <= 0 or
+            not math.isfinite(result['quantity']) or result['quantity'] <= 0):
+        raise ValueError('invalid aggTrade values')
+    return result
+
+
+async def binance_ws_source(connect=websockets.connect):
+    """Reconnect the public combined stream; only exchange timestamps enter ticks."""
+    delay = 1.0
+    while True:
+        try:
+            base = os.environ.get('RTB_BINANCE_FUTURES_MARKET_WS', _DEFAULT_BASE).rstrip('/')
+            async with connect(f'{base}/stream?streams={_STREAM}') as socket:
+                async for raw in socket:
+                    item = parse_aggtrade(raw)
+                    delay = 1.0
+                    yield item
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOG.warning('aggTrade websocket disconnected: %s', exc)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30.0)
 
 
 class TapeClientConfig(LiveDataClientConfig, frozen=True):
@@ -24,7 +70,7 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
 
 class TapeClient(LiveMarketDataClient):
     def __init__(self, *, loop, name, config, msgbus, cache, clock,
-                 source: AsyncIterator[dict], last_replayed_id: int):
+                 source: AsyncIterator[dict], last_replayed_id: int, rest_fetch: Callable):
         instrument = make_instrument()
         provider = InstrumentProvider()
         provider.add(instrument)
@@ -33,9 +79,17 @@ class TapeClient(LiveMarketDataClient):
                          instrument_provider=provider, config=config)
         self._instrument = instrument
         self._source = source
-        self._watermark = last_replayed_id
-        self._last_id = last_replayed_id
+        self._rest_fetch = rest_fetch
+        self._next_expected = last_replayed_id + 1
+        self._dropped = 0
+        self._stale = False
+        self._error = None
+        self._finished = False
         self._tape_task = None
+
+    def state(self):
+        return dict(next_expected=self._next_expected, dropped=self._dropped,
+                    stale=self._stale, error=self._error, finished=self._finished)
 
     async def _connect(self):
         self._handle_data(self._instrument)
@@ -50,33 +104,66 @@ class TapeClient(LiveMarketDataClient):
         if self._tape_task is None:
             self._tape_task = self.create_task(self._consume())
 
+    def _publish(self, row):
+        trade_id = int(row['agg_trade_id'])
+        if trade_id != self._next_expected:
+            raise ValueError(f'expected id {self._next_expected}, got {trade_id}')
+        timestamp = int(row['timestamp']) * 1_000_000
+        tick = TradeTick(instrument_id=self._instrument.id,
+                         price=self._instrument.make_price(float(row['price'])),
+                         size=self._instrument.make_qty(float(row['quantity'])),
+                         aggressor_side=AggressorSide.SELLER if row['is_buyer_maker'] else AggressorSide.BUYER,
+                         trade_id=TradeId(str(trade_id)), ts_event=timestamp, ts_init=timestamp)
+        self._handle_data(tick)
+        self._next_expected += 1
+
+    async def _fill(self, until):
+        while self._next_expected < until:
+            error = None
+            for _ in range(2):
+                try:
+                    page = await asyncio.to_thread(self._rest_fetch, self._next_expected)
+                    if not page:
+                        raise ValueError('empty REST batch')
+                    for i, row in enumerate(page):
+                        if int(row['agg_trade_id']) != self._next_expected + i:
+                            raise ValueError('non-contiguous REST batch')
+                    break
+                except Exception as exc:
+                    error = exc
+            else:
+                raise ValueError(f'REST gap fill failed after retry: {error}') from error
+            for row in page:
+                if self._next_expected >= until:
+                    break
+                self._publish(row)
+
     async def _consume(self):
-        async for row in self._source:
-            trade_id = int(row['agg_trade_id'])
-            if trade_id <= self._watermark or trade_id == self._last_id:
-                continue
-            if trade_id < self._last_id:
-                # Old duplicates are harmless; an out-of-order unseen ID cannot
-                # be recovered without a gap-filling source.
-                continue
-            timestamp = int(row['timestamp']) * 1_000_000
-            tick = TradeTick(instrument_id=self._instrument.id,
-                             price=self._instrument.make_price(float(row['price'])),
-                             size=self._instrument.make_qty(float(row['quantity'])),
-                             aggressor_side=AggressorSide.SELLER if row['is_buyer_maker'] else AggressorSide.BUYER,
-                             trade_id=TradeId(str(trade_id)), ts_event=timestamp, ts_init=timestamp)
-            self._handle_data(tick)
-            self._last_id = trade_id
+        try:
+            async for row in self._source:
+                trade_id = int(row['agg_trade_id'])
+                if trade_id < self._next_expected:
+                    self._dropped += 1
+                    continue
+                if trade_id > self._next_expected:
+                    await self._fill(trade_id)
+                self._publish(row)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._stale = True
+            self._error = f'{type(exc).__name__}: {exc}'
+            self._log.error(f'Tape stopped stale: {self._error}')
+        finally:
+            self._finished = True
 
 
 class TapeClientFactory(LiveDataClientFactory):
-    # Subclasses provide a fresh asynchronous iterator; no network default.
-    source_factory: Callable[[], AsyncIterator[dict]] | None = None
+    source_factory: Callable[[], AsyncIterator[dict]] = staticmethod(binance_ws_source)
+    rest_fetch: Callable = staticmethod(binance_rest_fetch)
 
     @classmethod
     def create(cls, loop, name, config, msgbus, cache, clock):
-        if cls.source_factory is None:
-            raise ValueError('tape source_factory is required')
         return TapeClient(loop=loop, name=name, config=config, msgbus=msgbus,
                           cache=cache, clock=clock, source=cls.source_factory(),
-                          last_replayed_id=config.last_replayed_id)
+                          last_replayed_id=config.last_replayed_id, rest_fetch=cls.rest_fetch)
