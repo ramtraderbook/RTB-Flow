@@ -5,7 +5,8 @@ set -u
 cd "$(dirname "$0")/../.."
 export TMPDIR="$LOCALAPPDATA/Temp"
 PY=/c/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe
-RES=experiments/rust_poc/results
+RES=experiments/rust_poc/results/resume_$(date +%Y%m%d_%H%M%S)_$$
+mkdir "$RES" || exit 1
 CK=../cache-rebuild/results/rebuild_ba68cf0
 DATA=C:/Users/Administrator/Desktop/RTB-Flow-v1.0/data
 COMMON=(--baseline-ref ba68cf0c --strategy 05152026_diagnostic_vwap_tap_fidelity --from 2026-03-09 --to 2026-03-11)
@@ -45,20 +46,22 @@ guard_ok() {
 
 BASEA=(--baseline-ref ba68cf0c)
 BASEB=(--baseline-tree "$(cd experiments/rust_poc/build/final-session/btree && pwd)")
+test -f "${BASEB[1]}/scripts/run_backtest_nautilus.py" && test "$(<"${BASEB[1]}/poc_mode.txt")" = b && test "$(<poc_mode.txt)" = c || exit 2
 RANGE=(--strategy 05152026_diagnostic_vwap_tap_fidelity --from 2026-03-09 --to 2026-03-11)
 run_bench() {  # name, baseline-args-array-name, extra...
   local name=$1 basevar=$2; shift 2
   local -n base=$basevar
-  rm -rf "$RES/$name"
+  test ! -e "$RES/$name" || return 1
   guard_ok || return 2
   "$PY" -B scripts/benchmark_nautilus_replay.py "${base[@]}" "${RANGE[@]}" --output "$RES/$name" "$@" -- --data-dir "$DATA" > "$RES/$name.log" 2>&1 &
   local pid=$!
+  local winpid=$(<"/proc/$pid/winpid")
   while kill -0 $pid 2>/dev/null; do
     sleep 300 & wait $!
     kill -0 $pid 2>/dev/null || break
     if ! guard_ok; then
       echo "ABORT $name (guard)"
-      powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -match 'run_backtest_nautilus' -and \$_.CommandLine -match 'replay-benchmark|rust-poc' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }; Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue"
+      MSYS2_ARG_CONV_EXCL="*" taskkill.exe /PID "$winpid" /T /F || return 4
       return 3
     fi
   done
