@@ -1,0 +1,110 @@
+"""Fail closed until the replay/live boundary can be enforced before dispatch."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import os
+import time
+
+from backend_nautilus.live.warm_state import WarmStateContext, capture_warm_state
+
+
+@dataclass(frozen=True)
+class PreparedWarmState:
+    blob: bytes
+    context: WarmStateContext
+    replayed_count: int
+    checkpoint_day: str
+    carry: dict
+
+
+def binance_rest_fetch(from_id, base_url=None):
+    """Fetch one public futures aggTrades page; never used implicitly."""
+    import requests
+    response = requests.get((base_url or os.environ.get('RTB_BINANCE_FUTURES_REST', 'https://fapi.binance.com')).rstrip('/') + '/fapi/v1/aggTrades',
+                            params={'symbol': 'BTCUSDT', 'fromId': from_id, 'limit': 1000}, timeout=30)
+    response.raise_for_status()
+    return [dict(agg_trade_id=int(r['a']), price=float(r['p']), quantity=float(r['q']),
+                 timestamp=int(r['T']), is_buyer_maker=bool(r['m'])) for r in response.json()]
+
+
+def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_ms=5000):
+    """Restore a checkpoint and replay complete local days plus a partial REST day."""
+    import pandas as pd
+    from backend_nautilus.live import warm_checkpoint as checkpoint
+    from backend_nautilus.backtest.cache_build_core import replay_one_day
+    from backend_nautilus.backtest.state_checkpoint import RestoreActor, actor_names
+    from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, trade_ticks_from_df
+
+    if max_lag_ms < 0:
+        raise ValueError('max_lag_ms must be nonnegative')
+    identity = checkpoint._identity()
+    payload, manifest = checkpoint.load_latest(warm_state_dir, dict(identity, symbol='BTCUSDT'))
+    checkpoint_day = manifest['end_day']
+    start = datetime.fromisoformat(manifest['start_day']).date()
+    today = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).date()
+    day = datetime.fromisoformat(checkpoint_day).date() + timedelta(days=1)
+    if day > today:
+        raise ValueError('checkpoint is not before today')
+    engine, actors, registry, instrument, snapper, strat = checkpoint._build(data_dir, start, today)
+    carry = BarCarry()
+    carry.last, carry.pending = payload['carry']['last'], payload['carry']['pending']
+    last_id, last_ts = manifest['last_trade_id'], manifest['last_trade_ts_ms']
+    context = WarmStateContext('BTCUSDT', actor_names(actors), tuple(identity['native_slots']),
+                               identity['native_binary_sha256'], identity['code_hash'], last_ts, last_id)
+    count = 0
+    def restore():
+        checkpoint.restore_warm_state(actors, registry, payload['state'], context)
+    engine.add_actor(RestoreActor(restore))
+    engine.add_strategy(strat)
+    def replay(frame, end):
+        result = replay_one_day(engine=engine, snapper=snapper, instrument=instrument, df=frame,
+            trade_ticks_from_df=trade_ticks_from_df, bars_from_df=bars_from_df,
+            bar_carry=carry, window_end_ms=end)
+        if not result.ok:
+            raise RuntimeError('warm replay failed') from result.error
+    try:
+        while day < today:
+            frame, _ = checkpoint._day(data_dir, 'BTCUSDT', day.isoformat(), last_id)
+            replay(frame, int(pd.Timestamp(day + timedelta(days=1), tz='UTC').value // 1000000))
+            last_id, last_ts = int(frame.agg_trade_id.iloc[-1]), int(frame.timestamp.iloc[-1])
+            count += len(frame)
+            day += timedelta(days=1)
+        rows = []
+        next_call = None
+        while last_ts < now_ms - max_lag_ms:
+            if next_call is not None:
+                time.sleep(max(0., next_call - time.monotonic()))
+            next_call = time.monotonic() + 1.01
+            page = rest_fetch(last_id + 1)
+            if not page:
+                raise ValueError('REST returned no trades before freshness target')
+            for row in page:
+                trade_id, timestamp = int(row['agg_trade_id']), int(row['timestamp'])
+                if trade_id != last_id + 1:
+                    raise ValueError(f'REST expected id {last_id + 1}, actual {trade_id}')
+                if timestamp < last_ts or timestamp >= int(pd.Timestamp(today + timedelta(days=1), tz='UTC').value // 1000000):
+                    raise ValueError('REST timestamp outside ordered current day')
+                if timestamp < int(pd.Timestamp(today, tz='UTC').value // 1000000):
+                    raise ValueError('REST timestamp outside ordered current day')
+                rows.append(row)
+                last_id, last_ts = trade_id, timestamp
+        if rows:
+            frame = pd.DataFrame(rows)
+            replay(frame, last_ts + 1)
+            count += len(frame)
+        elif count == 0:
+            # No engine run occurred, so RestoreActor.on_start has not fired.
+            restore()
+        context = WarmStateContext('BTCUSDT', actor_names(actors), tuple(identity['native_slots']),
+                                   identity['native_binary_sha256'], identity['code_hash'], last_ts, last_id)
+        return PreparedWarmState(capture_warm_state(actors, registry, context), context, count,
+                                 checkpoint_day, {'last': carry.last, 'pending': carry.pending})
+    finally:
+        engine.dispose()
+
+
+def require_safe_live_boundary():
+    raise RuntimeError(
+        'warm startup unavailable: live trade boundary cannot yet be gated before '
+        'canonical actors and bar aggregation; use --cold-start explicitly'
+    )

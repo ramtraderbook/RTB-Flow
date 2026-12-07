@@ -1,0 +1,192 @@
+"""Warm startup must not start an ungated live data path."""
+import pytest
+import pandas as pd
+
+from backend_nautilus.tests.test_live_warm_checkpoint import days, semantic_difference
+from backend_nautilus.tests.test_live_warm_state import SLOTS, RecordingStore
+
+
+def _partial_trades(days):
+    frame = pd.read_parquet(days / 'btcusdt/aggTrades/2026-03-11.parquet')
+    partial = frame.iloc[:30].copy()
+    partial['timestamp'] += 86400000
+    partial['agg_trade_id'] = range(int(frame.agg_trade_id.iloc[-1]) + 1,
+                                    int(frame.agg_trade_id.iloc[-1]) + 1 + len(partial))
+    return partial
+
+
+@pytest.mark.parametrize('lane', ['python', 'native'])
+def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane):
+    if lane == 'python':
+        monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    else:
+        monkeypatch.delenv('RTB_INDICATOR_NODE_ENGINE', raising=False)
+        monkeypatch.setenv('RTB_NATIVE_ENGINE', SLOTS)
+    import backend_nautilus.live.warm_checkpoint as checkpoint
+    from backend_nautilus.live.warm_startup import prepare_warm_state
+    from backend_nautilus.backtest.cache_build_core import replay_one_day
+    from backend_nautilus.data.catalog_helpers import BarCarry, bars_from_df, trade_ticks_from_df
+    from datetime import date
+
+    stores = []
+    builds = []
+    original_build = checkpoint._build
+    def recording_build(*args):
+        result = original_build(*args)
+        store = RecordingStore()
+        store.enabled = False
+        result[2]._store = store
+        stores.append(store)
+        builds.append(result)
+        return result
+    monkeypatch.setattr(checkpoint, '_build', recording_build)
+    out = tmp_path / 'state'
+    checkpoint.bootstrap(days, out, '2026-03-10', warmup_days=1)
+    partial = _partial_trades(days)
+    now = int(partial.timestamp.iloc[-1])
+    def fetch(first):
+        assert first == int(partial.agg_trade_id.iloc[0])
+        stores[-1].writes.clear()
+        stores[-1].enabled = True
+        return partial.to_dict('records')
+    prepared = prepare_warm_state(out, days, now, fetch, max_lag_ms=0)
+    actual = stores[-1]
+
+    engine, actors, registry, instrument, snapper, strat = checkpoint._build(days, date(2026, 3, 10), date(2026, 3, 12))
+    engine.add_strategy(strat)
+    carry = BarCarry()
+    try:
+        previous = None
+        for day in ('2026-03-10', '2026-03-11'):
+            frame, _ = checkpoint._day(days, 'BTCUSDT', day, previous)
+            result = replay_one_day(engine=engine, snapper=snapper, instrument=instrument, df=frame,
+                trade_ticks_from_df=trade_ticks_from_df, bars_from_df=bars_from_df, bar_carry=carry,
+                window_end_ms=int((pd.Timestamp(day, tz='UTC') + pd.Timedelta(days=1)).value // 1000000))
+            assert result.ok, result.error
+            previous = int(frame.agg_trade_id.iloc[-1])
+        expected = stores[-1]
+        expected.enabled = True
+        expected.writes.clear()
+        result = replay_one_day(engine=engine, snapper=snapper, instrument=instrument, df=partial,
+            trade_ticks_from_df=trade_ticks_from_df, bars_from_df=bars_from_df, bar_carry=carry,
+            window_end_ms=now + 1)
+        assert result.ok, result.error
+        assert actual.writes and expected.writes
+        assert semantic_difference(actual.writes, expected.writes, 'writes') is None
+        assert semantic_difference(dict(actual), dict(expected), 'registry') is None
+        import io
+        from backend_nautilus.backtest.state_checkpoint import _Unpickler, actor_names
+        from backend_nautilus.live.warm_state import WarmStateContext, capture_warm_state
+        identity = checkpoint._identity()
+        context = WarmStateContext('BTCUSDT', actor_names(actors), tuple(identity['native_slots']),
+            identity['native_binary_sha256'], identity['code_hash'], now, int(partial.agg_trade_id.iloc[-1]))
+        expected_blob = capture_warm_state(actors, registry, context)
+        actual_state = _Unpickler(io.BytesIO(prepared.blob), registry=builds[1][2], actors=builds[1][1], snapper=None).load()
+        expected_state = _Unpickler(io.BytesIO(expected_blob), registry=registry, actors=actors, snapper=None).load()
+        assert semantic_difference(actual_state, expected_state, 'state') is None
+        assert semantic_difference(prepared.carry, {'last': carry.last, 'pending': carry.pending}, 'carry') is None
+        assert prepared.context.last_trade_id == int(partial.agg_trade_id.iloc[-1])
+        assert prepared.context.last_trade_ts_ms == now
+        assert prepared.replayed_count == len(partial) + 101
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('extended', [False, True])
+def test_zero_rest_trades(days, tmp_path, monkeypatch, extended):
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    from backend_nautilus.live.warm_checkpoint import bootstrap, load_latest, _identity
+    from backend_nautilus.live.warm_startup import prepare_warm_state
+    out = tmp_path / 'state'
+    bootstrap(days, out, '2026-03-10', warmup_days=1)
+    _, manifest = load_latest(out, _identity())
+    now = int(pd.Timestamp('2026-03-12T00:00:01Z' if extended else '2026-03-11T00:00:01Z').timestamp() * 1000)
+    def unexpected(_):
+        pytest.fail('REST must not be called')
+    prepared = prepare_warm_state(out, days, now, unexpected, max_lag_ms=32000)
+    if extended:
+        frame = pd.read_parquet(days / 'btcusdt/aggTrades/2026-03-11.parquet')
+        assert prepared.context.last_trade_id == int(frame.agg_trade_id.iloc[-1])
+        assert prepared.replayed_count == len(frame)
+    else:
+        assert prepared.context.last_trade_id == manifest['last_trade_id']
+        assert prepared.replayed_count == 0
+    assert prepared.blob
+
+
+def test_rest_pacing(days, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    from backend_nautilus.live.warm_checkpoint import bootstrap
+    import backend_nautilus.live.warm_startup as startup
+    out = tmp_path / 'state'
+    bootstrap(days, out, '2026-03-11', warmup_days=1)
+    partial = _partial_trades(days)
+    clock = [0.0]
+    calls = []
+    def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(startup.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(startup.time, 'sleep', sleep)
+    def fetch(first):
+        calls.append(clock[0])
+        row = partial.iloc[len(calls) - 1]
+        assert first == int(row.agg_trade_id)
+        return [row.to_dict()]
+    now = int(partial.timestamp.iloc[1])
+    startup.prepare_warm_state(out, days, now, fetch, max_lag_ms=0)
+    assert len(calls) == 2
+    assert calls[1] - calls[0] >= 1.01
+
+
+def test_prepare_rejects_missing_day(days, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    from backend_nautilus.live.warm_checkpoint import bootstrap
+    from backend_nautilus.live.warm_startup import prepare_warm_state
+    out = tmp_path / 'state'
+    bootstrap(days, out, '2026-03-10', warmup_days=1)
+    now = int(pd.Timestamp('2026-03-13T00:00:00Z').timestamp() * 1000)
+    with pytest.raises((FileNotFoundError, ValueError)):
+        prepare_warm_state(out, days, now, lambda _: [])
+
+
+def test_prepare_rejects_rest_gap(days, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    from backend_nautilus.live.warm_checkpoint import bootstrap
+    from backend_nautilus.live.warm_startup import prepare_warm_state
+    out = tmp_path / 'state'
+    bootstrap(days, out, '2026-03-10', warmup_days=1)
+    now = int(pd.Timestamp('2026-03-11T00:00:10Z').timestamp() * 1000)
+    def fetch(first):
+        return [dict(agg_trade_id=first + 1, timestamp=now, price=1., quantity=1., is_buyer_maker=False)]
+    with pytest.raises(ValueError, match='id'):
+        prepare_warm_state(out, days, now, fetch)
+
+
+def test_warm_start_refuses_unprotected_boundary():
+    from backend_nautilus.live.warm_startup import require_safe_live_boundary
+    with pytest.raises(RuntimeError, match='live.*boundary'):
+        require_safe_live_boundary()
+
+
+def test_launcher_cold_and_warm_options():
+    from scripts.run_indicator_node import make_parser
+    parser = make_parser()
+    args = parser.parse_args([])
+    assert args.warm_state_dir == 'data/indicator_node_state'
+    assert not args.cold_start
+    assert parser.parse_args(['--cold-start']).cold_start
+
+
+def test_launcher_never_runs_ungated_node(monkeypatch):
+    import sys
+    from scripts import run_indicator_node
+    from backend_nautilus.live import indicator_node
+    calls = []
+    monkeypatch.setattr(indicator_node, 'run', lambda *args: calls.append(args))
+    monkeypatch.setattr(sys, 'argv', ['run_indicator_node.py'])
+    with pytest.raises(RuntimeError, match='live.*boundary'):
+        run_indicator_node.main()
+    assert calls == []
+    monkeypatch.setattr(sys, 'argv', ['run_indicator_node.py', '--cold-start'])
+    run_indicator_node.main()
+    assert calls == [('BTCUSDT', 8002, 'INFO')]
