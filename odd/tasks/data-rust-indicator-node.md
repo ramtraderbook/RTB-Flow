@@ -16,7 +16,7 @@ Separate Data indicator computation from capture while sharing the bot and Lab e
 ## Tasks
 
 - T1 [S3] Key-contract inventory: every legacy key/shape consumed by TRADING, AI collector, signals and endpoints; mapping to Nautilus registry keys; gaps list; contract fixtures/tests — route: writer — commit: pending
-- T2 [S1,S2,S7] Indicator-only node launcher (Nautilus live data client, no exec client, no strategy, 27 native slots, bot-equivalent seeding), publishing registry snapshots on loopback at the legacy 2 s cadence; tests — route: writer — commit: —
+- T2 [S1,S2,S7] Indicator-only node launcher (Nautilus live data client, no exec client, no strategy, 27 native slots, bot-equivalent seeding), publishing registry snapshots on loopback at the legacy 2 s cadence; tests — route: writer — commit: pending
 - T3 [S3,S6] Data consumes node snapshots behind a source flag (legacy|node), stale marking, same WS/AI payloads; tests — route: writer — commit: —
 - T4 [S1,S3] Live shadow comparison legacy vs node key by key; documented differences and owner sign-off — route: writer — commit: —
 - T5 [S2,S6] Supervisor manages the node process; freshness monitor checks it; runbook — route: writer — commit: —
@@ -24,6 +24,8 @@ Separate Data indicator computation from capture while sharing the bot and Lab e
 - T7 [S1–S6] Docs (CLAUDE.md, OPERATIONS_RUNBOOK, AI_MODULE, ORDER_FLOW_SNAPSHOT, DEPRECATION_BACKEND_OLD) — route: writer — commit: —
 
 ## Log
+
+- L5 (T2 in progress): Added indicator-node launcher, bot actor builder reuse with an empty unregistered host, public data-only config, loopback snapshots and focused tests. `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider backend_nautilus/tests/test_indicator_node.py -q`: 5 passed; `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider backend_nautilus/tests/test_live_actor_lookup.py -q`: 7 passed. No Binance connection; real TradingNode build and live operation remain unverified. Snapshot JSON preserves Python NaN/Infinity and converts tuples to arrays; unknown values fall back to repr.
 
 - L4 (T1 key inventory): Nautilus snapshot 1,419 keys; non-depth consumer counts consumed/observed: UI components 645/627, UI signals 245/245, AI 244/229, legacy signals 72/71, REST 291/279. Consumer-scoped gaps: 17 consumer-dead (16 weekly plus vpoc_1h), 25 event-dependent, 4 non-registry, 0 missing. Key presence does not establish value/shape equivalence; T4 must verify. `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider backend_nautilus/tests/test_data_indicator_key_contract.py -q`: 6 passed (exit 0).
 
