@@ -35,6 +35,9 @@ scripts\start_lab.cmd
 .venv-nautilus\Scripts\python.exe scripts\lab_supervisor.py stop
 ```
 
+Lab arranca con Rust (27 slots) por defecto; `set RTB_LAB_ENGINE=python` antes de `scripts\start_lab.cmd` vuelve a Python (rollback). Un `RTB_NATIVE_ENGINE` definido se respeta, salvo el rollback explícito.
+Construir el caché de Cribado con la misma selección que Lab: Python y Rust tienen hashes distintos.
+
 Para reiniciar Lab, detenerlo y ejecutar `scripts\start_lab.cmd`. Lab puede reiniciarse sin detener Data; **detener primero el supervisor Lab antes de cambiar código**, también para rollback. El log del backend es `logs/lab.log`.
 
 La UI Lab se inicia aparte con `scripts\start_lab_ui.cmd`, en primer plano; Ctrl+C la detiene y se vuelve a ejecutar el launcher para reiniciarla. Revisar su consola para estado y mensajes: no tiene subcomandos propios de status ni log. Vite recarga cambios de frontend; confirmar el banner `Perfil UI: lab`. La cabecera de Lab no muestra los controles de diseño ni el menú de alertas de Trading.

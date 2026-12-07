@@ -1,4 +1,6 @@
 from pathlib import Path
+import ast
+import re
 import os
 import shutil
 import subprocess
@@ -47,6 +49,55 @@ def test_lab_launcher():
     assert 'lab_supervisor.py start --daemon %*' in text
 
 
+def test_lab_default_native_slots_match_planner():
+    text = launcher('start_lab.cmd').decode()
+    match = re.search(r'set "RTB_NATIVE_ENGINE=([a-z_,]+)"', text)
+    assert match, 'missing default native slot list'
+    slots = match.group(1).split(',')
+    tree = ast.parse((ROOT / 'backend_nautilus/backtest/actor_planner.py').read_text(encoding='utf-8'))
+    assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == 'SUPPORTED_NATIVE_SLOTS'
+                              for target in node.targets))
+    expected = ast.literal_eval(assignment.value.args[0])
+    assert len(slots) == len(set(slots))
+    assert set(slots) == expected
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires real Windows cmd.exe')
+@pytest.mark.parametrize('lab_engine,native,expected,message', [
+    (None, None, 'default', 'Motor de indicadores: Rust (27 slots)'),
+    ('PyThOn', 'vwap', '', 'Motor de indicadores: Python'),
+    (None, 'vwap,delta', 'vwap,delta', 'Motor de indicadores: RTB_NATIVE_ENGINE=vwap,delta'),
+])
+def test_lab_engine_selection(tmp_path, lab_engine, native, expected, message):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (scripts / 'start_lab.cmd').write_bytes(launcher('start_lab.cmd'))
+    (scripts / 'lab_supervisor.py').write_text(
+        'import os\nprint("STUB_ENGINE=" + os.environ.get("RTB_NATIVE_ENGINE", ""))\n',
+        encoding='utf-8')
+    stub = tmp_path / '.venv-nautilus' / 'Scripts'
+    stub.mkdir(parents=True)
+    shutil.copyfile(sys.executable, stub / 'python.exe')
+    env = os.environ.copy()
+    env.pop('RTB_LAB_ENGINE', None)
+    env.pop('RTB_NATIVE_ENGINE', None)
+    if lab_engine is not None:
+        env['RTB_LAB_ENGINE'] = lab_engine
+    if native is not None:
+        env['RTB_NATIVE_ENGINE'] = native
+    result = subprocess.run(['cmd.exe', '/d', '/c', str(scripts / 'start_lab.cmd')],
+                            cwd=tmp_path, env=env, capture_output=True, text=True)
+    if expected == 'default':
+        match = re.search(r'set "RTB_NATIVE_ENGINE=([a-z_,]+)"', launcher('start_lab.cmd').decode())
+        assert match
+        expected = match.group(1)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ''
+    assert message in result.stdout
+    assert f'STUB_ENGINE={expected}' in result.stdout
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='requires real Windows cmd.exe')
 @pytest.mark.parametrize('name,script', [(NAMES[0], 'supervisor.py'), (NAMES[1], 'lab_supervisor.py')])
 def test_launcher_special_characters_and_exit(tmp_path, name, script):
@@ -81,7 +132,9 @@ def test_ui_and_monitor_launchers():
     ui = launcher(NAMES[2]).decode()
     monitor = launcher(NAMES[3]).decode()
     assert 'VITE_APP_PROFILE=lab' in ui and 'npm run dev' in ui
-    assert 'data_freshness_monitor.py --expect-l2-recorder %*' in monitor
+    assert ('data_freshness_monitor.py --expect-l2-recorder --expect-hf-recorder '
+            '--logs-dir "%ROOT%\\logs" --repeat-intervals 900,3600,7200 '
+            '--heartbeat-hours 8,20 --log-file "%ROOT%\\logs\\data_freshness_monitor.log" %*') in monitor
     assert 'setx' not in monitor.lower()
     assert 'if not defined RTB_MONITOR_TELEGRAM' not in monitor
     docs = (ROOT / 'docs/RTB_FLOW_DATA_LAB_REHEARSAL.md').read_text(encoding='utf-8')
