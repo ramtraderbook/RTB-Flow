@@ -30,6 +30,8 @@ Separate Data indicator computation from capture while sharing the bot and Lab e
 
 ## Log
 
+- L15 (tape bar integration, offline): Tape client uses `TickBarBuilder` and accepts serialized `BarCarry` in config; subscribed canonical bars are sent before the tick that establishes closure. Real offline TradingNode probe sequences and all bar fields matched BacktestEngine's sorted tick/bar replay for a synthetic fixture, both cold and with mid-bar carry. RED: 2 failed, 4 passed (missing carry config); GREEN: 6 passed. Bars are tick-driven, not timer-driven; no launcher integration, live network verification, or broad numeric fidelity proof. S8 and linked S7/S1 remain incomplete.
+
 - L15 (incremental bar-builder proof): Added a tick-driven builder using `bars_from_df` and `BarCarry`; it closes on a later tick, emits empty intervals, and supports a mid-bar carry. One offline fixture spanning a day compared all bar fields and canonical ordering against whole-window aggregation, including a mid-bar split. RED: missing module, pytest exit 2; GREEN: 1 passed. This is not integrated into the tape or node; no live/backtest event-interleaving proof, network verification or broad numeric fidelity proof was made. S8 and linked S7/S1 remain incomplete.
 
 - L15 (bars investigation, incomplete): `replay_one_day` adds ticks and `bars_from_df` bars then calls `sort_data`; canonical bars use `ts_init=ts_event-1`, while `BarCarry.pending` contains partial-bucket OHLCV and `BarCarry.last` drives empty bars. The client still does not publish bars; no incremental/full or live/backtest interleaving parity evidence was produced. Bar-close scheduling and carry-resumed aggregation require implementation and tests before S8 can be claimed.

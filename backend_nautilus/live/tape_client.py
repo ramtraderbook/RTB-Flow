@@ -1,6 +1,6 @@
-"""Trade-only Binance tape client with a fail-closed replay/live boundary.
+"""Binance tape client with a fail-closed replay/live boundary.
 
-This client is not yet wired into the indicator launcher and does not emit bars.
+This client is not yet wired into the indicator launcher.
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from nautilus_trader.model.data import TradeTick
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import ClientId, TradeId, Venue
 
-from backend_nautilus.data.catalog_helpers import make_instrument
+from backend_nautilus.data.catalog_helpers import BarCarry, bar_types_for, make_instrument
+from backend_nautilus.live.tick_bar_builder import TickBarBuilder
 from backend_nautilus.live.warm_startup import binance_rest_fetch
 
 _LOG = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ async def binance_ws_source(connect=websockets.connect):
 
 class TapeClientConfig(LiveDataClientConfig, frozen=True):
     last_replayed_id: int = -1
+    carry: dict | None = None
 
 
 class TapeClient(LiveMarketDataClient):
@@ -78,6 +80,12 @@ class TapeClient(LiveMarketDataClient):
                          msgbus=msgbus, cache=cache, clock=clock,
                          instrument_provider=provider, config=config)
         self._instrument = instrument
+        carry = BarCarry()
+        if config.carry is not None:
+            carry.last = config.carry['last']
+            carry.pending = config.carry['pending']
+        self._bar_builder = TickBarBuilder(instrument, bar_types_for(instrument), carry)
+        self._bar_types = set()
         self._source = source
         self._rest_fetch = rest_fetch
         self._next_expected = last_replayed_id + 1
@@ -104,6 +112,14 @@ class TapeClient(LiveMarketDataClient):
         if self._tape_task is None:
             self._tape_task = self.create_task(self._consume())
 
+    async def _subscribe_bars(self, command):
+        if command.bar_type not in bar_types_for(self._instrument):
+            raise ValueError(f'unsupported bar type: {command.bar_type}')
+        self._bar_types.add(command.bar_type)
+
+    async def _unsubscribe_bars(self, command):
+        self._bar_types.discard(command.bar_type)
+
     def _publish(self, row):
         trade_id = int(row['agg_trade_id'])
         if trade_id != self._next_expected:
@@ -114,6 +130,9 @@ class TapeClient(LiveMarketDataClient):
                          size=self._instrument.make_qty(float(row['quantity'])),
                          aggressor_side=AggressorSide.SELLER if row['is_buyer_maker'] else AggressorSide.BUYER,
                          trade_id=TradeId(str(trade_id)), ts_event=timestamp, ts_init=timestamp)
+        for bar in self._bar_builder.on_tick(timestamp, row['price'], row['quantity'], row['is_buyer_maker']):
+            if bar.bar_type in self._bar_types:
+                self._handle_data(bar)
         self._handle_data(tick)
         self._next_expected += 1
 

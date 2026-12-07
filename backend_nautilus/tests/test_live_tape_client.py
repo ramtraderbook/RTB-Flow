@@ -1,12 +1,23 @@
 import asyncio
 import json
+from decimal import Decimal
+
+import pandas as pd
+import pytest
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.config import LoggingConfig, TradingNodeConfig
 from nautilus_trader.live.node import TradingNode
 from nautilus_trader.model.identifiers import TraderId
 
-from backend_nautilus.data.catalog_helpers import make_instrument
+from backend_nautilus.data.catalog_helpers import (BarCarry, bar_types_for, bars_from_df, make_instrument)
+from nautilus_trader.backtest.config import BacktestEngineConfig
+from nautilus_trader.backtest.engine import BacktestEngine
+from nautilus_trader.model.currencies import USDT
+from nautilus_trader.model.data import TradeTick
+from nautilus_trader.model.enums import AccountType, AggressorSide, OmsType
+from nautilus_trader.model.identifiers import TradeId, Venue
+from nautilus_trader.model.objects import Money
 from backend_nautilus.live.tape_client import TapeClientConfig, TapeClientFactory, parse_aggtrade
 
 
@@ -94,6 +105,94 @@ def test_non_contiguous_rest_retries_then_stops_stale():
     assert calls == [12, 12]
     assert state['stale'] and state['next_expected'] == 12
     assert state['error']
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_bar_and_tick_delivery_matches_backtest(split):
+    instrument = make_instrument()
+    bar_types = bar_types_for(instrument)
+    start = 1_728_000_000_000
+    times = [start + 1000, start + 2000, start + 300000, start + 901000, start + 1800000]
+    rows = [dict(agg_trade_id=11 + i, timestamp=ts, price=50000.0 + i,
+                 quantity=0.01 * (i + 1), is_buyer_maker=False) for i, ts in enumerate(times)]
+    prefix = rows[:1] if split else []
+    live_rows = rows[1:] if split else rows
+    carry = BarCarry()
+    if prefix:
+        frame = pd.DataFrame(prefix)
+        assert not bars_from_df(frame, instrument, carry=carry, window_end_ms=times[0] + 1)
+    carry_dict = {'last': carry.last, 'pending': carry.pending}
+
+    def record(data):
+        if isinstance(data, TradeTick):
+            return ('tick', data.ts_event, str(data.trade_id))
+        return ('bar', data.ts_event, str(data.bar_type), str(data.open), str(data.high),
+                str(data.low), str(data.close), str(data.volume), data.ts_init)
+
+    def probe(events):
+        class Probe(Actor):
+            def on_start(self):
+                self.subscribe_trade_ticks(instrument.id)
+                for bar_type in bar_types:
+                    self.subscribe_bars(bar_type)
+            def on_trade_tick(self, tick):
+                events.append(record(tick))
+            def on_bar(self, bar):
+                events.append(record(bar))
+        return Probe()
+
+    expected = []
+    engine = BacktestEngine(BacktestEngineConfig(trader_id=TraderId('BARS-001'), logging=LoggingConfig(log_level='ERROR')))
+    engine.add_venue(venue=Venue('BINANCE'), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
+                     base_currency=USDT, starting_balances=[Money(500, USDT)], default_leverage=Decimal('5'))
+    engine.add_instrument(instrument)
+    engine.add_actor(probe(expected))
+    ticks = [TradeTick(instrument_id=instrument.id, price=instrument.make_price(r['price']),
+                       size=instrument.make_qty(r['quantity']), aggressor_side=AggressorSide.BUYER,
+                       trade_id=TradeId(str(r['agg_trade_id'])), ts_event=r['timestamp'] * 1000000,
+                       ts_init=r['timestamp'] * 1000000) for r in live_rows]
+    bars = bars_from_df(pd.DataFrame(rows[:-1]), instrument, carry=BarCarry(), window_end_ms=times[-1])
+    engine.add_data(ticks, sort=False)
+    engine.add_data(bars, sort=False)
+    engine.sort_data()
+    engine.run()
+    engine.dispose()
+
+    actual = []
+    async def source():
+        for item in live_rows:
+            yield item
+    class Factory(TapeClientFactory):
+        source_factory = staticmethod(source)
+        rest_fetch = staticmethod(lambda _: [])
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(
+            trader_id=TraderId('TAPE-002'), logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(last_replayed_id=11 if split else 10, carry=carry_dict)},
+            timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=0.1),
+            loop=asyncio.get_running_loop())
+        node.trader.add_actor(probe(actual))
+        node.add_data_client_factory('BINANCE', Factory)
+        node.build()
+        task = asyncio.create_task(node.run_async())
+        try:
+            async with asyncio.timeout(5):
+                while not Factory.client.state()['finished']:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+            assert not Factory.client.state()['stale']
+        finally:
+            await node.stop_async()
+            await task
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+    assert actual == expected
 
 
 def test_parse_combined_ws_envelope():
