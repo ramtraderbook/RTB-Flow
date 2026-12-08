@@ -169,7 +169,6 @@ def test_oi_snapshot_and_update_use_node(monkeypatch, fresh):
     from backend import main
     state = main.AppState()
     state.indicator_registry = MarketRegistry()
-    state.indicator_registry.get_module = lambda name: None
     node = MarketNode()
     node.fresh = fresh
     state.indicator_scheduler = IndicatorScheduler(indicator_registry=state.indicator_registry, indicator_source='node', node_client=node)
@@ -195,7 +194,6 @@ def test_ai_snapshot_route_uses_node_and_keeps_rename(monkeypatch, fresh):
     node = MarketNode()
     node.fresh = fresh
     registry = MarketRegistry()
-    registry.get_module = lambda name: None
     scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=node)
     state = SimpleNamespace(indicator_scheduler=scheduler, last_price=777, last_mark_price=888,
                             funding_rate=0.1, next_funding_time=100)
@@ -296,7 +294,6 @@ def test_rest_node_endpoints_never_use_legacy(monkeypatch, path, fresh):
     node = MarketNode()
     node.fresh = fresh
     registry = MarketRegistry()
-    registry.get_module = lambda name: None
     scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=node)
     monkeypatch.setattr(routes, '_app_state', SimpleNamespace(indicator_registry=registry, indicator_scheduler=scheduler, last_price=999))
     app = FastAPI()
