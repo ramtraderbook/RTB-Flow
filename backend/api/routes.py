@@ -69,6 +69,32 @@ def _legacy_backtest_retired_payload() -> dict:
     return legacy_backtest_retired_payload()
 
 
+def _node_mode() -> bool:
+    scheduler = getattr(_app_state, 'indicator_scheduler', None)
+    return getattr(scheduler, '_indicator_source', None) == 'node'
+
+
+def _node_freshness() -> tuple[dict, list[str], dict]:
+    scheduler = _app_state.indicator_scheduler
+    state = scheduler.node_health_state()
+    stale = [] if state['fresh'] else ['indicator_node']
+    age_ms = state.get('age_ms')
+    report = {'indicator_node': {
+        'last_updated_ms': state.get('last_trade_ts_ms'),
+        'age_seconds': age_ms / 1000 if age_ms is not None else None,
+        'max_age_seconds': getattr(scheduler._node_client, 'stale_s', None),
+        'is_fresh': state['fresh'], 'is_critical': True, 'seq': state.get('seq'),
+    }}
+    return state, stale, report
+
+
+def _signal_retired():
+    return JSONResponse(status_code=410, content={
+        'error': 'legacy_signal_engine_retired',
+        'detail': 'Data serves indicators from the Rust node; bots and the backtest evaluate strategies',
+    })
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────
 
 @router.get("/health")
@@ -110,7 +136,12 @@ async def get_hot_path_health() -> dict:
     critical_stale: list[str] = []
     stale_sources: list[str] = []
     freshness_report: dict[str, object] = {}
-    if freshness:
+    if _node_mode():
+        node_state, critical_stale, freshness_report = _node_freshness()
+        stale_sources = critical_stale
+        has_critical = bool(critical_stale)
+        # Capture liveness remains independent of the node's snapshot age.
+    elif freshness:
         has_critical, critical_stale = freshness.has_critical_stale(now_ms)
         stale_sources = freshness.get_stale_sources(now_ms)
         freshness_report = freshness.get_health_report(now_ms)
@@ -238,6 +269,7 @@ async def get_hot_path_health() -> dict:
             "critical_stale": critical_stale,
             "stale_sources": stale_sources,
             "report": freshness_report,
+            **({'source': 'indicator_node'} if _node_mode() else {}),
         },
         "broadcast_queue": broadcast_queue_stats,
         "write_queue": write_queue_stats,
@@ -1896,6 +1928,10 @@ async def enforce_depth_l2_raw_size_cap(
 @router.get("/freshness/health")
 async def get_freshness_health() -> dict:
     """Estado de frescura de las fuentes de datos del motor de señales."""
+    if _node_mode():
+        node, stale, report = _node_freshness()
+        return {'ok': node['fresh'], 'critical_stale': stale, 'stale_sources': stale,
+                'report': report, 'source': 'indicator_node'}
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     now_ms = time.time() * 1000
@@ -1914,6 +1950,10 @@ async def get_freshness_health() -> dict:
 @router.get("/signals/health")
 async def get_signals_health() -> dict:
     """Estado de frescura de las fuentes de datos del motor de señales."""
+    if _node_mode():
+        node, stale, report = _node_freshness()
+        return {'timestamp_ms': int(time.time() * 1000), 'all_healthy': node['fresh'],
+                'critical_stale': stale, 'sources': report, 'source': 'indicator_node'}
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     now_ms = time.time() * 1000
@@ -1930,6 +1970,8 @@ async def get_signals_health() -> dict:
 @router.get("/signals/status")
 async def get_signal_engine_status() -> dict:
     """Estado del motor de señales."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     return _app_state.signal_engine.get_status()
@@ -1938,6 +1980,8 @@ async def get_signal_engine_status() -> dict:
 @router.get("/signals/strategies")
 async def get_signal_strategies() -> list:
     """Lista de estrategias cargadas."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     return _app_state.signal_engine.get_strategies_summary()
@@ -1946,6 +1990,8 @@ async def get_signal_strategies() -> list:
 @router.get("/signals/strategies/{name}")
 async def get_signal_strategy(name: str) -> dict:
     """Detalle de una estrategia."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     strategy = _app_state.signal_engine.strategies.get(name)
@@ -1998,6 +2044,8 @@ async def get_signal_strategy(name: str) -> dict:
 @router.get("/signals/evaluate")
 async def force_signal_evaluation() -> list:
     """Fuerza evaluación inmediata y retorna resultados (debug)."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     signals = await _app_state.signal_engine.evaluate()
@@ -2023,6 +2071,8 @@ async def force_signal_evaluation() -> list:
 @router.get("/signals/history")
 async def get_signal_history(limit: int = 50) -> list:
     """Historial de señales generadas."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.db:
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
     return await _app_state.db.get_signal_history(limit=limit)
@@ -2038,6 +2088,8 @@ async def get_signal_context(
 
     ?force=true recalcula el contexto inmediatamente (útil para debug).
     """
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
 
@@ -2061,6 +2113,8 @@ async def get_signal_context(
 @router.get("/signals/market-mode")
 async def get_market_mode() -> dict:
     """Modo de mercado actual (leído del contexto 4H cacheado)."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
 
@@ -2079,6 +2133,8 @@ async def get_market_mode() -> dict:
 @router.post("/signals/strategies/{name}/enable")
 async def enable_strategy(name: str) -> dict:
     """Activa una estrategia."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     strategy = _app_state.signal_engine.strategies.get(name)
@@ -2091,6 +2147,8 @@ async def enable_strategy(name: str) -> dict:
 @router.post("/signals/strategies/{name}/disable")
 async def disable_strategy(name: str) -> dict:
     """Desactiva una estrategia."""
+    if _node_mode():
+        return _signal_retired()
     if not _app_state or not _app_state.signal_engine:
         raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
     strategy = _app_state.signal_engine.strategies.get(name)

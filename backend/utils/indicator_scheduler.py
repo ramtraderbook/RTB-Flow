@@ -80,7 +80,7 @@ class IndicatorScheduler:
         self._general_module = general_module
         self._orderflow_module = orderflow_module
         self._depth_module = depth_module
-        self._signal_engine = signal_engine
+        self._signal_engine = None if indicator_source == 'node' else signal_engine
         self._indicator_registry = indicator_registry
         self._indicator_source = indicator_source
         self._node_client = node_client
@@ -703,6 +703,14 @@ class IndicatorScheduler:
                             logger.info("[MEM-TRACK] book_tracker.%s: len=%d", attr, len(v))
                         elif isinstance(v, _deque):
                             logger.info("[MEM-TRACK] book_tracker.%s: %s", attr, _fmt_deque(v, attr))
+
+    def node_health_state(self) -> dict[str, Any] | None:
+        """Return node freshness without fetching indicator values."""
+        if self._indicator_source != 'node':
+            return None
+        if self._node_client is None:
+            return {'fresh': False, 'seq': None, 'age_ms': None, 'last_trade_ts_ms': None}
+        return self._node_client.state(self._newest_exchange_ts())
 
     def node_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """Atomically capture source metadata and values, or None in legacy modes."""
