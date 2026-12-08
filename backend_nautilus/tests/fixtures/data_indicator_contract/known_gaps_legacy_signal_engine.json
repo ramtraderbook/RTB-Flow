@@ -1,0 +1,7 @@
+{
+  "oi_trend_1h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor returns this key at backend_nautilus/indicators/general/oi_tracker_actor.py:478 and publishes it at :336 when an OI observation is available; it was absent in the fixture snapshot. Live OI injection also publishes it at :378. This does not establish identical values or availability.",
+    "legacy_source": "backend/indicators/general/open_interest.py:295"
+  }
+}

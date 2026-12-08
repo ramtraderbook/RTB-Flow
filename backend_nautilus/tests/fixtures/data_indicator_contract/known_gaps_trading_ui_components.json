@@ -1,0 +1,92 @@
+{
+  "vpoc_": {
+    "class": "not-a-registry-key",
+    "reason": "This is a selector prefix, not a consumed registry key; the component reads interpolated vpoc_<timeframe> keys instead (frontend/src/components/FootprintLiveTable.tsx:39,238).",
+    "legacy_source": "frontend/src/components/FootprintLiveTable.tsx:39"
+  },
+  "trades_1W": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_avg": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_increasing": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_lookback": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_percentile": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_regime": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_unusual": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_vol_divergence": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "trades_1W_zscore": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/TradeActivityTable.tsx:266-274; backend/config.py:174-180; backend/indicators/general/trade_activity.py:164"
+  },
+  "volume_1W_avg": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "volume_1W_increasing": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "volume_1W_lookback": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "volume_1W_percentile": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "volume_1W_regime": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "volume_1W_unusual": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "volume_1W_zscore": {
+    "class": "consumer-dead",
+    "reason": "UI requests a weekly key, but legacy TIMEFRAMES excludes 1W and Nautilus snapshot lacks it.",
+    "legacy_source": "frontend/src/components/VolumeAnalysisTable.tsx:274-280; backend/config.py:174-180; backend/indicators/general/volume_analyzer.py:195"
+  },
+  "vpoc_1h": {
+    "class": "consumer-dead",
+    "reason": "Legacy Volume Profile excludes 1h and Nautilus snapshot lacks it; the UI falls back to footprint_live_vpoc_1h.",
+    "legacy_source": "frontend/src/components/FootprintLiveTable.tsx:236-239; backend/indicators/general/volume_profile.py:50-57"
+  }
+}
