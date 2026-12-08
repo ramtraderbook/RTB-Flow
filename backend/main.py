@@ -304,7 +304,8 @@ class AppState:
             "liquidation_summary": self.liq_tracker.get_summary(),
             "liquidation_summaries": self.liq_tracker.get_all_summaries(),
             "indicators": self.indicator_registry.get_frontend_snapshot() if self.indicator_registry else {},
-            "signal_engine": self.signal_engine.get_status() if self.signal_engine else {},
+            **({} if self.indicator_scheduler and self.indicator_scheduler._indicator_source == 'node'
+               else {"signal_engine": self.signal_engine.get_status() if self.signal_engine else {}}),
             "binance_ws": self.ws_manager.get_stats() if self.ws_manager else {},
         }
 
@@ -1555,6 +1556,25 @@ def _start_indicator_shadow(source=None):
     return client, task
 
 
+async def _initialize_signal_engine(app_state, indicator_source, general_module, depth_module):
+    """Mantiene el motor legacy solo para los modos de rollback."""
+    app_state.signal_engine = None
+    if indicator_source == 'node':
+        return
+    app_state.signal_engine = SignalEngine(app_state.indicator_registry, write_queue=app_state.write_queue)
+    engine = app_state.signal_engine
+    strategies_dir = os.path.join(os.path.dirname(__file__), "signals", "strategies")
+    engine.load_strategies_from_dir(strategies_dir)
+    engine.register_signal_callback(_on_signal)
+    engine.register_context_callback(_on_context_update)
+    engine.register_health_callback(_on_data_health_alert)
+    engine.set_database(app_state.db)
+    general_module.set_signal_engine(engine)
+    depth_module.set_signal_engine(engine)
+    if await engine.restore_position_from_db():
+        logger.warning("CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
@@ -1612,7 +1632,8 @@ async def lifespan(app: FastAPI):
     runtime_loop = asyncio.get_running_loop()
     general_module.set_runtime_loop(runtime_loop)
     orderflow_module.set_runtime_loop(runtime_loop)
-    orderflow_module.set_alert_callback(_on_orderflow_alert)
+    if indicator_source != 'node':
+        orderflow_module.set_alert_callback(_on_orderflow_alert)
     state.aggregator.set_period_open_callback(orderflow_module.on_period_open)
     state.indicator_registry.register_module(orderflow_module)
     await orderflow_module.initialize(rest_client=state.rest_client)
@@ -1652,29 +1673,8 @@ async def lifespan(app: FastAPI):
     )
     await state.liquidation_recorder.start()
 
-    # 4. Paso 4 — Motor de señales
-    state.signal_engine = SignalEngine(
-        state.indicator_registry,
-        write_queue=state.write_queue,
-    )
-    strategies_dir = os.path.join(os.path.dirname(__file__), "signals", "strategies")
-    state.signal_engine.load_strategies_from_dir(strategies_dir)
-    state.signal_engine.register_signal_callback(_on_signal)
-    state.signal_engine.register_context_callback(_on_context_update)
-    state.signal_engine.register_health_callback(_on_data_health_alert)
-
-    # Inyectar DB para persistencia de posición abierta (crash recovery)
-    state.signal_engine.set_database(state.db)
-
-    # Inyectar SignalEngine en módulos que pollean sources REST (top_traders,
-    # ob_depth) para que emitan touch_source() y no queden stale permanentes.
-    general_module.set_signal_engine(state.signal_engine)
-    depth_module.set_signal_engine(state.signal_engine)
-    _restored = await state.signal_engine.restore_position_from_db()
-    if _restored:
-        logger.warning(
-            "CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar."
-        )
+    # 4. Paso 4 — Motor de señales solo en rollback legacy/shadow.
+    await _initialize_signal_engine(state, indicator_source, general_module, depth_module)
 
     shadow_client, shadow_task = _start_indicator_shadow(indicator_source)
     state.indicator_scheduler = IndicatorScheduler(
