@@ -84,7 +84,8 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
 
 class TapeClient(LiveMarketDataClient):
     def __init__(self, *, loop, name, config, msgbus, cache, clock,
-                 source: AsyncIterator[dict], last_replayed_id: int, rest_fetch: Callable):
+                 source: AsyncIterator[dict], last_replayed_id: int, rest_fetch: Callable,
+                 recorder=None):
         instrument = make_instrument()
         provider = config.instrument_provider
         if provider is None:
@@ -109,6 +110,9 @@ class TapeClient(LiveMarketDataClient):
         self._bar_types = set()
         self._source = source
         self._rest_fetch = rest_fetch
+        # Recorder callbacks must be non-blocking (TapeRecorder.record enqueues only).
+        self._recorder = recorder
+        self._recorder_errors = 0
         self._next_expected = last_replayed_id + 1
         self._dropped = 0
         self._published = 0
@@ -128,7 +132,7 @@ class TapeClient(LiveMarketDataClient):
         return dict(next_expected=self._next_expected, dropped=self._dropped,
                     dropped_duplicates=self._dropped, published=self._published,
                     gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished,
-                    gate_released=self._release_gate.is_set())
+                    gate_released=self._release_gate.is_set(), recorder_errors=self._recorder_errors)
 
     def release(self):
         self._release_gate.set()
@@ -207,6 +211,13 @@ class TapeClient(LiveMarketDataClient):
             if bar.bar_type in self._bar_types:
                 self._handle_data(bar)
         self._handle_data(tick)
+        if self._recorder is not None:
+            try:
+                callback = getattr(self._recorder, 'record', self._recorder)
+                callback(row.copy())
+            except Exception:
+                self._recorder_errors += 1
+                _LOG.exception('aggTrade recorder callback failed')
         self._next_expected += 1
         self._published += 1
 
@@ -285,6 +296,7 @@ def _resolve_bases(config):
 class TapeClientFactory(LiveDataClientFactory):
     source_factory: Callable[[], AsyncIterator[dict]] = staticmethod(binance_ws_source)
     rest_fetch: Callable = staticmethod(binance_rest_fetch)
+    recorder_callback = None
 
     @classmethod
     def create(cls, loop, name, config, msgbus, cache, clock):
@@ -310,6 +322,10 @@ class TapeClientFactory(LiveDataClientFactory):
             config = msgspec.structs.replace(config, instrument_provider=provider)
         source = cls.source_factory(ws_base) if source_params else cls.source_factory()
         fetch = partial(cls.rest_fetch, base_url=rest_base) if 'base_url' in rest_params else cls.rest_fetch
+        recorder = inspect.getattr_static(cls, 'recorder_callback')
+        if isinstance(recorder, staticmethod):
+            recorder = recorder.__func__
         return TapeClient(loop=loop, name=name, config=config, msgbus=msgbus,
                           cache=cache, clock=clock, source=source,
-                          last_replayed_id=config.last_replayed_id, rest_fetch=fetch)
+                          last_replayed_id=config.last_replayed_id, rest_fetch=fetch,
+                          recorder=recorder)

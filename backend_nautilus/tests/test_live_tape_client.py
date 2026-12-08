@@ -27,7 +27,7 @@ def row(trade_id):
                 timestamp=1700000000000 + trade_id, is_buyer_maker=False)
 
 
-def run_node(ids, rest):
+def run_node(ids, rest, recorder=None):
     instrument = make_instrument()
     received = []
 
@@ -38,6 +38,7 @@ def run_node(ids, rest):
     class Factory(TapeClientFactory):
         source_factory = staticmethod(source)
         rest_fetch = staticmethod(rest)
+        recorder_callback = recorder
         client = None
 
         @classmethod
@@ -147,6 +148,21 @@ def test_gap_is_filled_before_buffered_live_trade():
     assert received == ['11', '12', '13', '14', '15']
     assert calls == [12]
     assert not state['stale'] and state['next_expected'] == 16
+
+
+@pytest.mark.parametrize('raises', [False, True])
+def test_recorder_receives_published_rows_and_cannot_stop_tape(raises):
+    seen = []
+    class Recorder:
+        def record(self, item):
+            seen.append(item.copy())
+            if raises:
+                raise RuntimeError('recorder failure')
+    received, state = run_node((10, 11, 11, 14), lambda _: [row(12), row(13)], Recorder())
+    assert received == ['11', '12', '13', '14']
+    assert seen == [row(i) for i in (11, 12, 13, 14)]
+    assert state['recorder_errors'] == (4 if raises else 0)
+    assert not state['stale']
 
 
 def test_non_contiguous_rest_retries_then_stops_stale():

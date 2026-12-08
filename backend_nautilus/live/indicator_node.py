@@ -78,12 +78,13 @@ class LiveFeeds:
 
 
 class SnapshotPublisher:
-    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None, warm=None, tape=None, maintenance=None):
+    def __init__(self, registry, slots, last_trade, binary_sha256=None, feeds=None, warm=None, tape=None, maintenance=None, recorder=None):
         self.registry, self.slots, self.last_trade = registry, slots, last_trade
         self.binary_sha256 = binary_sha256
         self.feeds = feeds
         self.warm, self.tape = warm, tape
         self.maintenance = maintenance
+        self.recorder = recorder
         self._lock = threading.Lock()
         self._snapshot = None
         self._seq = 0
@@ -120,6 +121,8 @@ class SnapshotPublisher:
             health['warm_start'] = self.warm
         if self.maintenance is not None:
             health['maintenance'] = self.maintenance.health()
+        if self.recorder is not None:
+            health['tape_recorder'] = self.recorder.state()
         if self.tape is not None:
             health['tape'] = self.tape()
             if health['tape'].get('stale'):
@@ -149,7 +152,7 @@ def make_server(publisher, port):
     return ThreadingHTTPServer(('127.0.0.1', port), Handler)
 
 
-def build_node(symbol, log_level, prepared=None):
+def build_node(symbol, log_level, prepared=None, recorder=None):
     if symbol.upper() != 'BTCUSDT':
         raise ValueError('canonical live actors support BTCUSDT only')
     from backend_nautilus.live.tape_client import TapeClientFactory
@@ -176,6 +179,7 @@ def build_node(symbol, log_level, prepared=None):
         def create(cls, *args, **kwargs):
             cls.client = super().create(*args, **kwargs)
             return cls.client
+    NodeTapeFactory.recorder_callback = recorder
     node = TradingNode(config=make_node_config(symbol, log_level, prepared))
     node.add_data_client_factory('BINANCE', NodeTapeFactory)
     node.build()
@@ -204,7 +208,13 @@ def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', col
     if not cold_start:
         maintenance.download_before_startup()
     prepared = None if cold_start else prepare_warm_state(warm_state_dir, root / 'data', int(time.time() * 1000), binance_rest_fetch)
-    node, registry, actors, instrument = build_node(symbol, log_level, prepared)
+    from backend_nautilus.live.tape_recorder import TapeRecorder
+    recorder = TapeRecorder(root / 'data' / 'btcusdt' / 'aggTrades_tape')
+    try:
+        node, registry, actors, instrument = build_node(symbol, log_level, prepared, recorder=recorder)
+    except Exception:
+        recorder.stop()
+        raise
 
     class TradeObserver(Actor):
         def __init__(self):
@@ -225,7 +235,7 @@ def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', col
              'last_replayed_id': prepared.context.last_trade_id} if prepared else {'cold_start': True})
     publisher = SnapshotPublisher(registry, slots, lambda: observer.last_ms,
         provenance.get('artifact_sha256') if slots else None, feeds=feeds, warm=warm,
-        tape=lambda: node.tape_factory.client.state(), maintenance=maintenance)
+        tape=lambda: node.tape_factory.client.state(), maintenance=maintenance, recorder=recorder)
     server = make_server(publisher, port)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
@@ -257,6 +267,9 @@ def run(symbol, port, log_level, warm_state_dir='data/indicator_node_state', col
         server.shutdown()
         server_thread.join()
         server.server_close()
-        node.dispose()
+        try:
+            node.dispose()
+        finally:
+            recorder.stop()
         for sig, handler in previous.items():
             signal.signal(sig, handler)

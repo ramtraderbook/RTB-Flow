@@ -58,6 +58,12 @@ def test_warm_failure_does_not_build_node(monkeypatch):
         subject.run('BTCUSDT', 8002, 'INFO')
 
 
+def test_recorder_health_exposed():
+    recorder = type('Recorder', (), {'state': lambda self: {'queue_depth': 3}})()
+    publisher = subject.SnapshotPublisher(type('Registry', (), {'_store': {}})(), [], lambda: None, recorder=recorder)
+    assert publisher.health()['tape_recorder'] == {'queue_depth': 3}
+
+
 def test_maintenance_health_exposed():
     maintenance = type('Maintenance', (), {'health': lambda self: {'checkpoint_day': '2026-01-01', 'pending_days': []}})()
     publisher = subject.SnapshotPublisher(type('Registry', (), {'_store': {}})(), [], lambda: None, maintenance=maintenance)
@@ -113,7 +119,9 @@ def test_build_reuses_full_live_actor_plan_without_registering_host(monkeypatch)
         def build(self):
             pass
     monkeypatch.setattr(node_module, 'TradingNode', Node)
-    node, registry, actors, instrument = subject.build_node('BTCUSDT', 'INFO')
+    recorder = object()
+    node, registry, actors, instrument = subject.build_node('BTCUSDT', 'INFO', recorder=recorder)
+    assert node.tape_factory.recorder_callback is recorder
     assert [type(actor).__name__ for actor in actors] == list(FULL_ACTOR_ORDER)
     assert node.trader.actors == actors
 
