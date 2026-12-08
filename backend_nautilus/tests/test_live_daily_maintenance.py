@@ -56,7 +56,7 @@ def test_startup_download_precedes_prepare(monkeypatch):
     assert calls == ['download', 'prepare']
 
 
-def test_missing_day_rest_fallback_and_limit(days, tmp_path, monkeypatch):
+def test_missing_day_rest_fallback_and_limit(days, tmp_path, monkeypatch, caplog):
     from backend_nautilus.live import warm_checkpoint, warm_startup
     monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
     state = tmp_path / 'state'
@@ -70,11 +70,38 @@ def test_missing_day_rest_fallback_and_limit(days, tmp_path, monkeypatch):
     prepared = warm_startup.prepare_warm_state(state, days, now, fetch, max_lag_ms=0)
     assert calls == [manifest['last_trade_id'] + 1]
     assert prepared.context.last_trade_id == calls[0]
+    assert 'Missing 2026-03-12; catching up entire checkpoint gap from REST' in caplog.text
     calls.clear()
     later = int(pd.Timestamp('2026-03-14T12:00:00Z').timestamp() * 1000)
     with pytest.raises(ValueError, match='2026-03-12'):
         warm_startup.prepare_warm_state(state, days, later, fetch, max_lag_ms=0)
     assert not calls
+
+
+def test_closed_day_uses_utc_not_local_date(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from backend_nautilus.live import daily_maintenance
+    instant = datetime(2026, 12, 7, 22, 55, tzinfo=timezone.utc)
+    assert (instant + timedelta(hours=3)).date() == date(2026, 12, 8)
+    class OffsetClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is timezone.utc
+            return instant
+    monkeypatch.setattr(daily_maintenance, 'datetime', OffsetClock)
+    calls = []
+    async def download(root, day):
+        calls.append(day)
+    job = DailyMaintenance(tmp_path / 'data', tmp_path / 'state', download=download,
+                           latest=lambda: {'day': '2026-12-06', 'id': 1}, extend=lambda: None)
+    job.run_once(downloads_only=True)
+    assert calls == []
+    assert job.health()['pending_days'] == []
+    job = DailyMaintenance(tmp_path / 'data', tmp_path / 'state', download=download,
+                           latest=lambda: {'day': '2026-12-05', 'id': 1}, extend=lambda: None)
+    job.run_once(downloads_only=True)
+    assert calls == ['2026-12-06']
+    assert job.health()['pending_days'] == ['2026-12-06']
 
 
 def test_thread_survives_exception(tmp_path):

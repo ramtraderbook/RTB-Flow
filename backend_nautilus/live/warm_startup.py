@@ -48,12 +48,19 @@ class PreparedWarmState:
 
 def binance_rest_fetch(from_id, base_url=None):
     """Fetch one public futures aggTrades page; never used implicitly."""
-    import requests
-    response = requests.get((base_url or os.environ.get('RTB_BINANCE_FUTURES_REST', 'https://fapi.binance.com')).rstrip('/') + '/fapi/v1/aggTrades',
-                            params={'symbol': 'BTCUSDT', 'fromId': from_id, 'limit': 1000}, timeout=30)
-    response.raise_for_status()
+    import json
+    import urllib.parse
+    import urllib.request
+
+    base = (base_url or os.environ.get('RTB_BINANCE_FUTURES_REST', 'https://fapi.binance.com')).rstrip('/')
+    query = urllib.parse.urlencode({'symbol': 'BTCUSDT', 'fromId': from_id, 'limit': 1000})
+    request = urllib.request.Request(f'{base}/fapi/v1/aggTrades?{query}',
+                                     headers={'User-Agent': 'RTB-Flow/1.0'})
+    # urlopen raises HTTPError for non-success responses; let startup fail closed.
+    with urllib.request.urlopen(request, timeout=30) as response:
+        rows = json.load(response)
     return [dict(agg_trade_id=int(r['a']), price=float(r['p']), quantity=float(r['q']),
-                 timestamp=int(r['T']), is_buyer_maker=bool(r['m'])) for r in response.json()]
+                 timestamp=int(r['T']), is_buyer_maker=bool(r['m'])) for r in rows]
 
 
 def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_ms=5000):

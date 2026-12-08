@@ -114,6 +114,64 @@ def test_zero_rest_trades(days, tmp_path, monkeypatch, extended):
     assert prepared.blob
 
 
+def test_rest_fetch_without_requests(monkeypatch):
+    import io
+    import sys
+    import urllib.request
+    from urllib.parse import urlparse, parse_qs
+    from backend_nautilus.live.warm_startup import binance_rest_fetch
+
+    monkeypatch.setitem(sys.modules, 'requests', None)
+    calls = []
+    def urlopen(request, timeout):
+        calls.append((request, timeout))
+        return io.BytesIO(b'[{"a":12,"p":"50000.5","q":"0.2","T":123,"m":true}]')
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    assert binance_rest_fetch(12, 'https://example.test/') == [
+        dict(agg_trade_id=12, price=50000.5, quantity=.2, timestamp=123, is_buyer_maker=True)]
+    request, timeout = calls[0]
+    assert timeout == 30
+    assert urlparse(request.full_url).path == '/fapi/v1/aggTrades'
+    assert parse_qs(urlparse(request.full_url).query) == {'symbol': ['BTCUSDT'], 'fromId': ['12'], 'limit': ['1000']}
+    assert request.get_header('User-agent')
+
+
+def test_rest_fetch_propagates_http_errors(monkeypatch):
+    import urllib.error
+    import urllib.request
+    from backend_nautilus.live.warm_startup import binance_rest_fetch
+    def urlopen(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 429, 'rate limited', {}, None)
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    with pytest.raises(urllib.error.HTTPError) as error:
+        binance_rest_fetch(12, 'https://example.test')
+    assert error.value.code == 429
+
+
+def test_utc_today_is_partial_rest_day(days, tmp_path, monkeypatch, caplog):
+    from datetime import datetime, timezone
+    from backend_nautilus.live import warm_checkpoint, warm_startup
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    state = tmp_path / 'state'
+    warm_checkpoint.bootstrap(days, state, '2026-03-11', warmup_days=1)
+    _, manifest = warm_checkpoint.load_latest(state, warm_checkpoint._identity())
+    now = int(datetime(2026, 3, 12, 22, 55, tzinfo=timezone.utc).timestamp() * 1000)
+    class LocalOffsetDatetime(datetime):
+        @classmethod
+        def fromtimestamp(cls, timestamp, tz=None):
+            assert tz is timezone.utc
+            return datetime.fromtimestamp(timestamp, tz=tz)
+    monkeypatch.setattr(warm_startup, 'datetime', LocalOffsetDatetime)
+    calls = []
+    def fetch(first):
+        calls.append(first)
+        return [dict(agg_trade_id=first, timestamp=now, price=50000., quantity=.01, is_buyer_maker=False)]
+    result = warm_startup.prepare_warm_state(state, days, now, fetch, max_lag_ms=0)
+    assert calls == [manifest['last_trade_id'] + 1]
+    assert result.context.last_trade_id == calls[0]
+    assert 'catching up entire checkpoint gap' not in caplog.text
+
+
 def test_rest_pacing(days, tmp_path, monkeypatch):
     monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
     from backend_nautilus.live.warm_checkpoint import bootstrap
