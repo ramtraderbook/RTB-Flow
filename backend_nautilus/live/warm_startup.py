@@ -86,10 +86,6 @@ def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_
     missing = next((day + timedelta(days=i) for i in range((today - day).days)
                     if not (Path(data_dir) / 'btcusdt' / 'aggTrades' /
                             f'{(day + timedelta(days=i)).isoformat()}.parquet').exists()), None)
-    if missing is not None:
-        if now_ms - manifest['last_trade_ts_ms'] > 36 * 3600 * 1000:
-            raise ValueError(f'{missing}: missing aggTrades; REST gap exceeds 36 hours from checkpoint')
-        logging.getLogger(__name__).warning('Missing %s; catching up entire checkpoint gap from REST', missing)
     engine, actors, registry, instrument, snapper, strat = checkpoint._build(data_dir, start, today)
     carry = BarCarry()
     carry.last, carry.pending = payload['carry']['last'], payload['carry']['pending']
@@ -108,15 +104,47 @@ def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_
         if not result.ok:
             raise RuntimeError('warm replay failed') from result.error
     try:
-        while day < today and missing is None:
+        tape_root = Path(data_dir) / 'btcusdt' / 'aggTrades_tape'
+        while day < today and (missing is None or (tape_root.exists() and day != missing)):
             frame, _ = checkpoint._day(data_dir, 'BTCUSDT', day.isoformat(), last_id)
             replay(frame, int(pd.Timestamp(day + timedelta(days=1), tz='UTC').value // 1000000))
             last_id, last_ts = int(frame.agg_trade_id.iloc[-1]), int(frame.timestamp.iloc[-1])
             count += len(frame)
             day += timedelta(days=1)
         rows = []
+        if tape_root.exists():
+            from backend_nautilus.live.tape_recorder import TapeRecorder
+            tape = TapeRecorder(tape_root)
+            try:
+                tape_day = day
+                while tape_day <= today:
+                    frame = tape.read_contiguous(tape_day.isoformat(), last_id + 1)
+                    if frame.empty:
+                        break
+                    lower = int(pd.Timestamp(tape_day, tz='UTC').value // 1000000)
+                    upper = lower + 86400000
+                    valid = True
+                    for row in frame.to_dict('records'):
+                        trade_id, timestamp = int(row['agg_trade_id']), int(row['timestamp'])
+                        if trade_id != last_id + 1 or timestamp < last_ts or not lower <= timestamp < upper:
+                            valid = False
+                            break
+                        rows.append(row)
+                        last_id, last_ts = trade_id, timestamp
+                    if not valid:
+                        break
+                    tape_day += timedelta(days=1)
+            finally:
+                tape.stop()
         next_call = None
+        if missing is not None and last_ts < now_ms - max_lag_ms:
+            if rows:
+                logging.getLogger(__name__).warning('Missing %s; catching up remaining gap from REST', missing)
+            else:
+                logging.getLogger(__name__).warning('Missing %s; catching up entire checkpoint gap from REST', missing)
         while last_ts < now_ms - max_lag_ms:
+            if missing is not None and now_ms - last_ts > 36 * 3600 * 1000:
+                raise ValueError(f'{missing}: missing aggTrades; REST gap exceeds 36 hours from checkpoint')
             if next_call is not None:
                 time.sleep(max(0., next_call - time.monotonic()))
             next_call = time.monotonic() + 1.01
