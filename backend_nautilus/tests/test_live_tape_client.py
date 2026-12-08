@@ -422,6 +422,125 @@ def test_testnet_provider_factory_publishes_before_subscription(monkeypatch):
     assert observed[2] == 'initialize'
 
 
+@pytest.mark.parametrize('timeout,cold,source_error', [(False, False, False), (False, True, False), (True, False, False), (False, False, True)])
+def test_bounded_gate_overflow_and_timeout(timeout, cold, source_error):
+    instrument = make_instrument()
+    received = []
+    async def source():
+        for trade_id in range(11, 31):
+            yield row(trade_id)
+        if timeout:
+            await asyncio.Event().wait()
+        if source_error:
+            raise RuntimeError('source failure')
+    class Factory(TapeClientFactory):
+        source_factory = staticmethod(source)
+        rest_fetch = staticmethod(lambda start: [row(i) for i in range(start, 31)])
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    class Probe(Actor):
+        def on_start(self): self.subscribe_trade_ticks(instrument.id)
+        def on_trade_tick(self, tick): received.append(int(str(tick.trade_id)))
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('BOUND-001'),
+            logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(last_replayed_id=10, gate=True, cold_start=cold,
+                max_buffered_rows=3, max_gate_wait_s=.2 if timeout else 3)},
+            timeout_connection=2.0, timeout_disconnection=2.0, timeout_post_stop=.1),
+            loop=asyncio.get_running_loop())
+        node.trader.add_actor(Probe())
+        node.add_data_client_factory('BINANCE', Factory)
+        node.build()
+        task = asyncio.create_task(node.run_async())
+        try:
+            async with asyncio.timeout(5):
+                while Factory.client.state()['overflowed'] < 17: await asyncio.sleep(.01)
+                state = Factory.client.state()
+                assert state['buffered_rows'] <= 3 and not received
+                if cold:
+                    Factory.client._next_expected = None
+                if not timeout: Factory.client.release()
+                while not Factory.client.state()['finished']: await asyncio.sleep(.01)
+                await asyncio.sleep(.05)
+                state = Factory.client.state()
+                if timeout:
+                    assert state['stale'] and 'gate timed out' in state['error']
+                    assert Factory.client._source_task.done()
+                    assert not received
+                elif source_error:
+                    assert state['stale'] and 'source failure' in state['error']
+                    assert Factory.client._source_task.done()
+                else:
+                    assert not state['stale'] and received == list(range(11, 31))
+        finally:
+            await node.stop_async()
+            await task
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+
+
+def test_overflow_during_blocked_rest_fill():
+    import threading
+    entered, resume = threading.Event(), threading.Event()
+    produced = asyncio.Event()
+    received = []
+    async def source():
+        yield row(13)
+        while not entered.is_set():
+            await asyncio.sleep(.001)
+        for i in range(14, 31):
+            yield row(i)
+        produced.set()
+    def rest(start):
+        entered.set()
+        if not resume.wait(4):
+            raise TimeoutError('test REST blocked')
+        return [row(i) for i in range(start, 31)]
+    class Factory(TapeClientFactory):
+        source_factory = staticmethod(source)
+        rest_fetch = staticmethod(rest)
+        client = None
+        @classmethod
+        def create(cls, *args, **kwargs):
+            cls.client = super().create(*args, **kwargs)
+            return cls.client
+    class Probe(Actor):
+        def on_start(self): self.subscribe_trade_ticks(make_instrument().id)
+        def on_trade_tick(self, tick): received.append(int(str(tick.trade_id)))
+    async def run():
+        node = TradingNode(config=TradingNodeConfig(trader_id=TraderId('STALL-001'),
+            logging=LoggingConfig(log_level='ERROR'),
+            data_clients={'BINANCE': TapeClientConfig(last_replayed_id=10, max_buffered_rows=3)},
+            timeout_connection=2, timeout_disconnection=2, timeout_post_stop=.1),
+            loop=asyncio.get_running_loop())
+        node.trader.add_actor(Probe())
+        node.add_data_client_factory('BINANCE', Factory)
+        node.build()
+        task = asyncio.create_task(node.run_async())
+        try:
+            async with asyncio.timeout(5):
+                await produced.wait()
+                assert Factory.client.state()['buffered_rows'] <= 3
+                assert Factory.client.state()['overflowed'] == 14
+                assert Factory.client._source_task.done()
+                resume.set()
+                while not Factory.client.state()['finished']: await asyncio.sleep(.01)
+                await asyncio.sleep(.05)
+                assert not Factory.client.state()['stale']
+                assert received == list(range(11, 31))
+        finally:
+            resume.set()
+            await node.stop_async()
+            await task
+        return node
+    node = asyncio.run(run())
+    node.dispose()
+
+
 def test_parse_combined_ws_envelope():
     raw = json.dumps({'stream': 'btcusdt@aggTrade', 'data': {'a': 12, 'p': '50000.0', 'q': '0.010', 'T': 12345, 'm': True, 'f': 101, 'l': 103}})
     assert parse_aggtrade(raw) == dict(agg_trade_id=12, price=50000.0, quantity=0.01,

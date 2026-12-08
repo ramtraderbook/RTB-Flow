@@ -80,6 +80,9 @@ class TapeClientConfig(LiveDataClientConfig, frozen=True):
     binance_data_config: object = None
     publish_instrument: bool = True
     gate: bool = False
+    # One million rows provides roughly an hour of typical BTCUSDT aggTrade flow.
+    max_buffered_rows: int = 1_000_000
+    max_gate_wait_s: float = 3600.0
 
 
 class TapeClient(LiveMarketDataClient):
@@ -108,6 +111,11 @@ class TapeClient(LiveMarketDataClient):
         self._carry = carry
         self._bar_builder = TickBarBuilder(instrument, bar_types_for(instrument), carry)
         self._bar_types = set()
+        if config.max_buffered_rows <= 0 or not math.isfinite(config.max_gate_wait_s) or config.max_gate_wait_s <= 0:
+            raise ValueError('tape buffer size and gate timeout must be positive')
+        self._max_gate_wait_s = config.max_gate_wait_s
+        self._overflowed = 0
+        self._queue = asyncio.Queue(maxsize=config.max_buffered_rows)
         self._source = source
         self._rest_fetch = rest_fetch
         # Recorder callbacks must be non-blocking (TapeRecorder.record enqueues only).
@@ -132,7 +140,8 @@ class TapeClient(LiveMarketDataClient):
         return dict(next_expected=self._next_expected, dropped=self._dropped,
                     dropped_duplicates=self._dropped, published=self._published,
                     gap_fills=self._gap_fills, stale=self._stale, error=self._error, finished=self._finished,
-                    gate_released=self._release_gate.is_set(), recorder_errors=self._recorder_errors)
+                    gate_released=self._release_gate.is_set(), recorder_errors=self._recorder_errors,
+                    overflowed=self._overflowed, buffered_rows=self._queue.qsize())
 
     def release(self):
         self._release_gate.set()
@@ -243,27 +252,47 @@ class TapeClient(LiveMarketDataClient):
                 self._publish(row)
 
     async def _consume(self):
-        queue = asyncio.Queue()
-        sentinel = object()
+        queue = self._queue
+        changed = asyncio.Event()
+        source_done = False
+        source_error = None
+        overflow_high = -1
         async def collect():
+            nonlocal overflow_high, source_done, source_error
             try:
                 async for item in self._source:
-                    await queue.put((item, None))
+                    try:
+                        queue.put_nowait(item)
+                        changed.set()
+                    except asyncio.QueueFull:
+                        self._overflowed += 1
+                        overflow_high = max(overflow_high, int(item['agg_trade_id']))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await queue.put((sentinel, exc))
-            else:
-                await queue.put((sentinel, None))
+                source_error = exc
+            finally:
+                source_done = True
+                changed.set()
         self._source_task = self.create_task(collect())
         try:
-            await self._release_gate.wait()
+            try:
+                await asyncio.wait_for(self._release_gate.wait(), timeout=self._max_gate_wait_s)
+            except TimeoutError:
+                raise TimeoutError('tape warm-start gate timed out') from None
             while True:
-                row, error = await queue.get()
-                if row is sentinel:
-                    if error is not None:
-                        raise error
-                    break
+                if queue.empty():
+                    if source_done:
+                        if source_error is not None:
+                            raise source_error
+                        if self._next_expected is not None and overflow_high >= self._next_expected:
+                            await self._fill(overflow_high + 1)
+                            self._gap_fills += 1
+                        break
+                    changed.clear()
+                    await changed.wait()
+                    continue
+                row = queue.get_nowait()
                 trade_id = int(row['agg_trade_id'])
                 if self._cold_start:
                     self._next_expected = trade_id
@@ -275,6 +304,10 @@ class TapeClient(LiveMarketDataClient):
                     await self._fill(trade_id)
                     self._gap_fills += 1
                 self._publish(row)
+                # Refill even a dropped tail when no subsequent WS row arrives.
+                if queue.empty() and self._next_expected is not None and overflow_high >= self._next_expected:
+                    await self._fill(overflow_high + 1)
+                    self._gap_fills += 1
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -284,6 +317,10 @@ class TapeClient(LiveMarketDataClient):
         finally:
             if self._source_task is not None:
                 self._source_task.cancel()
+                try:
+                    await self._source_task
+                except asyncio.CancelledError:
+                    pass
             self._finished = True
 
 
