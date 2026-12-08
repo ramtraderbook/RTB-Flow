@@ -84,6 +84,25 @@ def classify(hot, recorder, expect_recorder, hf_recorder=None, expect_hf_recorde
     return 'ok'
 
 
+def classify_node(health, now_ms=None, stale_seconds=15):
+    """Validate the loopback indicator node without assuming missing data is healthy."""
+    if not isinstance(health, dict):
+        return 'indicator_node_unreachable'
+    if health.get('status') != 'ok':
+        return 'indicator_node_unhealthy'
+    tape = health.get('tape')
+    if not isinstance(tape, dict) or tape.get('stale') is not False:
+        return 'indicator_node_tape_stale'
+    timestamp = health.get('last_trade_ts_ms')
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    if not _is_int(timestamp) or timestamp <= 0 or not 0 <= now - timestamp <= stale_seconds * 1000:
+        return 'indicator_node_trade_stale'
+    feeds = health.get('feeds')
+    if not isinstance(feeds, dict) or any(not isinstance(feeds.get(name), dict) or feeds[name].get('running') is not True for name in ('funding', 'net_positions', 'liquidation')):
+        return 'indicator_node_feed_stopped'
+    return 'ok'
+
+
 def sanitize_diagnostic(text, max_len=160):
     if not isinstance(text, str):
         return ''
@@ -446,6 +465,8 @@ def main():
     parser.add_argument('--interval', type=positive, default=30, help='Seconds between polls (default 30)')
     parser.add_argument('--timeout', type=positive, default=5, help='HTTP timeout seconds (default 5)')
     parser.add_argument('--failures', type=int, default=3, help='Consecutive failed polls before alert (default 3)')
+    parser.add_argument('--expect-indicator-node', action='store_true', default=os.environ.get('RTB_MONITOR_INDICATOR_NODE') == '1', help='Check indicator node on loopback port 8002 (default off)')
+    parser.add_argument('--indicator-node-stale-seconds', type=positive, default=15, help='Maximum node trade age in seconds (default 15)')
     parser.add_argument('--expect-l2-recorder', action='store_true', help='Alert if L2 raw recorder is stopped, unknown, or not progressing')
     parser.add_argument('--expect-hf-recorder', action='store_true', help='Alert if HF depth recorder is stopped, unknown, or not progressing')
     parser.add_argument('--logs-dir', default='', help='Optional read-only logs directory for supervisor state and backend error context')
@@ -485,6 +506,8 @@ def main():
             sup_status = check_supervisor(read_supervisor_state(args.logs_dir), stale_seconds=args.supervisor_stale_seconds)
             if sup_status != 'ok':
                 result = sup_status
+        if result == 'ok' and args.expect_indicator_node:
+            result = classify_node(read_json('http://127.0.0.1:8002/health', args.timeout), stale_seconds=args.indicator_node_stale_seconds)
         status = 'sana' if result == 'ok' else result
         message = f'✅ RTB-Flow monitor: prueba de alerta. Data: {status}'
         if telegram(token, chat, message, args.timeout):
@@ -538,6 +561,8 @@ def main():
                 sup_status = check_supervisor(read_supervisor_state(args.logs_dir), stale_seconds=args.supervisor_stale_seconds)
                 if sup_status != 'ok':
                     result = sup_status
+            if result == 'ok' and args.expect_indicator_node:
+                result = classify_node(read_json('http://127.0.0.1:8002/health', args.timeout), stale_seconds=args.indicator_node_stale_seconds)
             state.observe(result)
             due_now = heartbeat.due()
             if due_now is not None:
