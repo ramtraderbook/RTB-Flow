@@ -1,0 +1,820 @@
+{
+  "consumer": "ai_snapshot",
+  "timeframes": [
+    "1h",
+    "4h",
+    "1D",
+    "1W",
+    "1M"
+  ],
+  "keys": [
+    {
+      "key": "price_last",
+      "source": "backend/ai_analysis/collector.py:153",
+      "note": "general registry; optional state fallback"
+    },
+    {
+      "key": "mark_price",
+      "source": "backend/ai_analysis/collector.py:162",
+      "note": "general registry; optional state fallback"
+    },
+    {
+      "key": "funding_rate",
+      "source": "backend/ai_analysis/collector.py:171",
+      "note": "general registry; optional state fallback"
+    },
+    {
+      "key": "next_funding_time",
+      "source": "backend/ai_analysis/collector.py:180",
+      "note": "general registry; optional state fallback"
+    },
+    {
+      "key": "vwap_session",
+      "source": "backend/ai_analysis/collector.py:196",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_vs_vwap_session_pct",
+      "source": "backend/ai_analysis/collector.py:197",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_session_position",
+      "source": "backend/ai_analysis/collector.py:198",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_session_tap",
+      "source": "backend/ai_analysis/collector.py:199",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_weekly",
+      "source": "backend/ai_analysis/collector.py:200",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_weekly_position",
+      "source": "backend/ai_analysis/collector.py:201",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_weekly_tap",
+      "source": "backend/ai_analysis/collector.py:202",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_monthly",
+      "source": "backend/ai_analysis/collector.py:203",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_monthly_position",
+      "source": "backend/ai_analysis/collector.py:204",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_monthly_tap",
+      "source": "backend/ai_analysis/collector.py:205",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_semiannual",
+      "source": "backend/ai_analysis/collector.py:206",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_semiannual_position",
+      "source": "backend/ai_analysis/collector.py:207",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_semiannual_tap",
+      "source": "backend/ai_analysis/collector.py:208",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_annual",
+      "source": "backend/ai_analysis/collector.py:209",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_annual_position",
+      "source": "backend/ai_analysis/collector.py:210",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "vwap_annual_tap",
+      "source": "backend/ai_analysis/collector.py:211",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "oi_current",
+      "source": "backend/ai_analysis/collector.py:215",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_change_1h_pct",
+      "source": "backend/ai_analysis/collector.py:216",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_change_4h_pct",
+      "source": "backend/ai_analysis/collector.py:217",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_change_day_pct",
+      "source": "backend/ai_analysis/collector.py:218",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_high_24h",
+      "source": "backend/ai_analysis/collector.py:219",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_low_24h",
+      "source": "backend/ai_analysis/collector.py:220",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_trend_1h",
+      "source": "backend/ai_analysis/collector.py:221",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_trend_4h",
+      "source": "backend/ai_analysis/collector.py:222",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_percentile_24h",
+      "source": "backend/ai_analysis/collector.py:223",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_percentile_week",
+      "source": "backend/ai_analysis/collector.py:224",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_divergence",
+      "source": "backend/ai_analysis/collector.py:225",
+      "note": "general registry"
+    },
+    {
+      "key": "oi_flush",
+      "source": "backend/ai_analysis/collector.py:226",
+      "note": "general registry"
+    },
+    {
+      "key": "net_ls_ratio",
+      "source": "backend/ai_analysis/collector.py:229",
+      "note": "general registry"
+    },
+    {
+      "key": "net_trend_4h",
+      "source": "backend/ai_analysis/collector.py:230",
+      "note": "general registry"
+    },
+    {
+      "key": "net_trend_1h",
+      "source": "backend/ai_analysis/collector.py:231",
+      "note": "general registry"
+    },
+    {
+      "key": "net_percentile_7d",
+      "source": "backend/ai_analysis/collector.py:232",
+      "note": "general registry"
+    },
+    {
+      "key": "net_divergence",
+      "source": "backend/ai_analysis/collector.py:233",
+      "note": "general registry"
+    },
+    {
+      "key": "volume_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:237",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_avg",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:238",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_sma_short",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:239",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_sma_long",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:240",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_zscore",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:241",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_percentile",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:242",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_regime",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:243",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_unusual",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:244",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_increasing",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:245",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "volume_{tf}_lookback",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:246",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:250",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_avg",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:251",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_zscore",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:252",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_percentile",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:253",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_unusual",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:254",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_increasing",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:255",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_regime",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:256",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_vol_divergence",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:257",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "trades_{tf}_lookback",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:258",
+      "note": "general registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "delta_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:262",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "delta_accum_24bars_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:263",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "delta_accum_24bars_{tf}_n",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:264",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "delta_dominance_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:268",
+      "note": "orderflow registry; rename to delta_direction_{tf}; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "delta_buy_volume_1h",
+      "source": "backend/ai_analysis/collector.py:272",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "delta_sell_volume_1h",
+      "source": "backend/ai_analysis/collector.py:273",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "cvd_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:277",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "cvd_direction_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:278",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "cvd_divergence_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:279",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "cvd_divergence_{tf}_strength",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:299",
+      "note": "orderflow registry; rename to cvd_divergence_strength_{tf}; tf=[\"1h\", \"4h\"]; conditional on non-null signal"
+    },
+    {
+      "key": "cvd_divergence_{tf}_bars_ago",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:302",
+      "note": "orderflow registry; rename to cvd_divergence_bars_{tf}; tf=[\"1h\", \"4h\"]; conditional on non-null signal"
+    },
+    {
+      "key": "cvd_percentile_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:324",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]"
+    },
+    {
+      "key": "delta_history_{tf}",
+      "timeframes": ["1h", "4h", "1D"],
+      "source": "backend/ai_analysis/collector.py:326",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\", \"1D\"]; optional history used to derive delta_percentile_{tf} and delta_abs_percentile_{tf}"
+    },
+    {
+      "key": "absorption_buy_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:373",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]; derives absorption_type_{tf}"
+    },
+    {
+      "key": "absorption_sell_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:374",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]; derives absorption_type_{tf}"
+    },
+    {
+      "key": "absorption_active_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:375",
+      "note": "orderflow registry; rename to absorption_detected_{tf}; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "absorption_buy_cluster_1h",
+      "source": "backend/ai_analysis/collector.py:394",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "absorption_sell_cluster_1h",
+      "source": "backend/ai_analysis/collector.py:395",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "absorption_buy_strength_1h",
+      "source": "backend/ai_analysis/collector.py:397",
+      "note": "orderflow registry; rename to absorption_strength_1h; conditional active cluster; maps to absorption_strength_1h"
+    },
+    {
+      "key": "absorption_sell_strength_1h",
+      "source": "backend/ai_analysis/collector.py:399",
+      "note": "orderflow registry; rename to absorption_strength_1h; conditional active cluster; maps to absorption_strength_1h"
+    },
+    {
+      "key": "imbalance_stacked_buy_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/ai_analysis/collector.py:405",
+      "note": "orderflow registry; tf=[\"1h\"]"
+    },
+    {
+      "key": "imbalance_stacked_sell_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/ai_analysis/collector.py:406",
+      "note": "orderflow registry; tf=[\"1h\"]"
+    },
+    {
+      "key": "oi_alignment_1D",
+      "source": "backend/ai_analysis/collector.py:409",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "oi_alignment_4h",
+      "source": "backend/ai_analysis/collector.py:410",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "oi_squeeze_4h",
+      "source": "backend/ai_analysis/collector.py:411",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "oi_squeeze_4h_bars",
+      "source": "backend/ai_analysis/collector.py:427",
+      "note": "orderflow registry; rename to oi_squeeze_bars_4h; conditional on non-null signal"
+    },
+    {
+      "key": "liq_long_volume_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:445",
+      "note": "orderflow registry; rename to liq_long_vol_{tf}; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "liq_short_volume_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:446",
+      "note": "orderflow registry; rename to liq_short_vol_{tf}; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "liq_readiness_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:447",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "liq_dominant_{tf}",
+      "timeframes": ["1h"],
+      "source": "backend/ai_analysis/collector.py:449",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]; only 1h"
+    },
+    {
+      "key": "liq_cascade_active",
+      "source": "backend/ai_analysis/collector.py:451",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "liq_cascade_direction",
+      "source": "backend/ai_analysis/collector.py:452",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "liq_cascade_volume",
+      "source": "backend/ai_analysis/collector.py:457",
+      "note": "orderflow registry"
+    },
+    {
+      "key": "sweep_recent_list",
+      "source": "backend/ai_analysis/collector.py:463",
+      "note": "orderflow registry; rename to sweeps_recent; defaults to []"
+    },
+    {
+      "key": "trapped_longs_zones_{tf}",
+      "timeframes": ["4h", "1h"],
+      "source": "backend/ai_analysis/collector.py:472",
+      "note": "orderflow registry; tf=[\"4h\", \"1h\"]; defaults to []"
+    },
+    {
+      "key": "trapped_shorts_zones_{tf}",
+      "timeframes": ["4h", "1h"],
+      "source": "backend/ai_analysis/collector.py:473",
+      "note": "orderflow registry; tf=[\"4h\", \"1h\"]; defaults to []"
+    },
+    {
+      "key": "footprint_vpoc_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:477",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "footprint_vah_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:478",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "footprint_val_{tf}",
+      "timeframes": ["1h", "4h"],
+      "source": "backend/ai_analysis/collector.py:479",
+      "note": "orderflow registry; tf=[\"1h\", \"4h\"]"
+    },
+    {
+      "key": "vpoc_{tf}",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:483",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "vah_{tf}",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:484",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "val_{tf}",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:485",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "vpoc_{tf}_position",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:486",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "vah_{tf}_position",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:487",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "val_{tf}_position",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:488",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "vpoc_{tf}_tap",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:489",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "vah_{tf}_tap",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:490",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "val_{tf}_tap",
+      "timeframes": ["4h", "1D", "1W", "1M"],
+      "source": "backend/ai_analysis/collector.py:491",
+      "note": "general registry; tf=[\"4h\", \"1D\", \"1W\", \"1M\"]"
+    },
+    {
+      "key": "naked_vpocs_daily",
+      "source": "backend/ai_analysis/collector.py:494",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "naked_vpocs_weekly",
+      "source": "backend/ai_analysis/collector.py:495",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "naked_vpocs_monthly",
+      "source": "backend/ai_analysis/collector.py:496",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "naked_vpoc_daily_tap",
+      "source": "backend/ai_analysis/collector.py:497",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "naked_vpoc_weekly_tap",
+      "source": "backend/ai_analysis/collector.py:498",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "naked_vpoc_monthly_tap",
+      "source": "backend/ai_analysis/collector.py:499",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "naked_vpoc_nearest",
+      "source": "backend/ai_analysis/collector.py:500",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_daily",
+      "source": "backend/ai_analysis/collector.py:505",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_weekly",
+      "source": "backend/ai_analysis/collector.py:505",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_monthly",
+      "source": "backend/ai_analysis/collector.py:505",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_daily",
+      "source": "backend/ai_analysis/collector.py:506",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_weekly",
+      "source": "backend/ai_analysis/collector.py:506",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_monthly",
+      "source": "backend/ai_analysis/collector.py:506",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_range_daily",
+      "source": "backend/ai_analysis/collector.py:507",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_range_weekly",
+      "source": "backend/ai_analysis/collector.py:507",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_range_monthly",
+      "source": "backend/ai_analysis/collector.py:507",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_position_daily_pct",
+      "source": "backend/ai_analysis/collector.py:508",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_position_weekly_pct",
+      "source": "backend/ai_analysis/collector.py:508",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_position_monthly_pct",
+      "source": "backend/ai_analysis/collector.py:508",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_prev_high_daily",
+      "source": "backend/ai_analysis/collector.py:509",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_prev_high_weekly",
+      "source": "backend/ai_analysis/collector.py:509",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_prev_high_monthly",
+      "source": "backend/ai_analysis/collector.py:509",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_prev_low_daily",
+      "source": "backend/ai_analysis/collector.py:510",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_prev_low_weekly",
+      "source": "backend/ai_analysis/collector.py:510",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_prev_low_monthly",
+      "source": "backend/ai_analysis/collector.py:510",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_daily_tap",
+      "source": "backend/ai_analysis/collector.py:511",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_weekly_tap",
+      "source": "backend/ai_analysis/collector.py:511",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_monthly_tap",
+      "source": "backend/ai_analysis/collector.py:511",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_daily_tap",
+      "source": "backend/ai_analysis/collector.py:512",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_weekly_tap",
+      "source": "backend/ai_analysis/collector.py:512",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_monthly_tap",
+      "source": "backend/ai_analysis/collector.py:512",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_daily_breakout",
+      "source": "backend/ai_analysis/collector.py:513",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_weekly_breakout",
+      "source": "backend/ai_analysis/collector.py:513",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_monthly_breakout",
+      "source": "backend/ai_analysis/collector.py:513",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_daily_breakout",
+      "source": "backend/ai_analysis/collector.py:514",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_weekly_breakout",
+      "source": "backend/ai_analysis/collector.py:514",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_monthly_breakout",
+      "source": "backend/ai_analysis/collector.py:514",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_daily_breakout_false",
+      "source": "backend/ai_analysis/collector.py:515",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_weekly_breakout_false",
+      "source": "backend/ai_analysis/collector.py:515",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_high_monthly_breakout_false",
+      "source": "backend/ai_analysis/collector.py:515",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_daily_breakout_false",
+      "source": "backend/ai_analysis/collector.py:516",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_weekly_breakout_false",
+      "source": "backend/ai_analysis/collector.py:516",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "price_low_monthly_breakout_false",
+      "source": "backend/ai_analysis/collector.py:516",
+      "note": "general registry; snapshot key unchanged"
+    },
+    {
+      "key": "aggressive_recent_list",
+      "source": "backend/ai_analysis/collector.py:523",
+      "note": "orderflow registry; filtered to WHALE as aggressive_recent_whales"
+    }
+  ],
+  "depth_keys": [
+    {
+      "key": "dom_levels",
+      "source": "backend/ai_analysis/module.py:312",
+      "note": "Data DOM store get_indicators; processed into dom_analysis; not a registry key"
+    },
+    {
+      "key": "wall_persistence",
+      "source": "backend/ai_analysis/module.py:353",
+      "note": "optional depth module analyzer; persistent_walls from DepthRecorder SQLite when include_persistence=true; not a registry key"
+    }
+  ],
+  "unresolved": [
+    "Nautilus equivalent and identical production of these legacy keys have not been verified by this consumer inventory."
+  ]
+}

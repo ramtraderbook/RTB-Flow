@@ -1,0 +1,483 @@
+{
+  "consumer": "trading_ui_signals",
+  "timeframes": [
+    "5m",
+    "15m",
+    "1h",
+    "4h",
+    "1D"
+  ],
+  "keys": [
+    {
+      "key": "sweep_detected",
+      "source": "frontend/src/config/signalsCatalog.ts:114",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "sweep_intensity",
+      "source": "frontend/src/config/signalsCatalog.ts:116",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "sweep_direction",
+      "source": "frontend/src/config/signalsCatalog.ts:119",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "sweep_volume",
+      "source": "frontend/src/config/signalsCatalog.ts:120",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_cascade_active",
+      "source": "frontend/src/config/signalsCatalog.ts:175",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_cascade_direction",
+      "source": "frontend/src/config/signalsCatalog.ts:178",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_cascade_count",
+      "source": "frontend/src/config/signalsCatalog.ts:179",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_cascade_volume",
+      "source": "frontend/src/config/signalsCatalog.ts:180",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_severity_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:197",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_signal_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:200",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "price_high_daily_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:215",
+      "note": "general signal detector; period daily"
+    },
+    {
+      "key": "price_high_weekly_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:215",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_high_monthly_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:215",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_high_quarterly_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:215",
+      "note": "general signal detector; period quarterly"
+    },
+    {
+      "key": "price_high_semiannual_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:215",
+      "note": "general signal detector; period semiannual"
+    },
+    {
+      "key": "price_high_annual_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:215",
+      "note": "general signal detector; period annual"
+    },
+    {
+      "key": "price_prev_high_daily",
+      "source": "frontend/src/config/signalsCatalog.ts:218",
+      "note": "general signal detector; period daily"
+    },
+    {
+      "key": "price_prev_high_weekly",
+      "source": "frontend/src/config/signalsCatalog.ts:218",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_prev_high_monthly",
+      "source": "frontend/src/config/signalsCatalog.ts:218",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_prev_high_quarterly",
+      "source": "frontend/src/config/signalsCatalog.ts:218",
+      "note": "general signal detector; period quarterly"
+    },
+    {
+      "key": "price_prev_high_semiannual",
+      "source": "frontend/src/config/signalsCatalog.ts:218",
+      "note": "general signal detector; period semiannual"
+    },
+    {
+      "key": "price_prev_high_annual",
+      "source": "frontend/src/config/signalsCatalog.ts:218",
+      "note": "general signal detector; period annual"
+    },
+    {
+      "key": "price_low_daily_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:235",
+      "note": "general signal detector; period daily"
+    },
+    {
+      "key": "price_low_weekly_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:235",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_low_monthly_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:235",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_low_quarterly_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:235",
+      "note": "general signal detector; period quarterly"
+    },
+    {
+      "key": "price_low_semiannual_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:235",
+      "note": "general signal detector; period semiannual"
+    },
+    {
+      "key": "price_low_annual_breakout",
+      "source": "frontend/src/config/signalsCatalog.ts:235",
+      "note": "general signal detector; period annual"
+    },
+    {
+      "key": "price_prev_low_daily",
+      "source": "frontend/src/config/signalsCatalog.ts:238",
+      "note": "general signal detector; period daily"
+    },
+    {
+      "key": "price_prev_low_weekly",
+      "source": "frontend/src/config/signalsCatalog.ts:238",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_prev_low_monthly",
+      "source": "frontend/src/config/signalsCatalog.ts:238",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_prev_low_quarterly",
+      "source": "frontend/src/config/signalsCatalog.ts:238",
+      "note": "general signal detector; period quarterly"
+    },
+    {
+      "key": "price_prev_low_semiannual",
+      "source": "frontend/src/config/signalsCatalog.ts:238",
+      "note": "general signal detector; period semiannual"
+    },
+    {
+      "key": "price_prev_low_annual",
+      "source": "frontend/src/config/signalsCatalog.ts:238",
+      "note": "general signal detector; period annual"
+    },
+    {
+      "key": "cvd_divergence_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:255",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "cvd_divergence_{tf}_strength",
+      "source": "frontend/src/config/signalsCatalog.ts:257",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "cvd_divergence_{tf}_bars_ago",
+      "source": "frontend/src/config/signalsCatalog.ts:260",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "cvd_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:261",
+      "note": "orderflow signal detector; also sparkline input (frontend/src/stores/sparklineStore.ts:45)"
+    },
+    {
+      "key": "trapped_severity_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:331",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "trapped_dominant_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:334",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "volume_{tf}_regime",
+      "source": "frontend/src/config/signalsCatalog.ts:349",
+      "note": "general signal detector"
+    },
+    {
+      "key": "volume_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:352",
+      "note": "general signal detector"
+    },
+    {
+      "key": "absorption_buy_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:368",
+      "note": "orderflow signal detector; also sparkline input (frontend/src/stores/sparklineStore.ts:48)"
+    },
+    {
+      "key": "absorption_buy_streak_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:371",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "absorption_sell_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:388",
+      "note": "orderflow signal detector; also sparkline input (frontend/src/stores/sparklineStore.ts:48)"
+    },
+    {
+      "key": "absorption_sell_streak_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:391",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "imbalance_stacked_buy_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:408",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "imbalance_stacked_buy_count_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:411",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "imbalance_stacked_sell_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:428",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "imbalance_stacked_sell_count_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:431",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "oi_alignment_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:529",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "liq_readiness_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:566",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "net_divergence",
+      "source": "frontend/src/config/signalsCatalog.ts:600",
+      "note": "general signal detector"
+    },
+    {
+      "key": "trades_{tf}_vol_divergence",
+      "source": "frontend/src/config/signalsCatalog.ts:636",
+      "note": "general signal detector"
+    },
+    {
+      "key": "trades_{tf}_regime",
+      "source": "frontend/src/config/signalsCatalog.ts:639",
+      "note": "general signal detector"
+    },
+    {
+      "key": "volume_{tf}_unusual",
+      "source": "frontend/src/config/signalsCatalog.ts:672",
+      "note": "general signal detector"
+    },
+    {
+      "key": "volume_{tf}_zscore",
+      "source": "frontend/src/config/signalsCatalog.ts:675",
+      "note": "general signal detector"
+    },
+    {
+      "key": "volume_{tf}_percentile",
+      "source": "frontend/src/config/signalsCatalog.ts:676",
+      "note": "general signal detector"
+    },
+    {
+      "key": "trades_{tf}_unusual",
+      "source": "frontend/src/config/signalsCatalog.ts:693",
+      "note": "general signal detector"
+    },
+    {
+      "key": "trades_{tf}_zscore",
+      "source": "frontend/src/config/signalsCatalog.ts:696",
+      "note": "general signal detector"
+    },
+    {
+      "key": "trades_{tf}_percentile",
+      "source": "frontend/src/config/signalsCatalog.ts:697",
+      "note": "general signal detector"
+    },
+    {
+      "key": "imbalance_dominant_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:714",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "price_high_weekly_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:766",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_high_monthly_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:766",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_high_quarterly_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:766",
+      "note": "general signal detector; period quarterly"
+    },
+    {
+      "key": "price_high_semiannual_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:766",
+      "note": "general signal detector; period semiannual"
+    },
+    {
+      "key": "price_high_annual_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:766",
+      "note": "general signal detector; period annual"
+    },
+    {
+      "key": "price_low_weekly_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:786",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_low_monthly_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:786",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_low_quarterly_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:786",
+      "note": "general signal detector; period quarterly"
+    },
+    {
+      "key": "price_low_semiannual_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:786",
+      "note": "general signal detector; period semiannual"
+    },
+    {
+      "key": "price_low_annual_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:786",
+      "note": "general signal detector; period annual"
+    },
+    {
+      "key": "price_high_daily_breakout_false",
+      "source": "frontend/src/config/signalsCatalog.ts:806",
+      "note": "general signal detector; period daily"
+    },
+    {
+      "key": "price_high_weekly_breakout_false",
+      "source": "frontend/src/config/signalsCatalog.ts:806",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_high_monthly_breakout_false",
+      "source": "frontend/src/config/signalsCatalog.ts:806",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "price_low_daily_breakout_false",
+      "source": "frontend/src/config/signalsCatalog.ts:825",
+      "note": "general signal detector; period daily"
+    },
+    {
+      "key": "price_low_weekly_breakout_false",
+      "source": "frontend/src/config/signalsCatalog.ts:825",
+      "note": "general signal detector; period weekly"
+    },
+    {
+      "key": "price_low_monthly_breakout_false",
+      "source": "frontend/src/config/signalsCatalog.ts:825",
+      "note": "general signal detector; period monthly"
+    },
+    {
+      "key": "level_rejection_long",
+      "source": "frontend/src/config/signalsCatalog.ts:844",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "level_rejection_type",
+      "source": "frontend/src/config/signalsCatalog.ts:847",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "level_rejection_level",
+      "source": "frontend/src/config/signalsCatalog.ts:848",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "level_rejection_short",
+      "source": "frontend/src/config/signalsCatalog.ts:865",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "volume_{tf}_increasing",
+      "source": "frontend/src/config/signalsCatalog.ts:903",
+      "note": "general signal detector"
+    },
+    {
+      "key": "trades_{tf}_increasing",
+      "source": "frontend/src/config/signalsCatalog.ts:937",
+      "note": "general signal detector"
+    },
+    {
+      "key": "delta_dominance_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:1091",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "cvd_direction_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:1108",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "price_high_daily_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:1143",
+      "note": "general signal detector"
+    },
+    {
+      "key": "price_low_daily_tap",
+      "source": "frontend/src/config/signalsCatalog.ts:1163",
+      "note": "general signal detector"
+    },
+    {
+      "key": "oi_squeeze_{tf}",
+      "source": "frontend/src/config/signalsCatalog.ts:1217",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "oi_squeeze_{tf}_bars",
+      "source": "frontend/src/config/signalsCatalog.ts:1220",
+      "note": "orderflow signal detector"
+    },
+    {
+      "key": "delta_{tf}",
+      "source": "frontend/src/stores/sparklineStore.ts:46",
+      "note": "orderflow sparkline input"
+    },
+    {
+      "key": "imbalance_buy_count_{tf}",
+      "source": "frontend/src/stores/sparklineStore.ts:47",
+      "note": "orderflow sparkline input"
+    },
+    {
+      "key": "imbalance_sell_count_{tf}",
+      "source": "frontend/src/stores/sparklineStore.ts:47",
+      "note": "orderflow sparkline input"
+    }
+  ],
+  "depth_keys": [],
+  "unresolved": [
+    "Depth products are not consumed by signalsCatalog (frontend/src/config/signalsCatalog.ts:19); their separate UI consumers lie outside the delegated signals/stores/utils inventory and remain unexamined.",
+    "Nautilus production parity and missing legacy keys have not been compared.",
+    "OI detector fields flush, divergence, trend_1h, trend_4h and sparkline oi.value are read from the separate oi slice, not the indicator registry snapshot."
+  ]
+}

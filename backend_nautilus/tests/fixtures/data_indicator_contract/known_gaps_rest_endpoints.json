@@ -1,0 +1,62 @@
+{
+  "oi_current": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:294"
+  },
+  "oi_trend_1h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:295"
+  },
+  "oi_trend_4h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:296"
+  },
+  "oi_change_1h_pct": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:297"
+  },
+  "oi_change_4h_pct": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:298"
+  },
+  "oi_change_day_pct": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:299"
+  },
+  "oi_high_24h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:300"
+  },
+  "oi_low_24h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:301"
+  },
+  "oi_percentile_24h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:302"
+  },
+  "oi_percentile_week": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:303"
+  },
+  "oi_divergence": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:304"
+  },
+  "oi_flush": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor publishes this key only after an OI lookup succeeds or live OI is injected; the replay snapshot does not contain it. Actor output: backend_nautilus/indicators/general/oi_tracker_actor.py:477-488; registry write: backend_nautilus/indicators/general/oi_tracker_actor.py:336,378. Output identity is not established by key presence.",
+    "legacy_source": "backend/indicators/general/open_interest.py:305"
+  }
+}

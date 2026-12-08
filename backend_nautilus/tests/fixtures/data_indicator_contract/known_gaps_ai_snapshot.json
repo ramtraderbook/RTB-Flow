@@ -1,0 +1,77 @@
+{
+  "oi_current": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:294"
+  },
+  "oi_trend_1h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:295"
+  },
+  "oi_trend_4h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:296"
+  },
+  "oi_change_1h_pct": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:297"
+  },
+  "oi_change_4h_pct": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:298"
+  },
+  "oi_change_day_pct": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:299"
+  },
+  "oi_high_24h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:300"
+  },
+  "oi_low_24h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:301"
+  },
+  "oi_percentile_24h": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:302"
+  },
+  "oi_percentile_week": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:303"
+  },
+  "oi_divergence": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:304"
+  },
+  "oi_flush": {
+    "class": "event-dependent",
+    "reason": "OITrackerActor requires OI data; skips missing periods and writes computed keys via backend_nautilus/indicators/general/oi_tracker_actor.py:336 (live injection :378). The replay key set did not observe this key; historical-data availability in that replay is not independently established.",
+    "legacy_source": "backend/indicators/general/open_interest.py:305"
+  },
+  "price_last": {
+    "class": "not-a-registry-key",
+    "reason": "Collector attempts a registry lookup but falls back to trade price from state.last_price; no exact legacy producer found.",
+    "legacy_source": "backend/ai_analysis/collector.py:153"
+  },
+  "mark_price": {
+    "class": "not-a-registry-key",
+    "reason": "Collector attempts a registry lookup but falls back to mark price from state.last_mark_price; no exact legacy producer found.",
+    "legacy_source": "backend/ai_analysis/collector.py:162"
+  },
+  "funding_rate": {
+    "class": "not-a-registry-key",
+    "reason": "Collector attempts a registry lookup but falls back to raw funding rate from state.funding_rate; funding_rate_current is percent-scaled and rounded, not an identical raw substitute; no exact legacy producer found.",
+    "legacy_source": "backend/ai_analysis/collector.py:171"
+  }
+}
