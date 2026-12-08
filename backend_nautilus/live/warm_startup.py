@@ -60,7 +60,9 @@ def binance_rest_fetch(from_id, base_url=None):
     with urllib.request.urlopen(request, timeout=30) as response:
         rows = json.load(response)
     return [dict(agg_trade_id=int(r['a']), price=float(r['p']), quantity=float(r['q']),
-                 timestamp=int(r['T']), is_buyer_maker=bool(r['m'])) for r in rows]
+                 timestamp=int(r['T']), is_buyer_maker=bool(r['m']),
+                 **({'first_trade_id': int(r['f']), 'last_trade_id': int(r['l'])}
+                    if 'f' in r and 'l' in r else {})) for r in rows]
 
 
 def prepare_warm_state(warm_state_dir, data_dir, now_ms, rest_fetch, *, max_lag_ms=5000):

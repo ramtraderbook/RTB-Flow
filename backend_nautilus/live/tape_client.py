@@ -42,6 +42,8 @@ def parse_aggtrade(raw):
     result = dict(agg_trade_id=int(data['a']), price=float(data['p']),
                   quantity=float(data['q']), timestamp=int(data['T']),
                   is_buyer_maker=data['m'])
+    if 'f' in data and 'l' in data:
+        result.update(first_trade_id=int(data['f']), last_trade_id=int(data['l']))
     if (result['agg_trade_id'] < 0 or result['timestamp'] <= 0 or
             not math.isfinite(result['price']) or result['price'] <= 0 or
             not math.isfinite(result['quantity']) or result['quantity'] <= 0):

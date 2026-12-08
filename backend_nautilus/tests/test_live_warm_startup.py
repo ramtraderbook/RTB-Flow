@@ -125,10 +125,11 @@ def test_rest_fetch_without_requests(monkeypatch):
     calls = []
     def urlopen(request, timeout):
         calls.append((request, timeout))
-        return io.BytesIO(b'[{"a":12,"p":"50000.5","q":"0.2","T":123,"m":true}]')
+        return io.BytesIO(b'[{"a":12,"p":"50000.5","q":"0.2","T":123,"m":true,"f":101,"l":103}]')
     monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
     assert binance_rest_fetch(12, 'https://example.test/') == [
-        dict(agg_trade_id=12, price=50000.5, quantity=.2, timestamp=123, is_buyer_maker=True)]
+        dict(agg_trade_id=12, price=50000.5, quantity=.2, timestamp=123, is_buyer_maker=True,
+             first_trade_id=101, last_trade_id=103)]
     request, timeout = calls[0]
     assert timeout == 30
     assert urlparse(request.full_url).path == '/fapi/v1/aggTrades'

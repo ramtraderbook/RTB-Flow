@@ -407,6 +407,6 @@ def test_testnet_provider_factory_publishes_before_subscription(monkeypatch):
 
 
 def test_parse_combined_ws_envelope():
-    raw = json.dumps({'stream': 'btcusdt@aggTrade', 'data': {'a': 12, 'p': '50000.0', 'q': '0.010', 'T': 12345, 'm': True}})
+    raw = json.dumps({'stream': 'btcusdt@aggTrade', 'data': {'a': 12, 'p': '50000.0', 'q': '0.010', 'T': 12345, 'm': True, 'f': 101, 'l': 103}})
     assert parse_aggtrade(raw) == dict(agg_trade_id=12, price=50000.0, quantity=0.01,
-                                       timestamp=12345, is_buyer_maker=True)
+                                       timestamp=12345, is_buyer_maker=True, first_trade_id=101, last_trade_id=103)
