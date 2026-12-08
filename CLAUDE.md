@@ -266,11 +266,9 @@ RTB-Flow-v1.0/
 | Paso 10 | Producción capital real | 🟡 **carril** mainnet construido y hard-gated OFF (5 gates fail-closed, Paso 8) · **milestone** ⛔ BLOCKED por B5 (validación empírica testnet + arming manual) |
 | Paso 11 | Dashboard avanzado + multi-bot | 🟡 (carril multi-nodo **backend** construido — `scripts/trading_supervisor.py` ~1073 líneas + tests, corre N nodos aislados por proceso con crash-isolation; **MVP frontend de Fleet shippeado** en `/fleet` con `FleetPage` + `useFleetState` + tests; quedan diferidas las fases 2+ de `docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md`: PnL agregado, alertas, edición de config y daemonización) |
 
-**Estado al 2026-12-02:** Volume Profile, BarStats, Footprint y Sweep tienen ports Rust nativos con outputs idénticos a Python. El `code_hash` de master tras #313 es `2eea193efb6342c2`, sin días construidos a ese hash; queda un único rebuild ordenado por el owner (geometría 30/60, 8 workers). Lab sigue en `7e5a984f` con su cache válido `ccbd18b643bcba36`. Ver [cierre de performance](docs/research/RUST_VP_AND_CACHE_SPEED_2026_12.md).
+Antes del motor Rust (2026-12-02) VP, BarStats, Footprint y Sweep ya tenían ports nativos; desde #318–#323 los 27 actores canónicos corren en Rust (opt-in por `RTB_NATIVE_ENGINE`, Lab con los 27 slots por defecto desde #324). Ver [cierre de performance](docs/research/RUST_VP_AND_CACHE_SPEED_2026_12.md).
 
-**Historical cache evidence (recorded 2026-08-16; not current-state evidence):** the completed build record covers **181/181 days** from **2026-01-01 through 2026-06-30**, with 327,890,966 source ticks and `code_hash=bbd2bf3d1d5e3d20`. This is retained as historical evidence in Engram observation `#4387`; it does not prove that those artifacts are still present or valid in the current checkout.
-
-**Historical local audit (2026-09-02; not current state):** a non-mutating filesystem audit found **4 stale-window artifacts** under `data/nautilus_indicator_cache/btcusdt_precise/` (2026-01-01..2026-01-04, `code_hash=d3697f55891fac28`) and **0 days covered** for the useful 2026-07-25..2026-09-01 window; neither `cache_build_report.json` nor `cache_status.json` was present. This is a point-in-time observation while a cache build may be running, not proof that no build is active or that later artifacts do not exist. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
+**Caché Cribado vigente (2026-12-08):** Rust con los 27 slots, `code_hash=c8a6bfa8ef1f62c8`, cubre 2026-01-01→2026-10-26 (299 días). El rebuild usó 5 workers, chunks de 60 días y warmup de 60 días: 39.273 s (10,9 h), ~12 GB; las correcciones de los chunks 1 y 2 tardaron 44.881 s (12,5 h) y 43.140 s (12,0 h) en paralelo. Cobertura por contenido: 0 días descubiertos, todos con 60 días de warmup; Lab ve cobertura completa. Paridad Python/Rust: 576/576 snapshots; Cribado vs Replay: 53/53 y 14/14 entradas. Ver [detalle](docs/NAUTILUS_BACKTESTER_USAGE.md). No fijar el hash ni la cobertura como estado actual: descubrirlos desde el checkout y el contenido del caché:
 
 ```bash
 python -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
@@ -618,7 +616,7 @@ El motor Nautilus es **UN solo motor** con **3 modos** (ver "Terminología canó
 > El skip-guard de `build_cache_nautilus.py` busca por clave canónica que **incluye el
 > `code_hash`**: si el hash cambia, los días ya cacheados quedan **STALE e invisibles a la
 > vez** — no se reusan y hay que reconstruirlos. Un rebuild son **horas** de cómputo
-> (referencia medida: 181 días tardaron ~39 h y pesaron 7,06 GB).
+> (referencia medida: 299 días, 5 workers, ~10,9 h y ~12 GB).
 >
 > **Regla operativa (no negociable):** antes de editar cualquiera de estos archivos, **PARAR
 > y pedir autorización explícita al owner**, diciendo qué archivo se toca y cuántos días de
@@ -633,14 +631,8 @@ Fuente de verdad: `_HASHED_INDICATOR_DIRS` / `_HASHED_SPECIFIC_FILES` y
 
 Con `RTB_NATIVE_ENGINE` vacío (Python por default), se hashean los directorios y
 archivos listados abajo, además de los campos relevantes de config, la versión
-esquema y la versión de NautilusTrader. Esta rama modifica cuatro inputs de esa
-superficie: `backend_nautilus/backtest/engine_runner.py`,
-`backend_nautilus/backtest/actor_planner.py`,
-`backend_nautilus/indicators/base_accumulator_actor.py` y
-`backend_nautilus/indicators/general/ohlcv_actor.py`. Al integrar la rama cambia
-también el `code_hash` por default: todos los días de cache construidos antes
-quedan invalidados. Es consistente con la decisión del owner de hacer un único
-rebuild después de la migración.
+esquema y la versión de NautilusTrader. El rebuild posterior a la migración quedó
+registrado en «Caché Cribado vigente (2026-12-08)».
 
 **Directorios completos** (walkeados con `rglob('*.py')`):
 

@@ -585,7 +585,27 @@ The fidelity gate summary (`fidelity_gates_summary.json`) now includes:
 
 ## Cache Modes and Trust Semantics
 
+### Rebuild Rust del caché — 2026-12-06/08
+
+Rebuild de Cribado con los 27 slots de `RTB_NATIVE_ENGINE`, master `ba8d3cca`/`917ccf40` y NautilusTrader 1.231: `code_hash=c8a6bfa8ef1f62c8`, `actor_plan_hash=5f49419e79e1b9be`. Rango 2026-01-01→2026-10-26 (299 días). Lab inicia por defecto con los 27 slots Rust (PR #324); construir con la misma selección, porque Python y Rust tienen distintos `code_hash`.
+
+Con `RTB_NATIVE_ENGINE` configurado con los 27 slots, se ejecutó:
+
+```text
+scripts/build_cache_nautilus.py --from 2026-01-01 --to 2026-10-26 --chunk-days 60 --warmup-days 60 --warmup-before-from 0 --workers 5 --memory-pause-gib 6 --memory-resume-gib 10 --memory-pause-max-s 7200
+```
+
+El build inicial tardó 39.273 s (10,9 h), reprodujo 854.985.122 ticks incluyendo warmup y generó ~12 GB, sin errores. Fueron 5 chunks de 60 días (el último de 59), con 8,6–10,9 h por chunk; el de enero–abril, con el volumen de marzo, fue el más lento. RSS pico por worker: 1,4–3,3 GiB.
+
+Faltaban los aggTrades locales de 2025-11-02..2025-12-31, por lo que el chunk 1 arrancó frío. Se descargaron de Binance Data Vision (60 días, 113.293.217 trades) y se reconstruyó el chunk 1 (2026-01-01..2026-03-01) con `--warmup-before-from 60 --force --workers 1`: 44.881 s (12,5 h), 244.618.176 ticks incluyendo warmup. En paralelo se resembró el chunk 2 (2026-03-02..2026-04-30) con los mismos flags: 43.140 s (12,0 h), 236.080.463 ticks; la semilla histórica de `trades_1D_*` lee hasta 138 días de aggTrades anteriores al inicio del chunk. Ambos pausaron una vez por memoria (18 y 30 min) y reanudaron. Los aggTrades locales cubren ahora 2025-11-02→2026-12-06 (400 días).
+
+La verificación por contenido `check_nautilus_cache_coverage('2026-01-01','2026-10-26')` con Rust dio 0 días descubiertos; todos tienen `warmup_days_achieved=60` (chunk 1 desde 2025-11-02, chunk 2 desde 2026-01-01) y Lab ve cobertura completa. Con el mismo código, layout y datos reales de marzo, Python y Rust produjeron 576/576 snapshots bit-idénticos. Cribado vs fresh Replay Nautilus con Rust: `enginetest_c_rsi_long`, 1–4 de agosto, 53/53 entradas idénticas; `05142026_test_generator_manual_vah_position_only`, 14/14 con Replay calentado desde el 20 de julio. Tras verificar, se retiró el caché Python anterior `ccbd18b643bcba36` (300 archivos, 5,6 GB).
+
+Para el próximo rebuild completo: mismo layout (5 workers × chunks de 60 días, warmup de 60 días) y `--warmup-before-from 60` solo si existen localmente los 60 días previos de aggTrades; presupuestar ~11 h de wall y ~17 GB de RAM total. Otro proceso usó RAM durante esta ejecución y provocó las pausas.
+
 ### Registro de instalación en Lab — 2026-11-27
+
+El hash `ccbd18b643bcba36` de este registro histórico fue reemplazado y retirado el 2026-12-08.
 
 Se instalaron 300 archivos diarios de Cribado BTCUSDT en `data/nautilus_indicator_cache/btcusdt_precise/`, del 2026-01-01 al 2026-10-27. Se verificó cada copia por SHA-256. El checkout `ba68cf0c` produjo el hash `ccbd18b643bcba36` con dos bloques de 150 días y 60 días de calentamiento por bloque.
 
