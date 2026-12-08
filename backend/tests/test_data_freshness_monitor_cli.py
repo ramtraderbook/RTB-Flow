@@ -35,7 +35,7 @@ def run_cli(monkeypatch, samples, results, extra=()):
             if not next(responses, True): raise http.client.HTTPException('secret URL')
             return Response({'ok': True})
     monkeypatch.setattr(m, 'OPENER', Opener())
-    monkeypatch.setattr(sys, 'argv', ['monitor', '--failures', '2', *extra])
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--no-expect-indicator-node', '--failures', '2', *extra])
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
     remaining = len(samples)
@@ -53,7 +53,7 @@ def test_send_test_once(monkeypatch, capsys, hot, recorder, status):
     calls = []
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
-    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test', '--expect-l2-recorder'])
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test', '--expect-l2-recorder', '--no-expect-indicator-node'])
     monkeypatch.setattr(m, 'read_json', lambda url, timeout: hot if url.endswith('/hot-path') else recorder)
     monkeypatch.setattr(m, 'telegram', lambda *args: calls.append(args) or True)
     monkeypatch.setattr(m.time, 'sleep', lambda _: pytest.fail('unexpected sleep'))
@@ -243,7 +243,7 @@ def test_cli_full_monitoring_with_hf_logs_repeat_and_heartbeat(monkeypatch, tmp_
     monkeypatch.setattr(
         sys, 'argv',
         [
-            'monitor', '--failures', '2',
+            'monitor', '--failures', '2', '--no-expect-indicator-node',
             '--expect-l2-recorder', '--expect-hf-recorder',
             '--logs-dir', str(logs_dir),
             '--repeat-intervals', '900,3600',

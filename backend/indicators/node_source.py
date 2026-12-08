@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_indicator_source(environ=os.environ) -> str:
-    source = environ.get("RTB_DATA_INDICATOR_SOURCE", "legacy").lower()
+    source = (environ.get("RTB_DATA_INDICATOR_SOURCE") or "node").lower()
     if source not in {"legacy", "node", "shadow"}:
         raise ValueError(f"Invalid RTB_DATA_INDICATOR_SOURCE: {source!r}")
     return source

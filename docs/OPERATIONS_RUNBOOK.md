@@ -53,7 +53,11 @@ scripts\start_indicator_node.cmd
 
 El supervisor inicia el nodo con estado cálido; puede tardar varios minutos. Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
 
-El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. Para habilitar la vigilancia opcional, iniciar el monitor con `--expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=1`; por defecto está apagada. Revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). La alerta usa el mecanismo existente de incidentes.
+El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. El monitor vigila el nodo por defecto: revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). Para rollback legacy, desactivar explícitamente con `--no-expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=0`; `--expect-indicator-node` vuelve a activarlo. La alerta usa el mecanismo existente de incidentes.
+
+## Fuente de indicadores de Data
+
+Data usa el nodo por defecto. Iniciar `scripts\start_indicator_node.cmd` antes de Data; si el nodo no está disponible o está stale, Data muestra indicadores stale, sin fallback silencioso. Mientras exista el código legacy, para rollback ejecutar `set RTB_DATA_INDICATOR_SOURCE=legacy` antes de `scripts\start_data_split.cmd` y desactivar la vigilancia del nodo en el monitor.
 
 ## Monitor Telegram
 
