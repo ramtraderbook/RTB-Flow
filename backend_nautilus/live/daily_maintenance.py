@@ -33,7 +33,8 @@ class DailyMaintenance:
         self.extend = extend
         self.today = today or (lambda: datetime.now(timezone.utc).date())
         self._lock = threading.Lock()
-        self._state = {'last_downloaded_day': None, 'checkpoint_day': None, 'pending_days': [], 'last_error': None}
+        self._state = {'last_downloaded_day': None, 'checkpoint_day': None, 'pending_days': [], 'last_error': None,
+                       'tape_vs_datavision': {}}
         self._stop = threading.Event()
         self._pass_lock = threading.Lock()
         self.interval = interval
@@ -41,7 +42,8 @@ class DailyMaintenance:
 
     def health(self):
         with self._lock:
-            return {**self._state, 'pending_days': list(self._state['pending_days'])}
+            return {**self._state, 'pending_days': list(self._state['pending_days']),
+                    'tape_vs_datavision': {day: dict(result) for day, result in self._state['tape_vs_datavision'].items()}}
 
     def _set(self, **values):
         with self._lock:
@@ -83,6 +85,49 @@ class DailyMaintenance:
         finally:
             self._pass_lock.release()
 
+    def _compare_tape(self, day, target):
+        import pandas as pd
+        import pyarrow.parquet as pq
+        from backend_nautilus.live.tape_recorder import TapeRecorder
+
+        root = self.data_dir / 'btcusdt' / 'aggTrades_tape'
+        if not any((root / day).glob('seg-*-*.parquet')):
+            return {'status': 'unavailable'}
+        parquet = pq.ParquetFile(target)
+        first = next(parquet.iter_batches(batch_size=1, columns=['agg_trade_id']), None)
+        if first is None:
+            return {'status': 'unavailable'}
+        recorder = TapeRecorder(root)
+        try:
+            tape = recorder.read_contiguous(day, first.column(0)[0].as_py())
+        finally:
+            recorder.stop()
+        if tape.empty:
+            return {'status': 'unavailable'}
+        data = pd.read_parquet(target).set_index('agg_trade_id')
+        fields = ('price', 'quantity', 'first_trade_id', 'last_trade_id', 'timestamp', 'is_buyer_maker')
+        for row in tape.to_dict('records'):
+            trade_id = int(row['agg_trade_id'])
+            if trade_id not in data.index:
+                return {'status': 'mismatch', 'id': trade_id, 'field': 'agg_trade_id'}
+            actual = data.loc[trade_id]
+            for field in fields:
+                if field in ('first_trade_id', 'last_trade_id') and (field not in data.columns or pd.isna(row[field]) or pd.isna(actual[field])):
+                    continue
+                if field not in data.columns or row[field] != actual[field]:
+                    return {'status': 'mismatch', 'id': trade_id, 'field': field}
+        return {'status': 'match'}
+
+    def _compare_day(self, day, target):
+        try:
+            result = self._compare_tape(day, target)
+        except Exception:
+            logging.getLogger(__name__).exception('Tape comparison unavailable for %s', day)
+            result = {'status': 'unavailable'}
+        if result['status'] == 'mismatch':
+            logging.getLogger(__name__).warning('Tape/Data Vision mismatch %s id=%s field=%s', day, result['id'], result['field'])
+        return result
+
     def _run_pass(self, downloads_only, deadline):
         try:
             from backend_nautilus.live.warm_checkpoint import _day
@@ -112,6 +157,8 @@ class DailyMaintenance:
                             self._set(last_downloaded_day=day)
                         except FileExistsError:
                             pass
+                if day < (yesterday - timedelta(days=6)).isoformat():
+                    self._compare_day(day, target)
                 if downloads_only:
                     continue
                 _day(self.data_dir, 'BTCUSDT', day, checkpoint['id'])
@@ -120,6 +167,14 @@ class DailyMaintenance:
                 if checkpoint['day'] != day:
                     raise ValueError(f'{day}: checkpoint did not advance')
                 self._set(checkpoint_day=day, pending_days=pending[pending.index(day)+1:])
+            comparisons = {}
+            for offset in range(7):
+                day = (yesterday - timedelta(days=offset)).isoformat()
+                target = folder / (day + '.parquet')
+                if not target.exists():
+                    continue
+                comparisons[day] = self._compare_day(day, target)
+            self._set(tape_vs_datavision=comparisons)
         except Exception as exc:
             logging.getLogger(__name__).exception('Daily maintenance failed')
             self._set(last_error=f'{type(exc).__name__}: {exc}')

@@ -16,8 +16,8 @@ def _partial_trades(days):
 
 
 @pytest.mark.parametrize('lane', ['python', 'native'])
-@pytest.mark.parametrize('tape_prefix', [False, True])
-def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane, tape_prefix):
+@pytest.mark.parametrize('tape_prefix,closed_tape', [(False, False), (True, False), (True, True)])
+def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane, tape_prefix, closed_tape):
     if lane == 'python':
         monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
     else:
@@ -48,6 +48,10 @@ def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane, ta
     if tape_prefix:
         from backend_nautilus.live.tape_recorder import TapeRecorder
         tape = TapeRecorder(days / 'btcusdt/aggTrades_tape')
+        if closed_tape:
+            closed = pd.read_parquet(days / 'btcusdt/aggTrades/2026-03-11.parquet')
+            for item in closed.to_dict('records'):
+                tape.record(item)
         for item in partial.iloc[:prefix].to_dict('records'):
             tape.record(item)
         tape.stop()
@@ -57,7 +61,18 @@ def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane, ta
         stores[-1].writes.clear()
         stores[-1].enabled = True
         return partial.iloc[prefix:].to_dict('records')
-    prepared = prepare_warm_state(out, days, now, fetch, max_lag_ms=0)
+    from pathlib import Path
+    with monkeypatch.context() as patch:
+        if closed_tape:
+            original_restore = checkpoint.restore_warm_state
+            def recording_restore(*args):
+                original_restore(*args)
+                stores[-1].writes.clear()
+            patch.setattr(checkpoint, 'restore_warm_state', recording_restore)
+            target = days / 'btcusdt/aggTrades/2026-03-11.parquet'
+            exists = Path.exists
+            patch.setattr(Path, 'exists', lambda self: False if self == target else exists(self))
+        prepared = prepare_warm_state(out, days, now, fetch, max_lag_ms=0)
     actual = stores[-1]
 
     engine, actors, registry, instrument, snapper, strat = checkpoint._build(days, date(2026, 3, 10), date(2026, 3, 12))
@@ -67,6 +82,9 @@ def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane, ta
         previous = None
         for day in ('2026-03-10', '2026-03-11'):
             frame, _ = checkpoint._day(days, 'BTCUSDT', day, previous)
+            if closed_tape and day == '2026-03-11':
+                stores[-1].writes.clear()
+                stores[-1].enabled = True
             result = replay_one_day(engine=engine, snapper=snapper, instrument=instrument, df=frame,
                 trade_ticks_from_df=trade_ticks_from_df, bars_from_df=bars_from_df, bar_carry=carry,
                 window_end_ms=int((pd.Timestamp(day, tz='UTC') + pd.Timedelta(days=1)).value // 1000000))
@@ -74,7 +92,8 @@ def test_catchup_matches_continuous_replay(days, tmp_path, monkeypatch, lane, ta
             previous = int(frame.agg_trade_id.iloc[-1])
         expected = stores[-1]
         expected.enabled = True
-        expected.writes.clear()
+        if not closed_tape:
+            expected.writes.clear()
         result = replay_one_day(engine=engine, snapper=snapper, instrument=instrument, df=partial,
             trade_ticks_from_df=trade_ticks_from_df, bars_from_df=bars_from_df, bar_carry=carry,
             window_end_ms=now + 1)
@@ -259,6 +278,31 @@ def test_missing_day_and_today_use_tape_before_rest(days, tmp_path, monkeypatch,
     assert calls == [int(today.agg_trade_id.iloc[5 if gap else 10])]
     assert result.context.last_trade_id == int(today.agg_trade_id.iloc[-1])
     assert result.replayed_count == len(closed) + len(today)
+
+
+def test_rest_bound_starts_after_long_tape_prefix(days, tmp_path, monkeypatch):
+    from pathlib import Path
+    from backend_nautilus.live import warm_checkpoint, warm_startup
+    from backend_nautilus.live.tape_recorder import TapeRecorder
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    state = tmp_path / 'state'
+    warm_checkpoint.bootstrap(days, state, '2026-03-10', warmup_days=1)
+    closed = pd.read_parquet(days / 'btcusdt/aggTrades/2026-03-11.parquet')
+    tape = TapeRecorder(days / 'btcusdt/aggTrades_tape')
+    for item in closed.to_dict('records'):
+        tape.record(item)
+    tape.stop()
+    target = days / 'btcusdt/aggTrades/2026-03-11.parquet'
+    exists = Path.exists
+    monkeypatch.setattr(Path, 'exists', lambda self: False if self == target else exists(self))
+    now = int(pd.Timestamp('2026-03-12T12:30:00Z').timestamp() * 1000)
+    calls = []
+    def fetch(first):
+        calls.append(first)
+        return [dict(agg_trade_id=first, timestamp=now, price=50000., quantity=.01, is_buyer_maker=False)]
+    result = warm_startup.prepare_warm_state(state, days, now, fetch, max_lag_ms=0)
+    assert calls == [int(closed.agg_trade_id.iloc[-1]) + 1]
+    assert result.context.last_trade_id == calls[0]
 
 
 def test_inconsistent_tape_timestamp_falls_back_to_rest(days, tmp_path, monkeypatch):

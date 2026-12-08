@@ -39,6 +39,40 @@ def test_order_retry_validation_and_no_overwrite(tmp_path):
     assert job.health()['checkpoint_day'] == '2026-01-04'
 
 
+@pytest.mark.parametrize('outcome', ['match', 'mismatch', 'unavailable'])
+def test_tape_comparison_is_read_only(tmp_path, outcome, caplog):
+    from pathlib import Path
+    from backend_nautilus.live.tape_recorder import TapeRecorder
+    fixture = Path('backend_nautilus/tests/fixtures/data/btcusdt/aggTrades/2026-03-10.parquet')
+    data = tmp_path / 'data'
+    folder = data / 'btcusdt/aggTrades'
+    folder.mkdir(parents=True)
+    target = folder / '2026-03-10.parquet'
+    frame = pd.read_parquet(fixture).iloc[:10].copy()
+    frame.to_parquet(target, index=False)
+    before = target.read_bytes()
+    tape = TapeRecorder(data / 'btcusdt/aggTrades_tape')
+    if outcome != 'unavailable':
+        rows = frame.iloc[:3].to_dict('records')
+        if outcome == 'mismatch':
+            rows[1]['price'] += 1
+        for row in rows:
+            tape.record(row)
+    tape.stop()
+    segments = list((data / 'btcusdt/aggTrades_tape').glob('*/*.parquet'))
+    original = {p: p.read_bytes() for p in segments}
+    job = DailyMaintenance(data, tmp_path / 'state', latest=lambda: {'day': '2026-03-10', 'id': int(frame.agg_trade_id.iloc[-1])},
+                           extend=lambda: None, today=lambda: date(2026, 3, 11))
+    job.run_once(downloads_only=True)
+    result = job.health()['tape_vs_datavision']['2026-03-10']
+    assert result['status'] == outcome
+    if outcome == 'mismatch':
+        assert result['id'] == int(frame.agg_trade_id.iloc[1]) and result['field'] == 'price'
+        assert 'mismatch' in caplog.text.lower()
+    assert target.read_bytes() == before
+    assert {p: p.read_bytes() for p in segments} == original
+
+
 def test_startup_download_precedes_prepare(monkeypatch):
     from backend_nautilus.live import indicator_node, warm_startup, daily_maintenance
     calls = []
