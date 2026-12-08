@@ -15,10 +15,12 @@ def test_node_health_requires_fresh_tape_and_all_feeds():
     assert monitor.classify_node(None, now_ms=now) != 'ok'
 
 
-def test_send_test_opt_in_uses_existing_alert(monkeypatch):
+def test_send_test_default_uses_existing_alert(monkeypatch):
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_TOKEN', '123:fake')
     monkeypatch.setenv('RTB_MONITOR_TELEGRAM_CHAT_ID', '123')
-    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test', '--expect-indicator-node'])
+    monkeypatch.delenv('RTB_MONITOR_INDICATOR_NODE', raising=False)
+    monkeypatch.delenv('RTB_DATA_INDICATOR_SOURCE', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test'])
     requests = []
     def read(url, timeout):
         requests.append(url)
@@ -31,3 +33,12 @@ def test_send_test_opt_in_uses_existing_alert(monkeypatch):
     assert monitor.main() == 0
     assert requests[-1] == 'http://127.0.0.1:8002/health'
     assert 'indicator_node_unreachable' in sent[0]
+    for flag, env in [(['--no-expect-indicator-node'], None), ([], '0')]:
+        if env is not None:
+            monkeypatch.setenv('RTB_MONITOR_INDICATOR_NODE', env)
+        monkeypatch.setattr(sys, 'argv', ['monitor', '--send-test', *flag])
+        requests.clear()
+        sent.clear()
+        assert monitor.main() == 0
+        assert requests == ['http://127.0.0.1:8000/api/health/hot-path']
+        assert 'Data: sana' in sent[0]

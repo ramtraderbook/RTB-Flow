@@ -38,12 +38,8 @@ def test_write_shadow_line(tmp_path):
 
 def test_legacy_startup_does_not_create_shadow(monkeypatch):
     from backend.main import _start_indicator_shadow
-    for flag in (None, 'legacy'):
-        if flag is None:
-            monkeypatch.delenv('RTB_DATA_INDICATOR_SOURCE', raising=False)
-        else:
-            monkeypatch.setenv('RTB_DATA_INDICATOR_SOURCE', flag)
-        assert _start_indicator_shadow() == (None, None)
+    monkeypatch.setenv('RTB_DATA_INDICATOR_SOURCE', 'legacy')
+    assert _start_indicator_shadow() == (None, None)
     monkeypatch.setenv('RTB_DATA_INDICATOR_SOURCE', 'invalid')
     with pytest.raises(ValueError):
         _start_indicator_shadow()

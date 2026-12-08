@@ -1,9 +1,16 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 spec = importlib.util.spec_from_file_location('monitor', Path(__file__).resolve().parents[2] / 'scripts/data_freshness_monitor.py')
 monitor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(monitor)
+
+
+@pytest.fixture(autouse=True)
+def legacy_monitor_mode(monkeypatch):
+    monkeypatch.setenv('RTB_MONITOR_INDICATOR_NODE', '0')
 
 
 def test_health_contract_and_recorder():

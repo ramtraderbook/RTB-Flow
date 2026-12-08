@@ -38,7 +38,8 @@ def server():
 
 
 def test_source_flag():
-    assert resolve_indicator_source({}) == 'legacy'
+    assert resolve_indicator_source({}) == 'node'
+    assert resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': ''}) == 'node'
     for flag in ('legacy', 'node', 'shadow'):
         assert resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': flag.upper()}) == flag
     with pytest.raises(ValueError):
