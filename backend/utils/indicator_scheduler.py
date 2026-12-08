@@ -77,8 +77,8 @@ class IndicatorScheduler:
         self._running = False
         self._main_loop = main_loop
 
-        self._general_module = general_module
-        self._orderflow_module = orderflow_module
+        self._general_module = None if indicator_source == 'node' else general_module
+        self._orderflow_module = None if indicator_source == 'node' else orderflow_module
         self._depth_module = depth_module
         self._signal_engine = None if indicator_source == 'node' else signal_engine
         self._indicator_registry = indicator_registry
