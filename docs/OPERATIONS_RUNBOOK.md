@@ -42,6 +42,19 @@ Para reiniciar Lab, detenerlo y ejecutar `scripts\start_lab.cmd`. Lab puede rein
 
 La UI Lab se inicia aparte con `scripts\start_lab_ui.cmd`, en primer plano; Ctrl+C la detiene y se vuelve a ejecutar el launcher para reiniciarla. Revisar su consola para estado y mensajes: no tiene subcomandos propios de status ni log. Vite recarga cambios de frontend; confirmar el banner `Perfil UI: lab`. La cabecera de Lab no muestra los controles de diseño ni el menú de alertas de Trading.
 
+## Nodo de indicadores (independiente de Data)
+
+```cmd
+scripts\start_indicator_node.cmd
+.venv-nautilus\Scripts\python.exe scripts\indicator_node_supervisor.py status
+.venv-nautilus\Scripts\python.exe scripts\indicator_node_supervisor.py log --lines 100
+.venv-nautilus\Scripts\python.exe scripts\indicator_node_supervisor.py stop
+```
+
+El supervisor inicia el nodo con estado cálido; puede tardar varios minutos. Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
+
+El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. Para habilitar la vigilancia opcional, iniciar el monitor con `--expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=1`; por defecto está apagada. Revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). La alerta usa el mecanismo existente de incidentes.
+
 ## Monitor Telegram
 
 `scripts\start_monitor.cmd` corre en primer plano; Ctrl+C lo detiene, y el mismo comando lo reinicia. La consola muestra sus mensajes; no tiene subcomandos de status o log. La prueba opcional `scripts\start_monitor.cmd --send-test` envía un mensaje real.
