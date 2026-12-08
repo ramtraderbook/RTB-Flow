@@ -1,0 +1,187 @@
+"""Offline rolling checkpoint tests; fixture copies add a synthetic last-minute trade."""
+from pathlib import Path
+import io
+import math
+import pickle
+import struct
+from collections import defaultdict, deque
+import pandas as pd
+import pytest
+
+from backend_nautilus.tests.test_live_warm_state import SLOTS
+
+
+@pytest.fixture
+def days(tmp_path):
+    root = tmp_path / 'data'
+    dest = root / 'btcusdt' / 'aggTrades'
+    dest.mkdir(parents=True)
+    source = Path(__file__).parent / 'fixtures/data/btcusdt/aggTrades/2026-03-10.parquet'
+    original = pd.read_parquet(source).iloc[:100].copy()
+    # The committed fixture is a partial day. Add a synthetic final-minute trade
+    # with the next ID, same price and small quantity; no network or real data.
+    tail = original.iloc[[-1]].copy()
+    tail['timestamp'] = int(pd.Timestamp('2026-03-10T23:59:30Z').timestamp() * 1000)
+    tail['agg_trade_id'] = int(original.agg_trade_id.iloc[-1]) + 1
+    tail['quantity'] = 0.001
+    original = pd.concat([original, tail], ignore_index=True)
+    for i, day in enumerate(('2026-03-10', '2026-03-11')):
+        frame = original.copy()
+        frame['timestamp'] += i * 86400000
+        frame['agg_trade_id'] += i * len(original)
+        frame.to_parquet(dest / f'{day}.parquet', index=False)
+    return root
+
+
+def semantic_difference(a, b, path='root', seen=None):
+    """Compare all captured state recursively, including native serialized state."""
+    if seen is None:
+        seen = {}
+    if type(a) is not type(b):
+        return f'{path}: types {type(a)} != {type(b)}'
+    pair = (id(a), id(b))
+    if pair in seen:
+        return None
+    seen[pair] = (a, b)  # Keep decoded temporary states alive; ids must not be reused.
+    if isinstance(a, float):
+        return None if (math.isnan(a) and math.isnan(b)) or struct.pack('>d', a) == struct.pack('>d', b) else f'{path}: {a!r} != {b!r}'
+    if isinstance(a, (str, bytes, int, bool, type(None))):
+        return None if a == b else f'{path}: {a!r} != {b!r}'
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return f'{path}: keys differ'
+        if isinstance(a, defaultdict):
+            if (a.default_factory is None) != (b.default_factory is None):
+                return f'{path}: default factory differs'
+            if a.default_factory is not None:
+                diff = semantic_difference(a.default_factory(), b.default_factory(), path + '.default', seen)
+                if diff:
+                    return diff
+        for key in a:
+            diff = semantic_difference(a[key], b[key], f'{path}[{key!r}]', seen)
+            if diff:
+                return diff
+        return None
+    if isinstance(a, (list, tuple, deque)):
+        if len(a) != len(b):
+            return f'{path}: length {len(a)} != {len(b)}'
+        for i, (left, right) in enumerate(zip(a, b)):
+            diff = semantic_difference(left, right, f'{path}[{i}]', seen)
+            if diff:
+                return diff
+        return None
+    if type(a).__name__ == 'IndicatorEngine':
+        return semantic_difference(pickle.loads(a.__getstate__()), pickle.loads(b.__getstate__()), path + '.__getstate__', seen)
+    if hasattr(a, '__dict__'):
+        return semantic_difference(vars(a), vars(b), path + '.__dict__', seen)
+    try:
+        ra, rb = a.__reduce__(), b.__reduce__()
+        if isinstance(ra, tuple) and len(ra) >= 3 and ra[2] is not None:
+            return semantic_difference(ra[1:], rb[1:], path + '.__reduce__', seen)
+        state_a, state_b = a.__getstate__(), b.__getstate__()
+        if state_a is not None or state_b is not None:
+            return semantic_difference(state_a, state_b, path + '.__getstate__', seen)
+    except (TypeError, AttributeError):
+        pass
+    from backend_nautilus.tests.test_live_warm_state import difference
+    return difference(a, b, path)
+
+
+@pytest.mark.parametrize('lane', ['python', 'native'])
+def test_bootstrap_extend_and_context(days, tmp_path, monkeypatch, lane):
+    if lane == 'python':
+        monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    else:
+        monkeypatch.delenv('RTB_INDICATOR_NODE_ENGINE', raising=False)
+        monkeypatch.setenv('RTB_NATIVE_ENGINE', SLOTS)
+    from backend_nautilus.live.warm_checkpoint import bootstrap, extend, load_latest, _identity
+    import backend_nautilus.live.warm_checkpoint as checkpoint
+    import backend_nautilus.backtest.cache_build_core as core
+    from backend_nautilus.tests.test_live_warm_state import RecordingStore
+    stores = []
+    original_build = checkpoint._build
+    original_replay = core.replay_one_day
+    original_restore = checkpoint.restore_warm_state
+    def recording_build(*args):
+        result = original_build(*args)
+        store = RecordingStore()
+        result[2]._store = store
+        stores.append(store)
+        return result
+    def recording_replay(**kwargs):
+        stores[-1].enabled = int(kwargs['df'].timestamp.iloc[0]) >= 1773187200000
+        return original_replay(**kwargs)
+    def recording_restore(actors, registry, blob, expected):
+        # Seeding writes precede RestoreActor.on_start; omit them from D+1.
+        registry._store.enabled = False
+        result = original_restore(actors, registry, blob, expected)
+        registry._store.writes.clear()
+        registry._store.enabled = True
+        return result
+    monkeypatch.setattr(checkpoint, '_build', recording_build)
+    monkeypatch.setattr(core, 'replay_one_day', recording_replay)
+    monkeypatch.setattr(checkpoint, 'restore_warm_state', recording_restore)
+    out = tmp_path / 'rolling'
+    bootstrap(days, out, '2026-03-10', warmup_days=1)
+    extend(days, out)
+    with pytest.raises(ValueError, match='expected context'):
+        load_latest(out, None)
+    identity = _identity()
+    blob, manifest = load_latest(out, identity)
+    assert blob and manifest['end_day'] == '2026-03-11'
+    assert len(list(out.glob('*.ckpt'))) == 2
+    for field in ('code_hash', 'native_binary_sha256'):
+        bad = dict(manifest)
+        bad[field] = 'incorrect'
+        with pytest.raises(ValueError, match=field):
+            load_latest(out, bad)
+    direct = tmp_path / 'direct'
+    bootstrap(days, direct, '2026-03-11', warmup_days=2)
+    _, expected = load_latest(direct, identity)
+    assert stores[1].writes and stores[2].writes
+    assert semantic_difference(stores[1].writes, stores[2].writes, 'writes') is None
+    assert semantic_difference(dict(stores[1]), dict(stores[2]), 'registry') is None
+    assert manifest['last_trade_id'] == expected['last_trade_id']
+    assert manifest['last_trade_ts_ms'] == expected['last_trade_ts_ms']
+    # Semantic registry and actor state comparison uses the real warm-state decoder.
+    from backend_nautilus.backtest.state_checkpoint import _Unpickler
+    from backend_nautilus.tests.test_live_warm_state import build
+    actual_blob, _ = load_latest(out, identity)
+    expected_blob, _ = load_latest(direct, identity)
+    actors, registry = build()
+    actual = _Unpickler(io.BytesIO(actual_blob['state']), registry=registry, actors=actors, snapper=None).load()
+    actors2, registry2 = build()
+    expected = _Unpickler(io.BytesIO(expected_blob['state']), registry=registry2, actors=actors2, snapper=None).load()
+    assert semantic_difference(actual, expected) is None
+    assert semantic_difference(actual_blob['carry'], expected_blob['carry']) is None
+
+
+def test_checkpoint_corruption_rejected(days, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    from backend_nautilus.live.warm_checkpoint import bootstrap, load_latest, _identity
+    out = tmp_path / 'out'
+    bootstrap(days, out, '2026-03-10', warmup_days=1)
+    path = out / 'warm_2026-03-10.ckpt'
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 1
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match='checksum'):
+        load_latest(out, _identity())
+
+
+@pytest.mark.parametrize('failure', ['gap', 'boundary'])
+def test_bad_day_rejected(days, tmp_path, monkeypatch, failure):
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    from backend_nautilus.live.warm_checkpoint import bootstrap, extend
+    out = tmp_path / 'out'
+    bootstrap(days, out, '2026-03-10', warmup_days=1)
+    path = days / 'btcusdt/aggTrades/2026-03-11.parquet'
+    frame = pd.read_parquet(path)
+    if failure == 'gap':
+        frame.loc[2:, 'agg_trade_id'] += 1
+    else:
+        frame.loc[0, 'agg_trade_id'] += 1
+    frame.to_parquet(path, index=False)
+    with pytest.raises(ValueError, match='2026-03-11'):
+        extend(days, out)
+    assert not (out / 'warm_2026-03-11.ckpt').exists()
