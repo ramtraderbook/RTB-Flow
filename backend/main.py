@@ -1575,6 +1575,26 @@ async def _initialize_signal_engine(app_state, indicator_source, general_module,
         logger.warning("CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar.")
 
 
+async def _initialize_legacy_indicators(app_state, indicator_source, runtime_loop):
+    """Construye y siembra 3.0/3.1 solo en rollback o shadow."""
+    app_state.general_module = None
+    if indicator_source == 'node':
+        return None, None
+    general = GeneralModule(app_state.rest_client)
+    general.set_database(app_state.db)
+    app_state.general_module = general
+    app_state.indicator_registry.register_module(general)
+    await app_state.indicator_registry.initialize_all()
+    orderflow = OrderFlowModule(registry=app_state.indicator_registry, config=settings)
+    general.set_runtime_loop(runtime_loop)
+    orderflow.set_runtime_loop(runtime_loop)
+    orderflow.set_alert_callback(_on_orderflow_alert)
+    app_state.aggregator.set_period_open_callback(orderflow.on_period_open)
+    app_state.indicator_registry.register_module(orderflow)
+    await orderflow.initialize(rest_client=app_state.rest_client)
+    return general, orderflow
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
@@ -1615,28 +1635,13 @@ async def lifespan(app: FastAPI):
     state.oi_tracker.set_update_callback(_oi_update_callback)
     state.aggregator = TimeframeAggregator(state.delta_acc, on_period_close=_on_period_close)
 
-    # 3.0 — Módulo General de indicadores
-    general_module = GeneralModule(state.rest_client)
-    general_module.set_database(state.db)  # persistencia Volume Profile en SQLite
-    state.general_module = general_module  # H9.2: expuesto para GET /health/pollers
+    # 3.0/3.1 — solo rollback; el registry sigue alojando depth en node.
     state.indicator_registry = IndicatorRegistry()
     state.indicator_registry.set_telemetry(state.telemetry)
-    state.indicator_registry.register_module(general_module)
-    await state.indicator_registry.initialize_all()
-
-    # 3.1 — Módulo Order Flow
-    orderflow_module = OrderFlowModule(
-        registry=state.indicator_registry,
-        config=settings,
-    )
     runtime_loop = asyncio.get_running_loop()
-    general_module.set_runtime_loop(runtime_loop)
-    orderflow_module.set_runtime_loop(runtime_loop)
-    if indicator_source != 'node':
-        orderflow_module.set_alert_callback(_on_orderflow_alert)
-    state.aggregator.set_period_open_callback(orderflow_module.on_period_open)
-    state.indicator_registry.register_module(orderflow_module)
-    await orderflow_module.initialize(rest_client=state.rest_client)
+    general_module, orderflow_module = await _initialize_legacy_indicators(
+        state, indicator_source, runtime_loop
+    )
 
     # 3.2 — Módulo Depth (profundidad de mercado)
     depth_module = DepthModule(
