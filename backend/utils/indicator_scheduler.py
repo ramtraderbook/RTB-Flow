@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 import threading
 import time
 from collections import deque
@@ -62,6 +64,9 @@ class IndicatorScheduler:
         signal_engine: Any | None = None,
         indicator_registry: Any | None = None,
         main_loop: asyncio.AbstractEventLoop | None = None,
+        indicator_source: str = 'legacy',
+        node_client: Any | None = None,
+        newest_exchange_ts: Any | None = None,
     ) -> None:
         """Inicializa buffers thread-safe y métricas del scheduler."""
         self._interval_s = max(interval_s, 0.1)
@@ -77,6 +82,16 @@ class IndicatorScheduler:
         self._depth_module = depth_module
         self._signal_engine = signal_engine
         self._indicator_registry = indicator_registry
+        self._indicator_source = indicator_source
+        self._node_client = node_client
+        self._newest_exchange_ts = newest_exchange_ts or (lambda: None)
+        self._node_keys_lock = threading.Lock()
+        self._node_keys = {'general': set(), 'orderflow': set()}
+        if indicator_source == 'node':
+            contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_indicator_keys.json'
+            contract = json.loads(contract_path.read_text(encoding='utf-8'))
+            for module in self._node_keys:
+                self._node_keys[module].update(contract[module])
 
         self._pending_depth: dict[str, Any] | None = None
         self._pending_mark_price: dict[str, Any] | None = None
@@ -479,9 +494,7 @@ class IndicatorScheduler:
             # ── [SCHED-TIMING] Phase 5: Serialize snapshot ──────────────────
             _p4 = time.perf_counter()
 
-            snapshot: dict[str, Any] = {}
-            if self._indicator_registry:
-                snapshot = self._indicator_registry.get_frontend_snapshot()
+            snapshot = self.frontend_snapshot()
 
             _t_serialize = (time.perf_counter() - _p4) * 1000.0
 
@@ -691,11 +704,39 @@ class IndicatorScheduler:
                         elif isinstance(v, _deque):
                             logger.info("[MEM-TRACK] book_tracker.%s: %s", attr, _fmt_deque(v, attr))
 
+    def node_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Atomically capture source metadata and values, or None in legacy modes."""
+        if self._indicator_source != 'node':
+            return None
+        state, values = (self._node_client.snapshot(self._newest_exchange_ts()) if self._node_client
+                         else ({'fresh': False, 'seq': None, 'age_ms': None}, {}))
+        metadata = {'mode': 'node', **{key: state.get(key) for key in ('fresh', 'seq', 'age_ms')}}
+        return metadata, values if state['fresh'] else {}
+
+    def frontend_snapshot(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Produce the WS snapshot without replacing legacy depth."""
+        if snapshot is None:
+            snapshot = self._indicator_registry.get_frontend_snapshot() if self._indicator_registry else {}
+        if self._indicator_source != 'node':
+            return snapshot
+        metadata, values = self.node_snapshot()
+        result = dict(snapshot)
+        all_values = (self._indicator_registry.get_snapshot()
+                      if self._indicator_registry and hasattr(self._indicator_registry, 'get_snapshot') else snapshot)
+        with self._node_keys_lock:
+            for module in ('general', 'orderflow'):
+                self._node_keys[module].update(all_values.get(module, {}))
+                self._node_keys[module].update(snapshot.get(module, {}))
+                result[module] = {key: values.get(key) for key in self._node_keys[module]}
+        result['indicator_source'] = metadata
+        return result
+
     def get_latest_snapshot(self) -> dict[str, Any] | None:
         """Retorna el último snapshot computado de forma thread-safe."""
         with self._snapshot_lock:
             snapshot = self._latest_snapshot
-            return dict(snapshot) if snapshot is not None else None
+            snapshot = dict(snapshot) if snapshot is not None else None
+        return self.frontend_snapshot(snapshot) if snapshot is not None and self._indicator_source == 'node' else snapshot
 
     def get_stats(self) -> dict[str, Any]:
         """Retorna métricas del scheduler y del buffer pendiente."""

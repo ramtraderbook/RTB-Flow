@@ -87,6 +87,13 @@ def warn_if_live_api_unprotected(host: str, token: str) -> None:
     _warn_if_live_api_unprotected(host, token, logger)
 
 
+_NODE_OI_KEYS = (
+    'oi_current', 'oi_trend_1h', 'oi_trend_4h', 'oi_change_1h_pct',
+    'oi_change_4h_pct', 'oi_change_day_pct', 'oi_high_24h', 'oi_low_24h',
+    'oi_percentile_24h', 'oi_percentile_week', 'oi_divergence', 'oi_flush', 'timestamp',
+)
+
+
 class AppState:
     """Contenedor del estado global de la aplicación.
 
@@ -239,6 +246,15 @@ class AppState:
             return await self.telemetry.measure_async(stage, awaitable, metadata=metadata)
         return await awaitable
 
+    def node_oi_snapshot(self) -> dict | None:
+        """Returns node OI values with freshness, or None in legacy modes."""
+        scheduler = self.indicator_scheduler
+        captured = scheduler.node_snapshot() if scheduler is not None else None
+        if captured is None:
+            return None
+        metadata, values = captured
+        return {**{key: values.get(key) for key in _NODE_OI_KEYS}, 'indicator_source': metadata}
+
     def get_snapshot(self) -> dict:
         """Genera un snapshot completo del estado actual para nuevos clientes WS.
 
@@ -270,6 +286,9 @@ class AppState:
                 oi = self.oi_tracker.current if self.oi_tracker else {}
         else:
             oi = self.oi_tracker.current if self.oi_tracker else {}
+        node_oi = self.node_oi_snapshot()
+        if node_oi is not None:
+            oi = node_oi
         dom = self.dom_processor.last_snapshot
 
         return {
@@ -1498,9 +1517,49 @@ async def _initialize_data_generator() -> bool:
     return True
 
 
+async def _indicator_shadow_loop(client):
+    """Observa ambos registros sin alterar el camino legacy de los consumidores."""
+    from backend.indicators.node_shadow import compare, consumed_keys, write_shadow_line
+
+    while True:
+        await asyncio.sleep(60)
+        try:
+            keys = consumed_keys()
+            newest = state.last_aggtrade_ts_ms or None
+            snapshot = state.indicator_registry.get_snapshot()
+            legacy = {key: value for module in ('general', 'orderflow')
+                      for key, value in snapshot.get(module, {}).items()}
+            # Una sola lectura bajo lock conserva tanto la ausencia como el None explícito.
+            with client._lock:
+                node_state = client._state_locked(newest)
+                node = dict(client._snapshot['values']) if node_state['fresh'] else {}
+            result = compare(legacy, node, keys)
+            record = {'ts_wall_ms': int(time.time() * 1000),
+                      'newest_exchange_ts_ms': newest, 'node_state': node_state, **result}
+            await asyncio.to_thread(write_shadow_line, 'logs', record)
+        except Exception:
+            logger.exception('Error en comparación shadow de indicadores')
+
+
+def _start_indicator_shadow(source=None):
+    from backend.indicators.node_source import NodeSnapshotClient, resolve_indicator_source
+
+    if source is None:
+        source = resolve_indicator_source()
+    if source not in ('shadow', 'node'):
+        return None, None
+    client = NodeSnapshotClient()
+    client.start()
+    task = (asyncio.create_task(_indicator_shadow_loop(client), name='indicator-shadow')
+            if source == 'shadow' else None)
+    return client, task
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
+    from backend.indicators.node_source import resolve_indicator_source
+    indicator_source = resolve_indicator_source()
     # Silenciar loggers de librerías externas que generan spam
     configure_noisy_loggers()
     warn_if_live_api_unprotected(
@@ -1617,6 +1676,7 @@ async def lifespan(app: FastAPI):
             "CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar."
         )
 
+    shadow_client, shadow_task = _start_indicator_shadow(indicator_source)
     state.indicator_scheduler = IndicatorScheduler(
         interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
         general_module=general_module,
@@ -1625,6 +1685,9 @@ async def lifespan(app: FastAPI):
         signal_engine=state.signal_engine,
         indicator_registry=state.indicator_registry,
         main_loop=runtime_loop,
+        indicator_source=indicator_source,
+        node_client=shadow_client,
+        newest_exchange_ts=lambda: state.last_aggtrade_ts_ms,
     )
     # B3 (live-only): el batch de 15 detectores de _on_book_changes corre en
     # el worker thread del scheduler bajo _compute_lock; el hook acota el
@@ -1638,6 +1701,8 @@ async def lifespan(app: FastAPI):
     state.ws_manager_server = ConnectionManager()
     state.ws_manager_server.set_state_provider(state)
     state.ws_manager_server.set_indicator_registry(state.indicator_registry)
+    if indicator_source == 'node':
+        state.ws_manager_server.set_indicator_snapshot_provider(state.indicator_scheduler.frontend_snapshot)
     state.ws_manager_server.set_telemetry(state.telemetry)
     state.ws_manager_server.set_broadcast_queue(state.broadcast_queue)
     state.set_frontend_broadcast_pressure_enabled(settings.frontend_broadcast_pressure_enabled)
@@ -1756,6 +1821,9 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor"),
     ]
 
+    if shadow_task:
+        tasks.append(shadow_task)
+
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")
     logger.info("Streams: %s", " | ".join(settings.stream_urls))
     logger.info(
@@ -1773,6 +1841,8 @@ async def lifespan(app: FastAPI):
         if task and not task.done():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    if shadow_client:
+        await asyncio.to_thread(shadow_client.stop)
     if generator_enabled:
         await cancel_generator_watcher()
 
@@ -1911,6 +1981,10 @@ async def _oi_update_callback(oi_data: dict) -> None:
     if state.signal_engine:
         state.signal_engine.touch_source("open_interest", time.time() * 1000)
     if state.ws_manager_server:
+        node_oi = state.node_oi_snapshot()
+        if node_oi is not None:
+            state.enqueue_ui_update('oi_update', node_oi)
+            return
         # Preferir datos completos del GeneralModule si están disponibles
         if state.indicator_registry:
             general = state.indicator_registry.get_module("general")

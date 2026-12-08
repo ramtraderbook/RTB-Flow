@@ -539,11 +539,76 @@ async def get_liquidations(
     return {"liquidations": liqs, "summary": summary, "summaries_by_tf": summaries_by_tf, "count": len(liqs)}
 
 
+# Node-mode REST uses the same atomic freshness gate as WS/AI.
+def _node_rest(kind: str, timeframe: str | None = None, bars: int = 0, name: str | None = None):
+    import json
+    from pathlib import Path
+    scheduler = getattr(_app_state, 'indicator_scheduler', None)
+    captured = scheduler.node_snapshot() if scheduler is not None else None
+    if captured is None:
+        return None
+    metadata, values = captured
+    contract = json.loads((Path(__file__).resolve().parents[1] / 'indicators/data_rest_keys.json').read_text(encoding='utf-8'))
+    get = values.get
+    result = {}
+    if kind in ('snapshot', 'general', 'orderflow'):
+        snapshot = _app_state.indicator_registry.get_snapshot()
+        for module in ('general', 'orderflow'):
+            snapshot[module] = {key: get(key) for key in snapshot.get(module, {})}
+        if kind == 'snapshot':
+            snapshot['indicator_source'] = metadata
+            return snapshot
+        result = snapshot.get(kind, {})
+    elif kind == 'naked_general':
+        result = {period: get('naked_vpocs_' + period) for period in ('daily', 'weekly', 'monthly')}
+        result['nearest'] = get('naked_vpoc_nearest')
+        result['taps'] = {period: get('naked_vpoc_' + period + '_tap') for period in ('daily', 'weekly', 'monthly')}
+    elif kind in ('bar_stats', 'volume', 'trades', 'delta', 'cvd'):
+        history_key = {'bar_stats': 'bar_stats_4h_history' if timeframe == '4h' else None,
+                       'volume': None, 'trades': None, 'delta': 'delta_history_' + timeframe,
+                       'cvd': 'cvd_history_' + timeframe}[kind]
+        history = get(history_key) if history_key else None
+        result = {'timeframe': timeframe, 'bars': history[-bars:] if isinstance(history, list) else None}
+    elif kind == 'oi':
+        result = {key: get(key) for key in contract['endpoints']['/indicators/general/open-interest']}
+    elif kind in ('profile', 'profile_summary'):
+        def profile(tf):
+            return {field: get(f'{key}_{tf}{suffix}') for field, key, suffix in (
+                ('vpoc','vpoc',''), ('vah','vah',''), ('val','val',''),
+                ('vpoc_position','vpoc','_position'), ('vah_position','vah','_position'), ('val_position','val','_position'),
+                ('vpoc_tap','vpoc','_tap'), ('vah_tap','vah','_tap'), ('val_tap','val','_tap'))}
+        result = ({'timeframe': timeframe, **profile(timeframe)} if kind == 'profile' else
+                  {tf: profile(tf) for tf in ('4h', '1D', '1W', '1M', '6M', '1Y')})
+    elif kind == 'vwap':
+        for period in ('weekly', 'monthly', 'semiannual', 'annual'):
+            prefix = 'vwap_' + period
+            result[period] = {'value': get(prefix), 'deviation_pct': get(prefix + '_dev'), 'position': get(prefix + '_position')}
+            result[period + '_sd'] = {band: get(prefix + '_' + band) for band in ('1sd_upper','1sd_lower','2sd_upper','2sd_lower')}
+        result.update(price_current=get('price_last'), initialized_at=None,
+                      taps={period: get('vwap_' + period + '_tap') for period in ('weekly','monthly','semiannual','annual')})
+    elif kind in ('imbalances', 'absorption', 'footprint'):
+        prefix = {'imbalances':'imbalance_', 'absorption':'absorption_', 'footprint':'footprint_'}[kind]
+        endpoint = f'/indicators/orderflow/{kind}/{{timeframe}}'
+        result = {key: get(key) for key in contract['endpoints'][endpoint] if key.startswith(prefix) and key.endswith('_' + timeframe)}
+    elif kind == 'trapped':
+        # Registry zone lists are truncated to ten; this endpoint promises up to twenty.
+        result = {tf: {'longs': None, 'shorts': None} for tf in TIMEFRAMES}
+    elif kind == 'naked_orderflow':
+        result = {'current_price': get('price_last'), 'naked_vpocs': None, 'summary': None}
+    elif kind == 'single':
+        result = {'name': name, 'value': get(name), 'timestamp': None, 'timeframe': None}
+    result['indicator_source'] = metadata
+    return result
+
+
 # ── Indicator endpoints ────────────────────────────────────────────────
 
 @router.get("/indicators/snapshot")
 async def get_indicators_snapshot() -> dict:
     """Snapshot completo de todos los módulos de indicadores."""
+    node_result = _node_rest('snapshot')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {}
     return _app_state.indicator_registry.get_snapshot()
@@ -552,6 +617,9 @@ async def get_indicators_snapshot() -> dict:
 @router.get("/indicators/general")
 async def get_general_indicators() -> dict:
     """Todos los indicadores del módulo general."""
+    node_result = _node_rest('general')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="Módulo general no inicializado")
     module = _app_state.indicator_registry.get_module("general")
@@ -563,6 +631,9 @@ async def get_general_indicators() -> dict:
 @router.get("/indicators/general/naked-vpocs")
 async def get_naked_vpocs() -> dict:
     """Naked VPOCs categorizados por período + nearest + estado de taps."""
+    node_result = _node_rest('naked_general')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"daily": [], "weekly": [], "monthly": [], "nearest": None, "taps": {"daily": False, "weekly": False, "monthly": False}}
     module = _app_state.indicator_registry.get_module("general")
@@ -589,6 +660,9 @@ async def get_bar_stats(
     """Últimas N barras de bar statistics para un timeframe."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('bar_stats', timeframe, bars)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"timeframe": timeframe, "bars": []}
     module = _app_state.indicator_registry.get_module("general")
@@ -606,6 +680,9 @@ async def get_volume_analysis(
     """Historial de análisis de volumen para un timeframe."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('volume', timeframe, bars)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"timeframe": timeframe, "bars": []}
     module = _app_state.indicator_registry.get_module("general")
@@ -623,6 +700,9 @@ async def get_trade_activity(
     """Historial de actividad de trades para un timeframe."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('trades', timeframe, bars)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"timeframe": timeframe, "bars": []}
     module = _app_state.indicator_registry.get_module("general")
@@ -635,6 +715,9 @@ async def get_trade_activity(
 @router.get("/indicators/general/open-interest")
 async def get_open_interest() -> dict:
     """Indicadores completos de Open Interest."""
+    node_result = _node_rest('oi')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="No inicializado")
     module = _app_state.indicator_registry.get_module("general")
@@ -672,6 +755,9 @@ async def get_volume_profile(timeframe: str) -> dict:
             status_code=400,
             detail="Timeframe debe ser 4h, 1D, 1W, 1M, 6M o 1Y",
         )
+    node_result = _node_rest('profile', timeframe)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="No inicializado")
     module = _app_state.indicator_registry.get_module("general")
@@ -700,6 +786,9 @@ async def get_volume_profile(timeframe: str) -> dict:
 @router.get("/indicators/general/volume-profile-summary")
 async def get_volume_profile_summary() -> dict:
     """Resumen de VPOC/VAH/VAL/position/tap para todos los timeframes."""
+    node_result = _node_rest('profile_summary')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="No inicializado")
     module = _app_state.indicator_registry.get_module("general")
@@ -727,6 +816,9 @@ async def get_volume_profile_summary() -> dict:
 @router.get("/indicators/general/vwap-multiperiod")
 async def get_vwap_multiperiod() -> dict:
     """VWAPs multi-período: semanal, mensual, semestral, anual."""
+    node_result = _node_rest('vwap')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="Módulo general no inicializado")
     module = _app_state.indicator_registry.get_module("general")
@@ -779,6 +871,9 @@ async def get_vwap_multiperiod() -> dict:
 @router.get("/indicators/general/{indicator_name}")
 async def get_general_indicator(indicator_name: str) -> dict:
     """Un indicador específico del módulo general."""
+    node_result = _node_rest('single', name=indicator_name)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="Módulo general no inicializado")
     module = _app_state.indicator_registry.get_module("general")
@@ -795,6 +890,9 @@ async def get_general_indicator(indicator_name: str) -> dict:
 @router.get("/indicators/orderflow")
 async def get_orderflow_indicators() -> dict:
     """Todos los indicadores del módulo orderflow."""
+    node_result = _node_rest('orderflow')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="Módulo orderflow no inicializado")
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -811,6 +909,9 @@ async def get_delta_history(
     """Historial de deltas por barra."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('delta', timeframe, bars)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"timeframe": timeframe, "bars": []}
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -828,6 +929,9 @@ async def get_cvd_history(
     """Historial de CVD por barra."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('cvd', timeframe, bars)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"timeframe": timeframe, "bars": []}
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -842,6 +946,9 @@ async def get_imbalances(timeframe: str) -> dict:
     """Imbalances del último periodo."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('imbalances', timeframe)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {}
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -855,6 +962,9 @@ async def get_absorption(timeframe: str) -> dict:
     """Estado de absorción para un timeframe."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('absorption', timeframe)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {}
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -866,6 +976,9 @@ async def get_absorption(timeframe: str) -> dict:
 @router.get("/indicators/orderflow/trapped-traders")
 async def get_trapped_traders() -> dict:
     """Zonas de traders atrapados."""
+    node_result = _node_rest('trapped')
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {"longs": [], "shorts": []}
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -882,6 +995,9 @@ async def get_footprint(timeframe: str) -> dict:
     """Footprint completo de la última barra."""
     if timeframe not in TIMEFRAMES:
         raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+    node_result = _node_rest('footprint', timeframe)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         return {}
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -901,6 +1017,11 @@ async def get_naked_vpocs_cross(
         timeframe: Filtrar por TF (5m/15m/1h/4h/1D). Si no se indica, todos.
         max_distance: % máximo de distancia desde el precio actual.
     """
+    node_result = _node_rest('naked_orderflow')
+    if node_result is not None:
+        if timeframe and timeframe not in TIMEFRAMES:
+            raise HTTPException(status_code=400, detail=f"Timeframe inválido: {list(TIMEFRAMES.keys())}")
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="Módulo orderflow no inicializado")
     module = _app_state.indicator_registry.get_module("orderflow")
@@ -947,6 +1068,9 @@ async def get_naked_vpocs_cross(
 @router.get("/indicators/orderflow/{indicator_name}")
 async def get_orderflow_indicator(indicator_name: str) -> dict:
     """Un indicador específico del módulo orderflow."""
+    node_result = _node_rest('single', name=indicator_name)
+    if node_result is not None:
+        return node_result
     if not _app_state or not _app_state.indicator_registry:
         raise HTTPException(status_code=503, detail="Módulo orderflow no inicializado")
     module = _app_state.indicator_registry.get_module("orderflow")

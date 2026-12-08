@@ -32,11 +32,13 @@ class MarketDataCollector:
         self.state = state
         self._used_indicators: list[str] = []
         self._omitted_indicators: list[dict[str, str]] = []
+        self._node_values: dict | None = None
 
     def _get(self, module: str, indicator: str, gaps: list[str], record_gap: bool = True) -> Any:
         """Obtiene un indicador del registry con manejo de errores."""
         try:
-            val = self.registry.get(module, indicator)
+            val = (self._node_values.get(indicator) if self._node_values is not None and module in ('general', 'orderflow')
+                   else self.registry.get(module, indicator))
         except Exception:
             if record_gap:
                 gaps.append(f"{module}.{indicator}")
@@ -76,6 +78,11 @@ class MarketDataCollector:
         self._omitted_indicators = []
         gaps: list[str] = []
         snap: dict[str, Any] = {}
+        scheduler = getattr(self.state, 'indicator_scheduler', None)
+        captured = scheduler.node_snapshot() if scheduler is not None else None
+        self._node_values = captured[1] if captured is not None else None
+        if captured is not None:
+            snap['indicator_source'] = captured[0]
 
         # ── INVENTARIO V2 ────────────────────────────────────────────────
         self._omit(
@@ -152,7 +159,7 @@ class MarketDataCollector:
         # Intentar desde registry primero, luego fallback al state
         price_last = self._get("general", "price_last", [], record_gap=False)
         price_last_from_registry = price_last is not None
-        if price_last is None and self.state:
+        if price_last is None and self.state and self._node_values is None:
             price_last = getattr(self.state, "last_price", None)
         if price_last is None:
             gaps.append("general.price_last")
@@ -161,7 +168,7 @@ class MarketDataCollector:
 
         price_mark = self._get("general", "mark_price", [], record_gap=False)
         price_mark_from_registry = price_mark is not None
-        if price_mark is None and self.state:
+        if price_mark is None and self.state and self._node_values is None:
             price_mark = getattr(self.state, "last_mark_price", None)
         if price_mark is None:
             gaps.append("general.mark_price")
@@ -170,7 +177,7 @@ class MarketDataCollector:
 
         funding_rate = self._get("general", "funding_rate", [], record_gap=False)
         funding_rate_from_registry = funding_rate is not None
-        if funding_rate is None and self.state:
+        if funding_rate is None and self.state and self._node_values is None:
             funding_rate = getattr(self.state, "funding_rate", None)
         if funding_rate is None:
             gaps.append("general.funding_rate")
@@ -179,7 +186,7 @@ class MarketDataCollector:
 
         next_funding_time = self._get("general", "next_funding_time", [], record_gap=False)
         next_funding_time_from_registry = next_funding_time is not None
-        if next_funding_time is None and self.state:
+        if next_funding_time is None and self.state and self._node_values is None:
             next_funding_time = getattr(self.state, "next_funding_time", None)
         if next_funding_time is None:
             gaps.append("general.next_funding_time")
@@ -460,7 +467,8 @@ class MarketDataCollector:
         # SweepDetector publica sweep_recent_list, no sweeps_recent. Se
         # conserva el nombre de snapshot "sweeps_recent" (base key de
         # _INDICATOR_META/prompt) — solo cambia la clave real de origen.
-        snap["sweeps_recent"] = self._get("orderflow", "sweep_recent_list", gaps) or []
+        sweeps = self._get("orderflow", "sweep_recent_list", gaps)
+        snap["sweeps_recent"] = sweeps if self._node_values is not None else sweeps or []
 
         # ── ORDER FLOW — TRAPPED TRADERS ──────────────────────────────────
         # TrappedTraderDetector publica trapped_longs_zones_{tf}/
@@ -469,8 +477,10 @@ class MarketDataCollector:
         # AMBOS 4h y 1h; prompt_builder.py renderiza una sola tabla con
         # columna de TF (4h antes que 1h).
         for tf in ["4h", "1h"]:
-            snap[f"trapped_longs_zones_{tf}"] = self._get("orderflow", f"trapped_longs_zones_{tf}", gaps) or []
-            snap[f"trapped_shorts_zones_{tf}"] = self._get("orderflow", f"trapped_shorts_zones_{tf}", gaps) or []
+            for side in ('longs', 'shorts'):
+                key = f'trapped_{side}_zones_{tf}'
+                zones = self._get('orderflow', key, gaps)
+                snap[key] = zones if self._node_values is not None else zones or []
 
         # ── ORDER FLOW — FOOTPRINT ────────────────────────────────────────
         for tf in ["1h", "4h"]:
@@ -520,10 +530,11 @@ class MarketDataCollector:
         # mezclados, sin filtrar), no aggressive_recent_whales. El header del
         # prompt dice "whales ≥ 0.1 BTC" — filtrar acá a category == "WHALE"
         # (LARGE ≥0.01 BTC quedaría afuera).
-        _aggressive_recent = self._get("orderflow", "aggressive_recent_list", gaps) or []
-        snap["aggressive_recent_whales"] = [
-            order for order in _aggressive_recent if order.get("category") == "WHALE"
-        ]
+        _aggressive_recent = self._get("orderflow", "aggressive_recent_list", gaps)
+        snap["aggressive_recent_whales"] = (
+            None if _aggressive_recent is None and self._node_values is not None else
+            [order for order in (_aggressive_recent or []) if order.get("category") == "WHALE"]
+        )
 
         # ── METADATA ──────────────────────────────────────────────────────
         snap["collected_at"] = datetime.now(timezone.utc).isoformat()

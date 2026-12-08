@@ -248,17 +248,19 @@ export default function useWebSocket() {
     indicatorBufferRef.current = null
 
     const s = useStore.getState()
-    if (buffered.general || buffered.orderflow || buffered.depth) {
-      s.loadIndicators(buffered)
+    const { indicator_source, ...modules } = buffered
+    if (indicator_source !== undefined) s.setIndicatorSource(indicator_source)
+    if (modules.general || modules.orderflow || modules.depth) {
+      s.loadIndicators(modules)
       return
     }
 
-    if (buffered.indicators) {
-      s.loadIndicators({ general: buffered.indicators })
+    if (modules.indicators) {
+      s.loadIndicators({ general: modules.indicators })
       return
     }
 
-    s.updateIndicators({ general: buffered })
+    s.updateIndicators({ general: modules })
   }
 
   const scheduleIndicatorFlush = () => {
@@ -503,7 +505,7 @@ export default function useWebSocket() {
             // arriving within the same 150ms flush window are all preserved.
             s.touchMarketData()
             const prev = indicatorBufferRef.current || {}
-            const merged: Record<string, any> = { ...prev }
+            const merged: Record<string, any> = { ...prev, indicator_source: data.indicator_source ?? null }
             for (const [k, v] of Object.entries(data)) {
               if (v && typeof v === 'object' && !Array.isArray(v)
                   && merged[k] && typeof merged[k] === 'object') {
@@ -554,6 +556,7 @@ export default function useWebSocket() {
 
           case 'snapshot': {
             const snap: Record<string, any> = {}
+            snap.indicatorSource = data.indicator_source ?? data.indicators?.indicator_source ?? null
 
             // Precio (en snapshot, price es el float directo, no un objeto)
             snap.price = normalizePrice({

@@ -18,6 +18,7 @@ import {
 import { SortableContext, verticalListSortingStrategy, sortableKeyboardCoordinates } from '@dnd-kit/sortable'
 import { useShallow } from 'zustand/react/shallow'
 import useHotkeys from '../hooks/useHotkeys'
+import useStore from '../hooks/useStore'
 import useUiStore, { type ColumnId } from '../stores/uiStore'
 import useWorkspaceStore, { orderedPanelIds, resolveDragEndAction, type Placement, type DragEndAction } from '../stores/workspaceStore'
 import { COLUMN_TRACKS } from '../config/layoutPresets'
@@ -45,13 +46,32 @@ import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 // column-5-only visibility picker, are both untouched by the widening).
 const COLUMN5_TABLES = panelsForColumn(5)
 
+// Only panels consuming node indicators are dimmed; capture and depth stay live.
+const NODE_INDICATOR_PANELS = new Set([
+  'panel-whale-pct', 'panel-volume', 'panel-trades',
+  'panel-levels', 'panel-vwap', 'panel-vp', 'panel-oi', 'panel-netpos',
+  'panel-delta', 'panel-cvd', 'panel-imbalance', 'panel-absorption',
+  'panel-liq', 'panel-trapped', 'panel-sweeps',
+])
+
+function useIndicatorOpacity(panelId: string) {
+  const stale = useStore((s) => s.indicatorSource?.mode === 'node' && !s.indicatorSource.fresh)
+  return stale && NODE_INDICATOR_PANELS.has(panelId) ? 0.55 : 1
+}
+
+function IndicatorPanel({ id, style, children }: { id: string, style: React.CSSProperties, children: ReactNode }) {
+  const opacity = useIndicatorOpacity(id)
+  return <div id={id} style={{ ...style, opacity, transition: 'opacity 0.3s ease' }}>{children}</div>
+}
+
 // Memoized wrapper so an unrelated parent re-render (e.g. header state) does not
 // cascade into all 15 table components. `t` comes from the module-level constant
 // so its reference is always stable — shallow comparison always short-circuits.
 const Col5TableCell = memo(function Col5TableCell({ t }: { t: any }) {
   const Cmp = t.Component
+  const opacity = useIndicatorOpacity(t.panelId)
   return (
-    <div id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0 }}>
+    <div id={t.panelId} className={t.shell || undefined} style={{ flexShrink: 0, opacity, transition: 'opacity 0.3s ease' }}>
       <ErrorBoundary name={t.label}>
         <Cmp />
       </ErrorBoundary>
@@ -66,8 +86,9 @@ const Col5TableCell = memo(function Col5TableCell({ t }: { t: any }) {
 // touched by this addition.
 const PanelCell = memo(function PanelCell({ def }: { def: PanelDef }) {
   const Cmp = def.Component
+  const opacity = useIndicatorOpacity(def.panelId)
   return (
-    <div id={def.panelId} className={def.shell || undefined} style={{ flexShrink: 0 }}>
+    <div id={def.panelId} className={def.shell || undefined} style={{ flexShrink: 0, opacity, transition: 'opacity 0.3s ease' }}>
       <ErrorBoundary name={def.label}>
         <Cmp {...(def.props || {})} />
       </ErrorBoundary>
@@ -848,11 +869,11 @@ export default function TradingPage() {
                   </ErrorBoundary>
                 </div>
                 {/* Panel de percentiles whale */}
-                <div id="panel-whale-pct" style={{ flex: '0 0 auto', overflow: 'hidden' }}>
+                <IndicatorPanel id="panel-whale-pct" style={{ flex: '0 0 auto', overflow: 'hidden' }}>
                   <ErrorBoundary name="Whale Percentiles">
                     <WhalePercentiles />
                   </ErrorBoundary>
-                </div>
+                </IndicatorPanel>
               </div>
 
               {/* Columna 2 — DOM + OB Depth */}
@@ -878,11 +899,11 @@ export default function TradingPage() {
                 overflow: 'hidden',
                 minWidth: '400px',
               }}>
-                <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
+                <IndicatorPanel id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
                   <ErrorBoundary name="Live Footprint">
                     <FootprintLiveTable />
                   </ErrorBoundary>
-                </div>
+                </IndicatorPanel>
                 <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
                   <ErrorBoundary name="Passive Levels">
                     <DomPanel />
@@ -904,16 +925,16 @@ export default function TradingPage() {
                     <SignalsHistoryPanel />
                   </ErrorBoundary>
                 </div>
-                <div id="panel-volume" style={{ flexShrink: 0, overflow: 'hidden' }}>
+                <IndicatorPanel id="panel-volume" style={{ flexShrink: 0, overflow: 'hidden' }}>
                   <ErrorBoundary name="Volume Analysis">
                     <VolumeAnalysisTable />
                   </ErrorBoundary>
-                </div>
-                <div id="panel-trades" style={{ flexShrink: 0, overflow: 'hidden' }}>
+                </IndicatorPanel>
+                <IndicatorPanel id="panel-trades" style={{ flexShrink: 0, overflow: 'hidden' }}>
                   <ErrorBoundary name="Trade Activity">
                     <TradeActivityTable />
                   </ErrorBoundary>
-                </div>
+                </IndicatorPanel>
               </div>
 
               {/* Columna 5 — Indicadores configurables por el usuario */}

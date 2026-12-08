@@ -35,6 +35,8 @@ export default function Header() {
   const profile = getAppProfile()
   const price = useStore((s) => s.price)
   const general = useStore(useShallow((s) => pickByPrefix(s.indicators?.general || {}, HEADER_GENERAL_PREFIXES)))
+  const indicatorSource = useStore((s) => s.indicatorSource)
+  const nodeStale = indicatorSource?.mode === 'node' && !indicatorSource.fresh
   const connected = useStore((s) => s.connected)
   const connectedAt = useStore((s) => s.connectedAt)
   const lastHeartbeatAt = useStore((s) => s.lastHeartbeatAt)
@@ -313,9 +315,9 @@ export default function Header() {
               {price.mark ? formatNumber(price.mark, 2) : '—'}
             </span>
           </span>
-          <span className="hidden text-fg-dim text-xs lg:inline">
+          <span className="hidden text-fg-dim text-xs lg:inline" style={{ opacity: nodeStale ? 0.55 : 1, transition: 'opacity 0.3s ease' }}>
             Funding: <span style={{ color: general.funding_rate_current >= 0 ? '#22c55e' : '#f43f5e' }}>
-              {general.funding_rate_current != null ? formatNumber(general.funding_rate_current, 4) : price.funding_rate != null ? formatNumber(price.funding_rate, 4) : '0,0000'}%
+              {nodeStale ? '—' : general.funding_rate_current != null ? formatNumber(general.funding_rate_current, 4) : price.funding_rate != null ? formatNumber(price.funding_rate, 4) : '0,0000'}%
             </span>
             <span className="hidden xl:inline">
               {' | '}
@@ -332,6 +334,11 @@ export default function Header() {
 
       {/* Derecha: alertas + estado conexión */}
       <div className="flex shrink-0 items-center gap-3 justify-end">
+        {indicatorSource?.mode === 'node' && (
+          <span className="font-mono text-[10px]" style={{ color: nodeStale ? '#f59e0b' : '#22c55e' }}>
+            {nodeStale ? `Indicadores sin actualizar (${indicatorSource.age_ms == null ? '—' : fmtAge(indicatorSource.age_ms)})` : 'Indicadores: Motor Rust'}
+          </span>
+        )}
         {/* Keep the Trading controls reachable regardless of the active layout preset. */}
         {profile !== 'lab' && (
           <>
