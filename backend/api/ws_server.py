@@ -171,6 +171,9 @@ class ConnectionManager:
         """Registra el IndicatorRegistry para forzar indicator_update tras snapshot."""
         self._indicator_registry = registry
 
+    def set_indicator_snapshot_provider(self, provider: Any) -> None:
+        self._indicator_snapshot_provider = provider
+
     def set_telemetry(self, telemetry: Any) -> None:
         """Registra la telemetría runtime para medir broadcasts y snapshots."""
         self._telemetry = telemetry
@@ -272,6 +275,12 @@ class ConnectionManager:
             if is_websocket_disconnected(websocket):
                 return
 
+            # En modo node, no enviar indicadores legacy en el snapshot inicial.
+            provider = getattr(self, '_indicator_snapshot_provider', None)
+            if provider:
+                snapshot = dict(snapshot)
+                snapshot['indicators'] = provider(snapshot.get('indicators', {}))
+
             # Serializar en executor para no bloquear el event loop
             loop = asyncio.get_event_loop()
             payload = {"type": "snapshot", "data": sanitize_json_payload(snapshot)}
@@ -290,7 +299,9 @@ class ConnectionManager:
 
             # Forzar indicator_update inmediato con indicadores completos
             if self._indicator_registry:
-                ind_snapshot = self._indicator_registry.get_frontend_snapshot()
+                provider = getattr(self, '_indicator_snapshot_provider', None)
+                ind_snapshot = (provider() if provider else
+                                self._indicator_registry.get_frontend_snapshot())
                 if ind_snapshot:
                     await asyncio.sleep(0.1)
                     await self._send_to_single(
