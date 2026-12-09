@@ -1569,7 +1569,6 @@ async def lifespan(app: FastAPI):
     state.indicator_registry.set_telemetry(state.telemetry)
     runtime_loop = asyncio.get_running_loop()
     state.general_module = None
-    general_module, orderflow_module = None, None
 
     # 3.2 — Módulo Depth (profundidad de mercado)
     depth_module = DepthModule(
@@ -1612,10 +1611,7 @@ async def lifespan(app: FastAPI):
     node_client = _start_indicator_node_client()
     state.indicator_scheduler = IndicatorScheduler(
         interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
-        general_module=general_module,
-        orderflow_module=orderflow_module,
         depth_module=depth_module,
-        signal_engine=state.signal_engine,
         indicator_registry=state.indicator_registry,
         main_loop=runtime_loop,
         indicator_source=indicator_source,

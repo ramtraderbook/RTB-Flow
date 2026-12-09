@@ -12,7 +12,7 @@ from backend.utils.indicator_scheduler import IndicatorScheduler
 def test_signal_startup_and_scheduler():
     state = main.AppState()
     assert state.signal_engine is None
-    scheduler = IndicatorScheduler(signal_engine=MagicMock(), indicator_source='node')
+    scheduler = IndicatorScheduler(indicator_source='node')
     scheduler._run_async_on_main_loop = MagicMock()
     scheduler._compute_cycle_sync()
     scheduler._run_async_on_main_loop.assert_not_called()

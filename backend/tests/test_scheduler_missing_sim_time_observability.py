@@ -56,7 +56,7 @@ def _trades(n: int) -> list[dict]:
 def test_missing_sim_time_error_drops_only_the_offending_trade() -> None:
     """The rest of the batch must still be processed after a mid-cycle raise."""
     module = _RaisingOnFirstTradeModule()
-    scheduler = IndicatorScheduler(interval_s=2.0, general_module=module)
+    scheduler = IndicatorScheduler(interval_s=2.0, depth_module=module)
     scheduler.push_trades(_trades(5))
 
     # Must NOT raise — per-trade isolation catches MissingSimTimeError.
@@ -84,7 +84,7 @@ def test_missing_sim_time_error_logs_wiring_bug_with_dropped_count() -> None:
     target_logger.addHandler(handler)
     try:
         module = _RaisingOnFirstTradeModule()
-        scheduler = IndicatorScheduler(interval_s=2.0, general_module=module)
+        scheduler = IndicatorScheduler(interval_s=2.0, depth_module=module)
         scheduler.push_trades(_trades(3))
 
         scheduler._compute_cycle_sync()
@@ -111,7 +111,7 @@ def test_other_exceptions_are_not_swallowed_by_the_missing_sim_time_guard() -> N
         pass
 
     module = _RaisingOnFirstTradeModule(exc_cls=SomeOtherBug)
-    scheduler = IndicatorScheduler(interval_s=2.0, general_module=module)
+    scheduler = IndicatorScheduler(interval_s=2.0, depth_module=module)
     scheduler.push_trades(_trades(3))
 
     with pytest.raises(SomeOtherBug):
@@ -122,7 +122,7 @@ def test_missing_sim_time_log_is_rate_limited_across_cycles() -> None:
     """A second cycle immediately after the first must NOT re-log within
     the rate-limit window."""
     module = _RaisingOnFirstTradeModule()
-    scheduler = IndicatorScheduler(interval_s=2.0, general_module=module)
+    scheduler = IndicatorScheduler(interval_s=2.0, depth_module=module)
 
     scheduler.push_trades(_trades(2))
     scheduler._compute_cycle_sync()
@@ -130,7 +130,7 @@ def test_missing_sim_time_log_is_rate_limited_across_cycles() -> None:
     assert first_log_ts > 0.0
 
     module2 = _RaisingOnFirstTradeModule()
-    scheduler._general_module = module2
+    scheduler._depth_module = module2
     scheduler.push_trades(_trades(2))
     scheduler._compute_cycle_sync()
 
