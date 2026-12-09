@@ -156,6 +156,43 @@ def test_bootstrap_extend_and_context(days, tmp_path, monkeypatch, lane):
     assert semantic_difference(actual_blob['carry'], expected_blob['carry']) is None
 
 
+def test_retention_after_verified_extend(tmp_path, monkeypatch):
+    from backend_nautilus.live import warm_checkpoint as wc
+    identity = {'code_hash': 'hash', 'native_slots': [], 'native_binary_sha256': None}
+    monkeypatch.setattr(wc, '_identity', lambda: identity)
+    def save(day):
+        wc._save(tmp_path, day, {'day': day}, dict(identity, symbol='BTCUSDT',
+                 start_day='2026-01-01', end_day=day))
+    save('2026-01-01')
+    monkeypatch.setattr(wc, '_run', lambda data, out, start, end, *args: save(str(end)))
+    for _ in range(3):
+        result = wc.extend(tmp_path, tmp_path)
+    assert result == {'retained': ['2026-01-03', '2026-01-04'], 'removed': ['2026-01-02']}
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        'warm_2026-01-03.ckpt', 'warm_2026-01-03.json',
+        'warm_2026-01-04.ckpt', 'warm_2026-01-04.json']
+    result = wc.extend(tmp_path, tmp_path, keep=1)
+    assert result == {'retained': ['2026-01-05'], 'removed': ['2026-01-03', '2026-01-04']}
+    with pytest.raises(ValueError):
+        wc.extend(tmp_path, tmp_path, keep=0)
+
+
+def test_failed_extend_never_prunes(tmp_path, monkeypatch):
+    from backend_nautilus.live import warm_checkpoint as wc
+    identity = {'code_hash': 'hash', 'native_slots': [], 'native_binary_sha256': None}
+    monkeypatch.setattr(wc, '_identity', lambda: identity)
+    for day in ('2026-01-01', '2026-01-02', '2026-01-03'):
+        wc._save(tmp_path, day, {}, dict(identity, symbol='BTCUSDT', start_day='2026-01-01', end_day=day))
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    def fail(*args):
+        wc._save(tmp_path, '2026-01-04', {}, dict(identity, symbol='BTCUSDT', start_day='2026-01-01', end_day='2026-01-04'))
+        (tmp_path / 'warm_2026-01-04.ckpt').write_bytes(b'corrupt')
+    monkeypatch.setattr(wc, '_run', fail)
+    with pytest.raises(ValueError, match='checksum'):
+        wc.extend(tmp_path, tmp_path)
+    assert all((tmp_path / name).read_bytes() == contents for name, contents in before.items())
+
+
 def test_checkpoint_corruption_rejected(days, tmp_path, monkeypatch):
     monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
     from backend_nautilus.live.warm_checkpoint import bootstrap, load_latest, _identity

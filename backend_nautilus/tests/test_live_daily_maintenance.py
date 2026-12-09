@@ -27,6 +27,7 @@ def test_order_retry_validation_and_no_overwrite(tmp_path):
         day = date.fromisoformat(checkpoint['day']).toordinal() + 1
         checkpoint.update(day=date.fromordinal(day).isoformat(), id=checkpoint['id'] + 2)
         extended.append(checkpoint['day'])
+        return {'retained': [checkpoint['day']], 'removed': ['older']}
     job = DailyMaintenance(data, state, download=download, latest=latest, extend=extend, today=lambda: date(2026, 1, 5))
     job.run_once()
     assert calls == ['2026-01-02', '2026-01-03']
@@ -37,6 +38,8 @@ def test_order_retry_validation_and_no_overwrite(tmp_path):
     assert extended == ['2026-01-02', '2026-01-03', '2026-01-04']
     assert (folder / '2026-01-01.parquet').read_bytes() == b'existing'
     assert job.health()['checkpoint_day'] == '2026-01-04'
+    assert job.health()['retained'] == ['2026-01-04']
+    assert job.health()['removed'] == ['older']
 
 
 @pytest.mark.parametrize('outcome', ['match', 'mismatch', 'unavailable'])
@@ -172,6 +175,81 @@ def test_closed_day_uses_utc_not_local_date(tmp_path, monkeypatch):
     job.run_once(downloads_only=True)
     assert calls == ['2026-12-06']
     assert job.health()['pending_days'] == ['2026-12-06']
+
+
+def test_tape_retention_requires_checkpoint_and_data(tmp_path, monkeypatch, caplog):
+    data = tmp_path / 'data'
+    tape = data / 'btcusdt' / 'aggTrades_tape'
+    folder = data / 'btcusdt' / 'aggTrades'
+    folder.mkdir(parents=True)
+    for day in range(1, 13):
+        name = f'2026-01-{day:02d}'
+        (tape / name).mkdir(parents=True)
+        (tape / name / 'segment').write_bytes(b'tape')
+        if day != 2:
+            (folder / f'{name}.parquet').write_bytes(b'data')
+    job = DailyMaintenance(data, tmp_path / 'state', latest=lambda: {'day': '2026-01-09', 'id': 1},
+                           extend=lambda: None, today=lambda: date(2026, 1, 10))
+    def compare(day, target):
+        if day == '2026-01-03':
+            return {'status': 'mismatch', 'id': 1, 'field': 'price'}
+        return {'status': 'match'}
+    monkeypatch.setattr(job, '_compare_tape', compare)
+    job.run_once()
+    assert job.health()['tape_removed_days'] == ['2026-01-01', '2026-01-04', '2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08']
+    assert sorted(p.name for p in tape.iterdir()) == ['2026-01-02', '2026-01-03', '2026-01-09', '2026-01-10', '2026-01-11', '2026-01-12']
+    assert 'mismatch' in caplog.text.lower()
+
+
+def test_tape_retention_keeps_recent_two_even_if_old(tmp_path, monkeypatch):
+    data = tmp_path / 'data'
+    tape = data / 'btcusdt' / 'aggTrades_tape'
+    folder = data / 'btcusdt' / 'aggTrades'
+    folder.mkdir(parents=True)
+    for day in range(1, 4):
+        name = f'2026-01-{day:02d}'
+        (tape / name).mkdir(parents=True)
+        (folder / f'{name}.parquet').write_bytes(b'data')
+    job = DailyMaintenance(data, tmp_path / 'state', latest=lambda: {'day': '2026-01-09', 'id': 1},
+                           today=lambda: date(2026, 1, 10))
+    monkeypatch.setattr(job, '_compare_tape', lambda *args: {'status': 'match'})
+    job.run_once()
+    assert job.health()['tape_removed_days'] == ['2026-01-01']
+    assert sorted(p.name for p in tape.iterdir()) == ['2026-01-02', '2026-01-03']
+
+
+def test_tape_retention_does_not_run_on_maintenance_error(tmp_path):
+    tape = tmp_path / 'btcusdt' / 'aggTrades_tape'
+    for day in range(1, 4):
+        (tape / f'2026-01-{day:02d}').mkdir(parents=True)
+    def latest():
+        raise ValueError('checkpoint unavailable')
+    job = DailyMaintenance(tmp_path, tmp_path / 'state', latest=latest)
+    job.run_once()
+    assert job.health()['last_error']
+    assert job.health()['tape_removed_days'] == []
+    assert len(list(tape.iterdir())) == 3
+
+
+def test_tape_comparison_error_aborts_all_removal(tmp_path, monkeypatch):
+    data = tmp_path / 'data'
+    tape = data / 'btcusdt' / 'aggTrades_tape'
+    folder = data / 'btcusdt' / 'aggTrades'
+    folder.mkdir(parents=True)
+    for day in range(1, 5):
+        name = f'2026-01-{day:02d}'
+        (tape / name).mkdir(parents=True)
+        (folder / f'{name}.parquet').write_bytes(b'data')
+    job = DailyMaintenance(data, tmp_path / 'state', latest=lambda: {'day': '2026-01-09', 'id': 1},
+                           today=lambda: date(2026, 1, 10))
+    def compare(day, target):
+        if day == '2026-01-02':
+            raise ValueError('comparison failed')
+        return {'status': 'match'}
+    monkeypatch.setattr(job, '_compare_tape', compare)
+    job.run_once()
+    assert job.health()['tape_removed_days'] == []
+    assert len(list(tape.iterdir())) == 4
 
 
 def test_thread_survives_exception(tmp_path):

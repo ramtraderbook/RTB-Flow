@@ -195,8 +195,31 @@ def bootstrap(data_dir, out_dir, end_day, warmup_days=60, symbol='BTCUSDT'):
     _run(data_dir, out_dir, end - timedelta(days=warmup_days-1), end, symbol)
 
 
-def extend(data_dir, out_dir):
-    payload, manifest = load_latest(out_dir, _identity())
+def extend(data_dir, out_dir, keep=2):
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+        raise ValueError('keep must be an integer >= 1')
+    identity = _identity()
+    payload, manifest = load_latest(out_dir, identity)
     start = date.fromisoformat(manifest['start_day'])
     end = date.fromisoformat(manifest['end_day']) + timedelta(days=1)
     _run(data_dir, out_dir, start, end, manifest['symbol'], payload, manifest)
+    _, verified = load_latest(out_dir, identity)
+    if verified['end_day'] != str(end):
+        raise ValueError('checkpoint did not advance')
+    pairs = []
+    for path in Path(out_dir).glob('warm_*.ckpt'):
+        day = path.stem[5:]
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                continue
+        except ValueError:
+            continue
+        if path.with_suffix('.json').is_file():
+            pairs.append((day, path))
+    pairs.sort()
+    removed = pairs[:-keep]
+    for _, path in removed:
+        path.unlink()
+        path.with_suffix('.json').unlink()
+    return {'retained': [day for day, _ in pairs[-keep:]],
+            'removed': [day for day, _ in removed]}
