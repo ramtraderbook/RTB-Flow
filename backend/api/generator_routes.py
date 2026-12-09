@@ -2959,6 +2959,53 @@ async def get_catalog() -> list[dict]:
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
 
+def _preflight_cost_bound(body, model, fallback_model=None):
+    """Estima el gasto local máximo bajo las ventanas y tarifas del catálogo."""
+    from inspect import signature
+    from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
+    from backend.llm.base import LLMRequest
+    from backend.llm.retry import with_retry
+
+    unavailable = {"upper_bound_usd": None, "breakdown": None, "cap_below_bound": None,
+                   "message": "No se puede estimar el límite con el modelo o los tokens indicados."}
+    if model is None or body.designer.max_tokens <= 0 or body.run_config.max_iterations <= 0:
+        return unavailable
+    models = [model] + ([fallback_model] if fallback_model is not None else [])
+    attempts = signature(with_retry).parameters['max_retries'].default
+    planner_calls = 1 + signature(HypothesisPlanner).parameters['max_retries'].default
+    planner_tokens = LLMRequest.__dataclass_fields__['max_tokens'].default
+    repair_calls = _build_designer_config(body).semantic_repair_attempts
+    critic_tokens = max(64, min(1500, body.designer.max_tokens))
+
+    def call_cost(output):
+        costs = []
+        for candidate in models:
+            if output >= candidate.context_window:
+                return None
+            inp, out = candidate.pricing_max or (candidate.input_price_per_1m, candidate.output_price_per_1m)
+            costs.append(attempts * ((candidate.context_window - output) * inp + output * out) / 1_000_000)
+        return max(costs)
+
+    designer_cost = call_cost(body.designer.max_tokens)
+    planner_cost = call_cost(planner_tokens) if body.designer.planner_mode == 'separate' else 0
+    critic_cost = call_cost(critic_tokens) if body.designer.critic_mode == 'llm' else 0
+    if any(value is None for value in (designer_cost, planner_cost, critic_cost)):
+        return unavailable
+    iterations = body.run_config.max_iterations
+    breakdown = {'designer': iterations * designer_cost,
+                 'planner': iterations * planner_calls * planner_cost,
+                 'repair': iterations * max(0, repair_calls) * designer_cost,
+                 'critic': iterations * critic_cost}
+    # The credit switch can repeat one logical request after a billable failed call.
+    if fallback_model is not None:
+        breakdown['fallback_switch'] = max(designer_cost, planner_cost, critic_cost)
+    total = sum(breakdown.values())
+    below = body.designer.max_budget_usd < total
+    return {'upper_bound_usd': total, 'breakdown': breakdown, 'cap_below_bound': below,
+            'message': ('El presupuesto configurado es inferior al límite estimado.' if below else ''),
+            'tier_pricing_known': all(m.tier_pricing_known for m in models)}
+
+
 @router.post("/llm/preflight")
 def llm_launch_preflight(body: LLMRunBody) -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
@@ -2997,6 +3044,11 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         ),
         "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
     }
+    fallback_model = (catalog.get('openai').models.get('gpt-6.1-sol')
+                      if body.designer.provider == 'opencode_zen'
+                      and body.designer.provider_fallback == 'openai' and fallback_configured
+                      and catalog.get('openai') else None)
+    cost.update(_preflight_cost_bound(body, model if model_available else None, fallback_model))
     # Modos que agregan llamadas por iteración: el crítico LLM (tope conocido) se suma;
     # el planner separate se declara porque su tope de salida no es del designer.
     extra = []

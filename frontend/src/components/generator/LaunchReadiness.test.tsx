@@ -33,6 +33,21 @@ it('rounds displayed percentages and stores an integer floor', () => {
   expect(Number.isInteger(useGeneratorStore.getState().config.screening_gates.min_trades_floor)).toBe(true)
 })
 
+it('shows the bound, components and budget warning in European format', async () => {
+  const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true, model: 'test' },
+      cost: { max_budget_usd: 5, upper_bound_usd: 1234.5, breakdown: { designer: 1000, planner: 200, repair: 30, critic: 4.5 },
+        cap_below_bound: true, message: 'El presupuesto es inferior al límite estimado.' } } : {} }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText(/1\.234,50/)).toBeInTheDocument()
+  expect(screen.getByText(/El presupuesto es inferior/)).toBeInTheDocument()
+  expect(screen.getByText(/Planner/)).toBeInTheDocument()
+  expect(screen.getByText(/no informa/)).toBeInTheDocument()
+})
+
 it('shows missing cache days and does not call the milestone launcher when checking requirements', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: false, missing_dates: ['2026-03-04'] },

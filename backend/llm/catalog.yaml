@@ -116,6 +116,7 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
         notes: "GPT 6.1 Sol via Zen. El default del LLM Generator es deepseek-v4.1-flash en opencode_zen. Precio <=272K tokens de entrada (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-astra"
         family: "gpt"
@@ -124,6 +125,7 @@ providers:
         output_price_per_1m: 50.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 20, output_price_per_1m: 75}
         notes: "GPT 6 Astra (flagship) via Zen. Precio <=272K (>272K: 20/75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-sol"
         family: "gpt"
@@ -132,6 +134,7 @@ providers:
         output_price_per_1m: 10.00
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 15}
         notes: "GPT 6 Sol via Zen. Precio <=272K (>272K: 4/15). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-6-luna"
         family: "gpt"
@@ -140,6 +143,7 @@ providers:
         output_price_per_1m: 0.50
         capabilities: ["chat", "json_mode"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 0.20, output_price_per_1m: 0.75}
         notes: "GPT 6 Luna (economico) via Zen. Precio <=272K (>272K: 0.20/0.75). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "gpt-5.6-sol"
         family: "gpt"
@@ -301,6 +305,7 @@ providers:
         output_price_per_1m: 0.50
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
         supports_temperature: false
+        pricing_max: {input_price_per_1m: 0.50, output_price_per_1m: 2.50}
         notes: "Claude Haiku 5.5 via Zen. Precio <=100K tokens (>100K: 0.50/2.50). Added 2026-11-12 from the Zen model/pricing tables; NOT yet called live from this app."
       - id: "claude-sonnet-5"
         family: "claude"
@@ -356,6 +361,7 @@ providers:
         input_price_per_1m: 3.00
         output_price_per_1m: 15.00
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
+        pricing_max: {input_price_per_1m: 6, output_price_per_1m: 22.50}
         notes: "Extended context >200K priced at $6/$22.50. Implement as single model at base pricing."
       - id: "claude-sonnet-4"
         family: "claude"
@@ -392,6 +398,7 @@ providers:
         input_price_per_1m: 2.00
         output_price_per_1m: 12.00
         capabilities: ["chat", "json_mode", "vision"]
+        pricing_max: {input_price_per_1m: 4, output_price_per_1m: 18}
         notes: "Extended context >200K priced at $4/$18. Implement as single model at base pricing."
       - id: "gemini-3-flash"
         family: "gemini"

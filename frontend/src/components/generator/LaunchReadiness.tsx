@@ -71,9 +71,20 @@ export function LLMLaunchPreflight() {
       {report.effective_fitness_targets && typeof report.effective_fitness_targets === 'object'
         && <EffectiveFitnessTargets targets={report.effective_fitness_targets} />}
       <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>
-      <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
+      {typeof report.cost?.upper_bound_usd === 'number' ? <>
+        <p>Límite estimado del costo contabilizado: ${money(report.cost.upper_bound_usd)}.</p>
+        {report.cost.breakdown && <dl aria-label="Desglose del costo estimado">
+          {Object.entries(report.cost.breakdown as Record<string, number>).map(([key, value]) => <div key={key}>
+            <dt>{({ designer: 'Diseñador', planner: 'Planner', repair: 'Reparación', critic: 'Crítico', fallback_switch: 'Cambio de proveedor' } as Record<string, string>)[key] ?? key}</dt>
+            <dd>${money(value)}</dd>
+          </div>)}
+        </dl>}
+        {report.cost.cap_below_bound && <p style={{ color: '#fbbf24' }}>{report.cost.message}</p>}
+        {report.cost.tier_pricing_known === false && <p>La tarifa superior no está documentada para algún modelo; se usa su tarifa base.</p>}
+        <p>No cubre cargos que el proveedor no informa ni cambios de precio posteriores a la fecha del catálogo. No garantiza un límite de gasto.</p>
+      </> : <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
         ? `$${money(report.cost.output_only_upper_usd)}` : 'sin estimación'}.
-        No es costo total: excluye entrada variable, reintentos y cambios de tarifa. Tampoco garantiza un límite de gasto.</p>
+        No es costo total: excluye entrada variable, reintentos y cambios de tarifa. Tampoco garantiza un límite de gasto.</p>}
     </div>}
   </section>
 }

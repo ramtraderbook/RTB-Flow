@@ -37,6 +37,9 @@ class ModelInfo:
     # Verificado empíricamente 2026-07-17. Cuando es False, el provider omite
     # temperature del body. Default True (comportamiento histórico).
     supports_temperature: bool = True
+    # None means no documented maximum tier; base prices remain unchanged.
+    pricing_max: tuple[float, float] | None = None
+    tier_pricing_known: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,12 @@ def load_catalog() -> dict[str, ProviderInfo]:
                 notes=str(m.get("notes", "")),
                 deprecated=bool(m.get("deprecated", False)),
                 supports_temperature=bool(m.get("supports_temperature", True)),
+                pricing_max=(
+                    (float(m["pricing_max"]["input_price_per_1m"]),
+                     float(m["pricing_max"]["output_price_per_1m"]))
+                    if "pricing_max" in m else None
+                ),
+                tier_pricing_known="pricing_max" in m,
             )
             models[model.id] = model
 
