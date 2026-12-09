@@ -37,6 +37,17 @@ def server():
     thread.join()
 
 
+def test_node_client_starts(monkeypatch):
+    from unittest.mock import MagicMock
+    from backend.indicators import node_source
+    from backend.main import _start_indicator_node_client
+
+    client = MagicMock()
+    monkeypatch.setattr(node_source, 'NodeSnapshotClient', lambda: client)
+    assert _start_indicator_node_client() is client
+    client.start.assert_called_once_with()
+
+
 def test_source_flag():
     assert resolve_indicator_source({}) == 'node'
     assert resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': 'node'}) == 'node'

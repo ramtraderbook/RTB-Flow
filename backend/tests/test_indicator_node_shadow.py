@@ -33,13 +33,3 @@ def test_write_shadow_line(tmp_path):
     lines = (tmp_path / 'indicator_shadow' / '2021-01-01.jsonl').read_text(encoding='utf-8').splitlines()
     assert [json.loads(line) for line in lines] == [record, record]
 
-
-def test_node_client_starts(monkeypatch):
-    from unittest.mock import MagicMock
-    from backend.indicators import node_source
-    from backend.main import _start_indicator_node_client
-
-    client = MagicMock()
-    monkeypatch.setattr(node_source, 'NodeSnapshotClient', lambda: client)
-    assert _start_indicator_node_client() is client
-    client.start.assert_called_once_with()
