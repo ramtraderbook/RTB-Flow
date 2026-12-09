@@ -328,7 +328,7 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   - **No se reinicia si se cae** — el frontend no es crítico para la grabación
 - **Protección anti-loop:** 3 reinicios en 10 min → cooldown de 30 min con alerta en log
 - **Log periódico cada 2h:** estado compacto (recorder on/off, snapshots, MB, frontend, reinicios)
-- **Scheduler health:** El supervisor verifica que el IndicatorScheduler complete ciclos cada <10s. Si se traba, reporta degradación.
+- **Scheduler y captura:** `/api/health/hot-path` considera crítico un ciclo del IndicatorScheduler de más de 10s y la frescura de aggTrade (más de 15s); también comprueba la conexión WS. El supervisor reinicia Data tras tres lecturas degradadas consecutivas. La frescura del nodo de indicadores se reporta como no crítica: si el nodo cae o está calentando, eso por sí solo no reinicia Data (#340).
 - **Apagado limpio (Ctrl+C / stop):** flush recorders → backend detenido SOLO
   por vía cooperativa (fail-closed: si el backend vivo no termina limpio, NO se
   detiene frontend ni supervisor) → barrido COOPERATIVO de huérfanos (los sin

@@ -13,7 +13,7 @@
 
 ### Speed and live parity — 2026-12-02
 
-The Rust ports and final pilot results are summarized in [program closure](research/RUST_VP_AND_CACHE_SPEED_2026_12.md). Master after #313 has cache `code_hash=2eea193efb6342c2`, with no days built at that hash. Lab remains on `7e5a984f` with its own valid `ccbd18b643bcba36` cache. One owner-ordered rebuild is pending, using 30/60 geometry and eight workers; ~9–11 h is an estimate derived from the earlier 13–16 h estimate and measured −31%, not a measured rebuild.
+The Rust ports and final pilot results are summarized in [program closure](research/RUST_VP_AND_CACHE_SPEED_2026_12.md). The Rust engine merged in #318–#323; Lab defaults to all 27 Rust slots since #324. The rebuilt Cribado cache (#325) has `code_hash=c8a6bfa8ef1f62c8` and covers 299 days, 2026-01-01 through 2026-10-26.
 
 - #308 adds opt-in `--native-brackets` for paper/testnet: native exchange SL/TP like backtest, default OFF; mainnet refuses it. #311 requires Campaign Replay and WFO to pass both native and `--legacy-bar-exits`; the dual pair adds no search-cost trials. Pre-existing Cribado/Replay double counting remains tracked.
 - #309 adds testnet market data support (TRADING_HALT shim and BTCUSDT precheck, exit 2), real USDT equity, cache-based venue position reads and snapshot signature retry. #312 loads the traded instrument in execution clients so fills carry real commission and trade_id, and records every partial fill. #313 retains live Footprint trades arriving before their bar; backtest remains byte-identical to master. #310 makes approval rejection free of SQLite side effects.
