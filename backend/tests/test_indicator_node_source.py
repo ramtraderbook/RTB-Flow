@@ -37,6 +37,57 @@ def server():
     thread.join()
 
 
+def test_stop_is_bounded_when_poll_blocks(monkeypatch, caplog):
+    entered = threading.Event()
+    release = threading.Event()
+    client = NodeSnapshotClient()
+    def blocked_poll():
+        entered.set()
+        release.wait(10)
+    monkeypatch.setattr(client, 'poll_once', blocked_poll)
+    client.start()
+    assert entered.wait(1)
+    start = time.monotonic()
+    try:
+        client.stop()
+        assert time.monotonic() - start < 4
+        assert 'still alive' in caplog.text
+    finally:
+        release.set()
+        client._thread.join(1)
+
+
+def test_poll_deadline_covers_trickling_body(monkeypatch):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for byte in b'{"schema":1,"values":{},"seq":1,"last_trade_ts_ms":1}':
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+        def log_message(self, *args):
+            pass
+    httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv('RTB_INDICATOR_NODE_URL', f'http://127.0.0.1:{httpd.server_port}')
+        client = NodeSnapshotClient()
+        started = time.monotonic()
+        client.poll_once()
+        assert time.monotonic() - started < 3
+        assert client.state(None)['fresh'] is False
+        assert client.state(None)['error']
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join()
+
+
 def test_node_client_starts(monkeypatch):
     from unittest.mock import MagicMock
     from backend.indicators import node_source

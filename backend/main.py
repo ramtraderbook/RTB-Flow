@@ -1759,45 +1759,53 @@ async def lifespan(app: FastAPI):
     # ── SHUTDOWN ──
     logger.info("Deteniendo RTB-Flow v1.0 Backend...")
 
+    async def timed_shutdown_step(name, operation):
+        logger.info("Shutdown step %s started", name)
+        started = time.monotonic()
+        try:
+            return await operation
+        finally:
+            logger.info("Shutdown step %s finished in %.3fs", name, time.monotonic() - started)
+
     # Cancelar tasks
     for task in tasks:
         if task and not task.done():
             task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    await asyncio.to_thread(node_client.stop)
+    await timed_shutdown_step('tasks', asyncio.gather(*tasks, return_exceptions=True))
+    await timed_shutdown_step('indicator_node_client', asyncio.to_thread(node_client.stop))
     if generator_enabled:
-        await cancel_generator_watcher()
+        await timed_shutdown_step('generator_watcher', cancel_generator_watcher())
 
     if state.indicator_scheduler:
-        await state.indicator_scheduler.stop()
+        await timed_shutdown_step('indicator_scheduler', state.indicator_scheduler.stop())
 
     # Detener telemetría runtime
-    await state.eventloop_monitor.stop()
-    await state.telemetry.stop()
+    await timed_shutdown_step('eventloop_monitor', state.eventloop_monitor.stop())
+    await timed_shutdown_step('telemetry', state.telemetry.stop())
 
     # Detener DepthRecorder 30s/SQLite
     if state.depth_recorder:
-        await state.depth_recorder.stop()
+        await timed_shutdown_step('depth_recorder', state.depth_recorder.stop())
 
     # Registrar fallos sin impedir el teardown de los demás componentes.
     shutdown_errors = []
     for recorder in (state.depth_hf_recorder, state.depth_l2_raw_recorder, state.liquidation_recorder):
         if recorder:
             try:
-                await recorder.shutdown()
+                await timed_shutdown_step(type(recorder).__name__, recorder.shutdown())
             except Exception as exc:
                 logger.exception("Falló el flush final de %s", type(recorder).__name__)
                 shutdown_errors.append(exc)
 
     # Detener ws_manager (Binance)
-    await state.ws_manager.stop()
+    await timed_shutdown_step('ws_manager', state.ws_manager.stop())
 
     # Detener módulo General de indicadores
     try:
         if state.indicator_registry:
             general = state.indicator_registry.get_module("general")
             if general:
-                await general.stop()
+                await timed_shutdown_step('general', general.stop())
     except Exception:
         pass
 
@@ -1820,12 +1828,12 @@ async def lifespan(app: FastAPI):
     # SIEMPRE se cierra, incluso en fallo.
     if state.db:
         try:
-            await shutdown_flush_aggressive_orders(state.db, state.aggressive_tracker)
+            await timed_shutdown_step('aggressive_orders_flush', shutdown_flush_aggressive_orders(state.db, state.aggressive_tracker))
         except Exception as exc:
             shutdown_errors.append(exc)
 
     # Cerrar cliente REST incluso si falló un flush.
-    await state.rest_client.__aexit__(None, None, None)
+    await timed_shutdown_step('rest_client', state.rest_client.__aexit__(None, None, None))
 
     if shutdown_errors:
         raise ExceptionGroup("Backend shutdown flush failed", shutdown_errors)

@@ -78,7 +78,7 @@ def _node_freshness() -> tuple[dict, list[str], dict]:
         'last_updated_ms': state.get('last_trade_ts_ms'),
         'age_seconds': age_ms / 1000 if age_ms is not None else None,
         'max_age_seconds': getattr(scheduler._node_client, 'stale_s', None),
-        'is_fresh': state['fresh'], 'is_critical': True, 'seq': state.get('seq'),
+        'is_fresh': state['fresh'], 'is_critical': False, 'seq': state.get('seq'),
     }}
     return state, stale, report
 
@@ -124,9 +124,9 @@ async def get_hot_path_health() -> dict:
     if last_aggtrade_ts_ms is not None:
         aggtrade_age_ms = round(max(0.0, now_ms - last_aggtrade_ts_ms), 1)
 
-    node_state, critical_stale, freshness_report = _node_freshness()
-    stale_sources = critical_stale
-    has_critical = bool(critical_stale)
+    node_state, stale_sources, freshness_report = _node_freshness()
+    critical_stale = []
+    has_critical = False
     # Capture liveness remains independent of the node's snapshot age.
 
     broadcast_queue_stats = None
@@ -1908,7 +1908,7 @@ async def enforce_depth_l2_raw_size_cap(
 async def get_freshness_health() -> dict:
     """Estado de frescura de las fuentes de datos del motor de señales."""
     node, stale, report = _node_freshness()
-    return {'ok': node['fresh'], 'critical_stale': stale, 'stale_sources': stale,
+    return {'ok': node['fresh'], 'critical_stale': [], 'stale_sources': stale,
             'report': report, 'source': 'indicator_node'}
 
 
@@ -1919,7 +1919,7 @@ async def get_signals_health() -> dict:
     """Estado de frescura de las fuentes de datos del motor de señales."""
     node, stale, report = _node_freshness()
     return {'timestamp_ms': int(time.time() * 1000), 'all_healthy': node['fresh'],
-            'critical_stale': stale, 'sources': report, 'source': 'indicator_node'}
+            'critical_stale': [], 'sources': report, 'source': 'indicator_node'}
 
 
 @router.get("/signals/status")

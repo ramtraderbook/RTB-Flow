@@ -45,22 +45,25 @@ def test_freshness_endpoints_and_monitor_parser(monkeypatch, node_state):
     stale = [] if node_state['fresh'] else ['indicator_node']
     report = {'indicator_node': {'last_updated_ms': node_state['last_trade_ts_ms'],
               'age_seconds': None if node_state['age_ms'] is None else node_state['age_ms'] / 1000,
-              'max_age_seconds': None, 'is_fresh': node_state['fresh'], 'is_critical': True,
+              'max_age_seconds': None, 'is_fresh': node_state['fresh'], 'is_critical': False,
               'seq': node_state['seq']}}
     fresh = client.get('/api/freshness/health')
     assert fresh.status_code == 200
-    assert fresh.json() == {'ok': node_state['fresh'], 'critical_stale': stale,
+    assert fresh.json() == {'ok': node_state['fresh'], 'critical_stale': [],
                             'stale_sources': stale, 'report': report, 'source': 'indicator_node'}
     signals = client.get('/api/signals/health')
     assert signals.status_code == 200
     data = signals.json()
     assert isinstance(data.pop('timestamp_ms'), int)
-    assert data == {'all_healthy': node_state['fresh'], 'critical_stale': stale,
+    assert data == {'all_healthy': node_state['fresh'], 'critical_stale': [],
                     'sources': report, 'source': 'indicator_node'}
     health = client.get('/api/health/hot-path')
     assert health.status_code == 200
-    assert health.json()['freshness'] == {'has_critical_stale': not node_state['fresh'],
-        'critical_stale': stale, 'stale_sources': stale, 'report': report, 'source': 'indicator_node'}
+    assert health.json()['freshness'] == {'has_critical_stale': False,
+        'critical_stale': [], 'stale_sources': stale, 'report': report, 'source': 'indicator_node'}
+    assert health.json()['healthy'] is False  # stale capture still fails
+    assert any('aggTrade stale' in issue for issue in health.json()['issues'])
+    assert all('indicator_node' not in issue for issue in health.json()['issues'])
     assert health.json()['aggtrade_age_ms'] is not None
     assert health.json()['last_aggtrade_ts_ms'] == 1000
     class Response(io.BytesIO):
@@ -71,6 +74,18 @@ def test_freshness_endpoints_and_monitor_parser(monkeypatch, node_state):
         parsed, error = supervisor_healthcheck.http_get_json(path)
         assert error is None
         assert parsed == {'http': 200, 'data': response.json()}
+
+
+def test_stale_node_does_not_degrade_healthy_capture(monkeypatch):
+    import time
+    client, state = client_for(monkeypatch, 'node', {'fresh': False, 'age_ms': 16000, 'last_trade_ts_ms': 555, 'seq': 4})
+    state.last_aggtrade_ts_ms = int(time.time() * 1000)
+    state.eventloop_monitor = SimpleNamespace(stats=lambda: {'running': True})
+    health = client.get('/api/health/hot-path').json()
+    assert health['healthy'] is True
+    assert health['issues'] == []
+    assert health['freshness']['stale_sources'] == ['indicator_node']
+    assert health['freshness']['report']['indicator_node']['is_fresh'] is False
 
 
 @pytest.mark.parametrize('method,path', RETIRED)

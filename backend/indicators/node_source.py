@@ -31,8 +31,25 @@ class NodeSnapshotClient:
 
     def poll_once(self):
         try:
+            deadline = time.monotonic() + 1.5
             with urlopen(self.url + "/snapshot", timeout=1.5) as response:
-                snapshot = json.load(response)
+                chunks = []
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Indicator node snapshot deadline exceeded")
+                    if hasattr(response, 'fp'):
+                        response.fp.raw._sock.settimeout(remaining)
+                        chunk = response.read1(65536)
+                    else:
+                        # In-memory response doubles have no underlying socket.
+                        chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if hasattr(response, 'isclosed') and response.isclosed():
+                        break
+                snapshot = json.loads(b''.join(chunks))
             if (not isinstance(snapshot, dict) or type(snapshot.get("schema")) is not int
                     or snapshot["schema"] != 1 or not isinstance(snapshot.get("values"), dict)
                     or type(snapshot.get("seq")) is not int
@@ -98,4 +115,6 @@ class NodeSnapshotClient:
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            thread.join(timeout=3.0)
+            if thread.is_alive():
+                logger.warning("Indicator node poll thread still alive after shutdown timeout")
