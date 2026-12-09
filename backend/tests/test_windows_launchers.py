@@ -28,6 +28,11 @@ def test_launcher_common_contract(name):
     assert 'set "RTB_MONITOR_TELEGRAM_CHAT_ID=' not in text
 
 
+def test_all_cmd_launchers_are_ascii():
+    for path in sorted((ROOT / 'scripts').glob('*.cmd')):
+        assert path.read_bytes().isascii(), f'{path.name} contains non-ASCII bytes'
+
+
 def test_data_launcher():
     text = launcher(NAMES[0]).decode()
     assert 'set "RTB_DATA_RESEARCH_INPUTS=1"' in text
@@ -35,7 +40,7 @@ def test_data_launcher():
     assert 'if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\\rtbflow.db"' in text
     assert 'Base de datos: "%RTB_DB_PATH%"' in text
     assert 'supervisor.py start --split --daemon %*' in text
-    assert 'echo Indicadores: nodo Rust (127.0.0.1:8002) — iniciar antes scripts\\start_indicator_node.cmd' in text
+    assert 'echo Indicadores: nodo Rust (127.0.0.1:8002) - iniciar antes scripts\\start_indicator_node.cmd' in text
     assert 'Indicadores: legacy (rollback)' not in text
     assert 'Indicadores: shadow' not in text
     assert 'set "RTB_DATA_INDICATOR_SOURCE=' not in text
