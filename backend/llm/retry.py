@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from typing import TypeVar
 
 from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError, LLMTimeoutError
+from backend.llm.budget_guard import BudgetGuard
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -34,6 +35,8 @@ async def with_retry(
     max_delay: float = 60.0,
     jitter: bool = True,
     caller: str = "llm",
+    guard: BudgetGuard | None = None,
+    worst_case: Callable[[], float] | None = None,
 ) -> T:
     """Ejecuta fn con backoff exponencial + jitter para errores transitorios.
 
@@ -61,11 +64,24 @@ async def with_retry(
         El ultimo error reintentable si se agotaron los intentos.
         El error inmediato si no es reintentable.
     """
+    if (guard is None) != (worst_case is None):
+        raise ValueError('guard and worst_case must be provided together')
     last_exc: LLMError | None = None
 
     for attempt in range(1, max_retries + 1):
+        reservation = guard.reserve(worst_case()) if guard is not None and worst_case is not None else None
         try:
-            return await fn()
+            try:
+                response = await fn()
+            except BaseException as exc:
+                if guard is not None:
+                    usage = getattr(exc, 'usage', None)
+                    guard.settle(reservation, getattr(usage, 'estimated_cost_usd', None))
+                raise
+            if guard is not None:
+                usage = getattr(response, 'usage', None)
+                guard.settle(reservation, getattr(usage, 'estimated_cost_usd', None))
+            return response
 
         except NON_RETRYABLE_ERRORS:
             # Propagar inmediatamente — no hay punto en reintentar
@@ -150,6 +166,8 @@ def retry_llm(
     max_delay: float = 60.0,
     jitter: bool = True,
     caller: str = "llm",
+    guard: BudgetGuard | None = None,
+    worst_case: Callable[..., float] | None = None,
 ) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
     """Decorator async para aplicar with_retry() a metodos LLM."""
 
@@ -163,6 +181,8 @@ def retry_llm(
                 max_delay=max_delay,
                 jitter=jitter,
                 caller=caller,
+                guard=guard,
+                worst_case=(lambda: worst_case(*args, **kwargs)) if worst_case is not None else None,
             )
 
         return _wrapped

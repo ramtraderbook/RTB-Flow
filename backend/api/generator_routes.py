@@ -2964,6 +2964,7 @@ def _preflight_cost_bound(body, model, fallback_model=None):
     from inspect import signature
     from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
     from backend.llm.base import LLMRequest
+    from backend.llm.cost_tracker import maximum_attempt_cost
     from backend.llm.retry import with_retry
 
     unavailable = {"upper_bound_usd": None, "breakdown": None, "cap_below_bound": None,
@@ -2978,13 +2979,8 @@ def _preflight_cost_bound(body, model, fallback_model=None):
     critic_tokens = max(64, min(1500, body.designer.max_tokens))
 
     def call_cost(output):
-        costs = []
-        for candidate in models:
-            if output >= candidate.context_window:
-                return None
-            inp, out = candidate.pricing_max or (candidate.input_price_per_1m, candidate.output_price_per_1m)
-            costs.append(attempts * ((candidate.context_window - output) * inp + output * out) / 1_000_000)
-        return max(costs)
+        cost = maximum_attempt_cost(models, output)
+        return None if cost is None else attempts * cost
 
     designer_cost = call_cost(body.designer.max_tokens)
     planner_cost = call_cost(planner_tokens) if body.designer.planner_mode == 'separate' else 0

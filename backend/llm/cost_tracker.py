@@ -47,6 +47,23 @@ def calculate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> fl
     return 0.0
 
 
+def maximum_attempt_cost(models: list[Any], max_tokens: int) -> float | None:
+    """Costo máximo por intento según ventanas y tarifas conocidas del catálogo.
+
+    None indica que no se puede estimar. Una tarifa superior no documentada
+    usa la tarifa base, de modo que no garantiza el costo del proveedor.
+    """
+    if not models or type(max_tokens) is not int or max_tokens <= 0:
+        return None
+    costs = []
+    for model in models:
+        if max_tokens >= model.context_window:
+            return None
+        inp, out = model.pricing_max or (model.input_price_per_1m, model.output_price_per_1m)
+        costs.append(((model.context_window - max_tokens) * inp + max_tokens * out) / 1_000_000)
+    return max(costs)
+
+
 # ── Dataclasses de sesion ─────────────────────────────────────────────────────
 
 @dataclass
