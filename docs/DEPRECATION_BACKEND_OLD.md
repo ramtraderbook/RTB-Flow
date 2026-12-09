@@ -43,6 +43,10 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
     --capital 500 --leverage 5
 ```
 
+## Data runtime after the indicator-node migration
+
+Data retains Binance capture, depth 3.2, recorders, its FastAPI and AI snapshot; Lab-side AI and Generator code remain active. Data no longer computes legacy 3.0/3.1 or runs the legacy SignalEngine: signal-engine endpoints return HTTP 410 (`legacy_signal_engine_retired`). The indicator-only Nautilus node supplies 3.0/3.1; the legacy general/orderflow calculators remain as parity-test references and for the LLM Generator. See PRs #331, #332, #335 and #337; recovery tag `archive/data-legacy-3x-before-removal`.
+
 ## What is still used from backend/
 
 | Path | Usage |
@@ -51,7 +55,8 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
 | `backend/main.py` + FastAPI routes | Live API server (supervisor) — untouched |
 | `backend/ai_analysis/` | AI Analysis Engine — independent, not affected |
 | `backend/generator/` | LLM Strategy Generator — independent, not affected |
-| `backend/backtest/indicator_cache.py` | Indicator Stream Cache — still referenced in scripts |
+| `backend/indicators/depth/` and `backend/recorder/` | Data depth and recording |
+| `backend/indicators/general/` and `backend/indicators/orderflow/` | Reference calculators for parity tests and LLM Generator; not Data runtime |
 
 ## Timeline for physical removal
 

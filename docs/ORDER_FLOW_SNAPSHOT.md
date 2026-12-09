@@ -13,7 +13,7 @@ Panel compacto de lectura operativa. Combina métricas de Order Flow por timefra
 Binance WS/REST
       │
       ▼
-IndicatorRegistry  (backend/indicators/)
+Nodo Nautilus/Rust (3.0/3.1) + Data (depth 3.2)
       │
       ▼
 ws_server.py  →  type:"snapshot" (inicial)  +  type:"indicator_update" (ciclo 2s)
@@ -24,6 +24,8 @@ useStore.ts  →  state.indicators  +  state.oi
       ▼
 FootprintLiveTable.tsx
 ```
+
+Data sirve las claves 3.0/3.1 desde el nodo, con contrato en `backend/indicators/data_module_keys.json` (448 general, 798 orderflow y 18 extras TRADING). Si el nodo está stale o ausente, los valores son `None`, sin fallback legacy; `indicator_source` informa el estado. TRADING muestra «Indicadores: Motor Rust» o «Indicadores sin actualizar» y atenúa los paneles de indicadores.
 
 El componente suscribe a 8 selectores del store (nunca al slice completo `s.indicators`):
 
@@ -93,8 +95,8 @@ Muestra también: `HB <edad>` (tiempo desde último heartbeat) y `Feed <edad>` (
 
 ## Notas de implementación
 
-- `footprint_live_total_buy/sell_{tf}` se actualizan tick a tick (no en el ciclo de 2s del IndicatorScheduler); usan throttle interno en `footprint.py`.
-- `volume_{tf}` proviene del `VolumeAnalyzer` del Módulo 3.0, no del footprint. Esto asegura consistencia con `VOLUME ANALYSIS`.
+- Las claves 3.0/3.1 son calculadas por los actores del nodo y publicadas por Data en el ciclo de snapshots; los nombres de calculadores en las tablas identifican la referencia legacy, no el runtime de Data.
+- `volume_{tf}` es volumen 3.0, no del footprint.
 - `vpoc_1h` no existe en `VolumeProfileCalculator` (umbral mínimo de barras). El fallback a `footprint_live_vpoc_1h` es intencional.
 - El slice `oi` no pertenece a `indicators`; lo alimenta el REST polling de OI (cada 60s). Sus keys son planas (`oi.change_1h_pct`, no `indicators.oi.*`).
 - CVD en el grid usa la barra cerrada por TF, no `cvd_current`. Esto evita que 1H/4H/1D muestren el mismo valor parcial.

@@ -1,6 +1,8 @@
 # AI Analysis Engine
 
 > Para la visión general del sistema, ver `CLAUDE.md`.
+>
+> Data obtiene los valores 3.0/3.1 del nodo de indicadores Nautilus/Rust para `/api/analysis/snapshot`; profundidad 3.2 permanece en Data. Si el nodo falta o está stale, los valores son `None`, sin fallback legacy, y `indicator_source` informa el estado.
 
 ---
 

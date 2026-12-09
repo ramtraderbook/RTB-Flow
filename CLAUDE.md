@@ -89,11 +89,12 @@ El backtester existe para encontrar estrategias con edge que luego operarán **c
 
 Un repositorio, tres programas ([ADR-0015](docs/ADR/ADR-0015-rtb-flow-data-lab-split.md); operación: [runbook](docs/OPERATIONS_RUNBOOK.md)). Producción corre en modo split desde el corte del 2026-11-19; esto describe la topología, no garantiza salud actual ni habilita órdenes.
 
-- **Data** (API 8000, UI TRADING 5174): captura Binance, recorders, almacenamiento crudo e indicadores de visualización. Sirve `/api/analysis/snapshot` y research de solo lectura a Hermes y RTB-Flow Public; el monitor Telegram vigila frescura. Es el único escritor de datos crudos de mercado.
+- **Data** (API 8000, UI TRADING 5174): captura Binance, recorders y profundidad 3.2; sirve los indicadores 3.0/3.1 calculados por el nodo, el snapshot AI y research de solo lectura. Ya no ejecuta el SignalEngine legacy.
+- **Nodo de indicadores** (loopback 8002): actores Nautilus y motor Rust de 27 slots como Lab y bots, sin estrategia ni cliente de ejecución; supervisado por `scripts/indicator_node_supervisor.py`. Arranca desde checkpoint cálido `data/indicator_node_state`, tape local y catch-up REST; su caída no detiene la captura.
 - **Lab** (API 8001, UI 5173 con `VITE_APP_PROFILE=lab`): Generator, generación/historial de IA, Probability, cache Cribado, backtest Nautilus, compare, robustez, campañas y LIVE/FLEET. Consume inputs privados de Data; reiniciar Lab no requiere reiniciar Data.
 - **Bots**: procesos independientes supervisados por `scripts/trading_supervisor.py`; el cliente de mercado live actual conecta directamente a Binance. Los indicadores de decisión se calculan en los actores Nautilus del bot/backtest, nunca con indicadores de visualización de Data.
 
-Arranque Windows: `scripts/start_data_split.cmd`, `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd`, `scripts/start_monitor.cmd`.
+Arranque Windows: primero `scripts/start_indicator_node.cmd`, luego `scripts/start_data_split.cmd`; además `scripts/start_lab.cmd`, `scripts/start_lab_ui.cmd` y `scripts/start_monitor.cmd`. El monitor comprueba el nodo por defecto.
 Lab arranca con Rust (27 slots) por defecto; `set RTB_LAB_ENGINE=python` antes de `start_lab.cmd` vuelve a Python (rollback). Un `RTB_NATIVE_ENGINE` definido se respeta, salvo el rollback explícito.
 Construir el caché de Cribado con la misma selección que Lab: Python y Rust tienen hashes distintos. Para rollback all-in-one ver el runbook; antes de cambiar código detener el supervisor Lab (Aplica solo al checkout operativo que ejecuta Lab, `C:/Users/Administrator/Desktop/RTB-Flow-v1.0`; los worktrees aislados en `.worktrees/` no requieren detener Lab.). El monitor no prueba caída completa del host.
 
@@ -103,13 +104,9 @@ El mismo set de indicadores y el mismo Motor de Señales corren en **live** (dat
 BINANCE (WebSocket + REST)
     │
     ▼
-DATA (captura, recorders, TRADING y API para consumidores)  ── live: WS/REST
-    │    LAB: Generator, IA, Cribado, replay y research · BOTS: procesos independientes
-    │    backtest: replay aggTrades parquet
-    │
-    ├──→ MÓDULO 3.0 — General (VWAP, VPOC, VAH/VAL, OI, Net L/S, Volume, Trade Activity)
-    ├──→ MÓDULO 3.1 — Order Flow (Delta, CVD, Absorción, Imbalance, Trapped, Sweep)
-    ├──→ MÓDULO 3.3 — Technical (indicadores técnicos derivados; ver docs/MODULO_3_3_TECHNICAL_INDICATORS.md)
+DATA (captura, recorders, TRADING y API) ← Nodo de indicadores Nautilus/Rust :8002
+    │    El nodo calcula 3.0 General y 3.1 Order Flow; Data no ejecuta los módulos legacy.
+    │    LAB y BOTS usan sus propios actores Nautilus; backtest reproduce aggTrades parquet.
     │
     └──  MÓDULO 3.2 — Profundidad (DOM, Pulling, Stacking, Walls, Spoofing, Layering, Exhaustion)
               Motor Legacy: TODO (live + AI Engine), vía `BookTracker`.
@@ -124,9 +121,9 @@ DATA (captura, recorders, TRADING y API para consumidores)  ── live: WS/REST
               ├──→ DepthRecorder 30s/SQLite   (monitoreo live + AI Analysis Engine)
               └──→ DepthHFRecorder 1s/Parquet (acumulación; era el insumo del modo `full` legacy, hoy retirado)
     ▼
-INDICATOR REGISTRY (~750+ indicadores)
+ACTORES NAUTILUS — 3.0 + 3.1 + 3.3; registry de indicadores
     ▼
-MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
+MOTOR DE SEÑALES NAUTILUS — evaluación en bots y backtest (no en Data)
     │
     ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 27 actores 3.0+3.1+3.3
     │      canónicos + hasta 12 actores 3.2 SCREENING-only (DOM/WALLS/STACKING/
@@ -250,12 +247,12 @@ RTB-Flow-v1.0/
 |------|-------------|--------|
 | Paso 1 | Conexión Binance + Motor de Datos | ✅ |
 | Paso 2 | Frontend React básico | ✅ |
-| Módulo 3.0/3.1/3.2 | Indicadores General/OrderFlow/Depth | ✅ |
-| Paso 4 | Motor de Señales (convergencia directa) | ✅ |
+| Módulo 3.0/3.1/3.2 | General/OrderFlow desde el nodo Nautilus; Depth en Data | ✅ |
+| Paso 4 | Motor de Señales Nautilus (convergencia directa); runtime legacy retirado de Data | ✅ |
 | Paso 5 | Motor de Backtesting Legacy (fast/precise/full) — **RETIRADO** (HTTP 410 / CLI exit 2; engine borrado). Todo backtest va por Nautilus. Ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md` | ✅ |
 | Módulo AI | AI Analysis Engine en Lab; snapshot de lectura en Data | ✅ |
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
-| Supervisores | Data 24/7 y Lab independientes; `trading_supervisor.py` supervisa bots por proceso | ✅ |
+| Supervisores | Data, nodo de indicadores y Lab independientes; `trading_supervisor.py` supervisa bots por proceso | ✅ |
 | LLM Generator | Lab: Zen `deepseek-v4.1-flash` default, OpenAI directo o Anthropic directo (Claude 5.5); fallback por créditos Zen → OpenAI `gpt-6.1-sol`. Carril milestone (default de la UI, con prompt v2 y DeepSeek) y classic experimental. Plan V3 opt-in por run solo en classic; `max_tokens` default 8192. Rechazos antes de Cribado no se pueden guardar. Experimentos A/B 2026-11-23/24 (prompt, carril, 9 modelos; ningún default cambió): [`docs/generator_evals/AB_RESULTS_SUMMARY.md`](docs/generator_evals/AB_RESULTS_SUMMARY.md). `VALIDATED` en milestone = pasó el Replay fresco acotado, no rentable | ✅ |
 | **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` default; Cribado cache + Generator default (`use_nautilus=True`, `ed2ed5b`); gates CI. Ver `docs/NAUTILUS_STATUS.md`.** | **✅ (B3 PR4 paralelo terminado; carril P1.3 shippeado como EXPERIMENTAL de sensibilidad (shipped EXPERIMENTAL sensitivity lane), independent from the SCREENING-only, non-promotable `RawL2Snapshot` + `LayeringActor` tier; calibrated book/queue/fill fidelity pendiente. Opt-out legacy retirado: `use_nautilus=false` ⇒ HTTP 400)** |
 | **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper `nautilus_trade_fill` nativo (Phase 4 ✅); testnet automation B4 ✅; carril mainnet construido y gateado OFF (Paso 8). Ver `docs/NAUTILUS_STATUS.md` §4.3.** | **✅ paper + testnet · ✅ mainnet lane built (gated) · ⛔ B5 validación empírica capital real** |
@@ -377,9 +374,8 @@ RTB_LIVE_API_TOKEN=
 > los `DEPTH_L2_RAW_*` de arriba: `scripts/supervisor.py` los lee de `os.environ`, así que
 > **el `.env` NO los aplica** — hay que exportarlos en el entorno del proceso que lanza el
 > supervisor. Ambos tienen piso de 10s, y el cold se clampea hacia arriba si un override lo
-> deja por debajo del de régimen. **Todo** arranque del backend re-siembra indicadores
-> (`initialize()` → `_load_klines_history()`, sin guard de "ya sembré"): no existe un restart
-> "liviano". Ver `docs/DEPTH_AND_SUPERVISOR.md` (invariante I-12).
+> deja por debajo del de régimen. El nodo de indicadores arranca por separado con estado
+> cálido; reiniciar Data sigue interrumpiendo la captura. Ver `docs/DEPTH_AND_SUPERVISOR.md`.
 
 > **Nota honesta (Paso 8 hardening):** el kill-switch de daily-loss usa como baseline
 > el `--capital` que le pasás (ledger interno), NO el equity REAL del venue. El
@@ -500,7 +496,7 @@ Se usa `pythonw.exe` para que la tarea no abra consola. Los fidelity gates verde
 - Si el backend crashea con HFRecorder activo, se pierde el buffer en memoria (máx 1h de datos).
 
 ### IndicatorScheduler — desacoplamiento de cómputo
-Event loop solo acumula datos crudos en buffers O(1). Cada `INDICATOR_SCHEDULER_INTERVAL_S` (2s default), un thread pool calcula todos los indicadores, evalúa Signal Engine y produce un snapshot pre-serializado. Ciclo típico ~100-150ms. Métricas: `GET /api/scheduler/stats`.
+Data publica snapshots en el ciclo de `INDICATOR_SCHEDULER_INTERVAL_S` (2s default): 3.0/3.1 llegan del nodo y 3.2 permanece en Data. El scheduler no evalúa el SignalEngine legacy. Métricas: `GET /api/scheduler/stats`.
 
 ---
 
@@ -527,6 +523,7 @@ Para indicadores con sufijo `_{tf}` (ej: trapped, delta_accum), usar `indicator:
 
 ```bash
 # Windows: split Data/Lab (UI Lab y monitor en primer plano)
+scripts/start_indicator_node.cmd
 scripts/start_data_split.cmd
 scripts/start_lab.cmd
 scripts/start_lab_ui.cmd
