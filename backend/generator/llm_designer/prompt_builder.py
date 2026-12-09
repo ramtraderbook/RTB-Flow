@@ -347,6 +347,7 @@ class PromptBuilder:
         hypothesis_context: str | None = None,
         archetype_prepared: bool = False,
         hypothesis_direction: str | None = None,
+        previous_results: list | None = None,
     ) -> LLMRequest:
         """Construye el LLMRequest para la iteración dada."""
         self._hypothesis_direction = hypothesis_direction
@@ -380,6 +381,60 @@ class PromptBuilder:
         hypothesis_section = ""
         if hypothesis_context is not None:
             hypothesis_section = hypothesis_context + "\n\n"
+        if getattr(getattr(self._cfg, "features", None), "system_prompt_v2_v1", False):
+            from datetime import date
+            from backend.generator.screening_gates import ScreeningGateConfig, activity_trade_bounds
+
+            days = (date.fromisoformat(self._run.date_to) - date.fromisoformat(self._run.date_from)).days + 1
+            gates = self._run.screening_gates or {}
+            gate_fields = ScreeningGateConfig.__dataclass_fields__
+            gate_config = ScreeningGateConfig(**{
+                key: value for key, value in gates.items()
+                if key in gate_fields and key != "min_trades_override"
+            }, min_trades_override=effective_llm_fitness_targets(self._run.fitness_targets)["min_trades"])
+            minimum, _ = activity_trade_bounds(days, gate_config)
+            counts = dict.fromkeys(("zero trades", "below activity floor", "PF<1", "fire_rate", "archetype", "parse/validate"), 0)
+            for result in previous_results or []:
+                get = result.get if isinstance(result, dict) else lambda key, default=None: getattr(result, key, default)
+                outcome = get("outcome", "")
+                outcome = getattr(outcome, "value", outcome)
+                layer = get("rejection_layer", "") or ""
+                metrics = get("backtest_metrics", {}) or {}
+                trades = metrics.get("total_trades", get("total_trades"))
+                pf = metrics.get("profit_factor", get("profit_factor"))
+                if layer == "fire_rate":
+                    cause = "fire_rate"
+                elif layer == "archetype":
+                    cause = "archetype"
+                elif layer in ("parse", "syntactic", "schema", "validation", "semantic") or outcome == "fail_parse":
+                    cause = "parse/validate"
+                elif outcome == "fail_validate":
+                    cause = "parse/validate"
+                elif outcome == "fail_fitness" and trades is not None and trades == 0:
+                    cause = "zero trades"
+                elif outcome == "fail_fitness" and trades is not None and trades < minimum:
+                    cause = "below activity floor"
+                elif outcome == "fail_fitness" and trades is not None and trades >= minimum and pf is not None and pf < 1:
+                    cause = "PF<1"
+                else:
+                    continue
+                counts[cause] += 1
+            tally = ""
+            if previous_results:
+                tally = "Run rejection tally: " + ", ".join(f"{key}: {min(value, 999999)}" for key, value in counts.items()) + "\n"
+                if counts["zero trades"] or counts["below activity floor"]:
+                    tally += "Activity: loosen required conditions or use faster-triggering anchors.\n"
+                if counts["PF<1"]:
+                    tally += "PF<1: change the thesis/exits, not thresholds of the same idea.\n"
+                if counts["fire_rate"]:
+                    tally += "fire_rate: add a selective anchor in required_conditions.\n"
+                if counts["archetype"]:
+                    tally += "Archetype: satisfy its required families and roles.\n"
+                if counts["parse/validate"]:
+                    tally += "Parse/validate: follow the schema and correct validation errors.\n"
+            user_text = (f"Screening window {days} days, min {minimum} trades → "
+                         f"≥{minimum / days:.2f} trades/day; candidates under the minimum are rejected.\n\n"
+                         + tally + user_text)
         user_text = self._strategy_brief_context + "\n\n" + intent_context + hypothesis_section + user_text
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]

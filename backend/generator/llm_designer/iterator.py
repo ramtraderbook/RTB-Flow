@@ -606,6 +606,8 @@ class StrategyIterator:
             if resume_started is not None:
                 resume_started()
             loop_entered = True
+            # Restore one row per iteration; the storage join can duplicate rows.
+            previous_by_iteration = {row['iteration']: row for row in rows} if exploration_enabled else {}
             for iteration in range(start_iteration, max_iter + 1):
 
                 # Una racha restaurada no concede una llamada extra al provider.
@@ -655,6 +657,7 @@ class StrategyIterator:
 
                 # ── Ejecutar iteración ────────────────────────────────────────────
                 logger.info("[StrategyIterator] Iteración %d/%d", iteration, max_iter)
+                self._rejection_history = list(previous_by_iteration.values()) + summary.iterations
                 iter_result = await self._run_iteration(
                     iteration=iteration,
                     last_result=last_result,
@@ -1550,6 +1553,7 @@ class StrategyIterator:
             required_fingerprints=self._required_fingerprints,
             stall_signal=self._active_stall_signal,
             last_directions=list(self._direction_history),
+            previous_results=getattr(self, '_rejection_history', None),
             **hypothesis_kwargs,
         )
         history_user_msg = request.messages[-1] if request.messages else None
@@ -3004,6 +3008,7 @@ class StrategyIterator:
             rejection_details:  Resumen humano del rechazo.
             rejection_payload:  Payload estructurado opcional (RA01 dict, lista de errores, etc.).
         """
+        result.rejection_layer = rejection_layer
         import json as _json
 
         # Construir el objeto JSON estructurado para rejection_details
