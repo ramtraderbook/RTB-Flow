@@ -397,6 +397,28 @@ class StrategyIterator:
 
     def _validate_strategy(self, yaml_dict: dict, *, retry: bool = False) -> list[str]:
         """Valida con las fuentes actuales, conservando el fallback de cada etapa."""
+        excluded = self._run.catalog_snapshot.get("excluded_families", {})
+        errors = []
+
+        def check_refs(node):
+            if isinstance(node, dict):
+                name = node.get("indicator")
+                if isinstance(name, str):
+                    for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")):
+                        if family in excluded and name.lower().startswith(prefix):
+                            details = excluded[family]
+                            days = ", ".join(details.get("missing_days", []))
+                            errors.append(f"Indicador {name}: familia {family} excluida; días sin datos: {days}. {details.get('reason', '')}")
+                for value in node.values():
+                    check_refs(value)
+            elif isinstance(node, list):
+                for value in node:
+                    check_refs(value)
+
+        if excluded:
+            check_refs(yaml_dict)
+        if errors:
+            return errors
         allowed_modules = list(self._run.indicator_filters.get("modules", ["general", "orderflow"]))
         registry = getattr(self, "_indicator_registry", None)
         if registry is not None:

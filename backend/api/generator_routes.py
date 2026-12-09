@@ -3315,6 +3315,13 @@ async def _start_llm_run_locked(
     _t_catalog = time.perf_counter()
     try:
         if not run_config.catalog_snapshot.get("allowed_catalog"):
+            from backend.backtest.indicator_availability import generator_feed_coverage
+            coverage = generator_feed_coverage(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to)
+            excluded = {
+                family: {"missing_days": value["missing_days"],
+                         "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
+                for family, value in coverage.items() if value["missing_days"]
+            }
             allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
             runtime_registry = getattr(engine, "_indicator_registry", None)
             if runtime_registry is None:
@@ -3327,7 +3334,12 @@ async def _start_llm_run_locked(
                 modules=allowed_modules,
                 backtest_mode=run_config.backtest_mode,
                 use_nautilus=body.use_nautilus,
+                has_liquidation_data="liquidations" not in excluded,
             )
+            prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
+            allowed_catalog = {mod: [ind for ind in indicators if not ind["name"].lower().startswith(prefixes)]
+                               for mod, indicators in allowed_catalog.items()}
+            run_config.catalog_snapshot["excluded_families"] = excluded
             run_config.catalog_snapshot["allowed_catalog"] = {
                 mod: [
                     {
@@ -3395,7 +3407,8 @@ async def _start_llm_run_locked(
             )
             admission_kwargs = {}
             if legacy_request is not None and prior is not None:
-                # The historical mode also selected a different catalog.
+                # Rebuild the historical mode as well, including current
+                # coverage exclusions, so admission detects catalog drift.
                 from copy import deepcopy
                 legacy_config = deepcopy(run_config)
                 legacy_config.backtest_mode = "fast"
@@ -3403,10 +3416,11 @@ async def _start_llm_run_locked(
                     registry=getattr(engine, "_indicator_registry", None),
                     modules=list(legacy_config.indicator_filters.get("modules", ["orderflow", "general"])),
                     backtest_mode="fast", use_nautilus=body.use_nautilus,
+                    has_liquidation_data="liquidations" not in excluded,
                 )
                 legacy_config.catalog_snapshot["allowed_catalog"] = {
                     mod: [{key: ind[key] for key in ("name", "module", "type", "description")}
-                          for ind in indicators]
+                          for ind in indicators if not ind["name"].lower().startswith(prefixes)]
                     for mod, indicators in legacy_catalog.items()
                 }
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"
