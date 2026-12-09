@@ -119,10 +119,8 @@ class TapeRecorder:
             self._stop.set()
         self._thread.join()
 
-    def read_contiguous(self, day, from_id):
+    def _segments(self, day):
         # Only installed segments are candidates; temporary files are ignored.
-        rows = []
-        expected = int(from_id)
         segments = []
         for path in (self.root / day).glob('seg-*-*.parquet'):
             try:
@@ -130,7 +128,16 @@ class TapeRecorder:
                 segments.append((int(first), int(last), path))
             except ValueError:
                 continue
-        for first, last, path in sorted(segments):
+        return sorted(segments)
+
+    def first_id(self, day):
+        segments = self._segments(day)
+        return segments[0][0] if segments else None
+
+    def read_contiguous(self, day, from_id):
+        rows = []
+        expected = int(from_id)
+        for first, last, path in self._segments(day):
             if last < expected:
                 continue
             if first > expected:

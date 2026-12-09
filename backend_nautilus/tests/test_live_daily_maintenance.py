@@ -73,6 +73,42 @@ def test_tape_comparison_is_read_only(tmp_path, outcome, caplog):
     assert {p: p.read_bytes() for p in segments} == original
 
 
+@pytest.mark.parametrize('case', ['midday', 'mismatch', 'no_tape', 'gap'])
+def test_tape_comparison_partial_coverage(tmp_path, case):
+    from pathlib import Path
+    from backend_nautilus.live.tape_recorder import TapeRecorder
+
+    frame = pd.read_parquet(Path('backend_nautilus/tests/fixtures/data/btcusdt/aggTrades/2026-03-10.parquet')).iloc[:10].copy()
+    data = tmp_path / 'data'
+    target = data / 'btcusdt/aggTrades/2026-03-10.parquet'
+    target.parent.mkdir(parents=True)
+    frame.to_parquet(target, index=False)
+    before = target.read_bytes()
+    recorder = TapeRecorder(data / 'btcusdt/aggTrades_tape', flush_rows=1)
+    indexes = [] if case == 'no_tape' else ([3, 4, 6] if case == 'gap' else [3, 4, 5])
+    for index in indexes:
+        row = frame.iloc[index].to_dict()
+        if case == 'mismatch' and index == 4:
+            row['price'] += 1
+        recorder.record(row)
+    recorder.stop()
+    segments = list((data / 'btcusdt/aggTrades_tape').glob('*/*.parquet'))
+    originals = {path: path.read_bytes() for path in segments}
+    job = DailyMaintenance(data, tmp_path / 'state', latest=lambda: {'day': '2026-03-10', 'id': 0},
+                           extend=lambda: None, today=lambda: date(2026, 3, 11))
+    job.run_once(downloads_only=True)
+    result = job.health()['tape_vs_datavision']['2026-03-10']
+    count = 0 if case == 'no_tape' else (2 if case in ('mismatch', 'gap') else 3)
+    assert result['status'] == ('unavailable' if case == 'no_tape' else 'mismatch' if case == 'mismatch' else 'match')
+    assert result['coverage'] == {'first_id': int(frame.agg_trade_id.iloc[3]) if count else None,
+                                  'last_id': int(frame.agg_trade_id.iloc[3 + count - 1]) if count else None,
+                                  'rows_compared': count, 'dv_rows': 10}
+    if case == 'mismatch':
+        assert (result['id'], result['field']) == (int(frame.agg_trade_id.iloc[4]), 'price')
+    assert target.read_bytes() == before
+    assert {path: path.read_bytes() for path in segments} == originals
+
+
 def test_startup_download_precedes_prepare(monkeypatch):
     from backend_nautilus.live import indicator_node, warm_startup, daily_maintenance
     calls = []
