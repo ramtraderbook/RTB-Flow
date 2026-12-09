@@ -579,6 +579,8 @@ class StrategyIterator:
         resume_started = vars(self._storage).get('_classic_resume_loop_started')
         if not callable(resume_started):
             resume_started = None
+        if resume_started is not None and not exploration_enabled:
+            rows = await self._storage.get_run_iterations(run_id)
         loop_entered = False
         try:
             start_iteration = 1
@@ -606,8 +608,10 @@ class StrategyIterator:
             if resume_started is not None:
                 resume_started()
             loop_entered = True
-            # Restore one row per iteration; the storage join can duplicate rows.
-            previous_by_iteration = {row['iteration']: row for row in rows} if exploration_enabled else {}
+            # Reuse the checkpoint selector: terminal rows from this run only,
+            # deduplicated in iteration order despite the storage join.
+            from backend.generator.llm_designer.exploration_checkpoint import final_rows
+            previous_by_iteration = dict(final_rows(run_id, rows))
             for iteration in range(start_iteration, max_iter + 1):
 
                 # Una racha restaurada no concede una llamada extra al provider.

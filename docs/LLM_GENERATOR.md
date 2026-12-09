@@ -959,7 +959,9 @@ Ejemplo: `min_payout: 1.5` exige que las estrategias ganen al menos 1.5× lo que
 ## Gate de actividad y prefiltro financiero del Cribado
 
 El prompt v2 comunica el mínimo de actividad de la ventana y resume los rechazos
-anteriores del run para orientar la próxima tesis. Esto apunta a rechazos por
+anteriores del run para orientar la próxima tesis. Estas adiciones son contenido de
+los mensajes de usuario: no modifican la identidad ni el hash del system prompt.
+Esto apunta a rechazos por
 actividad o validación (49 de 146 iteraciones auditadas, aproximadamente un tercio).
 Los 97 casos con suficientes trades y PF<1 reflejan falta de edge en el Cribado
 aproximado: ni el prompt ni una validación previa corrigen esa falta de edge.
