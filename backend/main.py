@@ -302,8 +302,6 @@ class AppState:
             "liquidation_summary": self.liq_tracker.get_summary(),
             "liquidation_summaries": self.liq_tracker.get_all_summaries(),
             "indicators": self.indicator_registry.get_frontend_snapshot() if self.indicator_registry else {},
-            **({} if self.indicator_scheduler and self.indicator_scheduler._indicator_source == 'node'
-               else {"signal_engine": self.signal_engine.get_status() if self.signal_engine else {}}),
             "binance_ws": self.ws_manager.get_stats() if self.ws_manager else {},
         }
 
@@ -1614,7 +1612,6 @@ async def lifespan(app: FastAPI):
         depth_module=depth_module,
         indicator_registry=state.indicator_registry,
         main_loop=runtime_loop,
-        indicator_source=indicator_source,
         node_client=node_client,
         newest_exchange_ts=lambda: state.last_aggtrade_ts_ms,
     )

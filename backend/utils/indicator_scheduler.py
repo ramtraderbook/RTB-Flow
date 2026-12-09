@@ -61,7 +61,6 @@ class IndicatorScheduler:
         depth_module: Any | None = None,
         indicator_registry: Any | None = None,
         main_loop: asyncio.AbstractEventLoop | None = None,
-        indicator_source: str = 'legacy',
         node_client: Any | None = None,
         newest_exchange_ts: Any | None = None,
     ) -> None:
@@ -76,15 +75,13 @@ class IndicatorScheduler:
 
         self._depth_module = depth_module
         self._indicator_registry = indicator_registry
-        self._indicator_source = indicator_source
         self._node_client = node_client
         self._newest_exchange_ts = newest_exchange_ts or (lambda: None)
         self._node_keys = {'general': (), 'orderflow': ()}
-        if indicator_source == 'node':
-            contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_module_keys.json'
-            contract = json.loads(contract_path.read_text(encoding='utf-8'))
-            for module in self._node_keys:
-                self._node_keys[module] = tuple(sorted(set(contract[module]) | set(contract['extra_by_module'][module])))
+        contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_module_keys.json'
+        contract = json.loads(contract_path.read_text(encoding='utf-8'))
+        for module in self._node_keys:
+            self._node_keys[module] = tuple(sorted(set(contract[module]) | set(contract['extra_by_module'][module])))
 
         self._pending_depth: dict[str, Any] | None = None
         self._pending_mark_price: dict[str, Any] | None = None
@@ -584,18 +581,14 @@ class IndicatorScheduler:
                         elif isinstance(v, _deque):
                             logger.info("[MEM-TRACK] book_tracker.%s: %s", attr, _fmt_deque(v, attr))
 
-    def node_health_state(self) -> dict[str, Any] | None:
+    def node_health_state(self) -> dict[str, Any]:
         """Return node freshness without fetching indicator values."""
-        if self._indicator_source != 'node':
-            return None
         if self._node_client is None:
             return {'fresh': False, 'seq': None, 'age_ms': None, 'last_trade_ts_ms': None}
         return self._node_client.state(self._newest_exchange_ts())
 
-    def node_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
-        """Atomically capture source metadata and values, or None in legacy modes."""
-        if self._indicator_source != 'node':
-            return None
+    def node_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Atomically capture source metadata and values."""
         state, values = (self._node_client.snapshot(self._newest_exchange_ts()) if self._node_client
                          else ({'fresh': False, 'seq': None, 'age_ms': None}, {}))
         metadata = {'mode': 'node', **{key: state.get(key) for key in ('fresh', 'seq', 'age_ms')}}
@@ -610,8 +603,6 @@ class IndicatorScheduler:
         """Produce the WS snapshot without replacing legacy depth."""
         if snapshot is None:
             snapshot = self._indicator_registry.get_frontend_snapshot() if self._indicator_registry else {}
-        if self._indicator_source != 'node':
-            return snapshot
         metadata, values = self.node_snapshot()
         result = dict(snapshot)
         result.update(self.node_module_values(values))
@@ -623,7 +614,7 @@ class IndicatorScheduler:
         with self._snapshot_lock:
             snapshot = self._latest_snapshot
             snapshot = dict(snapshot) if snapshot is not None else None
-        return self.frontend_snapshot(snapshot) if snapshot is not None and self._indicator_source == 'node' else snapshot
+        return self.frontend_snapshot(snapshot) if snapshot is not None else snapshot
 
     def get_stats(self) -> dict[str, Any]:
         """Retorna métricas del scheduler y del buffer pendiente."""

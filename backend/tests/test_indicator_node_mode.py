@@ -36,7 +36,7 @@ class FakeNode:
 
 def test_node_scheduler_payload_and_merge_clears_previous_values():
     node = FakeNode()
-    scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), indicator_source='node', node_client=node)
+    scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), node_client=node)
     fresh = scheduler._compute_cycle_sync()
     assert fresh['general']['price_high_daily'] == 42
     assert fresh['general']['price_low_daily'] is None
@@ -56,13 +56,6 @@ def test_node_scheduler_payload_and_merge_clears_previous_values():
         merged = {**fresh[module], **stale[module]}
         assert all(value is None for value in merged.values())
         assert set(fresh[module]) <= set(stale[module])
-
-
-def test_legacy_and_shadow_scheduler_match_golden():
-    golden = FakeRegistry().get_frontend_snapshot()
-    for source in ('legacy', 'shadow'):
-        scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), indicator_source=source, node_client=FakeNode())
-        assert scheduler._compute_cycle_sync() == golden
 
 
 def test_runtime_contract_matches_trading_inventories():
@@ -91,7 +84,7 @@ def test_node_scheduler_does_not_read_test_inventories(monkeypatch):
         assert 'backend_nautilus' not in path.parts
         return original(path, *args, **kwargs)
     monkeypatch.setattr(Path, 'read_text', read_text)
-    scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), indicator_source='node', node_client=FakeNode())
+    scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), node_client=FakeNode())
     assert scheduler.frontend_snapshot()['orderflow']['delta_5m'] == 9
 
 
@@ -108,7 +101,7 @@ def test_initial_websocket_snapshot_node_mode(fresh):
             self.messages.append(json.loads(text))
     node = FakeNode()
     node.fresh = fresh
-    scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), indicator_source='node', node_client=node)
+    scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), node_client=node)
     manager = ConnectionManager()
     manager.set_state_provider(State())
     manager.set_indicator_registry(FakeRegistry())
@@ -174,7 +167,7 @@ def test_oi_snapshot_and_update_use_node(monkeypatch, fresh):
     state.indicator_registry.get_module = lambda name: None
     node = MarketNode()
     node.fresh = fresh
-    state.indicator_scheduler = IndicatorScheduler(indicator_registry=state.indicator_registry, indicator_source='node', node_client=node)
+    state.indicator_scheduler = IndicatorScheduler(indicator_registry=state.indicator_registry, node_client=node)
     state.ws_manager_server = object()
     messages = []
     state.enqueue_ui_update = lambda kind, data: messages.append((kind, data))
@@ -198,7 +191,7 @@ def test_ai_snapshot_route_uses_node_and_keeps_rename(monkeypatch, fresh):
     node.fresh = fresh
     registry = MarketRegistry()
     registry.get_module = lambda name: None
-    scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=node)
+    scheduler = IndicatorScheduler(indicator_registry=registry, node_client=node)
     state = SimpleNamespace(indicator_scheduler=scheduler, last_price=777, last_mark_price=888,
                             funding_rate=0.1, next_funding_time=100)
     module = AIAnalysisModule(registry, None, state)
@@ -299,7 +292,7 @@ def test_rest_node_endpoints_never_use_legacy(monkeypatch, path, fresh):
     node.fresh = fresh
     registry = MarketRegistry()
     registry.get_module = lambda name: None
-    scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=node)
+    scheduler = IndicatorScheduler(indicator_registry=registry, node_client=node)
     monkeypatch.setattr(routes, '_app_state', SimpleNamespace(indicator_registry=registry, indicator_scheduler=scheduler, last_price=999))
     app = FastAPI()
     app.include_router(routes.router)
@@ -336,54 +329,6 @@ def test_rest_node_endpoints_never_use_legacy(monkeypatch, path, fresh):
         # Registry lists are capped at ten, unlike the endpoint's twenty.
         assert body['1h']['longs'] is None
         assert body['1h']['shorts'] is None
-
-
-@pytest.mark.parametrize('path', [
-    '/snapshot', '/general', '/general/naked-vpocs', '/general/bar-stats/1h',
-    '/general/volume-analysis/1h', '/general/trade-activity/1h', '/general/open-interest',
-    '/general/volume-profile/1D', '/general/volume-profile-summary', '/general/vwap-multiperiod',
-    '/general/oi_current', '/orderflow', '/orderflow/delta-history/1h', '/orderflow/cvd-history/1h',
-    '/orderflow/imbalances/1h', '/orderflow/absorption/1h', '/orderflow/trapped-traders',
-    '/orderflow/footprint/1h', '/orderflow/naked-vpocs', '/orderflow/cvd_1h',
-])
-def test_rest_legacy_shadow_preserve(monkeypatch, path):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from backend.api import routes
-    class Sub:
-        _history = {'1h': [1]}
-        _initialized_at = None
-        def get_history(self, *args): return [1]
-        def get_all_indicators(self, tf): return {'legacy': 1}
-        def get_trapped(self, tf): return {'longs': [], 'shorts': []}
-        def get_indicators(self, price):
-            return {f'vwap_{p}{suffix}': 1 for p in ('weekly', 'monthly', 'semiannual', 'annual') for suffix in ('', '_dev', '_position')}
-        def get_naked_vpocs(self, **kwargs): return []
-        def get_summary(self, price): return {}
-        @property
-        def naked_vpoc_tracker(self): return self
-    class Module:
-        def __init__(self):
-            self.bar_stats = self.volume_analyzer = self.trade_activity = self.delta = self.cvd = self.imbalance = self.absorption = self.trapped = self.footprint = self.vwap_multiperiod = Sub()
-        def get_all_values(self): return {'oi_current': 9, 'cvd_1h': 7}
-        def get_value(self, key): return self.get_all_values().get(key)
-        def get_indicator(self, key): return SimpleNamespace(name=key, value=9, timestamp=1, timeframe='1h')
-    class Registry:
-        def __init__(self): self.module = Module()
-        def get_module(self, name): return self.module
-        def get_snapshot(self): return {'general': self.module.get_all_values(), 'orderflow': self.module.get_all_values(), 'depth': {'wall': 7}}
-    registry = Registry()
-    app = FastAPI()
-    app.include_router(routes.router)
-    responses = []
-    with TestClient(app) as client:
-        for mode in ('legacy', 'shadow'):
-            scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source=mode, node_client=MarketNode())
-            monkeypatch.setattr(routes, '_app_state', SimpleNamespace(indicator_registry=registry, indicator_scheduler=scheduler, last_price=123))
-            response = client.get('/api/indicators' + path)
-            responses.append((response.status_code, response.json()))
-    assert responses[0][0] == 200
-    assert responses[0] == responses[1]
 
 
 def test_failed_node_expires_even_when_exchange_timestamp_does_not_advance(monkeypatch):

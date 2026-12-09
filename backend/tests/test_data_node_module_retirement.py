@@ -13,7 +13,7 @@ def test_scheduler_rejects_retired_constructor_arguments(keyword):
 
 def test_node_scheduler_still_feeds_depth():
     depth = Mock()
-    scheduler = IndicatorScheduler(indicator_source='node', depth_module=depth)
+    scheduler = IndicatorScheduler(depth_module=depth)
     scheduler.push_trades([{'timestamp': 1}])
     scheduler.push_mark_price({'timestamp': 1})
     scheduler.push_bar_closed('5m', {'period_start': 1})

@@ -26,7 +26,7 @@ PAYLOAD = {'error': 'legacy_signal_engine_retired', 'detail': 'Data serves indic
 
 def client_for(monkeypatch, source, node_state=None):
     node = SimpleNamespace(state=lambda newest: node_state)
-    scheduler = IndicatorScheduler(indicator_source=source, node_client=node)
+    scheduler = IndicatorScheduler(node_client=node)
     state = SimpleNamespace(indicator_scheduler=scheduler, signal_engine=None, db=Mock(),
                             ws_manager=None, last_aggtrade_ts_ms=1000)
     monkeypatch.setattr(routes, '_app_state', state)
@@ -81,15 +81,3 @@ def test_signal_only_endpoints_node_410_before_side_effects(monkeypatch, method,
     assert response.json() == PAYLOAD
     state.db.assert_not_called()
     assert not state.db.mock_calls
-
-
-def test_legacy_freshness_and_signal_status_unchanged(monkeypatch):
-    client, state = client_for(monkeypatch, 'legacy')
-    freshness = SimpleNamespace(has_critical_stale=lambda now: (False, []),
-        get_stale_sources=lambda now: [], get_health_report=lambda now: {'aggTrade': {'is_fresh': True}},
-        get_age_seconds=lambda source, now: 1.5)
-    state.signal_engine = SimpleNamespace(freshness=freshness, get_status=lambda: {'enabled': True})
-    assert client.get('/api/signals/status').json() == {'enabled': True}
-    assert client.get('/api/freshness/health').json() == {'ok': True, 'critical_stale': [], 'stale_sources': [], 'report': {'aggTrade': {'is_fresh': True}}}
-    assert client.get('/api/signals/health').json()['sources'] == {'aggTrade': {'is_fresh': True}}
-    assert client.get('/api/health/hot-path').json()['aggtrade_age_ms'] == 1500
