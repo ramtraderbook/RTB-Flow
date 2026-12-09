@@ -18,6 +18,10 @@ T = TypeVar("T")
 
 # Opt-in observer for the current call chain; never changes retry behavior.
 retry_timeout_observer: ContextVar[Callable[[], None] | None] = ContextVar("retry_timeout_observer", default=None)
+# Run-local guard and pricing callback; inherited by child asyncio tasks.
+current_budget_guard: ContextVar[tuple[BudgetGuard, Callable[..., float]] | None] = ContextVar(
+    "current_budget_guard", default=None,
+)
 
 
 def _is_retryable_api_error(exc: LLMAPIError) -> bool:
@@ -173,6 +177,9 @@ def retry_llm(
 
     def _decorator(fn: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
         async def _wrapped(*args, **kwargs):
+            context = current_budget_guard.get() if guard is None and worst_case is None else None
+            active_guard = context[0] if context is not None else guard
+            active_worst_case = context[1] if context is not None else worst_case
             return await with_retry(
                 lambda: fn(*args, **kwargs),
                 max_retries=max_retries,
@@ -181,8 +188,8 @@ def retry_llm(
                 max_delay=max_delay,
                 jitter=jitter,
                 caller=caller,
-                guard=guard,
-                worst_case=(lambda: worst_case(*args, **kwargs)) if worst_case is not None else None,
+                guard=active_guard,
+                worst_case=(lambda: active_worst_case(*args, **kwargs)) if active_worst_case is not None else None,
             )
 
         return _wrapped
