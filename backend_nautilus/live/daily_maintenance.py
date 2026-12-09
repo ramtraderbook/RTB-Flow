@@ -91,39 +91,43 @@ class DailyMaintenance:
         from backend_nautilus.live.tape_recorder import TapeRecorder
 
         root = self.data_dir / 'btcusdt' / 'aggTrades_tape'
-        if not any((root / day).glob('seg-*-*.parquet')):
-            return {'status': 'unavailable'}
-        parquet = pq.ParquetFile(target)
-        first = next(parquet.iter_batches(batch_size=1, columns=['agg_trade_id']), None)
-        if first is None:
-            return {'status': 'unavailable'}
+        coverage = {'first_id': None, 'last_id': None, 'rows_compared': 0,
+                    'dv_rows': pq.ParquetFile(target).metadata.num_rows}
         recorder = TapeRecorder(root)
         try:
-            tape = recorder.read_contiguous(day, first.column(0)[0].as_py())
+            first = recorder.first_id(day)
+            if first is None:
+                return {'status': 'unavailable', 'coverage': coverage}
+            tape = recorder.read_contiguous(day, first)
         finally:
             recorder.stop()
         if tape.empty:
-            return {'status': 'unavailable'}
+            return {'status': 'unavailable', 'coverage': coverage}
         data = pd.read_parquet(target).set_index('agg_trade_id')
         fields = ('price', 'quantity', 'first_trade_id', 'last_trade_id', 'timestamp', 'is_buyer_maker')
         for row in tape.to_dict('records'):
             trade_id = int(row['agg_trade_id'])
+            if coverage['first_id'] is None:
+                coverage['first_id'] = trade_id
+            coverage['last_id'] = trade_id
+            coverage['rows_compared'] += 1
             if trade_id not in data.index:
-                return {'status': 'mismatch', 'id': trade_id, 'field': 'agg_trade_id'}
+                return {'status': 'mismatch', 'id': trade_id, 'field': 'agg_trade_id', 'coverage': coverage}
             actual = data.loc[trade_id]
             for field in fields:
                 if field in ('first_trade_id', 'last_trade_id') and (field not in data.columns or pd.isna(row[field]) or pd.isna(actual[field])):
                     continue
                 if field not in data.columns or row[field] != actual[field]:
-                    return {'status': 'mismatch', 'id': trade_id, 'field': field}
-        return {'status': 'match'}
+                    return {'status': 'mismatch', 'id': trade_id, 'field': field, 'coverage': coverage}
+        return {'status': 'match', 'coverage': coverage}
 
     def _compare_day(self, day, target):
         try:
             result = self._compare_tape(day, target)
         except Exception:
             logging.getLogger(__name__).exception('Tape comparison unavailable for %s', day)
-            result = {'status': 'unavailable'}
+            result = {'status': 'unavailable', 'coverage': {'first_id': None, 'last_id': None,
+                                                            'rows_compared': 0, 'dv_rows': None}}
         if result['status'] == 'mismatch':
             logging.getLogger(__name__).warning('Tape/Data Vision mismatch %s id=%s field=%s', day, result['id'], result['field'])
         return result
