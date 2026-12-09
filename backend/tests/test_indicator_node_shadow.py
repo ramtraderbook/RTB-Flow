@@ -2,8 +2,6 @@ import json
 import math
 from pathlib import Path
 
-import pytest
-
 from backend.indicators.node_shadow import compare, consumed_keys, write_shadow_line
 
 
@@ -36,11 +34,12 @@ def test_write_shadow_line(tmp_path):
     assert [json.loads(line) for line in lines] == [record, record]
 
 
-def test_legacy_startup_does_not_create_shadow(monkeypatch):
-    from backend.main import _start_indicator_shadow
-    monkeypatch.setenv('RTB_DATA_INDICATOR_SOURCE', 'legacy')
-    with pytest.raises(ValueError, match='legacy/shadow sources were removed'):
-        _start_indicator_shadow()
-    monkeypatch.setenv('RTB_DATA_INDICATOR_SOURCE', 'invalid')
-    with pytest.raises(ValueError):
-        _start_indicator_shadow()
+def test_node_client_starts(monkeypatch):
+    from unittest.mock import MagicMock
+    from backend.indicators import node_source
+    from backend.main import _start_indicator_node_client
+
+    client = MagicMock()
+    monkeypatch.setattr(node_source, 'NodeSnapshotClient', lambda: client)
+    assert _start_indicator_node_client() is client
+    client.start.assert_called_once_with()

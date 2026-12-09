@@ -30,8 +30,6 @@ from backend.engine.liquidations import LiquidationTracker
 from backend.engine.open_interest import OpenInterestTracker
 from backend.engine.vwap import VWAPCalculator
 from backend.indicators import IndicatorRegistry
-from backend.indicators.general import GeneralModule
-from backend.indicators.orderflow import OrderFlowModule
 from backend.indicators.depth import DepthModule
 from backend.recorder.depth_recorder import DepthRecorder
 from backend.recorder.depth_hf_recorder import DepthHFRecorder
@@ -1518,81 +1516,12 @@ async def _initialize_data_generator() -> bool:
     return True
 
 
-async def _indicator_shadow_loop(client):
-    """Observa ambos registros sin alterar el camino legacy de los consumidores."""
-    from backend.indicators.node_shadow import compare, consumed_keys, write_shadow_line
+def _start_indicator_node_client():
+    from backend.indicators.node_source import NodeSnapshotClient
 
-    while True:
-        await asyncio.sleep(60)
-        try:
-            keys = consumed_keys()
-            newest = state.last_aggtrade_ts_ms or None
-            snapshot = state.indicator_registry.get_snapshot()
-            legacy = {key: value for module in ('general', 'orderflow')
-                      for key, value in snapshot.get(module, {}).items()}
-            # Una sola lectura bajo lock conserva tanto la ausencia como el None explícito.
-            with client._lock:
-                node_state = client._state_locked(newest)
-                node = dict(client._snapshot['values']) if node_state['fresh'] else {}
-            result = compare(legacy, node, keys)
-            record = {'ts_wall_ms': int(time.time() * 1000),
-                      'newest_exchange_ts_ms': newest, 'node_state': node_state, **result}
-            await asyncio.to_thread(write_shadow_line, 'logs', record)
-        except Exception:
-            logger.exception('Error en comparación shadow de indicadores')
-
-
-def _start_indicator_shadow(source=None):
-    from backend.indicators.node_source import NodeSnapshotClient, resolve_indicator_source
-
-    if source is None:
-        source = resolve_indicator_source()
-    if source not in ('shadow', 'node'):
-        return None, None
     client = NodeSnapshotClient()
     client.start()
-    task = (asyncio.create_task(_indicator_shadow_loop(client), name='indicator-shadow')
-            if source == 'shadow' else None)
-    return client, task
-
-
-async def _initialize_signal_engine(app_state, indicator_source, general_module, depth_module):
-    """Mantiene el motor legacy solo para los modos de rollback."""
-    app_state.signal_engine = None
-    if indicator_source == 'node':
-        return
-    app_state.signal_engine = SignalEngine(app_state.indicator_registry, write_queue=app_state.write_queue)
-    engine = app_state.signal_engine
-    strategies_dir = os.path.join(os.path.dirname(__file__), "signals", "strategies")
-    engine.load_strategies_from_dir(strategies_dir)
-    engine.register_signal_callback(_on_signal)
-    engine.register_context_callback(_on_context_update)
-    engine.register_health_callback(_on_data_health_alert)
-    engine.set_database(app_state.db)
-    general_module.set_signal_engine(engine)
-    depth_module.set_signal_engine(engine)
-    if await engine.restore_position_from_db():
-        logger.warning("CRASH RECOVERY: posición recuperada — revisar estado en Binance antes de operar.")
-
-
-async def _initialize_legacy_indicators(app_state, indicator_source, runtime_loop):
-    """Construye y siembra 3.0/3.1 solo en rollback o shadow."""
-    app_state.general_module = None
-    if indicator_source == 'node':
-        return None, None
-    general = GeneralModule(app_state.rest_client)
-    general.set_database(app_state.db)
-    app_state.general_module = general
-    app_state.indicator_registry.register_module(general)
-    await app_state.indicator_registry.initialize_all()
-    orderflow = OrderFlowModule(registry=app_state.indicator_registry, config=settings)
-    general.set_runtime_loop(runtime_loop)
-    orderflow.set_runtime_loop(runtime_loop)
-    orderflow.set_alert_callback(_on_orderflow_alert)
-    app_state.aggregator.set_period_open_callback(orderflow.on_period_open)
-    app_state.indicator_registry.register_module(orderflow)
-    await orderflow.initialize(rest_client=app_state.rest_client)
-    return general, orderflow
+    return client
 
 
 @asynccontextmanager
@@ -1635,13 +1564,12 @@ async def lifespan(app: FastAPI):
     state.oi_tracker.set_update_callback(_oi_update_callback)
     state.aggregator = TimeframeAggregator(state.delta_acc, on_period_close=_on_period_close)
 
-    # 3.0/3.1 — solo rollback; el registry sigue alojando depth en node.
+    # El registry aloja depth; 3.0/3.1 provienen del nodo.
     state.indicator_registry = IndicatorRegistry()
     state.indicator_registry.set_telemetry(state.telemetry)
     runtime_loop = asyncio.get_running_loop()
-    general_module, orderflow_module = await _initialize_legacy_indicators(
-        state, indicator_source, runtime_loop
-    )
+    state.general_module = None
+    general_module, orderflow_module = None, None
 
     # 3.2 — Módulo Depth (profundidad de mercado)
     depth_module = DepthModule(
@@ -1678,10 +1606,10 @@ async def lifespan(app: FastAPI):
     )
     await state.liquidation_recorder.start()
 
-    # 4. Paso 4 — Motor de señales solo en rollback legacy/shadow.
-    await _initialize_signal_engine(state, indicator_source, general_module, depth_module)
+    # Data no ejecuta el motor de señales.
+    state.signal_engine = None
 
-    shadow_client, shadow_task = _start_indicator_shadow(indicator_source)
+    node_client = _start_indicator_node_client()
     state.indicator_scheduler = IndicatorScheduler(
         interval_s=INDICATOR_SCHEDULER_INTERVAL_S,
         general_module=general_module,
@@ -1691,7 +1619,7 @@ async def lifespan(app: FastAPI):
         indicator_registry=state.indicator_registry,
         main_loop=runtime_loop,
         indicator_source=indicator_source,
-        node_client=shadow_client,
+        node_client=node_client,
         newest_exchange_ts=lambda: state.last_aggtrade_ts_ms,
     )
     # B3 (live-only): el batch de 15 detectores de _on_book_changes corre en
@@ -1826,9 +1754,6 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor"),
     ]
 
-    if shadow_task:
-        tasks.append(shadow_task)
-
     logger.info("RTB-Flow v1.0 Backend iniciado — BTCUSDT Futures")
     logger.info("Streams: %s", " | ".join(settings.stream_urls))
     logger.info(
@@ -1846,8 +1771,7 @@ async def lifespan(app: FastAPI):
         if task and not task.done():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
-    if shadow_client:
-        await asyncio.to_thread(shadow_client.stop)
+    await asyncio.to_thread(node_client.stop)
     if generator_enabled:
         await cancel_generator_watcher()
 
