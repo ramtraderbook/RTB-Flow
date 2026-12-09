@@ -18,6 +18,47 @@ Uso:
 from __future__ import annotations
 
 
+def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str = "btcusdt") -> dict:
+    """Días con al menos una muestra legible; no certifica continuidad intradía.
+
+    Usa los mismos lectores que los actores Nautilus. Un día sin eventos de
+    liquidación no puede distinguirse de una interrupción de captura: se
+    considera faltante conservadoramente.
+    """
+    from datetime import date, datetime, timedelta, timezone
+    import math
+
+    from backend_nautilus.backtest.data_loader import DataLoader
+    from backend_nautilus.data.oi_lookup import OILookup
+
+    start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
+    if start > end:
+        raise ValueError("date_from must be on or before date_to")
+    days = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
+    oi_days = {
+        datetime.fromtimestamp(ts / 1000, tz=timezone.utc).date().isoformat()
+        for ts, value in OILookup(data_dir, symbol).map.items()
+        if math.isfinite(value) and value > 0
+    }
+    liq_days = set()
+    loader = DataLoader(str(data_dir))
+    for day, frame in loader.iter_liquidations_by_day(date_from, date_to, symbol):
+        if frame.empty or not {"timestamp", "price", "quantity", "side"}.issubset(frame.columns):
+            continue
+        start_ms = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        timestamps = frame["timestamp"]
+        try:
+            if ((timestamps >= start_ms) & (timestamps < start_ms + 86_400_000)).any():
+                liq_days.add(day)
+        except (TypeError, ValueError):
+            continue
+    return {
+        family: {"covered_days": [day for day in days if day in present],
+                 "missing_days": [day for day in days if day not in present]}
+        for family, present in (("oi", oi_days), ("liquidations", liq_days))
+    }
+
+
 # ─── Familias trade-only (sin proceso trade-by-trade → nunca se computan) ─────
 #
 # Por qué cada familia es trade-only:
