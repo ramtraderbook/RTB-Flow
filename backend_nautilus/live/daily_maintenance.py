@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -34,7 +35,7 @@ class DailyMaintenance:
         self.today = today or (lambda: datetime.now(timezone.utc).date())
         self._lock = threading.Lock()
         self._state = {'last_downloaded_day': None, 'checkpoint_day': None, 'pending_days': [], 'last_error': None,
-                       'tape_vs_datavision': {}}
+                       'tape_vs_datavision': {}, 'retained': [], 'removed': [], 'tape_removed_days': []}
         self._stop = threading.Event()
         self._pass_lock = threading.Lock()
         self.interval = interval
@@ -43,6 +44,8 @@ class DailyMaintenance:
     def health(self):
         with self._lock:
             return {**self._state, 'pending_days': list(self._state['pending_days']),
+                    'retained': list(self._state['retained']), 'removed': list(self._state['removed']),
+                    'tape_removed_days': list(self._state['tape_removed_days']),
                     'tape_vs_datavision': {day: dict(result) for day, result in self._state['tape_vs_datavision'].items()}}
 
     def _set(self, **values):
@@ -132,7 +135,41 @@ class DailyMaintenance:
             logging.getLogger(__name__).warning('Tape/Data Vision mismatch %s id=%s field=%s', day, result['id'], result['field'])
         return result
 
+    def _prune_tape(self, checkpoint_day, yesterday, folder, comparisons):
+        root = self.data_dir / 'btcusdt' / 'aggTrades_tape'
+        if not root.is_dir():
+            return
+        days = []
+        for path in root.iterdir():
+            if path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                day = date.fromisoformat(path.name)
+            except ValueError:
+                continue
+            if day.isoformat() == path.name:
+                days.append((day, path))
+        days.sort()
+        candidates = []
+        for day, path in days[:-2]:
+            target = folder / (path.name + '.parquet')
+            if day >= yesterday or day >= checkpoint_day or not target.is_file():
+                continue
+            result = comparisons.get(path.name)
+            if result is None:
+                result = self._compare_day(path.name, target)
+                comparisons[path.name] = result
+            if result['status'] == 'unavailable':
+                return
+            if result['status'] == 'match':
+                candidates.append(path)
+        for path in candidates:
+            shutil.rmtree(path)
+            with self._lock:
+                self._state['tape_removed_days'].append(path.name)
+
     def _run_pass(self, downloads_only, deadline):
+        self._set(tape_removed_days=[])
         try:
             from backend_nautilus.live.warm_checkpoint import _day
             checkpoint = self.latest()
@@ -166,7 +203,9 @@ class DailyMaintenance:
                 if downloads_only:
                     continue
                 _day(self.data_dir, 'BTCUSDT', day, checkpoint['id'])
-                self.extend()
+                retention = self.extend()
+                if retention is not None:
+                    self._set(retained=retention['retained'], removed=retention['removed'])
                 checkpoint = self.latest()
                 if checkpoint['day'] != day:
                     raise ValueError(f'{day}: checkpoint did not advance')
@@ -178,6 +217,10 @@ class DailyMaintenance:
                 if not target.exists():
                     continue
                 comparisons[day] = self._compare_day(day, target)
+            if (not downloads_only and not self._stop.is_set() and
+                    (deadline is None or time.monotonic() < deadline) and
+                    self.health()['last_error'] is None and not self.health()['pending_days']):
+                self._prune_tape(date.fromisoformat(checkpoint['day']), yesterday, folder, comparisons)
             self._set(tape_vs_datavision=comparisons)
         except Exception as exc:
             logging.getLogger(__name__).exception('Daily maintenance failed')

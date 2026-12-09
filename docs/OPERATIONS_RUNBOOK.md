@@ -62,6 +62,8 @@ El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y per
 
 El nodo usa tape propio en `data/btcusdt/aggTrades_tape`, IDs contiguos, relleno REST de gaps y barras por tick; recibe funding, net positions, liquidaciones y OI. El checkpoint en `data/indicator_node_state` se inicializa con 60 días mediante `scripts/indicator_node_warm_state.py`; el mantenimiento diario descarga aggTrades de Data Vision, extiende el checkpoint y compara el tape.
 
+El checkpoint en caliente conserva los 2 más recientes en data/indicator_node_state. La cinta del nodo (data/btcusdt/aggTrades_tape) crece ~1 GB/mes: el mantenimiento purga días con Data Vision instalado y checkpoint posterior solo tras comparación coincidente, conservando siempre los 2 días de cinta más recientes, hoy, ayer y cualquier mismatch para diagnóstico.
+
 ## Monitor Telegram
 
 `scripts\start_monitor.cmd` corre en primer plano; Ctrl+C lo detiene, y el mismo comando lo reinicia. La consola muestra sus mensajes; no tiene subcomandos de status o log. La prueba opcional `scripts\start_monitor.cmd --send-test` envía un mensaje real.
