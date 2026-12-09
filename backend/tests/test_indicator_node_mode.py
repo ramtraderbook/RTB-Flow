@@ -39,8 +39,9 @@ def test_node_scheduler_payload_and_merge_clears_previous_values():
     scheduler = IndicatorScheduler(indicator_registry=FakeRegistry(), indicator_source='node', node_client=node)
     fresh = scheduler._compute_cycle_sync()
     assert fresh['general']['price_high_daily'] == 42
-    assert fresh['general']['missing'] is None
-    assert fresh['general']['ohlcv_5m'] is None
+    assert fresh['general']['price_low_daily'] is None
+    assert 'missing' not in fresh['general']
+    assert 'ohlcv_5m' not in fresh['general']
     assert fresh['orderflow']['cvd_5m'] == 7
     assert fresh['orderflow']['delta_5m'] == 9
     assert fresh['depth'] == {'wall': 333}
@@ -120,7 +121,8 @@ def test_initial_websocket_snapshot_node_mode(fresh):
     indicators = initial['data']['indicators']
     assert indicators['depth'] == {'wall': 456}
     assert indicators['general']['price_high_daily'] == (42 if fresh else None)
-    assert indicators['general']['missing'] is None
+    assert indicators['general']['price_low_daily'] is None
+    assert 'missing' not in indicators['general']
     assert indicators['orderflow']['cvd_5m'] == (7 if fresh else None)
     assert indicators['indicator_source'] == {'mode': 'node', 'fresh': fresh, 'seq': 3, 'age_ms': 4}
     assert socket.messages[1]['type'] == 'indicator_update'

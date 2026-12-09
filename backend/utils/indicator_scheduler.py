@@ -85,13 +85,12 @@ class IndicatorScheduler:
         self._indicator_source = indicator_source
         self._node_client = node_client
         self._newest_exchange_ts = newest_exchange_ts or (lambda: None)
-        self._node_keys_lock = threading.Lock()
-        self._node_keys = {'general': set(), 'orderflow': set()}
+        self._node_keys = {'general': (), 'orderflow': ()}
         if indicator_source == 'node':
-            contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_indicator_keys.json'
+            contract_path = Path(__file__).resolve().parents[1] / 'indicators/data_module_keys.json'
             contract = json.loads(contract_path.read_text(encoding='utf-8'))
             for module in self._node_keys:
-                self._node_keys[module].update(contract[module])
+                self._node_keys[module] = tuple(sorted(set(contract[module]) | set(contract['extra_by_module'][module])))
 
         self._pending_depth: dict[str, Any] | None = None
         self._pending_mark_price: dict[str, Any] | None = None
@@ -721,6 +720,11 @@ class IndicatorScheduler:
         metadata = {'mode': 'node', **{key: state.get(key) for key in ('fresh', 'seq', 'age_ms')}}
         return metadata, values if state['fresh'] else {}
 
+    def node_module_values(self, values: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Partition node values by the captured contract, including UI extras."""
+        return {module: {key: values.get(key) for key in keys}
+                for module, keys in self._node_keys.items()}
+
     def frontend_snapshot(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         """Produce the WS snapshot without replacing legacy depth."""
         if snapshot is None:
@@ -729,13 +733,7 @@ class IndicatorScheduler:
             return snapshot
         metadata, values = self.node_snapshot()
         result = dict(snapshot)
-        all_values = (self._indicator_registry.get_snapshot()
-                      if self._indicator_registry and hasattr(self._indicator_registry, 'get_snapshot') else snapshot)
-        with self._node_keys_lock:
-            for module in ('general', 'orderflow'):
-                self._node_keys[module].update(all_values.get(module, {}))
-                self._node_keys[module].update(snapshot.get(module, {}))
-                result[module] = {key: values.get(key) for key in self._node_keys[module]}
+        result.update(self.node_module_values(values))
         result['indicator_source'] = metadata
         return result
 

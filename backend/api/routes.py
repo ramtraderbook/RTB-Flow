@@ -585,8 +585,7 @@ def _node_rest(kind: str, timeframe: str | None = None, bars: int = 0, name: str
     result = {}
     if kind in ('snapshot', 'general', 'orderflow'):
         snapshot = _app_state.indicator_registry.get_snapshot()
-        for module in ('general', 'orderflow'):
-            snapshot[module] = {key: get(key) for key in snapshot.get(module, {})}
+        snapshot.update(scheduler.node_module_values(values))
         if kind == 'snapshot':
             snapshot['indicator_source'] = metadata
             return snapshot
