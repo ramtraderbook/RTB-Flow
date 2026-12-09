@@ -55,14 +55,8 @@ class FakeNode:
 @pytest.mark.parametrize('fresh', [True, False])
 @pytest.mark.parametrize('module,key,value', [('general', 'price_high_daily', 42), ('orderflow', 'cvd_5m', 7)])
 def test_node_partition_without_legacy_modules(monkeypatch, surface, fresh, module, key, value):
-    def forbidden(*args, **kwargs):
-        raise AssertionError('legacy constructor called in node mode')
-
-    monkeypatch.setattr(main, 'GeneralModule', forbidden)
-    monkeypatch.setattr(main, 'OrderFlowModule', forbidden)
     registry = EmptyRegistry()
     state = SimpleNamespace(indicator_registry=registry)
-    assert asyncio.run(main._initialize_legacy_indicators(state, 'node', None)) == (None, None)
     scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=FakeNode(fresh))
     state.indicator_scheduler = scheduler
     monkeypatch.setattr(routes, '_app_state', state)

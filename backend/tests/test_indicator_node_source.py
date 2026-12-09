@@ -37,13 +37,23 @@ def server():
     thread.join()
 
 
+def test_node_client_starts(monkeypatch):
+    from unittest.mock import MagicMock
+    from backend.indicators import node_source
+    from backend.main import _start_indicator_node_client
+
+    client = MagicMock()
+    monkeypatch.setattr(node_source, 'NodeSnapshotClient', lambda: client)
+    assert _start_indicator_node_client() is client
+    client.start.assert_called_once_with()
+
+
 def test_source_flag():
     assert resolve_indicator_source({}) == 'node'
-    assert resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': ''}) == 'node'
-    for flag in ('legacy', 'node', 'shadow'):
-        assert resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': flag.upper()}) == flag
-    with pytest.raises(ValueError):
-        resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': 'invalid'})
+    assert resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': 'node'}) == 'node'
+    for flag in ('legacy', 'shadow', 'invalid', ''):
+        with pytest.raises(ValueError, match='^legacy/shadow sources were removed; recovery tag archive/data-legacy-3x-before-removal$'):
+            resolve_indicator_source({'RTB_DATA_INDICATOR_SOURCE': flag})
 
 
 def test_poll_errors_and_freshness(server, monkeypatch):

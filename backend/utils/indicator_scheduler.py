@@ -58,10 +58,7 @@ class IndicatorScheduler:
     def __init__(
         self,
         interval_s: float = 2.0,
-        general_module: Any | None = None,
-        orderflow_module: Any | None = None,
         depth_module: Any | None = None,
-        signal_engine: Any | None = None,
         indicator_registry: Any | None = None,
         main_loop: asyncio.AbstractEventLoop | None = None,
         indicator_source: str = 'legacy',
@@ -77,10 +74,7 @@ class IndicatorScheduler:
         self._running = False
         self._main_loop = main_loop
 
-        self._general_module = None if indicator_source == 'node' else general_module
-        self._orderflow_module = None if indicator_source == 'node' else orderflow_module
         self._depth_module = depth_module
-        self._signal_engine = None if indicator_source == 'node' else signal_engine
         self._indicator_registry = indicator_registry
         self._indicator_source = indicator_source
         self._node_client = node_client
@@ -231,28 +225,11 @@ class IndicatorScheduler:
             if parts:
                 logger.info("[MEM-DISCOVER] %s: %s", label, ", ".join(parts))
 
-        # General module sub-trackers
-        gm = self._general_module
-        if gm is not None:
-            _discover("net_positions", getattr(gm, "net_positions", None))
-            _discover("open_interest", getattr(gm, "oi", None))
-            _discover("price_levels", getattr(gm, "price_levels", None))
-            _discover("volume_profile", getattr(gm, "volume_profile", None))
-            _discover("volume_analyzer", getattr(gm, "volume_analyzer", None))
-            _discover("trade_activity", getattr(gm, "trade_activity", None))
-            _discover("bar_stats", getattr(gm, "bar_stats", None))
-
         # Depth module sub-trackers
         dm = self._depth_module
         if dm is not None:
             _discover("book_tracker", getattr(dm, "book_tracker", None))
             _discover("wall_persistence", getattr(dm, "wall_persistence", None))
-
-        # Signal engine freshness + context_evaluator
-        se = self._signal_engine
-        if se is not None:
-            _discover("signal_engine.freshness", getattr(se, "freshness", None))
-            _discover("signal_engine.context_evaluator", getattr(se, "context_evaluator", None))
 
         # ── MEM-TRACK setup ─────────────────────────────────────────────────
         self._mem_track_last_ts: float = time.time()
@@ -379,28 +356,6 @@ class IndicatorScheduler:
                     if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
                         self._maybe_yield()
 
-            if trades and self._orderflow_module and hasattr(self._orderflow_module, "process_trade_sync"):
-                for _i, trade in enumerate(trades):
-                    try:
-                        self._orderflow_module.process_trade_sync(trade)
-                    except Exception as exc:
-                        if not _is_missing_sim_time_error(exc):
-                            raise
-                        _missing_sim_time_dropped += 1
-                    if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
-                        self._maybe_yield()
-
-            if trades and self._general_module and hasattr(self._general_module, "process_trade_sync"):
-                for _i, trade in enumerate(trades):
-                    try:
-                        self._general_module.process_trade_sync(trade)
-                    except Exception as exc:
-                        if not _is_missing_sim_time_error(exc):
-                            raise
-                        _missing_sim_time_dropped += 1
-                    if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
-                        self._maybe_yield()
-
             # FIX 5 (indicators re-audit): MissingSimTimeError is now
             # fail-loud from several value paths (see backend/indicators/
             # general/{price_levels,volume_profile,vwap,vwap_multiperiod}.py).
@@ -423,15 +378,12 @@ class IndicatorScheduler:
                     self._missing_sim_time_last_log_ts = now_mono
                     logger.error(
                         "[INDICATOR-SCHEDULER-WIRING-BUG] MissingSimTimeError dropped "
-                        "%d trade(s) this cycle across depth/orderflow/general modules "
+                        "%d trade(s) this cycle in depth module "
                         "— this is a WIRING BUG (a value path received a trade without "
                         "valid sim-time), not a transient runtime condition. Rest of "
                         "the batch was still processed (per-trade isolation).",
                         _missing_sim_time_dropped,
                     )
-
-            if mark_price and self._general_module and hasattr(self._general_module, "process_mark_price_sync"):
-                self._general_module.process_mark_price_sync(mark_price)
 
             self._maybe_yield()
             _t_mod30 = (time.perf_counter() - _p0) * 1000.0
@@ -452,43 +404,6 @@ class IndicatorScheduler:
 
             self._maybe_yield()
             _t_mod32 = (time.perf_counter() - _p1) * 1000.0
-
-            # ── [SCHED-TIMING] Phase 3: Module 3.1 (OrderFlow bar closes) ──
-            _p2 = time.perf_counter()
-
-            for timeframe, bar_data in bars:
-                self._maybe_yield()
-                period_start = float(bar_data.get("period_start", 0) or 0)
-                if self._general_module and hasattr(self._general_module, "on_period_close_sync"):
-                    self._general_module.on_period_close_sync(timeframe, bar_data, period_start)
-                if self._orderflow_module and hasattr(self._orderflow_module, "on_period_close_sync"):
-                    self._orderflow_module.on_period_close_sync(timeframe, bar_data, period_start)
-                if self._signal_engine and timeframe == "4h":
-                    period_end_ms = period_start + 14_400_000
-                    try:
-                        self._run_async_on_main_loop(
-                            self._signal_engine.on_period_close(timeframe, period_end_ms),
-                            timeout=max(self._interval_s, 1.0),
-                        )
-                    except Exception as exc:  # pragma: no cover - guard de runtime
-                        logger.warning("IndicatorScheduler signal on_period_close error: %s", exc)
-
-            _t_mod31 = (time.perf_counter() - _p2) * 1000.0
-
-            # ── [SCHED-TIMING] Phase 4: Signal evaluation ───────────────────
-            self._maybe_yield()
-            _p3 = time.perf_counter()
-
-            if self._signal_engine:
-                try:
-                    self._run_async_on_main_loop(
-                        self._signal_engine.evaluate(),
-                        timeout=max(self._interval_s * 2, 2.0),
-                    )
-                except Exception as exc:  # pragma: no cover - guard de runtime
-                    logger.warning("IndicatorScheduler signal evaluate error: %s", exc)
-
-            _t_signal = (time.perf_counter() - _p3) * 1000.0
 
             # ── [SCHED-TIMING] Phase 5: Serialize snapshot ──────────────────
             _p4 = time.perf_counter()
@@ -527,9 +442,9 @@ class IndicatorScheduler:
                 # ── [SCHED-TIMING] accumulate per-phase stats ───────────────
                 _phases_this = {
                     "module_3_0": _t_mod30,
-                    "module_3_1": _t_mod31,
+                    "module_3_1": 0.0,
                     "module_3_2": _t_mod32,
-                    "signal_eval": _t_signal,
+                    "signal_eval": 0.0,
                     "serialize": _t_serialize,
                 }
                 for ph, ms in _phases_this.items():
@@ -656,40 +571,6 @@ class IndicatorScheduler:
                         parts.append(f"{k}={len(v)}/{ml}{flag}")
                 return f"{name}={{" + ",".join(parts) + "}"
             return ""
-
-        gm = self._general_module
-        if gm is not None:
-            net = getattr(gm, "net_positions", None)
-            oi  = getattr(gm, "oi", None)
-            vp  = getattr(gm, "volume_profile", None)
-
-            parts_net: list[str] = []
-            if net:
-                for attr in ("_history_short", "_history_week", "_price_history_short"):
-                    v = getattr(net, attr, None)
-                    if v is not None:
-                        parts_net.append(_fmt_deque(v, attr))
-            if parts_net:
-                logger.info("[MEM-TRACK] net_positions: %s", " ".join(parts_net))
-
-            parts_oi: list[str] = []
-            if oi:
-                for attr in ("_history_short", "_history_long", "_history_week", "_price_history_short"):
-                    v = getattr(oi, attr, None)
-                    if v is not None:
-                        parts_oi.append(_fmt_deque(v, attr))
-            if parts_oi:
-                logger.info("[MEM-TRACK] open_interest: %s", " ".join(parts_oi))
-
-            if vp:
-                for attr in ("_naked_vpocs", "_bar_history"):
-                    v = getattr(vp, attr, None)
-                    if v is not None:
-                        if isinstance(v, dict):
-                            sizes = {k2: len(v2) for k2, v2 in v.items()}
-                            logger.info("[MEM-TRACK] volume_profile.%s: %s", attr, sizes)
-                        elif isinstance(v, _deque):
-                            logger.info("[MEM-TRACK] volume_profile.%s: %s", attr, _fmt_deque(v, attr))
 
         dm = self._depth_module
         if dm is not None:
