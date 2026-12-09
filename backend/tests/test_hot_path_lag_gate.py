@@ -15,6 +15,7 @@ valores de lag expuestos.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 from backend.api import routes
 from backend.utils.eventloop_monitor import EventLoopMonitor
@@ -27,6 +28,10 @@ class _FakeState:
         self.eventloop_monitor = monitor
         self.signal_engine = None
         self.ws_manager = None
+        self.indicator_scheduler = SimpleNamespace(
+            node_health_state=lambda: {'fresh': True, 'age_ms': 0, 'last_trade_ts_ms': None, 'seq': 1},
+            _node_client=None,
+        )
 
 
 def _health_after_samples(samples: list[float]) -> dict:

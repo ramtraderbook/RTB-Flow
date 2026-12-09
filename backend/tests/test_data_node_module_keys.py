@@ -57,7 +57,7 @@ class FakeNode:
 def test_node_partition_without_legacy_modules(monkeypatch, surface, fresh, module, key, value):
     registry = EmptyRegistry()
     state = SimpleNamespace(indicator_registry=registry)
-    scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=FakeNode(fresh))
+    scheduler = IndicatorScheduler(indicator_registry=registry, node_client=FakeNode(fresh))
     state.indicator_scheduler = scheduler
     monkeypatch.setattr(routes, '_app_state', state)
     contract = json.loads(CONTRACT.read_text(encoding='utf-8'))
@@ -95,7 +95,7 @@ def test_ai_collector_uses_node_not_legacy_registry(fresh):
             assert module not in ('general', 'orderflow'), 'legacy partition accessed'
             return None
     registry = Registry()
-    scheduler = IndicatorScheduler(indicator_registry=registry, indicator_source='node', node_client=FakeNode(fresh))
+    scheduler = IndicatorScheduler(indicator_registry=registry, node_client=FakeNode(fresh))
     snapshot = MarketDataCollector(registry, SimpleNamespace(indicator_scheduler=scheduler)).collect()
     assert snapshot['oi_current'] == (123 if fresh else None)
     assert snapshot['indicator_source']['fresh'] is fresh

@@ -69,11 +69,6 @@ def _legacy_backtest_retired_payload() -> dict:
     return legacy_backtest_retired_payload()
 
 
-def _node_mode() -> bool:
-    scheduler = getattr(_app_state, 'indicator_scheduler', None)
-    return getattr(scheduler, '_indicator_source', None) == 'node'
-
-
 def _node_freshness() -> tuple[dict, list[str], dict]:
     scheduler = _app_state.indicator_scheduler
     state = scheduler.node_health_state()
@@ -129,25 +124,10 @@ async def get_hot_path_health() -> dict:
     if last_aggtrade_ts_ms is not None:
         aggtrade_age_ms = round(max(0.0, now_ms - last_aggtrade_ts_ms), 1)
 
-    signal_engine = _app_state.signal_engine
-    freshness = getattr(signal_engine, "freshness", None) if signal_engine else None
-
-    has_critical = False
-    critical_stale: list[str] = []
-    stale_sources: list[str] = []
-    freshness_report: dict[str, object] = {}
-    if _node_mode():
-        node_state, critical_stale, freshness_report = _node_freshness()
-        stale_sources = critical_stale
-        has_critical = bool(critical_stale)
-        # Capture liveness remains independent of the node's snapshot age.
-    elif freshness:
-        has_critical, critical_stale = freshness.has_critical_stale(now_ms)
-        stale_sources = freshness.get_stale_sources(now_ms)
-        freshness_report = freshness.get_health_report(now_ms)
-        aggtrade_age = freshness.get_age_seconds("aggTrade", now_ms)
-        if aggtrade_age is not None:
-            aggtrade_age_ms = round(aggtrade_age * 1000.0, 1)
+    node_state, critical_stale, freshness_report = _node_freshness()
+    stale_sources = critical_stale
+    has_critical = bool(critical_stale)
+    # Capture liveness remains independent of the node's snapshot age.
 
     broadcast_queue_stats = None
     broadcast_queue = getattr(_app_state, "broadcast_queue", None)
@@ -269,7 +249,7 @@ async def get_hot_path_health() -> dict:
             "critical_stale": critical_stale,
             "stale_sources": stale_sources,
             "report": freshness_report,
-            **({'source': 'indicator_node'} if _node_mode() else {}),
+            'source': 'indicator_node',
         },
         "broadcast_queue": broadcast_queue_stats,
         "write_queue": write_queue_stats,
@@ -1927,21 +1907,9 @@ async def enforce_depth_l2_raw_size_cap(
 @router.get("/freshness/health")
 async def get_freshness_health() -> dict:
     """Estado de frescura de las fuentes de datos del motor de señales."""
-    if _node_mode():
-        node, stale, report = _node_freshness()
-        return {'ok': node['fresh'], 'critical_stale': stale, 'stale_sources': stale,
-                'report': report, 'source': 'indicator_node'}
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    now_ms = time.time() * 1000
-    freshness = _app_state.signal_engine.freshness
-    has_critical, critical_stale = freshness.has_critical_stale(now_ms)
-    return {
-        "ok": not has_critical,
-        "critical_stale": critical_stale,
-        "stale_sources": freshness.get_stale_sources(now_ms),
-        "report": freshness.get_health_report(now_ms),
-    }
+    node, stale, report = _node_freshness()
+    return {'ok': node['fresh'], 'critical_stale': stale, 'stale_sources': stale,
+            'report': report, 'source': 'indicator_node'}
 
 
 # ── Signal Engine endpoints ─────────────────────────────────────────────
@@ -1949,132 +1917,39 @@ async def get_freshness_health() -> dict:
 @router.get("/signals/health")
 async def get_signals_health() -> dict:
     """Estado de frescura de las fuentes de datos del motor de señales."""
-    if _node_mode():
-        node, stale, report = _node_freshness()
-        return {'timestamp_ms': int(time.time() * 1000), 'all_healthy': node['fresh'],
-                'critical_stale': stale, 'sources': report, 'source': 'indicator_node'}
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    now_ms = time.time() * 1000
-    freshness = _app_state.signal_engine.freshness
-    has_critical, critical_stale = freshness.has_critical_stale(now_ms)
-    return {
-        "timestamp_ms": int(now_ms),
-        "all_healthy": not bool(freshness.get_stale_sources(now_ms)),
-        "critical_stale": critical_stale,
-        "sources": freshness.get_health_report(now_ms),
-    }
+    node, stale, report = _node_freshness()
+    return {'timestamp_ms': int(time.time() * 1000), 'all_healthy': node['fresh'],
+            'critical_stale': stale, 'sources': report, 'source': 'indicator_node'}
 
 
 @router.get("/signals/status")
 async def get_signal_engine_status() -> dict:
     """Estado del motor de señales."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    return _app_state.signal_engine.get_status()
+    return _signal_retired()
 
 
 @router.get("/signals/strategies")
 async def get_signal_strategies() -> list:
     """Lista de estrategias cargadas."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    return _app_state.signal_engine.get_strategies_summary()
+    return _signal_retired()
 
 
 @router.get("/signals/strategies/{name}")
 async def get_signal_strategy(name: str) -> dict:
     """Detalle de una estrategia."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    strategy = _app_state.signal_engine.strategies.get(name)
-    if not strategy:
-        raise HTTPException(status_code=404, detail=f"Estrategia '{name}' no encontrada")
-    last_signal = _app_state.signal_engine.active_signals.get(name)
-    return {
-        "name": strategy.name,
-        "version": strategy.version,
-        "description": strategy.description,
-        "direction": strategy.direction,
-        "enabled": strategy.enabled,
-        "primary_timeframe": strategy.primary_timeframe,
-        "allowed_market_modes": strategy.allowed_market_modes,
-        "cooldown_seconds": strategy.cooldown_seconds,
-        "max_daily_trades": strategy.max_daily_trades,
-        "tags": strategy.tags,
-        "required_conditions": [
-            {
-                "module": c.module,
-                "indicator": c.indicator,
-                "operator": c.operator,
-                "value": c.value,
-                "description": c.description,
-                "timeframe": c.timeframe,
-            }
-            for c in strategy.required_conditions
-        ],
-        "optional_conditions": [
-            {
-                "module": c.module,
-                "indicator": c.indicator,
-                "operator": c.operator,
-                "value": c.value,
-                "description": c.description,
-                "timeframe": c.timeframe,
-            }
-            for c in (strategy.optional_conditions.conditions if strategy.optional_conditions else [])
-        ],
-        "last_signal": {
-            "type": last_signal.type.value,
-            "timestamp": last_signal.timestamp,
-            "convergence_score": last_signal.convergence_score,
-            "price": last_signal.price,
-        } if last_signal else None,
-        "trades_today": _app_state.signal_engine.daily_trade_count.get(name, 0),
-    }
+    return _signal_retired()
 
 
 @router.get("/signals/evaluate")
 async def force_signal_evaluation() -> list:
     """Fuerza evaluación inmediata y retorna resultados (debug)."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    signals = await _app_state.signal_engine.evaluate()
-    results = []
-    for sig in signals:
-        results.append({
-            "type": sig.type.value,
-            "strategy": sig.strategy_name,
-            "convergence_score": sig.convergence_score,
-            "market_mode": sig.market_mode,
-            "price": sig.price,
-            "entry_price": sig.entry_price,
-            "stop_loss": sig.stop_loss,
-            "take_profit": sig.take_profit,
-            "risk_reward": sig.risk_reward,
-            "required_met": sig.evaluation.required_met if sig.evaluation else False,
-            "optional_met": sig.evaluation.optional_met if sig.evaluation else 0,
-            "reason": sig.evaluation.reason if sig.evaluation else "",
-        })
-    return results
+    return _signal_retired()
 
 
 @router.get("/signals/history")
 async def get_signal_history(limit: int = 50) -> list:
     """Historial de señales generadas."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.db:
-        raise HTTPException(status_code=503, detail="Base de datos no disponible")
-    return await _app_state.db.get_signal_history(limit=limit)
+    return _signal_retired()
 
 
 @router.get("/signals/context")
@@ -2087,74 +1962,25 @@ async def get_signal_context(
 
     ?force=true recalcula el contexto inmediatamente (útil para debug).
     """
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-
-    engine = _app_state.signal_engine
-    now_ms = time.time() * 1000
-
-    if force:
-        await engine._update_context(now_ms)
-
-    ctx = engine._context
-    seconds_until_refresh = max(0.0, (ctx.valid_until - now_ms) / 1000)
-
-    return {
-        "market_mode": ctx.market_mode,
-        "long_ok": ctx.long_context_allowed,
-        "short_ok": ctx.short_context_allowed,
-        "next_refresh_s": int(seconds_until_refresh),
-    }
+    return _signal_retired()
 
 
 @router.get("/signals/market-mode")
 async def get_market_mode() -> dict:
     """Modo de mercado actual (leído del contexto 4H cacheado)."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-
-    engine = _app_state.signal_engine
-    ctx = engine._context
-    classifier = engine.market_mode_classifier
-
-    return {
-        "market_mode": ctx.market_mode,
-        "mode_since": classifier.mode_since,
-        "cached": True,
-        "evaluated_at": ctx.evaluated_at,
-    }
+    return _signal_retired()
 
 
 @router.post("/signals/strategies/{name}/enable")
 async def enable_strategy(name: str) -> dict:
     """Activa una estrategia."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    strategy = _app_state.signal_engine.strategies.get(name)
-    if not strategy:
-        raise HTTPException(status_code=404, detail=f"Estrategia '{name}' no encontrada")
-    strategy.enabled = True
-    return {"name": name, "enabled": True}
+    return _signal_retired()
 
 
 @router.post("/signals/strategies/{name}/disable")
 async def disable_strategy(name: str) -> dict:
     """Desactiva una estrategia."""
-    if _node_mode():
-        return _signal_retired()
-    if not _app_state or not _app_state.signal_engine:
-        raise HTTPException(status_code=503, detail="Motor de señales no inicializado")
-    strategy = _app_state.signal_engine.strategies.get(name)
-    if not strategy:
-        raise HTTPException(status_code=404, detail=f"Estrategia '{name}' no encontrada")
-    strategy.enabled = False
-    return {"name": name, "enabled": False}
+    return _signal_retired()
 
 
 @router.websocket("/ws")

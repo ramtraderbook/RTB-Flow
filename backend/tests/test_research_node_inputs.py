@@ -25,7 +25,7 @@ class Node:
 def make_state(fresh):
     node = Node(fresh)
     registry = Mock()
-    scheduler = IndicatorScheduler(indicator_source='node', node_client=node)
+    scheduler = IndicatorScheduler(node_client=node)
     return SimpleNamespace(symbol='btcusdt', last_price=110, signal_engine=None,
                            indicator_registry=registry, indicator_scheduler=scheduler), node
 
