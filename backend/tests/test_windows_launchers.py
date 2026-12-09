@@ -35,8 +35,9 @@ def test_data_launcher():
     assert 'if not defined RTB_DB_PATH set "RTB_DB_PATH=%ROOT%\\rtbflow.db"' in text
     assert 'Base de datos: "%RTB_DB_PATH%"' in text
     assert 'supervisor.py start --split --daemon %*' in text
-    assert 'Indicadores: nodo Rust (127.0.0.1:8002)' in text
-    assert 'Indicadores: legacy (rollback)' in text
+    assert 'echo Indicadores: nodo Rust (127.0.0.1:8002) — iniciar antes scripts\\start_indicator_node.cmd' in text
+    assert 'Indicadores: legacy (rollback)' not in text
+    assert 'Indicadores: shadow' not in text
     assert 'set "RTB_DATA_INDICATOR_SOURCE=' not in text
 
 

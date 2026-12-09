@@ -209,6 +209,7 @@ Desde la raíz en Windows, iniciar Data y Lab con sus launchers; la UI Lab queda
 al frente en otra consola:
 
 ```bat
+scripts\start_indicator_node.cmd
 scripts\start_data_split.cmd
 scripts\start_lab.cmd
 scripts\start_lab_ui.cmd

@@ -465,7 +465,7 @@ schtasks /Delete /TN "RTB-Flow-Nautilus-Full-Suite" /F
 
 Se usa `pythonw.exe` para que la tarea no abra consola. Los fidelity gates verdes no son evidencia de la suite completa: el scope PR referencia 22 de 487 archivos y deja 465 fuera; nightly referencia 23 de 487 porque agrega `test_native_parity_multiday.py` y deja 464 fuera. La guardia anti-build evita acceso concurrente al cache-build; no convierte en aislados los tests que leen datos/cache del repo.
 
-**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. El conteo auditado el 2026-11-19 es de **138 archivos de test y 1290 tests Vitest** bajo `frontend/src/`, cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
+**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. El conteo del 2026-12-08 es de **150 archivos de test y 1.394 tests Vitest aprobados** bajo `frontend/src/`, cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
 ---
 

@@ -52,7 +52,7 @@ scripts\start_indicator_node.cmd
 .venv-nautilus\Scripts\python.exe scripts\indicator_node_supervisor.py stop
 ```
 
-El supervisor inicia el nodo con estado cálido; puede tardar varios minutos. Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
+El supervisor inicia el nodo con estado cálido; al comienzo del día UTC puede tardar varios minutos y la duración crece durante el día (se observaron ~36 minutos al final del día el 2026-12-09). Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
 
 El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. El monitor vigila el nodo por defecto: revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). Para desactivar esa comprobación usar `--no-expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=0`; `--expect-indicator-node` vuelve a activarla. La alerta usa el mecanismo existente de incidentes.
 

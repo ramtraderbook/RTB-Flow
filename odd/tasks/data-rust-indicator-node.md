@@ -16,20 +16,25 @@ Separate Data indicator computation from capture while sharing the bot and Lab e
 
 ## Tasks
 
-- T1 [S3] Key-contract inventory: every legacy key/shape consumed by TRADING, AI collector, signals and endpoints; mapping to Nautilus registry keys; gaps list; contract fixtures/tests — route: writer — commit: pending
-- T2 [S1,S2,S7] Indicator-only node launcher (Nautilus live data client, no exec client, no strategy, 27 native slots, bot-equivalent seeding), publishing registry snapshots on loopback at the legacy 2 s cadence; tests — route: writer — commit: pending
-- T2b [S1,S3] Node feeds the live inputs Data shows today but the bots do not receive: mark price/funding, net positions (top trader ratios REST), forceOrder liquidations, through the actors' existing seams, with the same event shapes the recorders/backtest use; no edits to hashed files — route: writer — commit: —
-- T2c [S8,S7] Warm-state start for the node: replay recent days + today's REST aggTrades through the canonical actors, checkpoint, restore into the live actors, dedupe the replay/live boundary by trade id; persistent periodic checkpoints so restarts replay only since the last checkpoint; verified against Binance's real daily high/low, VWAP and CVD and against a backtest of the same span — route: writer — commit: —
-- T2d [S8] Keep local aggTrades current: one-off download of 2026-10-27..yesterday and a daily job (Data Vision) — route: writer — commit: —
-- T2e [S8,S1] Bots (paper/testnet) use the tape client (contiguous aggTrade ids, tick-built bars with backtest semantics) and the same warm-state start; validated with a testnet diagnostic session before enabling — route: writer — commit: —
-- T2f [S8,S2] Node records its own aggTrade tape to local daily parquet (same schema as data/btcusdt/aggTrades) so restarts replay the local tape and REST only covers downtime; the daily job prefers Data Vision files and never overwrites — route: writer — commit: —
-- T3 [S3,S6] Data consumes node snapshots behind a source flag (legacy|node), stale marking, same WS/AI payloads; tests — route: writer — commit: pending
-- T4 [S1,S3] Live shadow comparison legacy vs node key by key; documented differences and owner sign-off — route: writer — commit: —
-- T5 [S2,S6] Supervisor manages the node process; freshness monitor checks it; runbook — route: writer — commit: —
-- T6 [S5,S4] Switch default to node; remove legacy 3.0/3.1 modules and legacy signal engine from Data; depth/recorders untouched; tests — route: writer — commit: —
-- T7 [S1–S6] Docs (CLAUDE.md, OPERATIONS_RUNBOOK, AI_MODULE, ORDER_FLOW_SNAPSHOT, DEPRECATION_BACKEND_OLD) — route: writer — commit: —
+- T1 [S3] Key-contract inventory: every legacy key/shape consumed by TRADING, AI collector, signals and endpoints; mapping to Nautilus registry keys; gaps list; contract fixtures/tests — route: writer — commit: #326
+- T2 [S1,S2,S7] Indicator-only node launcher (Nautilus live data client, no exec client, no strategy, 27 native slots, bot-equivalent seeding), publishing registry snapshots on loopback at the legacy 2 s cadence; tests — route: writer — commit: #327
+- T2b [S1,S3] Node feeds the live inputs Data shows today but the bots do not receive: mark price/funding, net positions (top trader ratios REST), forceOrder liquidations, through the actors' existing seams, with the same event shapes the recorders/backtest use; no edits to hashed files — route: writer — commit: #327
+- T2c [S8,S7] Warm-state start for the node: replay recent days + today's REST aggTrades through the canonical actors, checkpoint, restore into the live actors, dedupe the replay/live boundary by trade id; persistent periodic checkpoints so restarts replay only since the last checkpoint; verified against Binance's real daily high/low, VWAP and CVD and against a backtest of the same span — route: writer — commit: #327
+- T2d [S8] Keep local aggTrades current: one-off download of 2026-10-27..yesterday and a daily job (Data Vision) — route: writer — commit: #327
+- T2e [S8,S1] Bots (paper/testnet) use the tape client (contiguous aggTrade ids, tick-built bars with backtest semantics) and the same warm-state start; validated with a testnet diagnostic session before enabling — route: writer — commit: #329
+- T2f [S8,S2] Node records its own aggTrade tape to local daily parquet (same schema as data/btcusdt/aggTrades) so restarts replay the local tape and REST only covers downtime; the daily job prefers Data Vision files and never overwrites — route: writer — commit: #327, #336, #341
+- T3 [S3,S6] Data consumes node snapshots behind a source flag (legacy/shadow removed in #337; node only), stale marking, same WS/AI payloads; tests — route: writer — commit: #328, #335
+- T4 [S1,S3] Live shadow comparison (shadow runtime removed in #337) legacy vs node key by key; documented differences and owner sign-off — route: writer — commit: done (live comparison L26, owner sign-off L27)
+- T5 [S2,S6] Supervisor manages the node process; freshness monitor checks it; runbook — route: writer — commit: #330, #340
+- T6 [S5,S4] Switch default to node; remove legacy 3.0/3.1 modules and legacy signal engine from Data; depth/recorders untouched; tests — route: writer — commit: #331, #332, #335, #337, #339
+- T7 [S1–S6] Docs (CLAUDE.md, OPERATIONS_RUNBOOK, AI_MODULE, ORDER_FLOW_SNAPSHOT, DEPRECATION_BACKEND_OLD) — route: writer — commit: #338
 
 ## Log
+
+- L36: #341 retains the two newest checkpoints and purges tape only after Data Vision installation, checkpoint advancement and a match. Cleanup removed 15 GB of results/ recovery copies and old caches, archived branches, and left 32 GB free. Warm restart duration grows during the UTC day; the freshness monitor was relaunched detached after inherited Ctrl+C.
+- L35: #339/#340 fixed incidents where supervisor restarted capture while the node warmed (recorders down ~3 min) and cooperative stop hung on an unbounded join. Live test: node down 4 min, Data kept the same PID.
+- L34: #336 compares tape from the first tape ID: 2026-12-08 matched 1,818,884 trades. #337 removed legacy/shadow runtime; calculators remain as parity reference. #338 updated docs.
+- L33: #335 re-landed the static key contract after the #333 regression and #334 revert.
 
 - L32 (T6 step 3a redo, offline): #333 removed legacy constructors but node REST still derived module keys from the empty registry; #334 reverted the regression. A captured 24h contract (448 general, 798 orderflow) plus 18 documented general TRADING extras now supplies REST and scheduler partitions independently of legacy keys; initial WS uses the scheduler provider, and AI already reads node values directly. Missing/stale node values remain null. RED: 12 partition cases failed, 3 checks passed; GREEN: 15 new tests and 89 focused tests passed. Backend suite: 4358 passed, 1 skipped, 9 failed and 15 errors in the same previously reported five files (19 cache, 2 split, 1 publisher, 1 readonly, 1 replay approval); system Python lacks nautilus_trader for cache tests. No live service validation; S3/S6 live proof and S5 removal remain incomplete.
 
