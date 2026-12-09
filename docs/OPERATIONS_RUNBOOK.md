@@ -6,14 +6,15 @@ Una sola copia del repositorio, tres programas. Estos comandos se ejecutan desde
 
 | Servicio | Responsabilidad | Dirección habitual |
 |---|---|---|
-| Data | Binance, captura, recorders, almacenamiento, indicadores de visualización y API de mercado | `127.0.0.1:8000` |
+| Data | Binance, captura, recorders, profundidad 3.2 y API que sirve indicadores del nodo | `127.0.0.1:8000` |
+| Nodo de indicadores | Actores Nautilus/Rust 3.0/3.1, sin estrategia ni ejecución | `127.0.0.1:8002` |
 | Data UI | Tablas TRADING; la inicia el supervisor Data | `127.0.0.1:5174` |
 | Lab | Generator, IA, probabilístico, Cribado, backtest Nautilus, compare, robustez, campañas y LIVE/FLEET | `127.0.0.1:8001` |
 | Lab UI | Pantallas del laboratorio, proceso separado | `127.0.0.1:5173` |
 | Monitor | Consulta Data y alerta por Telegram; no controla procesos | Sin puerto propio |
 | Bots | Supervisor y procesos Nautilus independientes; calculan sus indicadores de decisión | Sin puerto fijo aquí |
 
-Hermes y RTB-Flow Public leen Data en `127.0.0.1:8000`; Hermes también consulta `/api/analysis/snapshot`. El cliente actual de mercado de los bots sigue conectando directamente, no se cambió en el split.
+Hermes y RTB-Flow Public leen Data en `127.0.0.1:8000`; Hermes también consulta `/api/analysis/snapshot`. Los bots pueden usar `--tape-feed` en paper/testnet (mainnet lo rechaza); paper admite `--warm-state-dir`, con gate y exit 3 ante fallo. El diagnóstico testnet está en L25 de `odd/tasks/data-rust-indicator-node.md`.
 
 ## Data y Data UI
 
@@ -24,7 +25,7 @@ python scripts\supervisor.py log --lines 100
 python scripts\supervisor.py stop
 ```
 
-Para reiniciar, detener y volver a lanzar `scripts\start_data_split.cmd`. Planificarlo: corta captura y **cada arranque vuelve a sembrar indicadores**. El supervisor arranca la UI Data una vez; no la reinicia automáticamente si cae. Estado y log de la UI: `status` y `logs/frontend.log`.
+Iniciar primero `scripts\start_indicator_node.cmd`. Para reiniciar Data, detener y volver a lanzar `scripts\start_data_split.cmd`; planificar el corte de captura. El supervisor arranca la UI Data una vez; no la reinicia automáticamente si cae. Estado y log de la UI: `status` y `logs/frontend.log`.
 
 ## Lab y Lab UI
 
@@ -53,11 +54,13 @@ scripts\start_indicator_node.cmd
 
 El supervisor inicia el nodo con estado cálido; puede tardar varios minutos. Si falla repetidamente, queda detenido y `status` indica el motivo; revisar `logs/indicator_node/node.log`. Nunca activa `--cold-start`: ese flag es una opción manual explícita del launcher `scripts/run_indicator_node.py` y no reproduce el estado cálido. La salud está en `http://127.0.0.1:8002/health`; una respuesta HTTP sola no prueba frescura. El nodo es independiente de la captura de Data.
 
-El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. El monitor vigila el nodo por defecto: revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). Para rollback legacy, desactivar explícitamente con `--no-expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=0`; `--expect-indicator-node` vuelve a activarlo. La alerta usa el mecanismo existente de incidentes.
+El launcher usa los 27 slots Rust por defecto, respeta `RTB_NATIVE_ENGINE` y permite rollback con `RTB_INDICATOR_NODE_ENGINE=python`. El monitor vigila el nodo por defecto: revisa estado, tape, edad del último trade y feeds; `--indicator-node-stale-seconds` ajusta el umbral (15 s por defecto). Para desactivar esa comprobación usar `--no-expect-indicator-node` o `RTB_MONITOR_INDICATOR_NODE=0`; `--expect-indicator-node` vuelve a activarla. La alerta usa el mecanismo existente de incidentes.
 
 ## Fuente de indicadores de Data
 
-Data usa el nodo por defecto. Iniciar `scripts\start_indicator_node.cmd` antes de Data; si el nodo no está disponible o está stale, Data muestra indicadores stale, sin fallback silencioso. Mientras exista el código legacy, para rollback ejecutar `set RTB_DATA_INDICATOR_SOURCE=legacy` antes de `scripts\start_data_split.cmd` y desactivar la vigilancia del nodo en el monitor.
+`RTB_DATA_INDICATOR_SOURCE` solo acepta `node`; legacy y shadow fueron retirados (#337). Iniciar el nodo antes de Data. Si falta o está stale, los valores son `None`, sin fallback; consultar `indicator_source` en `/api/analysis/snapshot`. El tag de recuperación es `archive/data-legacy-3x-before-removal`, no un rollback por variable.
+
+El nodo usa tape propio en `data/btcusdt/aggTrades_tape`, IDs contiguos, relleno REST de gaps y barras por tick; recibe funding, net positions, liquidaciones y OI. El checkpoint en `data/indicator_node_state` se inicializa con 60 días mediante `scripts/indicator_node_warm_state.py`; el mantenimiento diario descarga aggTrades de Data Vision, extiende el checkpoint y compara el tape.
 
 ## Monitor Telegram
 
@@ -79,7 +82,8 @@ Corre en primer plano; Ctrl+C solicita parada de los nodos y espera su salida. P
 
 ## Salud y despliegue de código
 
-- Data: `curl http://127.0.0.1:8000/api/health`.
+- Nodo: `curl http://127.0.0.1:8002/health` (inspeccionar estado y frescura, no solo HTTP).
+- Data: `curl http://127.0.0.1:8000/api/health`; inspeccionar también `indicator_source` en `curl http://127.0.0.1:8000/api/analysis/snapshot`.
 - Lab: `curl http://127.0.0.1:8001/api/lab/health`.
 - Un HTTP exitoso no prueba continuidad de captura ni salud de consumidores.
 

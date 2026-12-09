@@ -1,5 +1,7 @@
 # Motor de Señales — Referencia Técnica de Implementación
 
+> El SignalEngine legacy ya no corre en Data; sus endpoints responden HTTP 410 (`legacy_signal_engine_retired`). Las estrategias se evalúan en bots y backtest Nautilus. El contenido legacy siguiente es referencia histórica.
+
 > **⚠️ Carril LEGACY (en retiro).** Este doc cubre el motor de señales del carril
 > **Legacy** (`backend/signals/`, modos `fast`/`precise`/`full`). El motor **canónico**
 > es **Nautilus** (`backend_nautilus/signals/`), con su propio `FreshnessTracker`/
