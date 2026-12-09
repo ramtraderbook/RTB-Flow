@@ -328,11 +328,11 @@ direction: LONG
 enabled: true
 primary_timeframe: 5m
 required_conditions:
-  - module: general
-    indicator: value_area_state_1D
+  - module: depth
+    indicator: lthttf_active
     operator: "=="
-    value: ABOVE_VA
-    description: above value area
+    value: true
+    description: long-term high timeframe depth signal
   - module: general
     indicator: volume_5m_percentile
     operator: ">="
@@ -349,7 +349,7 @@ def test_preflight_refuses_a_strategy_the_replay_cannot_validate():
     body = response.json()
     assert body["ready"] is False
     assert body["reason"] == "replay_cannot_validate"
-    assert body["unsupported_indicators"] == ["value_area_state_1D"]
+    assert body["unsupported_indicators"] == ["lthttf_active"]
 
 
 def test_preflight_does_not_block_when_the_strategy_cannot_be_planned():
