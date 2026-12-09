@@ -392,6 +392,7 @@ class TestRunCellExitModelFlag:
         sweep._run_cell(args, 0.0, tmp_path)
 
         cmd = captured["cmd"]
+        assert cmd == ["fake-python", str(sweep.RUNNER), "--strategy", "dummy_strategy", "--from", "2026-03-01", "--to", "2026-03-01", "--execution-mode", "nautilus_trade_fill", "--latency-ms", "0.0", "--output", str(tmp_path), "--legacy-bar-exits"]
         assert "--legacy-bar-exits" in cmd
         assert "--native-bracket-exits" not in cmd
 
@@ -409,6 +410,29 @@ class TestRunCellExitModelFlag:
         cmd = captured["cmd"]
         assert "--native-bracket-exits" in cmd
         assert "--legacy-bar-exits" not in cmd
+
+
+def test_staged_directory_is_forwarded_and_bound(monkeypatch, tmp_path):
+    import hashlib
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    payload = b"name: candidate\n"
+    (staged / "candidate.yaml").write_bytes(payload)
+    args = TestRunCellExitModelFlag()._args(False)
+    args.strategy = "candidate"
+    args.strategies_dir = str(staged)
+    commands = []
+    monkeypatch.setattr(sweep.subprocess, "run", lambda cmd, cwd=None: (commands.append(cmd) or argparse.Namespace(returncode=0)))
+    sweep._run_cell(args, 0.0, tmp_path)
+    assert commands[0][commands[0].index("--strategies-dir") + 1] == str(staged)
+    path = sweep._resolve_strategy_yaml_path("candidate", staged)
+    assert sweep._sha256_file(path) == hashlib.sha256(payload).hexdigest()
+
+
+def test_invalid_staged_directory_rejected(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(sys, "argv", ["sweep", "--strategy", "candidate", "--from", "2026-03-01", "--to", "2026-03-01", "--strategies-dir", str(tmp_path / "missing")])
+    assert sweep.main() != 0
+    assert "strategies" in capsys.readouterr().err.lower()
 
 
 class TestLatDirName:

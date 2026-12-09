@@ -122,6 +122,7 @@ Examples:
         help="Safety multiplier applied to the per-day term of the per-replay subprocess timeout. Default: 3.0.",
     )
     parser.add_argument("--output", default=None, help="Output scenarios.json path. Default: results/scenarios_<run_id>/scenarios.json.")
+    parser.add_argument("--work-root", default=None, help="Replay work directory (default: results/scenarios_<run_id>/).")
     parser.add_argument("--dry-run", action="store_true", help="Print plan + estimate, launch nothing, exit 0.")
     parser.add_argument("--yes", "-y", action="store_true", help="Skip the interactive confirmation gate.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable DEBUG logging.")
@@ -385,6 +386,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if not os.path.isdir(args.strategies_dir):
+        print(f"ERROR: --strategies-dir is not a directory: {args.strategies_dir}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
     specs = _build_specs(args.fee_multiplier, args.slippage_multiplier)
 
     est_wall_s = _print_plan(
@@ -437,7 +441,7 @@ def _run(args: argparse.Namespace) -> int:
         data_dir=args.data_dir,
         strategies_dir=args.strategies_dir,
     )
-    out_root = os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
+    out_root = args.work_root or os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
     os.makedirs(out_root, exist_ok=True)
     if args.output:
         # Create the custom --output parent before the (hours-long) replays so
@@ -454,6 +458,7 @@ def _run(args: argparse.Namespace) -> int:
         baseline_slippage_pct=args.slippage_pct,
     )
 
+    initial_meta = _build_receipt_meta(args)
     try:
         baseline_metrics, scenario_results_raw = run_all_scenarios(
             identity,
@@ -470,6 +475,9 @@ def _run(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return _EXIT_CODE_ABORT
 
+    if _build_receipt_meta(args)["strategy_yaml_sha256"] != initial_meta["strategy_yaml_sha256"]:
+        print("ERROR: strategy YAML changed during scenarios; receipt not written.", file=sys.stderr)
+        return _EXIT_CODE_ABORT
     report = build_report(identity, baseline_metrics, scenario_results_raw)
 
     output_path = args.output or os.path.join(out_root, "scenarios.json")
@@ -478,7 +486,7 @@ def _run(args: argparse.Namespace) -> int:
     # generated_at) -- see docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md decision
     # #2. Additive envelope key, NOT a ScenarioReport dataclass field --
     # contracts.py/report.py are untouched, no SCHEMA_VERSION bump.
-    report_dict["meta"] = _build_receipt_meta(args)
+    report_dict["meta"] = initial_meta
     with open(output_path, "w", encoding="utf-8") as fh:
         json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
 

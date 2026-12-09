@@ -31,6 +31,15 @@ Ejecute/reanude el siguiente comando, inspeccionando `status` y `state` en cada 
 
 El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → sensibilidad → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`. Si los replays del WFO abortan por timeout (`replay timed out after ...`, ENGINE_ERROR no terminal), agregue `--wfo-seconds-per-day` y `--wfo-fixed-overhead-s` (solo amplian el tiempo de espera de `run_wfo_nautilus.py`; nunca cambian el veredicto). Referencia medida 2026-11-23: ~340 s por dia de replay y >2.000 s de arranque por replay; por ejemplo `--wfo-seconds-per-day 450 --wfo-fixed-overhead-s 2400`.
 
+Para producir evidencia del candidato minted, use su nombre staged `STAGED_NAME` y el directorio que contiene su YAML `STAGED_DIR` (no el nombre original). Elija rutas aisladas para `SCENARIO_WORK`, `SCENARIO_JSON` y `LATENCY_DIR`:
+
+```sh
+"$PY" -B scripts/run_scenarios_nautilus.py --strategy "$STAGED_NAME" --strategies-dir "$STAGED_DIR" --from "$FROM" --to "$TO" --work-root "$SCENARIO_WORK" --output "$SCENARIO_JSON" --yes
+"$PY" -B scripts/latency_stress_sweep.py --strategy "$STAGED_NAME" --strategies-dir "$STAGED_DIR" --from "$FROM" --to "$TO" --output-base "$LATENCY_DIR"
+```
+
+Los receipts ligan nombre y SHA-256 del YAML; no edite el YAML durante los replays. Para directorios staged, el sweep exige celdas frescas y rechaza `--skip-existing`. Los receipts no son aprobación por sí mismos; el gate los descubre según su configuración de evidencia.
+
 Opcionalmente agregue `--wfo-workers N` con un entero positivo para limitar los segmentos WFO concurrentes; sin la opción se conserva el default secuencial de WFO (1). No combine `--wfo-workers` con `--wfo-json-path`: la evidencia existente no ejecuta WFO. Es un ajuste operativo, no cambia la identidad del candidato ni los gates; dimensione N según los recursos disponibles.
 
 La política de DSR decidida por el owner cuenta identidades de trials entre campañas del mismo símbolo con ventanas IS superpuestas. Sin `--sensitivity-n-trials` se usa `max(2, ledger global)`; un override no puede ser inferior. El umbral DSR debe ser explícito.

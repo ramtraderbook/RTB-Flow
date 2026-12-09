@@ -43,6 +43,44 @@ def test_dry_run_prints_plan_and_exits_zero_without_subprocess(monkeypatch, caps
     assert "est. wall time" in captured.out
 
 
+def test_work_root_option_and_staged_receipt(tmp_path):
+    import hashlib
+    cli = _load_cli_module()
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    payload = b"name: candidate\n"
+    (staged / "candidate.yaml").write_bytes(payload)
+    args = cli._parse_args(["--strategy", "candidate", "--from", "2026-03-01", "--to", "2026-03-05", "--strategies-dir", str(staged), "--work-root", str(tmp_path / "work")])
+    assert args.work_root == str(tmp_path / "work")
+    meta = cli._build_receipt_meta(args)
+    assert meta["strategy"] == "candidate"
+    assert meta["strategy_yaml_sha256"] == hashlib.sha256(payload).hexdigest()
+
+
+def test_work_root_reaches_replay_runner(tmp_path, monkeypatch):
+    cli = _load_cli_module()
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "candidate.yaml").write_bytes(b"name: candidate\n")
+    seen = {}
+    def fake_run(identity, specs, out_root, **kwargs):
+        seen.update(root=out_root, strategies_dir=kwargs["strategies_dir"])
+        raise cli.ScenarioError("test stop")
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+    monkeypatch.setattr(cli, "run_all_scenarios", fake_run)
+    work = tmp_path / "work"
+    rc = cli.main(["--strategy", "candidate", "--from", "2026-03-01", "--to", "2026-03-05", "--strategies-dir", str(staged), "--work-root", str(work), "--yes"])
+    assert rc != 0
+    assert seen == {"root": str(work), "strategies_dir": str(staged)}
+
+
+def test_invalid_strategies_dir_rejected(tmp_path, capsys):
+    cli = _load_cli_module()
+    rc = cli.main(["--strategy", "candidate", "--from", "2026-03-01", "--to", "2026-03-05", "--strategies-dir", str(tmp_path / "missing"), "--dry-run"])
+    assert rc != 0
+    assert "strategies" in capsys.readouterr().err.lower()
+
+
 def test_default_multipliers_match_report_constants():
     """CLI argparse defaults must come from the same constants module as
     `DEFAULT_SCENARIO_SPECS` (FIX 5 — no more hardcoded 2.0/5.0 literals)."""

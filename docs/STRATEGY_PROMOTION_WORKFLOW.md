@@ -270,6 +270,8 @@ what latency and real microstructure move most. The retention floor + hard sign-
 block, judged at a conservative tier, passes the robust cases and fails the fragile
 one — the discrimination the gate exists to provide.
 
+For a staged Campaign candidate, pass `--strategies-dir <staging-dir>`; the same directory is forwarded to each Replay and binds the receipt hash. This option cannot be combined with `--skip-existing`; use fresh cells.
+
 **Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep".
 Helper: `scripts/latency_stress_sweep.py`. Latency isolation: `backend_nautilus/backtest/latency.py`.
 
@@ -404,6 +406,8 @@ baseline:
 threads only that parameter); maker-fee stress is deferred (see design doc
 Risks). Thresholds (2.0×, 5.0×, 50 %, 80 %) are starting policy, mirroring
 Step 2b's calibrated 50 % floor.
+
+For a staged Campaign candidate, pass `--strategies-dir <staging-dir>` and `--work-root <replay-work-dir>` to select the YAML and replay artifacts directory. Without `--work-root`, the existing `results/scenarios_<run_id>/` default remains.
 
 **Reference:** `backend_nautilus/analysis/scenarios/` (contracts/runner/report).
 Helper: `scripts/run_scenarios_nautilus.py`.

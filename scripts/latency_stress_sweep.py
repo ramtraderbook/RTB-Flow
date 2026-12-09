@@ -44,22 +44,17 @@ from typing import Any, Optional
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PYTHON = ROOT / ".venv-nautilus" / "Scripts" / "python.exe"
 RUNNER = ROOT / "scripts" / "run_backtest_nautilus.py"
-# Default strategies dir -- mirrors run_live_nautilus.py's `--strategies-dir`
-# default (backend/signals/strategies/). This sweep does not accept a custom
-# strategies dir itself (it always runs the default-resolved YAML via
-# run_backtest_nautilus.py's own default), so resolving here for the R-05
-# content-bind hash uses the SAME default path.
 DEFAULT_STRATEGIES_DIR = ROOT / "backend" / "signals" / "strategies"
 
 
-def _resolve_strategy_yaml_path(strategy_name: str) -> Optional[Path]:
+def _resolve_strategy_yaml_path(strategy_name: str, strategies_dir: Optional[Path] = None) -> Optional[Path]:
     """Return the strategy YAML path for `strategy_name`, or `None` if absent.
 
     Checks `.yaml` then `.yml` under `DEFAULT_STRATEGIES_DIR`, mirroring
     `run_live_nautilus.py::_find_strategy_file`'s extension-preference order.
     """
     for ext in (".yaml", ".yml"):
-        candidate = DEFAULT_STRATEGIES_DIR / f"{strategy_name}{ext}"
+        candidate = (strategies_dir or DEFAULT_STRATEGIES_DIR) / f"{strategy_name}{ext}"
         if candidate.is_file():
             return candidate
     return None
@@ -85,6 +80,7 @@ def _parse_args() -> argparse.Namespace:
         description="Latency stress sweep over a single finalist strategy (fresh native replay, no cache).",
     )
     p.add_argument("--strategy", required=True, help="Strategy name (YAML stem).")
+    p.add_argument("--strategies-dir", default=None, help="Directory containing the strategy YAML (forwarded to Replay).")
     p.add_argument("--from", dest="date_from", required=True, help="Start date YYYY-MM-DD.")
     p.add_argument("--to", dest="date_to", required=True, help="End date YYYY-MM-DD.")
     p.add_argument(
@@ -144,6 +140,8 @@ def _run_cell(args: argparse.Namespace, latency_ms: float, out_dir: Path) -> Non
         cmd.append("--native-bracket-exits")
     else:
         cmd.append("--legacy-bar-exits")
+    if getattr(args, "strategies_dir", None) is not None:
+        cmd += ["--strategies-dir", args.strategies_dir]
     if args.capital is not None:
         cmd += ["--capital", str(args.capital)]
     if args.leverage is not None:
@@ -460,6 +458,12 @@ def main() -> int:
     except (AttributeError, ValueError):
         pass
     args = _parse_args()
+    if args.strategies_dir and not Path(args.strategies_dir).is_dir():
+        print(f"ERROR: --strategies-dir is not a directory: {args.strategies_dir}", file=sys.stderr)
+        return 2
+    if args.strategies_dir and (args.skip_existing or not _resolve_strategy_yaml_path(args.strategy, Path(args.strategies_dir))):
+        print("ERROR: --strategies-dir requires an existing YAML and cannot be combined with --skip-existing.", file=sys.stderr)
+        return 2
     latencies = [float(x.strip()) for x in args.latencies.split(",") if x.strip() != ""]
     if 0.0 not in latencies:
         print("ERROR: --latencies must include 0 (the zero-latency baseline).", file=sys.stderr)
@@ -493,7 +497,7 @@ def main() -> int:
     )
     base_dir.mkdir(parents=True, exist_ok=True)
 
-    _strategy_yaml_path = _resolve_strategy_yaml_path(args.strategy)
+    _strategy_yaml_path = _resolve_strategy_yaml_path(args.strategy, Path(args.strategies_dir) if args.strategies_dir else None)
     meta = {
         "strategy": args.strategy,
         "date_from": args.date_from,
@@ -539,6 +543,9 @@ def main() -> int:
         if not reused:
             out_dir.mkdir(parents=True, exist_ok=True)
             _run_cell(args, lm, out_dir)
+        if args.strategies_dir and _sha256_file(_strategy_yaml_path) != meta["strategy_yaml_sha256"]:
+            print("ERROR: staged strategy YAML changed during the sweep; receipt not written.", file=sys.stderr)
+            return 2
         m = _load_metrics(out_dir)
         raw_by_lat[lm] = m
         cell = _cell_view(lm, m)
