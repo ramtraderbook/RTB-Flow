@@ -88,7 +88,8 @@ providers:
         output_price_per_1m: 0.50
         supports_temperature: false
         capabilities: ["chat", "json_mode", "vision", "tool_use"]
-        notes: "Claude Haiku 5.5. Precio base; mas caro en prompts largos. Added 2026-11-12 from Anthropic's model overview; NOT yet called live from this app (temperature/prefill behavior unverified)."
+        pricing_max: {input_price_per_1m: 0.50, output_price_per_1m: 2.50}
+        notes: "Claude Haiku 5.5: max output 128000 tokens; base pricing through 100K input tokens, higher tier above 100K. Sources checked 2026-12-10: https://platform.claude.com/docs/en/models/haiku-5-5/overview and https://platform.claude.com/docs/en/about-claude/pricing."
 
   # ============================================================
   # OpenCode Zen -- AI Gateway (4 endpoints, 4 formatos)

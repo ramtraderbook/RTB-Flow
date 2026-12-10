@@ -55,11 +55,10 @@ def test_realistic_quote_prices_configured_calls_once_without_retries():
          patch.object(routes, '_feed_exclusions', return_value={}):
         prompt_tokens = routes._preflight_prompt_tokens(routes.LLMRunBody.model_validate(body))
         cost = check(body)['cost']
-    inputs = prompt_tokens + 1500
-    designer = (inputs + 1000 * 5) / 1e6
+    designer = sum((prompt_tokens + 5000 * i + 500 * 5) / 1e6 for i in range(3))
     planner = (prompt_tokens + 1000 * 5) / 1e6
     critic = (prompt_tokens + 500 * 5) / 1e6
-    assert cost['realistic_estimate_usd'] == pytest.approx(3 * (designer * 1.1 + planner + critic))
+    assert cost['realistic_estimate_usd'] == pytest.approx(designer + 3 * (planner + critic))
 
 
 def test_realistic_quote_uses_primary_base_price_for_observed_run():
@@ -75,6 +74,22 @@ def test_realistic_quote_uses_primary_base_price_for_observed_run():
     assert cost['cap_below_bound'] is False
     assert cost['message'] == ''
     assert cost['worst_case_usd'] > cost['realistic_estimate_usd']
+
+
+@pytest.mark.parametrize('provider,model,prompt,iterations,actual', [
+    ('opencode_zen', 'deepseek-v4.1-flash', 13849, 8, 0.102),
+    ('opencode_zen', 'claude-sonnet-5-5', 19801, 8, 0.854),
+    ('opencode_zen', 'claude-opus-5-5', 19804, 8, 1.877),
+    ('openai', 'gpt-6.1-sol', 12524, 2, 0.065),
+])
+def test_realistic_quote_matches_observed_run_totals(provider, model, prompt, iterations, actual):
+    body = {'strategy_brief': 'scalping', 'designer': {'provider': provider, 'model': model,
+            'max_tokens': 8192, 'max_budget_usd': 100, 'max_context_turns': 6},
+            'run_config': {'max_iterations': iterations}}
+    with patch.object(routes, '_preflight_prompt_tokens', return_value=prompt):
+        cost = check(body)['cost']
+    assert cost['realistic_estimate_usd'] == pytest.approx(actual, rel=0.35)
+    assert cost['worst_case_usd'] == cost['upper_bound_usd']
 
 
 def test_structured_iterations_are_priced():
