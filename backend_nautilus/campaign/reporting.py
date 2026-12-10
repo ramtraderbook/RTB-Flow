@@ -81,7 +81,7 @@ from backend_nautilus.campaign.errors import (
     ReportIntegrityError,
 )
 from backend_nautilus.campaign.store import CampaignStore
-from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_verdict
+from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_evidence, _replay_verdict
 from backend_nautilus.campaign.verdicts import worst_verdict
 from backend_nautilus.campaign.gates.base import assert_content_bound
 from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
@@ -670,6 +670,52 @@ def _recompute_verdict(
     return None
 
 
+def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *, candidate_id: str) -> None:
+    """Bind each non-error model verdict to its hashed producer output."""
+    for name in ('native', 'legacy'):
+        model = models[name]
+        if model.get('verdict') == Verdict.ENGINE_ERROR.value:
+            continue  # Execution errors can occur outside the artifact classifier.
+        raw = _verify_artifact_hash(candidate_id=candidate_id, gate_id=f'{gate_id}:{name}', row=model)
+        try:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError('artifact is not an object')
+            if gate_id == 'replay':
+                evidence = _replay_evidence(payload)
+                if any(model.get(key) != value or key not in model for key, value in evidence.items()):
+                    raise ValueError('replay classifier evidence differs')
+                verdict, _ = _replay_verdict(evidence)
+                minimum = model.get('min_trades_check')
+                if minimum is not None:
+                    count = payload.get('total_trades')
+                    threshold = minimum.get('min_trades')
+                    if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                            or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold)):
+                        raise ValueError('minimum trade evidence differs')
+                    if verdict is Verdict.PASS and count < threshold:
+                        verdict = Verdict.FAIL
+            else:
+                if model.get('wfo_verdict') != payload.get('verdict'):
+                    raise ValueError('WFO verdict evidence differs')
+                derived = dict(model)
+                derived['wfo_verdict'] = payload.get('verdict')
+                if model.get('max_fold_profit_share') is not None:
+                    derived['folds'] = [{'oos_metrics': {'total_pnl': fold['oos_metrics']['total_pnl']}}
+                                        for fold in payload['folds']]
+                    concentration = payload.get('fold_profit_concentration')
+                    derived['max_profitable_fold_share'] = _wfo_concentration(
+                        payload.get('folds'), concentration.get('max_profitable_fold_share') if isinstance(concentration, dict) else None,
+                        has_reported=isinstance(concentration, dict) and 'max_profitable_fold_share' in concentration)
+                    if model.get('folds') != derived['folds'] or model.get('max_profitable_fold_share') != derived['max_profitable_fold_share']:
+                        raise ValueError('WFO concentration evidence differs')
+                verdict = _recompute_verdict('wfo', derived, candidate_id=candidate_id)
+            if model.get('verdict') != verdict.value:
+                raise ValueError('model verdict differs from artifact')
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ReportIntegrityError(f'{gate_id} {name} model evidence disagrees') from exc
+
+
 def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, Any]) -> bytes:
     """Refuse a persisted artifact result when its exact file bytes changed."""
     path = row["artifact_path"]
@@ -1218,6 +1264,18 @@ def build_candidate_status_report(
             # incondicional del recompute generico de abajo (smoke nunca es
             # recomputable por diseno, pero SI es domain-checkable).
             _check_smoke_verdict_domain(candidate_id=candidate_id, stored_verdict=stored_verdict)
+
+        if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
+                and isinstance(details.get('exit_models'), Mapping)):
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            models = details['exit_models']
+            try:
+                verify_dual_pair(gate_id, dict(models))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                if stored_verdict != Verdict.ENGINE_ERROR.value:
+                    raise ReportIntegrityError('invalid dual model evidence')
+            else:
+                _verify_versioned_model_verdicts(gate_id, models, candidate_id=candidate_id)
 
         integrity_checked = False
         if gate_id == "optimization" and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):

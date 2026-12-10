@@ -12,6 +12,9 @@ from backend_nautilus.campaign.reporting import _recompute_verdict, build_candid
 from backend_nautilus.campaign import driver as mod
 from backend_nautilus.tests.test_dual_contract_probe import TAGS, setup, replay, advance, wfo
 from pathlib import Path
+import sqlite3
+
+from backend_nautilus.campaign.errors import ReportIntegrityError
 from backend_nautilus.tests import test_campaign_driver as h
 
 
@@ -51,6 +54,55 @@ def test_mixed_replay_renders_in_status(tmp_path, counts, classes, expected):
     assert result.verdict.value == expected
     report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
     assert next(x for x in report.stages if x.gate_id == 'replay').verdict == expected
+
+
+@pytest.mark.parametrize('model', ['native', 'legacy'])
+def test_unsealed_replay_report_refuses_forged_model_verdict(tmp_path, model):
+    db, store = setup(tmp_path, 'MINTED')
+    def screen():
+        path = tmp_path / 'screen'
+        h._write_metrics(path, dict(date_from=h._IS_FROM, date_to=h._IS_TO,
+            result_class='SCREENING', execution_mode='nautilus_cache', total_trades=20,
+            capital=1000, leverage=5, slippage_pct=0.02, fees_pct=0.05))
+        return str(path), 'done', None
+    assert advance(tmp_path, store, [screen])[0].verdict.value == 'PASS'
+    result, _ = advance(tmp_path, store, [lambda tag=tag: replay(tmp_path / tag, tag, gate_status='untested') for tag in TAGS])
+    assert result.verdict.value == 'INCONCLUSIVE'
+    def report():
+        return build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert next(s for s in report().stages if s.gate_id == 'replay').verdict == 'INCONCLUSIVE'
+    row = store.list_gate_results('cand1')[-1]
+    details = json.loads(row['details_json'])
+    details['exit_models'][model].update(gate_status_present=False, verdict='PASS')
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), row['id']))
+    with pytest.raises(ReportIntegrityError):
+        report()
+
+
+@pytest.mark.parametrize('model', ['native', 'legacy'])
+def test_unsealed_wfo_report_refuses_forged_model_verdict(tmp_path, model):
+    db, store = setup(tmp_path)
+    assert advance(tmp_path, store, [lambda tag=tag: replay(tmp_path / tag, tag) for tag in TAGS])[0].verdict.value == 'PASS'
+    def warning(i):
+        path = tmp_path / f'wfo{i}.json'
+        result = wfo(path, i, 'none')
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        payload['verdict'] = 'WARNING'
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        return result
+    result, _ = advance(tmp_path, store, [lambda i=i: warning(i) for i in range(2)])
+    assert result.verdict.value == 'INCONCLUSIVE'
+    def report():
+        return build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert next(s for s in report().stages if s.gate_id == 'wfo').verdict == 'INCONCLUSIVE'
+    row = store.list_gate_results('cand1')[-1]
+    details = json.loads(row['details_json'])
+    details['exit_models'][model].update(wfo_verdict='PASS', verdict='PASS')
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), row['id']))
+    with pytest.raises(ReportIntegrityError):
+        report()
 
 
 CASES = [
