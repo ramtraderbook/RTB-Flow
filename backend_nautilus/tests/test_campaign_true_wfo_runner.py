@@ -82,7 +82,10 @@ def test_happy_path_and_dispatch_classes(harness):
     assert len(calls) == 21
     assert [d['trial_class'] for d in dispatches] == (['selection'] * 4 + ['validation'] * 3) * 3
     assert all(d['stage'] == 'true_wfo' and d['outcome'] == 'PASS' for d in dispatches)
-    assert json.loads(dispatches[0]['identity_json'])['economics'] == {'capital': 1000}
+    assert json.loads(dispatches[0]['identity_json']) == {
+        'yaml_sha256': 'a' * 64, 'window_from': calls[0][2][0], 'window_to': calls[0][2][1],
+        'execution_config': {'capital': 1000.0, 'maker_fees_pct': 0.02},
+    }
 
 
 def test_budget_refusal_has_no_side_effects(harness):

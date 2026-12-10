@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from backend_nautilus.campaign import true_wfo
+from backend_nautilus.campaign.search_cost import dispatch_trial_identity
 
 
 def _canonical(value):
@@ -54,8 +55,8 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                             'window': window, 'execution_mode': 'nautilus_trade_fill', 'exit_model': model}.items()):
                         raise ValueError('cached run binding mismatch')
                 return result
-            trial_identity = _canonical({'yaml_sha256': point['yaml_sha256'], 'window': window,
-                                         'economics': bindings['economics']})
+            trial_identity = dispatch_trial_identity(point['yaml_sha256'], *window,
+                                                     {'execution': bindings['economics']})
             finish = record_dispatch(stage='true_wfo', dispatch_type=kind,
                                      trial_class=trial_class, identity_json=trial_identity)
             try:
