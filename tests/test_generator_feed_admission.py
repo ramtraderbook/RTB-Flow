@@ -53,13 +53,13 @@ def test_admission_snapshot_excludes_missing_families_and_reuses_identity(storag
         assert second.json()['idempotent_replay'] is True
         assert second.json()['run_id'] == run_id
         assert asyncio.run(hash_for_run()) == original_hash
-        assert check.call_count == 2
+        assert check.call_count == 4
         check.return_value = {'oi': {'covered_days': ['2026-03-01'], 'missing_days': []},
                               'liquidations': coverage['liquidations']}
         third = client.post('/api/generator/llm/runs', json=payload)
         assert third.status_code == 409, third.text
         assert third.json()['detail'] == 'idempotency_key is already bound to different executable configuration'
-        assert check.call_count == 3
+        assert check.call_count == 6
         assert asyncio.run(hash_for_run()) == original_hash
         assert asyncio.run(storage.get_llm_run_config(run_id)).catalog_snapshot == saved.catalog_snapshot
 
@@ -78,7 +78,7 @@ def test_admission_handles_out_of_range_oi_timestamp(storage, tmp_path, monkeypa
             'strategy_request': request_payload(mode='staged', ambiguities=['pending'])})
     assert response.status_code == 200, response.text
     saved = asyncio.run(storage.get_llm_run_config(response.json()['run_id']))
-    assert saved.catalog_snapshot['excluded_families']['oi']['ranges'] == [['2025-11-02', '2026-01-10']]
+    assert saved.catalog_snapshot['excluded_families']['oi']['ranges'] == [['2025-12-12', '2026-01-10']]
 
 
 def test_missing_day_summary_is_bounded():

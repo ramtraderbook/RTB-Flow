@@ -15,8 +15,8 @@ def test_only_warmup_oi_gap_excludes_family(tmp_path):
     start = date(2026, 3, 1)
     folder = tmp_path / 'btcusdt' / 'oi_history'
     folder.mkdir(parents=True)
-    missing = start - timedelta(days=30)
-    for i in range(61):
+    missing = start - timedelta(days=20)
+    for i in range(21):
         day = start - timedelta(days=i)
         if day == missing:
             continue
@@ -25,6 +25,18 @@ def test_only_warmup_oi_gap_excludes_family(tmp_path):
     excluded = _feed_exclusions(tmp_path, start.isoformat(), start.isoformat())
     assert excluded['oi']['missing_count'] == 1
     assert excluded['oi']['first_missing'] == missing.isoformat()
+
+
+def test_family_lookbacks_are_independent(monkeypatch, tmp_path):
+    from backend.backtest import indicator_availability as availability
+    calls = []
+    def coverage(data_dir, start, end):
+        calls.append((start, end))
+        return {'oi': {'missing_days': []}, 'liquidations': {'missing_days': []}}
+    monkeypatch.setattr(availability, 'generator_feed_coverage', coverage)
+    assert availability.generator_feed_exclusions(tmp_path, '2026-09-02', '2026-10-12') == {}
+    assert ('2026-08-13', '2026-10-12') in calls
+    assert ('2026-08-03', '2026-10-12') in calls
 
 
 def test_cli_builder_excludes_unavailable_feeds(tmp_path):

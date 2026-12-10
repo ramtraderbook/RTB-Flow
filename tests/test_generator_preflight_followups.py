@@ -55,10 +55,26 @@ def test_realistic_quote_prices_configured_calls_once_without_retries():
          patch.object(routes, '_feed_exclusions', return_value={}):
         prompt_tokens = routes._preflight_prompt_tokens(routes.LLMRunBody.model_validate(body))
         cost = check(body)['cost']
-    inputs = prompt_tokens + 2000
+    inputs = prompt_tokens + 1500
     designer = (inputs + 1000 * 5) / 1e6
-    planner = (inputs + 4096 * 5) / 1e6
-    assert cost['realistic_estimate_usd'] == pytest.approx(3 * (designer * 3 + planner))
+    planner = (prompt_tokens + 1000 * 5) / 1e6
+    critic = (prompt_tokens + 500 * 5) / 1e6
+    assert cost['realistic_estimate_usd'] == pytest.approx(3 * (designer * 1.1 + planner + critic))
+
+
+def test_realistic_quote_uses_primary_base_price_for_observed_run():
+    body = {'strategy_brief': 'scalping', 'designer': {'provider': 'opencode_zen',
+            'model': 'deepseek-v4.1-flash', 'max_tokens': 8192, 'max_budget_usd': 1},
+            'run_config': {'max_iterations': 25}}
+    engine = SimpleNamespace(data_dir='data', _indicator_registry=object())
+    with patch.object(routes, '_engine', engine), \
+         patch.object(routes, '_preflight_prompt_tokens', return_value=20000), \
+         patch.object(routes, '_feed_exclusions', return_value={}):
+        cost = check(body)['cost']
+    assert 0.1 <= cost['realistic_estimate_usd'] <= 1.0
+    assert cost['cap_below_bound'] is False
+    assert cost['message'] == ''
+    assert cost['worst_case_usd'] > cost['realistic_estimate_usd']
 
 
 def test_structured_iterations_are_priced():
