@@ -32,6 +32,7 @@ def env(tmp_path, monkeypatch):
                         (params, str(minted), 'd'))
     store._conn.commit()
     monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
     provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                   'cache_code_hash': 'hash', 'nautilus_version': 'test'}

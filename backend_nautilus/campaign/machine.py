@@ -223,6 +223,19 @@ def verify_true_wfo_gate(store, gate_result):
                 'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                   'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
     evidence = gate_result.to_plain_dict()['true_wfo_evidence']
+    from backend_nautilus.campaign.oat_policy import replay_identity
+    current_replay = replay_identity(campaign['is_from'], campaign['is_to'])
+    if evidence.get('replay_identity') != current_replay:
+        raise ValueError('replay identity mismatch')
+    progress_identity = json.loads(evidence['progress_identity'])
+    progress_bindings = progress_identity['bindings']
+    if (progress_bindings.get('replay_identity') != current_replay
+            or progress_identity.get('points') != plan['points']
+            or progress_identity.get('declaration') != declaration
+            or progress_identity.get('is_window') != [campaign['is_from'], campaign['is_to']]
+            or any(progress_bindings.get(k) != expected[k] for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
+            or progress_bindings.get('initial_capital') != brief_initial_capital(json.loads(campaign['brief_json']))):
+        raise ValueError('progress identity mismatch')
     if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
         raise ValueError('holding bound mismatch')
     ok, derived, reason = verify_stage_evidence(evidence, expected=expected,

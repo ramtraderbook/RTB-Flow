@@ -409,6 +409,7 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                                                    providers=preflight_providers)
                             if not report['ok']:
                                 return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
+                        active_true_wfo = {}
                         def true_wfo_claim(digest):
                             runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())
                             attempt = runs.claim(campaign_id, candidate_id, 'true_wfo', digest,
@@ -418,6 +419,7 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                             if not attempt.acquired:
                                 return {'status': 'BUSY', 'reason': attempt.reason,
                                         'run_id': (attempt.run or {}).get('run_id'), 'stage': 'true_wfo'}
+                            active_true_wfo.update(runs=runs, run_id=attempt.run['run_id'])
                             def release(ok):
                                 if cleanup_proven[0]:
                                     if ok:
@@ -426,12 +428,21 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                                         runs.fail(attempt.run['run_id'], owner_id)
                             return attempt, release
 
+                        def true_wfo_runner(*args, **kwargs):
+                            def on_spawn(pid):
+                                runs = active_true_wfo['runs']
+                                identity = runs.probe.identity(pid)
+                                if not identity.alive or identity.created_at is None:
+                                    raise ValueError('true WFO child identity unavailable')
+                                runs.mark_spawned(active_true_wfo['run_id'], owner_id, pid, identity.created_at)
+                            return run_bounded(bounded_runner, *args, **kwargs, on_spawn=on_spawn)
+
                         cleanup_proven[0] = True
                         try:
                             outcome = true_wfo_checkpoint.run_checkpoint(
                                 store=store, db_path=db_path, campaign_id=campaign_id, candidate_id=candidate_id,
                                 config_id=config_id, config=config, base_yaml=data, staging_root=staging_root,
-                                results_root=results_root, staged_name=name, runner=runner, timestamp=timestamp,
+                                results_root=results_root, staged_name=name, runner=true_wfo_runner, timestamp=timestamp,
                                 actor=actor, preflight=lambda: None, claim_run=true_wfo_claim,
                                 run_timeout_s=run_timeout_s)
                         except (OSError, ValueError, RuntimeError, ApprovalError) as exc:

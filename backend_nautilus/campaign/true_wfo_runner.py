@@ -152,6 +152,8 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
         keys = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
         evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected,
                                                  initial_capital=bindings['initial_capital'], read_bytes=read_bytes)
+        evidence['replay_identity'] = bindings.get('replay_identity')
+        evidence['progress_identity'] = identity
         evidence['engine_provenance'] = bindings['engine_provenance']
         evidence['base_yaml_sha256'] = bindings['base_yaml_sha256']
         expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,

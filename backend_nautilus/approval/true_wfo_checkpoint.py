@@ -128,6 +128,11 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                     raise ValueError('existing sealed evidence is not terminal')
                 if terminal:
                     verdict = Verdict(evidence['verdict'])
+                    progress = json.loads((out / 'progress.json').read_bytes())
+                    if progress.get('identity') != evidence.get('progress_identity'):
+                        raise ValueError('progress identity mismatch')
+                    if evidence.get('replay_identity') != identity:
+                        raise ValueError('replay identity mismatch')
                     brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
                     _check_economics(out, evidence, brief)
                     gate = GateResult(gate_id=GATE_ID, campaign_id=campaign_id, candidate_id=candidate_id,

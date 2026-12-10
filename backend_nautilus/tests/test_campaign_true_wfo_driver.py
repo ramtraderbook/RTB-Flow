@@ -41,6 +41,17 @@ def test_machine_true_wfo_is_opt_in_and_sensitivity_requires_it(tmp_path):
     store.close()
 
 
+def _bind_progress(evidence, points, declaration):
+    bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': evidence['yaml_sha256'],
+        'plan_sha256': evidence['plan_sha256'], 'base_yaml_sha256': evidence['base_yaml_sha256'],
+        'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
+        'economics': true_wfo.brief_trial_economics({}), 'initial_capital': 500,
+        'engine_provenance': PROVENANCE, 'replay_identity': 'identity'}
+    evidence['replay_identity'] = 'identity'
+    evidence['progress_identity'] = json.dumps({'points': points, 'declaration': declaration,
+        'is_window': ['2026-01-01', '2026-04-30'], 'bindings': bindings}, sort_keys=True, separators=(',', ':'))
+
+
 def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
     points = ([dict(p) for p in grid[:2]] if grid is not None else
               [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
@@ -146,6 +157,8 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     evidence['base_yaml_sha256'] = base_hash
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = declaration_hash
+    _bind_progress(evidence, expected['grid_points'], declaration)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     if case == 'missing':
         folds[0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
         evidence['folds'][0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
@@ -255,6 +268,8 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case, monkeypatch):
     evidence['base_yaml_sha256'] = base_hash
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
+    _bind_progress(evidence, plan['points'], declaration)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     if case in ('no_winner', 'missing', 'incomplete'):
         assert folds[0]['selection']['verdict'] == 'FAIL'
         assert evidence['verdict'] == 'FAIL'
