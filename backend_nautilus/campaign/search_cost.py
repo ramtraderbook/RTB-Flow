@@ -191,7 +191,7 @@ def projection(conn, campaign_id):
             # Count successful gate outcomes through their historical receipt only.
             # Crashed/ENGINE_ERROR work has no countable receipt: union its canonical
             # identity with historical hashes, including across campaigns.
-            if row['stage'] != 'optimization' and outcome not in (None, 'ENGINE_ERROR'):
+            if row['stage'] not in ('optimization', 'true_wfo') and outcome not in (None, 'ENGINE_ERROR'):
                 continue
             if row['trial_identity'].startswith('{'):
                 payload = json.loads(row['trial_identity'])

@@ -25,6 +25,24 @@ def test_dispatch_economics_identity(tmp_path, first, second, expected):
     store.close()
 
 
+def test_true_wfo_ledger_counts_selection_and_validation(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    identity = dispatch_trial_identity('same', '2026-02-01', '2026-02-10', {'execution': {}})
+    for kind, trial_class, outcome in [('cribado', 'selection', 'PASS'),
+                                       ('replay', 'selection', 'PASS'),
+                                       ('replay', 'validation', 'PASS'),
+                                       ('replay', 'selection', 'not_started')]:
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', kind, identity, trial_class, 1)
+        store.record_dispatch_outcome(dispatch, outcome, 2)
+    summary = SearchCostStore(db).summary('camp1')
+    assert summary['selection_trials'] == 1
+    assert summary['validation_runs'] == 1
+    store.close()
+
+
 def _seed_wfo_fixture(db, store, tmp_path):
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
