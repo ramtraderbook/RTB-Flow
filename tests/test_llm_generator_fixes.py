@@ -80,20 +80,57 @@ class TestAnthropicPrefill:
             "El mensaje de usuario debe incluir instrucción para comenzar con '---'"
         )
 
-    def test_haiku_yaml_uses_classic_prefill(self) -> None:
-        """Para claude-haiku-4-5 (no en _MODELS_NO_PREFILL), debe usar assistant prefill."""
-        provider = _make_provider()
-        request = _make_yaml_request("claude-haiku-4-5")
-        kwargs = provider._build_api_kwargs(request, "claude-haiku-4-5")
+    def test_haiku_yaml_ends_with_user_instruction(self, monkeypatch) -> None:
+        """La solicitud real del diseñador Haiku termina con instrucción, no prefill."""
+        from types import SimpleNamespace
+        from backend.llm.anthropic_provider import cost_tracker
 
-        messages = kwargs["messages"]
-        last = messages[-1]
-        assert last["role"] == "assistant", (
-            "claude-haiku-4-5 sí soporta prefill, el último mensaje debe ser 'assistant'"
+        provider = _make_provider()
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="---\nname: demo")],
+            stop_reason="end_turn", model="claude-haiku-4-5",
+            usage=SimpleNamespace(input_tokens=10, output_tokens=8),
         )
-        assert last["content"] == "---", (
-            "El mensaje de prefill debe contener '---'"
+        create = AsyncMock(return_value=response)
+        provider._client = SimpleNamespace(messages=SimpleNamespace(create=create))
+        monkeypatch.setattr(cost_tracker, "record", lambda *args, **kwargs: None)
+
+        result = asyncio.run(provider.generate(_make_yaml_request("claude-haiku-4-5")))
+
+        kwargs = create.await_args.kwargs
+        assert kwargs["messages"] == [{
+            "role": "user",
+            "content": "Generate a YAML strategy now:\n\nBegin your response with '---' (YAML document start).",
+        }]
+        assert kwargs["system"] == "You are a trading strategy designer."
+        assert kwargs["temperature"] == 0.7
+        assert kwargs["max_tokens"] == 2048
+        assert result.content == "---\nname: demo"
+
+    def test_other_classic_model_keeps_yaml_prefill(self) -> None:
+        kwargs = _make_provider()._build_api_kwargs(
+            _make_yaml_request("claude-sonnet-4-5"), "claude-sonnet-4-5"
         )
+        assert kwargs["messages"][-1] == {"role": "assistant", "content": "---"}
+
+    def test_haiku_55_catalog_and_yaml_request(self) -> None:
+        from backend.llm.catalog import get_provider_info
+
+        model = get_provider_info("anthropic").models["claude-haiku-5-5"]
+        assert model.context_window == 1_000_000
+        assert (model.input_price_per_1m, model.output_price_per_1m) == (0.10, 0.50)
+        assert model.pricing_max == (0.50, 2.50)
+        assert model.tier_pricing_known is True
+        assert model.supports_temperature is False
+        assert "128000" in model.notes
+        kwargs = _make_provider()._build_api_kwargs(
+            _make_yaml_request("claude-haiku-5-5"), "claude-haiku-5-5"
+        )
+        assert kwargs["messages"][-1] == {
+            "role": "user",
+            "content": "Generate a YAML strategy now:\n\nBegin your response with '---' (YAML document start).",
+        }
+        assert "temperature" not in kwargs
 
     def test_text_format_no_assistant_message(self) -> None:
         """Para ResponseFormat.TEXT, no debe haber prefill independientemente del modelo."""

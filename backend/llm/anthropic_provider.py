@@ -38,6 +38,9 @@ _JSON_ONLY_INSTRUCTION = (
 _MODELS_NO_PREFILL: frozenset[str] = frozenset(
     [
         "claude-sonnet-4-6",
+        # Full designer prompts have returned empty output with Haiku 4.5 prefill;
+        # short prefill requests work, so this is a targeted mitigation.
+        "claude-haiku-4-5",
         # Claude 5 family (added 2026-11-12, not yet called live): ending on a
         # user message is valid for every model, so no-prefill is the safe side.
         "claude-sonnet-5-5",
