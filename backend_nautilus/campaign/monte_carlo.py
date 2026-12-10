@@ -64,6 +64,8 @@ def _adapt(trades, metrics, brief):
             if not math.isclose(residual, t['accrued_funding'], rel_tol=0, abs_tol=1e-6):
                 return None, 'inconsistent trade pnl'
         else:
+            if not math.isclose(residual, 0, rel_tol=0, abs_tol=1e-6):
+                return None, 'unexplained trade pnl residual'
             residuals.append(residual)
         ordered.append((exit_, index, t))
     trades = [t for _, _, t in sorted(ordered, key=lambda row: (row[0], row[1]))]
@@ -75,11 +77,12 @@ def _adapt(trades, metrics, brief):
         notional = trade['position_size_usdt']
         legs = []
         for role in ('entry', 'exit'):
-            rate = trade[role + '_fee'] / notional
+            leg_notional = notional if role == 'entry' else notional * trade['exit_price'] / trade['entry_price']
+            rate = trade[role + '_fee'] / leg_notional
             matches = [name for name, value in (('maker', maker / 100), ('taker', taker / 100)) if math.isclose(rate, value, rel_tol=1e-6, abs_tol=1e-10)]
             if len(matches) != 1:
                 return None, 'ambiguous liquidity side'
-            legs.append({'role': role, 'liquidity': matches[0], 'notional': notional})
+            legs.append({'role': role, 'liquidity': matches[0], 'notional': leg_notional})
         converted.append({'pnl': trade['pnl_net'] - cost['cost_usdt'], 'legs': legs})
     return converted, math.fsum(residuals)
 
@@ -90,6 +93,7 @@ def evaluate(models, declaration, brief):
         config = validate_monte_carlo(declaration)
         verify_dual_pair('replay', models)
         entries = {}
+        pair_capital = None
         for name in ('native', 'legacy'):
             item = models[name]
             if item.get('verdict') != 'PASS':
@@ -104,8 +108,11 @@ def evaluate(models, declaration, brief):
                     or metrics.get('cache_source') not in (None, 'none')):
                 raise ValueError('not a fresh Replay')
             capital = metrics.get('initial_capital')
-            if not _number(capital) or capital <= 0:
-                raise ValueError('invalid replay capital')
+            if not _number(capital) or capital <= 0 or capital != metrics.get('capital'):
+                raise ValueError('invalid or inconsistent replay capital')
+            if pair_capital is not None and capital != pair_capital:
+                raise ValueError('replay capital differs across models')
+            pair_capital = capital
             adapted, detail = _adapt(trades, metrics, brief)
             label = 'not_applied (no verified exposure)'
             if adapted is None or 'funding' in config['cost_ranges']:
@@ -123,6 +130,80 @@ def evaluate(models, declaration, brief):
         return {'rule': 'mc-v1', 'trade_order': 'exit_time', 'config': config, 'config_sha256': _hash(config), 'seed': config['seed'], 'models': entries, 'verdict': combined.value}
     except (ValueError, TypeError, KeyError, OSError, AttributeError, OverflowError) as exc:
         return {'rule': 'mc-v1', 'verdict': Verdict.ENGINE_ERROR.value, 'reason': str(exc)}
+
+
+def approved_parameters(store, campaign_id, candidate_id):
+    """Resolve only the parameters bound to the owner's approval."""
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+
+    candidate = store.get_candidate_full(candidate_id)
+    if (candidate is None or candidate['campaign_id'] != campaign_id
+            or candidate['owner_approval_ts_ms'] is None
+            or compute_params_sha256(candidate['params_json']) != candidate['approved_params_sha256']):
+        raise ValueError('candidate approval or parameters mismatch')
+    params = json.loads(candidate['params_json'])
+    if not isinstance(params, dict):
+        raise ValueError('invalid approved parameters')
+    return params
+
+
+def input_snapshot(store, campaign_id, candidate_id, evidence):
+    """Hash bound inputs and evidence without running simulations."""
+    params = approved_parameters(store, campaign_id, candidate_id)
+    candidate = store.get_candidate_full(candidate_id)
+    campaign = store.get_campaign_full(campaign_id)
+    config = validate_monte_carlo(params['monte_carlo'])
+    if evidence['config'] != config or evidence['config_sha256'] != _hash(config) or evidence['seed'] != config['seed']:
+        raise ValueError('monte carlo config mismatch')
+    row = store._conn.execute("""SELECT g.* FROM campaign_gate_results g
+        JOIN campaign_transitions t ON t.gate_result_id=g.id
+        AND t.campaign_id=g.campaign_id AND t.candidate_id=g.candidate_id
+        WHERE g.campaign_id=? AND g.candidate_id=? AND g.gate_id='replay'
+        AND g.verdict='PASS' AND t.to_state='REPLAY_PASSED'
+        ORDER BY g.id DESC LIMIT 1""", (campaign_id, candidate_id)).fetchone()
+    if row is None:
+        raise ValueError('replay receipt missing')
+    binding = {'campaign_id': campaign_id, 'candidate_id': candidate_id,
+               'yaml_sha256': candidate['yaml_sha256'], 'replay_gate_result_id': row['id'],
+               'is_window': [campaign['is_from'], campaign['is_to']]}
+    if evidence['binding'] != binding:
+        raise ValueError('monte carlo binding mismatch')
+    models = json.loads(row['details_json'])['exit_models']
+    hashes = {}
+    for name in ('native', 'legacy'):
+        model = models[name]
+        refs = {'metrics': {'path': model['artifact_path'], 'sha256': model['artifact_sha256']},
+                **model['companion_artifacts']}
+        hashes[name] = {}
+        for role, ref in refs.items():
+            digest = hashlib.sha256(Path(ref['path']).read_bytes()).hexdigest()
+            if digest != ref['sha256']:
+                raise ValueError('replay artifact changed')
+            hashes[name][role] = digest
+        if evidence['models'][name]['input_hashes'] != {'metrics': hashes[name]['metrics'], 'trades': hashes[name]['trades']}:
+            raise ValueError('monte carlo input hashes mismatch')
+    return {'approved_params_sha256': candidate['approved_params_sha256'],
+            'brief_sha256': _hash(json.loads(campaign['brief_json'])),
+            'binding': binding, 'replay_receipt_sha256': _hash(dict(row)),
+            'artifact_hashes': hashes, 'evidence_sha256': _hash(evidence)}
+
+
+def verify_committed_pass(store, campaign_id, candidate_id):
+    """Verify the transition-linked MC PASS and its authenticated input snapshot."""
+    row = store._conn.execute("""SELECT g.* FROM campaign_gate_results g
+        JOIN campaign_transitions t ON t.gate_result_id=g.id
+        AND t.campaign_id=g.campaign_id AND t.candidate_id=g.candidate_id
+        WHERE g.campaign_id=? AND g.candidate_id=? AND g.gate_id='monte_carlo'
+        AND g.verdict='PASS' AND t.from_state='SENSITIVITY_PASSED'
+        AND t.to_state='MONTE_CARLO_PASSED' ORDER BY t.id DESC LIMIT 1""",
+        (campaign_id, candidate_id)).fetchone()
+    if row is None:
+        raise ValueError('linked monte carlo PASS missing')
+    details = json.loads(row['details_json'])
+    evidence, snapshot = details['monte_carlo_evidence'], details['monte_carlo_snapshot']
+    if (evidence['verdict'] != 'PASS' or row['artifact_sha256'] != _hash({'evidence': evidence, 'snapshot': snapshot})
+            or snapshot != input_snapshot(store, campaign_id, candidate_id, evidence)):
+        raise ValueError('monte carlo receipt or inputs changed')
 
 
 def evaluate_candidate(store, campaign_id, candidate_id):

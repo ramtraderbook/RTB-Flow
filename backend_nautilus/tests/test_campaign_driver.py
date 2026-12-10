@@ -97,15 +97,16 @@ def _seed_candidate_at(
     yaml_sha256: str | None = _MINTED_HASH,
     owner_approval_ts_ms: int | None = None,
     approved_params_sha256: str | None = None,
+    params_json: str | None = None,
 ) -> None:
     con = sqlite3.connect(db_path)
     con.execute(
         "INSERT INTO campaign_candidates (candidate_id, campaign_id, state, "
-        "yaml_sha256, owner_approval_ts_ms, approved_params_sha256, "
-        "created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
+        "yaml_sha256, owner_approval_ts_ms, approved_params_sha256, params_json, "
+        "created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
         (
             candidate_id, campaign_id, state, yaml_sha256,
-            owner_approval_ts_ms, approved_params_sha256,
+            owner_approval_ts_ms, approved_params_sha256, params_json,
         ),
     )
     con.commit()
@@ -394,6 +395,9 @@ def _seed_dual_wfo_proof(store, tmp_path, *, campaign_id='camp1', candidate_id='
 # ---------------------------------------------------------------------
 def _seed_post_replay(store, tmp_path, db_path, campaign_id, candidate_id, state, **kwargs):
     """Produce verified Replay proof before restoring a later fixture state."""
+    kwargs.setdefault("params_json", "{}")
+    kwargs.setdefault("owner_approval_ts_ms", _NOW_MS)
+    kwargs.setdefault("approved_params_sha256", authoring.compute_params_sha256(kwargs["params_json"]))
     _seed_candidate_at(db_path, campaign_id, candidate_id, "CRIBADO_PASSED", **kwargs)
     _seed_dual_replay_proof(store, tmp_path, campaign_id=campaign_id, candidate_id=candidate_id)
     if state != "REPLAY_PASSED":

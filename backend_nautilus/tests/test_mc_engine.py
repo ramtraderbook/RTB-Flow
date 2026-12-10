@@ -22,6 +22,14 @@ def run(trades, **kwargs):
     return simulate(trades, **options)
 
 
+def test_dropout_cannot_pass_without_exposure():
+    with pytest.raises(ValueError):
+        run([trade(-1)] * 30, dropout=1)
+    result = run([trade(-1)], dropout=0.5, n_sims=100)
+    assert result['status'] == 'insufficient'
+    assert evaluate_policy(result) == 'INCONCLUSIVE'
+
+
 def test_resampling_invariants():
     x = np.arange(100)
     assert sum(resample(x, 'permutation', np.random.default_rng(1))) == sum(x)

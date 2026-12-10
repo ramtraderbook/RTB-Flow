@@ -7,7 +7,8 @@ import pytest
 from backend_nautilus.analysis.stats.mc_engine import simulate
 
 
-def test_mc_revalidates_inside_commit_transaction(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mutation', ['input', 'stored'])
+def test_mc_revalidates_inside_commit_transaction(tmp_path, monkeypatch, mutation):
     from backend_nautilus.campaign import machine, monte_carlo
     from backend_nautilus.campaign.contracts import GateResult, Verdict
     from backend_nautilus.campaign.store import CampaignStore
@@ -20,15 +21,119 @@ def test_mc_revalidates_inside_commit_transaction(tmp_path, monkeypatch):
     evidence = {'verdict': 'PASS', 'stats': 1}
     changed = {'value': False}
     def evaluate(*args):
-        return {'verdict': 'PASS', 'stats': 2 if changed['value'] else 1}
+        assert not conn.in_transaction
+        return evidence
+    monkeypatch.setattr(monte_carlo, 'approved_parameters', lambda *args: {'monte_carlo': {}})
     monkeypatch.setattr(monte_carlo, 'evaluate_candidate', evaluate)
+    monkeypatch.setattr(monte_carlo, 'input_snapshot', lambda *args: {'digest': 2 if changed['value'] else 1})
     result = GateResult('monte_carlo', 'c', 'x', Verdict.PASS, None, None, {'monte_carlo_evidence': evidence}, 1)
     def mutate(conn, gate_result_id):
-        changed['value'] = True
+        assert conn.in_transaction
+        monkeypatch.setattr(monte_carlo, 'simulate', lambda *a, **k: pytest.fail('simulation under write lock'))
+        if mutation == 'stored':
+            conn.execute("UPDATE campaign_gate_results SET details_json='{}' WHERE id=?", (gate_result_id,))
+        else:
+            changed['value'] = True
     result_id = machine.apply_gate_result(store, result, ts_ms=1, before_commit=mutate)
     row = conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()
     assert row['verdict'] == 'ENGINE_ERROR'
     assert store.get_candidate('x')['state'] == 'SENSITIVITY_PASSED'
+    store.close()
+
+
+def test_scenario_skip_rechecks_approval_in_transition_transaction(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import machine, monte_carlo
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.store import CampaignStore
+
+    store = CampaignStore(str(tmp_path / 'campaign.db'))
+    store.ensure_schema()
+    conn = store._conn
+    conn.execute("INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to) VALUES ('c',0,'BTCUSDT','{}','2026-01-01','2026-01-30','2026-02-01','2026-02-28')")
+    conn.execute("INSERT INTO campaign_candidates (candidate_id,campaign_id,state,params_json,created_at_ms,updated_at_ms) VALUES ('x','c','SENSITIVITY_PASSED','{}',0,0)")
+    changed = {'value': False}
+    monkeypatch.setattr(monte_carlo, 'approved_parameters', lambda *args: {'monte_carlo': {}} if changed['value'] else {})
+    def mutate(conn, result_id):
+        assert conn.in_transaction
+        changed['value'] = True
+    result = GateResult('scenarios', 'c', 'x', Verdict.PASS, None, None, {}, 1)
+    result_id = machine.apply_gate_result(store, result, ts_ms=1, before_commit=mutate)
+    assert conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()['verdict'] == 'ENGINE_ERROR'
+    assert store.get_candidate('x')['state'] == 'SENSITIVITY_PASSED'
+    store.close()
+
+
+def test_historical_undeclared_scenarios_transition(tmp_path):
+    from backend_nautilus.campaign import machine
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.store import CampaignStore
+
+    store = CampaignStore(str(tmp_path / 'campaign.db'))
+    store.ensure_schema()
+    conn = store._conn
+    conn.execute("INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to) VALUES ('c',0,'BTCUSDT','{}','2026-01-01','2026-01-30','2026-02-01','2026-02-28')")
+    conn.execute("INSERT INTO campaign_candidates (candidate_id,campaign_id,state,params_json,created_at_ms,updated_at_ms) VALUES ('x','c','SENSITIVITY_PASSED','{}',0,0)")
+    result = GateResult('scenarios', 'c', 'x', Verdict.PASS, None, None, {}, 1)
+    # Mint requires approval, so a post-mint row without it is invalid.
+    from backend_nautilus.campaign.errors import GateOwnershipError
+    with pytest.raises(GateOwnershipError):
+        machine.apply_gate_result(store, result, ts_ms=1)
+    assert store.get_candidate('x')['state'] == 'SENSITIVITY_PASSED'
+    assert conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 0
+    assert conn.execute('SELECT count(*) FROM campaign_gate_results').fetchone()[0] == 0
+    store.close()
+
+
+def _scenario_store(tmp_path, params):
+    from backend_nautilus.campaign import authoring
+    from backend_nautilus.campaign.store import CampaignStore
+    store = CampaignStore(str(tmp_path / 'campaign.db'))
+    store.ensure_schema()
+    conn = store._conn
+    conn.execute("INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to) VALUES ('c',0,'BTCUSDT','{}','2026-01-01','2026-01-30','2026-02-01','2026-02-28')")
+    conn.execute("INSERT INTO campaign_candidates (candidate_id,campaign_id,state,params_json,created_at_ms,updated_at_ms) VALUES ('x','c','IDEA','{}',0,0)")
+    authoring.approve_parameters(store, campaign_id='c', candidate_id='x', params_json=json.dumps(params), ts_ms=1)
+    conn.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='x'")
+    return store
+
+
+def test_scenario_recheck_reads_same_transaction(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import machine
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    store = _scenario_store(tmp_path, {})
+    conn = store._conn
+    original = store.get_candidate_full
+    observed = []
+    def read(candidate_id):
+        observed.append(conn.in_transaction)
+        return original(candidate_id)
+    monkeypatch.setattr(store, 'get_candidate_full', read)
+    def mutate(transaction, result_id):
+        assert transaction is conn and transaction.in_transaction
+        transaction.execute("UPDATE campaign_candidates SET params_json='{\"changed\":1}' WHERE candidate_id='x'")
+    result_id = machine.apply_gate_result(store, GateResult('scenarios', 'c', 'x', Verdict.PASS, None, None, {}, 1), ts_ms=1, before_commit=mutate)
+    assert observed == [False, True]
+    assert conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()[0] == 'ENGINE_ERROR'
+    assert store.get_candidate('x')['state'] == 'SENSITIVITY_PASSED'
+    store.close()
+
+
+def test_scenario_recheck_error_rolls_back_and_store_remains_usable(tmp_path):
+    from backend_nautilus.campaign import machine
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    store = _scenario_store(tmp_path, {})
+    conn = store._conn
+    def mutate(transaction, result_id):
+        transaction.execute("UPDATE campaign_candidates SET params_json='{\"changed\":1}' WHERE candidate_id='x'")
+    result = GateResult('scenarios', 'c', 'x', Verdict.PASS, None, None, {}, 1)
+    result_id = machine.apply_gate_result(store, result, ts_ms=1, before_commit=mutate)
+    assert conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()[0] == 'ENGINE_ERROR'
+    assert conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 0
+    assert not conn.in_transaction
+    assert json.loads(store.get_candidate_full('x')['params_json']) == {}
+    machine.apply_gate_result(store, result, ts_ms=2)
+    assert store.get_candidate('x')['state'] == 'SCENARIOS_PASSED'
+    assert conn.execute('SELECT count(*) FROM campaign_transitions').fetchone()[0] == 1
     store.close()
 
 
@@ -65,7 +170,7 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path, monkeypatch):
     for name, tag in [('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')]:
         root = tmp_path / name
         root.mkdir()
-        trades = [{'pnl_net': 10, 'pnl_gross': 10.07, 'direction': 'LONG', 'entry_time': '2026-01-02T00:00:00Z', 'exit_time': '2026-01-02T01:00:00Z', 'position_size_usdt': 100, 'entry_fee': 0.02, 'exit_fee': 0.05, 'entry_price': 100, 'exit_price': 110} for _ in range(30)]
+        trades = [{'pnl_net': 10, 'pnl_gross': 10.075, 'direction': 'LONG', 'entry_time': '2026-01-02T00:00:00Z', 'exit_time': '2026-01-02T01:00:00Z', 'position_size_usdt': 100, 'entry_fee': 0.02, 'exit_fee': 0.055, 'entry_price': 100, 'exit_price': 110} for _ in range(30)]
         trades[0]['marker'] = name
         def write(file, value):
             data = json.dumps(value).encode()
@@ -78,6 +183,20 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path, monkeypatch):
     evidence = evaluate(models, declaration, brief)
     assert evidence['verdict'] == 'PASS'
     assert evidence['rule'] == 'mc-v1'
+    adapted, _ = monte_carlo._adapt(trades, metrics, brief)
+    assert adapted[0]['legs'][1]['notional'] == pytest.approx(110)
+    bad = [dict(t) for t in trades]
+    bad[0]['pnl_net'] += 999
+    assert monte_carlo._adapt(bad, metrics, brief)[0] is None
+    metrics['initial_capital'] = 10000
+    raw = json.dumps(metrics).encode()
+    (root / 'metrics.json').write_bytes(raw)
+    models['legacy']['artifact_sha256'] = hashlib.sha256(raw).hexdigest()
+    assert evaluate(models, declaration, brief)['verdict'] == 'ENGINE_ERROR'
+    metrics['initial_capital'] = 1000
+    raw = json.dumps(metrics).encode()
+    (root / 'metrics.json').write_bytes(raw)
+    models['legacy']['artifact_sha256'] = hashlib.sha256(raw).hexdigest()
     assert evidence['trade_order'] == 'exit_time'
     assert evidence['models']['native']['unexplained_pnl_residual'] == pytest.approx(0)
     assert evidence['models']['native']['funding_stress'] == 'not_applied (no verified exposure)'
@@ -126,9 +245,13 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path, monkeypatch):
 # existing driver test helpers; only market data and subprocesses are stubbed.
 @pytest.mark.parametrize(('case', 'expected_verdict', 'expected_state'), [
     ('pass', 'PASS', 'MONTE_CARLO_PASSED'),
+    ('scenario_pass', 'PASS', 'MONTE_CARLO_PASSED'),
+    ('canonical', 'PASS', 'MONTE_CARLO_PASSED'),
     ('fail', 'FAIL', 'CANDIDATE_REJECTED'),
     ('few', 'INCONCLUSIVE', 'SENSITIVITY_PASSED'),
     ('tamper', 'ENGINE_ERROR', 'SENSITIVITY_PASSED'),
+    ('drift', 'ENGINE_ERROR', 'SENSITIVITY_PASSED'),
+    ('lock', 'PASS', 'MONTE_CARLO_PASSED'),
     ('undeclared', 'INCONCLUSIVE', 'SENSITIVITY_PASSED'),
 ])
 def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_verdict, expected_state):
@@ -146,6 +269,8 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     if case == 'fail':
         declaration['policy'] = {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 100}
     params = {} if case == 'undeclared' else {'monte_carlo': declaration}
+    if case == 'canonical':
+        params['extra'] = {'z': [3, {'á': 1}], 'a': True}
     authoring.approve_parameters(store, campaign_id='camp1', candidate_id='cand1', params_json=json.dumps(params), ts_ms=1)
     store._conn.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='cand1'")
     monkeypatch.setattr(campaign_actions, '_RESULTS_ROOT', tmp_path / 'results')
@@ -159,9 +284,9 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
         metrics = json.loads(metrics_path.read_text(encoding='utf-8'))
         trades = [{'capital_at_entry': 1000, 'direction': 'LONG', 'duration_seconds': 3600,
                    'entry_fee': 0.02, 'entry_price': 100, 'entry_time': '2026-01-02T00:00:00Z',
-                   'exit_fee': 0.05, 'exit_price': 110, 'exit_reason': 'take_profit_1',
+                   'exit_fee': 0.055, 'exit_price': 110, 'exit_reason': 'take_profit_1',
                    'exit_time': '2026-01-02T01:00:00Z', 'is_partial': False, 'leverage': 1,
-                   'pnl_gross': 10.07, 'pnl_net': 10, 'position_size_usdt': 100} for _ in range(count)]
+                   'pnl_gross': 10.075, 'pnl_net': 10, 'position_size_usdt': 100} for _ in range(count)]
         # Distinct output bytes authenticate the independent model snapshots.
         trades[0]['exit_reason'] = metrics['exit_model']
         for name, value in (('trades', trades), ('equity', [metrics['exit_model']])):
@@ -175,6 +300,26 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     helpers._seed_dual_wfo_proof(store, tmp_path)
     store._conn.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='cand1'")
     driver = helpers._make_driver(store, tmp_path, job_manager=helpers._FakeJobManager([]))
+    if case == 'drift':
+        from backend_nautilus.campaign import machine
+        from backend_nautilus.campaign.contracts import GateResult, Verdict
+        from backend_nautilus.campaign.errors import GateOwnershipError
+        store._conn.execute("UPDATE campaign_candidates SET params_json='{}' WHERE candidate_id='cand1'")
+        with pytest.raises(GateOwnershipError):
+            machine.apply_gate_result(store, GateResult('scenarios', 'camp1', 'cand1', Verdict.PASS, None, None, {}, 1), ts_ms=1)
+    if case == 'lock':
+        from backend_nautilus.campaign import monte_carlo
+        original_commit = store.apply_gate_evidence_and_transition
+        def checking_commit(**kwargs):
+            previous = kwargs.get('before_commit')
+            def check(conn, result_id):
+                assert conn.in_transaction
+                monkeypatch.setattr(monte_carlo, 'simulate', lambda *a, **k: pytest.fail('simulation under lock'))
+                if previous:
+                    previous(conn, result_id)
+            kwargs['before_commit'] = check
+            return original_commit(**kwargs)
+        monkeypatch.setattr(store, 'apply_gate_evidence_and_transition', checking_commit)
     if case == 'tamper':
         receipt = store._conn.execute("SELECT details_json FROM campaign_gate_results WHERE gate_id='replay' AND verdict='PASS'").fetchone()
         path = json.loads(receipt['details_json'])['exit_models']['native']['companion_artifacts']['trades']['path']
@@ -193,6 +338,18 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     assert result.verdict.value == expected_verdict
     assert result.gate_id == ('scenarios' if case == 'undeclared' else 'monte_carlo')
     assert store.get_candidate('cand1')['state'] == expected_state
+    if case == 'canonical':
+        from backend_nautilus.campaign import monte_carlo
+        row = store.get_candidate_full('cand1')
+        assert row['approved_params_sha256'] == authoring.compute_params_sha256(json.dumps(params, sort_keys=True, ensure_ascii=False))
+        assert monte_carlo.approved_parameters(store, 'camp1', 'cand1') == params
+    if case == 'scenario_pass':
+        from backend_nautilus.campaign import machine
+        from backend_nautilus.campaign.contracts import GateResult, Verdict
+        from backend_nautilus.campaign.monte_carlo import verify_committed_pass
+        verify_committed_pass(store, 'camp1', 'cand1')
+        machine.apply_gate_result(store, GateResult('scenarios', 'camp1', 'cand1', Verdict.PASS, None, None, {}, 2), ts_ms=2)
+        assert store.get_candidate('cand1')['state'] == 'SCENARIOS_PASSED'
     if case == 'pass':
         from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
         from backend_nautilus.campaign.errors import ReportIntegrityError
@@ -207,6 +364,19 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
         build_run_report(store, campaign_id='camp1', candidate_id='cand1')
         row = store._conn.execute("SELECT id, details_json FROM campaign_gate_results WHERE gate_id='monte_carlo' ORDER BY id DESC LIMIT 1").fetchone()
         original = json.loads(row['details_json'])
+        from backend_nautilus.campaign.monte_carlo import verify_committed_pass
+        verify_committed_pass(store, 'camp1', 'cand1')
+        async def no_dispatch(*args, **kwargs):
+            pytest.fail('scenarios dispatched without a valid MC receipt')
+        with monkeypatch.context() as patch:
+            patch.setattr(driver, '_evaluate_stage', no_dispatch)
+            store._conn.execute("UPDATE campaign_gate_results SET verdict='FAIL' WHERE id=?", (row['id'],))
+            assert helpers._run(driver.advance(now_ms=helpers._NOW_MS, poll_interval_s=0)).verdict.value == 'ENGINE_ERROR'
+            store._conn.execute("UPDATE campaign_gate_results SET verdict='PASS', details_json='{}' WHERE id=?", (row['id'],))
+            assert helpers._run(driver.advance(now_ms=helpers._NOW_MS, poll_interval_s=0)).verdict.value == 'ENGINE_ERROR'
+            assert store.get_candidate('cand1')['state'] == 'MONTE_CARLO_PASSED'
+            store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (row['details_json'], row['id']))
+            store._conn.execute("DELETE FROM campaign_gate_results WHERE gate_id='monte_carlo' AND id>?", (row['id'],))
         for verdict in ('FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR'):
             store._conn.execute('UPDATE campaign_gate_results SET verdict=? WHERE id=?', (verdict, row['id']))
             with pytest.raises(ReportIntegrityError):

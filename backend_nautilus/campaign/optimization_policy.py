@@ -59,7 +59,7 @@ def validate_monte_carlo(declaration):
     block_length = declaration.get('block_length', 5)
     if type(seed) is not int or seed < 0 or type(n_sims) is not int or not 1 <= n_sims <= 100000:
         raise ValueError('invalid seed or n_sims')
-    if not _number(dropout) or not 0 <= dropout <= 1 or method not in ('moving_block', 'stationary_block') or type(block_length) is not int or block_length < 1:
+    if not _number(dropout) or not 0 <= dropout <= 0.5 or method not in ('moving_block', 'stationary_block') or type(block_length) is not int or block_length < 1:
         raise ValueError('invalid dropout or block policy')
     costs = declaration.get('cost_ranges')
     if not isinstance(costs, dict) or set(costs) - {'source', 'maker_fee', 'taker_fee', 'slippage', 'funding'} or not isinstance(costs.get('source'), str) or not costs['source'].strip():

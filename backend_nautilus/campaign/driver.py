@@ -801,13 +801,21 @@ class CampaignDriver:
                     candidate_id=self._candidate_id, verdict=row['verdict'], gate_result_id=row['id'])
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
-        if current_state is CampaignState.SENSITIVITY_PASSED:
-            full = self._store.get_candidate_full(self._candidate_id)
-            params = json.loads(full['params_json']) if full['params_json'] else {}
-            if not isinstance(params, dict):
-                raise ValueError('invalid approved parameters')
-            if 'monte_carlo' in params:
-                gate_id = 'monte_carlo'
+        if current_state in (CampaignState.SENSITIVITY_PASSED, CampaignState.MONTE_CARLO_PASSED):
+            from backend_nautilus.campaign.monte_carlo import approved_parameters, verify_committed_pass
+            try:
+                params = approved_parameters(self._store, self._campaign_id, self._candidate_id)
+                if current_state is CampaignState.MONTE_CARLO_PASSED:
+                    verify_committed_pass(self._store, self._campaign_id, self._candidate_id)
+                elif 'monte_carlo' in params:
+                    gate_id = 'monte_carlo'
+            except Exception as exc:
+                result = GateResult(gate_id='monte_carlo', campaign_id=self._campaign_id,
+                                    candidate_id=self._candidate_id, verdict=Verdict.ENGINE_ERROR,
+                                    artifact_path=None, artifact_sha256=None,
+                                    details={'reason': f'monte carlo admission failed: {exc}'}, produced_at_ms=now_ms)
+                apply_gate_result(self._store, result, ts_ms=now_ms)
+                return result
         if current_state.value == 'REPLAY_PASSED' and not verified_dual_replay(
                 self._store, self._campaign_id, self._candidate_id):
             self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'replay')

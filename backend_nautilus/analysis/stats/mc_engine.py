@@ -104,7 +104,7 @@ def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block
         raise ValueError('invalid capital')
     if method not in ('permutation', 'iid', 'moving_block', 'stationary_block'):
         raise ValueError('unknown method')
-    if not isinstance(block_length, int) or isinstance(block_length, bool) or block_length < 1 or not 0 <= dropout <= 1:
+    if not isinstance(block_length, int) or isinstance(block_length, bool) or block_length < 1 or isinstance(dropout, bool) or not isinstance(dropout, (int, float)) or not 0 <= dropout <= 0.5:
         raise ValueError('invalid resampling parameters')
     pnls = [t.get('pnl') if isinstance(t, dict) else t for t in trades]
     if not pnls or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in pnls):
@@ -136,6 +136,8 @@ def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block
             adjusted.append(pnl - cost)
         seq = resample(adjusted, method, rng, block_length=block_length, dropout=dropout)
         seq = resample(seq, 'dropout', rng, block_length=block_length, dropout=dropout)
+        if not len(seq):
+            return {**result, 'status': 'insufficient', 'reason': 'empty simulated sample'}
         equity = np.concatenate(([capital], capital + np.cumsum(seq)))
         dds.append(float(np.max(np.maximum.accumulate(equity) - equity) / capital * 100))
         profits.append(float(equity[-1] - capital))
