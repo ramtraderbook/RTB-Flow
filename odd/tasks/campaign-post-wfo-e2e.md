@@ -9,6 +9,7 @@ Two parallel units: (A) a forced Campaign run that gets past WFO on a temp DB co
 - S2 (user, verbatim): "mirar que nos falta adaptar o.implementar o incorporar de pipeline de https://github.com/ramtraderbook/RTB-MT5 desde la ultuma revisión hemos mejorsdo algunas cosas"
 - S3 (user, verbatim): "trabaja en worktree"
 - S5 (derived from S1, orchestrator, L4): the scenarios and latency evidence producers must be runnable for a minted Campaign candidate whose YAML lives in the Campaign staging directory: `scripts/latency_stress_sweep.py` must accept the strategies directory to load the YAML from (forwarded to its Replay runs), and `scripts/run_scenarios_nautilus.py` must accept where it writes its replay artifacts. Defaults stay unchanged when the new options are not passed.
+- S6 (derived from S1 evidence, orchestrator, L7): when the two exit models of a dual Replay or dual WFO disagree, the combined verdict must be the most severe one (FAIL > ENGINE_ERROR > INCONCLUSIVE > PASS), so a genuine FAIL under either model rejects the candidate instead of leaving it retryable.
 - S4 (constraints from CLAUDE.md, binding): no edits to the Cribado hashed surface; never touch the production DB `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/rtbflow.db` except copying it; no mainnet, no orders, no paper/testnet sessions; nothing is approved for real use; no app builds.
 
 ## Tasks
@@ -16,6 +17,7 @@ Two parallel units: (A) a forced Campaign run that gets past WFO on a temp DB co
 - T1 — S1, S3, S4 — worker (operational run, evidence only) — commit: pending
 - T2 — S2, S3 — worker (read-only review, report in `odd/tasks/rtb-mt5-pipeline-gap.md`) — commit: pending
 - T3 — S1, S5 — worker (code: candidate-bound scenario/latency producers) — commit: d9e41f64 (done)
+- T4 — S6 — worker (code: dual exit-model verdict uses worst verdict by severity) — commit: pending
 - T2 report commit: 8d0dfcfc (done)
 
 ## Log

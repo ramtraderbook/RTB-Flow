@@ -169,6 +169,7 @@ from backend_nautilus.api._subprocess_job import (
 )
 from backend_nautilus.campaign import authoring
 from backend_nautilus.campaign.contracts import GateResult, Verdict
+from backend_nautilus.campaign.verdicts import worst_verdict
 from backend_nautilus.campaign.errors import (
     CacheFlagRefusedError,
     CampaignNotFound,
@@ -1108,9 +1109,10 @@ class CampaignDriver:
                 models[name] = {**result.to_plain_dict(), 'verdict': result.verdict.value,
                                 'artifact_path': result.artifact_path,
                                 'artifact_sha256': result.artifact_sha256}
+            worst = worst_verdict((native.verdict, legacy.verdict))
             failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
-                           if result.verdict != Verdict.PASS), None)
-            if (native.details.get('source_results_dir') is not None and
+                           if result.verdict == worst and worst != Verdict.PASS), None)
+            if (worst != Verdict.FAIL and native.details.get('source_results_dir') is not None and
                     native.details.get('source_results_dir') == legacy.details.get('source_results_dir')):
                 failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx,
                           artifact_path=None, artifact_sha256=None, reason='exit model outputs share a directory'))
@@ -1163,9 +1165,10 @@ class CampaignDriver:
             models = {name: {**result.to_plain_dict(), 'verdict': result.verdict.value,
                              'artifact_path': result.artifact_path, 'artifact_sha256': result.artifact_sha256}
                       for name, result in (('native', native), ('legacy', legacy))}
+            worst = worst_verdict((native.verdict, legacy.verdict))
             failed = next(((name, result) for name, result in (('native', native), ('legacy', legacy))
-                           if result.verdict != Verdict.PASS), None)
-            if native.details.get('source_path') and native.details.get('source_path') == legacy.details.get('source_path'):
+                           if result.verdict == worst and worst != Verdict.PASS), None)
+            if worst != Verdict.FAIL and native.details.get('source_path') and native.details.get('source_path') == legacy.details.get('source_path'):
                 failed = ('legacy', engine_error_result(gate_id=gate_id, ctx=ctx, artifact_path=None,
                                                        artifact_sha256=None, reason='exit model outputs share a path'))
             if not failed:

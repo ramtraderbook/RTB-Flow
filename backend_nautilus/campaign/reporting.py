@@ -82,6 +82,7 @@ from backend_nautilus.campaign.errors import (
 )
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.gates.backtest_gates import _is_integer_count, _replay_verdict
+from backend_nautilus.campaign.verdicts import worst_verdict
 from backend_nautilus.campaign.gates.base import assert_content_bound
 from backend_nautilus.campaign.gates.analysis_gates import _wfo_concentration
 from backend_nautilus.campaign.oat_policy import OAT_SKIPPED_DSR, oat_summary, oat_verdict
@@ -374,11 +375,16 @@ def _recompute_verdict(
             for model in models.values():
                 if not isinstance(model, Mapping):
                     raise ReportIntegrityError('invalid dual WFO model')
-                verdict = _recompute_verdict('wfo', model, candidate_id=candidate_id)
+                if model.get('verdict') == Verdict.ENGINE_ERROR.value:
+                    if not isinstance(model.get('reason'), str) or not model['reason'].strip():
+                        raise ReportIntegrityError('dual WFO engine error lacks reason')
+                    verdict = Verdict.ENGINE_ERROR
+                else:
+                    verdict = _recompute_verdict('wfo', model, candidate_id=candidate_id)
                 if model.get('verdict') != verdict.value:
                     raise ReportIntegrityError('dual WFO model verdict disagrees')
                 verdicts.append(verdict)
-            return next((v for v in verdicts if v is not Verdict.PASS), Verdict.PASS)
+            return worst_verdict(verdicts)
         # WfoGate.evaluate(): PASS si wfo_verdict=="PASS"; WARNING mapea a
         # PASS SOLO con accept_warning_opt_in (estampado en la MISMA fila);
         # FAIL mapea a FAIL. Cualquier otro valor de wfo_verdict nunca

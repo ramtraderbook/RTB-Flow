@@ -14,6 +14,8 @@ El costo comprende toda la grilla más hasta tres Replays IS. `--run-timeout-s` 
 
 Until testnet proves live parity for native brackets, live defaults to bar-close exits. Campaign therefore runs both fresh Replay and WFO twice per candidate: once with native bracket exits and once with `--legacy-bar-exits`. Each model must pass the same stage gate (Replay requires VALIDATED and the declared minimum trades); metrics, equity, trades, digests and result directories are sealed separately per model. Missing Replay evidence companions fail the stage closed with `ENGINE_ERROR`.
 
+For verified dual evidence, the combined verdict is the most severe model verdict: `FAIL > ENGINE_ERROR > INCONCLUSIVE > PASS` (native wins ties). Unverifiable dual Replay snapshots never reject a candidate: the machine records `ENGINE_ERROR` and leaves the candidate retryable.
+
 Funnel winner selection and later stages require verified dual Replay proof (`dual_replay_required`); sensitivity, scenarios, latency and OOS also require verified dual WFO proof (`dual_wfo_required`). A nonwinner OOS request is denied with `dual_replay_required` before reveal. Before the transition, recovery reuses a verified sealed WFO pair or reruns both models. After a successful transition but before stage completion, resume revalidates the committed dual receipt and seals the interrupted stage without respawning; unverifiable evidence fails closed. The dual exit-model pair adds no search-cost trials; complete matching Cribado, Replay and optimization evidence share one trial per candidate configuration. Cribado is unchanged; sensitivity, scenarios, latency and OOS retain their single configurations.
 
 ## Replay and OOS verdicts
