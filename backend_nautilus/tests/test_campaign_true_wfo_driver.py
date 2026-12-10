@@ -10,6 +10,33 @@ def _seal(value):
     return raw, hashlib.sha256(raw).hexdigest()
 
 
+def test_machine_true_wfo_is_opt_in_and_sensitivity_requires_it(tmp_path):
+    import pytest
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.machine import apply_gate_result
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'c')
+    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED')
+    def result(gate):
+        return GateResult(gate_id=gate, campaign_id='c', candidate_id='d', verdict=Verdict.PASS,
+                          artifact_path=None, artifact_sha256=None, details={}, produced_at_ms=0)
+    with pytest.raises(Exception):
+        apply_gate_result(store, result('true_wfo'), ts_ms=0)
+    assert store.get_candidate('d')['state'] == 'WFO_PASSED'
+    store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?',
+                        (json.dumps({'true_wfo': {}}), 'd'))
+    with pytest.raises(Exception):
+        apply_gate_result(store, result('sensitivity'), ts_ms=0)
+    assert store.get_candidate('d')['state'] == 'WFO_PASSED'
+    apply_gate_result(store, result('true_wfo'), ts_ms=0)
+    assert store.get_candidate('d')['state'] == 'TRUE_WFO_PASSED'
+    apply_gate_result(store, result('sensitivity'), ts_ms=0)
+    assert store.get_candidate('d')['state'] == 'SENSITIVITY_PASSED'
+    store.close()
+
+
 def test_open_forward_position_is_inconclusive():
     metrics, metrics_hash = _seal({'native_open_trades': 1})
     trades, trades_hash = _seal([])

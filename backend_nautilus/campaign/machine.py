@@ -265,6 +265,18 @@ def apply_gate_result(
 
     candidate_row = store.get_candidate(gate_result.candidate_id)
     from_state = _resolve_persisted_state(candidate_row["state"])
+    if from_state in (CampaignState.WFO_PASSED, CampaignState.TRUE_WFO_PASSED):
+        full = store.get_candidate_full(gate_result.candidate_id)
+        try:
+            params = json.loads(full['params_json']) if full['params_json'] else {}
+            if not isinstance(params, dict):
+                raise ValueError('parameters must be an object')
+        except (ValueError, TypeError) as exc:
+            raise GateOwnershipError('invalid approved parameters') from exc
+        declared = 'true_wfo' in params
+        if (gate_result.gate_id == 'true_wfo' and not declared
+                or gate_result.gate_id == 'sensitivity' and declared and from_state == CampaignState.WFO_PASSED):
+            raise GateOwnershipError('true WFO declaration does not permit this gate')
 
     # G3 adelantado (Finding C): un `from_state` terminal se rehusa
     # incondicionalmente ANTES de resolver ownership del gate -- ningun

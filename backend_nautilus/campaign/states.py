@@ -37,6 +37,7 @@ class CampaignState(StrEnum):
     CRIBADO_PASSED = "CRIBADO_PASSED"
     REPLAY_PASSED = "REPLAY_PASSED"
     WFO_PASSED = "WFO_PASSED"
+    TRUE_WFO_PASSED = "TRUE_WFO_PASSED"
     SENSITIVITY_PASSED = "SENSITIVITY_PASSED"
     SCENARIOS_PASSED = "SCENARIOS_PASSED"
     LATENCY_PASSED = "LATENCY_PASSED"
@@ -100,6 +101,8 @@ def _build_transitions() -> MappingProxyType[CampaignState, frozenset[CampaignSt
     }
     for source, target in zip(_CHAIN, _CHAIN[1:]):
         edges[source].add(target)
+    edges[CampaignState.WFO_PASSED].add(CampaignState.TRUE_WFO_PASSED)
+    edges[CampaignState.TRUE_WFO_PASSED].add(CampaignState.SENSITIVITY_PASSED)
     for state in NON_TERMINAL_STATES:
         edges[state].add(CampaignState.CANDIDATE_REJECTED)
     return MappingProxyType(

@@ -116,6 +116,7 @@ GATE_TARGETS: MappingProxyType[str, str] = MappingProxyType(
         "cribado": "CRIBADO_PASSED",
         "replay": "REPLAY_PASSED",
         "wfo": "WFO_PASSED",
+        "true_wfo": "TRUE_WFO_PASSED",
         "sensitivity": "SENSITIVITY_PASSED",
         "scenarios": "SCENARIOS_PASSED",
         "latency": "LATENCY_PASSED",
