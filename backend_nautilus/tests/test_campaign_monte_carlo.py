@@ -7,6 +7,15 @@ import pytest
 from backend_nautilus.analysis.stats.mc_engine import simulate
 
 
+def test_monte_carlo_state_is_opt_in_branch():
+    from backend_nautilus.campaign.states import CampaignState, TRANSITIONS
+    from backend_nautilus.campaign.contracts import GATE_TARGETS
+    assert GATE_TARGETS['monte_carlo'] == 'MONTE_CARLO_PASSED'
+    assert CampaignState.MONTE_CARLO_PASSED in TRANSITIONS[CampaignState.SENSITIVITY_PASSED]
+    assert CampaignState.SCENARIOS_PASSED in TRANSITIONS[CampaignState.MONTE_CARLO_PASSED]
+    assert CampaignState.SCENARIOS_PASSED in TRANSITIONS[CampaignState.SENSITIVITY_PASSED]
+
+
 def test_approval_validates_mc_declaration():
     from backend_nautilus.campaign.authoring import compute_params_sha256
     from backend_nautilus.campaign.errors import InvalidApprovedParametersError
@@ -25,7 +34,7 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path):
     for name, tag in [('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')]:
         root = tmp_path / name
         root.mkdir()
-        trades = [{'pnl_net': 10, 'position_size_usdt': 100, 'entry_fee': 0.02, 'exit_fee': 0.05, 'entry_price': 100, 'exit_price': 100} for _ in range(30)]
+        trades = [{'pnl_net': 10, 'pnl_gross': 10.07, 'direction': 'LONG', 'entry_time': '2026-01-02T00:00:00Z', 'exit_time': '2026-01-02T01:00:00Z', 'position_size_usdt': 100, 'entry_fee': 0.02, 'exit_fee': 0.05, 'entry_price': 100, 'exit_price': 110} for _ in range(30)]
         trades[0]['marker'] = name
         def write(file, value):
             data = json.dumps(value).encode()
@@ -38,6 +47,8 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path):
     evidence = evaluate(models, declaration, brief)
     assert evidence['verdict'] == 'PASS'
     assert evidence['rule'] == 'mc-v1'
+    assert evidence['trade_order'] == 'exit_time'
+    assert evidence['models']['native']['unexplained_pnl_residual'] == pytest.approx(0)
     assert evidence['models']['native']['funding_stress'] == 'not_applied (no verified exposure)'
     assert verify(evidence, models, declaration, brief)
     strict = {**declaration, 'policy': {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 100}}

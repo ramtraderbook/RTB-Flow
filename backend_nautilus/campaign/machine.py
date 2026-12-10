@@ -265,6 +265,30 @@ def apply_gate_result(
 
     candidate_row = store.get_candidate(gate_result.candidate_id)
     from_state = _resolve_persisted_state(candidate_row["state"])
+    if from_state in (CampaignState.SENSITIVITY_PASSED, CampaignState.MONTE_CARLO_PASSED):
+        full = store.get_candidate_full(gate_result.candidate_id)
+        try:
+            params = json.loads(full['params_json']) if full['params_json'] else {}
+            if not isinstance(params, dict):
+                raise ValueError('parameters must be an object')
+        except (ValueError, TypeError) as exc:
+            raise GateOwnershipError('invalid approved parameters') from exc
+        declared = 'monte_carlo' in params
+        if (gate_result.gate_id == 'monte_carlo' and not declared
+                or gate_result.gate_id == 'scenarios' and declared and from_state == CampaignState.SENSITIVITY_PASSED):
+            raise GateOwnershipError('monte carlo declaration does not permit this gate')
+    if gate_result.gate_id == 'monte_carlo':
+        if from_state is not CampaignState.SENSITIVITY_PASSED:
+            raise GateOwnershipError('monte carlo requires SENSITIVITY_PASSED')
+        try:
+            from backend_nautilus.campaign.monte_carlo import evaluate_candidate
+            derived = evaluate_candidate(store, gate_result.campaign_id, gate_result.candidate_id)
+            if derived != gate_result.to_plain_dict().get('monte_carlo_evidence') or derived.get('verdict') != gate_result.verdict.value:
+                raise ValueError('monte carlo evidence mismatch')
+        except Exception as exc:
+            error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                            details={**gate_result.to_plain_dict(), 'reason': f'monte carlo verification failed: {exc}'})
+            return apply_gate_result(store, error, ts_ms=ts_ms)
     if from_state in (CampaignState.WFO_PASSED, CampaignState.TRUE_WFO_PASSED):
         full = store.get_candidate_full(gate_result.candidate_id)
         try:

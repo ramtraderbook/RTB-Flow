@@ -13,6 +13,7 @@ from backend_nautilus.analysis.stats.mc_engine import evaluate_policy, simulate
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
+from backend_nautilus.campaign.performance import _epoch_ms
 from backend_nautilus.campaign.stage_runs import verify_dual_pair
 from backend_nautilus.campaign.verdicts import worst_verdict
 
@@ -40,9 +41,32 @@ def _adapt(trades, metrics, brief):
         return None, 'missing slippage or inconsistent trade count'
     if any(not isinstance(t, dict) for t in trades):
         return None, 'invalid trade'
-    for t in trades:
-        if any(not _number(t.get(k)) for k in ('pnl_net', 'position_size_usdt', 'entry_fee', 'exit_fee', 'entry_price', 'exit_price')) or any(t[k] <= 0 for k in ('position_size_usdt', 'entry_price', 'exit_price')):
+    start = _epoch_ms(str(metrics.get('date_from')) + 'T00:00:00Z')
+    end = _epoch_ms(str(metrics.get('date_to')) + 'T23:59:59.999Z')
+    if start is None or end is None or start > end:
+        return None, 'invalid replay window'
+    ordered = []
+    residuals = []
+    for index, t in enumerate(trades):
+        if any(not _number(t.get(k)) for k in ('pnl_net', 'pnl_gross', 'position_size_usdt', 'entry_fee', 'exit_fee', 'entry_price', 'exit_price')) or ('accrued_funding' in t and not _number(t['accrued_funding'])) or any(t[k] <= 0 for k in ('position_size_usdt', 'entry_price', 'exit_price')) or t['entry_fee'] < 0 or t['exit_fee'] < 0:
             return None, 'missing or inconsistent trade fields'
+        if t.get('direction') not in ('LONG', 'SHORT'):
+            return None, 'invalid trade direction'
+        entry, exit_ = _epoch_ms(t.get('entry_time')), _epoch_ms(t.get('exit_time'))
+        if entry is None or exit_ is None or not start <= entry < exit_ <= end:
+            return None, 'invalid trade time or outside replay window'
+        price_move = (t['exit_price'] - t['entry_price']) * (1 if t['direction'] == 'LONG' else -1)
+        if price_move * t['pnl_gross'] < 0:
+            return None, 'gross pnl inconsistent with direction and prices'
+        expected = t['pnl_gross'] - t['entry_fee'] - t['exit_fee']
+        residual = t['pnl_net'] - expected
+        if 'accrued_funding' in t:
+            if not math.isclose(residual, t['accrued_funding'], rel_tol=0, abs_tol=1e-6):
+                return None, 'inconsistent trade pnl'
+        else:
+            residuals.append(residual)
+        ordered.append((exit_, index, t))
+    trades = [t for _, _, t in sorted(ordered, key=lambda row: (row[0], row[1]))]
     costs = BacktestMetrics.execution_haircut_per_trade(trades, slip)
     converted = []
     for trade, cost in zip(trades, costs):
@@ -57,7 +81,7 @@ def _adapt(trades, metrics, brief):
                 return None, 'ambiguous liquidity side'
             legs.append({'role': role, 'liquidity': matches[0], 'notional': notional})
         converted.append({'pnl': trade['pnl_net'] - cost['cost_usdt'], 'legs': legs})
-    return converted, None
+    return converted, math.fsum(residuals)
 
 
 def evaluate(models, declaration, brief):
@@ -82,19 +106,59 @@ def evaluate(models, declaration, brief):
             capital = metrics.get('initial_capital')
             if not _number(capital) or capital <= 0:
                 raise ValueError('invalid replay capital')
-            adapted, reason = _adapt(trades, metrics, brief)
+            adapted, detail = _adapt(trades, metrics, brief)
             label = 'not_applied (no verified exposure)'
             if adapted is None or 'funding' in config['cost_ranges']:
-                stats = {'status': 'insufficient', 'reason': reason or 'verified funding exposure missing', 'trade_count': len(trades) if isinstance(trades, list) else 0}
+                stats = {'status': 'insufficient', 'reason': detail if adapted is None else 'verified funding exposure missing', 'trade_count': len(trades) if isinstance(trades, list) else 0}
             else:
                 stats = simulate(adapted, capital=capital, seed=config['seed'], n_sims=config['n_sims'], method=config['method'], block_length=config['block_length'], dropout=config['dropout'], cost_ranges=config['cost_ranges'], source_sha256=item['companion_artifacts']['trades']['sha256'])
             entries[name] = {'verdict': evaluate_policy(stats, config['policy'], capital), 'stats': stats, 'funding_stress': label,
+                             'unexplained_pnl_residual': detail if adapted is not None else None, 'pnl_tolerance_usdt': 1e-6,
                              'input_hashes': {'metrics': item['artifact_sha256'], 'trades': item['companion_artifacts']['trades']['sha256']}}
         verdicts = [Verdict(entries[n]['verdict']) for n in ('native', 'legacy')]
         combined = Verdict.INCONCLUSIVE if Verdict.INCONCLUSIVE in verdicts else worst_verdict(verdicts)
-        return {'rule': 'mc-v1', 'config': config, 'config_sha256': _hash(config), 'seed': config['seed'], 'models': entries, 'verdict': combined.value}
+        return {'rule': 'mc-v1', 'trade_order': 'exit_time', 'config': config, 'config_sha256': _hash(config), 'seed': config['seed'], 'models': entries, 'verdict': combined.value}
     except (ValueError, TypeError, KeyError, OSError, AttributeError, OverflowError) as exc:
         return {'rule': 'mc-v1', 'verdict': Verdict.ENGINE_ERROR.value, 'reason': str(exc)}
+
+
+def evaluate_candidate(store, campaign_id, candidate_id):
+    """Resolve the committed candidate-owned Replay receipt and its approved inputs."""
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.stage_runs import verified_dual_replay
+
+    if not verified_dual_replay(store, campaign_id, candidate_id):
+        raise ValueError('verified dual replay required')
+    candidate = store.get_candidate_full(candidate_id)
+    campaign = store.get_campaign_full(campaign_id)
+    if (candidate is None or campaign is None or candidate['campaign_id'] != campaign_id
+            or candidate['owner_approval_ts_ms'] is None or not candidate['yaml_sha256']
+            or compute_params_sha256(candidate['params_json']) != candidate['approved_params_sha256']):
+        raise ValueError('candidate approval or identity mismatch')
+    declaration = json.loads(candidate['params_json'])['monte_carlo']
+    brief = json.loads(campaign['brief_json'])
+    row = store._conn.execute("""SELECT g.* FROM campaign_gate_results g
+        JOIN campaign_transitions t ON t.gate_result_id=g.id
+        AND t.campaign_id=g.campaign_id AND t.candidate_id=g.candidate_id
+        WHERE g.campaign_id=? AND g.candidate_id=? AND g.gate_id='replay'
+        AND g.verdict='PASS' AND t.to_state='REPLAY_PASSED'
+        ORDER BY g.id DESC LIMIT 1""", (campaign_id, candidate_id)).fetchone()
+    if row is None:
+        raise ValueError('replay receipt missing')
+    models = json.loads(row['details_json'])['exit_models']
+    for item in models.values():
+        raw = Path(item['artifact_path']).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != item['artifact_sha256']:
+            raise ValueError('replay metrics changed')
+        metrics = json.loads(raw)
+        if (metrics.get('strategy_yaml_sha256') != candidate['yaml_sha256']
+                or (metrics.get('date_from'), metrics.get('date_to')) != (campaign['is_from'], campaign['is_to'])):
+            raise ValueError('replay candidate or IS window mismatch')
+    evidence = evaluate(models, declaration, brief)
+    evidence['binding'] = {'campaign_id': campaign_id, 'candidate_id': candidate_id,
+                           'yaml_sha256': candidate['yaml_sha256'], 'replay_gate_result_id': row['id'],
+                           'is_window': [campaign['is_from'], campaign['is_to']]}
+    return evidence
 
 
 def verify(evidence, models, declaration, brief):

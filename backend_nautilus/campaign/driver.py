@@ -343,6 +343,7 @@ _NEXT_GATE_ID: dict[CampaignState, str] = {
     CampaignState.REPLAY_PASSED: "wfo",
     CampaignState.WFO_PASSED: "sensitivity",
     CampaignState.SENSITIVITY_PASSED: "scenarios",
+    CampaignState.MONTE_CARLO_PASSED: "scenarios",
     CampaignState.SCENARIOS_PASSED: "latency",
     CampaignState.LATENCY_PASSED: "oos",
     CampaignState.OOS_PASSED: "approved_for_paper",
@@ -800,6 +801,13 @@ class CampaignDriver:
                     candidate_id=self._candidate_id, verdict=row['verdict'], gate_result_id=row['id'])
         current_state = _resolve_persisted_state(candidate_row["state"])
         gate_id = _next_gate_id(current_state)
+        if current_state is CampaignState.SENSITIVITY_PASSED:
+            full = self._store.get_candidate_full(self._candidate_id)
+            params = json.loads(full['params_json']) if full['params_json'] else {}
+            if not isinstance(params, dict):
+                raise ValueError('invalid approved parameters')
+            if 'monte_carlo' in params:
+                gate_id = 'monte_carlo'
         if current_state.value == 'REPLAY_PASSED' and not verified_dual_replay(
                 self._store, self._campaign_id, self._candidate_id):
             self._stage_runs.recover_committed(self._campaign_id, self._candidate_id, 'replay')
@@ -1162,6 +1170,19 @@ class CampaignDriver:
             if failed:
                 details['reason'] = f'{failed[0]} exit model failed: {failed[1].details.get("reason", failed[1].verdict.value)}'
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
+        if gate_id == "monte_carlo":
+            from backend_nautilus.campaign.monte_carlo import evaluate_candidate
+            try:
+                evidence = evaluate_candidate(self._store, self._campaign_id, self._candidate_id)
+                verdict = Verdict(evidence['verdict'])
+                details = {'monte_carlo_evidence': evidence}
+            except Exception as exc:
+                verdict = Verdict.ENGINE_ERROR
+                details = {'reason': f'monte carlo evaluation failed: {exc}'}
+            return GateResult(gate_id='monte_carlo', campaign_id=self._campaign_id,
+                              candidate_id=self._candidate_id, verdict=verdict,
+                              artifact_path=None, artifact_sha256=None, details=details,
+                              produced_at_ms=ctx.now_ms)
         if gate_id == "sensitivity":
             return await self._evaluate_sensitivity(ctx, stage_inputs, poll_interval_s)
         if gate_id == "scenarios":
