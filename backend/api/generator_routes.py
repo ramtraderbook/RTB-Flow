@@ -3061,16 +3061,19 @@ def _preflight_cost_bound(body, model, fallback_model=None):
     try:
         prompt_tokens = _preflight_prompt_tokens(body)
         cfg = _build_designer_config(body)
-        # Estimate retained turns at one max-sized response per turn. ContextManager
-        # also caps the entire history at its configured fraction of the window.
-        history = min(max(0, cfg.max_context_turns) * body.designer.max_tokens,
+        # Planning assumptions, not an upper bound or measured usage: 2k output
+        # tokens and 500 feedback tokens per retained turn, 10% repair rate.
+        output = min(body.designer.max_tokens, 2000)
+        avg_turns = min(max(0, cfg.max_context_turns), max(0, (iterations - 1) / 2))
+        history = min(int(avg_turns * (output + 500)),
                       max(0, int(model.context_window * cfg.context_window_budget) - prompt_tokens))
         input_tokens = prompt_tokens + history
-        designer = maximum_attempt_cost(models, body.designer.max_tokens, input_tokens=input_tokens)
-        planner = maximum_attempt_cost(models, planner_tokens, input_tokens=input_tokens) if planner_cost else 0
-        critic = maximum_attempt_cost(models, critic_tokens, input_tokens=input_tokens) if critic_cost else 0
-        if all(value is not None for value in (designer, planner, critic)):
-            realistic = iterations * (designer * (1 + bool(repair_calls)) + planner + critic)
+        def base_cost(inp, out):
+            return (inp * model.input_price_per_1m + out * model.output_price_per_1m) / 1_000_000
+        designer = base_cost(input_tokens, output)
+        planner = base_cost(prompt_tokens, min(planner_tokens, 1000)) if planner_cost else 0
+        critic = base_cost(prompt_tokens, min(critic_tokens, 500)) if critic_cost else 0
+        realistic = iterations * (designer * (1 + 0.1 * bool(repair_calls)) + planner + critic)
     except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
         logger.warning("No se pudo estimar el prompt de preflight: %s", exc)
     below = None if realistic is None else body.designer.max_budget_usd < realistic

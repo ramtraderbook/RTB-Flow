@@ -30,7 +30,7 @@ def test_preflight_handles_out_of_range_oi_timestamp(tmp_path, monkeypatch):
          patch('backend.llm.factory.list_available_providers', return_value=[]), TestClient(app) as client:
         response = client.post('/api/generator/llm/preflight', json=body)
     assert response.status_code == 200, response.text
-    assert response.json()['excluded_families']['oi']['ranges'] == [['2025-12-31', '2026-03-01']]
+    assert response.json()['excluded_families']['oi']['ranges'] == [['2026-02-09', '2026-03-01']]
 
 
 def test_preflight_reports_feed_exclusions_without_admitting(tmp_path, monkeypatch):
@@ -62,8 +62,8 @@ def test_preflight_reports_feed_exclusions_without_admitting(tmp_path, monkeypat
     assert scan_threads and all(name.startswith('asyncio_') for name in scan_threads)
     assert response.status_code == 200, response.text
     exclusions = response.json()['excluded_families']
-    assert exclusions['oi']['ranges'] == [['2025-12-31', '2026-02-28'], ['2026-03-02', '2026-03-02']]
-    assert exclusions['liquidations']['ranges'] == [['2025-12-31', '2026-03-01']]
+    assert exclusions['oi']['ranges'] == [['2026-02-09', '2026-02-28'], ['2026-03-02', '2026-03-02']]
+    assert exclusions['liquidations']['ranges'] == [['2026-01-30', '2026-03-01']]
     assert all(value['reason'] for value in exclusions.values())
     storage.assert_not_called()
     spawn.assert_not_called()

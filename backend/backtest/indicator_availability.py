@@ -60,9 +60,15 @@ def generator_feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
     if start > end:
         raise ValueError("date_from must be on or before date_to")
-    # LLMRunConfig has no cache-build warmup setting; use ADR-0012's default.
-    coverage_start = (start - timedelta(days=60)).isoformat()
-    coverage = generator_feed_coverage(data_dir, coverage_start, date_to)
+    # OISignalDetector retains 20 bars, including 1D (oi_signals.py:12;
+    # base_accumulator_actor.py:28-34); OITracker seeds 7d (oi_tracker_actor.py:181).
+    # LiquidationCalculator retains 30 daily bars (liquidations.py:17-29,47-49).
+    lookbacks = {"oi": 20, "liquidations": 30}
+    coverage = {}
+    for days in set(lookbacks.values()):
+        start_day = (start - timedelta(days=days)).isoformat()
+        values = generator_feed_coverage(data_dir, start_day, date_to)
+        coverage.update({family: values[family] for family, length in lookbacks.items() if length == days})
     return {
         family: {**summarize_missing_days(value["missing_days"]),
                  "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
