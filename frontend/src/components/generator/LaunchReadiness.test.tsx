@@ -48,6 +48,22 @@ it('shows the bound, components and budget warning in European format', async ()
   expect(screen.getByText(/no informa/)).toBeInTheDocument()
 })
 
+it('shows excluded feed families and missing days without starting a run', async () => {
+  const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5 }, excluded_families: {
+        oi: { missing_days: ['2026-03-01', '2026-03-02'], reason: 'faltan datos' },
+        liquidations: { missing_days: ['2026-03-02'], reason: 'faltan datos' },
+      } } : {} }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText('OI sin datos en 2 días de la ventana: 2026-03-01, 2026-03-02; esos indicadores no se ofrecen.')).toBeInTheDocument()
+  expect(screen.getByText('Liquidaciones sin datos en 1 día de la ventana: 2026-03-02; esos indicadores no se ofrecen.')).toBeInTheDocument()
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/llm/milestones'))).toBe(false)
+})
+
 it('shows missing cache days and does not call the milestone launcher when checking requirements', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: false, missing_dates: ['2026-03-04'] },

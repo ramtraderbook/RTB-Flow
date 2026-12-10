@@ -68,6 +68,13 @@ export function LLMLaunchPreflight() {
         Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>
       {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
       {report.cache?.message && <p>{report.cache.message}</p>}
+      {(['oi', 'liquidations'] as const).map((family) => {
+        const days: string[] | undefined = report.excluded_families?.[family]?.missing_days
+        if (!days?.length) return null
+        return <p key={family} style={{ color: '#f59e0b' }}>
+          {family === 'oi' ? 'OI' : 'Liquidaciones'} sin datos en {days.length} {days.length === 1 ? 'día' : 'días'} de la ventana: {days.join(', ')}; esos indicadores no se ofrecen.
+        </p>
+      })}
       {report.effective_fitness_targets && typeof report.effective_fitness_targets === 'object'
         && <EffectiveFitnessTargets targets={report.effective_fitness_targets} />}
       <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>

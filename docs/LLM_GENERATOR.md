@@ -17,6 +17,12 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `precise` para los nuevos runs. La admisión API también normaliza `fast` a `precise` para nuevos requests; el selector legacy Fast/Precise no está disponible en la interfaz. Los runs históricos conservan su configuración persistida: al reanudar un run histórico `fast`, mantiene el modo sellado `fast` y la respuesta informa ese modo; no se convierte silenciosamente. Para iniciar LLM se requiere un brief no vacío; AUTO necesita General u Order Flow, no ambos individualmente.
 
+## Cobertura de OI y liquidaciones del catálogo LLM
+
+Antes de la admisión se comprueban los archivos OI y forceOrder de la ventana elegida, inclusive. Cualquier día sin datos excluye toda la familia (`oi_*` o `liq_*`) del catálogo; el snapshot registra los días faltantes y la validación previa rechaza referencias a esa familia. La comprobación de requisitos muestra las exclusiones sin crear un run. Un día se considera cubierto con al menos una muestra legible: esto **no** garantiza continuidad intradía ni incluye el warmup. Un día sin eventos forceOrder se considera faltante conservadoramente. Las fechas se miden desde los datos locales, no se fijan en el código.
+
+La admisión idempotente reconstruye el catálogo: si cambió la cobertura y con ella el catálogo o sus exclusiones, el reintento devuelve HTTP 409 por cambio de configuración ejecutable; no modifica el run anterior. El preflight es una lectura de ese momento, no una reserva de datos ni garantía de cobertura futura.
+
 ## Autoridad de passed/passed_count/best_fitness/fitness_score/result_class
 
 - `backend_nautilus/generator/nautilus_batch_worker.py:330-352`: el `passes_filters` de Cribado expresa elegibilidad de screening (y puede estar sujeto al prefiltro financiero aproximado); `fitness_score` se fija en `0.0`. Ninguno es aprobación financiera.

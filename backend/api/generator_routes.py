@@ -3002,6 +3002,18 @@ def _preflight_cost_bound(body, model, fallback_model=None):
             'tier_pricing_known': all(m.tier_pricing_known for m in models)}
 
 
+def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
+    """Exclusiones conservadoras compartidas entre preflight y admisión."""
+    from backend.backtest.indicator_availability import generator_feed_coverage
+
+    coverage = generator_feed_coverage(data_dir, date_from, date_to)
+    return {
+        family: {"missing_days": value["missing_days"],
+                 "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
+        for family, value in coverage.items() if value["missing_days"]
+    }
+
+
 @router.post("/llm/preflight")
 def llm_launch_preflight(body: LLMRunBody) -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
@@ -3056,12 +3068,23 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    date_from, date_to = body.run_config.date_from, body.run_config.date_to
+    if body.strategy_request is not None:
+        date_from = body.strategy_request.date_window.date_from.isoformat()
+        date_to = body.strategy_request.date_window.date_to.isoformat()
+    try:
+        data_dir = getattr(_engine, "data_dir", None)
+        excluded_families = (_feed_exclusions(data_dir, date_from, date_to)
+                             if isinstance(data_dir, (str, Path)) else None)
+    except ValueError:
+        # Invalid dates are already reported by launch config validation.
+        excluded_families = None
     launch_ready = (launch["milestone_configured"] and launch["engine_available"]
                     and launch["run_in_progress"] is None and not launch["config_errors"])
     return {"ready": cache["ready"] and configured and model_available and launch_ready,
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
-            "launch": launch,
+            "launch": launch, "excluded_families": excluded_families,
             "provider_fallback": {"mode": body.designer.provider_fallback,
                                   "target": "openai/gpt-6.1-sol", "configured": fallback_configured},
             "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
@@ -3315,13 +3338,7 @@ async def _start_llm_run_locked(
     _t_catalog = time.perf_counter()
     try:
         if not run_config.catalog_snapshot.get("allowed_catalog"):
-            from backend.backtest.indicator_availability import generator_feed_coverage
-            coverage = generator_feed_coverage(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to)
-            excluded = {
-                family: {"missing_days": value["missing_days"],
-                         "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
-                for family, value in coverage.items() if value["missing_days"]
-            }
+            excluded = _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to)
             allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
             runtime_registry = getattr(engine, "_indicator_registry", None)
             if runtime_registry is None:
