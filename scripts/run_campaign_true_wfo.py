@@ -22,6 +22,14 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def engine_identity():
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.native.engine_provenance import engine_provenance
+    import nautilus_trader
+    return {'indicator_engine': engine_provenance(), 'nautilus_version': nautilus_trader.__version__,
+            'cache_code_hash': _compute_hash_for_backend_nautilus()}
+
+
 def execute(args, runner=None):
     try:
         out = Path(args.out_dir).resolve()
@@ -34,12 +42,16 @@ def execute(args, runner=None):
         if any(x is None for x in context) and any(x is not None for x in context):
             raise ValueError('incomplete campaign ledger context')
         brief = None
+        candidate = None
         if context[0] is not None:
             from backend_nautilus.campaign.store import CampaignStore
             with CampaignStore(context[0], read_only=True) as store:
                 campaign = store.get_campaign_full(context[1])
-                if campaign is None:
-                    raise ValueError('campaign not found')
+                candidate = store.get_candidate_full(context[2])
+                if campaign is None or candidate is None or candidate['campaign_id'] != context[1]:
+                    raise ValueError('campaign or candidate not found')
+                if [args.is_from, args.is_to] != [campaign['is_from'], campaign['is_to']]:
+                    raise ValueError('campaign IS window mismatch')
                 brief = json.loads(campaign['brief_json'])
         name = Path(args.yaml).stem
         if not name.isascii() or not name.replace('_', '').isalnum() or not ISWindow(args.is_from, args.is_to).contains(args.is_from, args.is_to):
@@ -47,12 +59,23 @@ def execute(args, runner=None):
         source = Path(args.yaml).read_bytes()
         optimization = validate_declaration(json.loads(args.opt_json))
         declaration = validate_true_wfo(json.loads(args.true_wfo_json), optimization)
+        if candidate is not None:
+            from backend_nautilus.approval.true_wfo_checkpoint import approved_declaration
+            from backend_nautilus.campaign.authoring import compute_params_sha256
+            approved = approved_declaration(candidate)
+            if digest(source) != candidate['yaml_sha256'] or approved is None:
+                raise ValueError('candidate YAML or approval mismatch')
+            canonical = lambda obj: compute_params_sha256(json.dumps(obj))
+            if any(canonical(actual) != canonical(expected) for actual, expected in
+                   zip((optimization, declaration), approved)):
+                raise ValueError('approved declaration mismatch')
         plan, files = build_grid_plan(source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
         identity = replay_identity(args.is_from, args.is_to)
         economics = brief.get('execution', {}) if brief is not None else {k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}
         bindings = {'campaign_id': context[1], 'candidate_id': context[2], 'yaml_sha256': digest(source),
                     'plan_sha256': plan['plan_sha256'], 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),
-                    'min_trades': optimization['min_trades'], 'economics': economics, 'replay_identity': identity}
+                    'min_trades': optimization['min_trades'], 'economics': economics, 'replay_identity': identity,
+                    'engine_provenance': engine_identity()}
         progress_path = out / 'progress.json'
         try:
             progress = json.loads(progress_path.read_bytes())
@@ -142,8 +165,8 @@ def execute(args, runner=None):
         if result.get('rule') == 'true-wfo-v1':
             from backend_nautilus.campaign.authoring import compute_params_sha256
             result['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
-        if replay_identity(args.is_from, args.is_to) != identity:
-            raise ValueError('replay identity changed')
+        if replay_identity(args.is_from, args.is_to) != identity or engine_identity() != bindings['engine_provenance']:
+            raise ValueError('replay or engine identity changed')
         artifact.write_text(json.dumps(result, sort_keys=True, allow_nan=False), encoding='utf-8')
         return 1 if result.get('verdict') == 'ENGINE_ERROR' else 0
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:

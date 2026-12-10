@@ -30,7 +30,7 @@ from backend_nautilus.campaign.library_runner import advance_library_step, stage
 from backend_nautilus.campaign.semantic_inputs import load_semantic_inputs
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
-from backend_nautilus.campaign.stage_runs import StageRunStore
+from backend_nautilus.campaign.stage_runs import StageRunStore, verified_dual_wfo
 from backend_nautilus.campaign.process_identity import SystemProcessProbe, ProbeError
 from backend_nautilus.campaign.preflight import run_preflight, preflight_advisories
 from backend_nautilus.approval import optimization_checkpoint, true_wfo_checkpoint
@@ -394,6 +394,16 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
                     true_wfo = (state == CampaignState.WFO_PASSED and isinstance(params, dict)
                                 and 'true_wfo' in params)
                     if true_wfo:
+                        try:
+                            if not verified_dual_wfo(store, campaign_id, candidate_id):
+                                StageRunStore(db_path, stage_clock, SystemProcessProbe()).recover_committed(
+                                    campaign_id, candidate_id, 'wfo')
+                            if not verified_dual_wfo(store, campaign_id, candidate_id):
+                                return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                        'error': 'dual_wfo_required'}
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            return {'status': 'BLOCKED', 'state': state.value, 'steps': steps,
+                                    'error': f'dual_wfo_required: {exc}'}
                         for stage_name in ('cribado', 'replay'):
                             report = collect_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
                                                    providers=preflight_providers)

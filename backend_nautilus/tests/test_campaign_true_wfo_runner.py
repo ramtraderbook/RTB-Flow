@@ -16,7 +16,9 @@ def harness(tmp_path):
     declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
     bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': 'a' * 64,
                 'plan_sha256': 'plan', 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
-                'economics': {'capital': 1000}}
+                'economics': {'capital': 1000}, 'engine_provenance': {
+                    'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                    'cache_code_hash': 'hash', 'nautilus_version': 'test'}}
     calls, dispatches, progress = [], [], {}
     state = {'fail': False, 'no_winner': False}
 
@@ -32,9 +34,20 @@ def harness(tmp_path):
         metrics = {'total_trades': 10, 'total_pnl': pnl, 'total_pnl_haircut': pnl,
                    'total_pnl_pct_haircut': pnl, 'max_drawdown_abs': 1, 'result_class': 'VALIDATED',
                    'execution_mode': 'nautilus_trade_fill', 'strategy_yaml_sha256': point['yaml_sha256'],
-                   'exit_model': model, 'native_open_trades': 0}
+                   'exit_model': model, 'native_open_trades': int(state.get('open_train') == model and window[0] == '2026-01-01'),
+                   'date_from': window[0], 'date_to': window[1],
+                   'indicator_engine': bindings['engine_provenance']['indicator_engine'],
+                   'cache_stats': {'code_hash': bindings['engine_provenance']['cache_code_hash']} }
+        if model is None:
+            metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage')
+            metrics.pop('exit_model')
+            metrics.pop('native_open_trades')
+        from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+        timestamp = _date_str_to_epoch_ms(window[0])
+        trades = [{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10
+        tp, th = seal(suffix + 't', trades)
+        metrics['companion_sha256'] = {'trades': th}
         mp, mh = seal(suffix + 'm', metrics)
-        tp, th = seal(suffix + 't', [])
         return {'metrics_path': mp, 'metrics_sha256': mh, 'trades_path': tp, 'trades_sha256': th,
                 'strategy': point['yaml_sha256'], 'window': window, 'execution_mode': 'nautilus_trade_fill',
                 'exit_model': model}
@@ -84,8 +97,91 @@ def test_happy_path_and_dispatch_classes(harness):
     assert all(d['stage'] == 'true_wfo' and d['outcome'] == 'PASS' for d in dispatches)
     assert json.loads(dispatches[0]['identity_json']) == {
         'yaml_sha256': 'a' * 64, 'window_from': calls[0][2][0], 'window_to': calls[0][2][1],
-        'execution_config': {'capital': 1000.0, 'maker_fees_pct': 0.02},
+        'execution_config': {'capital': 1000.0, 'maker_fees_pct': 0.02}, 'dispatch_type': 'cribado',
     }
+
+
+@pytest.mark.parametrize('kind', ['cribado', 'train', 'forward'])
+def test_verifier_rejects_rehashed_wrong_metrics_window(harness, kind):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    fold = result['folds'][0]
+    ref = (next(iter(fold['cribado'].values())) if kind == 'cribado' else
+           next(iter(fold['train'].values()))['metrics'] if kind == 'train' else
+           fold['forward_native']['metrics'])
+    path = Path(ref['path'])
+    metrics = json.loads(path.read_bytes())
+    metrics['date_from'] = '2000-01-01'
+    raw = json.dumps(metrics).encode()
+    path.write_bytes(raw)
+    ref['sha256'] = hashlib.sha256(raw).hexdigest()
+    assert verify(result)[0] is False
+
+
+@pytest.mark.parametrize('kind', ['cribado_engine', 'cribado_hash', 'replay_engine'])
+def test_verifier_rejects_foreign_engine_provenance(harness, kind):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    fold = result['folds'][0]
+    ref = (next(iter(fold['cribado'].values())) if kind.startswith('cribado')
+           else fold['forward_native']['metrics'])
+    path = Path(ref['path'])
+    metrics = json.loads(path.read_bytes())
+    if kind == 'cribado_hash':
+        metrics['cache_stats']['code_hash'] = 'foreign'
+    else:
+        metrics['indicator_engine']['artifact_sha256'] = 'foreign'
+    raw = json.dumps(metrics).encode()
+    path.write_bytes(raw)
+    ref['sha256'] = hashlib.sha256(raw).hexdigest()
+    assert not verify(result)[0]
+
+
+@pytest.mark.parametrize('mutation', ['digest', 'count', 'outside'])
+def test_forward_ledger_integrity(harness, mutation):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    run = result['folds'][0]['forward_native']
+    path = Path(run['metrics']['path'])
+    metrics = json.loads(path.read_bytes())
+    if mutation == 'digest':
+        metrics['companion_sha256']['trades'] = '0' * 64
+    elif mutation == 'count':
+        metrics['total_trades'] = 11
+    else:
+        trade_path = Path(run['trades']['path'])
+        trades = json.loads(trade_path.read_bytes())
+        trades[0]['entry_time'] = 1
+        raw = json.dumps(trades).encode()
+        trade_path.write_bytes(raw)
+        run['trades']['sha256'] = hashlib.sha256(raw).hexdigest()
+        metrics['companion_sha256']['trades'] = run['trades']['sha256']
+    raw = json.dumps(metrics).encode()
+    path.write_bytes(raw)
+    run['metrics']['sha256'] = hashlib.sha256(raw).hexdigest()
+    assert not verify(result)[0]
+
+
+@pytest.mark.parametrize('model', ['native_bracket', 'bar_close_heuristic'])
+def test_train_open_position_makes_run_inconclusive(harness, model):
+    invoke, _, _, _, _, state = harness
+    state['open_train'] = model
+    assert invoke()['verdict'] == 'INCONCLUSIVE'
+
+
+@pytest.mark.parametrize('kind', ['native', 'legacy'])
+def test_train_open_position_cannot_verify(harness, kind):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    fold = result['folds'][0]
+    run = next(iter(fold['train'].values())) if kind == 'native' else fold['legacy_train']
+    path = Path(run['metrics']['path'])
+    metrics = json.loads(path.read_bytes())
+    metrics['native_open_trades'] = 1
+    raw = json.dumps(metrics).encode()
+    path.write_bytes(raw)
+    run['metrics']['sha256'] = hashlib.sha256(raw).hexdigest()
+    assert not verify(result)[0]
 
 
 def test_budget_refusal_has_no_side_effects(harness):

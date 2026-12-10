@@ -52,6 +52,18 @@ def test_select_requires_all_hash_verified_replays():
     assert result['reason']
 
 
+def test_stage_dsr_uses_haircut_adjusted_ordered_returns():
+    from backend_nautilus.campaign.true_wfo import forward_returns, stage_dsr
+    raw = json.dumps([{'exit_time': 2, 'pnl_net': -1},
+                      {'exit_time': 1, 'pnl_net': 2, 'haircut_cost_usdt': 0.5}]).encode()
+    returns = forward_returns([raw], 100)
+    assert returns == [0.015, -0.01]
+    dsr, incomplete, inputs = stage_dsr(returns, 1)
+    assert dsr is None and incomplete and inputs == {'n_trials': 1, 'n_returns': 2, 'dsr': None}
+    with pytest.raises(ValueError):
+        forward_returns([json.dumps([{'exit_time': 1, 'pnl_net': float('nan')}]).encode()], 100)
+
+
 def test_forward_warning_not_accepted():
     from backend_nautilus.campaign.true_wfo import forward_verdict
     samples = [{'train_pct': 10, 'forward_pct': 5, 'trades': 10, 'open_beyond_bound': False}] * 3

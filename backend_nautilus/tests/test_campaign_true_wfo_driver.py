@@ -5,6 +5,9 @@ import pytest
 
 from backend_nautilus.campaign import true_wfo
 
+PROVENANCE = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+              'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+
 
 def _seal(value):
     raw = json.dumps(value).encode()
@@ -49,15 +52,29 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
         return {'path': str(path), 'sha256': digest}
     folds = []
     for i in range(3):
+        spec = true_wfo.folds('2026-01-01', '2026-04-30', purge_days=1, embargo_days=1)[i]
+        train_window = [spec.is_from, spec.is_to]
+        forward_window = [spec.oos_from, spec.oos_to]
         cribado = {p['point_id']: ref(f'{i}-{p["point_id"]}-c',
-                                      {'total_trades': 10, 'total_pnl': 2 if n == 1 else 1})
+                                      {'total_trades': 10, 'total_pnl': 2 if n == 1 else 1,
+                                       'strategy_yaml_sha256': p['yaml_sha256'], 'date_from': train_window[0],
+                                       'date_to': train_window[1], 'result_class': 'SCREENING',
+                                       'execution_mode': 'compat_fixed_slippage',
+                                       'indicator_engine': PROVENANCE['indicator_engine'],
+                                       'cache_stats': {'code_hash': PROVENANCE['cache_code_hash']}})
                    for n, p in enumerate(grid or points)}
         def run(name, point, model, pct):
             metrics = {'total_trades': 10, 'total_pnl_haircut': pct, 'total_pnl_pct_haircut': pct,
                        'max_drawdown_abs': 1, 'result_class': 'VALIDATED',
                        'execution_mode': 'nautilus_trade_fill', 'strategy_yaml_sha256': point['yaml_sha256'],
-                       'exit_model': model, 'native_open_trades': 0}
-            return {'metrics': ref(f'{i}-{name}-m', metrics), 'trades': ref(f'{i}-{name}-t', [])}
+                       'exit_model': model, 'native_open_trades': 0, 'indicator_engine': PROVENANCE['indicator_engine'],
+                       'date_from': (forward_window if 'forward' in name else train_window)[0],
+                       'date_to': (forward_window if 'forward' in name else train_window)[1]}
+            from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+            timestamp = _date_str_to_epoch_ms(metrics['date_from'])
+            trades = ref(f'{i}-{name}-t', [{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10)
+            metrics['companion_sha256'] = {'trades': trades['sha256']}
+            return {'metrics': ref(f'{i}-{name}-m', metrics), 'trades': trades}
         train = {p['point_id']: run(f'{p["point_id"]}-train', p, 'native_bracket',
                                           -1 if no_winner and i == 0 else n)
                  for p, n in zip(points, (10, 20))}
@@ -69,9 +86,6 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
         legacy = run('legacy-forward', points[1], 'bar_close_heuristic', forward)
         for result in (native, legacy):
             result['sample'] = {'trades': 10, 'train_pct': 20, 'forward_pct': forward, 'open_beyond_bound': False}
-        spec = true_wfo.folds('2026-01-01', '2026-04-30', purge_days=1, embargo_days=1)[i]
-        train_window = [spec.is_from, spec.is_to]
-        forward_window = [spec.oos_from, spec.oos_to]
         legacy_train = run('legacy-train', points[1], 'bar_close_heuristic', 20)
         for point in points:
             train[point['point_id']].update(strategy=point['yaml_sha256'], window=train_window[:],
@@ -118,6 +132,7 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
                     for f in folds]}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
                                              yaml_sha256=base_hash, plan_sha256=plan_hash, folds=folds)
+    evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = declaration_hash
     if case == 'missing':
         folds[0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
@@ -224,6 +239,7 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case):
                                  'reason': 'no financially selectable train Replay'}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
         yaml_sha256=base_hash, plan_sha256=plan['plan_sha256'], folds=folds)
+    evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
     if case in ('no_winner', 'missing', 'incomplete'):
         assert folds[0]['selection']['verdict'] == 'FAIL'

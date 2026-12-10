@@ -33,6 +33,8 @@ def env(tmp_path, monkeypatch):
     store._conn.commit()
     monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                                                              'cache_code_hash': 'hash', 'nautilus_version': 'test'})
     def stage(root, name, data, version):
         root.mkdir(parents=True, exist_ok=True)
         path = root / (name + '.yaml')
@@ -72,9 +74,19 @@ class WrapperRunner:
                        'exit_model': model, 'native_open_trades': 0,
                        'initial_capital': 501 if self.mismatch else 500, 'leverage': 5,
                        'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
+            provenance = wrapper.engine_identity()
+            metrics['indicator_engine'] = provenance['indicator_engine']
+            metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+            if crib:
+                for key in ('maker_fees_pct', 'exit_model', 'native_open_trades'):
+                    metrics.pop(key)
             out = Path(g('--output'))
+            from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+            timestamp = _date_str_to_epoch_ms(g('--from'))
+            trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10).encode()
+            (out / 'trades.json').write_bytes(trades)
+            metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
             (out / 'metrics.json').write_text(json.dumps(metrics))
-            (out / 'trades.json').write_text('[]')
             return SimpleNamespace(returncode=0)
         return SimpleNamespace(returncode=wrapper.execute(args, child))
 

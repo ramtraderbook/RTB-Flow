@@ -88,6 +88,7 @@ def test_wfo_passed_selects_preflight_and_propagates_original_timeout(inputs, mo
     import sqlite3
     from types import SimpleNamespace
     from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
     from backend_nautilus.campaign.contracts import Verdict
 
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
@@ -126,6 +127,7 @@ def test_wfo_passed_selects_preflight_and_propagates_original_timeout(inputs, mo
 def test_true_wfo_failed_preflight_blocks_dispatch(inputs, monkeypatch, failed):
     import sqlite3
     from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         version = library.get_strategy_config(store, inputs['config_id'])['version_id']
     with sqlite3.connect(inputs['db_path']) as db:
@@ -150,11 +152,44 @@ def test_true_wfo_failed_preflight_blocks_dispatch(inputs, monkeypatch, failed):
         assert db.execute('SELECT count(*) FROM campaign_stage_runs').fetchone()[0] == 0
 
 
+@pytest.mark.parametrize('recoverable', [True, False])
+def test_true_wfo_recovers_fixed_seal_before_dispatch(inputs, monkeypatch, recoverable):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?",
+                   (version, json.dumps({'true_wfo': {}})))
+    calls = []
+    state = {'sealed': False}
+    def verify(*args):
+        calls.append('verify')
+        return state['sealed']
+    class Runs:
+        def __init__(self, *args): pass
+        def recover_committed(self, campaign, candidate, stage):
+            calls.append('recover')
+            assert (campaign, candidate, stage) == ('c', 'd', 'wfo')
+            state['sealed'] = recoverable
+    def checkpoint(**kwargs):
+        calls.append('checkpoint')
+        return {'status': 'BLOCKED', 'state': 'WFO_PASSED', 'error': 'test'}
+    monkeypatch.setattr(execution, 'verified_dual_wfo', verify)
+    monkeypatch.setattr(execution, 'StageRunStore', Runs)
+    monkeypatch.setattr(execution, 'run_preflight', lambda *args, **kwargs: {'ok': True, 'items': []})
+    monkeypatch.setattr(execution.true_wfo_checkpoint, 'run_checkpoint', checkpoint)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED'
+    assert calls == ['verify', 'recover', 'verify'] + (['checkpoint'] if recoverable else [])
+
+
 @pytest.mark.parametrize('engine_error', [False, True])
 def test_true_wfo_checkpoint_runs_before_sensitivity(inputs, monkeypatch, engine_error):
     import sqlite3
     from types import SimpleNamespace
     from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
     from backend_nautilus.campaign.authoring import compute_params_sha256
     from backend_nautilus.campaign.contracts import Verdict
 
@@ -206,6 +241,7 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
     import sqlite3
     from types import SimpleNamespace
     from backend_nautilus.approval import library_execution as execution
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
     from backend_nautilus.campaign.authoring import compute_params_sha256
     from backend_nautilus.campaign.contracts import Verdict
     from argparse import Namespace
@@ -222,6 +258,8 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
                    "approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
     monkeypatch.setattr(execution.true_wfo_checkpoint, 'replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                                                              'cache_code_hash': 'hash', 'nautilus_version': 'test'})
     calls = []
     class Runner:
         def __init__(self, **kwargs): pass
@@ -244,9 +282,16 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
                     'exit_model': 'bar_close_heuristic' if '--legacy-bar-exits' in cmd else 'native_bracket',
                     'native_open_trades': 0, 'initial_capital': 1000, 'leverage': 5,
                     'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
+                provenance = wrapper.engine_identity()
+                metrics['indicator_engine'] = provenance['indicator_engine']
+                metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
                 out = Path(g('--output'))
+                from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+                timestamp = _date_str_to_epoch_ms(g('--from'))
+                trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10).encode()
+                (out / 'trades.json').write_bytes(trades)
+                metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
                 (out / 'metrics.json').write_text(json.dumps(metrics))
-                (out / 'trades.json').write_text('[]')
                 return SimpleNamespace(returncode=0)
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=1) as pool:

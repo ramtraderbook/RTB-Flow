@@ -77,9 +77,9 @@ def select_train(points, replay_metrics, *, min_trades=10):
         return incomplete()
 
 
-def forward_trade_integrity(metrics_bytes, metrics_sha256, trades_bytes, trades_sha256, *, holding_bound_days):
+def forward_trade_integrity(metrics_bytes, metrics_sha256, trades_bytes, trades_sha256, *, holding_bound_days, window=None):
     """Verify forward evidence and conservatively reject open or overlong holds."""
-    from backend_nautilus.campaign.gates.live_gates import _entry_time_to_epoch_ms
+    from backend_nautilus.campaign.gates.live_gates import _entry_time_to_epoch_ms, _date_str_to_epoch_ms
 
     def reject(reason):
         return {'ok': False, 'reason': reason}
@@ -93,6 +93,17 @@ def forward_trade_integrity(metrics_bytes, metrics_sha256, trades_bytes, trades_
         metrics, trades = json.loads(metrics_bytes), json.loads(trades_bytes)
         if not isinstance(metrics, dict) or not isinstance(trades, list):
             return reject('invalid forward evidence')
+        if window is not None:
+            if not isinstance(window, (list, tuple)) or len(window) != 2:
+                return reject('invalid trade window')
+            first, last = (_date_str_to_epoch_ms(day) for day in window)
+            if first is None or last is None or first > last:
+                return reject('invalid trade window')
+            companion = metrics.get('companion_sha256')
+            if (not isinstance(companion, dict) or companion.get('trades') != trades_sha256
+                    or type(metrics.get('total_trades')) is not int
+                    or metrics['total_trades'] != len(trades)):
+                return reject('trade ledger mismatch')
         opened = metrics.get('native_open_trades')
         if type(opened) is not int or opened < 0:
             return reject('missing or invalid open position count')
@@ -105,11 +116,56 @@ def forward_trade_integrity(metrics_bytes, metrics_sha256, trades_bytes, trades_
             end = _entry_time_to_epoch_ms(trade.get('exit_time'))
             if start is None or end is None or start < 0 or end < start:
                 return reject('invalid forward trade timestamps')
+            if window is not None and not (first <= start <= end < last + 86400000):
+                return reject('trade outside window')
             if end - start > holding_bound_days * 86400000:
                 return reject('forward trade exceeds holding bound')
         return {'ok': True, 'reason': None}
     except (ValueError, TypeError, OverflowError):
         return reject('invalid forward evidence')
+
+
+def forward_returns(trades_bytes_by_fold, initial_capital):
+    """Return haircut-adjusted trade returns in fold and exit-time order."""
+    from backend_nautilus.campaign.gates.live_gates import _entry_time_to_epoch_ms
+
+    if type(initial_capital) not in (int, float) or not math.isfinite(initial_capital) or initial_capital <= 0:
+        raise ValueError('invalid initial capital')
+    returns = []
+    for raw in trades_bytes_by_fold:
+        trades = json.loads(raw)
+        if not isinstance(trades, list):
+            raise ValueError('invalid trades')
+        def exit_time(trade):
+            if not isinstance(trade, dict):
+                raise ValueError('invalid trade')
+            value = _entry_time_to_epoch_ms(trade.get('exit_time'))
+            if value is None:
+                raise ValueError('invalid exit time')
+            return value
+        for trade in sorted(trades, key=exit_time):
+            pnl, haircut = trade.get('pnl_net'), trade.get('haircut_cost_usdt', 0.0)
+            if any(type(x) not in (int, float) or not math.isfinite(x) for x in (pnl, haircut)):
+                raise ValueError('invalid trade returns')
+            value = (pnl - haircut) / initial_capital
+            if not math.isfinite(value):
+                raise ValueError('invalid trade returns')
+            returns.append(value)
+    return returns
+
+
+def stage_dsr(returns, n_trials):
+    """Compute DSR without substituting a fabricated trial count."""
+    import numpy as np
+    from backend_nautilus.analysis.stats.dsr import run_dsr
+
+    if type(n_trials) is not int or n_trials < 0:
+        raise ValueError('invalid trial count')
+    values = np.asarray(returns, dtype=float)
+    if values.ndim != 1 or not np.all(np.isfinite(values)):
+        raise ValueError('invalid returns')
+    value = run_dsr(values, n_trials).dsr
+    return value, n_trials < 2 or value is None, {'n_trials': n_trials, 'n_returns': len(values), 'dsr': value}
 
 
 def forward_verdict(samples, *, dsr=None, dsr_incomplete=False):
@@ -192,6 +248,16 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                 or ('declaration_sha256' in expected
                     and evidence.get('declaration_sha256') != expected['declaration_sha256'])):
             return reject('binding mismatch')
+        provenance = evidence['engine_provenance']
+        engine = provenance['indicator_engine']
+        if (not isinstance(engine, dict) or not isinstance(engine.get('selection'), str)
+                or not engine['selection'] or not isinstance(engine.get('artifact_sha256'), str)
+                or not engine['artifact_sha256'] or not isinstance(provenance.get('cache_code_hash'), str)
+                or not provenance['cache_code_hash'] or not isinstance(provenance.get('nautilus_version'), str)
+                or not provenance['nautilus_version']):
+            return reject('invalid engine provenance')
+        if 'engine_provenance' in expected and expected['engine_provenance'] != provenance:
+            return reject('engine provenance mismatch')
         grid = expected['grid_points']
         k = expected['shortlist_k']
         if (not isinstance(grid, list) or not grid or type(k) is not int or k != 2
@@ -217,10 +283,24 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                     or set(fold['train']) != {p['point_id'] for p in points}
                     or set(fold['cribado']) != set(approved)):
                 return reject('approved grid mismatch')
+            def check_metrics(metrics, strategy, window, model):
+                screening = model is None
+                if (metrics.get('indicator_engine') != engine
+                        or (screening and (not isinstance(metrics.get('cache_stats'), dict)
+                                           or metrics['cache_stats'].get('code_hash') != provenance['cache_code_hash']))
+                        or metrics.get('strategy_yaml_sha256') != strategy
+                        or [metrics.get('date_from'), metrics.get('date_to')] != window
+                        or metrics.get('result_class') != ('SCREENING' if screening else 'VALIDATED')
+                        or metrics.get('execution_mode') != ('compat_fixed_slippage' if screening else 'nautilus_trade_fill')
+                        or (not screening and metrics.get('exit_model') != model)):
+                    raise ValueError('metrics context mismatch')
+
             cribado = {point_id: json.loads(load(ref)) for point_id, ref in fold['cribado'].items()}
+            for point_id, metrics in cribado.items():
+                check_metrics(metrics, approved[point_id], fold['train_window'], None)
             chosen = order_train(grid, cribado, policy=expected['shortlist_policy'],
                                  min_trades=expected['min_trades'])
-            if {p['point_id'] for p in points} != set(chosen):
+            if [p['point_id'] for p in points] != chosen:
                 return reject('shortlist mismatch')
             def check_run(run, strategy, window, model):
                 if (run['strategy'] != strategy or run['window'] != window
@@ -232,9 +312,13 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                 run = fold['train'][point['point_id']]
                 check_run(run, point['yaml_sha256'], fold['train_window'], 'native_bracket')
                 raw = load(run['metrics'])
-                load(run['trades'])
+                check_metrics(json.loads(raw), point['yaml_sha256'], fold['train_window'], 'native_bracket')
+                trade_bytes = load(run['trades'])
+                if not forward_trade_integrity(raw, run['metrics']['sha256'], trade_bytes,
+                                               run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'])['ok']:
+                    return reject('train integrity failure')
                 train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
-            selection = select_train(points, train)
+            selection = select_train(points, train, min_trades=expected['min_trades'])
             if selection != fold['selection'] or selection['verdict'] not in ('PASS', 'FAIL'):
                 return reject('selection mismatch or incomplete')
             if selection['verdict'] == 'FAIL':
@@ -243,8 +327,13 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
             native_train = json.loads(train[winner['point_id']]['metrics_bytes'])
             legacy_run = fold['legacy_train']
             check_run(legacy_run, winner['yaml_sha256'], fold['train_window'], 'bar_close_heuristic')
-            legacy_train = json.loads(load(legacy_run['metrics']))
-            load(legacy_run['trades'])
+            legacy_raw = load(legacy_run['metrics'])
+            legacy_train = json.loads(legacy_raw)
+            check_metrics(legacy_train, winner['yaml_sha256'], fold['train_window'], 'bar_close_heuristic')
+            legacy_trades = load(legacy_run['trades'])
+            if not forward_trade_integrity(legacy_raw, legacy_run['metrics']['sha256'], legacy_trades,
+                                           legacy_run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'])['ok']:
+                return reject('train integrity failure')
             for model, training, exit_model in (('native', native_train, 'native_bracket'),
                                                 ('legacy', legacy_train, 'bar_close_heuristic')):
                 run = fold['forward_' + model]
@@ -252,6 +341,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                 raw = load(run['metrics'])
                 trades = load(run['trades'])
                 metrics = json.loads(raw)
+                check_metrics(metrics, winner['yaml_sha256'], fold['forward_window'], exit_model)
                 if (training.get('strategy_yaml_sha256') != winner['yaml_sha256']
                         or training.get('execution_mode') != 'nautilus_trade_fill'
                         or training.get('exit_model') != exit_model
@@ -261,7 +351,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                         or metrics.get('result_class') != 'VALIDATED'):
                     return reject('run binding mismatch')
                 integrity = forward_trade_integrity(raw, run['metrics']['sha256'], trades,
-                                                    run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'])
+                                                    run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'],
+                                                    window=fold['forward_window'])
                 if not integrity['ok']:
                     return reject('forward integrity failure')
                 sample = {'trades': metrics['total_trades'], 'train_pct': training['total_pnl_pct_haircut'],

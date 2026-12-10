@@ -74,6 +74,9 @@ def _check_economics(out, evidence, brief):
             raise ValueError('child metrics hash mismatch')
         metrics = json.loads(raw)
         for key, value in expected.items():
+            # Cribado's cache receipt does not export maker fees.
+            if key == 'maker_fees_pct' and metrics.get('result_class') == 'SCREENING':
+                continue
             actual = metrics.get(key)
             if type(actual) not in (int, float) or not math.isfinite(actual) or actual != value:
                 raise ValueError(f'child economics mismatch: {key}')

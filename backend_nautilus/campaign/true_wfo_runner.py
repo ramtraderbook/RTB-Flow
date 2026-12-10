@@ -37,7 +37,13 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
         identity = _canonical({'points': plan_points, 'declaration': declaration, 'is_window': is_window,
                                'bindings': bindings})
         if progress and progress.get('identity') != identity:
-            raise ValueError('progress identity mismatch')
+            previous = json.loads(progress['identity'])
+            current = json.loads(identity)
+            old_engine = previous['bindings'].pop('engine_provenance', None)
+            new_engine = current['bindings'].pop('engine_provenance', None)
+            if previous != current or old_engine == new_engine or new_engine is None:
+                raise ValueError('progress identity mismatch')
+            progress.clear()
         progress.setdefault('identity', identity)
         steps = progress.setdefault('steps', {})
         by_id = {p['point_id']: p for p in plan_points}
@@ -56,8 +62,11 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                             'window': window, 'execution_mode': 'nautilus_trade_fill', 'exit_model': model}.items()):
                         raise ValueError('cached run binding mismatch')
                 return result
-            trial_identity = dispatch_trial_identity(point['yaml_sha256'], *window,
-                                                     {'execution': bindings['economics']})
+            trial_identity = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window,
+                                                                {'execution': bindings['economics']}))
+            if trial_class == 'selection':
+                trial_identity['dispatch_type'] = kind
+            trial_identity = _canonical(trial_identity)
             finish = record_dispatch(stage='true_wfo', dispatch_type=kind,
                                      trial_class=trial_class, identity_json=trial_identity)
             try:
@@ -98,9 +107,16 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             train = {}
             for point in points:
                 train[point['point_id']] = await run(f'train:{index}:{point["point_id"]}', point, train_window, 'native_bracket')
+            for point in points:
+                run_result = train[point['point_id']]
+                integrity = true_wfo.forward_trade_integrity(load(run_result['metrics']), run_result['metrics']['sha256'],
+                    load(run_result['trades']), run_result['trades']['sha256'], holding_bound_days=declaration['holding_bound_days'])
+                if not integrity['ok']:
+                    return {'verdict': 'INCONCLUSIVE', 'reason': integrity['reason'], 'evidence': None}
             selection = true_wfo.select_train(points, {p['point_id']: {
                 'metrics_bytes': load(train[p['point_id']]['metrics']),
-                'metrics_sha256': train[p['point_id']]['metrics']['sha256']} for p in points})
+                'metrics_sha256': train[p['point_id']]['metrics']['sha256']} for p in points},
+                min_trades=bindings['min_trades'])
             if selection['verdict'] == 'INCONCLUSIVE':
                 return {'verdict': 'INCONCLUSIVE', 'reason': selection['reason'], 'evidence': None}
             fold = {**window, 'holding_bound_days': declaration['holding_bound_days'], 'points': points,
@@ -110,10 +126,15 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                 native = await run(f'forward_native:{index}', winner, forward_window, 'native_bracket')
                 legacy = await run(f'forward_legacy:{index}', winner, forward_window, 'bar_close_heuristic')
                 legacy_train = await run(f'legacy_train:{index}', winner, train_window, 'bar_close_heuristic')
+                integrity = true_wfo.forward_trade_integrity(load(legacy_train['metrics']), legacy_train['metrics']['sha256'],
+                    load(legacy_train['trades']), legacy_train['trades']['sha256'], holding_bound_days=declaration['holding_bound_days'])
+                if not integrity['ok']:
+                    return {'verdict': 'INCONCLUSIVE', 'reason': integrity['reason'], 'evidence': None}
                 for result, training in ((native, train[winner['point_id']]), (legacy, legacy_train)):
                     raw, trades = load(result['metrics']), load(result['trades'])
                     integrity = true_wfo.forward_trade_integrity(raw, result['metrics']['sha256'], trades,
-                        result['trades']['sha256'], holding_bound_days=declaration['holding_bound_days'])
+                        result['trades']['sha256'], holding_bound_days=declaration['holding_bound_days'],
+                        window=forward_window)
                     if not integrity['ok']:
                         raise ValueError(integrity['reason'])
                     metrics, train_metrics = json.loads(raw), json.loads(load(training['metrics']))
@@ -123,9 +144,10 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             collected.append(fold)
         keys = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
         evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected)
+        evidence['engine_provenance'] = bindings['engine_provenance']
         expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,
                     'shortlist_policy': bindings['shortlist_policy'], 'min_trades': bindings['min_trades'],
-                    'fold_windows': windows}
+                    'fold_windows': windows, 'engine_provenance': bindings['engine_provenance']}
         ok, _, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes)
         if not ok:
             raise ValueError(reason)
