@@ -80,6 +80,22 @@ PARSE_FAILURE_EXCERPT_CHARS = 2000
 # ─── Helpers internos ─────────────────────────────────────────────────────────
 
 
+def _request_attempt_cost(provider: LLMProvider, request: Any) -> float:
+    """Estimate one attempt using its effective messages and highest known tariff."""
+    from backend.llm.catalog import get_model_info
+    from backend.llm.cost_tracker import maximum_attempt_cost
+    from backend.llm.exceptions import LLMConfigError
+
+    model_name = request.model or provider.default_model
+    model = get_model_info(provider.provider_name, model_name)
+    input_tokens = sum(provider.count_tokens(message.content, model_name)
+                       for message in request.get_effective_messages())
+    cost = maximum_attempt_cost([model], request.max_tokens, input_tokens=input_tokens)
+    if cost is None:
+        raise LLMConfigError('Cannot estimate LLM attempt cost')
+    return cost
+
+
 class _DuplicateOutcome(str, Enum):
     DUPLICATE = "duplicate"
 
