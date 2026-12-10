@@ -10,6 +10,16 @@ La política opcional `"shortlist_policy":"cribado-plateau-v1"` ordena los centr
 
 El costo comprende toda la grilla más hasta tres Replays IS. `--run-timeout-s` limita el proceso wrapper completo que ejecuta muchos replays, no cada replay por separado: dimensione el presupuesto para el conjunto. El reporte revalida el artefacto y sus métricas ligadas.
 
+## True walk-forward opt-in (`true-wfo-v1`)
+
+Después del WFO dual fijo y antes de sensibilidad, la declaración aprobada `true_wfo` agrega un gate post-mint; sin ella permanece el recorrido fijo existente. Son tres folds rolling de 10 días efectivos de train y 5 de forward, con stride de 5 días, purge y embargo por días calendario. Todo train y forward está dentro del IS de Campaign: forward **no es** el OOS final reservado. El embargo declarado debe ser al menos el holding bound. La geometría no demuestra por sí sola ausencia de fuga.
+
+En cada train, la grilla aprobada (máximo 50 puntos, K=2) corre Cribado solo para ordenar qué puntos reciben Replay fresco, con la política de shortlist aprobada y baseline `p0000`; nunca decide ganador ni verdict. Replay native selecciona el mayor `total_pnl_haircut / max_drawdown_abs` entre puntos válidos, con empate por orden de grilla. El ganador congelado corre forward con ambos modelos y otro Replay train legacy aporta el denominador de decay comparable. Cada forward exige al menos 10 trades cerrados y evidencia verificable; una posición abierta al final no puede validarse porque no se exporta su hora de entrada, y un holding mayor al bound invalida la evidencia.
+
+Por modelo, decay es `(forward_pct - train_pct) / abs(train_pct)`: PASS exige al menos 2 folds positivos y mediana mayor que -0,40; al menos uno positivo y mediana mayor que -0,60 es INCONCLUSIVE; lo demás es FAIL. Train no positivo, muestra insuficiente o métricas inválidas son inconclusos. Se verifica integridad de ambos modelos antes de combinar por severidad (`FAIL > ENGINE_ERROR > INCONCLUSIVE > PASS`); evidencia inválida falla técnicamente, no se transforma en rechazo financiero. La estabilidad entre parámetros elegidos es diagnóstico normalizado, no gate.
+
+La evidencia liga campaña, candidato, YAML, declaración, plan, ventanas y hashes de métricas/trades; el reporte rederiva selección y verdict y rehúsa discrepancias. Publica ventanas solo IS, objetivo train, forward por modelo, agregados, estabilidad y trials de selección. El ledger cuenta configuraciones seleccionadas por ventana, incluso despachos interrumpidos, y deduplica retries idénticos; los forward y el par de exit models son validación, no trials extra. La cuenta alimenta DSR, no prueba independencia estadística ni concede aprobación.
+
 ## Dual exit-model validation
 
 Until testnet proves live parity for native brackets, live defaults to bar-close exits. Campaign therefore runs both fresh Replay and WFO twice per candidate: once with native bracket exits and once with `--legacy-bar-exits`. Each model must pass the same stage gate (Replay requires VALIDATED and the declared minimum trades); metrics, equity, trades, digests and result directories are sealed separately per model. Missing Replay evidence companions fail the stage closed with `ENGINE_ERROR`.

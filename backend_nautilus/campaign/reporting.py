@@ -1154,6 +1154,83 @@ def _public_details(details, gate_id, verdict):
     return result
 
 
+def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, details, stored_verdict):
+    """Rebuild the machine's approved bindings before projecting any fold data."""
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
+    from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+
+    try:
+        params_json = candidate['params_json']
+        if (candidate['owner_approval_ts_ms'] is None or not candidate['yaml_sha256']
+                or compute_params_sha256(params_json) != candidate['approved_params_sha256']):
+            raise ValueError('missing or stale approved bindings')
+        params = json.loads(params_json)
+        declaration = params['true_wfo']
+        validate_true_wfo(declaration, params['optimization'])
+        config = validate_declaration({**params['optimization'], 'shortlist_k': params['optimization'].get('shortlist_k', 2)})
+        version = store.get_strategy_version(candidate['yaml_sha256'])
+        source = version['yaml_bytes'] if version is not None else Path(candidate['yaml_path']).read_bytes()
+        if hashlib.sha256(source).hexdigest() != candidate['yaml_sha256']:
+            raise ValueError('minted YAML mismatch')
+        plan, _ = build_grid_plan(source, config['parameters'], config['max_points'], load_strategy=parse_strategy_dict)
+        campaign = store.get_campaign_full(campaign_id)
+        specs = folds(campaign['is_from'], campaign['is_to'], purge_days=declaration['purge_days'],
+                      embargo_days=declaration['embargo_days'])
+        expected = {'campaign_id': campaign_id, 'candidate_id': candidate_id,
+                    'yaml_sha256': candidate['yaml_sha256'], 'plan_sha256': plan['plan_sha256'],
+                    'declaration_sha256': compute_params_sha256(json.dumps(declaration)),
+                    'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
+                    'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
+                    'min_trades': config['min_trades'],
+                    'fold_windows': [{'train_window': [s.is_from, s.is_to],
+                                      'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
+        evidence = details['true_wfo_evidence']
+        if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+            raise ValueError('holding bound mismatch')
+        verified_bytes = {}
+        def read_bytes(path):
+            if path not in verified_bytes:
+                verified_bytes[path] = Path(path).read_bytes()
+            return verified_bytes[path]
+        ok, verdict, reason = verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes)
+        if not ok or verdict != stored_verdict:
+            raise ValueError(reason or 'recorded verdict mismatch')
+
+        projected = []
+        winners = []
+        points_by_id = {point['point_id']: point for point in plan['points']}
+        axes = list(config['parameters'])
+        trials = set()
+        for fold in evidence['folds']:
+            trials.update((point['yaml_sha256'], *fold['train_window']) for point in plan['points'])
+            winner = fold['selection']['winner']
+            item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
+                    'selected_point_id': winner['point_id'] if winner else None,
+                    'train_objective': winner['objective'] if winner else None, 'forward': {}}
+            if winner:
+                point = points_by_id[winner['point_id']]
+                winners.append(dict(zip(axes, point['offsets'])))
+                for model in ('native', 'legacy'):
+                    run = fold['forward_' + model]
+                    sample = run['sample']
+                    metrics = json.loads(verified_bytes[run['metrics']['path']])
+                    train, forward = sample['train_pct'], sample['forward_pct']
+                    pnl = metrics.get('total_pnl_haircut')
+                    item['forward'][model] = {'pnl': pnl if type(pnl) in (int, float) and math.isfinite(pnl) else None,
+                        'pnl_pct': forward, 'decay': (forward - train) / abs(train) if train > 0 else None}
+            projected.append(item)
+        bounds = {axis: (-spec['n_steps'], spec['n_steps']) for axis, spec in config['parameters'].items()}
+        diagnostic = stability(winners, bounds) if len(winners) == 3 else None
+        return {'rule': 'true-wfo-v1', 'folds': projected, 'aggregates': dict(evidence['aggregates']),
+                'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials)}
+    except Exception as exc:
+        # The machine treats any binding or verifier failure as a technical error.
+        raise ReportIntegrityError('invalid true WFO evidence or bindings') from exc
+
+
 def build_candidate_status_report(
     store: CampaignStore, *, campaign_id: str, candidate_id: str
 ) -> CandidateStatusReport:
@@ -1186,11 +1263,11 @@ def build_candidate_status_report(
     transition_rows = store.list_transitions(candidate_id)
     # Check every linked dual row, not only the latest row selected for display.
     for gate_row in gate_rows:
-        if gate_row['gate_id'] not in ('replay', 'wfo'):
+        if gate_row['gate_id'] not in ('replay', 'wfo', 'true_wfo'):
             continue
         dual_details = _parse_details_json(candidate_id=candidate_id, gate_id=gate_row['gate_id'],
                                            details_json=gate_row['details_json'])
-        if dual_details.get('exit_models') is None:
+        if gate_row['gate_id'] != 'true_wfo' and dual_details.get('exit_models') is None:
             continue
         for transition in transition_rows:
             if transition['gate_result_id'] != gate_row['id']:
@@ -1294,6 +1371,18 @@ def build_candidate_status_report(
                 _verify_versioned_model_verdicts(gate_id, models, candidate_id=candidate_id)
 
         integrity_checked = False
+        true_wfo_public = None
+        if gate_id == 'true_wfo' and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):
+            if row['artifact_path'] is not None or row['artifact_sha256'] is not None:
+                try:
+                    artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))
+                    if artifact != details.get('true_wfo_evidence'):
+                        raise ValueError('stage artifact differs from recorded evidence')
+                except (ValueError, TypeError, UnicodeError) as exc:
+                    raise ReportIntegrityError('invalid true WFO stage artifact') from exc
+            true_wfo_public = _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate_row,
+                                                       details, stored_verdict)
+            integrity_checked = True
         if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
                 and details.get('exit_models') is not None):
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
@@ -1472,7 +1561,7 @@ def build_candidate_status_report(
             if not isinstance(reason, str) or not reason.strip():
                 raise ReportIntegrityError("paper inconclusive reason is malformed")
             # A reason alone cannot independently re-derive the verdict.
-        elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization"
+        elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id not in ("optimization", "true_wfo")
               and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value
                        and details.get('dual_verdict_rule') != 'severity-v1')):
             # Historical non-PASS replay decisions are not reclassified by today's gate.
@@ -1527,7 +1616,7 @@ def build_candidate_status_report(
                 artifact_sha256=row["artifact_sha256"] if isinstance(row["artifact_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["artifact_sha256"]) else None,
                 produced_at_ms=row["produced_at_ms"],
                 linked_to_transition=row["id"] in linked_gate_result_ids,
-                details=_public_details(details, gate_id, stored_verdict),
+                details=true_wfo_public if true_wfo_public is not None else _public_details(details, gate_id, stored_verdict),
                 integrity_checked=integrity_checked,
                 mc_stress=mc_stress,
             )
@@ -1581,6 +1670,8 @@ def build_run_report(
     oos_status = _oos_status_literal(revealed, consumed)
 
     gate_rows = store.list_gate_results(candidate_id)
+    if any(row['gate_id'] == 'true_wfo' for row in gate_rows):
+        build_candidate_status_report(store, campaign_id=campaign_id, candidate_id=candidate_id)
     latest_smoke_row = None
     for row in gate_rows:
         if row["gate_id"] != "smoke":

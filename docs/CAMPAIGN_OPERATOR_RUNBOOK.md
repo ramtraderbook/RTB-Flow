@@ -1,6 +1,6 @@
 # Campaign: guía de operación
 
-Campaign no lanza sesiones paper ni testnet, no arma mainnet y nunca ordena por PnL/WR de Cribado. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
+Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado solo puede ordenar qué puntos reciben Replay en la optimización pre-mint y dentro de cada train de true WFO; nunca decide aprobación ni verdict. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
 Preflight deriva el primer día de OI de los archivos locales e informa los días IS faltantes; no revela fechas OOS. Comprueba también cada liquidación de funding de 8 horas en IS y advierte el número y rango de las faltantes. Ambos avisos conservan los gates existentes. Para evaluar el smoke agregue `--smoke-from YYYY-MM-DD --smoke-to YYYY-MM-DD` a `preflight`: menos de tres días genera un aviso porque cero trades no es concluyente; prefiera una ventana de varios días dentro de IS.
 
@@ -13,6 +13,18 @@ Incluya en el JSON de `approve-parameters` por ejemplo `{"optimization":{"parame
 Para optar por mesetas, agregue al objeto `optimization` el campo `"shortlist_policy":"cribado-plateau-v1"`, por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"shortlist_policy":"cribado-plateau-v1","shortlist_k":3}}`. Sin ese campo se conserva `cribado-rank-v2`. La meseta solo ordena Replays; puede devolver menos de K y registra el fallback cuando no hay centros. Consulte el pipeline para sus diagnósticos y distancia.
 
 El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortlist_k + 1 + ceil(puntos de grilla / 10))`. Con OAT, el wrapper de sensibilidad recibe `--run-timeout-s × (puntos OAT + 1)` (puntos OAT excluye la baseline). Para ajustar estos presupuestos sin cambiar los demás procesos, use respectivamente `--optimization-timeout-s` y `--sensitivity-timeout-s`, positivos y en segundos. Sin la declaración correspondiente se mantiene el presupuesto original. Consulte [pipeline](CAMPAIGN_PIPELINE.md).
+
+## True WFO opt-in
+
+Para añadir true WFO después del WFO dual fijo, apruebe ambas secciones juntas en `PARAMS`, por ejemplo:
+
+```json
+{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":50,"shortlist_k":2,"min_trades":10},"true_wfo":{"holding_bound_days":1,"purge_days":1,"embargo_days":1,"budget_margin":0.2}}
+```
+
+La grilla real debe caber en 50 puntos; `shortlist_k` es 2, `embargo_days >= holding_bound_days`, y el holding máximo declarado en el YAML no puede exceder ese bound. Train/forward son ventanas IS, no el OOS reservado. El presupuesto total del wrapper es `--run-timeout-s` del comando `run`; antes de despachar se exige al menos `3 × (puntos × 20 + 40 × 100) × (1 + budget_margin)` segundos. Las referencias Rust (~100 s por día Replay y ~20 s por punto Cribado de 30 días) son aproximadas y dependen de la máquina, datos y warmup: deje margen y no las trate como SLA. El presupuesto también afecta otros procesos del comando.
+
+Cada forward se comprueba por hash y duración de trades; una posición abierta al final no puede validarse porque su hora de entrada no se exporta. Ante interrupción, revise y reanude con el mismo plan e identidad: `progress.json` bajo el directorio `_campaign_true_wfo` de `RESULTS` conserva los pasos y solo reutiliza evidencia cuyo hash y bindings verifican. Antes de reintentar confirme que no quedan procesos hijos activos; el progreso no prueba por sí mismo que hayan terminado. Véase [pipeline](CAMPAIGN_PIPELINE.md) para verdicts y contabilidad.
 
 ## Un candidato
 

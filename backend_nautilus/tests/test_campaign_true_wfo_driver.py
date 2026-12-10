@@ -244,6 +244,58 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case):
     assert row['verdict'] == {'pass': 'PASS', 'no_winner': 'FAIL'}.get(case, 'ENGINE_ERROR'), row['details_json']
     assert store.get_candidate('d')['state'] == {'pass': 'TRUE_WFO_PASSED',
         'no_winner': 'CANDIDATE_REJECTED'}.get(case, 'WFO_PASSED')
+    if case == 'pass':
+        from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+        from backend_nautilus.campaign.errors import ReportIntegrityError
+        report = build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+        panel = next(s for s in report.stages if s.gate_id == 'true_wfo')
+        assert panel.integrity_checked and panel.details['verdict'] == 'PASS'
+        assert len(panel.details['folds']) == 3
+        first = panel.details['folds'][0]
+        assert first['selected_point_id'] == 'p0001'
+        assert first['train_window'] == folds[0]['train_window']
+        assert first['forward_window'] == folds[0]['forward_window']
+        assert first['train_objective'] == folds[0]['selection']['winner']['objective']
+        assert first['forward']['native']['pnl'] == 18
+        assert first['forward']['native']['pnl_pct'] == 18
+        assert first['forward']['legacy']['decay'] == pytest.approx(-0.1)
+        assert panel.details['aggregates'] == {'native': 'PASS', 'legacy': 'PASS'}
+        assert panel.details['parameter_stability'] is not None
+        assert panel.details['selection_trials'] > 0
+        build_run_report(store, campaign_id='c', candidate_id='d')
+        original = row['details_json']
+        for mutation in ('selection', 'verdict', 'fold'):
+            changed = json.loads(original)
+            ev = changed['true_wfo_evidence']
+            if mutation == 'selection':
+                ev['folds'][0]['selection']['winner']['point_id'] = 'p0000'
+            elif mutation == 'verdict':
+                ev['verdict'] = 'FAIL'
+            else:
+                ev['folds'][0]['forward_native']['sample']['forward_pct'] = 999
+            store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(changed), gate_id))
+            for reporter in (build_candidate_status_report, build_run_report):
+                with pytest.raises(ReportIntegrityError):
+                    reporter(store, campaign_id='c', candidate_id='d')
+        store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (original, gate_id))
+        metrics_path = Path(folds[0]['forward_native']['metrics']['path'])
+        metrics_bytes = metrics_path.read_bytes()
+        metrics_path.write_bytes(b'{}')
+        for reporter in (build_candidate_status_report, build_run_report):
+            with pytest.raises(ReportIntegrityError):
+                reporter(store, campaign_id='c', candidate_id='d')
+        metrics_path.write_bytes(metrics_bytes)
+        store._conn.execute("UPDATE campaign_transitions SET to_state='CANDIDATE_REJECTED' WHERE gate_result_id=?", (gate_id,))
+        for reporter in (build_candidate_status_report, build_run_report):
+            with pytest.raises(ReportIntegrityError):
+                reporter(store, campaign_id='c', candidate_id='d')
+    if case == 'no_winner':
+        from backend_nautilus.campaign.reporting import build_candidate_status_report
+        report = build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+        panel = next(s for s in report.stages if s.gate_id == 'true_wfo')
+        assert panel.integrity_checked and panel.verdict == 'FAIL'
+        assert panel.details['folds'][0]['selected_point_id'] is None
+        assert panel.details['parameter_stability'] is None
     store.close()
 
 
