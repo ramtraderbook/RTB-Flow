@@ -215,7 +215,7 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.funnel import FunnelNotReady, FunnelStore
 from backend_nautilus.campaign.stage_runs import (StageRunStore, dual_replay_evidence_ref, verified_dual_replay,
     dual_wfo_evidence_ref, verified_dual_wfo, wfo_exit_model_matches)
-from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore, execution_config_from_metrics
+from backend_nautilus.campaign.search_cost import IDENTITY_VERSION as SEARCH_IDENTITY_VERSION, SearchCostStore, execution_config_from_metrics, dispatch_trial_identity
 from backend_nautilus.campaign.process_identity import ProbeError, SystemProcessProbe
 
 SPAWNING_GATES = frozenset({"cribado", "replay", "oos", "wfo", "sensitivity"})
@@ -571,6 +571,7 @@ class CampaignDriver:
         self._active_run = None
         self._job_started = False
         self._active_job = None
+        self._pending_dispatch = None
         self._defer_job_cleanup = defer_job_cleanup
         self._campaign_id = campaign_id
         self._candidate_id = candidate_id
@@ -1209,7 +1210,19 @@ class CampaignDriver:
             temporary.unlink(missing_ok=True)
         return str(target), artifact
 
-    async def _evaluate_backtest_family(
+    async def _finish_dispatch_evaluation(self, fn, *args, **kwargs):
+        try:
+            result = await fn(*args, **kwargs)
+        except BaseException:
+            self._finish_dispatch('ENGINE_ERROR')
+            raise
+        self._finish_dispatch(result.verdict.value)
+        return result
+
+    async def _evaluate_backtest_family(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._evaluate_backtest_family_impl, *args, **kwargs)
+
+    async def _evaluate_backtest_family_impl(
         self,
         gate,
         gate_id: str,
@@ -1346,7 +1359,10 @@ class CampaignDriver:
             )
         return min_trades
 
-    async def _run_oos_gate(
+    async def _run_oos_gate(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._run_oos_gate_impl, *args, **kwargs)
+
+    async def _run_oos_gate_impl(
         self,
         ctx: GateContext,
         minted_yaml_sha256: Optional[str],
@@ -1415,7 +1431,10 @@ class CampaignDriver:
                                              'metrics_sha256': result.artifact_sha256,
                                              'digests': {name: ref['sha256'] for name, ref in companions.items()}}})
 
-    async def _evaluate_wfo(
+    async def _evaluate_wfo(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._evaluate_wfo_impl, *args, **kwargs)
+
+    async def _evaluate_wfo_impl(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float,
         legacy_bar_exits: bool = False,
     ) -> GateResult:
@@ -1449,7 +1468,10 @@ class CampaignDriver:
         result = gate.evaluate(ctx, wfo_json_path=snapshot)
         return replace(result, details={**result.to_plain_dict(), 'source_path': source_path})
 
-    async def _evaluate_sensitivity(
+    async def _evaluate_sensitivity(self, *args, **kwargs):
+        return await self._finish_dispatch_evaluation(self._evaluate_sensitivity_impl, *args, **kwargs)
+
+    async def _evaluate_sensitivity_impl(
         self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
     ) -> GateResult:
         """Phase 8 (`campaign-governance-layer`): a diferencia del resto de
@@ -1846,6 +1868,25 @@ class CampaignDriver:
             raise _BriefExecutionError(f"brief_json is not valid JSON ({exc})") from exc
         return brief_execution_argv(brief, stage=stage)
 
+    def _finish_dispatch(self, outcome):
+        if self._pending_dispatch is not None:
+            self._store.record_dispatch_outcome(self._pending_dispatch, outcome, self._clock())
+            self._pending_dispatch = None
+
+    async def _ledger_spawn(self, stage, dispatch_type, date_from, date_to, **kwargs):
+        candidate = self._store.get_candidate(self._candidate_id)
+        campaign = self._store.get_campaign_full(self._campaign_id)
+        identity = dispatch_trial_identity(candidate['yaml_sha256'], date_from, date_to,
+                                           json.loads(campaign['brief_json']))
+        self._pending_dispatch = self._store.record_dispatch_started(
+            self._campaign_id, self._candidate_id, stage, dispatch_type, identity,
+            'selection' if stage in ('cribado', 'replay') else 'validation', self._clock())
+        try:
+            return await self._jobs.spawn(**kwargs)
+        except (HTTPException, OSError):
+            self._finish_dispatch('not_started')
+            raise
+
     async def _spawn_backtest(
         self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float,
         legacy_bar_exits: bool = False,
@@ -1925,7 +1966,7 @@ class CampaignDriver:
         _assert_no_cache_flag_for_stage(gate_id, cmd_args)
 
         try:
-            job = await self._jobs.spawn(
+            job = await self._ledger_spawn(gate_id, 'legacy' if legacy_bar_exits else 'native', date_from, date_to,
                 cli_script=_BACKTEST_CLI,
                 cmd_args=cmd_args,
                 output_filename_prefix="backtest",
@@ -1997,7 +2038,7 @@ class CampaignDriver:
             cmd_args.append('--legacy-bar-exits')
         _assert_no_cache_flag_for_stage("wfo", cmd_args)
         try:
-            job = await self._jobs.spawn(
+            job = await self._ledger_spawn('wfo', 'legacy' if legacy_bar_exits else 'native', date_from, date_to,
                 cli_script=_WFO_CLI,
                 cmd_args=cmd_args,
                 output_filename_prefix="wfo",
@@ -2072,7 +2113,8 @@ class CampaignDriver:
                         *cmd_args]
         _assert_no_cache_flag_for_stage("sensitivity", cmd_args)
         try:
-            job = await self._jobs.spawn(
+            date_from, date_to = self._store.get_in_sample_window(self._campaign_id)
+            job = await self._ledger_spawn('sensitivity', 'oat' if oat_declaration is not None else 'robustness', date_from, date_to,
                 cli_script=cli_script,
                 cmd_args=cmd_args,
                 output_filename_prefix="robustness",

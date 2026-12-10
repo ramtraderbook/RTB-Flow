@@ -220,7 +220,9 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
         try:
             result = runner([sys.executable, str(_PROJECT_ROOT / 'scripts' / 'run_campaign_optimization.py'),
                              '--yaml', str(staged), '--opt-json', json.dumps(declaration, sort_keys=True, separators=(',', ':')),
-                             '--is-from', is_window[0], '--is-to', is_window[1], '--out-dir', str(out)],
+                             '--is-from', is_window[0], '--is-to', is_window[1], '--out-dir', str(out),
+                             '--db-path', str(db_path or store._db_path), '--campaign-id', campaign_id,
+                             '--candidate-id', candidate_id, '--timestamp', str(timestamp)],
                             cwd=_PROJECT_ROOT, text=True, capture_output=True, check=False)
             returncode = result.returncode
         except subprocess.TimeoutExpired:

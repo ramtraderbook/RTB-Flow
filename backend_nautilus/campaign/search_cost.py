@@ -26,6 +26,21 @@ def execution_config_from_metrics(payload):
     """Project only candidate-defining economics, never producer metadata."""
     return {key: payload[key] for key in _CANDIDATE_ECONOMICS if key in payload}
 
+def dispatch_trial_identity(yaml_sha256, window_from, window_to, brief):
+    """Canonical dispatch identity from the approved brief, not producer metadata."""
+    if not isinstance(brief, dict) or not isinstance(brief.get('execution', {}), dict):
+        raise ValueError('invalid execution brief')
+    execution = brief.get('execution', {})
+    config = {key: execution[key] for key in _CANDIDATE_ECONOMICS if key in execution}
+    if brief.get('reference_capital') is not None:
+        if 'capital' in config and config['capital'] != brief['reference_capital']:
+            raise ValueError('conflicting capital declarations')
+        config['capital'] = brief['reference_capital']
+    return json.dumps({'yaml_sha256': yaml_sha256, 'window_from': window_from,
+                       'window_to': window_to, 'execution_config': config},
+                      sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 

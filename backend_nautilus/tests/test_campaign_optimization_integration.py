@@ -120,16 +120,24 @@ class _Child:
         self.kwargs = kwargs
         get = lambda flag: command[command.index(flag) + 1]
         args = Namespace(yaml=get('--yaml'), opt_json=get('--opt-json'), is_from=get('--is-from'),
-                         is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None)
+                         is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None,
+                         db_path=get('--db-path'), campaign_id=get('--campaign-id'),
+                         candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')))
 
         def backtest(cmd):
+            with CampaignStore(args.db_path) as ledger:
+                rows = ledger.list_dispatches(args.campaign_id)
+                assert rows and rows[-1]['outcome'] is None
+                assert rows[-1]['trial_class'] == 'selection'
             g = lambda flag: cmd[cmd.index(flag) + 1]
+            assert float(g('--capital')) == 1000
+            assert json.loads(rows[-1]['trial_identity'])['execution_config']['capital'] == 1000
             out = Path(g('--output'))
             crib = '--use-nautilus-cache' in cmd
             data = (Path(g('--strategies-dir')) / (g('--strategy') + '.yaml')).read_bytes()
             metrics = {'strategy_yaml_sha256': _sha(data), 'date_from': g('--from'), 'date_to': g('--to'),
                        'total_trades': 20, 'total_pnl_haircut': 10 if crib else self.replay_pnl(data),
-                       'max_drawdown_abs': 2, 'initial_capital': 500.0, 'leverage': 5, 'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01, 'result_class': 'SCREENING' if crib else 'VALIDATED',
+                       'max_drawdown_abs': 2, 'initial_capital': 1000.0, 'leverage': 5, 'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01, 'result_class': 'SCREENING' if crib else 'VALIDATED',
                        'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill'}
             out.mkdir(parents=True, exist_ok=True)
             (out / 'metrics.json').write_text(json.dumps(metrics))
@@ -187,6 +195,9 @@ def test_checkpoint_promotes_winner_counts_trials_and_skips_on_resume(opt_env):
     assert len(rows) == 1 and rows[0]['verdict'] == 'PASS'
     dispatches = json.loads(rows[0]['details_json'])['dispatches']
     assert {d['phase'] for d in dispatches} == {'cribado', 'replay'}
+    ledger_rows = store.list_dispatches('c')
+    assert len(ledger_rows) == len(dispatches)
+    assert all(row['outcome'] == 'PASS' for row in ledger_rows)
     assert len([d for d in dispatches if d['phase'] == 'cribado']) == 3
     # Resume on the promoted version never re-optimizes around its own winner.
     again = checkpoint.run_checkpoint(
