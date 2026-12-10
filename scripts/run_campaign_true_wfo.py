@@ -95,6 +95,12 @@ def execute(args, runner=None):
                     'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': digest(grid_source), 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),
                     'min_trades': optimization['min_trades'], 'economics': economics, 'replay_identity': identity,
                     'engine_provenance': engine_identity()}
+        if artifact.exists():
+            previous = json.loads(artifact.read_bytes())
+            if not isinstance(previous, dict):
+                raise ValueError('invalid existing true WFO artifact')
+            if previous.get('rule') == 'true-wfo-v1' and previous.get('verdict') in ('PASS', 'FAIL'):
+                raise ValueError('existing terminal true WFO evidence')
         out.mkdir(parents=True, exist_ok=True)
         progress_path = out / 'progress.json'
         try:
@@ -182,13 +188,15 @@ def execute(args, runner=None):
             is_window=[args.is_from, args.is_to], bindings=bindings, spawn_cribado=cribado, spawn_replay=replay,
             record_dispatch=record_dispatch, progress=progress, budget_limit_s=args.run_timeout_s,
             read_bytes=lambda path: Path(path).read_bytes(), persist_progress=persist))
+        if result.get('verdict') == 'ENGINE_ERROR':
+            raise ValueError(result.get('reason') or 'true WFO engine error')
         if result.get('rule') == 'true-wfo-v1':
             from backend_nautilus.campaign.authoring import compute_params_sha256
             result['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
         if replay_identity(args.is_from, args.is_to) != identity or engine_identity() != bindings['engine_provenance']:
             raise ValueError('replay or engine identity changed')
         atomic_json(artifact, result)
-        return 1 if result.get('verdict') == 'ENGINE_ERROR' else 0
+        return 0
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

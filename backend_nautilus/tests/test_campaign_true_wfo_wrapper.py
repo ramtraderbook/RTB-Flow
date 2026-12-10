@@ -63,8 +63,12 @@ def test_produces_evidence_and_resumes(setup):
     assert true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes(), initial_capital=1000) == (True, 'PASS', '')
     assert len({c[c.index('--strategies-dir') + 1] for c in runner.calls}) == 3
     runner.calls.clear()
-    assert wrapper.execute(setup, runner) == 0
+    artifact = Path(setup.out_dir, 'true_wfo.json')
+    progress = Path(setup.out_dir, 'progress.json')
+    before = artifact.read_bytes(), progress.read_bytes()
+    assert wrapper.execute(setup, runner) == 1
     assert runner.calls == []
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
 
 
 def test_engine_change_rejects_progress(setup, monkeypatch):

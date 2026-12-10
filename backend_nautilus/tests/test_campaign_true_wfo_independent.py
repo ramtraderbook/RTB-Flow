@@ -123,6 +123,12 @@ def test_report_counts_reconstructed_selection_trials(env):
     panel = next(stage for stage in report.stages if stage.gate_id == 'true_wfo')
     evidence = json.loads(store.list_gate_results('d')[-1]['details_json'])['true_wfo_evidence']
     assert panel.details['selection_trials'] == evidence['dsr']['n_trials'] == 15
+    dispatches = store.list_dispatches('c')
+    assert sum(row['trial_class'] == 'selection' for row in dispatches) == 15
+    assert sum(row['trial_class'] == 'validation' for row in dispatches) == 9
+    for fold, projected in zip(evidence['folds'], panel.details['folds']):
+        for window in (fold['train_window'], fold['forward_window'], projected['train_window'], projected['forward_window']):
+            assert window[1] < '2026-05-01'
 
 
 def test_report_refuses_changed_reference_capital(env):
@@ -200,3 +206,87 @@ def test_atomic_replace_failure_cleans_temp(tmp_path, monkeypatch):
         wrapper.atomic_json(path, {'new': True})
     assert path.read_bytes() == b'old'
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize('case', ['provenance', 'progress', 'context', 'terminal'])
+def test_refusal_preserves_sealed_outputs(setup, monkeypatch, capsys, case):
+    import sys
+    from pathlib import Path
+    from scripts import run_campaign_true_wfo as wrapper
+    monkeypatch.setattr(wrapper, 'parse_strategy_dict', lambda x: x)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                  'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: dict(provenance))
+    monkeypatch.setattr(sys.modules[Runner.__module__], 'wrapper', wrapper)
+    runner = Runner()
+    assert wrapper.execute(setup, runner) == 0
+    artifact = Path(setup.out_dir, 'true_wfo.json')
+    progress = Path(setup.out_dir, 'progress.json')
+    if case == 'provenance':
+        provenance['nautilus_version'] = 'changed'
+    elif case == 'progress':
+        data = json.loads(progress.read_bytes())
+        data['identity'] = 'invalid'
+        progress.write_text(json.dumps(data))
+    elif case == 'context':
+        setup.db_path = 'db'
+    before = artifact.read_bytes(), progress.read_bytes()
+    runner.calls.clear()
+    assert wrapper.execute(setup, runner) == 1
+    assert capsys.readouterr().err
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert not runner.calls
+
+
+def test_runner_engine_error_preserves_existing_artifact(setup, monkeypatch, capsys):
+    from pathlib import Path
+    from scripts import run_campaign_true_wfo as wrapper
+    monkeypatch.setattr(wrapper, 'parse_strategy_dict', lambda x: x)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'}, 'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+    async def fail(**kwargs):
+        return {'verdict': 'ENGINE_ERROR', 'reason': 'injected failure'}
+    monkeypatch.setattr(wrapper, 'run_true_wfo', fail)
+    out = Path(setup.out_dir)
+    out.mkdir()
+    artifact = out / 'true_wfo.json'
+    artifact.write_bytes(b'{"status":"pending"}')
+    assert wrapper.execute(setup, Runner()) == 1
+    assert 'injected failure' in capsys.readouterr().err
+    assert artifact.read_bytes() == b'{"status":"pending"}'
+    assert not (out / 'progress.json').exists()
+
+
+def test_forward_outcome_flip_never_changes_train_selection(tmp_path):
+    from pathlib import Path
+    from backend_nautilus.campaign import true_wfo
+    from backend_nautilus.tests.test_campaign_true_wfo_driver import _stage_fixture
+    results = []
+    for i, forward in enumerate((18, -10)):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        folds = _stage_fixture(folder, forward=forward)
+        evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
+            yaml_sha256='hash', plan_sha256='plan', folds=folds, initial_capital=500,
+            read_bytes=lambda path: Path(path).read_bytes())
+        results.append(evidence)
+    assert [f['selection'] for f in results[0]['folds']] == [f['selection'] for f in results[1]['folds']]
+    assert (results[0]['verdict'], results[1]['verdict']) == ('PASS', 'FAIL')
+    assert all(f[key][1] < '2026-05-01' for result in results for f in result['folds'] for key in ('train_window', 'forward_window'))
+
+
+def test_combined_tamper_is_refused(env):
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    assert run(env, WrapperRunner(), [])['state'] == 'TRUE_WFO_PASSED'
+    store = env[2]
+    row = store.list_gate_results('d')[-1]
+    details = json.loads(row['details_json'])
+    evidence = details['true_wfo_evidence']
+    evidence['folds'][0]['selection']['winner']['point_id'] = 'p0000'
+    evidence['folds'][0]['forward_native']['sample']['forward_pct'] = 999
+    evidence['dsr']['n_trials'] = 9
+    store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), row['id']))
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='c', candidate_id='d')

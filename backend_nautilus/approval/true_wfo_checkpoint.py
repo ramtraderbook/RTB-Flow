@@ -120,8 +120,8 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
         out = work_dir(results_root, campaign_id, candidate_id, digest)
         out.mkdir(parents=True, exist_ok=True)
         artifact = out / 'true_wfo.json'
-        # Never accept an artifact from a previous invocation; progress is retained.
-        artifact.write_text('{"status":"pending"}', encoding='utf-8')
+        # Preserve previous evidence; an unchanged artifact cannot certify this invocation.
+        previous_artifact = artifact.read_bytes() if artifact.exists() else None
         previous = {row['dispatch_id'] for row in store.list_dispatches(campaign_id)}
         try:
             result = runner([sys.executable, str(_PROJECT_ROOT / 'scripts' / 'run_campaign_true_wfo.py'),
@@ -141,6 +141,8 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             if code != 0:
                 raise ValueError(f'wrapper exit {code}')
             raw = artifact.read_bytes()
+            if raw == previous_artifact:
+                raise ValueError('wrapper did not produce fresh evidence')
             evidence = json.loads(raw)
             verdict = Verdict(evidence['verdict'])
             if verdict in (Verdict.PASS, Verdict.FAIL):
