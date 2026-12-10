@@ -5,6 +5,8 @@ import json
 import pytest
 
 from backend_nautilus.campaign.true_wfo import pre_mint_base_yaml
+from backend_nautilus.tests.test_campaign_true_wfo_wrapper import setup, Runner
+from backend_nautilus.tests.test_campaign_true_wfo_checkpoint import env, run, WrapperRunner
 
 
 def test_followup_base_cannot_be_relabelled_as_no_promotion():
@@ -63,3 +65,107 @@ def test_verified_forward_trades_are_never_read_twice(tmp_path):
     assert true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=substituted,
                                           initial_capital=500) == (True, 'PASS', '')
     assert len(calls) == 1
+
+
+def test_partial_cribado_cannot_advance(setup, monkeypatch):
+    from pathlib import Path
+    from scripts import run_campaign_true_wfo as wrapper
+    monkeypatch.setattr(wrapper, 'parse_strategy_dict', lambda x: x)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'}, 'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+
+    class PartialRunner(Runner):
+        def __call__(self, command):
+            result = super().__call__(command)
+            if '--use-nautilus-cache' in command:
+                path = Path(command[command.index('--output') + 1], 'metrics.json')
+                metrics = json.loads(path.read_bytes())
+                metrics.update(days_requested=10, days_covered=9, days_missing=['2026-01-03'])
+                path.write_text(json.dumps(metrics))
+            return result
+    runner = PartialRunner()
+    wrapper.execute(setup, runner)
+    result = json.loads(Path(setup.out_dir, 'true_wfo.json').read_bytes())
+    assert result['verdict'] == 'INCONCLUSIVE'
+    assert all('--use-nautilus-cache' in command for command in runner.calls)
+
+
+def test_refused_window_preserves_outputs(setup, monkeypatch, capsys):
+    from pathlib import Path
+    from backend_nautilus.campaign import store
+    from scripts import run_campaign_true_wfo as wrapper
+
+    class Ledger:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def get_campaign_full(self, campaign):
+            return {'is_from': '2026-01-02', 'is_to': '2026-04-30'}
+        def get_candidate_full(self, candidate): return {'campaign_id': 'c'}
+    monkeypatch.setattr(store, 'CampaignStore', Ledger)
+    setup.db_path, setup.campaign_id, setup.candidate_id, setup.timestamp = 'db', 'c', 'd', 1
+    out = Path(setup.out_dir)
+    out.mkdir()
+    artifact, progress = out / 'true_wfo.json', out / 'progress.json'
+    artifact.write_bytes(b'old-artifact')
+    progress.write_bytes(b'old-progress')
+    assert wrapper.execute(setup, Runner()) == 1
+    assert 'campaign IS window mismatch' in capsys.readouterr().err
+    assert artifact.read_bytes() == b'old-artifact'
+    assert progress.read_bytes() == b'old-progress'
+
+
+def test_report_counts_reconstructed_selection_trials(env):
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    assert run(env, WrapperRunner(), [])['state'] == 'TRUE_WFO_PASSED'
+    store = env[2]
+    report = build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+    panel = next(stage for stage in report.stages if stage.gate_id == 'true_wfo')
+    evidence = json.loads(store.list_gate_results('d')[-1]['details_json'])['true_wfo_evidence']
+    assert panel.details['selection_trials'] == evidence['dsr']['n_trials'] == 15
+
+
+def test_report_refuses_changed_reference_capital(env):
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    store = env[2]
+    assert run(env, WrapperRunner(), [])['state'] == 'TRUE_WFO_PASSED'
+    brief = json.loads(store.get_campaign_full('c')['brief_json'])
+    brief['reference_capital'] = 1000
+    store._conn.execute('UPDATE campaigns SET brief_json=? WHERE campaign_id=?', (json.dumps(brief), 'c'))
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+
+
+def test_trial_identity_binds_reference_capital(setup, monkeypatch):
+    from pathlib import Path
+    from backend_nautilus.campaign import store
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from scripts import run_campaign_true_wfo as wrapper
+    monkeypatch.setattr(wrapper, 'parse_strategy_dict', lambda x: x)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'}, 'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+    params = json.dumps({'optimization': json.loads(setup.opt_json), 'true_wfo': json.loads(setup.true_wfo_json)})
+    identities = []
+    class Ledger:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def _promotion_history(self, candidate): return []
+        def list_gate_results(self, candidate): return []
+        def get_campaign_full(self, campaign):
+            return {'brief_json': json.dumps({'reference_capital': 831, 'execution': {'leverage': 2}}),
+                    'is_from': '2026-01-01', 'is_to': '2026-04-30'}
+        def get_candidate_full(self, candidate):
+            return {'campaign_id': 'c', 'yaml_sha256': hashlib.sha256(Path(setup.yaml).read_bytes()).hexdigest(),
+                    'params_json': params, 'approved_params_sha256': compute_params_sha256(params), 'owner_approval_ts_ms': 1}
+        def record_dispatch_started(self, campaign, candidate, stage, kind, identity, trial_class, timestamp):
+            identities.append(json.loads(identity))
+            return len(identities)
+        def record_dispatch_outcome(self, *args): pass
+    monkeypatch.setattr(store, 'CampaignStore', Ledger)
+    import sys
+    monkeypatch.setattr(sys.modules[Runner.__module__], 'wrapper', wrapper)
+    setup.db_path, setup.campaign_id, setup.candidate_id, setup.timestamp = 'db', 'c', 'd', 1
+    assert wrapper.execute(setup, Runner()) == 0
+    assert identities and all(identity['execution_config']['capital'] == 831 for identity in identities)

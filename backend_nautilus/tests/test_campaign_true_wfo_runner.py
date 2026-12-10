@@ -39,7 +39,8 @@ def harness(tmp_path):
                    'indicator_engine': bindings['engine_provenance']['indicator_engine'],
                    'cache_stats': {'code_hash': bindings['engine_provenance']['cache_code_hash']} }
         if model is None:
-            metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage')
+            metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage',
+                           days_requested=10, days_covered=10, days_missing=[])
             metrics.pop('exit_model')
             metrics.pop('native_open_trades')
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms

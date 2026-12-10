@@ -30,6 +30,19 @@ def budget_admitted(points, margin, limit, *, replay_seconds_per_day=100, cribad
                            cribado_seconds_per_point=cribado_seconds_per_point) <= limit
 
 
+def complete_cribado_coverage(metrics, window):
+    from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
+    try:
+        start, end = (_date_str_to_epoch_ms(day) for day in window)
+        days = (end - start) // 86400000 + 1
+        return (days > 0 and type(metrics.get('days_requested')) is int
+                and type(metrics.get('days_covered')) is int
+                and metrics['days_requested'] == metrics['days_covered'] == days
+                and metrics.get('days_missing') == [])
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def order_train(points, cribado_metrics, *, policy='cribado-rank-v2', min_trades=10):
     if not 1 <= len(points) <= 50 or points[0].get('point_id') != 'p0000':
         raise ValueError('invalid grid')
@@ -261,6 +274,14 @@ def brief_initial_capital(brief):
     return float(argv[argv.index('--capital') + 1]) if '--capital' in argv else 500.0
 
 
+def brief_trial_economics(brief):
+    brief_initial_capital(brief)
+    execution = dict(brief.get('execution', {}))
+    if 'reference_capital' in brief:
+        execution['capital'] = float(brief['reference_capital'])
+    return execution
+
+
 def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256, folds,
                          initial_capital, read_bytes):
     """Bind already collected fold evidence and derive its verdicts."""
@@ -297,7 +318,8 @@ def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256,
     combined = (Verdict.FAIL if complete and no_winner else
                 combine_verdicts(Verdict(aggregates['native']), Verdict(aggregates['legacy']), integrity_ok=complete))
     return {'campaign_id': campaign_id, 'candidate_id': candidate_id, 'yaml_sha256': yaml_sha256,
-            'plan_sha256': plan_sha256, 'folds': folds, 'aggregates': aggregates, 'dsr': inputs,
+            'plan_sha256': plan_sha256, 'capital_sha256': hashlib.sha256(json.dumps(float(initial_capital)).encode()).hexdigest(),
+            'folds': folds, 'aggregates': aggregates, 'dsr': inputs,
             'verdict': combined.value, 'rule': 'true-wfo-v1'}
 
 
@@ -314,6 +336,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 or ('declaration_sha256' in expected
                     and evidence.get('declaration_sha256') != expected['declaration_sha256'])):
             return reject('binding mismatch')
+        if evidence.get('capital_sha256') != hashlib.sha256(json.dumps(float(initial_capital)).encode()).hexdigest():
+            return reject('capital binding mismatch')
         if evidence.get('base_yaml_sha256') != expected['base_yaml_sha256']:
             return reject('base YAML binding mismatch')
         provenance = evidence['engine_provenance']
@@ -377,6 +401,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             cribado = {point_id: json.loads(load(ref)) for point_id, ref in fold['cribado'].items()}
             for point_id, metrics in cribado.items():
                 check_metrics(metrics, approved[point_id], fold['train_window'], None)
+                if not complete_cribado_coverage(metrics, fold['train_window']):
+                    return reject('incomplete cribado coverage')
             chosen = order_train(grid, cribado, policy=expected['shortlist_policy'],
                                  min_trades=expected['min_trades'])
             if [p['point_id'] for p in points] != chosen:

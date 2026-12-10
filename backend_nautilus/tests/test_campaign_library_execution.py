@@ -287,6 +287,8 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
                 provenance = wrapper.engine_identity()
                 metrics['indicator_engine'] = provenance['indicator_engine']
                 metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+                if crib:
+                    metrics.update(days_requested=10, days_covered=10, days_missing=[])
                 out = Path(g('--output'))
                 from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
                 timestamp = _date_str_to_epoch_ms(g('--from'))

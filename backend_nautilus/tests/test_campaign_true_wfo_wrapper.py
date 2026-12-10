@@ -39,6 +39,8 @@ class Runner:
         provenance = wrapper.engine_identity()
         metrics['indicator_engine'] = provenance['indicator_engine']
         metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+        if crib:
+            metrics.update(days_requested=10, days_covered=10, days_missing=[])
         out = Path(get('--output'))
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
         timestamp = _date_str_to_epoch_ms(get('--from'))

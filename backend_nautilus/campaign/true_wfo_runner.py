@@ -98,7 +98,10 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             for point in plan_points:
                 result = await run(f'cribado:{index}:{point["point_id"]}', point, train_window)
                 cribado[point['point_id']] = result['metrics']
-            ordered = true_wfo.order_train(plan_points, {p: json.loads(load(ref)) for p, ref in cribado.items()},
+            cribado_metrics = {p: json.loads(load(ref)) for p, ref in cribado.items()}
+            if not all(true_wfo.complete_cribado_coverage(m, train_window) for m in cribado_metrics.values()):
+                return {'verdict': 'INCONCLUSIVE', 'reason': 'incomplete cribado coverage', 'evidence': None}
+            ordered = true_wfo.order_train(plan_points, cribado_metrics,
                                            policy=bindings['shortlist_policy'], min_trades=bindings['min_trades'])
             points = [by_id[p] for p in ordered]
             train = {}

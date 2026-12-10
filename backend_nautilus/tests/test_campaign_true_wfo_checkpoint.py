@@ -80,6 +80,7 @@ class WrapperRunner:
             metrics['indicator_engine'] = provenance['indicator_engine']
             metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
             if crib:
+                metrics.update(days_requested=10, days_covered=10, days_missing=[])
                 for key in ('maker_fees_pct', 'exit_model', 'native_open_trades'):
                     metrics.pop(key)
             out = Path(g('--output'))

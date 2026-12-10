@@ -3,7 +3,9 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,14 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def atomic_json(path, value):
+    payload = json.dumps(value, sort_keys=True, allow_nan=False).encode('utf-8')
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write(payload)
+        temporary = handle.name
+    os.replace(temporary, path)
+
+
 def engine_identity():
     from backend_nautilus.campaign.true_wfo import runtime_engine_provenance
     return runtime_engine_provenance()
@@ -32,9 +42,7 @@ def execute(args, runner=None):
         out = Path(args.out_dir).resolve()
         if out == (ROOT / 'data').resolve() or (ROOT / 'data').resolve() in out.parents:
             raise ValueError('output cannot be in production data')
-        out.mkdir(parents=True, exist_ok=True)
         artifact = out / 'true_wfo.json'
-        artifact.write_text('{"status":"running"}', encoding='utf-8')
         context = [getattr(args, key, None) for key in ('db_path', 'campaign_id', 'candidate_id', 'timestamp')]
         if any(x is None for x in context) and any(x is not None for x in context):
             raise ValueError('incomplete campaign ledger context')
@@ -73,13 +81,14 @@ def execute(args, runner=None):
                 grid_source = pre_mint_base_yaml(store, context[1], context[2], source, candidate['yaml_sha256'])
         plan, files = build_grid_plan(grid_source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
         identity = replay_identity(args.is_from, args.is_to)
-        economics = brief.get('execution', {}) if brief is not None else {k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}
-        from backend_nautilus.campaign.true_wfo import brief_initial_capital
+        from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
+        economics = brief_trial_economics(brief) if brief is not None else {k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}
         initial_capital = brief_initial_capital(brief if brief is not None else {'execution': economics})
         bindings = {'initial_capital': initial_capital, 'campaign_id': context[1], 'candidate_id': context[2], 'yaml_sha256': digest(source),
                     'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': digest(grid_source), 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),
                     'min_trades': optimization['min_trades'], 'economics': economics, 'replay_identity': identity,
                     'engine_provenance': engine_identity()}
+        out.mkdir(parents=True, exist_ok=True)
         progress_path = out / 'progress.json'
         try:
             progress = json.loads(progress_path.read_bytes())
@@ -88,7 +97,7 @@ def execute(args, runner=None):
         except FileNotFoundError:
             progress = {}
         def persist():
-            progress_path.write_text(json.dumps(progress, sort_keys=True, allow_nan=False), encoding='utf-8')
+            atomic_json(progress_path, progress)
         if runner is None:
             runner = ChildBinding().run
         active = {}
@@ -171,7 +180,7 @@ def execute(args, runner=None):
             result['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
         if replay_identity(args.is_from, args.is_to) != identity or engine_identity() != bindings['engine_provenance']:
             raise ValueError('replay or engine identity changed')
-        artifact.write_text(json.dumps(result, sort_keys=True, allow_nan=False), encoding='utf-8')
+        atomic_json(artifact, result)
         return 1 if result.get('verdict') == 'ENGINE_ERROR' else 0
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         print(str(exc), file=sys.stderr)

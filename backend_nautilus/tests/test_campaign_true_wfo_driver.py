@@ -61,7 +61,8 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
                                        'date_to': train_window[1], 'result_class': 'SCREENING',
                                        'execution_mode': 'compat_fixed_slippage',
                                        'indicator_engine': PROVENANCE['indicator_engine'],
-                                       'cache_stats': {'code_hash': PROVENANCE['cache_code_hash']}})
+                                       'cache_stats': {'code_hash': PROVENANCE['cache_code_hash']},
+                                       'days_requested': 10, 'days_covered': 10, 'days_missing': []})
                    for n, p in enumerate(grid or points)}
         def run(name, point, model, pct):
             metrics = {'total_trades': 10, 'total_pnl_haircut': pct, 'total_pnl_pct_haircut': pct,
