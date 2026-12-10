@@ -50,9 +50,11 @@ def env(tmp_path, monkeypatch):
 
 
 class WrapperRunner:
-    def __init__(self, *, pnl=10, mismatch=False, interrupt=False, low_forward=False):
+    def __init__(self, *, pnl=10, mismatch=False, interrupt=False, low_forward=False, incomplete_cribado=False, open_legacy=False):
         self.pnl, self.mismatch, self.interrupt = pnl, mismatch, interrupt
         self.low_forward = low_forward
+        self.incomplete_cribado = incomplete_cribado
+        self.open_legacy = open_legacy
         self.children = 0
 
     def __call__(self, command, **kwargs):
@@ -81,8 +83,12 @@ class WrapperRunner:
             provenance = wrapper.engine_identity()
             metrics['indicator_engine'] = provenance['indicator_engine']
             metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+            if self.open_legacy and not crib and model == 'bar_close_heuristic' and g('--from') == '2026-01-01':
+                metrics['native_open_trades'] = 1
             if crib:
                 metrics.update(days_requested=10, days_covered=10, days_missing=[])
+                if self.incomplete_cribado:
+                    metrics.update(days_covered=9, days_missing=[g('--from')])
                 for key in ('maker_fees_pct', 'exit_model', 'native_open_trades'):
                     metrics.pop(key)
             out = Path(g('--output'))
@@ -155,6 +161,64 @@ def test_inconclusive_sealed_evidence_is_retained_and_reported(env):
     panel = next(stage for stage in report.stages if stage.gate_id == 'true_wfo')
     assert panel.verdict == 'INCONCLUSIVE' and panel.integrity_checked
     assert panel.details['verdict'] == 'INCONCLUSIVE'
+
+
+def test_partial_evidence_is_sealed_anchored_and_reported(env):
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    store = env[2]
+    result = run(env, WrapperRunner(incomplete_cribado=True), [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    row = store.list_gate_results('d')[-1]
+    assert row['verdict'] == 'INCONCLUSIVE'
+    evidence = json.loads(row['details_json'])['true_wfo_evidence']
+    assert evidence['partial'] and evidence['stopped_at'] == {'fold': 0, 'stage': 'cribado'}
+    dispatches = store.list_dispatches('c')
+    assert len(dispatches) == 3 and all(d['outcome'] == 'PASS' for d in dispatches)
+    assert {r['dispatch_id'] for r in evidence['folds'][0]['started_dispatches']} == {d['dispatch_id'] for d in dispatches}
+    prior = store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='prior_wfo',
+        verdict='PASS', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=1)
+    store._conn.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,gate_result_id) VALUES (?,?,?,?,?,?,?)",
+                        ('c', 'd', 'REPLAY_PASSED', 'WFO_PASSED', 1, 'test', prior))
+    store._conn.commit()
+    panel = next(s for s in build_candidate_status_report(store, campaign_id='c', candidate_id='d').stages if s.gate_id == 'true_wfo')
+    assert panel.integrity_checked and panel.details['stopped_at'] == evidence['stopped_at']
+    assert panel.details['reason'] == 'incomplete cribado coverage'
+    original = store.get_dispatch_output_hashes
+    store.get_dispatch_output_hashes = lambda ident: {} if ident == dispatches[0]['dispatch_id'] else original(ident)
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+
+
+def test_partial_evidence_recovers_without_redispatch(env, monkeypatch):
+    original = checkpoint.apply_gate_result
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('interrupted')))
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(incomplete_cribado=True), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    before = artifact.read_bytes()
+    count = len(env[2].list_dispatches('c'))
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    result = run(env, lambda *args, **kwargs: pytest.fail('must not dispatch'), [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    assert artifact.read_bytes() == before and len(env[2].list_dispatches('c')) == count
+    assert env[2].list_gate_results('d')[-1]['verdict'] == 'INCONCLUSIVE'
+
+
+def test_partial_legacy_keeps_forward_dispatch_seals_without_forward_results(env):
+    store = env[2]
+    result = run(env, WrapperRunner(open_legacy=True), [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    row = store.list_gate_results('d')[-1]
+    assert row['verdict'] == 'INCONCLUSIVE'
+    evidence = json.loads(row['details_json'])['true_wfo_evidence']
+    assert evidence['stopped_at'] == {'fold': 0, 'stage': 'legacy_train'}
+    fold = evidence['folds'][0]
+    assert 'forward_native' not in fold and 'forward_legacy' not in fold
+    dispatches = store.list_dispatches('c')
+    assert len(dispatches) == 8 and sum(d['trial_class'] == 'validation' for d in dispatches) == 3
+    assert {r['dispatch_id'] for r in fold['started_dispatches']} == {d['dispatch_id'] for d in dispatches}
+    assert all(store.get_dispatch_output_hashes(r['dispatch_id']) == r['output_hashes'] for r in fold['started_dispatches'])
 
 
 def test_mismatched_economics_is_engine_error(env):

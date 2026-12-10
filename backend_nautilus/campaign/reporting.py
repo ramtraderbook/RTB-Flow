@@ -1210,14 +1210,14 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
         trials = set()
         for fold in evidence['folds']:
             trials.update(fold['selection_identities'])
-            winner = fold['selection']['winner']
+            winner = fold['selection']['winner'] if fold['selection'] else None
             item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
                     'selected_point_id': winner['point_id'] if winner else None,
                     'train_objective': winner['objective'] if winner else None, 'forward': {}}
             if winner:
                 point = points_by_id[winner['point_id']]
                 winners.append(dict(zip(axes, point['offsets'])))
-                for model in ('native', 'legacy'):
+                for model in (() if 'started_dispatches' in fold else ('native', 'legacy')):
                     run = fold['forward_' + model]
                     sample = run['sample']
                     metrics = json.loads(verified_bytes[run['metrics']['path']])
@@ -1228,9 +1228,12 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
             projected.append(item)
         bounds = {axis: (-spec['n_steps'], spec['n_steps']) for axis, spec in config['parameters'].items()}
         diagnostic = stability(winners, bounds) if len(winners) == 3 else None
-        return {'rule': 'true-wfo-v1', 'folds': projected, 'aggregates': dict(evidence['aggregates']),
-                'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials),
-                'dsr': evidence['dsr']}
+        result = {'rule': 'true-wfo-v1', 'folds': projected, 'aggregates': dict(evidence.get('aggregates', {})),
+                  'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials),
+                  'dsr': evidence.get('dsr')}
+        if evidence.get('partial') is True:
+            result.update(partial=True, stopped_at=evidence['stopped_at'], reason=evidence['reason'])
+        return result
     except Exception as exc:
         # The machine treats any binding or verifier failure as a technical error.
         raise ReportIntegrityError('invalid true WFO evidence or bindings') from exc
@@ -1386,6 +1389,15 @@ def build_candidate_status_report(
                         raise ValueError('stage artifact differs from recorded evidence')
                 except (ValueError, TypeError, UnicodeError) as exc:
                     raise ReportIntegrityError('invalid true WFO stage artifact') from exc
+            if details.get('true_wfo_evidence', {}).get('partial') is True:
+                from backend_nautilus.campaign.contracts import GateResult
+                from backend_nautilus.campaign.machine import verify_true_wfo_gate
+                try:
+                    verify_true_wfo_gate(store, GateResult(gate_id=gate_id, campaign_id=campaign_id,
+                        candidate_id=candidate_id, verdict=Verdict(stored_verdict), artifact_path=row['artifact_path'],
+                        artifact_sha256=row['artifact_sha256'], details=details, produced_at_ms=row['produced_at_ms']))
+                except Exception as exc:
+                    raise ReportIntegrityError('invalid true WFO partial dispatch evidence') from exc
             true_wfo_public = _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate_row,
                                                        details, stored_verdict)
             integrity_checked = True

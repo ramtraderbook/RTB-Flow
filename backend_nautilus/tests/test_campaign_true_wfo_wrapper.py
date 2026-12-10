@@ -13,14 +13,17 @@ from scripts import run_campaign_true_wfo as wrapper
 def setup(tmp_path, monkeypatch):
     source = tmp_path / 'strategy.yaml'
     source.write_text('a: 2\n')
-    monkeypatch.setattr(wrapper, 'parse_strategy_dict', lambda x: x)
-    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    from scripts import run_campaign_true_wfo as current_wrapper
+    for module in {wrapper, current_wrapper}:
+        monkeypatch.setattr(module, 'parse_strategy_dict', lambda x: x)
+        monkeypatch.setattr(module, 'replay_identity', lambda *_: 'identity')
     def provenance():
         import os
         selection = os.environ.get('RTB_NATIVE_ENGINE', '') or 'python'
         return {'indicator_engine': {'selection': selection, 'artifact_sha256': selection},
                 'cache_code_hash': 'hash-' + selection, 'nautilus_version': 'test'}
-    monkeypatch.setattr(wrapper, 'engine_identity', provenance)
+    for module in {wrapper, current_wrapper}:
+        monkeypatch.setattr(module, 'engine_identity', provenance)
     args = Namespace(yaml=str(source), opt_json=json.dumps({'parameters': {'a': {'step': 1, 'n_steps': 1}}, 'max_points': 50, 'shortlist_k': 2}), true_wfo_json=json.dumps({'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}), is_from='2026-01-01', is_to='2026-04-30', out_dir=str(tmp_path / 'out'), capital=1000, leverage=2, run_timeout_s=50000)
     return args
 
@@ -36,7 +39,10 @@ class Runner:
         crib = '--use-nautilus-cache' in command
         model = 'bar_close_heuristic' if '--legacy-bar-exits' in command else 'native_bracket'
         metrics = {'strategy_yaml_sha256': hashlib.sha256(yaml).hexdigest(), 'date_from': get('--from'), 'date_to': get('--to'), 'total_trades': 10, 'total_pnl': 10, 'total_pnl_haircut': 10, 'total_pnl_pct_haircut': 10, 'max_drawdown_abs': 1, 'result_class': 'SCREENING' if crib else 'VALIDATED', 'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill', 'exit_model': model, 'native_open_trades': 0}
-        provenance = wrapper.engine_identity()
+        # Resolve the current module: broad collection can import this fixture
+        # both by package and by filename while other tests reload the wrapper.
+        from scripts import run_campaign_true_wfo as current_wrapper
+        provenance = current_wrapper.engine_identity()
         metrics['indicator_engine'] = provenance['indicator_engine']
         metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
         if crib:

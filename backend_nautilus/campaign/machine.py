@@ -227,11 +227,34 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             check(ref, approved[point_id], train_window, 'cribado', 'selection')
         for point_id, run in fold['train'].items():
             check(run['metrics'], approved[point_id], train_window, 'replay', 'selection', run['trades'])
-        if fold['selection']['verdict'] == 'PASS':
-            winner = approved[fold['selection']['winner']['point_id']]
+        selection = fold['selection']
+        if selection and selection['verdict'] == 'PASS':
+            winner = approved[selection['winner']['point_id']]
             for key, window in (('legacy_train', train_window), ('forward_native', forward_window),
                                 ('forward_legacy', forward_window)):
-                check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
+                if key in fold:
+                    check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
+        for ref in fold.get('started_dispatches', []):
+            dispatch_id = ref['dispatch_id']
+            row = rows.get(dispatch_id)
+            if row is None or store.get_dispatch_output_hashes(dispatch_id) != ref['output_hashes']:
+                raise ValueError('partial dispatch output seal mismatch')
+            if dispatch_id in seen:
+                continue
+            if not selection or selection['verdict'] != 'PASS':
+                raise ValueError('unexpected partial dispatch')
+            payload = json.loads(row['trial_identity'])
+            if (row['campaign_id'] != gate_result.campaign_id or row['candidate_id'] != gate_result.candidate_id
+                    or row['stage'] != 'true_wfo' or row['dispatch_type'] != 'replay'
+                    or row['trial_class'] != 'validation' or row['outcome'] == 'not_started'
+                    or payload.pop('replay_identity', None) != replay
+                    or payload.pop('point_id', None) != winner['point_id']):
+                raise ValueError('partial forward identity mismatch')
+            payload.pop('plan_digest', None)
+            expected = json.loads(dispatch_trial_identity(winner['yaml_sha256'], *forward_window, {'execution': economics}))
+            if payload != expected:
+                raise ValueError('partial forward identity mismatch')
+            seen.add(dispatch_id)
 
 
 def verify_true_wfo_gate(store, gate_result):

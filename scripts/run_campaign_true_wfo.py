@@ -117,8 +117,12 @@ def execute(args, runner=None):
         if runner is None:
             runner = ChildBinding().run
         active = {}
+        local_dispatch = [min([0] + [step.get('metrics', {}).get('dispatch_id', 0)
+                                     for step in progress.get('steps', {}).values()
+                                     if type(step.get('metrics', {}).get('dispatch_id', 0)) is int])]
         def record_dispatch(*, stage, dispatch_type, trial_class, identity_json):
-            dispatch_id = None
+            local_dispatch[0] -= 1
+            dispatch_id = local_dispatch[0] if context[0] is None else None
             if context[0] is not None:
                 trial = json.loads(identity_json)
                 trial['plan_digest'] = getattr(args, 'plan_digest', None) or plan['plan_sha256']
@@ -131,11 +135,11 @@ def execute(args, runner=None):
             active['id'] = dispatch_id
             active['not_started'] = False
             def finish(outcome):
-                if dispatch_id is not None and active['not_started']:
+                if context[0] is not None and dispatch_id is not None and active['not_started']:
                     with CampaignStore(context[0], create=False) as store:
                         store.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
             def seal_outputs(hashes):
-                if dispatch_id is not None:
+                if context[0] is not None and dispatch_id is not None:
                     with CampaignStore(context[0], create=False) as store:
                         store.record_dispatch_output_hashes(dispatch_id, hashes)
             finish.dispatch_id = dispatch_id

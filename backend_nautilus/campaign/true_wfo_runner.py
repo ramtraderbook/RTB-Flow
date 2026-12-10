@@ -100,6 +100,41 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             return result
 
         collected = []
+        keys = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
+        expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,
+                    'shortlist_policy': bindings['shortlist_policy'], 'min_trades': bindings['min_trades'],
+                    'fold_windows': windows, 'engine_provenance': bindings['engine_provenance'],
+                    'economics': bindings['economics'], 'base_yaml_sha256': bindings['base_yaml_sha256']}
+
+        def partial(index, stage, reason, fold):
+            refs = []
+            for key, step in steps.items():
+                parts = key.split(':')
+                if len(parts) < 2 or parts[1] != str(index):
+                    continue
+                ref = step['metrics']
+                hashes = {'metrics': ref['sha256']}
+                if 'trades' in step:
+                    hashes['trades'] = step['trades']['sha256']
+                refs.append({'dispatch_id': ref.get('dispatch_id'), 'output_hashes': hashes})
+            fold['started_dispatches'] = refs
+            identities = [item for record in collected + [fold] for item in record['selection_identities']]
+            returns = true_wfo.forward_returns([load(record['forward_native']['trades']) for record in collected
+                                                if record['selection']['verdict'] == 'PASS'], bindings['initial_capital'])
+            _, _, dsr = true_wfo.stage_dsr(returns, len(set(identities)))
+            evidence = {**{k: bindings[k] for k in keys}, 'rule': 'true-wfo-v1',
+                        'capital_sha256': hashlib.sha256(json.dumps(float(bindings['initial_capital'])).encode()).hexdigest(),
+                        'folds': collected + [fold], 'aggregates': {'native': 'INCONCLUSIVE', 'legacy': 'INCONCLUSIVE'},
+                        'dsr': dsr, 'verdict': 'INCONCLUSIVE', 'partial': True,
+                        'stopped_at': {'fold': index, 'stage': stage}, 'reason': reason,
+                        'replay_identity': bindings.get('replay_identity'), 'progress_identity': identity,
+                        'engine_provenance': bindings['engine_provenance'], 'base_yaml_sha256': bindings['base_yaml_sha256']}
+            ok, _, why = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes,
+                                                         initial_capital=bindings['initial_capital'])
+            if not ok:
+                raise ValueError(why)
+            return evidence
+
         for index, window in enumerate(windows):
             selection_identities = []
             train_window, forward_window = window['train_window'], window['forward_window']
@@ -109,7 +144,10 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                 cribado[point['point_id']] = result['metrics']
             cribado_metrics = {p: json.loads(load(ref)) for p, ref in cribado.items()}
             if not all(true_wfo.complete_cribado_coverage(m, train_window) for m in cribado_metrics.values()):
-                return {'verdict': 'INCONCLUSIVE', 'reason': 'incomplete cribado coverage', 'evidence': None}
+                return partial(index, 'cribado', 'incomplete cribado coverage',
+                    {**window, 'holding_bound_days': declaration['holding_bound_days'], 'points': [],
+                     'cribado': cribado, 'train': {}, 'selection': None,
+                     'selection_identities': selection_identities})
             ordered = true_wfo.order_train(plan_points, cribado_metrics,
                                            policy=bindings['shortlist_policy'], min_trades=bindings['min_trades'])
             points = [by_id[p] for p in ordered]
@@ -126,16 +164,18 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                     eligible.append(point)
                 elif integrity['reason'] not in ('forward trade exceeds holding bound',
                         'open position at forward window end (entry time not exported)'):
-                    return {'verdict': 'INCONCLUSIVE', 'reason': integrity['reason'], 'evidence': None}
+                    raise ValueError(integrity['reason'])
             selection = true_wfo.select_train(eligible, {p['point_id']: {
                 'metrics_bytes': load(train[p['point_id']]['metrics']),
                 'metrics_sha256': train[p['point_id']]['metrics']['sha256']} for p in points},
                 min_trades=bindings['min_trades'])
-            if selection['verdict'] == 'INCONCLUSIVE':
-                return {'verdict': 'INCONCLUSIVE', 'reason': selection['reason'], 'evidence': None}
             fold = {**window, 'holding_bound_days': declaration['holding_bound_days'], 'points': points,
                     'cribado': cribado, 'train': train, 'selection': selection,
                     'selection_identities': selection_identities}
+            if selection['verdict'] == 'INCONCLUSIVE':
+                if eligible:
+                    raise ValueError(selection['reason'])
+                return partial(index, 'train', selection['reason'], fold)
             if selection['verdict'] == 'PASS':
                 winner = selection['winner']
                 native = await run(f'forward_native:{index}', winner, forward_window, 'native_bracket')
@@ -145,7 +185,11 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                     load(legacy_train['trades']), legacy_train['trades']['sha256'], holding_bound_days=declaration['holding_bound_days'],
                     window=train_window)
                 if not integrity['ok']:
-                    return {'verdict': 'INCONCLUSIVE', 'reason': integrity['reason'], 'evidence': None}
+                    if integrity['reason'] not in ('forward trade exceeds holding bound',
+                            'open position at forward window end (entry time not exported)'):
+                        raise ValueError(integrity['reason'])
+                    fold['legacy_train'] = legacy_train
+                    return partial(index, 'legacy_train', integrity['reason'], fold)
                 for result, training in ((native, train[winner['point_id']]), (legacy, legacy_train)):
                     raw, trades = load(result['metrics']), load(result['trades'])
                     integrity = true_wfo.forward_trade_integrity(raw, result['metrics']['sha256'], trades,
@@ -158,17 +202,12 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                                         'forward_pct': metrics['total_pnl_pct_haircut'], 'open_beyond_bound': False}
                 fold.update(forward_native=native, forward_legacy=legacy, legacy_train=legacy_train)
             collected.append(fold)
-        keys = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
         evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected,
                                                  initial_capital=bindings['initial_capital'], read_bytes=read_bytes)
         evidence['replay_identity'] = bindings.get('replay_identity')
         evidence['progress_identity'] = identity
         evidence['engine_provenance'] = bindings['engine_provenance']
         evidence['base_yaml_sha256'] = bindings['base_yaml_sha256']
-        expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,
-                    'shortlist_policy': bindings['shortlist_policy'], 'min_trades': bindings['min_trades'],
-                    'fold_windows': windows, 'engine_provenance': bindings['engine_provenance'],
-                    'economics': bindings['economics'], 'base_yaml_sha256': bindings['base_yaml_sha256']}
         ok, _, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes,
                                                         initial_capital=bindings['initial_capital'])
         if not ok:

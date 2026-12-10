@@ -364,8 +364,14 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             return reject('invalid approved grid')
         approved = {p['point_id']: p['yaml_sha256'] for p in grid}
         folds = evidence['folds']
-        if not isinstance(folds, list) or len(folds) != 3 or len(expected['fold_windows']) != 3:
+        partial = evidence.get('partial') is True
+        if (not isinstance(folds, list) or len(expected['fold_windows']) != 3
+                or (not partial and len(folds) != 3) or (partial and not 1 <= len(folds) <= 3)):
             return reject('invalid folds')
+        if partial and (evidence.get('verdict') != 'INCONCLUSIVE'
+                or evidence.get('stopped_at') != {'fold': len(folds) - 1, 'stage': evidence.get('stopped_at', {}).get('stage')}
+                or evidence['stopped_at']['stage'] not in ('cribado', 'train', 'legacy_train')):
+            return reject('invalid partial stop')
 
         verified_bytes = {}
         def load(ref):
@@ -380,11 +386,31 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 raise ValueError('artifact hash mismatch')
             return raw
 
+        def verified_partial():
+            identities = [item for record in folds for item in record['selection_identities']]
+            returns = forward_returns([load(record['forward_native']['trades']) for record in folds[:-1]
+                                       if record['selection']['verdict'] == 'PASS'], initial_capital)
+            _, _, dsr = stage_dsr(returns, len(set(identities)))
+            if (evidence.get('dsr') != dsr
+                    or evidence.get('aggregates') != {'native': 'INCONCLUSIVE', 'legacy': 'INCONCLUSIVE'}):
+                return reject('partial aggregate mismatch')
+            return True, 'INCONCLUSIVE', ''
+
         reconstructed_folds = []
         economics = expected['economics']
         if not isinstance(economics, dict):
             return reject('invalid trusted economics')
-        for fold, windows in zip(folds, expected['fold_windows']):
+        for index, (fold, windows) in enumerate(zip(folds, expected['fold_windows'])):
+            stopped = partial and index == len(folds) - 1
+            stage = evidence['stopped_at']['stage'] if stopped else None
+            if stopped:
+                refs = fold['started_dispatches']
+                if (not isinstance(refs, list) or not refs
+                        or any(not isinstance(ref, dict) or type(ref.get('dispatch_id')) is not int
+                               or not isinstance(ref.get('output_hashes'), dict) for ref in refs)
+                        or len({ref['dispatch_id'] for ref in refs}) != len(refs)
+                        or 'forward_native' in fold or 'forward_legacy' in fold):
+                    return reject('invalid partial dispatches')
             if any(fold.get(key) != windows[key] for key in ('train_window', 'forward_window')):
                 return reject('window mismatch')
             points = fold['points']
@@ -408,8 +434,18 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             cribado = {point_id: json.loads(load(ref)) for point_id, ref in fold['cribado'].items()}
             for point_id, metrics in cribado.items():
                 check_metrics(metrics, approved[point_id], fold['train_window'], None)
-                if not complete_cribado_coverage(metrics, fold['train_window']):
-                    return reject('incomplete cribado coverage')
+            coverage_ok = all(complete_cribado_coverage(metrics, fold['train_window']) for metrics in cribado.values())
+            if stage == 'cribado':
+                identities = [selection_identity(p, fold['train_window'], economics, 'cribado') for p in grid]
+                if (coverage_ok or points or fold['train'] or fold['selection'] is not None
+                        or fold['selection_identities'] != identities or len(refs) != len(grid)
+                        or evidence.get('reason') != 'incomplete cribado coverage'
+                        or any({'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} not in refs
+                               for ref in fold['cribado'].values())):
+                    return reject('invalid partial cribado')
+                return verified_partial()
+            if not coverage_ok:
+                return reject('incomplete cribado coverage')
             chosen = order_train(grid, cribado, policy=expected['shortlist_policy'],
                                  min_trades=expected['min_trades'])
             if [p['point_id'] for p in points] != chosen:
@@ -442,6 +478,15 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                     return reject('train integrity failure')
                 train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
             selection = select_train(eligible, train, min_trades=expected['min_trades'])
+            if stage == 'train':
+                if (eligible or selection != fold['selection'] or selection['verdict'] != 'INCONCLUSIVE'
+                        or evidence.get('reason') != selection['reason'] or len(refs) != len(grid) + len(points)):
+                    return reject('invalid partial selection')
+                expected_refs = ([{'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} for ref in fold['cribado'].values()]
+                                 + [{'dispatch_id': run['metrics'].get('dispatch_id'), 'output_hashes': {'metrics': run['metrics']['sha256'], 'trades': run['trades']['sha256']}} for run in fold['train'].values()])
+                if any(ref not in refs for ref in expected_refs):
+                    return reject('partial selection dispatch mismatch')
+                return verified_partial()
             if selection != fold['selection'] or selection['verdict'] not in ('PASS', 'FAIL'):
                 return reject('selection mismatch or incomplete')
             if selection['verdict'] == 'FAIL':
@@ -454,9 +499,19 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             legacy_train = json.loads(legacy_raw)
             check_metrics(legacy_train, winner['yaml_sha256'], fold['train_window'], 'bar_close_heuristic')
             legacy_trades = load(legacy_run['trades'])
-            if not forward_trade_integrity(legacy_raw, legacy_run['metrics']['sha256'], legacy_trades,
+            legacy_integrity = forward_trade_integrity(legacy_raw, legacy_run['metrics']['sha256'], legacy_trades,
                                            legacy_run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'],
-                                           window=fold['train_window'])['ok']:
+                                           window=fold['train_window'])
+            if stage == 'legacy_train':
+                expected_refs = ([{'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} for ref in fold['cribado'].values()]
+                                 + [{'dispatch_id': run['metrics'].get('dispatch_id'), 'output_hashes': {'metrics': run['metrics']['sha256'], 'trades': run['trades']['sha256']}} for run in fold['train'].values()]
+                                 + [{'dispatch_id': legacy_run['metrics'].get('dispatch_id'), 'output_hashes': {'metrics': legacy_run['metrics']['sha256'], 'trades': legacy_run['trades']['sha256']}}])
+                if (legacy_integrity['ok'] or legacy_integrity['reason'] not in ('forward trade exceeds holding bound', 'open position at forward window end (entry time not exported)')
+                        or evidence.get('reason') != legacy_integrity['reason'] or len(refs) != len(expected_refs) + 2
+                        or any(ref not in refs for ref in expected_refs)):
+                    return reject('invalid partial legacy train')
+                return verified_partial()
+            if not legacy_integrity['ok']:
                 return reject('train integrity failure')
             for model, training, exit_model in (('native', native_train, 'native_bracket'),
                                                 ('legacy', legacy_train, 'bar_close_heuristic')):
