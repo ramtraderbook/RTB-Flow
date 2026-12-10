@@ -86,6 +86,76 @@ def test_relabelled_replay_context_cannot_recover_old_dispatches(env, monkeypatc
     assert len(env[2].list_dispatches('c')) == count
 
 
+def test_relabelled_old_outputs_cannot_use_new_dispatch_rows(env, monkeypatch):
+    from datetime import date
+    from backend_nautilus.approval.optimization_checkpoint import _load_strategy, plan_digest
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.campaign import oat_policy
+    wrapper = sys.modules[WrapperRunner.__module__].wrapper
+    source = env[0] / 'stub' / 'scripts' / 'run_backtest_nautilus.py'
+    source.parent.mkdir(parents=True)
+    source.write_text('# revision one\n')
+    def identity(start, end): return compute_replay_identity(start, end, project_root=source.parents[1])
+    for module in checkpoint, oat_policy, wrapper:
+        monkeypatch.setattr(module, 'replay_identity', identity)
+    original_commit = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs): raise RuntimeError('interrupted')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    old = next((env[0] / 'results').rglob('true_wfo.json'))
+    old_progress = old.with_name('progress.json')
+    seal, journal = json.loads(old.read_bytes()), json.loads(old_progress.read_bytes())
+    assert seal['verdict'] == 'PASS'
+    source.write_text('# revision two\n')
+    current = identity('2026-01-01', '2026-04-30')
+    execute = wrapper.execute
+    def negative_forward(args, backtest):
+        def child(command):
+            result = backtest(command)
+            start, end = [date.fromisoformat(command[command.index(flag) + 1]) for flag in ('--from', '--to')]
+            if (end - start).days == 4:
+                path = Path(command[command.index('--output') + 1], 'metrics.json')
+                metrics = json.loads(path.read_bytes())
+                metrics.update(total_pnl_haircut=-10, total_pnl_pct_haircut=-10)
+                path.write_text(json.dumps(metrics))
+            return result
+        return execute(args, child)
+    monkeypatch.setattr(wrapper, 'execute', negative_forward)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    opt, _ = checkpoint.approved_declaration(env[2].get_candidate_full('d'))
+    plan, _ = build_grid_plan(Path(env[2].get_candidate_full('d')['yaml_path']).read_bytes(), opt['parameters'], opt['max_points'], load_strategy=_load_strategy)
+    digest = plan_digest(plan['plan_sha256'], ('2026-01-01', '2026-04-30'), current, env[2].get_candidate_full('d')['approved_params_sha256'])
+    artifact = checkpoint.work_dir(env[0] / 'results', 'c', 'd', digest) / 'true_wfo.json'
+    progress = artifact.with_name('progress.json')
+    fresh = json.loads(artifact.read_bytes())
+    assert fresh['verdict'] == 'FAIL'
+    def refs(value):
+        for fold in value['folds']:
+            yield from fold['cribado'].values()
+            for run_result in fold['train'].values(): yield run_result['metrics']
+            for key in ('legacy_train', 'forward_native', 'forward_legacy'):
+                if key in fold: yield fold[key]['metrics']
+    for old_ref, fresh_ref in zip(refs(seal), refs(fresh), strict=True):
+        assert old_ref['dispatch_id'] != fresh_ref['dispatch_id']
+        old_ref['dispatch_id'] = fresh_ref['dispatch_id']
+    binding = json.loads(journal['identity'])
+    binding['bindings']['replay_identity'] = current
+    journal['identity'] = json.dumps(binding, sort_keys=True, separators=(',', ':'))
+    seal.update(replay_identity=current, progress_identity=journal['identity'])
+    artifact.write_text(json.dumps(seal))
+    progress.write_text(json.dumps(journal))
+    before = artifact.read_bytes(), progress.read_bytes()
+    rows = [dict(row) for row in env[2].list_dispatches('c')]
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original_commit)
+    def no_wrapper(*args, **kwargs): pytest.fail('must not dispatch')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'BLOCKED'
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    assert [dict(row) for row in env[2].list_dispatches('c')] == rows
+
+
 def test_unanchored_historical_dispatch_blocks_recovery(env, monkeypatch):
     original = checkpoint.apply_gate_result
     def interrupted(*args, **kwargs): raise RuntimeError('interrupted')

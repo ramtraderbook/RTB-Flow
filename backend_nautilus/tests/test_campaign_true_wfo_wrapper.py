@@ -111,12 +111,14 @@ def test_ledger_and_launch_refusal(setup, monkeypatch):
             rows.append({'stage': stage, 'kind': kind, 'identity': json.loads(identity), 'class': trial_class, 'outcome': None})
             return len(rows) - 1
         def record_dispatch_outcome(self, ident, outcome, timestamp): rows[ident]['outcome'] = outcome
+        def record_dispatch_output_hashes(self, ident, hashes): rows[ident]['output_hashes'] = hashes
     monkeypatch.setattr(store, 'CampaignStore', Ledger)
     monkeypatch.setattr(driver, 'brief_execution_argv', lambda *args, **kwargs: [])
     setup.db_path, setup.campaign_id, setup.candidate_id, setup.timestamp = 'db', 'c', 'd', 1
     runner = Runner()
     assert wrapper.execute(setup, runner) == 0
     assert {row['class'] for row in rows} == {'selection', 'validation'}
+    assert all(set(row['output_hashes']) == ({'metrics'} if row['kind'] == 'cribado' else {'metrics', 'trades'}) for row in rows)
     assert all(row['stage'] == 'true_wfo' and row['identity']['plan_digest'] and row['identity']['point_id'] and row['outcome'] is None for row in rows)
     for field, altered in (('is_to', '2026-05-01'), ('true_wfo_json', json.dumps({'holding_bound_days': 2, 'purge_days': 2, 'embargo_days': 1, 'budget_margin': 0.1})), ('yaml', str(Path(setup.out_dir) / 'foreign.yaml'))):
         previous = getattr(setup, field)

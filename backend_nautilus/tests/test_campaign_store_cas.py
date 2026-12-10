@@ -66,6 +66,36 @@ def test_gate_transition_checks_config_link_atomically(tmp_path, link):
     store.close()
 
 
+def test_dispatch_output_hashes_are_additive_and_write_once(tmp_path):
+    db_path, store = _make_store(tmp_path, 'dispatch.db')
+    _seed_campaign_and_candidate(db_path, 'camp1', 'cand1', 'IDEA')
+    ident = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', '{}', 'selection', 1)
+    before = dict(store.list_dispatches('camp1')[0])
+    assert store.get_dispatch_output_hashes(ident) is None
+    hashes = {'metrics': 'a' * 64, 'trades': 'b' * 64}
+    store.record_dispatch_output_hashes(ident, hashes)
+    assert store.get_dispatch_output_hashes(ident) == hashes
+    assert dict(store.list_dispatches('camp1')[0]) == before
+    with pytest.raises(ValueError):
+        store.record_dispatch_output_hashes(ident, {'metrics': 'c' * 64, 'trades': 'b' * 64})
+    assert store.get_dispatch_output_hashes(ident) == hashes
+    store.close()
+
+
+@pytest.mark.parametrize('bad', ['{', 'null', '[]', '{}',
+    '{"metrics":"2026-05-01"}', '{"metrics":"' + 'a' * 64 + '","oos_to":"2026-05-31"}',
+    '{"metrics":"' + 'g' * 64 + '"}', '{"metrics":42}'])
+def test_dispatch_output_reader_rejects_malformed_stored_seal(tmp_path, bad):
+    db_path, store = _make_store(tmp_path, 'malformed.db')
+    _seed_campaign_and_candidate(db_path, 'camp1', 'cand1', 'IDEA')
+    ident = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'cribado', '{}', 'selection', 1)
+    store.record_dispatch_output_hashes(ident, {'metrics': 'a' * 64})
+    store._conn.execute('UPDATE campaign_dispatch_ledger SET output_hashes_json=? WHERE dispatch_id=?', (bad, ident))
+    with pytest.raises(ValueError):
+        store.get_dispatch_output_hashes(ident)
+    store.close()
+
+
 def test_ensure_schema_creates_the_five_tables(tmp_path):
     db_path, store = _make_store(tmp_path, "fresh.db")
     con = sqlite3.connect(db_path)
