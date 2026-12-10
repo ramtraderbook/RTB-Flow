@@ -1684,8 +1684,9 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
                 from backend.api.generator_routes import _populate_runtime_catalog
                 from backend.backtest.indicator_availability import generator_feed_family_matches
                 snapshot = run_config.catalog_snapshot
-                excluded = snapshot.get('excluded_families', {})
+                excluded = snapshot.get('excluded_families')
                 if snapshot.get('allowed_catalog'):
+                    excluded = excluded or {}
                     snapshot['allowed_catalog'] = {
                         module: [entry for entry in entries if not any(
                             generator_feed_family_matches(family, entry.get('name', '')) for family in excluded)]

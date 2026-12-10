@@ -116,4 +116,6 @@ def test_auto_resume_uses_stored_coverage_policy(tmp_path, monkeypatch, excluded
     args = cli.build_parser().parse_args(['auto-run', '--run-id', 'r', '--db', str(path), '--resume',
                                           '--data-dir', str(tmp_path), '--output-dir', str(tmp_path), '-q'])
     assert asyncio.run(cli.cmd_auto_run(args)) == 2
+    if excluded is None and not existing_catalog:
+        allowed = ['delta_1h']  # no stored policy or catalog: check the empty data directory
     assert seen == allowed

@@ -3555,7 +3555,7 @@ class StrategyIterator:
         try:
             critic = LLMCritic(self._provider, model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
             issues, usage = await critic.inspect(stored_card.get('card') if isinstance(stored_card, dict) else None, strategy)
-        except (LLMConfigError, BudgetReservationExhausted):
+        except (LLMConfigError, BudgetReservationExhausted, BudgetCheckpointError):
             raise
         except Exception as exc:  # incluye LLMCriticError; su uso facturado se cobra igual
             usage = getattr(exc, 'usage', None)

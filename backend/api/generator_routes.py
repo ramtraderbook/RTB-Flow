@@ -2977,7 +2977,7 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exc
     from backend.backtest.indicator_availability import generator_feed_family_matches
     allowed_catalog = {mod: [ind for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
                        for mod, indicators in allowed_catalog.items()}
-    if excluded:
+    if not legacy_no_exclusions:
         run_config.catalog_snapshot["excluded_families"] = excluded
     run_config.catalog_snapshot["allowed_catalog"] = {
         mod: [{key: ind[key] for key in ("name", "module", "type", "description")} for ind in indicators]

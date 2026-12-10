@@ -126,11 +126,15 @@ def test_retry_preserves_pre_upgrade_empty_exclusion_snapshot(storage, tmp_path,
         assert first.status_code == 200, first.text
         run_id = first.json()['run_id']
         snapshot = asyncio.run(storage.get_llm_run_config(run_id)).catalog_snapshot
-        assert 'excluded_families' not in snapshot
+        assert snapshot['excluded_families'] == {}
         second = client.post('/api/generator/llm/runs', json=payload)
         assert second.status_code == 200, second.text
         assert second.json()['run_id'] == run_id
         assert second.json()['idempotent_replay'] is True
+        coverage['oi'] = {'covered_days': [], 'missing_days': ['2025-12-01']}
+        third = client.post('/api/generator/llm/runs', json=payload)
+        assert third.status_code == 409, third.text
+        assert asyncio.run(storage.get_llm_run_config(run_id)).catalog_snapshot == snapshot
 
 
 def test_seeded_pre_upgrade_admission_ignores_new_warmup_exclusions(storage, tmp_path, monkeypatch):
@@ -147,7 +151,7 @@ def test_seeded_pre_upgrade_admission_ignores_new_warmup_exclusions(storage, tmp
         with patch.object(storage, 'admit_request_aware_llm_run', capture):
             client.post('/api/generator/llm/runs', json=payload)
     run, intent, runtime = capture.await_args.args
-    assert 'excluded_families' not in run.catalog_snapshot
+    run.catalog_snapshot.pop('excluded_families', None)  # genuine pre-upgrade admission
     asyncio.run(original_admit(run, intent, runtime))
     coverage = {'oi': {'covered_days': [], 'missing_days': ['2025-12-01']},
                 'liquidations': {'covered_days': ['2025-12-01'], 'missing_days': []}}

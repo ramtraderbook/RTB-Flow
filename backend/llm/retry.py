@@ -107,15 +107,16 @@ async def with_retry(
                 try:
                     response = await fn()
                 except Exception as exc:
-                    observer = budget_unpriced_attempt_observer.get()
-                    usage = getattr(exc, 'usage', None)
-                    clearly_unbilled = _clearly_unbilled(exc)
-                    amount = usage.estimated_cost_usd if usage is not None else (0 if clearly_unbilled else estimate)
-                    if guard is not None and observer is not None and usage is None and not clearly_unbilled:
-                        observer(estimate, exc)
-                    settled = budget_settlement_observer.get()
-                    if guard is not None and settled is not None and amount:
-                        await settled(amount, usage)
+                    if guard is not None:
+                        observer = budget_unpriced_attempt_observer.get()
+                        usage = getattr(exc, 'usage', None)
+                        clearly_unbilled = _clearly_unbilled(exc)
+                        amount = usage.estimated_cost_usd if usage is not None else (0 if clearly_unbilled else estimate)
+                        if observer is not None and usage is None and not clearly_unbilled:
+                            observer(estimate, exc)
+                        settled = budget_settlement_observer.get()
+                        if settled is not None and amount:
+                            await settled(amount, usage)
                     raise
                 else:
                     if guard is not None:
@@ -134,7 +135,7 @@ async def with_retry(
 
         except RETRYABLE_ERRORS as exc:
             observer = retry_timeout_observer.get()
-            if observer is not None and isinstance(exc, LLMTimeoutError) and getattr(exc, 'usage', None) is None:
+            if observer is not None and isinstance(exc, LLMTimeoutError) and (guard is None or getattr(exc, 'usage', None) is None):
                 observer()
             last_exc = exc
 
@@ -145,10 +146,11 @@ async def with_retry(
                 )
                 raise
 
-            billed = getattr(exc, 'usage', None)
             billed_observer = budget_billed_retry_observer.get()
-            if guard is not None and billed is not None and billed_observer is not None:
-                billed_observer(billed)
+            if guard is not None and billed_observer is not None:
+                billed = getattr(exc, 'usage', None)
+                if billed is not None:
+                    billed_observer(billed)
 
             # Calcular delay: respetar retry_after si el proveedor lo indica
             retry_after: float | None = getattr(exc, "retry_after", None)
@@ -184,10 +186,11 @@ async def with_retry(
                 )
                 raise
 
-            billed = getattr(exc, 'usage', None)
             billed_observer = budget_billed_retry_observer.get()
-            if guard is not None and billed is not None and billed_observer is not None:
-                billed_observer(billed)
+            if guard is not None and billed_observer is not None:
+                billed = getattr(exc, 'usage', None)
+                if billed is not None:
+                    billed_observer(billed)
             raw_delay = min(base_delay * (backoff_multiplier ** (attempt - 1)), max_delay)
             if jitter:
                 raw_delay *= 1.0 + random.uniform(-0.2, 0.2)

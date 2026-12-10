@@ -12,6 +12,57 @@ from test_generator_rejection_loop import _prepare, _response, _run
 from test_llm_nautilus_dispatch import _make_iterator
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['planner', 'critic'])
+async def test_checkpoint_failure_stops_billed_planner_and_critic(tmp_path, phase):
+    from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
+    from backend.generator.llm_designer.iterator import BudgetCheckpointError
+    from backend.generator.llm_designer.models import IterationOutcome, IterationResult
+    from backend.llm.budget_guard import BudgetGuard
+    from backend.llm.retry import budget_settlement_observer
+
+    db = Database(str(tmp_path / 'checkpoint.db'))
+    await db.connect()
+    try:
+        await db._conn.execute('CREATE TABLE checkpoint (cost REAL)')
+        await db._conn.execute("CREATE TRIGGER reject_checkpoint BEFORE INSERT ON checkpoint BEGIN SELECT RAISE(FAIL, 'checkpoint failed'); END")
+        calls = []
+        @retry_llm(guard=BudgetGuard(10, lambda: 0), worst_case=lambda *a, **k: 1)
+        async def generate(request):
+            calls.append(request)
+            response = _response()
+            response.usage = LLMUsage.from_counts(10, 5, 0.6)
+            return response
+        async def settle(amount, usage):
+            try:
+                await db._conn.execute('INSERT INTO checkpoint VALUES (?)', (amount,))
+            except Exception as exc:
+                raise BudgetCheckpointError('budget checkpoint failed') from exc
+        token = budget_settlement_observer.set(settle)
+        try:
+            if phase == 'planner':
+                planner = HypothesisPlanner(None)
+                planner.generate_request = lambda request, cost: generate(request)
+                with pytest.raises(BudgetCheckpointError, match='checkpoint'):
+                    await planner.plan_brief({'direction': 'LONG', 'archetypes': []}, None, {}, [])
+            else:
+                iterator = _make_iterator(use_nautilus=True)
+                iterator._cfg.provider = 'openai'
+                iterator._provider.generate = generate
+                result = IterationResult(iteration=1, outcome=IterationOutcome.FAIL_PARSE)
+                result._critic_issues = []
+                with patch('backend.generator.nautilus_indicator_gate.find_unsupported_nautilus_indicators', return_value=[]):
+                    with pytest.raises(BudgetCheckpointError, match='checkpoint'):
+                        await iterator._apply_llm_critic(result, None, {}, 1)
+            assert len(calls) == 1
+            async with db._conn.execute('SELECT COUNT(*) FROM checkpoint') as cursor:
+                assert (await cursor.fetchone())[0] == 0
+        finally:
+            budget_settlement_observer.reset(token)
+    finally:
+        await db.close()
+
+
 def test_deep_yaml_is_a_parse_failure():
     from backend.generator.llm_designer.response_parser import ResponseParser
     result = ResponseParser().parse('name: probe\nnested: ' + '[' * 2000 + '0' + ']' * 2000)

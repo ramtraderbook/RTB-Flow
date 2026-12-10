@@ -18,6 +18,49 @@ def test_unguarded_retry_returns_response_without_inspecting_usage():
     assert asyncio.run(call()) is response
 
 
+def test_unguarded_retry_propagates_original_error_without_inspecting_usage():
+    import pytest
+
+    class OriginalError(Exception):
+        @property
+        def usage(self):
+            raise AssertionError('usage must not be inspected')
+
+    original = OriginalError('original')
+
+    @retry_llm(max_retries=1)
+    async def call():
+        raise original
+
+    with pytest.raises(OriginalError) as caught:
+        asyncio.run(call())
+    assert caught.value is original
+
+
+def test_unguarded_retryable_error_does_not_inspect_usage():
+    import pytest
+    from unittest.mock import AsyncMock, patch
+    from backend.llm.exceptions import LLMAPIError
+
+    class RetryableError(LLMAPIError):
+        @property
+        def usage(self):
+            raise AssertionError('usage must not be inspected')
+
+    original = RetryableError('server', status_code=500)
+    calls = []
+    @retry_llm(max_retries=2)
+    async def call():
+        calls.append(1)
+        raise original
+
+    with patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock):
+        with pytest.raises(RetryableError) as caught:
+            asyncio.run(call())
+    assert caught.value is original
+    assert len(calls) == 2
+
+
 def test_pool_timeout_is_unbilled_including_wrapped_causes():
     import httpx
     import pytest

@@ -151,6 +151,10 @@ class HypothesisPlanner:
             except BudgetReservationExhausted:
                 raise
             except Exception as exc:
+                # Imported lazily to avoid the iterator/planner import cycle.
+                from backend.generator.llm_designer.iterator import BudgetCheckpointError
+                if isinstance(exc, BudgetCheckpointError):
+                    raise
                 from backend.llm.base import LLMUsage
                 usage = getattr(exc, 'usage', None)
                 if isinstance(usage, LLMUsage):
