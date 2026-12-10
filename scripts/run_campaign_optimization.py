@@ -13,7 +13,7 @@ if str(ROOT) not in sys.path:
 from backend_nautilus.analysis.optimization_grid import build_grid_plan
 from backend_nautilus.campaign.oat_policy import replay_identity
 from backend_nautilus.campaign.optimization_policy import (
-    SHORTLIST_POLICY, _number, _trades_pnl, objective, prefilter, select_winner, shortlist,
+    SHORTLIST_POLICY, _number, _trades_pnl, complete_cribado, objective, prefilter, select_winner, shortlist,
     validate_declaration, verdict,
 )
 from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -111,8 +111,8 @@ def execute(args, runner=None):
         points, kept, cribado_metrics = [], {}, {}
         for point in plan['points']:
             entry, metrics = run_point(point, 'cribado')
-            if config.get('shortlist_policy') == 'cribado-plateau-v1' and metrics.get('result_class') != 'SCREENING':
-                raise ValueError('invalid cribado result class')
+            if config.get('shortlist_policy') == 'cribado-plateau-v1' and not complete_cribado(metrics, args.is_from, args.is_to):
+                raise ValueError('incomplete or invalid cribado coverage')
             cribado_metrics[point['point_id']] = metrics
             points.append({'point_id': point['point_id'], 'yaml_sha256': point['yaml_sha256'], 'cribado': entry})
             if entry['kept']:

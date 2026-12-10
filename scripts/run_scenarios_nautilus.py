@@ -55,7 +55,7 @@ from backend_nautilus.analysis.scenarios.report import (  # noqa: E402
     SLIPPAGE_MULTIPLIER,
     build_report,
 )
-from backend_nautilus.analysis.scenarios.runner import run_all_scenarios  # noqa: E402
+from backend_nautilus.analysis.scenarios.runner import run_all_scenarios, _scenario_dir_name  # noqa: E402
 
 logger = logging.getLogger("run_scenarios_nautilus")
 
@@ -442,7 +442,15 @@ def _run(args: argparse.Namespace) -> int:
         strategies_dir=args.strategies_dir,
     )
     out_root = args.work_root or os.path.join(PROJECT_ROOT, "results", f"scenarios_{run_id}")
-    os.makedirs(out_root, exist_ok=True)
+    if args.work_root:
+        marker = os.path.join(out_root, '.scenarios-work-root')
+        if os.path.exists(out_root) and os.listdir(out_root) and not os.path.isfile(marker):
+            raise ScenarioError('refusing non-empty unowned --work-root')
+        os.makedirs(out_root, exist_ok=True)
+        with open(marker, 'a', encoding='utf-8'):
+            pass
+    else:
+        os.makedirs(out_root, exist_ok=True)
     if args.output:
         # Create the custom --output parent before the (hours-long) replays so
         # a missing directory cannot discard a finished run at write time.
@@ -478,6 +486,16 @@ def _run(args: argparse.Namespace) -> int:
     if _build_receipt_meta(args)["strategy_yaml_sha256"] != initial_meta["strategy_yaml_sha256"]:
         print("ERROR: strategy YAML changed during scenarios; receipt not written.", file=sys.stderr)
         return _EXIT_CODE_ABORT
+    expected = initial_meta['strategy_yaml_sha256']
+    if args.strategies_dir and not expected:
+        raise ScenarioError('staged strategy YAML unavailable')
+    if expected:
+        # Only completed cells exist: a non-positive baseline skips all stresses.
+        for directory in ['baseline'] + [_scenario_dir_name(spec) for spec, _ in scenario_results_raw]:
+            with open(os.path.join(out_root, directory, 'metrics.json'), encoding='utf-8') as fh:
+                metrics = json.load(fh)
+            if metrics.get('strategy_yaml_sha256') != expected:
+                raise ScenarioError('replay strategy digest mismatch')
     report = build_report(identity, baseline_metrics, scenario_results_raw)
 
     output_path = args.output or os.path.join(out_root, "scenarios.json")

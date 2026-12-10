@@ -125,6 +125,34 @@ def verdict(shortlisted_points, metrics_by_id, min_trades=10):
     return Verdict.INCONCLUSIVE
 
 
+def _civil_day(value):
+    """Return a Gregorian ordinal for a strict YYYY-MM-DD, or None."""
+    if (not isinstance(value, str) or len(value) != 10 or value[4] != '-' or value[7] != '-'
+            or any(c not in '0123456789' for c in value[:4] + value[5:7] + value[8:])):
+        return None
+    year, month, day = int(value[:4]), int(value[5:7]), int(value[8:])
+    if year < 1 or not 1 <= month <= 12:
+        return None
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    lengths = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if not 1 <= day <= lengths[month - 1]:
+        return None
+    previous_year = year - 1
+    return (365 * previous_year + previous_year // 4 - previous_year // 100
+            + previous_year // 400 + sum(lengths[:month - 1]) + day)
+
+
+def complete_cribado(metrics, date_from, date_to):
+    start, end = _civil_day(date_from), _civil_day(date_to)
+    if not isinstance(metrics, dict) or start is None or end is None or end < start:
+        return False
+    requested = end - start + 1
+    return (metrics.get('result_class') == 'SCREENING'
+            and type(metrics.get('days_requested')) is int and metrics['days_requested'] == requested
+            and type(metrics.get('days_covered')) is int and metrics['days_covered'] == requested
+            and metrics.get('days_missing') == [])
+
+
 def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, is_window, expected_replay_identity,
                                  artifact_bytes=None):
     """Recompute every decision from hash-bound metrics, read once per entry."""
@@ -178,8 +206,8 @@ def verify_optimization_artifact(path, yaml_bytes, declaration, load_strategy, i
             entry = point.get('cribado')
             metrics = read_metrics(entry, point, 'compat_fixed_slippage')
             values = _trades_pnl(metrics, cribado=True)
-            if config.get('shortlist_policy') == 'cribado-plateau-v1' and metrics.get('result_class') != 'SCREENING':
-                raise ValueError('invalid cribado result class')
+            if config.get('shortlist_policy') == 'cribado-plateau-v1' and not complete_cribado(metrics, *is_window):
+                raise ValueError('incomplete or invalid cribado coverage')
             cribado_metrics[point['point_id']] = metrics
             keep = prefilter(metrics, config['min_trades'])
             if entry.get('trades') != (values[0] if values else None) or entry.get('pnl') != (values[1] if values else None) or entry.get('kept') is not keep:

@@ -11,6 +11,44 @@ from backend_nautilus.tests.test_campaign_optimization_integration import opt_en
 from scripts import run_campaign_optimization as wrapper
 
 
+@pytest.mark.parametrize('missing,covered', [(['2026-01-02'], 2), ([], 1), (None, 2)])
+def test_plateau_coverage_fails_closed(missing, covered):
+    from backend_nautilus.campaign.optimization_policy import complete_cribado
+    metrics = {'result_class': 'SCREENING', 'days_requested': 2, 'days_covered': covered, 'days_missing': missing}
+    assert not complete_cribado(metrics, '2026-01-01', '2026-01-02')
+    metrics.update(days_missing=[], days_covered=2)
+    assert complete_cribado(metrics, '2026-01-01', '2026-01-02')
+
+
+@pytest.mark.parametrize('start,end,days', [
+    ('2026-01-01', '2026-01-01', 1),
+    ('2026-01-31', '2026-02-01', 2),
+    ('2025-12-31', '2026-01-01', 2),
+    ('2024-02-28', '2024-03-01', 3),
+    ('1900-02-28', '1900-03-01', 2),
+    ('2000-02-28', '2000-03-01', 3),
+])
+def test_coverage_calendar_boundaries(start, end, days):
+    from backend_nautilus.campaign.optimization_policy import complete_cribado
+    metrics = {'result_class': 'SCREENING', 'days_requested': days, 'days_covered': days, 'days_missing': []}
+    assert complete_cribado(metrics, start, end)
+    metrics['days_requested'] += 1
+    assert not complete_cribado(metrics, start, end)
+
+
+@pytest.mark.parametrize('start,end', [
+    ('2026-1-01', '2026-01-01'), ('20260101', '2026-01-01'),
+    ('2026-02-29', '2026-03-01'), ('0000-01-01', '0001-01-01'),
+    ('2026-13-01', '2026-01-01'), ('2026-01-00', '2026-01-01'),
+    ('2026-01-02', '2026-01-01'), (None, '2026-01-01'),
+    ('２０２６-01-01', '2026-01-01'),
+])
+def test_coverage_invalid_dates_fail_closed(start, end):
+    from backend_nautilus.campaign.optimization_policy import complete_cribado
+    metrics = {'result_class': 'SCREENING', 'days_requested': 1, 'days_covered': 1, 'days_missing': []}
+    assert not complete_cribado(metrics, start, end)
+
+
 def test_plateau_declaration_is_accepted():
     declaration = {'parameters': {}, 'shortlist_policy': 'cribado-plateau-v1'}
     assert validate_declaration(declaration, for_approval=True)['shortlist_policy'] == 'cribado-plateau-v1'
@@ -38,7 +76,27 @@ def test_boundary_support_and_diversity():
     assert result['shortlist'][0] == 'p0000' and len(result['shortlist']) <= 3
 
 
-def test_opt_in_artifact_is_rederived_and_tamper_refused(setup):
+@pytest.fixture
+def complete_fake_coverage(monkeypatch):
+    from datetime import date
+    original = wrapper.execute
+    def execute(args, runner=None):
+        if runner is None:
+            return original(args, runner)
+        def covered(command):
+            result = runner(command)
+            if '--use-nautilus-cache' in command:
+                path = Path(command[command.index('--output') + 1]) / 'metrics.json'
+                data = json.loads(path.read_text())
+                days = (date.fromisoformat(args.is_to) - date.fromisoformat(args.is_from)).days + 1
+                data.update(days_requested=days, days_covered=days, days_missing=[])
+                path.write_text(json.dumps(data))
+            return result
+        return original(args, covered)
+    monkeypatch.setattr(wrapper, 'execute', execute)
+
+
+def test_opt_in_artifact_is_rederived_and_tamper_refused(setup, complete_fake_coverage):
     args, declaration = setup
     declaration['shortlist_policy'] = 'cribado-plateau-v1'
     args.opt_json = json.dumps(declaration)
@@ -128,7 +186,7 @@ def test_legacy_v2_artifact_still_verifies_and_resumes(setup):
     assert json.loads(path.read_text()) == old
 
 
-def test_report_refuses_tampered_plateau_diagnostics(opt_env):
+def test_report_refuses_tampered_plateau_diagnostics(opt_env, complete_fake_coverage):
     import hashlib
     from backend_nautilus.campaign import authoring
     from backend_nautilus.campaign.reporting import ReportIntegrityError, build_candidate_status_report
