@@ -60,6 +60,68 @@ position_size:
         })
 
 
+@pytest.mark.parametrize('declared,expected', [(True, ['cribado', 'replay', 'sensitivity']), (False, ['sensitivity'])])
+def test_wfo_passed_selects_preflight_and_propagates_original_timeout(inputs, monkeypatch, declared, expected):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.contracts import Verdict
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    params = {'oat': {'parameters': {'x': {'n_steps': 1}}}}
+    if declared:
+        params['true_wfo'] = {}
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?",
+                   (version, json.dumps(params)))
+    seen, calls = [], []
+    def preflight(*args, **kwargs):
+        seen.append(kwargs['stage'])
+        return {'ok': True, 'items': []}
+    class Driver:
+        def __init__(self, store, **kwargs):
+            calls.append(kwargs)
+        async def resume(self, **kwargs):
+            return SimpleNamespace(verdict=Verdict.INCONCLUSIVE)
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    inputs.update(run_timeout_s=17, sensitivity_timeout_s=91)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'BLOCKED'
+    assert seen == expected
+    assert calls[0]['run_timeout_s'] == 17
+    assert calls[0]['job_manager'].process_factory.run_timeout_s == 91
+
+
+@pytest.mark.parametrize('failed', ['cribado', 'replay'])
+def test_true_wfo_failed_preflight_blocks_dispatch(inputs, monkeypatch, failed):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?",
+                   (version, json.dumps({'true_wfo': {}})))
+    seen = []
+    def preflight(*args, **kwargs):
+        stage = kwargs['stage']
+        seen.append(stage)
+        return {'ok': stage != failed, 'items': []}
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    class Driver:
+        def __init__(self, *args, **kwargs):
+            pytest.fail('must not dispatch')
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED'
+    assert seen == (['cribado'] if failed == 'cribado' else ['cribado', 'replay'])
+    assert not inputs['staging_root'].exists() and not inputs['results_root'].exists()
+    with sqlite3.connect(inputs['db_path']) as db:
+        assert db.execute('SELECT state FROM campaign_candidates').fetchone()[0] == 'WFO_PASSED'
+        assert db.execute('SELECT count(*) FROM campaign_stage_runs').fetchone()[0] == 0
+
+
 def test_preflight_blocks_before_stage_claim_or_spawn(inputs, monkeypatch):
     import sqlite3
     from backend_nautilus.approval import library_execution as execution

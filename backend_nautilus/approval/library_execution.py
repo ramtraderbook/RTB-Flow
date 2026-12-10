@@ -372,6 +372,20 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         CampaignState.LATENCY_PASSED: ('oos', stage_inputs.oos_results_dir),
                     }
                     planned = spawning.get(state)
+                    try:
+                        params = json.loads(row['params_json']) if row['params_json'] else {}
+                    except (ValueError, TypeError):
+                        params = {}
+                    true_wfo = (state == CampaignState.WFO_PASSED and isinstance(params, dict)
+                                and 'true_wfo' in params)
+                    if true_wfo:
+                        for stage_name in ('cribado', 'replay'):
+                            report = run_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
+                                                   providers=preflight_providers)
+                            if not report['ok']:
+                                return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
+                    # Until the true-WFO stage is wired into the driver, WFO_PASSED
+                    # still dispatches sensitivity and must retain its preflight.
                     if planned and (planned[1] is None or planned[0] == 'cribado'):
                         report = run_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
                                                providers=preflight_providers)
@@ -428,7 +442,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         owner_id=owner_id, clock=stage_clock,
                         stage_runs=CheckedStageRuns(db_path, stage_clock, SystemProcessProbe()),
                         stage_deadline_ms=stage_clock() + int((stage_budget + cleanup_timeout_s) * 1000),
-                        defer_job_cleanup=True)
+                        run_timeout_s=run_timeout_s, defer_job_cleanup=True)
                     paper_finished = False
                     try:
                         approval_option = {'allow_approved_for_real': True} if initial_real_opt_in else {}

@@ -553,6 +553,7 @@ class CampaignDriver:
         owner_id: str | None = None,
         stage_lease_ms: int = 60_000,
         stage_deadline_ms: int | None = None,
+        run_timeout_s: float | None = None,
         clock: Callable[[], int] | None = None,
         defer_job_cleanup: bool = False,
     ) -> None:
@@ -566,6 +567,7 @@ class CampaignDriver:
         self._owner_id = owner_id or f"driver:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._stage_lease_ms = stage_lease_ms
         self._stage_deadline_ms = stage_deadline_ms
+        self._run_timeout_s = run_timeout_s
         self._active_run = None
         self._job_started = False
         self._active_job = None
