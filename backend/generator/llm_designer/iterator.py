@@ -549,6 +549,12 @@ class StrategyIterator:
         run_id = self._run.run_id
         max_iter = self._run.max_iterations
         start_time = time.time()
+        try:
+            from backend.generator.llm_designer.transcript import prune_transcripts
+            logs_root = os.environ.get('RTB_LLM_LOGS_ROOT', os.path.join(os.getcwd(), 'logs'))
+            await asyncio.to_thread(prune_transcripts, logs_root)
+        except Exception:
+            logger.warning('[StrategyIterator] LLM transcript retention unavailable', exc_info=True)
 
         summary = LoopSummary(
             run_id=run_id,

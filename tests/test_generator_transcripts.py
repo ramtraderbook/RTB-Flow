@@ -2,6 +2,8 @@ import asyncio
 import gzip
 import json
 import logging
+import os
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -69,6 +71,64 @@ def test_invalid_run_id_rejected(tmp_path, run_id):
         read_transcript(tmp_path, run_id)
 
 
+def test_retention_keeps_recent_files_and_newest_200(tmp_path):
+    from backend.generator.llm_designer.transcript import prune_transcripts
+    folder = tmp_path / 'llm_transcripts'
+    folder.mkdir()
+    now = time.time()
+    for i in range(205):
+        path = folder / f'old_{i}.jsonl.gz'
+        path.touch()
+        os.utime(path, (now - 100 * 86400 - i, now - 100 * 86400 - i))
+    recent = folder / 'recent.jsonl.gz'
+    recent.touch()
+    untouched = folder / 'other.txt'
+    untouched.touch()
+    prune_transcripts(tmp_path)
+    assert recent.exists() and untouched.exists()
+    assert len(list(folder.glob('*.jsonl.gz'))) == 200
+    assert not (folder / 'old_204.jsonl.gz').exists()
+    assert (folder / 'old_0.jsonl.gz').exists()
+
+
+def test_retention_keeps_all_recent_even_when_over_200(tmp_path):
+    from backend.generator.llm_designer.transcript import prune_transcripts
+    folder = tmp_path / 'llm_transcripts'
+    folder.mkdir()
+    for i in range(201):
+        (folder / f'recent_{i}.jsonl.gz').touch()
+    prune_transcripts(tmp_path)
+    assert len(list(folder.glob('*.jsonl.gz'))) == 201
+
+
+def test_retention_failure_is_nonfatal(tmp_path, caplog):
+    from backend.generator.llm_designer.transcript import prune_transcripts
+    invalid = tmp_path / 'file'
+    invalid.write_text('file', encoding='utf-8')
+    with caplog.at_level(logging.WARNING):
+        prune_transcripts(invalid)
+    assert any('retention' in record.message.lower() for record in caplog.records)
+
+
+def test_transcript_api_filters_and_rejects_bad_ids(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.generator_routes import router
+    monkeypatch.setenv('RTB_LLM_LOGS_ROOT', str(tmp_path))
+    append_transcript(tmp_path, 'llm_api', {'iteration': 1, 'response': 'one'})
+    append_transcript(tmp_path, 'llm_api', {'iteration': 2, 'response': 'two'})
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    assert client.get('/api/generator/llm/runs/llm_api/transcript').json() == [
+        {'iteration': 1, 'response': 'one'}, {'iteration': 2, 'response': 'two'}]
+    assert client.get('/api/generator/llm/runs/llm_api/transcript?iteration=2').json() == [
+        {'iteration': 2, 'response': 'two'}]
+    assert client.get('/api/generator/llm/runs/missing/transcript').status_code == 404
+    assert client.get('/api/generator/llm/runs/..%5cx/transcript').status_code == 400
+    assert client.get('/api/generator/llm/runs/..%2fx/transcript').status_code in (400, 404)
+
+
 def _two_iteration_run(monkeypatch, root):
     from backend.generator.llm_designer import iterator as it
     from backend.generator.llm_designer.models import DesignerConfig
@@ -97,6 +157,15 @@ def _two_iteration_run(monkeypatch, root):
                                AsyncMock(), Provider())
     loop._persist_nearmiss_to_memory = Mock()
     return asyncio.run(loop.run())
+
+
+def test_retention_runs_once_at_start(monkeypatch, tmp_path):
+    import backend.generator.llm_designer.transcript as transcript
+    prune = Mock()
+    monkeypatch.setattr(transcript, 'prune_transcripts', prune)
+    summary = _two_iteration_run(monkeypatch, tmp_path)
+    assert summary.total_iterations == 2
+    prune.assert_called_once_with(str(tmp_path))
 
 
 def test_two_iteration_run_transcribes_outer_designer_calls(monkeypatch, tmp_path):

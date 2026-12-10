@@ -10,7 +10,7 @@ Persist what each LLM call was asked, compactly and outside the main database, s
 
 ## Tasks
 
-- T1 — S1-S3 — transcript writer + hooks on designer/planner/repair/critic calls + retention + read API + Lab viewer + docs — worker — commit: pending
+- T1 — S1-S3 — transcript writer + hooks on designer/planner/repair/critic calls + retention + read API + Lab viewer + docs — worker — commit: `8b8cac03`, `cf137888`, next commit
 
 ## Log
 

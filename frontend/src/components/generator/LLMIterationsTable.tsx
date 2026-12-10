@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import LLMOutcomeBadge from './LLMOutcomeBadge'
 import LLMReasoningPanel from './LLMReasoningPanel'
+import LLMTranscriptViewer from './LLMTranscriptViewer'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor } from '../../utils/metricFormat'
 import StrategyTradesPanel from './StrategyTradesPanel'
@@ -138,6 +139,7 @@ const COLUMNS = [
 export default function LLMIterationsTable({ iterations }: { iterations?: any[] }) {
   const [expandedId, setExpandedId] = useState<any>(null)
   const [tradesPanel, setTradesPanel] = useState<any>(null) // { id, name }
+  const [transcript, setTranscript] = useState<{ runId: string; iteration: number } | null>(null)
 
   if (!iterations || iterations.length === 0) {
     return (
@@ -302,6 +304,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
 
                    {/* Actions */}
                    <td style={S.tdActions} onClick={(e) => e.stopPropagation()}>
+                     {iter.run_id && <button style={S.dlBtn} onClick={() => setTranscript({ runId: iter.run_id, iteration: iterNum })}>Ver conversación</button>}
                      {iter.yaml_content && (
                        <button style={S.dlBtn} onClick={() => downloadYaml(iter)} title="Descargar YAML">
                          YAML
@@ -332,6 +335,8 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
           </tbody>
         </table>
       </div>
+
+      {transcript && <LLMTranscriptViewer runId={transcript.runId} iteration={transcript.iteration} onClose={() => setTranscript(null)} />}
 
       {/* Modal: Operaciones cerradas por estrategia */}
       {tradesPanel && (

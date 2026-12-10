@@ -7,7 +7,9 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import re
+import time
 import threading
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,29 @@ def append_transcript(logs_root: str | Path, run_id: str, record: dict) -> None:
             if not _warned_write_failure:
                 _warned_write_failure = True
                 logger.warning("Could not write LLM transcript", exc_info=True)
+
+
+def prune_transcripts(logs_root: str | Path) -> None:
+    """Keep every recent transcript and at least the 200 newest, fail-soft."""
+    folder = Path(logs_root) / 'llm_transcripts'
+    try:
+        root = Path(logs_root)
+        if root.exists() and not root.is_dir():
+            raise NotADirectoryError(str(root))
+        with _append_lock:
+            try:
+                entries = list(os.scandir(folder))
+            except FileNotFoundError:
+                return
+            files = [(entry.stat(follow_symlinks=False).st_mtime, entry.name, entry.path)
+                     for entry in entries if entry.name.endswith('.jsonl.gz') and entry.is_file(follow_symlinks=False)]
+            files.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            cutoff = time.time() - 90 * 86400
+            for modified, _, path in files[200:]:
+                if modified < cutoff and os.stat(path, follow_symlinks=False).st_mtime == modified:
+                    os.unlink(path)
+    except OSError:
+        logger.warning('LLM transcript retention failed', exc_info=True)
 
 
 def read_transcript(logs_root: str | Path, run_id: str, iteration: int | None = None) -> list[dict]:

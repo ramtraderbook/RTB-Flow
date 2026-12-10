@@ -546,6 +546,14 @@ class DesignerConfig:
 
 ---
 
+## Transcripciones LLM
+
+Cada llamada externa del diseñador, planner, reparación o crítico guarda una línea JSON comprimida en `logs/llm_transcripts/<run_id>.jsonl.gz`, fuera de la base de datos. `RTB_LLM_LOGS_ROOT` cambia la raíz de `logs`. La línea incluye mensajes variables, respuesta, fase, intento, modelo, tokens, costo, resultado y hashes de la solicitud y del system prompt; no duplica el system prompt ni el bloque del catálogo. Cada campo de texto se limita a 64 KiB con un marcador de truncado. Se esperan aproximadamente 3–5 KB comprimidos por iteración, no es un límite garantizado.
+
+Al iniciar una corrida se conservan todas las transcripciones de los últimos 90 días y las 200 más recientes, el conjunto mayor. La limpieza y la escritura son fail-soft y usan un thread. Lab permite abrir **Ver conversación** por iteración; la API ofrece `GET /api/generator/llm/runs/{run_id}/transcript?iteration=N`. Se guarda una línea por llamada externa a `generate`, no por cada reintento interno del proveedor.
+
+No se almacenan automáticamente claves API ni headers. Los mensajes y respuestas pueden contener información sensible que el usuario o el modelo incluyan en su texto: proteger el directorio de logs y no introducir secretos en los briefs.
+
 ## Endpoints REST
 
 Prefijo: `/api/generator`
