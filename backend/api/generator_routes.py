@@ -26,7 +26,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 import yaml
 
 from backend.signals.semantic_validator import (
@@ -509,6 +509,13 @@ class ScreeningGatesBody(BaseModel):
     max_trades_per_day: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     min_active_bucket_pct: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)
     prefilter_min_pf: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _serialize_gates(self, handler):
+        data = handler(self)
+        if self.prefilter_min_pf is None:
+            data.pop("prefilter_min_pf", None)
+        return data
 
 
 def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGatesBody, minimum: int) -> None:

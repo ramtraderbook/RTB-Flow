@@ -1,5 +1,6 @@
 """Opt-in PF floor applies only to the approximate financial prefilter."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,28 @@ def test_api_floor_validation_and_unchanged_default_serialization():
     for value in (0, -0.1, 1.01, float('nan'), float('inf')):
         with pytest.raises(ValidationError, match='prefilter_min_pf'):
             ScreeningGatesBody(prefilter_min_pf=value)
+
+
+@pytest.mark.parametrize('floor', ['absent', None, 0.85])
+def test_model_dumps_preserve_existing_gate_shape(floor):
+    gates = {'min_trades_floor': 2, 'min_trades_per_day': 0.4,
+             'max_trades_per_day': 8, 'min_active_bucket_pct': 0.6}
+    requested = dict(gates)
+    if floor != 'absent':
+        requested['prefilter_min_pf'] = floor
+    expected = dict(gates)
+    if floor == 0.85:
+        expected['prefilter_min_pf'] = floor
+    auto = RunBody(screening_gates=requested)
+    llm = LLMRunBody(strategy_brief='test', run_config={'screening_gates': requested})
+    assert auto.screening_gates.model_dump() == expected
+    assert llm.run_config.screening_gates.model_dump() == expected
+    assert auto.model_dump()['screening_gates'] == expected
+    assert llm.model_dump()['run_config']['screening_gates'] == expected
+    assert auto.screening_gates.model_dump(mode='json') == expected
+    assert json.loads(llm.model_dump_json())['run_config']['screening_gates'] == expected
+    assert auto.screening_gates.model_dump(include={'min_trades_floor'}) == {'min_trades_floor': 2}
+    assert 'prefilter_min_pf' not in auto.screening_gates.model_dump(exclude={'prefilter_min_pf'})
 
 
 @pytest.mark.parametrize(('pf', 'failures', 'expected'), [
