@@ -205,11 +205,12 @@ ANTHROPIC_API_KEY=your_anthropic_api_key_here
 
 ### Modo split: Data y Lab
 
-Desde la raíz en Windows, iniciar Data y Lab con sus launchers; la UI Lab queda
-al frente en otra consola:
+Desde la raíz en Windows, iniciar Data y Lab con sus launchers (`scripts\start_data_split.cmd`
+inicia automáticamente el nodo de indicadores Rust si aún no está corriendo; usar
+`scripts\start_indicator_node.cmd` solo para reinicios o mantenimiento independiente
+del nodo); la UI Lab queda al frente en otra consola:
 
 ```bat
-scripts\start_indicator_node.cmd
 scripts\start_data_split.cmd
 scripts\start_lab.cmd
 scripts\start_lab_ui.cmd
