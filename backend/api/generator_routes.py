@@ -2972,8 +2972,8 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus):
         registry=runtime_registry, modules=allowed_modules, backtest_mode=run_config.backtest_mode,
         use_nautilus=use_nautilus, has_liquidation_data="liquidations" not in excluded,
     )
-    prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
-    allowed_catalog = {mod: [ind for ind in indicators if not ind["name"].lower().startswith(prefixes)]
+    from backend.backtest.indicator_availability import generator_feed_family_matches
+    allowed_catalog = {mod: [ind for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
                        for mod, indicators in allowed_catalog.items()}
     if excluded:
         run_config.catalog_snapshot["excluded_families"] = excluded
@@ -3080,14 +3080,8 @@ def _preflight_cost_bound(body, model, fallback_model=None):
 
 def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     """Exclusiones conservadoras compartidas entre preflight y admisión."""
-    from backend.backtest.indicator_availability import generator_feed_coverage, summarize_missing_days
-
-    coverage = generator_feed_coverage(data_dir, date_from, date_to)
-    return {
-        family: {**summarize_missing_days(value["missing_days"]),
-                 "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
-        for family, value in coverage.items() if value["missing_days"]
-    }
+    from backend.backtest.indicator_availability import generator_feed_exclusions
+    return generator_feed_exclusions(data_dir, date_from, date_to)
 
 
 @router.post("/llm/preflight")
@@ -3426,7 +3420,7 @@ async def _start_llm_run_locked(
     _t_catalog = time.perf_counter()
     try:
         excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus)
-        prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
+        from backend.backtest.indicator_availability import generator_feed_family_matches
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)
         raise HTTPException(
@@ -3493,7 +3487,7 @@ async def _start_llm_run_locked(
                 )
                 legacy_config.catalog_snapshot["allowed_catalog"] = {
                     mod: [{key: ind[key] for key in ("name", "module", "type", "description")}
-                          for ind in indicators if not ind["name"].lower().startswith(prefixes)]
+                          for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
                     for mod, indicators in legacy_catalog.items()
                 }
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"

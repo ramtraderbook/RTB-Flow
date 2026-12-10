@@ -1766,6 +1766,9 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
         _registry, _, _ = build_backtest_registry()
 
         # Crear y ejecutar el iterator
+        if _registry is not None and not run_config.catalog_snapshot.get("allowed_catalog"):
+            from backend.generator.llm_designer.prompt_builder import PromptBuilder
+            PromptBuilder(run_config, designer_config, indicator_registry=_registry, data_dir=args.data_dir)
         iterator = StrategyIterator(
             run_config=run_config,
             designer_config=designer_config,

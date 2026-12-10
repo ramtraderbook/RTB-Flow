@@ -426,8 +426,9 @@ class StrategyIterator:
             if isinstance(node, dict):
                 name = node.get("indicator")
                 if isinstance(name, str):
-                    for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")):
-                        if family in excluded and name.lower().startswith(prefix):
+                    from backend.backtest.indicator_availability import generator_feed_family_matches
+                    for family in excluded:
+                        if generator_feed_family_matches(family, name):
                             details = excluded[family]
                             from backend.backtest.indicator_availability import summarize_missing_days
                             summary = (summarize_missing_days(details['missing_days'])

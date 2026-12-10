@@ -79,7 +79,9 @@ class PromptBuilder:
         indicator_registry: "IndicatorRegistry | None" = None,
         use_nautilus: bool = True,
         strategy_intent: StrategyIntent | None = None,
+        data_dir: str | None = None,
     ) -> None:
+        self._data_dir = data_dir
         self._run = run_config
         self._cfg = designer_config
         self._indicator_registry = indicator_registry
@@ -772,12 +774,21 @@ class PromptBuilder:
                 "No hay fallback estático — el catálogo se construye exclusivamente desde el runtime."
             )
 
+        from backend.backtest.indicator_availability import generator_feed_exclusions, generator_feed_family_matches
+        excluded = (generator_feed_exclusions(self._data_dir, self._run.date_from, self._run.date_to)
+                    if self._data_dir is not None else {})
         allowed = build_allowed_catalog_from_registry(
             registry=self._indicator_registry,
             modules=modules,
             backtest_mode=backtest_mode,
             use_nautilus=self._use_nautilus,
+            has_liquidation_data="liquidations" not in excluded if self._data_dir is not None else False,
         )
+        if excluded:
+            self._run.catalog_snapshot["excluded_families"] = excluded
+            allowed = {mod: [entry for entry in entries if not any(
+                generator_feed_family_matches(family, entry["name"]) for family in excluded)]
+                for mod, entries in allowed.items()}
 
         # Guardar en catalog_snapshot para persistencia/audit
         self._run.catalog_snapshot["allowed_catalog"] = {

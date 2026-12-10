@@ -30,7 +30,7 @@ def test_admission_snapshot_excludes_missing_families_and_reuses_identity(storag
     routes._engine.data_dir = str(tmp_path)
     catalog = {'orderflow': [
         {'name': name, 'module': 'orderflow', 'type': 'float', 'description': ''}
-        for name in ('oi_trend_1h', 'liq_long_volume_1h', 'delta_1h')
+        for name in ('oi_trend_1h', 'bar_stats_5m_avg_oi_change', 'liq_long_volume_1h', 'delta_1h')
     ]}
     coverage = {'oi': {'covered_days': [], 'missing_days': ['2026-03-01']},
                 'liquidations': {'covered_days': [], 'missing_days': ['2026-03-02']}}
@@ -78,7 +78,7 @@ def test_admission_handles_out_of_range_oi_timestamp(storage, tmp_path, monkeypa
             'strategy_request': request_payload(mode='staged', ambiguities=['pending'])})
     assert response.status_code == 200, response.text
     saved = asyncio.run(storage.get_llm_run_config(response.json()['run_id']))
-    assert saved.catalog_snapshot['excluded_families']['oi']['first_missing'] == '2026-01-01'
+    assert saved.catalog_snapshot['excluded_families']['oi']['ranges'] == [['2025-11-02', '2026-01-10']]
 
 
 def test_missing_day_summary_is_bounded():
@@ -134,7 +134,7 @@ def test_retry_preserves_pre_upgrade_empty_exclusion_snapshot(storage, tmp_path,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('indicator,family', [('oi_trend_1h', 'oi'), ('liq_long_volume_1h', 'liquidations')])
+@pytest.mark.parametrize('indicator,family', [('oi_trend_1h', 'oi'), ('bar_stats_5m_avg_oi_change', 'oi'), ('liq_long_volume_1h', 'liquidations')])
 async def test_excluded_indicator_rejected_before_screening(indicator, family, tmp_path):
     from test_llm_nautilus_dispatch import _make_iterator
     from backend.generator.llm_designer.models import IterationOutcome

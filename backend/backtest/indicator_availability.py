@@ -18,6 +18,25 @@ Uso:
 from __future__ import annotations
 
 
+# BarStatsActor publishes these OI-dependent values and a 4h history
+# containing per-bar oi_change; OITrackerActor and OISignalsActor use oi_*.
+_OI_DERIVED_KEYS = frozenset({
+    "bar_stats_5m_avg_oi_change", "bar_stats_15m_avg_oi_change",
+    "bar_stats_1h_avg_oi_change", "bar_stats_4h_avg_oi_change",
+    "bar_stats_1d_avg_oi_change", "bar_stats_4h_history",
+})
+
+
+def generator_feed_family_matches(family: str, key: str) -> bool:
+    """Indica si una key publicada depende de la familia de datos."""
+    key = key.lower()
+    if family == "oi":
+        return key.startswith("oi_") or key in _OI_DERIVED_KEYS
+    if family == "liquidations":
+        return key.startswith("liq_")
+    return False
+
+
 def summarize_missing_days(days: list[str]) -> dict:
     """Resumen estable y acotado de días faltantes consecutivos."""
     from datetime import date, timedelta
@@ -32,6 +51,23 @@ def summarize_missing_days(days: list[str]) -> dict:
     return {"missing_count": len(ordered), "first_missing": ordered[0] if ordered else None,
             "last_missing": ordered[-1] if ordered else None, "ranges": ranges[:5],
             "ranges_truncated": len(ranges) > 5}
+
+
+def generator_feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
+    """Exclusiones conservadoras compartidas entre rutas y CLI."""
+    from datetime import date, timedelta
+
+    start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
+    if start > end:
+        raise ValueError("date_from must be on or before date_to")
+    # LLMRunConfig has no cache-build warmup setting; use ADR-0012's default.
+    coverage_start = (start - timedelta(days=60)).isoformat()
+    coverage = generator_feed_coverage(data_dir, coverage_start, date_to)
+    return {
+        family: {**summarize_missing_days(value["missing_days"]),
+                 "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
+        for family, value in coverage.items() if value["missing_days"]
+    }
 
 
 def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str = "btcusdt") -> dict:
