@@ -2959,7 +2959,140 @@ async def get_catalog() -> list[dict]:
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
 
+def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exclusions=False, fixed_exclusions=None):
+    """Build the exact admission snapshot, also used to measure preflight prompts."""
+    if run_config.catalog_snapshot.get("allowed_catalog"):
+        return run_config.catalog_snapshot.get("excluded_families", {})
+    excluded = (fixed_exclusions if fixed_exclusions is not None else
+                {} if legacy_no_exclusions else
+                _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to))
+    allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
+    runtime_registry = getattr(engine, "_indicator_registry", None)
+    if runtime_registry is None:
+        raise RuntimeError("El backend principal no tiene IndicatorRegistry inicializado; no se puede construir el catalog_snapshot para el worker subprocess.")
+    allowed_catalog = build_allowed_catalog_from_registry(
+        registry=runtime_registry, modules=allowed_modules, backtest_mode=run_config.backtest_mode,
+        use_nautilus=use_nautilus, has_liquidation_data="liquidations" not in excluded,
+    )
+    from backend.backtest.indicator_availability import generator_feed_family_matches
+    allowed_catalog = {mod: [ind for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
+                       for mod, indicators in allowed_catalog.items()}
+    if not legacy_no_exclusions:
+        run_config.catalog_snapshot["excluded_families"] = excluded
+    run_config.catalog_snapshot["allowed_catalog"] = {
+        mod: [{key: ind[key] for key in ("name", "module", "type", "description")} for ind in indicators]
+        for mod, indicators in allowed_catalog.items()
+    }
+    run_config.catalog_snapshot["allowed_modules"] = allowed_modules
+    run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+    return excluded
+
+
+def _preflight_prompt_tokens(body):
+    """Measure the worker's first prompt without creating a run or provider."""
+    from backend.generator.llm_designer.prompt_builder import PromptBuilder
+    run = _build_llm_run_config(body, "llm_preflight")
+    request = body.strategy_request
+    intent = None
+    if request is not None:
+        intent = StrategyIntent.seal(request)
+        run.direction = request.direction.value
+        run.trigger_timeframes = [value.value for value in request.trigger_timeframes]
+        run.context_timeframes = [value.value for value in request.context_timeframes]
+        run.date_from = request.date_window.date_from.isoformat()
+        run.date_to = request.date_window.date_to.isoformat()
+        run.initial_capital = request.economics.initial_capital
+        run.leverage = request.economics.leverage
+        run.slippage_pct = request.economics.slippage_pct
+        run.taker_fee = request.economics.taker_fee
+        run.maker_fee = request.economics.maker_fee
+        run.backtest_mode = request.execution_constraints.backtest_mode
+        run.max_iterations = request.execution_constraints.max_iterations
+        run.indicator_filters["modules"] = [value.value for value in request.allowed_modules]
+    use_nautilus = request.execution_constraints.use_nautilus if request is not None else body.use_nautilus
+    if not isinstance(getattr(_engine, "data_dir", None), (str, Path)):
+        raise RuntimeError("Directorio de datos del catálogo no disponible")
+    _populate_runtime_catalog(run, _engine, use_nautilus)
+    prompt = PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
+                           strategy_intent=intent).build_request(1, [])
+    # All providers use the same local len(text) / 4 approximation.
+    return max(1, (len(prompt.system_prompt) + sum(len(m.content) for m in prompt.messages)) // 4)
+
+
+def _preflight_cost_bound(body, model, fallback_model=None):
+    """Estima el gasto local máximo bajo las ventanas y tarifas del catálogo."""
+    from inspect import signature
+    from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
+    from backend.llm.base import LLMRequest
+    from backend.llm.cost_tracker import maximum_attempt_cost
+    from backend.llm.retry import with_retry
+
+    unavailable = {"upper_bound_usd": None, "worst_case_usd": None, "realistic_estimate_usd": None, "breakdown": None, "cap_below_bound": None,
+                   "message": "No se puede estimar el límite con el modelo o los tokens indicados."}
+    iterations = (body.strategy_request.execution_constraints.max_iterations
+                  if body.strategy_request is not None else body.run_config.max_iterations)
+    if model is None or body.designer.max_tokens <= 0 or iterations <= 0:
+        return unavailable
+    models = [model] + ([fallback_model] if fallback_model is not None else [])
+    attempts = signature(with_retry).parameters['max_retries'].default
+    planner_calls = 1 + signature(HypothesisPlanner).parameters['max_retries'].default
+    planner_tokens = LLMRequest.__dataclass_fields__['max_tokens'].default
+    repair_calls = _build_designer_config(body).semantic_repair_attempts
+    critic_tokens = max(64, min(1500, body.designer.max_tokens))
+
+    def call_cost(output):
+        cost = maximum_attempt_cost(models, output)
+        return None if cost is None else attempts * cost
+
+    designer_cost = call_cost(body.designer.max_tokens)
+    planner_cost = call_cost(planner_tokens) if body.designer.planner_mode == 'separate' else 0
+    critic_cost = call_cost(critic_tokens) if body.designer.critic_mode == 'llm' else 0
+    if any(value is None for value in (designer_cost, planner_cost, critic_cost)):
+        return unavailable
+    breakdown = {'designer': iterations * designer_cost,
+                 'planner': iterations * planner_calls * planner_cost,
+                 'repair': iterations * max(0, repair_calls) * designer_cost,
+                 'critic': iterations * critic_cost}
+    # The credit switch can repeat one logical request after a billable failed call.
+    if fallback_model is not None:
+        breakdown['fallback_switch'] = max(designer_cost, planner_cost, critic_cost)
+    total = sum(breakdown.values())
+    realistic = None
+    try:
+        prompt_tokens = _preflight_prompt_tokens(body)
+        cfg = _build_designer_config(body)
+        # Estimate retained turns at one max-sized response per turn. ContextManager
+        # also caps the entire history at its configured fraction of the window.
+        history = min(max(0, cfg.max_context_turns) * body.designer.max_tokens,
+                      max(0, int(model.context_window * cfg.context_window_budget) - prompt_tokens))
+        input_tokens = prompt_tokens + history
+        designer = maximum_attempt_cost(models, body.designer.max_tokens, input_tokens=input_tokens)
+        planner = maximum_attempt_cost(models, planner_tokens, input_tokens=input_tokens) if planner_cost else 0
+        critic = maximum_attempt_cost(models, critic_tokens, input_tokens=input_tokens) if critic_cost else 0
+        if all(value is not None for value in (designer, planner, critic)):
+            realistic = iterations * (designer * (1 + bool(repair_calls)) + planner + critic)
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("No se pudo estimar el prompt de preflight: %s", exc)
+    below = None if realistic is None else body.designer.max_budget_usd < realistic
+    return {'upper_bound_usd': total, 'worst_case_usd': total, 'realistic_estimate_usd': realistic,
+            'breakdown': breakdown, 'cap_below_bound': below,
+            'message': ('El presupuesto configurado es inferior a la estimación realista.' if below else ''),
+            'tier_pricing_known': all(m.tier_pricing_known for m in models)}
+
+
+def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
+    """Exclusiones conservadoras compartidas entre preflight y admisión."""
+    from backend.backtest.indicator_availability import generator_feed_exclusions
+    return generator_feed_exclusions(data_dir, date_from, date_to)
+
+
 @router.post("/llm/preflight")
+async def _llm_launch_preflight_route(body: LLMRunBody) -> dict:
+    # The preflight also builds a prompt and checks cache coverage; keep all
+    # of its synchronous IO off the event loop.
+    return await asyncio.to_thread(llm_launch_preflight, body)
+
+
 def llm_launch_preflight(body: LLMRunBody) -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
     from backend.generator.fitness import effective_llm_fitness_targets
@@ -2978,7 +3111,12 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         cache["ready"] = False
     catalog = load_catalog()
     provider = catalog.get(body.designer.provider)
-    model_id = body.designer.model or (provider.default_model if provider else None)
+    if body.designer.model or provider is None:
+        model_id = body.designer.model
+    else:
+        from backend.config import settings
+        from backend.llm.factory import _default_model_for
+        model_id = _default_model_for(body.designer.provider, settings)
     model = provider.models.get(model_id) if provider else None
     available_providers = list_available_providers()
     configured = any(p["provider"] == body.designer.provider and p["configured"]
@@ -2992,11 +3130,17 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         "currency": "USD", "max_budget_usd": body.designer.max_budget_usd,
         "total_estimate_available": False,
         "output_only_upper_usd": (
-            body.run_config.max_iterations * (body.designer.max_tokens + critic_tokens)
+            (body.strategy_request.execution_constraints.max_iterations if body.strategy_request is not None
+             else body.run_config.max_iterations) * (body.designer.max_tokens + critic_tokens)
             * model.output_price_per_1m / 1_000_000 if model_available else None
         ),
         "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
     }
+    fallback_model = (catalog.get('openai').models.get('gpt-6.1-sol')
+                      if body.designer.provider == 'opencode_zen'
+                      and body.designer.provider_fallback == 'openai' and fallback_configured
+                      and catalog.get('openai') else None)
+    cost.update(_preflight_cost_bound(body, model if model_available else None, fallback_model))
     # Modos que agregan llamadas por iteración: el crítico LLM (tope conocido) se suma;
     # el planner separate se declara porque su tope de salida no es del designer.
     extra = []
@@ -3008,12 +3152,23 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    date_from, date_to = body.run_config.date_from, body.run_config.date_to
+    if body.strategy_request is not None:
+        date_from = body.strategy_request.date_window.date_from.isoformat()
+        date_to = body.strategy_request.date_window.date_to.isoformat()
+    try:
+        data_dir = getattr(_engine, "data_dir", None)
+        excluded_families = (_feed_exclusions(data_dir, date_from, date_to)
+                             if isinstance(data_dir, (str, Path)) else None)
+    except ValueError:
+        # Invalid dates are already reported by launch config validation.
+        excluded_families = None
     launch_ready = (launch["milestone_configured"] and launch["engine_available"]
                     and launch["run_in_progress"] is None and not launch["config_errors"])
     return {"ready": cache["ready"] and configured and model_available and launch_ready,
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
-            "launch": launch,
+            "launch": launch, "excluded_families": excluded_families,
             "provider_fallback": {"mode": body.designer.provider_fallback,
                                   "target": "openai/gpt-6.1-sol", "configured": fallback_configured},
             "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
@@ -3266,34 +3421,14 @@ async def _start_llm_run_locked(
     # así que debe arrancar con el snapshot ya embebido en DB.
     _t_catalog = time.perf_counter()
     try:
-        if not run_config.catalog_snapshot.get("allowed_catalog"):
-            allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
-            runtime_registry = getattr(engine, "_indicator_registry", None)
-            if runtime_registry is None:
-                raise RuntimeError(
-                    "El backend principal no tiene IndicatorRegistry inicializado; "
-                    "no se puede construir el catalog_snapshot para el worker subprocess."
-                )
-            allowed_catalog = build_allowed_catalog_from_registry(
-                registry=runtime_registry,
-                modules=allowed_modules,
-                backtest_mode=run_config.backtest_mode,
-                use_nautilus=body.use_nautilus,
-            )
-            run_config.catalog_snapshot["allowed_catalog"] = {
-                mod: [
-                    {
-                        "name": ind["name"],
-                        "module": ind["module"],
-                        "type": ind["type"],
-                        "description": ind["description"],
-                    }
-                    for ind in indicators
-                ]
-                for mod, indicators in allowed_catalog.items()
-            }
-            run_config.catalog_snapshot["allowed_modules"] = allowed_modules
-            run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+        legacy_no_exclusions = False
+        if supplied_request is not None and prior is not None:
+            existing_config = await storage.get_llm_run_config(prior[0])
+            snapshot = getattr(existing_config, 'catalog_snapshot', None)
+            legacy_no_exclusions = isinstance(snapshot, dict) and 'excluded_families' not in snapshot
+        excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus,
+                                           legacy_no_exclusions=legacy_no_exclusions)
+        from backend.backtest.indicator_availability import generator_feed_family_matches
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)
         raise HTTPException(
@@ -3347,7 +3482,8 @@ async def _start_llm_run_locked(
             )
             admission_kwargs = {}
             if legacy_request is not None and prior is not None:
-                # The historical mode also selected a different catalog.
+                # Rebuild the historical mode as well, including current
+                # coverage exclusions, so admission detects catalog drift.
                 from copy import deepcopy
                 legacy_config = deepcopy(run_config)
                 legacy_config.backtest_mode = "fast"
@@ -3355,10 +3491,11 @@ async def _start_llm_run_locked(
                     registry=getattr(engine, "_indicator_registry", None),
                     modules=list(legacy_config.indicator_filters.get("modules", ["orderflow", "general"])),
                     backtest_mode="fast", use_nautilus=body.use_nautilus,
+                    has_liquidation_data="liquidations" not in excluded,
                 )
                 legacy_config.catalog_snapshot["allowed_catalog"] = {
                     mod: [{key: ind[key] for key in ("name", "module", "type", "description")}
-                          for ind in indicators]
+                          for ind in indicators if not any(generator_feed_family_matches(family, ind["name"]) for family in excluded)]
                     for mod, indicators in legacy_catalog.items()
                 }
                 legacy_config.catalog_snapshot["backtest_mode"] = "fast"

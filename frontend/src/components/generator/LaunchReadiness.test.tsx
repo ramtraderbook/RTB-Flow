@@ -33,6 +33,51 @@ it('rounds displayed percentages and stores an integer floor', () => {
   expect(Number.isInteger(useGeneratorStore.getState().config.screening_gates.min_trades_floor)).toBe(true)
 })
 
+it('shows the bound, components and budget warning in European format', async () => {
+  const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true, model: 'test' },
+      cost: { max_budget_usd: 5, upper_bound_usd: 1234.5, breakdown: { designer: 1000, planner: 200, repair: 30, critic: 4.5 },
+        cap_below_bound: true, message: 'El presupuesto es inferior al límite estimado.' } } : {} }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText(/1\.234,50/)).toBeInTheDocument()
+  expect(screen.getByText(/El presupuesto es inferior/)).toBeInTheDocument()
+  expect(screen.getByText(/Planner/)).toBeInTheDocument()
+  expect(screen.getByText(/no informa/)).toBeInTheDocument()
+})
+
+it('shows realistic estimate first and theoretical worst case without a warning when only that exceeds the cap', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5, realistic_estimate_usd: 1.25, worst_case_usd: 1234.5,
+        upper_bound_usd: 1234.5, cap_below_bound: false } } : {} })))
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText(/Estimación realista.*1,25/)).toBeInTheDocument()
+  expect(screen.getByText(/peor caso teórico.*1\.234,50/)).toBeInTheDocument()
+  expect(screen.getByText(/reserva en ejecución corta antes de pasar el tope/)).toBeInTheDocument()
+  expect(screen.queryByText(/presupuesto configurado es inferior/i)).not.toBeInTheDocument()
+})
+
+it('shows excluded feed families and missing days without starting a run', async () => {
+  const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5 }, excluded_families: {
+        oi: { missing_count: 7, first_missing: '2026-03-01', last_missing: '2026-03-20', ranges: [['2026-03-01', '2026-03-02']], ranges_truncated: true, reason: 'faltan datos' },
+        liquidations: { missing_count: 1, first_missing: '2026-03-02', last_missing: '2026-03-02', ranges: [['2026-03-02', '2026-03-02']], ranges_truncated: false, reason: 'faltan datos' },
+      } } : {} }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText(/OI sin datos en 7 días.*2026-03-01.*2026-03-20.*…/)).toBeInTheDocument()
+  expect(screen.getByText(/Liquidaciones sin datos en 1 día.*2026-03-02/)).toBeInTheDocument()
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/llm/milestones'))).toBe(false)
+})
+
 it('shows missing cache days and does not call the milestone launcher when checking requirements', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: false, missing_dates: ['2026-03-04'] },

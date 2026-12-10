@@ -68,12 +68,34 @@ export function LLMLaunchPreflight() {
         Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>
       {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
       {report.cache?.message && <p>{report.cache.message}</p>}
+      {(['oi', 'liquidations'] as const).map((family) => {
+        const summary = report.excluded_families?.[family]
+        if (!summary?.missing_count) return null
+        const ranges = (summary.ranges as string[][]).map(([first, last]) => first === last ? first : `${first}–${last}`).join(', ')
+        return <p key={family} style={{ color: '#f59e0b' }}>
+          {family === 'oi' ? 'OI' : 'Liquidaciones'} sin datos en {summary.missing_count} {summary.missing_count === 1 ? 'día' : 'días'} de la ventana ({summary.first_missing}–{summary.last_missing}): {ranges}{summary.ranges_truncated ? ', …' : ''}; esos indicadores no se ofrecen.
+        </p>
+      })}
       {report.effective_fitness_targets && typeof report.effective_fitness_targets === 'object'
         && <EffectiveFitnessTargets targets={report.effective_fitness_targets} />}
       <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>
-      <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
+      {typeof report.cost?.upper_bound_usd === 'number' ? <>
+        {typeof report.cost.realistic_estimate_usd === 'number'
+          ? <p>Estimación realista del costo: ${money(report.cost.realistic_estimate_usd)}.</p>
+          : <p>Estimación realista no disponible.</p>}
+        <p>En el peor caso teórico ${money(report.cost.worst_case_usd ?? report.cost.upper_bound_usd)}; la reserva en ejecución corta antes de pasar el tope.</p>
+        {report.cost.breakdown && <dl aria-label="Desglose del costo estimado">
+          {Object.entries(report.cost.breakdown as Record<string, number>).map(([key, value]) => <div key={key}>
+            <dt>{({ designer: 'Diseñador', planner: 'Planner', repair: 'Reparación', critic: 'Crítico', fallback_switch: 'Cambio de proveedor' } as Record<string, string>)[key] ?? key}</dt>
+            <dd>${money(value)}</dd>
+          </div>)}
+        </dl>}
+        {report.cost.cap_below_bound && <p style={{ color: '#fbbf24' }}>{report.cost.message}</p>}
+        {report.cost.tier_pricing_known === false && <p>La tarifa superior no está documentada para algún modelo; se usa su tarifa base.</p>}
+        <p>No cubre cargos que el proveedor no informa ni cambios de precio posteriores a la fecha del catálogo. No garantiza un límite de gasto.</p>
+      </> : <p>Salida planificada (una respuesta por iteración): {typeof report.cost?.output_only_upper_usd === 'number'
         ? `$${money(report.cost.output_only_upper_usd)}` : 'sin estimación'}.
-        No es costo total: excluye entrada variable, reintentos y cambios de tarifa. Tampoco garantiza un límite de gasto.</p>
+        No es costo total: excluye entrada variable, reintentos y cambios de tarifa. Tampoco garantiza un límite de gasto.</p>}
     </div>}
   </section>
 }

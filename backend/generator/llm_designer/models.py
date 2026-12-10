@@ -25,6 +25,7 @@ class StopReason(str, Enum):
     TARGET_REACHED      = "target_reached"      # Se alcanzaron N estrategias aprobadas
     MAX_ITERATIONS      = "max_iterations"      # Se agotaron todas las iteraciones del run
     BUDGET_EXCEEDED     = "budget_exceeded"     # Se superó el presupuesto USD
+    BUDGET_RESERVATION_EXHAUSTED = "budget_reservation_exhausted"  # La próxima llamada cruzaría el límite
     MAX_FAILURES        = "max_failures"        # Demasiados fallos consecutivos
     PATIENCE_REACHED    = "patience_reached"    # N iteraciones sin mejorar el mejor fitness
     STOPPED             = "stopped"             # stop() llamado externamente

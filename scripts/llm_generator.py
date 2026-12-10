@@ -701,6 +701,7 @@ estrategias correctamente.
     # Metadata
     p.add_argument("--label", default="", help="Etiqueta libre para identificar el run")
     p.add_argument("--db", default=DB_PATH, help=f"Ruta a la DB SQLite. Default: {DB_PATH}")
+    p.add_argument("--data-dir", default="data", help="Directorio de datos históricos para cobertura. Default: data")
     p.add_argument("--quiet", "-q", action="store_true",
                    help="Solo imprimir run_id (sin prompt completo)")
 
@@ -742,6 +743,14 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
         families=families,
         excludes=excludes,
     )
+    from backend.backtest.indicator_availability import generator_feed_exclusions, generator_feed_family_matches
+    try:
+        excluded_families = generator_feed_exclusions(args.data_dir, args.date_from, args.date_to)
+    except ValueError as exc:
+        _err(str(exc))
+        return 1
+    filtered = [entry for entry in filtered if not any(
+        generator_feed_family_matches(family, entry.get('name', '')) for family in excluded_families)]
     required_entries = [e for e in filtered if e.get("role") == "required"]
     optional_entries = [e for e in filtered if e.get("role") == "optional"]
 
@@ -751,6 +760,7 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
         "families_excluded": excludes,
         "required_indicators": required_entries,
         "optional_indicators": optional_entries,
+        "excluded_families": excluded_families,
     }
 
     sizing_params: dict[str, Any]
@@ -1670,6 +1680,20 @@ async def _resume_classic_run(args: argparse.Namespace, storage, run_config) -> 
             from backend.registry_bootstrap import build_backtest_registry
             registry, _, _ = build_backtest_registry()
             engine = GeneratorEngine(data_dir=args.data_dir, indicator_registry=registry)
+            if registry is not None:
+                from backend.api.generator_routes import _populate_runtime_catalog
+                from backend.backtest.indicator_availability import generator_feed_family_matches
+                snapshot = run_config.catalog_snapshot
+                excluded = snapshot.get('excluded_families')
+                if snapshot.get('allowed_catalog'):
+                    excluded = excluded or {}
+                    snapshot['allowed_catalog'] = {
+                        module: [entry for entry in entries if not any(
+                            generator_feed_family_matches(family, entry.get('name', '')) for family in excluded)]
+                        for module, entries in snapshot['allowed_catalog'].items()
+                    }
+                else:
+                    _populate_runtime_catalog(run_config, engine, use_nautilus, fixed_exclusions=excluded)
             from backend.generator import run_control_watcher
             # Mismos flags que la web: Stop/Pausa también controlan un resume del CLI.
             watcher = asyncio.create_task(run_control_watcher.watch_run_control(storage._db._conn, run_id, engine))
@@ -1766,6 +1790,9 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
         _registry, _, _ = build_backtest_registry()
 
         # Crear y ejecutar el iterator
+        if _registry is not None and not run_config.catalog_snapshot.get("allowed_catalog"):
+            from backend.generator.llm_designer.prompt_builder import PromptBuilder
+            PromptBuilder(run_config, designer_config, indicator_registry=_registry, data_dir=args.data_dir)
         iterator = StrategyIterator(
             run_config=run_config,
             designer_config=designer_config,
