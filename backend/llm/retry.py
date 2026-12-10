@@ -76,16 +76,10 @@ async def with_retry(
         reservation = guard.reserve(worst_case()) if guard is not None and worst_case is not None else None
         try:
             try:
-                response = await fn()
-            except BaseException as exc:
+                return await fn()
+            finally:
                 if guard is not None:
-                    usage = getattr(exc, 'usage', None)
-                    guard.settle(reservation, getattr(usage, 'estimated_cost_usd', None))
-                raise
-            if guard is not None:
-                usage = getattr(response, 'usage', None)
-                guard.settle(reservation, getattr(usage, 'estimated_cost_usd', None))
-            return response
+                    guard.settle(reservation)
 
         except NON_RETRYABLE_ERRORS:
             # Propagar inmediatamente — no hay punto en reintentar

@@ -11,19 +11,21 @@ from backend.llm.retry import retry_llm
 def test_decorated_provider_reads_current_run_guard_at_call_time():
     from backend.llm.retry import current_budget_guard
     calls = []
+    charges = []
     @retry_llm()
     async def generate(request):
         calls.append(request)
+        charges.append(0.4)
         return SimpleNamespace(usage=LLMUsage(estimated_cost_usd=0.4))
 
     async def run():
-        guard = BudgetGuard(1.0)
+        guard = BudgetGuard(1.0, lambda: sum(charges))
         token = current_budget_guard.set((guard, lambda request: 0.7))
         try:
             await generate('first')
             with pytest.raises(BudgetReservationExhausted):
                 await generate('second')
-            assert guard.accounted_usd == pytest.approx(0.4)
+            assert sum(charges) == pytest.approx(0.4)
         finally:
             current_budget_guard.reset(token)
         await generate('unguarded')
@@ -34,16 +36,18 @@ def test_decorated_provider_reads_current_run_guard_at_call_time():
 def test_async_tasks_inherit_context_without_leaking_between_runs():
     from backend.llm.retry import current_budget_guard
     @retry_llm()
-    async def generate(request):
+    async def generate(charges, spend):
         await asyncio.sleep(0)
-        return SimpleNamespace(usage=LLMUsage(estimated_cost_usd=request))
+        charges.append(spend)
+        return SimpleNamespace(usage=LLMUsage(estimated_cost_usd=spend))
 
     async def worker(cap, spend):
-        guard = BudgetGuard(cap)
-        token = current_budget_guard.set((guard, lambda request: 0.8))
+        charges = []
+        guard = BudgetGuard(cap, lambda: sum(charges))
+        token = current_budget_guard.set((guard, lambda *args: 0.8))
         try:
-            await asyncio.create_task(generate(spend))
-            return guard.accounted_usd
+            await asyncio.create_task(generate(charges, spend))
+            return sum(charges)
         finally:
             current_budget_guard.reset(token)
 
