@@ -1,6 +1,8 @@
 """Opt-in PF floor applies only to the approximate financial prefilter."""
 
+import importlib
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +13,20 @@ from backend.api import generator_routes as routes
 
 from backend.api.generator_routes import LLMRunBody, RunBody, ScreeningGatesBody, _build_llm_run_config
 from backend.generator.replay_approval import operator_filters_from_run_config, replay_approval
-from backend_nautilus.generator.nautilus_batch_worker import _build_financial_prefilter
+
+
+@pytest.fixture
+def worker():
+    # Keep imports inside each test and restore the caller's module state.
+    existing = {name: module for name, module in sys.modules.items()
+                if name == 'backend_nautilus' or name.startswith('backend_nautilus.')}
+    try:
+        yield importlib.import_module('backend_nautilus.generator.nautilus_batch_worker')
+    finally:
+        for name in list(sys.modules):
+            if (name == 'backend_nautilus' or name.startswith('backend_nautilus.')) and name not in existing:
+                sys.modules.pop(name, None)
+        sys.modules.update(existing)
 
 
 def test_api_floor_validation_and_unchanged_default_serialization():
@@ -57,10 +72,10 @@ def test_model_dumps_preserve_existing_gate_shape(floor):
     (0.90, ['PF 0.90 < 1.0', 'DD -30.0% > -15.0%'], 'rejected'),
     (0.90, ['PF 0.90 < 1.0', 'PF data unavailable'], 'rejected'),
 ])
-def test_prefilter_floor_only_changes_pf(pf, failures, expected):
+def test_prefilter_floor_only_changes_pf(worker, pf, failures, expected):
     config = {'screening_gates': {'enabled': True, 'financial_prefilter': True, 'prefilter_min_pf': 0.85}}
     result = SimpleNamespace(profit_factor=pf, passes_filters=False, filter_failures=failures)
-    verdict = _build_financial_prefilter(config, result)
+    verdict = worker._build_financial_prefilter(config, result)
     assert verdict['verdict'] == expected
     for failure in failures[1:]:
         assert failure in verdict['failures']
@@ -68,10 +83,10 @@ def test_prefilter_floor_only_changes_pf(pf, failures, expected):
         assert verdict['failures'] == ['PF 0.80 < 0.85']
 
 
-def test_prefilter_without_floor_preserves_previous_verdict():
+def test_prefilter_without_floor_preserves_previous_verdict(worker):
     result = SimpleNamespace(profit_factor=0.9, passes_filters=False, filter_failures=['PF 0.90 < 1.0'])
     config = {'screening_gates': {'enabled': True, 'financial_prefilter': True}}
-    assert _build_financial_prefilter(config, result) == {
+    assert worker._build_financial_prefilter(config, result) == {
         'verdict': 'rejected', 'approximate': True, 'failures': ['PF 0.90 < 1.0']}
 
 
