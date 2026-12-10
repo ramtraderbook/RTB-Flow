@@ -326,8 +326,8 @@ def test_attempt_cost_uses_top_tier_and_rejects_unknown_model():
 
 
 def test_zen_opus_reservation_covers_settlement_tariff_and_utf8():
-    provider = SimpleNamespace(provider_name='opencode_zen', default_model='claude-opus-4-5')
+    provider = SimpleNamespace(provider_name='opencode_zen', default_model='claude-opus-5-5')
     content = '界' * 100
     request = LLMRequest(messages=[LLMMessage(LLMRole.USER, content)], max_tokens=100)
     bounded_input = len(content.encode('utf-8')) + 512
-    assert _request_attempt_cost(provider, request) >= calculate_cost('claude-opus-4-5', bounded_input, 100)
+    assert _request_attempt_cost(provider, request) >= calculate_cost('claude-opus-5-5', bounded_input, 100)
