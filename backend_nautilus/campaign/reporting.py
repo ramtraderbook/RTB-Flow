@@ -916,6 +916,7 @@ class RunReport:
     owner_approval_ts_ms: Optional[int]
     minted_yaml_sha256: Optional[str]
     search_cost: Mapping[str, Any]
+    monte_carlo: Optional[Mapping[str, Any]] = None
 
 
 def _approved_parameters(candidate_row: Mapping[str, Any]) -> tuple[bool, Any]:
@@ -1184,6 +1185,16 @@ def build_candidate_status_report(
     gate_rows = store.list_gate_results(candidate_id)
     rows_by_id: dict[int, Any] = {row["id"]: row for row in gate_rows}
     transition_rows = store.list_transitions(candidate_id)
+    # Linked MC decisions must agree with the transition even if a stored
+    # verdict was edited to ENGINE_ERROR to bypass re-derivation.
+    for gate_row in gate_rows:
+        if gate_row['gate_id'] == 'monte_carlo':
+            for transition in transition_rows:
+                if transition['gate_result_id'] == gate_row['id']:
+                    expected = ('FAIL' if transition['to_state'] == 'CANDIDATE_REJECTED' else
+                                'PASS' if transition['to_state'] == GATE_TARGETS['monte_carlo'] else None)
+                    if expected is None or gate_row['verdict'] != expected:
+                        raise ReportIntegrityError('Monte Carlo verdict disagrees with linked transition')
     # Check every linked dual row, not only the latest row selected for display.
     for gate_row in gate_rows:
         if gate_row['gate_id'] not in ('replay', 'wfo'):
@@ -1294,6 +1305,35 @@ def build_candidate_status_report(
                 _verify_versioned_model_verdicts(gate_id, models, candidate_id=candidate_id)
 
         integrity_checked = False
+        mc_public = None
+        if gate_id == 'monte_carlo' and stored_verdict != Verdict.ENGINE_ERROR.value:
+            from backend_nautilus.campaign.monte_carlo import evaluate_candidate
+            try:
+                derived = evaluate_candidate(store, campaign_id, candidate_id)
+                if (derived.get('rule') != 'mc-v1' or derived.get('verdict') == 'ENGINE_ERROR'
+                        or derived != details.get('monte_carlo_evidence')
+                        or derived.get('verdict') != stored_verdict):
+                    raise ValueError('Monte Carlo evidence disagrees')
+                config = derived['config']
+                models = {}
+                for name in ('native', 'legacy'):
+                    model = derived['models'][name]
+                    stats = model['stats']
+                    models[name] = {
+                        'verdict': model['verdict'],
+                        'stats': {key: stats[key] for key in ('status', 'trade_count', 'drawdown_pct', 'profit', 'ruin_probability', 'losing_streak', 'expectancy') if key in stats},
+                        'funding_stress': model['funding_stress'],
+                        'unexplained_pnl_residual': model['unexplained_pnl_residual'],
+                    }
+                mc_public = {'rule': derived['rule'], 'trade_order': derived['trade_order'],
+                             'config_sha256': derived['config_sha256'], 'seed': config['seed'],
+                             'n_sims': config['n_sims'], 'method': config['method'],
+                             'block_length': config['block_length'],
+                             'block_policy': 'fixed-trades-uncalibrated-heuristic',
+                             'dropout': config['dropout'], 'models': models}
+                integrity_checked = True
+            except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+                raise ReportIntegrityError('invalid Monte Carlo evidence') from exc
         if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
                 and details.get('exit_models') is not None):
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
@@ -1472,7 +1512,7 @@ def build_candidate_status_report(
             if not isinstance(reason, str) or not reason.strip():
                 raise ReportIntegrityError("paper inconclusive reason is malformed")
             # A reason alone cannot independently re-derive the verdict.
-        elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization"
+        elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id not in ("optimization", "monte_carlo")
               and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value
                        and details.get('dual_verdict_rule') != 'severity-v1')):
             # Historical non-PASS replay decisions are not reclassified by today's gate.
@@ -1527,7 +1567,7 @@ def build_candidate_status_report(
                 artifact_sha256=row["artifact_sha256"] if isinstance(row["artifact_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["artifact_sha256"]) else None,
                 produced_at_ms=row["produced_at_ms"],
                 linked_to_transition=row["id"] in linked_gate_result_ids,
-                details=_public_details(details, gate_id, stored_verdict),
+                details=({'monte_carlo': mc_public} if mc_public is not None else _public_details(details, gate_id, stored_verdict)),
                 integrity_checked=integrity_checked,
                 mc_stress=mc_stress,
             )
@@ -1643,7 +1683,14 @@ def build_run_report(
 
     from backend_nautilus.campaign.search_cost import projection
     search_cost = projection(store._conn, campaign_id)
+    mc_row = next((row for row in gate_rows if row['gate_id'] == 'monte_carlo'), None)
+    mc_public = None
+    if mc_row is not None:
+        status = build_candidate_status_report(store, campaign_id=campaign_id, candidate_id=candidate_id)
+        panel = next(stage for stage in status.stages if stage.gate_id == 'monte_carlo')
+        mc_public = panel.details.get('monte_carlo') if panel.details else None
     return RunReport(
+        monte_carlo=mc_public,
         search_cost=search_cost,
         campaign_id=campaign_id,
         candidate_id=candidate_id,

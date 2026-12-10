@@ -170,6 +170,36 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     assert result.verdict.value == expected_verdict
     assert result.gate_id == ('scenarios' if case == 'undeclared' else 'monte_carlo')
     assert store.get_candidate('cand1')['state'] == expected_state
+    if case == 'pass':
+        from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+        from backend_nautilus.campaign.errors import ReportIntegrityError
+        report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+        panel = next(stage for stage in report.stages if stage.gate_id == 'monte_carlo')
+        assert panel.integrity_checked
+        assert panel.details['monte_carlo']['rule'] == 'mc-v1'
+        assert panel.details['monte_carlo']['models']['native']['stats']['profit']['p10'] is not None
+        assert 'path' not in json.dumps(panel.details)
+        build_run_report(store, campaign_id='camp1', candidate_id='cand1')
+        row = store._conn.execute("SELECT id, details_json FROM campaign_gate_results WHERE gate_id='monte_carlo' ORDER BY id DESC LIMIT 1").fetchone()
+        original = json.loads(row['details_json'])
+        for mutate in ('stats', 'verdict', 'seed'):
+            evidence = json.loads(json.dumps(original))
+            if mutate == 'stats':
+                evidence['monte_carlo_evidence']['models']['native']['stats']['profit']['p10'] += 1
+            elif mutate == 'verdict':
+                evidence['monte_carlo_evidence']['models']['native']['verdict'] = 'FAIL'
+            else:
+                evidence['monte_carlo_evidence']['seed'] += 1
+            store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(evidence), row['id']))
+            with pytest.raises(ReportIntegrityError):
+                build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+        store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (row['details_json'], row['id']))
+        receipt = store._conn.execute("SELECT details_json FROM campaign_gate_results WHERE gate_id='replay' AND verdict='PASS'").fetchone()
+        trade_path = json.loads(receipt['details_json'])['exit_models']['legacy']['companion_artifacts']['trades']['path']
+        with open(trade_path, 'ab') as handle:
+            handle.write(b' ')
+        with pytest.raises(ReportIntegrityError):
+            build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
     store.close()
 
 

@@ -1,5 +1,15 @@
 # Campaign: guía de operación
 
+## Monte Carlo opcional
+
+Agregar al JSON de `approve-parameters` un objeto `monte_carlo` antes de correr; sustituya las cifras ilustrativas y la fuente por supuestos documentados del operador, no son calibración BTC:
+
+```json
+{"monte_carlo":{"seed":7,"n_sims":1000,"dropout":0.1,"method":"moving_block","block_length":5,"cost_ranges":{"source":"supuesto ilustrativo del operador; sustituir por fuente y fecha","maker_fee":[0,0],"taker_fee":[0,0],"slippage":[0,0]},"policy":{"version":"pilot-v1","min_trades":30,"drawdown_percentile":90,"max_drawdown_pct":30,"min_profit_p10_pct":0}}}
+```
+
+Los rangos son tasas adicionales por notional y por leg. Declarar `funding` requiere exposición por settlement verificable, hoy ausente; sin ella el resultado es INCONCLUSIVE. Sin `funding`, el stress de funding no se aplica. El cómputo esperado es de segundos, no medido como garantía, y no ejecuta Replays adicionales; depende de trades y simulaciones. Ver [pipeline](CAMPAIGN_PIPELINE.md).
+
 Campaign no lanza sesiones paper ni testnet, no arma mainnet y nunca ordena por PnL/WR de Cribado. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
 Preflight deriva el primer día de OI de los archivos locales e informa los días IS faltantes; no revela fechas OOS. Comprueba también cada liquidación de funding de 8 horas en IS y advierte el número y rango de las faltantes. Ambos avisos conservan los gates existentes. Para evaluar el smoke agregue `--smoke-from YYYY-MM-DD --smoke-to YYYY-MM-DD` a `preflight`: menos de tres días genera un aviso porque cero trades no es concluyente; prefiera una ventana de varios días dentro de IS.
