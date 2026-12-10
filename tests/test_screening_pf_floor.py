@@ -4,6 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from backend.api import generator_routes as routes
 
 from backend.api.generator_routes import LLMRunBody, RunBody, ScreeningGatesBody, _build_llm_run_config
 from backend.generator.replay_approval import operator_filters_from_run_config, replay_approval
@@ -47,6 +50,34 @@ def test_prefilter_without_floor_preserves_previous_verdict():
     config = {'screening_gates': {'enabled': True, 'financial_prefilter': True}}
     assert _build_financial_prefilter(config, result) == {
         'verdict': 'rejected', 'approximate': True, 'failures': ['PF 0.90 < 1.0']}
+
+
+@pytest.mark.parametrize(('floor', 'expected'), [(None, None), (0.85, 0.85)])
+def test_preflight_returns_request_snapshot_for_experimental_floor(monkeypatch, floor, expected):
+    import backend.llm.catalog as catalog
+    import backend.llm.factory as factory
+
+    monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *args, **kwargs: None)
+    monkeypatch.setattr(routes, '_preflight_cost_bound', lambda *args: {})
+    monkeypatch.setattr(routes, '_preflight_launch_checks', lambda body: {
+        'milestone_configured': True, 'engine_available': True, 'run_in_progress': None, 'config_errors': []})
+    monkeypatch.setattr(routes, '_engine', None)
+    monkeypatch.setattr(catalog, 'load_catalog', lambda: {})
+    monkeypatch.setattr(factory, 'list_available_providers', lambda: [])
+    app = FastAPI()
+    app.include_router(routes.router)
+    body = {'strategy_brief': 'scalping', 'designer': {'provider': 'openai', 'model': 'test'},
+            'run_config': {'fitness_targets': {'min_pf': 1.0}, 'screening_gates': {}}}
+    if floor is not None:
+        body['run_config']['screening_gates']['prefilter_min_pf'] = floor
+    with TestClient(app) as client:
+        response = client.post('/api/generator/llm/preflight', json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result['effective_fitness_targets']['min_pf'] == 1.0
+    assert result.get('prefilter_min_pf') == expected
+    if floor is None:
+        assert 'prefilter_min_pf' not in result
 
 
 def test_replay_approval_uses_original_pf_target():

@@ -3196,7 +3196,9 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
             "launch": launch, "excluded_families": excluded_families,
             "provider_fallback": {"mode": body.designer.provider_fallback,
                                   "target": "openai/gpt-6.1-sol", "configured": fallback_configured},
-            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
+            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets),
+            **({"prefilter_min_pf": body.run_config.screening_gates.prefilter_min_pf}
+               if body.run_config.screening_gates.prefilter_min_pf is not None else {})}
 
 
 def _preflight_launch_checks(body: LLMRunBody) -> dict:
