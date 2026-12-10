@@ -13,7 +13,6 @@ from backend.llm.catalog import get_model_info
         ("gpt-6-sol", 4, 15),
         ("gpt-6-luna", 0.20, 0.75),
         ("claude-haiku-5-5", 0.50, 2.50),
-        ("claude-sonnet-4-5", 6, 22.50),
         ("gemini-3.1-pro", 4, 18),
     ],
 )
@@ -31,7 +30,7 @@ def test_documented_anthropic_haiku_tier_without_changing_base():
 
 
 def test_undocumented_tier_is_explicitly_unknown_without_changing_base():
-    info = get_model_info("anthropic", "claude-haiku-4-5")
+    info = get_model_info("anthropic", "claude-sonnet-5-5")
     assert info.tier_pricing_known is False
     assert info.pricing_max is None
-    assert (info.input_price_per_1m, info.output_price_per_1m) == (0.80, 4.00)
+    assert (info.input_price_per_1m, info.output_price_per_1m) == (2.00, 10.00)

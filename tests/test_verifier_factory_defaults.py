@@ -47,7 +47,7 @@ def isolated_cache():
     (
         None,
         "",
-        "claude-sonnet-4-5",
+        "claude-sonnet-5-5",
         "gpt-6-luna",
         "not-in-any-catalog",
     ),
@@ -65,7 +65,7 @@ def test_default_membership(entry, provider, global_model):
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_explicit_wins(entry, provider):
     explicit = (
-        "gpt-6-luna" if provider == "openai" else "claude-opus-4-5"
+        "gpt-6-luna" if provider == "openai" else "claude-opus-5-5"
     )
     result = resolve(
         entry, provider, settings(provider, "wrong-global"), explicit
@@ -91,12 +91,12 @@ def test_unknown_provider(entry):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_resolved_cache_key(provider):
-    cfg = settings(provider, "claude-sonnet-4-5")
+    cfg = settings(provider, "claude-sonnet-5-5")
     a = resolve("get", provider, cfg)
     b = resolve("get", provider, cfg, a.default_model)
     assert a is b
 
-    other = "gpt-6-luna" if provider == "openai" else "claude-opus-4-5"
+    other = "gpt-6-luna" if provider == "openai" else "claude-opus-5-5"
     c = resolve("get", provider, cfg, other)
     assert c is not a
 
@@ -106,7 +106,7 @@ def test_resolved_cache_key(provider):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_provider_omitted_and_force_new(provider):
-    cfg = settings(provider, "claude-sonnet-4-5")
+    cfg = settings(provider, "claude-sonnet-5-5")
     with patch.dict(
         sys.modules, {"backend.config": SimpleNamespace(settings=cfg)}
     ):
@@ -115,7 +115,7 @@ def test_provider_omitted_and_force_new(provider):
         assert a.default_model == (
             "gpt-6.1-sol"
             if provider == "openai"
-            else "claude-sonnet-4-5"
+            else "claude-sonnet-5-5"
         )
         assert factory.get_provider() is a
         assert factory.get_provider(force_new=True) is not a

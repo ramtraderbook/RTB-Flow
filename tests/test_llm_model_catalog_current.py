@@ -6,7 +6,6 @@ OpenCode Zen model + pricing tables, and Anthropic's model overview.
 
 import pytest
 
-from backend.llm.anthropic_provider import _MODELS_NO_PREFILL
 from backend.llm.catalog import get_model_info, get_provider_info
 
 ZEN = "opencode_zen"
@@ -49,8 +48,7 @@ def test_anthropic_direct_lists_the_claude_5_family(model_id, expected):
     info = get_model_info("anthropic", model_id)
     assert info is not None, f"{model_id} missing from the Anthropic catalog"
     assert (info.input_price_per_1m, info.output_price_per_1m) == expected
-    # No assistant prefill: ending on a user message is valid for every model.
-    assert model_id in _MODELS_NO_PREFILL
+    assert not info.deprecated
 
 
 @pytest.mark.parametrize(
@@ -61,10 +59,9 @@ def test_models_zen_retired_are_flagged_deprecated(model_id):
     assert info is not None and info.deprecated is True
 
 
-def test_existing_defaults_and_entries_are_untouched():
-    # The AI Analysis Engine and other callers share this catalog.
-    assert get_provider_info("anthropic").default_model == "claude-sonnet-4-6"
-    assert get_provider_info(ZEN).default_model == "deepseek-v4.1-flash"  # owner decision 2026-11-18
-    assert get_model_info(ZEN, "claude-sonnet-5") is not None
-    assert get_model_info("anthropic", "claude-sonnet-4-6") is not None
-    assert "claude-sonnet-4-6" in _MODELS_NO_PREFILL
+def test_current_claude_lineup_and_defaults():
+    assert get_provider_info("anthropic").default_model == "claude-sonnet-5-5"
+    assert get_provider_info(ZEN).default_model == "deepseek-v4.1-flash"
+    for provider in ("anthropic", ZEN):
+        models = get_provider_info(provider).models
+        assert {name for name in models if name.startswith("claude-")} == set(ANTHROPIC_CURRENT)

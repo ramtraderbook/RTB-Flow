@@ -105,7 +105,7 @@ Agregar bajo `providers.{provider}.models` las siguientes entradas:
   capabilities: [{"chat", "json_mode", "vision", "tool_use", "code"}]  # las que apliquen
   notes: "{opcional}"
 
-Ejemplo:
+Ejemplo histórico (no es un modelo vigente):
 - id: "claude-sonnet-4-7"
   family: "claude"
   context_window: 200000

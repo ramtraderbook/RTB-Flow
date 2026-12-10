@@ -3088,6 +3088,19 @@ def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     return generator_feed_exclusions(data_dir, date_from, date_to)
 
 
+def _retired_claude_message(body: LLMRunBody) -> str | None:
+    from backend.llm.catalog import get_provider_info
+
+    model = body.designer.model
+    if body.designer.provider not in ("anthropic", "opencode_zen") or not model or not model.startswith("claude-"):
+        return None
+    models = get_provider_info(body.designer.provider).models
+    if model in models and not models[model].deprecated:
+        return None
+    current = sorted(key for key, info in models.items() if key.startswith("claude-") and not info.deprecated)
+    return f"Modelo Claude '{model}' no disponible. Modelos actuales: {', '.join(current)}"
+
+
 @router.post("/llm/preflight")
 async def _llm_launch_preflight_route(body: LLMRunBody) -> dict:
     # The preflight also builds a prompt and checks cache coverage; keep all
@@ -3154,6 +3167,9 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    retired_message = _retired_claude_message(body)
+    if retired_message:
+        launch["config_errors"].append(retired_message)
     date_from, date_to = body.run_config.date_from, body.run_config.date_to
     if body.strategy_request is not None:
         date_from = body.strategy_request.date_window.date_from.isoformat()
@@ -3307,6 +3323,10 @@ async def _start_llm_run_locked(
     WebSocket progress no disponible en modo subprocess.
     """
     global _current_run_id, _current_task, _current_process
+
+    retired_message = _retired_claude_message(body)
+    if retired_message:
+        raise HTTPException(status_code=400, detail=retired_message)
 
     from backend.generator.storage import StrategyIntentConflictError
     storage = _get_storage()
