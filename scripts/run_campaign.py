@@ -67,6 +67,9 @@ def approve_checkpoint(db, config_id, campaign_id, candidate_id, params_path, ex
             raise ValueError('invalid version')
         version = store.get_strategy_version(config['version_id'])
         document = yaml.safe_load(version['yaml_bytes'])
+        if 'true_wfo' in parsed:
+            from backend_nautilus.campaign.optimization_policy import validate_true_wfo
+            validate_true_wfo(parsed['true_wfo'], parsed.get('optimization'), document)
         if isinstance(document, dict) and isinstance(document.get('parameters'), dict):
             embedded = json.dumps(document['parameters'], allow_nan=False, sort_keys=True)
             if compute_params_sha256(embedded) != params_hash:

@@ -1,0 +1,124 @@
+"""Pure policies for opt-in campaign true walk-forward."""
+import hashlib
+import json
+import math
+import statistics
+
+from backend_nautilus.analysis.wfo.purged_folds import generate_folds
+from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.optimization_policy import select_winner, shortlist, prefilter, _trades_pnl, verdict as optimization_verdict
+from backend_nautilus.campaign.verdicts import worst_verdict
+
+
+def folds(start, end, *, purge_days, embargo_days):
+    return generate_folds(start, end, k_folds=3, is_days=10 + purge_days,
+                          oos_days=5, purge_days=purge_days, embargo_days=embargo_days)
+
+
+def estimate_budget(points, margin, *, replay_seconds_per_day=100, cribado_seconds_per_point=20):
+    if type(points) is not int or not 1 <= points <= 50:
+        raise ValueError('points must be between 1 and 50')
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (margin, replay_seconds_per_day, cribado_seconds_per_point)) or not replay_seconds_per_day or not cribado_seconds_per_point:
+        raise ValueError('invalid budget inputs')
+    return 3 * (points * cribado_seconds_per_point + 40 * replay_seconds_per_day) * (1 + margin)
+
+
+def budget_admitted(points, margin, limit, *, replay_seconds_per_day=100, cribado_seconds_per_point=20):
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        raise ValueError('invalid budget limit')
+    return estimate_budget(points, margin, replay_seconds_per_day=replay_seconds_per_day,
+                           cribado_seconds_per_point=cribado_seconds_per_point) <= limit
+
+
+def order_train(points, cribado_metrics, *, policy='cribado-rank-v2', min_trades=10):
+    if not 1 <= len(points) <= 50 or points[0].get('point_id') != 'p0000':
+        raise ValueError('invalid grid')
+    if any(_trades_pnl(cribado_metrics.get(p['point_id']), cribado=True) is None for p in points):
+        raise ValueError('missing or invalid cribado metrics')
+    if policy == 'cribado-plateau-v1':
+        from backend_nautilus.campaign.plateau import select_plateau
+        return select_plateau(points, cribado_metrics, 2, min_trades)['shortlist']
+    if policy != 'cribado-rank-v2':
+        raise ValueError('invalid shortlist policy')
+    kept = {p['point_id']: _trades_pnl(cribado_metrics[p['point_id']], cribado=True)[1]
+            for p in points if prefilter(cribado_metrics[p['point_id']], min_trades)}
+    return shortlist(points, kept, 2)
+
+
+def select_train(points, replay_metrics, *, min_trades=10):
+    """Select only after all shortlisted metrics bytes verify against their digest."""
+    def incomplete():
+        return {'verdict': 'INCONCLUSIVE', 'winner': None, 'reason': 'missing or invalid train Replay evidence'}
+    if not isinstance(points, list) or not points or len(points) > 2 or not isinstance(replay_metrics, dict):
+        return incomplete()
+    verified = {}
+    try:
+        for point in points:
+            entry = replay_metrics[point['point_id']]
+            raw, digest = entry['metrics_bytes'], entry['metrics_sha256']
+            if not isinstance(raw, bytes) or not isinstance(digest, str) or hashlib.sha256(raw).hexdigest() != digest:
+                return incomplete()
+            metrics = json.loads(raw)
+            if not isinstance(metrics, dict) or metrics.get('result_class') != 'VALIDATED' or metrics.get('execution_mode') != 'nautilus_trade_fill':
+                return incomplete()
+            drawdown = metrics.get('max_drawdown_abs')
+            if _trades_pnl(metrics) is None or type(drawdown) not in (int, float) or not math.isfinite(drawdown) or drawdown < 0:
+                return incomplete()
+            if point.get('yaml_sha256') is not None and metrics.get('strategy_yaml_sha256') != point['yaml_sha256']:
+                return incomplete()
+            verified[point['point_id']] = metrics
+        winner = select_winner(points, verified, min_trades)
+        if winner is None:
+            if optimization_verdict(points, verified, min_trades) == Verdict.FAIL:
+                return {'verdict': 'FAIL', 'winner': None, 'reason': 'no financially selectable train Replay'}
+            return incomplete()
+        return {'verdict': 'PASS', 'winner': winner, 'reason': None}
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        return incomplete()
+
+
+def forward_verdict(samples, *, dsr=None, dsr_incomplete=False):
+    if type(dsr_incomplete) is not bool or (dsr is not None and (type(dsr) not in (int, float) or not math.isfinite(dsr) or not 0 <= dsr <= 1)):
+        return 'INCONCLUSIVE'
+    if not isinstance(samples, (list, tuple)) or len(samples) != 3:
+        return 'INCONCLUSIVE'
+    decays, positive = [], 0
+    for item in samples:
+        if not isinstance(item, dict) or type(item.get('trades')) is not int or item['trades'] < 10 or item.get('open_beyond_bound') is not False:
+            return 'INCONCLUSIVE'
+        train, forward = item.get('train_pct'), item.get('forward_pct')
+        if any(type(x) not in (int, float) or not math.isfinite(x) for x in (train, forward)) or train <= 0:
+            return 'INCONCLUSIVE'
+        decays.append((forward - train) / abs(train))
+        positive += forward > 0
+    median = statistics.median(decays)
+    if dsr is not None and dsr <= 0.2:
+        return 'FAIL'
+    if positive >= 2 and median > -0.40:
+        return 'INCONCLUSIVE' if dsr_incomplete or (dsr is not None and dsr <= 0.6) else 'PASS'
+    if positive >= 1 and median > -0.60:
+        return 'INCONCLUSIVE'
+    return 'FAIL'
+
+
+def combine_verdicts(native, legacy, *, integrity_ok):
+    if integrity_ok is not True:
+        return Verdict.ENGINE_ERROR
+    if not isinstance(native, Verdict) or not isinstance(legacy, Verdict):
+        raise ValueError('invalid verdict')
+    return worst_verdict((native, legacy))
+
+
+def stability(winners, bounds):
+    if len(winners) != 3:
+        raise ValueError('three winners required')
+    distances = []
+    for first, second in zip(winners, winners[1:]):
+        values = []
+        for name, (low, high) in bounds.items():
+            a, b = first[name], second[name]
+            if any(type(x) not in (int, float) or not math.isfinite(x) for x in (low, high, a, b)) or low > high or not low <= a <= high or not low <= b <= high:
+                raise ValueError('invalid stability bounds or value')
+            values.append(abs(a - b) / (high - low) if high != low else 0)
+        distances.append(max(values, default=0))
+    return {'maximum': max(distances), 'median': statistics.median(distances)}

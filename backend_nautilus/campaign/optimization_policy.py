@@ -47,6 +47,29 @@ def validate_declaration(declaration, *, for_approval=False):
     return result
 
 
+def validate_true_wfo(declaration, optimization, yaml_document=None):
+    """Validate the approved fold policy; days are UTC calendar days."""
+    required = {'holding_bound_days', 'purge_days', 'embargo_days', 'budget_margin'}
+    if not isinstance(declaration, dict) or set(declaration) != required:
+        raise ValueError('true_wfo requires holding_bound_days, purge_days, embargo_days and budget_margin')
+    holding, purge, embargo = (declaration[k] for k in ('holding_bound_days', 'purge_days', 'embargo_days'))
+    margin = declaration['budget_margin']
+    if type(holding) is not int or holding < 1 or type(purge) is not int or purge < 0 or type(embargo) is not int or embargo < holding or not _number(margin) or margin < 0:
+        raise ValueError('invalid true_wfo holding bound, purge, embargo or budget margin')
+    if not isinstance(optimization, dict):
+        raise ValueError('true_wfo requires an optimization declaration')
+    config = validate_declaration({**optimization, 'shortlist_k': optimization.get('shortlist_k', 2)}, for_approval=True)
+    if config['max_points'] > 50 or config['shortlist_k'] != 2 or not config['parameters']:
+        raise ValueError('true_wfo requires optimization max_points <= 50 and shortlist_k = 2')
+    if yaml_document is not None:
+        if not isinstance(yaml_document, dict) or not isinstance(yaml_document.get('exit_config', {}), dict):
+            raise ValueError('invalid strategy exit_config')
+        hold = yaml_document.get('exit_config', {}).get('max_hold_seconds')
+        if hold is not None and (not _number(hold) or hold <= 0 or hold > holding * 86400):
+            raise ValueError('strategy max_hold_seconds exceeds true_wfo holding bound or is invalid')
+    return dict(declaration)
+
+
 def _trades_pnl(metrics, *, cribado=False):
     if not isinstance(metrics, dict):
         return None
