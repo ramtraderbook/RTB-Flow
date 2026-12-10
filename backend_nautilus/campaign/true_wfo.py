@@ -77,6 +77,41 @@ def select_train(points, replay_metrics, *, min_trades=10):
         return incomplete()
 
 
+def forward_trade_integrity(metrics_bytes, metrics_sha256, trades_bytes, trades_sha256, *, holding_bound_days):
+    """Verify forward evidence and conservatively reject open or overlong holds."""
+    from backend_nautilus.campaign.gates.live_gates import _entry_time_to_epoch_ms
+
+    def reject(reason):
+        return {'ok': False, 'reason': reason}
+
+    try:
+        if (type(holding_bound_days) is not int or holding_bound_days < 1
+                or not isinstance(metrics_bytes, bytes) or not isinstance(trades_bytes, bytes)
+                or hashlib.sha256(metrics_bytes).hexdigest() != metrics_sha256
+                or hashlib.sha256(trades_bytes).hexdigest() != trades_sha256):
+            return reject('invalid forward evidence or hash')
+        metrics, trades = json.loads(metrics_bytes), json.loads(trades_bytes)
+        if not isinstance(metrics, dict) or not isinstance(trades, list):
+            return reject('invalid forward evidence')
+        opened = metrics.get('native_open_trades')
+        if type(opened) is not int or opened < 0:
+            return reject('missing or invalid open position count')
+        if opened:
+            return reject('open position at forward window end (entry time not exported)')
+        for trade in trades:
+            if not isinstance(trade, dict):
+                return reject('invalid forward trade')
+            start = _entry_time_to_epoch_ms(trade.get('entry_time'))
+            end = _entry_time_to_epoch_ms(trade.get('exit_time'))
+            if start is None or end is None or start < 0 or end < start:
+                return reject('invalid forward trade timestamps')
+            if end - start > holding_bound_days * 86400000:
+                return reject('forward trade exceeds holding bound')
+        return {'ok': True, 'reason': None}
+    except (ValueError, TypeError, OverflowError):
+        return reject('invalid forward evidence')
+
+
 def forward_verdict(samples, *, dsr=None, dsr_incomplete=False):
     if type(dsr_incomplete) is not bool or (dsr is not None and (type(dsr) not in (int, float) or not math.isfinite(dsr) or not 0 <= dsr <= 1)):
         return 'INCONCLUSIVE'
