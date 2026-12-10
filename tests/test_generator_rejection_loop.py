@@ -77,6 +77,29 @@ async def test_resume_first_design_includes_all_persisted_rejections(tmp_path, e
 
 
 @pytest.mark.asyncio
+async def test_classic_retry_counts_persisted_cost_before_provider_call(tmp_path):
+    db = Database(str(tmp_path / 'retry-budget.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        iterator = _make_iterator(use_nautilus=True)
+        _prepare(iterator, storage, 1, False)
+        iterator._cfg.max_budget_usd = 1.0
+        await storage.save_llm_run(iterator._run)
+        await storage.save_llm_iteration(run_id=iterator._run.run_id, iteration_number=1,
+                                         strategy_yaml='', yaml_content='',
+                                         backtest_result={'outcome': 'fail_parse'},
+                                         fitness_result={}, cost_usd=1.0)
+        summary = await _run(iterator)
+        assert iterator._provider.generate.await_count == 0
+        assert summary.total_cost_usd == pytest.approx(1.0)
+        assert summary.stop_reason.value == 'budget_exceeded'
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_third_design_call_receives_both_previous_rejections(tmp_path):
     db = Database(str(tmp_path / 'loop.db'))
     await db.connect()

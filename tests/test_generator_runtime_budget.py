@@ -43,7 +43,7 @@ def test_run_refuses_designer_attempt_before_crossing_budget(monkeypatch):
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='budget-run', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
-        DesignerConfig(max_budget_usd=2.5 * cost, provider='openai', model=model),
+        DesignerConfig(max_budget_usd=_request_attempt_cost(provider, request) + 1.5 * cost, provider='openai', model=model),
         AsyncMock(), provider,
     )
     loop._persist_nearmiss_to_memory = Mock()
@@ -73,14 +73,14 @@ def test_run_timeout_charged_once_before_retry_refusal(monkeypatch):
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='budget-retry', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
-        DesignerConfig(max_budget_usd=1.5 * cost, provider='openai', model=model),
+        DesignerConfig(max_budget_usd=1.5 * _request_attempt_cost(provider, request), provider='openai', model=model),
         AsyncMock(), provider,
     )
     with patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock):
         summary = asyncio.run(loop.run())
     assert provider.calls == 1
     assert summary.stop_reason.value == 'budget_reservation_exhausted'
-    assert summary.total_cost_usd == pytest.approx(cost)
+    assert summary.total_cost_usd == pytest.approx(_request_attempt_cost(provider, request))
 
 
 def test_billed_retry_failure_is_accounted_before_next_reservation(monkeypatch):
@@ -106,7 +106,7 @@ def test_billed_retry_failure_is_accounted_before_next_reservation(monkeypatch):
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='billed-retry', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
-        DesignerConfig(max_budget_usd=worst + billed / 2, provider='openai', model=model),
+        DesignerConfig(max_budget_usd=_request_attempt_cost(provider, request) + billed / 2, provider='openai', model=model),
         AsyncMock(), provider,
     )
     with patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock):
@@ -144,7 +144,7 @@ def test_billed_retry_then_success_is_counted_once_each(monkeypatch):
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='billed-success', max_iterations=1, date_from='2025-02-01', date_to='2025-02-03'),
-        DesignerConfig(max_budget_usd=2 * worst, provider='openai', model=model), AsyncMock(), provider,
+        DesignerConfig(max_budget_usd=2 * _request_attempt_cost(provider, request), provider='openai', model=model), AsyncMock(), provider,
     )
     loop._persist_nearmiss_to_memory = Mock()
     with patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock):
@@ -179,7 +179,7 @@ def test_billed_credit_failure_is_accounted_before_fallback_reservation(monkeypa
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='billed-fallback', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
-        DesignerConfig(max_budget_usd=worst + billed / 2, provider='openai', model=model), AsyncMock(), primary,
+        DesignerConfig(max_budget_usd=_request_attempt_cost(primary, request) + billed / 2, provider='openai', model=model), AsyncMock(), primary,
     )
     async def switch(*args):
         loop._provider = fallback
@@ -217,7 +217,7 @@ def test_repair_timeout_is_charged_once_before_retry_refusal(monkeypatch, tmp_pa
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='budget-repair', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
-        DesignerConfig(max_budget_usd=reported + 2.5 * worst, provider='openai', model=model),
+        DesignerConfig(max_budget_usd=reported + 2.5 * _request_attempt_cost(provider, request), provider='openai', model=model),
         AsyncMock(), provider,
     )
     loop._semantic_catalog = {'probe': {}}
@@ -246,7 +246,7 @@ def test_repair_timeout_is_charged_once_before_retry_refusal(monkeypatch, tmp_pa
     summary, rows = asyncio.run(run_and_read())
     assert provider.calls == 3
     assert summary.stop_reason.value == 'budget_reservation_exhausted'
-    assert summary.total_cost_usd == pytest.approx(reported + 2 * worst)
+    assert summary.total_cost_usd == pytest.approx(reported + 2 * _request_attempt_cost(provider, request))
     assert len(rows) == 1
     assert rows[0]['cost_usd'] == pytest.approx(summary.total_cost_usd)
     assert json.loads(rows[0]['llm_audit_json'])['unpriced_repair_timeouts'] == 2
@@ -258,7 +258,7 @@ def test_attempt_cost_includes_system_history_and_max_output():
     request = LLMRequest(system_prompt='system', messages=[LLMMessage(LLMRole.USER, 'history')], max_tokens=20)
     model = get_model_info('openai', 'gpt-6.1-sol')
     inp, out = model.pricing_max or (model.input_price_per_1m, model.output_price_per_1m)
-    assert _request_attempt_cost(provider, request) == pytest.approx((13 * inp + 20 * out) / 1_000_000)
+    assert _request_attempt_cost(provider, request) == pytest.approx(((13 + 3 * 256) * inp + 20 * out) / 1_000_000)
 
 
 def test_attempt_cost_uses_top_tier_and_rejects_unknown_model():
@@ -268,7 +268,15 @@ def test_attempt_cost_uses_top_tier_and_rejects_unknown_model():
     assert model.pricing_max is not None
     request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'hello')], max_tokens=10)
     inp, out = model.pricing_max
-    assert _request_attempt_cost(provider, request) == pytest.approx((5 * inp + 10 * out) / 1_000_000)
+    assert _request_attempt_cost(provider, request) == pytest.approx(((5 + 2 * 256) * inp + 10 * out) / 1_000_000)
     request.model = 'unknown-model'
     with pytest.raises(LLMConfigError):
         _request_attempt_cost(provider, request)
+
+
+def test_zen_opus_reservation_covers_settlement_tariff_and_utf8():
+    provider = SimpleNamespace(provider_name='opencode_zen', default_model='claude-opus-4-5')
+    content = '界' * 100
+    request = LLMRequest(messages=[LLMMessage(LLMRole.USER, content)], max_tokens=100)
+    bounded_input = len(content.encode('utf-8')) + 512
+    assert _request_attempt_cost(provider, request) >= calculate_cost('claude-opus-4-5', bounded_input, 100)

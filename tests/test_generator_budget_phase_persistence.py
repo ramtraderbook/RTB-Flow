@@ -36,6 +36,9 @@ class PricedProvider:
         self.requests.append(request)
         inputs = len(request.get_effective_messages())
         cost = calculate_cost(self.default_model, inputs, self.output_tokens)
+        from backend.llm.retry import current_budget_guard
+        guard, estimate = current_budget_guard.get()
+        guard.cap_usd = estimate(self, request) + cost / 2
         return LLMResponse(content=self.content, model=self.default_model, provider=self.provider_name,
                            usage=LLMUsage.from_counts(inputs, self.output_tokens, cost))
 
@@ -62,13 +65,12 @@ def make_run(run_id):
 def test_planner_refusal_persists_reported_planner_cost(monkeypatch):
     provider = PricedProvider('{}', 1000)
     billed = calculate_cost(provider.default_model, 2, 1000)
-    worst = calculate_cost(provider.default_model, 2, 4096)
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               _get_allowed_catalog=lambda: {},
                               prepare_iteration=lambda *args: 'momentum_continuation')
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     config = DesignerConfig(provider='openai', model=provider.default_model,
-                            max_budget_usd=worst + billed / 2,
+                            max_budget_usd=100.0,
                             planner_mode='separate', features=GeneratorFeatures(hypothesis_planner_v1=True))
     loop = it.StrategyIterator(make_run('planner-budget'), config, AsyncMock(), provider)
     loop._semantic_catalog = {}
@@ -88,12 +90,11 @@ def test_critic_refusal_persists_reported_designer_cost(monkeypatch):
     provider = PricedProvider('name: probe', 10)
     designer_request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=provider.default_model, max_tokens=100)
     billed = calculate_cost(provider.default_model, 1, 10)
-    worst = calculate_cost(provider.default_model, 1, 100)
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               build_request=lambda **kwargs: designer_request, _get_allowed_catalog=lambda: {})
     monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
     config = DesignerConfig(provider='openai', model=provider.default_model, max_tokens=100,
-                            max_budget_usd=worst + billed / 2, critic_mode='llm',
+                            max_budget_usd=100.0, critic_mode='llm',
                             features=GeneratorFeatures(hypothesis_critic_v1=True))
     loop = it.StrategyIterator(make_run('critic-budget'), config, AsyncMock(), provider)
     loop._parser.parse = Mock(return_value=SimpleNamespace(

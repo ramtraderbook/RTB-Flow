@@ -399,8 +399,11 @@ class PromptBuilder:
                 outcome = get("outcome", "")
                 outcome = getattr(outcome, "value", outcome)
                 layer = get("rejection_layer", "") or ""
-                metrics = get("backtest_metrics", {}) or {}
+                metrics = get("_rejection_metrics", None) or get("backtest_metrics", {}) or {}
+                evidence = metrics.get("screening_evidence", metrics)
                 trades = metrics.get("total_trades", get("total_trades"))
+                if trades is None and isinstance(evidence, dict):
+                    trades = evidence.get("entry_signal_count")
                 pf = metrics.get("profit_factor", get("profit_factor"))
                 if layer == "fire_rate":
                     cause = "fire_rate"

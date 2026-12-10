@@ -85,17 +85,19 @@ PARSE_FAILURE_EXCERPT_CHARS = 2000
 def _request_attempt_cost(provider: LLMProvider, request: Any) -> float:
     """Estimate one attempt using its effective messages and highest known tariff."""
     from backend.llm.catalog import get_model_info
-    from backend.llm.cost_tracker import maximum_attempt_cost
+    from backend.llm.cost_tracker import calculate_cost, maximum_attempt_cost
     from backend.llm.exceptions import LLMConfigError
 
     model_name = request.model or provider.default_model
     model = get_model_info(provider.provider_name, model_name)
-    input_tokens = sum(provider.count_tokens(message.content, model_name)
-                       for message in request.get_effective_messages())
+    # UTF-8 bytes bound text token counts; reserve extra for message framing.
+    messages = request.get_effective_messages()
+    input_tokens = sum(len(message.content.encode('utf-8')) + 256 for message in messages) + 256
     cost = maximum_attempt_cost([model], request.max_tokens, input_tokens=input_tokens)
     if cost is None:
         raise LLMConfigError('Cannot estimate LLM attempt cost')
-    return cost
+    settlement_cost = calculate_cost(model_name, input_tokens, request.max_tokens)
+    return max(cost, settlement_cost)
 
 
 class _DuplicateOutcome(str, Enum):
@@ -619,8 +621,17 @@ class StrategyIterator:
         resume_started = vars(self._storage).get('_classic_resume_loop_started')
         if not callable(resume_started):
             resume_started = None
-        if resume_started is not None and not exploration_enabled:
-            rows = await self._storage.get_run_iterations(run_id)
+        if not exploration_enabled:
+            from backend.generator.llm_designer.exploration_checkpoint import restore_totals
+            import inspect
+            getter = getattr(self._storage, 'get_run_iterations', None)
+            pending = getter(run_id) if callable(getter) else None
+            loaded = await pending if inspect.isawaitable(pending) else None
+            rows = loaded if isinstance(loaded, list) else []
+            if rows:
+                restored_totals = restore_totals(run_id, rows)
+                summary.total_cost_usd = restored_totals['cost_usd']
+                self._total_cost = summary.total_cost_usd
         loop_entered = False
         self._active_budget_result = None
         self._active_budget_planner = None
@@ -644,6 +655,9 @@ class StrategyIterator:
         billed_observer_token = budget_billed_retry_observer.set(charge_billed)
         try:
             start_iteration = 1
+            if not exploration_enabled and restored_totals is not None:
+                start_iteration = restored_totals['iterations'] + 1
+                summary.total_iterations = restored_totals['iterations']
             if exploration_enabled:
                 # Las filas se deduplican por iteración (el JOIN de estrategias puede repetirlas).
                 iterations_without_exploration_progress, seen_exploration_fingerprints = restore_progress(run_id, rows)
@@ -672,7 +686,12 @@ class StrategyIterator:
             # deduplicated in iteration order despite the storage join.
             from backend.generator.llm_designer.exploration_checkpoint import final_rows
             previous_by_iteration = dict(final_rows(run_id, rows))
-            for iteration in range(start_iteration, max_iter + 1):
+            # Classic retries retain the requested number of new attempts while
+            # assigning fresh iteration numbers to avoid overwriting paid history.
+            end_iteration = max_iter
+            if not exploration_enabled and start_iteration > 1:
+                end_iteration = start_iteration + max_iter - 1
+            for iteration in range(start_iteration, end_iteration + 1):
 
                 # Una racha restaurada no concede una llamada extra al provider.
                 if consecutive_provider_errors >= self._MAX_CONSECUTIVE_PROVIDER_ERRORS:
@@ -2403,6 +2422,8 @@ class StrategyIterator:
 
         metrics_n, fitness_result_n = self._fitness_row_to_iteration_result(fitness_row_n)
         result.backtest_metrics = _summarize_metrics_for_feedback(metrics_n)
+        # Keep approximate metrics private to the rejection classifier, not LLM feedback.
+        result._rejection_metrics = metrics_n
         await self._emit_activity(run_id, iteration, "evaluating_fitness",
                                   result.strategy_name or "")
         result.fitness_score = fitness_result_n.fitness_score
