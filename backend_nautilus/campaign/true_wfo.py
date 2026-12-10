@@ -144,6 +144,110 @@ def combine_verdicts(native, legacy, *, integrity_ok):
     return worst_verdict((native, legacy))
 
 
+def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256, folds):
+    """Bind already collected fold evidence and derive its verdicts."""
+    aggregates = {}
+    complete = isinstance(folds, list) and len(folds) == 3
+    for model in ('native', 'legacy'):
+        try:
+            samples = [fold['forward_' + model]['sample'] for fold in folds]
+            aggregates[model] = forward_verdict(samples)
+            for fold in folds:
+                complete = complete and fold['selection']['verdict'] == 'PASS'
+                complete = complete and all(key in fold for key in ('train_window', 'forward_window', 'points', 'cribado', 'train', 'legacy_train', 'holding_bound_days'))
+                runs = list(fold['train'].values()) + [fold['legacy_train'], fold['forward_native'], fold['forward_legacy']]
+                for run in runs:
+                    complete = complete and all(key in run for key in ('strategy', 'window', 'execution_mode', 'exit_model'))
+                    for kind in ('metrics', 'trades'):
+                        complete = complete and all(key in run[kind] for key in ('path', 'sha256'))
+        except (KeyError, TypeError):
+            aggregates[model] = 'INCONCLUSIVE'
+            complete = False
+    combined = combine_verdicts(Verdict(aggregates['native']), Verdict(aggregates['legacy']), integrity_ok=complete)
+    return {'campaign_id': campaign_id, 'candidate_id': candidate_id, 'yaml_sha256': yaml_sha256,
+            'plan_sha256': plan_sha256, 'folds': folds, 'aggregates': aggregates,
+            'verdict': combined.value, 'rule': 'true-wfo-v1'}
+
+
+def verify_stage_evidence(evidence, *, expected, read_bytes):
+    """Re-hash artefacts and rederive selection, samples and verdicts."""
+    def reject(reason):
+        return False, None, reason
+
+    try:
+        if not isinstance(evidence, dict) or not isinstance(expected, dict) or evidence.get('rule') != 'true-wfo-v1':
+            return reject('invalid evidence')
+        bindings = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
+        if any(key not in expected or evidence.get(key) != expected[key] for key in bindings):
+            return reject('binding mismatch')
+        folds = evidence['folds']
+        if not isinstance(folds, list) or len(folds) != 3 or len(expected['fold_windows']) != 3:
+            return reject('invalid folds')
+
+        def load(ref):
+            raw = read_bytes(ref['path'])
+            if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != ref['sha256']:
+                raise ValueError('artifact hash mismatch')
+            return raw
+
+        for fold, windows in zip(folds, expected['fold_windows']):
+            if any(fold.get(key) != windows[key] for key in ('train_window', 'forward_window')):
+                return reject('window mismatch')
+            points = fold['points']
+            for ref in fold['cribado'].values():
+                load(ref)
+            def check_run(run, strategy, window, model):
+                if (run['strategy'] != strategy or run['window'] != window
+                        or run['execution_mode'] != 'nautilus_trade_fill' or run['exit_model'] != model):
+                    raise ValueError('run binding mismatch')
+
+            train = {}
+            for point in points:
+                run = fold['train'][point['point_id']]
+                check_run(run, point['yaml_sha256'], fold['train_window'], 'native_bracket')
+                raw = load(run['metrics'])
+                load(run['trades'])
+                train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
+            selection = select_train(points, train)
+            if selection != fold['selection'] or selection['verdict'] != 'PASS':
+                return reject('selection mismatch or incomplete')
+            winner = selection['winner']
+            native_train = json.loads(train[winner['point_id']]['metrics_bytes'])
+            legacy_run = fold['legacy_train']
+            check_run(legacy_run, winner['yaml_sha256'], fold['train_window'], 'bar_close_heuristic')
+            legacy_train = json.loads(load(legacy_run['metrics']))
+            load(legacy_run['trades'])
+            for model, training, exit_model in (('native', native_train, 'native_bracket'),
+                                                ('legacy', legacy_train, 'bar_close_heuristic')):
+                run = fold['forward_' + model]
+                check_run(run, winner['yaml_sha256'], fold['forward_window'], exit_model)
+                raw = load(run['metrics'])
+                trades = load(run['trades'])
+                metrics = json.loads(raw)
+                if (training.get('strategy_yaml_sha256') != winner['yaml_sha256']
+                        or training.get('execution_mode') != 'nautilus_trade_fill'
+                        or training.get('exit_model') != exit_model
+                        or metrics.get('strategy_yaml_sha256') != winner['yaml_sha256']
+                        or metrics.get('execution_mode') != 'nautilus_trade_fill'
+                        or metrics.get('exit_model') != exit_model
+                        or metrics.get('result_class') != 'VALIDATED'):
+                    return reject('run binding mismatch')
+                integrity = forward_trade_integrity(raw, run['metrics']['sha256'], trades,
+                                                    run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'])
+                if not integrity['ok']:
+                    return reject('forward integrity failure')
+                sample = {'trades': metrics['total_trades'], 'train_pct': training['total_pnl_pct_haircut'],
+                          'forward_pct': metrics['total_pnl_pct_haircut'], 'open_beyond_bound': False}
+                if sample != run['sample']:
+                    return reject('sample mismatch')
+        derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=folds)
+        if evidence.get('aggregates') != derived['aggregates'] or evidence.get('verdict') != derived['verdict']:
+            return reject('verdict mismatch')
+        return True, derived['verdict'], ''
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError, OSError, OverflowError):
+        return reject('invalid or missing evidence')
+
+
 def stability(winners, bounds):
     if len(winners) != 3:
         raise ValueError('three winners required')
