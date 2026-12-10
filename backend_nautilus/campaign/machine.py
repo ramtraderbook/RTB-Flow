@@ -370,6 +370,18 @@ def apply_gate_result(
                                      'reason': f'true WFO evidence verification failed: {exc}'})
             return apply_gate_result(store, error, ts_ms=ts_ms)
 
+    if gate_result.gate_id == 'monte_carlo':
+        previous_callback = before_commit
+        def verify_mc_before_commit(conn, result_id):
+            if previous_callback is not None:
+                previous_callback(conn, result_id)
+            try:
+                derived = evaluate_candidate(store, gate_result.campaign_id, gate_result.candidate_id)
+                if derived != gate_result.to_plain_dict().get('monte_carlo_evidence') or derived.get('verdict') != gate_result.verdict.value:
+                    raise ValueError('monte carlo evidence mismatch')
+            except Exception as exc:
+                raise SnapshotVerificationError(f'monte carlo commit verification failed: {exc}') from exc
+        before_commit = verify_mc_before_commit
     try:
         return _apply_gate_transition(store, gate_result, details_json, from_state, to_state, ts_ms, before_commit)
     except SnapshotVerificationError as exc:

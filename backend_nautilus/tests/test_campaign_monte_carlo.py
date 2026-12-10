@@ -7,6 +7,36 @@ import pytest
 from backend_nautilus.analysis.stats.mc_engine import simulate
 
 
+def test_mc_revalidates_inside_commit_transaction(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import machine, monte_carlo
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.store import CampaignStore
+
+    store = CampaignStore(str(tmp_path / 'campaign.db'))
+    store.ensure_schema()
+    conn = store._conn
+    conn.execute("INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to) VALUES ('c',0,'BTCUSDT','{}','2026-01-01','2026-01-30','2026-02-01','2026-02-28')")
+    conn.execute("INSERT INTO campaign_candidates (candidate_id,campaign_id,state,params_json,created_at_ms,updated_at_ms) VALUES ('x','c','SENSITIVITY_PASSED','{\"monte_carlo\":{}}',0,0)")
+    evidence = {'verdict': 'PASS', 'stats': 1}
+    changed = {'value': False}
+    def evaluate(*args):
+        return {'verdict': 'PASS', 'stats': 2 if changed['value'] else 1}
+    monkeypatch.setattr(monte_carlo, 'evaluate_candidate', evaluate)
+    result = GateResult('monte_carlo', 'c', 'x', Verdict.PASS, None, None, {'monte_carlo_evidence': evidence}, 1)
+    def mutate(conn, gate_result_id):
+        changed['value'] = True
+    result_id = machine.apply_gate_result(store, result, ts_ms=1, before_commit=mutate)
+    row = conn.execute('SELECT verdict FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()
+    assert row['verdict'] == 'ENGINE_ERROR'
+    assert store.get_candidate('x')['state'] == 'SENSITIVITY_PASSED'
+    store.close()
+
+
+def test_utc_timestamp_normalization():
+    from backend_nautilus.campaign.performance import _epoch_ms
+    assert _epoch_ms('2026-01-02T00:00:00Z') == _epoch_ms('2026-01-02T03:00:00+03:00') == _epoch_ms(1767312000000)
+
+
 def test_monte_carlo_state_is_opt_in_branch():
     from backend_nautilus.campaign.states import CampaignState, TRANSITIONS
     from backend_nautilus.campaign.contracts import GATE_TARGETS
