@@ -18,6 +18,33 @@ from backend_nautilus.campaign.errors import ReportIntegrityError
 from backend_nautilus.tests import test_campaign_driver as h
 
 
+@pytest.mark.parametrize('reason,expected', [
+    ('max_hold_time', 'PASS'), ('exit_condition', 'PASS'),
+    ('stop_loss', 'ENGINE_ERROR'), ('take_profit_1', 'ENGINE_ERROR'),
+    ('take_profit_2', 'ENGINE_ERROR'), ('trailing_stop', 'ENGINE_ERROR'),
+])
+def test_identical_replay_companions_require_no_bracket_exit(tmp_path, reason, expected):
+    import hashlib
+    _, store = setup(tmp_path)
+    def emit(tag):
+        path = tmp_path / tag
+        result = replay(path, tag)
+        contents = {'equity': json.dumps([1000.0, 1001.0]).encode(),
+                    'trades': json.dumps([{'exit_reason': reason, 'pnl_net': 1.0}]).encode()}
+        metrics_path = path / 'metrics.json'
+        metrics = json.loads(metrics_path.read_bytes())
+        for key, raw in contents.items():
+            (path / (key + '.json')).write_bytes(raw)
+            metrics['companion_sha256'][key] = hashlib.sha256(raw).hexdigest()
+        metrics_path.write_text(json.dumps(metrics), encoding='utf-8')
+        return result
+    result, _ = advance(tmp_path, store, [lambda tag=tag: emit(tag) for tag in TAGS])
+    assert result.verdict.value == expected
+    if expected == 'PASS':
+        report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+        assert next(s for s in report.stages if s.gate_id == 'replay').verdict == 'PASS'
+
+
 def test_wfo_snapshot_lost_before_rejection_stays_retryable(tmp_path, monkeypatch):
     _, store = setup(tmp_path)
     assert advance(tmp_path, store, [lambda tag=tag: replay(tmp_path / tag, tag) for tag in TAGS])[0].verdict.value == 'PASS'
