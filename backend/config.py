@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     opencode_zen_base_url: str = "https://opencode.ai/zen/v1"
     # ── AI Analysis Engine — API key y modelo dedicados ───────────────────────
     ai_analysis_zen_api_key: str = ""
-    ai_analysis_default_model: str = "claude-sonnet-5"
+    ai_analysis_default_model: str = "claude-sonnet-5-5"
     ai_analysis_dump_raw: bool = False
     ai_analysis_throttle_seconds: int = 60
     # ── AI Analysis Engine — horizonte swing (ver docs/AI_MODULE.md) ──────────
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     ai_analysis_memory_max_age_hours: float = 168.0
     # ── Configuracion global LLM ───────────────────────────────────────────────
     llm_default_provider: str = "anthropic"
-    llm_default_model: str = "claude-sonnet-4-6"
+    llm_default_model: str = "claude-sonnet-5-5"
     llm_max_retries: int = 3
     llm_timeout_seconds: float = 120.0
     llm_temperature: float = 0.7
