@@ -54,7 +54,7 @@ position_size:
             'aggtrades_coverage_is': lambda *a: {'complete': True, 'missing_days': []},
             'cribado_cache_coverage': lambda *a: {'uncovered_dates': [], 'build_command': 'build'},
             'depth_routing': lambda *a: False, 'oi_window': lambda *a: False,
-            'funding_table': lambda: True,
+            'funding_table': lambda: True, 'funding_coverage': lambda *a: [],
             'fidelity_gate_fresh': lambda: True,
             'oi_history_coverage': lambda *a: [],
         })
@@ -120,6 +120,21 @@ def test_true_wfo_failed_preflight_blocks_dispatch(inputs, monkeypatch, failed):
     with sqlite3.connect(inputs['db_path']) as db:
         assert db.execute('SELECT state FROM campaign_candidates').fetchone()[0] == 'WFO_PASSED'
         assert db.execute('SELECT count(*) FROM campaign_stage_runs').fetchone()[0] == 0
+
+
+def test_smoke_preflight_receives_window(inputs, monkeypatch):
+    import sqlite3
+    from backend_nautilus.approval import library_execution as execution
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='STATIC_VALIDATED'")
+    seen = []
+    def preflight(*args, **kwargs):
+        seen.append((kwargs.get('smoke_from'), kwargs.get('smoke_to')))
+        return {'ok': False, 'items': []}
+    monkeypatch.setattr(execution, 'run_preflight', preflight)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'PREFLIGHT_BLOCKED'
+    assert seen == [('2024-01-01', '2024-01-01')]
 
 
 def test_preflight_blocks_before_stage_claim_or_spawn(inputs, monkeypatch):

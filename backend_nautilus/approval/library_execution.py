@@ -322,7 +322,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             return {'complete': all(r['complete'] for r in results),
                                     'missing_days': [day for r in results for day in r['missing_days']]}
                         providers['aggtrades_coverage_is'] = selected_coverage
-                        report = run_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers)
+                        report = run_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers,
+                                               smoke_from=smoke_from, smoke_to=smoke_to)
                         if not report['ok']:
                             return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                         runs = StageRunStore(db_path, stage_clock, SystemProcessProbe())

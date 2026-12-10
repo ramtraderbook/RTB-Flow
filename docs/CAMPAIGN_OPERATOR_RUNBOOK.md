@@ -2,6 +2,8 @@
 
 Campaign no lanza sesiones paper ni testnet, no arma mainnet y nunca ordena por PnL/WR de Cribado. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
+Preflight deriva el primer día de OI de los archivos locales e informa los días IS faltantes; no revela fechas OOS. Comprueba también cada liquidación de funding de 8 horas en IS y advierte el número y rango de las faltantes. Ambos avisos conservan los gates existentes. Para evaluar el smoke agregue `--smoke-from YYYY-MM-DD --smoke-to YYYY-MM-DD` a `preflight`: menos de tres días genera un aviso porque cero trades no es concluyente; prefiera una ventana de varios días dentro de IS.
+
 Antes de Replay, OOS o WFO, el checkout que ejecuta Campaign necesita un resumen de fidelity gates vigente y aprobado: `scripts/run_fidelity_gates.py --gate-scope pr`. Asegure cobertura `oi_history` para las ventanas IS y OOS; preflight revisa solo IS y no revela OOS. Un resumen ausente, obsoleto o fallido bloquea preflight.
 
 ## Optimización opcional antes del mint

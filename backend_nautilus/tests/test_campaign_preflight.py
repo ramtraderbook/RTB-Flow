@@ -15,6 +15,7 @@ def providers(**overrides):
         'depth_routing': lambda data: False,
         'oi_window': lambda data: False,
         'funding_table': lambda: True,
+        'funding_coverage': lambda start, end: [],
         'fidelity_gate_fresh': lambda: True,
         'oi_history_coverage': lambda start, end: [],
     }
@@ -180,6 +181,62 @@ def test_cache_coverage_matches_reference_on_seeded_data(tmp_path, monkeypatch):
     result = preflight._cache('2024-01-01', '2024-01-03')
     assert result == {'uncovered_dates': reference.uncovered_dates, 'build_command': reference.build_command}
     assert result['uncovered_dates'] == ['2024-01-02', '2024-01-03']
+
+
+def test_oi_funding_and_smoke_advisories_use_is_only(inputs, tmp_path, monkeypatch):
+    from backend_nautilus.campaign import preflight
+    from datetime import datetime, timezone
+    monkeypatch.setattr(preflight, '_ROOT', tmp_path)
+    oi = tmp_path / 'data/btcusdt/oi_history'
+    oi.mkdir(parents=True)
+    for day in ('2024-01-03', '2024-01-04', '2024-01-06'):
+        (oi / f'{day}.parquet').touch()
+    funding = tmp_path / 'data/btcusdt/funding_rate/funding_rates.json'
+    funding.parent.mkdir(parents=True)
+    timestamp = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    funding.write_text(json.dumps({'rows': [[timestamp, 0.0001]]}))
+    p = providers(oi_window=lambda _: True)
+    p.pop('funding_table')
+    p.pop('funding_coverage')
+    report = preflight.run_preflight(inputs['db_path'], 'c', 'd', stage='cribado', providers=p,
+                                      smoke_from='2024-01-01', smoke_to='2024-01-02')
+    items = {i['id']: i for i in report['items']}
+    assert report['ok']
+    assert items['oi_window']['status'] == 'fail' and '2024-01-03' in items['oi_window']['detail']
+    assert '2024-01-01' in items['oi_window']['detail'] and '2024-01-05' in items['oi_window']['detail']
+    assert items['funding_table']['status'] == 'fail' and '95' in items['funding_table']['detail']
+    assert items['smoke_window']['status'] == 'fail' and 'inconclusive' in items['smoke_window']['detail']
+    assert '2024-03-01' not in str(report) and '2024-04-01' not in str(report)
+
+
+@pytest.mark.parametrize('end,expected', [('2024-01-01', 'fail'), ('2024-01-02', 'fail'), ('2024-01-03', 'pass')])
+def test_smoke_window_inclusive_boundary(inputs, end, expected):
+    from backend_nautilus.campaign.preflight import run_preflight
+    report = run_preflight(inputs['db_path'], 'c', 'd', stage='cribado', providers=providers(),
+                           smoke_from='2024-01-01', smoke_to=end)
+    assert report['ok']
+    assert next(i for i in report['items'] if i['id'] == 'smoke_window')['status'] == expected
+
+
+def test_funding_full_and_absent_coverage(inputs, tmp_path, monkeypatch):
+    from backend_nautilus.campaign import preflight
+    from datetime import datetime, timezone
+    monkeypatch.setattr(preflight, '_ROOT', tmp_path)
+    path = tmp_path / 'data/btcusdt/funding_rate/funding_rates.json'
+    path.parent.mkdir(parents=True)
+    start = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    path.write_text(json.dumps({'rows': [[start + i * 28800000, 0.0001] for i in range(96)]}))
+    p = providers()
+    p.pop('funding_table')
+    p.pop('funding_coverage')
+    report = preflight.run_preflight(inputs['db_path'], 'c', 'd', providers=p)
+    item = next(i for i in report['items'] if i['id'] == 'funding_table')
+    assert item['status'] == 'pass' and item['detail'] == 'missing IS funding settlements: 0'
+    monkeypatch.setattr(preflight, '_funding', lambda: False)
+    monkeypatch.setattr(preflight, '_funding_coverage', lambda start, end: ['2024-01-01T00:00Z'])
+    report = preflight.run_preflight(inputs['db_path'], 'c', 'd', providers=p)
+    item = next(i for i in report['items'] if i['id'] == 'funding_table')
+    assert item['status'] == 'fail' and 'absent' in item['detail'] and '1' in item['detail']
 
 
 def test_preflight_keeps_database_bytes(inputs):

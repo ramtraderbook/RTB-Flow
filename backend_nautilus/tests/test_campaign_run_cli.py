@@ -50,6 +50,20 @@ def test_waiting_exit_is_five(inputs, tmp_path, monkeypatch, capsys, outcome):
     assert captured.err == ''
 
 
+def test_preflight_forwards_smoke_dates(inputs, monkeypatch, capsys):
+    from backend_nautilus.campaign import preflight
+    seen = {}
+    def run(*args, **kwargs):
+        seen.update(kwargs)
+        return {'ok': True, 'items': []}
+    monkeypatch.setattr(preflight, 'run_preflight', run)
+    monkeypatch.setattr(sys, 'argv', [str(SCRIPT), 'preflight', '--db', str(inputs['db_path']),
+        '--campaign-id', 'c', '--candidate-id', 'd', '--smoke-from', '2024-01-01', '--smoke-to', '2024-01-02'])
+    assert cli.main() == 0
+    assert seen['smoke_from'] == '2024-01-01' and seen['smoke_to'] == '2024-01-02'
+    assert json.loads(capsys.readouterr().out)['ok']
+
+
 def test_status_staging_details_are_read_only(inputs, tmp_path):
     result = invoke(tmp_path, 'status', '--db', inputs['db_path'], '--config-id', inputs['config_id'], '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', 'stage')
     assert result.returncode == 0 and result.stderr == ''
