@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from backend.llm.anthropic_provider import AnthropicProvider, _MODELS_NO_PREFILL
+from backend.llm.anthropic_provider import AnthropicProvider
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, ResponseFormat
 
 
@@ -47,55 +47,36 @@ def _make_provider() -> AnthropicProvider:
 class TestAnthropicPrefill:
     """Verifica que el assistant prefill se omite para modelos que lo rechazan."""
 
-    def test_no_prefill_set_contains_sonnet_4_6(self) -> None:
-        """claude-sonnet-4-6 debe estar en _MODELS_NO_PREFILL."""
-        assert "claude-sonnet-4-6" in _MODELS_NO_PREFILL
-
-    def test_sonnet_4_6_yaml_does_not_add_assistant_message(self) -> None:
-        """Para claude-sonnet-4-6, YAML_STRATEGY NO debe añadir mensaje assistant."""
-        provider = _make_provider()
-        request = _make_yaml_request("claude-sonnet-4-6")
-        kwargs = provider._build_api_kwargs(request, "claude-sonnet-4-6")
-
+    @pytest.mark.parametrize("model", [
+        "claude-sonnet-5-5", "claude-opus-5-5",
+        "claude-fable-5-2", "claude-haiku-5-5",
+    ])
+    def test_current_models_use_user_instruction(self, model) -> None:
+        kwargs = _make_provider()._build_api_kwargs(_make_yaml_request(model), model)
         messages = kwargs["messages"]
-        roles = [m["role"] for m in messages]
-        # El último mensaje NUNCA debe ser "assistant" para modelos sin prefill
-        assert roles[-1] != "assistant", (
-            "claude-sonnet-4-6 no soporta prefill, el último mensaje debe ser 'user'"
-        )
-        # No debe haber ningún mensaje con role=assistant
-        assert "assistant" not in roles, (
-            "No debe haber mensajes assistant para modelos sin prefill"
-        )
-
-    def test_sonnet_4_6_yaml_injects_yaml_start_instruction(self) -> None:
-        """Para claude-sonnet-4-6, el último user message debe incluir la instrucción YAML."""
-        provider = _make_provider()
-        request = _make_yaml_request("claude-sonnet-4-6")
-        kwargs = provider._build_api_kwargs(request, "claude-sonnet-4-6")
-
-        last_user = kwargs["messages"][-1]
-        assert last_user["role"] == "user"
-        assert "---" in last_user["content"], (
-            "El mensaje de usuario debe incluir instrucción para comenzar con '---'"
+        roles = [message["role"] for message in messages]
+        assert roles[-1] == "user"
+        assert "assistant" not in roles
+        assert messages[-1]["content"] == (
+            "Generate a YAML strategy now:\n\n"
+            "Begin your response with '---' (YAML document start)."
         )
 
     def test_haiku_yaml_ends_with_user_instruction(self, monkeypatch) -> None:
-        """La solicitud real del diseñador Haiku termina con instrucción, no prefill."""
         from types import SimpleNamespace
         from backend.llm.anthropic_provider import cost_tracker
 
         provider = _make_provider()
         response = SimpleNamespace(
             content=[SimpleNamespace(type="text", text="---\nname: demo")],
-            stop_reason="end_turn", model="claude-haiku-4-5",
+            stop_reason="end_turn", model="claude-haiku-5-5",
             usage=SimpleNamespace(input_tokens=10, output_tokens=8),
         )
         create = AsyncMock(return_value=response)
         provider._client = SimpleNamespace(messages=SimpleNamespace(create=create))
         monkeypatch.setattr(cost_tracker, "record", lambda *args, **kwargs: None)
 
-        result = asyncio.run(provider.generate(_make_yaml_request("claude-haiku-4-5")))
+        result = asyncio.run(provider.generate(_make_yaml_request("claude-haiku-5-5")))
 
         kwargs = create.await_args.kwargs
         assert kwargs["messages"] == [{
@@ -103,15 +84,9 @@ class TestAnthropicPrefill:
             "content": "Generate a YAML strategy now:\n\nBegin your response with '---' (YAML document start).",
         }]
         assert kwargs["system"] == "You are a trading strategy designer."
-        assert kwargs["temperature"] == 0.7
+        assert "temperature" not in kwargs
         assert kwargs["max_tokens"] == 2048
         assert result.content == "---\nname: demo"
-
-    def test_other_classic_model_keeps_yaml_prefill(self) -> None:
-        kwargs = _make_provider()._build_api_kwargs(
-            _make_yaml_request("claude-sonnet-4-5"), "claude-sonnet-4-5"
-        )
-        assert kwargs["messages"][-1] == {"role": "assistant", "content": "---"}
 
     def test_haiku_55_catalog_and_yaml_request(self) -> None:
         from backend.llm.catalog import get_provider_info

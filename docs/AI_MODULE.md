@@ -102,7 +102,7 @@ AnalysisPromptBuilder v2    →  system_prompt (jerarquía 1D→4H→1H)
          │
          ▼
 LLMAnalysisClient           →  vía OpenCode Zen (no Anthropic SDK directo)
-   (alias: ClaudeAnalysisClient)  modelo seleccionable (default claude-sonnet-5) + temperatura
+   (alias: ClaudeAnalysisClient)  modelo seleccionable (default claude-sonnet-5-5) + temperatura
                                max_tokens=12000
                                (finish_reason="max_tokens" loguea WARNING si se trunca)
          │
@@ -147,7 +147,7 @@ En split, los endpoints de generación e historial pertenecen a Lab; el snapshot
 
 El selector muestra los mismos modelos vigentes que el proveedor `opencode_zen` de **Generator → LLM**. Ambos leen `backend/llm/catalog.yaml` y excluyen del selector los modelos marcados `deprecated`. La lista no confirma disponibilidad en vivo con la cuenta de Analysis.
 
-Analysis sigue usando su propia credencial de OpenCode Zen; no agrega los proveedores directos Anthropic y OpenAI. El modelo por defecto sigue siendo `claude-sonnet-5`, salvo que `settings.ai_analysis_default_model` apunte a otro modelo vigente. La temperatura solo es configurable cuando el catálogo declara que el modelo la acepta; si se omite, se usa su `temp_recommended`.
+Analysis sigue usando su propia credencial de OpenCode Zen; no agrega los proveedores directos Anthropic y OpenAI. El modelo por defecto sigue siendo `claude-sonnet-5-5`, salvo que `settings.ai_analysis_default_model` apunte a otro modelo vigente. La temperatura solo es configurable cuando el catálogo declara que el modelo la acepta; si se omite, se usa su `temp_recommended`.
 
 ---
 

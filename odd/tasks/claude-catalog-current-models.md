@@ -10,7 +10,7 @@ Keep only the current Claude generation (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 
 
 ## Tasks
 
-- T1 — S1-S3 — remove old Claude ids, set Sonnet 5.5 as default everywhere a Claude default lives, keep historical runs readable — worker — commit: pending
+- T1 — S1-S3 — remove old Claude ids, set Sonnet 5.5 as default everywhere a Claude default lives, keep historical runs readable — worker — commit: see PR (753bc426, ea02a495, final commit)
 
 ## Log
 

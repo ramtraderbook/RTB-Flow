@@ -30,29 +30,13 @@ _JSON_ONLY_INSTRUCTION = (
     "Respond with a single valid JSON object only: no prose, no explanations, no code fences."
 )
 
-# Modelos Anthropic que NO soportan assistant prefill.
-# Error: "This model does not support assistant message prefill.
-# The conversation must end with a user message."
-# Cuando un modelo está en esta lista, YAML_STRATEGY omite el mensaje prefill
-# y en su lugar añade una instrucción en el último mensaje de usuario.
-_MODELS_NO_PREFILL: frozenset[str] = frozenset(
-    [
-        # Ending on a user message is valid for every current Claude model.
-        "claude-sonnet-5-5",
-        "claude-opus-5-5",
-        "claude-fable-5-2",
-        "claude-haiku-5-5",
-    ]
-)
-
-
 class AnthropicProvider(LLMProvider):
     """Proveedor LLM usando AsyncAnthropic (lazy import).
 
     Soporta:
     - Texto libre (ResponseFormat.TEXT)
     - JSON por instrucción de sistema (ResponseFormat.JSON)
-    - YAML prefill para ResponseFormat.YAML_STRATEGY
+    - Instrucción YAML en el mensaje de usuario para ResponseFormat.YAML_STRATEGY
     - Timeout por request desde request.timeout_seconds
 
     Los modelos disponibles y pricing se leen de catalog.yaml.
@@ -153,29 +137,17 @@ class AnthropicProvider(LLMProvider):
         if request.response_format == ResponseFormat.JSON:
             kwargs["system"] = (kwargs.get("system", "").rstrip() + "\n\n" + _JSON_ONLY_INSTRUCTION).lstrip()
 
-        # YAML prefill: fuerza que la respuesta comience con "---".
-        # NOTA: claude-sonnet-4-6 y otros modelos recientes rechazan el prefill
-        # con HTTP 400 "This model does not support assistant message prefill."
-        # Para esos modelos, inyectamos la instrucción directamente en el último
-        # mensaje de usuario en lugar de usar un mensaje de asistente prefill.
+        # Current Claude models use a user instruction, not assistant prefill.
         if request.response_format == ResponseFormat.YAML_STRATEGY:
-            if target_model in _MODELS_NO_PREFILL:
-                # Sin prefill: añadir la instrucción al último mensaje de usuario.
-                if chat_messages and chat_messages[-1]["role"] == "user":
-                    last_user = chat_messages[-1]["content"]
-                    if not last_user.rstrip().endswith("---"):
-                        chat_messages = list(chat_messages)
-                        chat_messages[-1] = {
-                            "role": "user",
-                            "content": last_user.rstrip() + "\n\nBegin your response with '---' (YAML document start).",
-                        }
-                kwargs["messages"] = chat_messages
-            else:
-                # Prefill clásico: añadir mensaje de asistente con "---".
-                # Anthropic rechaza trailing whitespace, usamos "---" sin \n.
-                kwargs["messages"] = chat_messages + [
-                    {"role": "assistant", "content": "---"}
-                ]
+            if chat_messages and chat_messages[-1]["role"] == "user":
+                last_user = chat_messages[-1]["content"]
+                if not last_user.rstrip().endswith("---"):
+                    chat_messages = list(chat_messages)
+                    chat_messages[-1] = {
+                        "role": "user",
+                        "content": last_user.rstrip() + "\n\nBegin your response with '---' (YAML document start).",
+                    }
+            kwargs["messages"] = chat_messages
 
         # Timeout por request (la SDK acepta timeout como parametro directo)
         timeout = request.timeout_seconds

@@ -742,7 +742,7 @@ class LLMProvider(ABC):
 
 | Provider | `provider_name` | Modelos disponibles |
 |----------|-----------------|---------------------|
-| `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default del provider), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5; familia Claude 5 agregada el 2026-11-12: claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
+| `AnthropicProvider` | `"anthropic"` | claude-sonnet-5-5 (default del provider), claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen; agregados el 2026-11-12: gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-6-luna, claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5 |
 | `OpenAIProvider` | `"openai"` | API directa de OpenAI (Responses API), agregado el 2026-11-16: gpt-6.1-sol (default del provider), gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-6-luna |
 
@@ -802,18 +802,18 @@ providers:
   anthropic:
     display_name: "Anthropic"
     api_key_env: "ANTHROPIC_API_KEY"
-    default_model: "claude-sonnet-4-6"
+    default_model: "claude-sonnet-5-5"
     models:
-      - id: "claude-sonnet-4-6"
+      - id: "claude-sonnet-5-5"
         family: "claude"
-        context_window: 200000
-        input_price_per_1m: 3.00    # USD por 1M tokens de entrada
-        output_price_per_1m: 15.00  # USD por 1M tokens de salida
-      - id: "claude-haiku-4-5"
+        context_window: 1000000
+        input_price_per_1m: 2.00    # USD por 1M tokens de entrada
+        output_price_per_1m: 10.00   # USD por 1M tokens de salida
+      - id: "claude-haiku-5-5"
         family: "claude"
-        context_window: 200000
-        input_price_per_1m: 0.80
-        output_price_per_1m: 4.00
+        context_window: 1000000
+        input_price_per_1m: 0.10
+        output_price_per_1m: 0.50
   opencode_zen:
     display_name: "OpenCode Zen"
     api_key_env: "OPENCODE_ZEN_API_KEY"
@@ -1291,7 +1291,7 @@ El límite por run aplica un corte previo sobre el costo contabilizado localment
 Con `claude-haiku-4-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
 Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
 
-Con `claude-sonnet-4-5`, el costo sube ~10x: `$0.05–$0.15` por iteración. Reservar para
+Históricamente, con `claude-sonnet-4-5` (retirado del catálogo), el costo subía ~10x: `$0.05–$0.15` por iteración. Reservar para
 estrategias difíciles donde haiku no converge.
 
 ### dry_run
@@ -1518,7 +1518,7 @@ Si se detecta truncamiento:
 **Acción recomendada si ocurre frecuentemente:**
 - Reducir `max_tokens` no es la solución — empeora el truncamiento
 - Aumentar `max_tokens` en `DesignerConfig` (default 8192)
-- Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-4-6` vs haiku)
+- Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-5-5` vs haiku)
 - El `PromptBuilder` ya instruye al LLM a emitir YAML compacto; el feedback de truncamiento
   refuerza esa instrucción en el próximo turno
 
