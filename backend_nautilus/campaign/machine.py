@@ -183,6 +183,52 @@ def transition(
     )
 
 
+def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, economics, replay):
+    """Require every evidence run to reference its replay-bound dispatch row."""
+    from backend_nautilus.campaign.search_cost import dispatch_trial_identity
+    from backend_nautilus.campaign.true_wfo import selection_identity
+
+    rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
+    approved = {point['point_id']: point for point in grid}
+    seen = set()
+    def check(ref, point, window, kind, trial_class):
+        dispatch_id = ref.get('dispatch_id')
+        if type(dispatch_id) is not int or dispatch_id in seen:
+            raise ValueError('missing or invalid dispatch identity reference')
+        seen.add(dispatch_id)
+        row = rows.get(dispatch_id)
+        if row is None:
+            raise ValueError('missing dispatch identity row')
+        if (row['campaign_id'] != gate_result.campaign_id or row['candidate_id'] != gate_result.candidate_id
+                or row['stage'] != 'true_wfo' or row['dispatch_type'] != kind
+                or row['trial_class'] != trial_class or row['outcome'] == 'not_started'):
+            raise ValueError('dispatch identity binding mismatch')
+        payload = json.loads(row['trial_identity'])
+        if payload.pop('replay_identity', None) != replay:
+            raise ValueError('dispatch replay identity mismatch or unanchored')
+        if payload.pop('point_id', None) != point['point_id']:
+            raise ValueError('dispatch point identity mismatch')
+        payload.pop('plan_digest', None)
+        if trial_class == 'selection':
+            expected = json.loads(selection_identity(point, window, economics, kind))
+        else:
+            expected = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
+        if payload != expected:
+            raise ValueError('dispatch trial identity mismatch')
+
+    for fold in evidence['folds']:
+        train_window, forward_window = fold['train_window'], fold['forward_window']
+        for point_id, ref in fold['cribado'].items():
+            check(ref, approved[point_id], train_window, 'cribado', 'selection')
+        for point_id, run in fold['train'].items():
+            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection')
+        if fold['selection']['verdict'] == 'PASS':
+            winner = approved[fold['selection']['winner']['point_id']]
+            for key, window in (('legacy_train', train_window), ('forward_native', forward_window),
+                                ('forward_legacy', forward_window)):
+                check(fold[key]['metrics'], winner, window, 'replay', 'validation')
+
+
 def verify_true_wfo_gate(store, gate_result):
     """Reconstruct and verify the machine's true-WFO evidence bindings."""
     from pathlib import Path
@@ -236,6 +282,7 @@ def verify_true_wfo_gate(store, gate_result):
             or any(progress_bindings.get(k) != expected[k] for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
             or progress_bindings.get('initial_capital') != brief_initial_capital(json.loads(campaign['brief_json']))):
         raise ValueError('progress identity mismatch')
+    _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
     if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
         raise ValueError('holding bound mismatch')
     ok, derived, reason = verify_stage_evidence(evidence, expected=expected,

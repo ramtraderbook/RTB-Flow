@@ -1,10 +1,12 @@
 """Independent tests for true-WFO recovery bindings."""
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
 from backend_nautilus.approval import true_wfo_checkpoint as checkpoint
+from backend_nautilus.campaign.oat_policy import replay_identity as compute_replay_identity
 from backend_nautilus.tests.test_campaign_true_wfo_checkpoint import env, run, WrapperRunner
 from backend_nautilus.tests.test_campaign_library_execution import inputs
 
@@ -36,6 +38,74 @@ def test_copied_terminal_evidence_cannot_cross_replay_identity(env, monkeypatch)
     assert 'identity' in result['error'].lower()
     assert (artifact.read_bytes(), progress.read_bytes()) == old_bytes
     assert (old_artifact.read_bytes(), old_progress.read_bytes()) == old_bytes
+    assert len(env[2].list_dispatches('c')) == count
+
+
+def test_relabelled_replay_context_cannot_recover_old_dispatches(env, monkeypatch):
+    wrapper = sys.modules[WrapperRunner.__module__].wrapper
+    root = env[0] / 'engine-stub'
+    (root / 'backend_nautilus').mkdir(parents=True)
+    (root / 'scripts').mkdir()
+    engine = root / 'backend_nautilus' / 'engine.py'
+    engine.write_text('VERSION = 1\n')
+    (root / 'scripts' / 'run_backtest_nautilus.py').write_text('# stub\n')
+    def current(start, end): return compute_replay_identity(start, end, project_root=root)
+    monkeypatch.setattr(checkpoint, 'replay_identity', current)
+    monkeypatch.setattr(wrapper, 'replay_identity', current)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', current)
+    original = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs): raise RuntimeError('interrupted')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    old = next((env[0] / 'results').rglob('true_wfo.json'))
+    old_progress = old.with_name('progress.json')
+    engine.write_text('VERSION = 2\n')
+    new_identity = current('2026-01-01', '2026-04-30')
+    evidence = json.loads(old.read_bytes())
+    progress = json.loads(old_progress.read_bytes())
+    identity = json.loads(progress['identity'])
+    identity['bindings']['replay_identity'] = new_identity
+    progress['identity'] = json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    evidence['replay_identity'] = new_identity
+    evidence['progress_identity'] = progress['identity']
+    new_dir = env[0] / 'new-checkpoint'
+    new_dir.mkdir()
+    artifact, new_progress = new_dir / 'true_wfo.json', new_dir / 'progress.json'
+    artifact.write_text(json.dumps(evidence))
+    new_progress.write_text(json.dumps(progress))
+    before = artifact.read_bytes(), new_progress.read_bytes()
+    monkeypatch.setattr(checkpoint, 'work_dir', lambda *args: new_dir)
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    count = len(env[2].list_dispatches('c'))
+    def no_wrapper(*args, **kwargs): pytest.fail('must not dispatch')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'BLOCKED'
+    assert 'identity' in result['error'].lower()
+    assert (artifact.read_bytes(), new_progress.read_bytes()) == before
+    assert len(env[2].list_dispatches('c')) == count
+
+
+def test_unanchored_historical_dispatch_blocks_recovery(env, monkeypatch):
+    original = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs): raise RuntimeError('interrupted')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        run(env, WrapperRunner(), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    progress = artifact.with_name('progress.json')
+    before = artifact.read_bytes(), progress.read_bytes()
+    row = env[2].list_dispatches('c')[0]
+    identity = json.loads(row['trial_identity'])
+    identity.pop('replay_identity')
+    env[2]._conn.execute('UPDATE campaign_dispatch_ledger SET trial_identity=? WHERE dispatch_id=?',
+                         (json.dumps(identity), row['dispatch_id']))
+    count = len(env[2].list_dispatches('c'))
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    def no_wrapper(*args, **kwargs): pytest.fail('must not dispatch')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'BLOCKED' and 'identity' in result['error'].lower()
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
     assert len(env[2].list_dispatches('c')) == count
 
 

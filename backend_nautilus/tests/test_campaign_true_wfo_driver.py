@@ -52,6 +52,29 @@ def _bind_progress(evidence, points, declaration):
         'is_window': ['2026-01-01', '2026-04-30'], 'bindings': bindings}, sort_keys=True, separators=(',', ':'))
 
 
+def _bind_dispatches(store, evidence, points):
+    from backend_nautilus.campaign.search_cost import dispatch_trial_identity
+    approved = {p['point_id']: p for p in points}
+    economics = true_wfo.brief_trial_economics({})
+    def bind(ref, point, window, kind, trial_class):
+        if trial_class == 'selection':
+            value = json.loads(true_wfo.selection_identity(point, window, economics, kind))
+        else:
+            value = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
+        value.update(point_id=point['point_id'], plan_digest='fixture', replay_identity='identity')
+        ref['dispatch_id'] = store.record_dispatch_started('c', 'd', 'true_wfo', kind,
+            json.dumps(value, sort_keys=True, separators=(',', ':')), trial_class, 0)
+    for fold in evidence['folds']:
+        for point_id, ref in fold['cribado'].items():
+            bind(ref, approved[point_id], fold['train_window'], 'cribado', 'selection')
+        for point_id, result in fold['train'].items():
+            bind(result['metrics'], approved[point_id], fold['train_window'], 'replay', 'selection')
+        if fold['selection']['verdict'] == 'PASS':
+            winner = approved[fold['selection']['winner']['point_id']]
+            for key, window in (('legacy_train', fold['train_window']), ('forward_native', fold['forward_window']), ('forward_legacy', fold['forward_window'])):
+                bind(fold[key]['metrics'], winner, window, 'replay', 'validation')
+
+
 def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
     points = ([dict(p) for p in grid[:2]] if grid is not None else
               [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
@@ -191,6 +214,7 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
                         lambda *args, **kwargs: ({'points': expected['grid_points'], 'plan_sha256': plan_hash}, {}))
     store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', (params, 'd'))
     verdict = Verdict.FAIL if case == 'fail' else Verdict.PASS
+    _bind_dispatches(store, evidence, expected['grid_points'])
     gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
                       artifact_path=None, artifact_sha256=None, details={'true_wfo_evidence': evidence}, produced_at_ms=0)
     gate_id = apply_gate_result(store, gate, ts_ms=0)
@@ -282,6 +306,7 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case, monkeypatch):
     store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?',
                         (params, str(path), 'd'))
     verdict = Verdict.FAIL if case in ('no_winner', 'missing', 'incomplete', 'forged_fail') else Verdict.PASS
+    _bind_dispatches(store, evidence, plan['points'])
     gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
                       artifact_path=None, artifact_sha256=None, details={'true_wfo_evidence': evidence}, produced_at_ms=0)
     gate_id = apply_gate_result(store, gate, ts_ms=0)

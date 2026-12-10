@@ -119,6 +119,7 @@ def execute(args, runner=None):
             if context[0] is not None:
                 trial = json.loads(identity_json)
                 trial['plan_digest'] = getattr(args, 'plan_digest', None) or plan['plan_sha256']
+                trial['replay_identity'] = identity
                 point = next(p for p in plan['points'] if p['yaml_sha256'] == trial['yaml_sha256'])
                 trial['point_id'] = point['point_id']
                 with CampaignStore(context[0], create=False) as store:
@@ -130,6 +131,7 @@ def execute(args, runner=None):
                 if dispatch_id is not None and active['not_started']:
                     with CampaignStore(context[0], create=False) as store:
                         store.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
+            finish.dispatch_id = dispatch_id
             return finish
         async def spawn(point, window, model):
             point_id = point['point_id']

@@ -68,6 +68,9 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             try:
                 raw = await (spawn_cribado(point, window) if model is None else spawn_replay(point, window, model))
                 result = {'metrics': {'path': raw['metrics_path'], 'sha256': raw['metrics_sha256']}}
+                dispatch_id = getattr(finish, 'dispatch_id', None)
+                if dispatch_id is not None:
+                    result['metrics']['dispatch_id'] = dispatch_id
                 if kind == 'replay':
                     result.update(trades={'path': raw['trades_path'], 'sha256': raw['trades_sha256']},
                                   strategy=raw['strategy'], window=raw['window'],
