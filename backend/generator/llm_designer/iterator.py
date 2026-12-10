@@ -429,7 +429,14 @@ class StrategyIterator:
                     for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")):
                         if family in excluded and name.lower().startswith(prefix):
                             details = excluded[family]
-                            days = ", ".join(details.get("missing_days", []))
+                            from backend.backtest.indicator_availability import summarize_missing_days
+                            summary = (summarize_missing_days(details['missing_days'])
+                                       if 'missing_days' in details else details)
+                            ranges = ', '.join(a if a == b else f'{a}–{b}' for a, b in summary.get('ranges', []))
+                            if summary.get('ranges_truncated'):
+                                ranges += ', …'
+                            days = (f"{summary.get('missing_count', 0)} ({summary.get('first_missing')}–"
+                                    f"{summary.get('last_missing')}; {ranges})")
                             errors.append(f"Indicador {name}: familia {family} excluida; días sin datos: {days}. {details.get('reason', '')}")
                 for value in node.values():
                     check_refs(value)

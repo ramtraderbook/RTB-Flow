@@ -66,15 +66,15 @@ it('shows excluded feed families and missing days without starting a run', async
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },
       cost: { max_budget_usd: 5 }, excluded_families: {
-        oi: { missing_days: ['2026-03-01', '2026-03-02'], reason: 'faltan datos' },
-        liquidations: { missing_days: ['2026-03-02'], reason: 'faltan datos' },
+        oi: { missing_count: 7, first_missing: '2026-03-01', last_missing: '2026-03-20', ranges: [['2026-03-01', '2026-03-02']], ranges_truncated: true, reason: 'faltan datos' },
+        liquidations: { missing_count: 1, first_missing: '2026-03-02', last_missing: '2026-03-02', ranges: [['2026-03-02', '2026-03-02']], ranges_truncated: false, reason: 'faltan datos' },
       } } : {} }))
   vi.stubGlobal('fetch', fetch)
   render(<ConfigPanel />)
   fireEvent.click(screen.getByText('LLM'))
   fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
-  expect(await screen.findByText('OI sin datos en 2 días de la ventana: 2026-03-01, 2026-03-02; esos indicadores no se ofrecen.')).toBeInTheDocument()
-  expect(screen.getByText('Liquidaciones sin datos en 1 día de la ventana: 2026-03-02; esos indicadores no se ofrecen.')).toBeInTheDocument()
+  expect(await screen.findByText(/OI sin datos en 7 días.*2026-03-01.*2026-03-20.*…/)).toBeInTheDocument()
+  expect(screen.getByText(/Liquidaciones sin datos en 1 día.*2026-03-02/)).toBeInTheDocument()
   expect(fetch.mock.calls.some(([url]) => url.endsWith('/llm/milestones'))).toBe(false)
 })
 

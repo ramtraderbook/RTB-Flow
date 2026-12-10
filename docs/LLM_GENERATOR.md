@@ -19,7 +19,7 @@ En `/generator`, AUTO y LLM muestran **Cribado Nautilus (precise)** y envían `p
 
 ## Cobertura de OI y liquidaciones del catálogo LLM
 
-Antes de la admisión se comprueban los archivos OI y forceOrder de la ventana elegida, inclusive. Cualquier día sin datos excluye toda la familia (`oi_*` o `liq_*`) del catálogo; el snapshot registra los días faltantes y la validación previa rechaza referencias a esa familia. La comprobación de requisitos muestra las exclusiones sin crear un run. Un día se considera cubierto con al menos una muestra legible: esto **no** garantiza continuidad intradía ni incluye el warmup. Un día sin eventos forceOrder se considera faltante conservadoramente. Las fechas se miden desde los datos locales, no se fijan en el código.
+Antes de la admisión se comprueban los archivos OI y forceOrder de la ventana elegida, inclusive. Cualquier día sin datos excluye toda la familia (`oi_*` o `liq_*`) del catálogo; el snapshot registra un resumen de cantidad, primera y última fecha y hasta cinco rangos consecutivos, y la validación previa rechaza referencias a esa familia. La comprobación de requisitos muestra las exclusiones sin crear un run. Un día se considera cubierto con al menos una muestra legible: esto **no** garantiza continuidad intradía ni incluye el warmup. Un día sin eventos forceOrder se considera faltante conservadoramente. Las fechas se miden desde los datos locales, no se fijan en el código.
 
 La admisión idempotente reconstruye el catálogo: si cambió la cobertura y con ella el catálogo o sus exclusiones, el reintento devuelve HTTP 409 por cambio de configuración ejecutable; no modifica el run anterior. El preflight es una lectura de ese momento, no una reserva de datos ni garantía de cobertura futura.
 

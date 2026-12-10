@@ -43,7 +43,7 @@ def test_admission_snapshot_excludes_missing_families_and_reuses_identity(storag
         saved = asyncio.run(storage.get_llm_run_config(run_id))
         assert [x['name'] for x in saved.catalog_snapshot['allowed_catalog']['orderflow']] == ['delta_1h']
         assert set(saved.catalog_snapshot['excluded_families']) == {'oi', 'liquidations'}
-        assert saved.catalog_snapshot['excluded_families']['oi']['missing_days'] == ['2026-03-01']
+        assert saved.catalog_snapshot['excluded_families']['oi']['first_missing'] == '2026-03-01'
         async def hash_for_run():
             async with storage._db._conn.execute('SELECT config_json FROM generator_runs WHERE run_id = ?', (run_id,)) as cur:
                 return json.loads((await cur.fetchone())[0])['admission_sha256']
@@ -62,6 +62,54 @@ def test_admission_snapshot_excludes_missing_families_and_reuses_identity(storag
         assert check.call_count == 3
         assert asyncio.run(hash_for_run()) == original_hash
         assert asyncio.run(storage.get_llm_run_config(run_id)).catalog_snapshot == saved.catalog_snapshot
+
+
+def test_admission_handles_out_of_range_oi_timestamp(storage, tmp_path, monkeypatch):
+    import pandas as pd
+    monkeypatch.setenv('RTB_LLM_LOGS_ROOT', str(tmp_path))
+    folder = tmp_path / 'btcusdt' / 'oi_history'
+    folder.mkdir(parents=True)
+    pd.DataFrame({'timestamp': [1_772_323_200_000_000_000],
+                  'sum_open_interest': [100.]}).to_parquet(folder / '2026-01-01.parquet')
+    client, routes = route_client(storage)
+    routes._engine.data_dir = str(tmp_path)
+    with patch.object(routes, 'build_allowed_catalog_from_registry', return_value={}):
+        response = client.post('/api/generator/llm/runs', json={
+            'strategy_request': request_payload(mode='staged', ambiguities=['pending'])})
+    assert response.status_code == 200, response.text
+    saved = asyncio.run(storage.get_llm_run_config(response.json()['run_id']))
+    assert saved.catalog_snapshot['excluded_families']['oi']['first_missing'] == '2026-01-01'
+
+
+def test_missing_day_summary_is_bounded():
+    from backend.api.generator_routes import _feed_exclusions
+    days = [f'2026-03-{day:02d}' for day in (1, 2, 4, 6, 8, 10, 12, 14)]
+    with patch('backend.backtest.indicator_availability.generator_feed_coverage', return_value={
+        'oi': {'covered_days': [], 'missing_days': days},
+        'liquidations': {'covered_days': [], 'missing_days': []},
+    }):
+        result = _feed_exclusions('unused', '2026-03-01', '2026-03-14')
+    summary = result['oi']
+    assert summary['missing_count'] == 8
+    assert summary['first_missing'] == days[0] and summary['last_missing'] == days[-1]
+    assert summary['ranges'] == [['2026-03-01', '2026-03-02'], ['2026-03-04', '2026-03-04'],
+                                 ['2026-03-06', '2026-03-06'], ['2026-03-08', '2026-03-08'],
+                                 ['2026-03-10', '2026-03-10']]
+    assert summary['ranges_truncated'] is True
+    assert 'missing_days' not in summary
+    assert 'liquidations' not in result
+
+
+def test_prevalidation_limits_legacy_missing_day_feedback():
+    from datetime import date, timedelta
+    from test_llm_nautilus_dispatch import _make_iterator
+    iterator = _make_iterator(use_nautilus=True)
+    days = [(date(2025, 1, 1) + timedelta(days=n)).isoformat() for n in range(300)]
+    iterator._run.catalog_snapshot['excluded_families'] = {'oi': {'missing_days': days, 'reason': 'faltan datos'}}
+    errors = iterator._validate_strategy({'indicator': 'oi_trend_1h'})
+    message = next(error for error in errors if 'familia oi excluida' in error)
+    assert len(message) < 300
+    assert '300' in message and days[0] in message and days[-1] in message
 
 
 def test_retry_preserves_pre_upgrade_empty_exclusion_snapshot(storage, tmp_path, monkeypatch):

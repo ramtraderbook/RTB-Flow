@@ -3080,17 +3080,23 @@ def _preflight_cost_bound(body, model, fallback_model=None):
 
 def _feed_exclusions(data_dir, date_from: str, date_to: str) -> dict:
     """Exclusiones conservadoras compartidas entre preflight y admisión."""
-    from backend.backtest.indicator_availability import generator_feed_coverage
+    from backend.backtest.indicator_availability import generator_feed_coverage, summarize_missing_days
 
     coverage = generator_feed_coverage(data_dir, date_from, date_to)
     return {
-        family: {"missing_days": value["missing_days"],
+        family: {**summarize_missing_days(value["missing_days"]),
                  "reason": "Faltan datos para estos días; elegí una ventana con cobertura completa o incorporá los datos grabados."}
         for family, value in coverage.items() if value["missing_days"]
     }
 
 
 @router.post("/llm/preflight")
+async def _llm_launch_preflight_route(body: LLMRunBody) -> dict:
+    # The preflight also builds a prompt and checks cache coverage; keep all
+    # of its synchronous IO off the event loop.
+    return await asyncio.to_thread(llm_launch_preflight, body)
+
+
 def llm_launch_preflight(body: LLMRunBody) -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
     from backend.generator.fitness import effective_llm_fitness_targets
@@ -3419,7 +3425,7 @@ async def _start_llm_run_locked(
     # así que debe arrancar con el snapshot ya embebido en DB.
     _t_catalog = time.perf_counter()
     try:
-        excluded = _populate_runtime_catalog(run_config, engine, body.use_nautilus)
+        excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus)
         prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)

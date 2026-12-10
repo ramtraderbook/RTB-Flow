@@ -69,10 +69,11 @@ export function LLMLaunchPreflight() {
       {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
       {report.cache?.message && <p>{report.cache.message}</p>}
       {(['oi', 'liquidations'] as const).map((family) => {
-        const days: string[] | undefined = report.excluded_families?.[family]?.missing_days
-        if (!days?.length) return null
+        const summary = report.excluded_families?.[family]
+        if (!summary?.missing_count) return null
+        const ranges = (summary.ranges as string[][]).map(([first, last]) => first === last ? first : `${first}–${last}`).join(', ')
         return <p key={family} style={{ color: '#f59e0b' }}>
-          {family === 'oi' ? 'OI' : 'Liquidaciones'} sin datos en {days.length} {days.length === 1 ? 'día' : 'días'} de la ventana: {days.join(', ')}; esos indicadores no se ofrecen.
+          {family === 'oi' ? 'OI' : 'Liquidaciones'} sin datos en {summary.missing_count} {summary.missing_count === 1 ? 'día' : 'días'} de la ventana ({summary.first_missing}–{summary.last_missing}): {ranges}{summary.ranges_truncated ? ', …' : ''}; esos indicadores no se ofrecen.
         </p>
       })}
       {report.effective_fitness_targets && typeof report.effective_fitness_targets === 'object'

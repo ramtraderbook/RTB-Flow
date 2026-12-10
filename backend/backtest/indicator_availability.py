@@ -18,6 +18,22 @@ Uso:
 from __future__ import annotations
 
 
+def summarize_missing_days(days: list[str]) -> dict:
+    """Resumen estable y acotado de días faltantes consecutivos."""
+    from datetime import date, timedelta
+
+    ordered = sorted(set(days))
+    ranges = []
+    for day in ordered:
+        if ranges and date.fromisoformat(day) == date.fromisoformat(ranges[-1][1]) + timedelta(days=1):
+            ranges[-1][1] = day
+        else:
+            ranges.append([day, day])
+    return {"missing_count": len(ordered), "first_missing": ordered[0] if ordered else None,
+            "last_missing": ordered[-1] if ordered else None, "ranges": ranges[:5],
+            "ranges_truncated": len(ranges) > 5}
+
+
 def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str = "btcusdt") -> dict:
     """Días con al menos una muestra legible; no certifica continuidad intradía.
 
@@ -30,17 +46,34 @@ def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str 
     import pandas as pd
 
     from backend_nautilus.backtest.data_loader import DataLoader
-    from backend_nautilus.data.oi_lookup import OILookup
+    from pathlib import Path
 
     start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
     if start > end:
         raise ValueError("date_from must be on or before date_to")
     days = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
-    oi_days = {
-        datetime.fromtimestamp(ts / 1000, tz=timezone.utc).date().isoformat()
-        for ts, value in OILookup(data_dir, symbol).map.items()
-        if math.isfinite(value) and value > 0
-    }
+    # OILookup accepts both column spellings and snaps timestamps to 5m. Read
+    # each daily file separately so one corrupt file cannot poison the scan.
+    oi_days = set()
+    oi_dir = Path(data_dir) / symbol.lower() / "oi_history"
+    for day in days:
+        path = oi_dir / f"{day}.parquet"
+        if not path.is_file():
+            continue
+        try:
+            frame = pd.read_parquet(path)
+            column = next(c for c in ("sum_open_interest", "sumOpenInterest") if c in frame.columns)
+            day_ms = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            records = [(int(row.timestamp) // 300_000 * 300_000, float(getattr(row, column)))
+                       for row in frame.itertuples(index=False)]
+            # Invalid timestamps invalidate the file, rather than silently
+            # treating a partially corrupt recording as complete coverage.
+            if any(not day_ms <= ts < day_ms + 86_400_000 for ts, _ in records):
+                continue
+            if any(math.isfinite(value) and value > 0 for _, value in records):
+                oi_days.add(day)
+        except Exception:
+            continue
     liq_days = set()
     loader = DataLoader(str(data_dir))
     for day, frame in loader.iter_liquidations_by_day(date_from, date_to, symbol):
