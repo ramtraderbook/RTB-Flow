@@ -108,13 +108,23 @@ def execute(args, runner=None):
                 entry.update(max_drawdown_abs=dd if _number(dd) else None, objective=score, selectable=score is not None)
             return entry, item
 
-        points, kept = [], {}
+        points, kept, cribado_metrics = [], {}, {}
         for point in plan['points']:
-            entry, _ = run_point(point, 'cribado')
+            entry, metrics = run_point(point, 'cribado')
+            if config.get('shortlist_policy') == 'cribado-plateau-v1' and metrics.get('result_class') != 'SCREENING':
+                raise ValueError('invalid cribado result class')
+            cribado_metrics[point['point_id']] = metrics
             points.append({'point_id': point['point_id'], 'yaml_sha256': point['yaml_sha256'], 'cribado': entry})
             if entry['kept']:
                 kept[point['point_id']] = entry['pnl']
-        chosen = shortlist(plan['points'], kept, config['shortlist_k'])
+        policy = config.get('shortlist_policy', SHORTLIST_POLICY)
+        selection_diagnostics = None
+        if policy == 'cribado-plateau-v1':
+            from backend_nautilus.campaign.plateau import select_plateau
+            selection_diagnostics = select_plateau(plan['points'], cribado_metrics, config['shortlist_k'], config['min_trades'])
+            chosen = selection_diagnostics['shortlist']
+        else:
+            chosen = shortlist(plan['points'], kept, config['shortlist_k'])
         results = {}
         for point, row in zip(plan['points'], points):
             if point['point_id'] in chosen:
@@ -126,7 +136,9 @@ def execute(args, runner=None):
             return 1
         if winner is not None:
             (out / 'winner.yaml').write_bytes(files[winner['point_id']])
-        artifact = {'status': 'complete', 'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': _digest(source), 'replay_identity': identity, 'thresholds': config, 'points': points, 'shortlist': chosen, 'shortlist_policy': SHORTLIST_POLICY, 'winner': winner, 'verdict': result.value}
+        artifact = {'status': 'complete', 'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': _digest(source), 'replay_identity': identity, 'thresholds': config, 'points': points, 'shortlist': chosen, 'shortlist_policy': policy, 'winner': winner, 'verdict': result.value}
+        if selection_diagnostics is not None:
+            artifact['selection_diagnostics'] = selection_diagnostics
         artifact_path.write_text(json.dumps(artifact, sort_keys=True, allow_nan=False), encoding='utf-8')
         return 0
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
