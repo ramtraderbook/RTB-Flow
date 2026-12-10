@@ -26,10 +26,16 @@ def digest(data):
 
 def atomic_json(path, value):
     payload = json.dumps(value, sort_keys=True, allow_nan=False).encode('utf-8')
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        handle.write(payload)
-        temporary = handle.name
-    os.replace(temporary, path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temporary = handle.name
+            handle.write(payload)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
 
 
 def engine_identity():
@@ -82,7 +88,8 @@ def execute(args, runner=None):
         plan, files = build_grid_plan(grid_source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
         identity = replay_identity(args.is_from, args.is_to)
         from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
-        economics = brief_trial_economics(brief) if brief is not None else {k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}
+        economics = brief_trial_economics(brief if brief is not None else {'execution': {
+            k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}})
         initial_capital = brief_initial_capital(brief if brief is not None else {'execution': economics})
         bindings = {'initial_capital': initial_capital, 'campaign_id': context[1], 'candidate_id': context[2], 'yaml_sha256': digest(source),
                     'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': digest(grid_source), 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),

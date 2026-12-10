@@ -150,7 +150,8 @@ def test_happy_path_and_dispatch_classes(harness):
     assert all(d['stage'] == 'true_wfo' and d['outcome'] == 'PASS' for d in dispatches)
     assert json.loads(dispatches[0]['identity_json']) == {
         'yaml_sha256': 'a' * 64, 'window_from': calls[0][2][0], 'window_to': calls[0][2][1],
-        'execution_config': {'capital': 1000.0, 'maker_fees_pct': 0.02}, 'dispatch_type': 'cribado',
+        'execution_config': {'capital': 1000.0, 'leverage': 5.0, 'fees_pct': 0.055,
+                             'maker_fees_pct': 0.02, 'slippage_pct': 0.01}, 'dispatch_type': 'cribado',
     }
 
 

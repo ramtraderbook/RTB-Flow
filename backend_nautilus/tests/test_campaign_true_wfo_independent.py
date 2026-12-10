@@ -169,3 +169,34 @@ def test_trial_identity_binds_reference_capital(setup, monkeypatch):
     setup.db_path, setup.campaign_id, setup.candidate_id, setup.timestamp = 'db', 'c', 'd', 1
     assert wrapper.execute(setup, Runner()) == 0
     assert identities and all(identity['execution_config']['capital'] == 831 for identity in identities)
+
+
+def test_resolved_trial_economics_include_defaults_and_equivalent_briefs():
+    from backend_nautilus.campaign.true_wfo import brief_trial_economics, selection_identity
+    point = {'yaml_sha256': 'a' * 64}
+    window = ['2026-01-01', '2026-01-10']
+    defaults = {'capital': 500.0, 'leverage': 5, 'fees_pct': 0.055,
+                'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
+    omitted = brief_trial_economics({})
+    explicit = brief_trial_economics({'reference_capital': 500, 'execution': {
+        k: v for k, v in defaults.items() if k != 'capital'}})
+    different = brief_trial_economics({'reference_capital': 501})
+    assert omitted == explicit == defaults
+    assert selection_identity(point, window, omitted, 'cribado') == selection_identity(point, window, explicit, 'cribado')
+    assert selection_identity(point, window, omitted, 'cribado') != selection_identity(point, window, different, 'cribado')
+    custom = brief_trial_economics({'execution': {'maker_fees_pct': 0.03}})
+    assert json.loads(selection_identity(point, window, custom, 'cribado'))['execution_config']['maker_fees_pct'] == 0.02
+    assert json.loads(selection_identity(point, window, custom, 'replay'))['execution_config']['maker_fees_pct'] == 0.03
+
+
+def test_atomic_replace_failure_cleans_temp(tmp_path, monkeypatch):
+    from scripts import run_campaign_true_wfo as wrapper
+    path = tmp_path / 'progress.json'
+    path.write_bytes(b'old')
+    def fail(*args):
+        raise OSError('replace failed')
+    monkeypatch.setattr(wrapper.os, 'replace', fail)
+    with pytest.raises(OSError, match='replace failed'):
+        wrapper.atomic_json(path, {'new': True})
+    assert path.read_bytes() == b'old'
+    assert list(tmp_path.iterdir()) == [path]

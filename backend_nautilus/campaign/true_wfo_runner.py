@@ -51,7 +51,7 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             trial_class = 'selection' if key.startswith(('cribado:', 'train:')) else 'validation'
             trial_identity = (true_wfo.selection_identity(point, window, bindings['economics'], kind)
                               if trial_class == 'selection' else
-                              dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': bindings['economics']}))
+                              dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': true_wfo.brief_trial_economics({'execution': bindings['economics']})}))
             if trial_class == 'selection':
                 selection_identities.append(trial_identity)
             if key in steps:

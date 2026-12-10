@@ -262,7 +262,8 @@ def pre_mint_base_yaml(store, campaign_id, candidate_id, minted_yaml, minted_sha
 def selection_identity(point, window, economics, dispatch_type):
     """Use the dispatch ledger's canonical identity for a selection trial."""
     from backend_nautilus.campaign.search_cost import dispatch_trial_identity
-    identity = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
+    identity = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window,
+                                                  {'execution': brief_trial_economics({'execution': economics}, stage=dispatch_type)}))
     identity['dispatch_type'] = dispatch_type
     return json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
@@ -274,12 +275,17 @@ def brief_initial_capital(brief):
     return float(argv[argv.index('--capital') + 1]) if '--capital' in argv else 500.0
 
 
-def brief_trial_economics(brief):
-    brief_initial_capital(brief)
-    execution = dict(brief.get('execution', {}))
-    if 'reference_capital' in brief:
-        execution['capital'] = float(brief['reference_capital'])
-    return execution
+def brief_trial_economics(brief, *, stage='replay'):
+    """Resolve child economics from the validated CLI arguments and defaults."""
+    from backend_nautilus.campaign.driver import brief_execution_argv
+    argv = brief_execution_argv(brief, stage=stage)
+    defaults = {'capital': 500.0, 'leverage': 5, 'fees_pct': 0.055,
+                'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
+    for key, default in defaults.items():
+        flag = '--' + key.replace('_', '-')
+        if flag in argv:
+            defaults[key] = type(default)(argv[argv.index(flag) + 1])
+    return defaults
 
 
 def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256, folds,
