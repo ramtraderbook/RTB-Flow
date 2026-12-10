@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -372,10 +373,29 @@ def _build_financial_prefilter(config: dict, result) -> dict | None:
     if non_finite:
         return {"verdict": "rejected", "approximate": True, "failures": non_finite}
     passed = getattr(result, "passes_filters", False) is True
+    failures = list(getattr(result, "filter_failures", None) or [])
+    floor = gates.get("prefilter_min_pf")
+    if floor is not None:
+        pf = getattr(result, "profit_factor", None)
+        if (isinstance(floor, bool) or not isinstance(floor, (int, float))
+                or not math.isfinite(floor) or not 0 < floor <= 1
+                or isinstance(pf, bool) or not isinstance(pf, (int, float))
+                or math.isnan(pf)):
+            return {"verdict": "rejected", "approximate": True,
+                    "failures": ["invalid_prefilter_min_pf_or_profit_factor"]}
+        # Only the evaluator's PF comparison is replaced; retain every other
+        # filter failure and never rescue an unexplained evaluator rejection.
+        unexplained_rejection = not passed and not failures
+        number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+        failures = [failure for failure in failures
+                    if not re.fullmatch(rf"PF {number} < {number}", failure)]
+        if pf < floor:
+            failures.append(f"PF {pf:.2f} < {floor}")
+        passed = not failures and not unexplained_rejection
     return {
         "verdict": "candidate" if passed else "rejected",
         "approximate": True,
-        "failures": [] if passed else list(getattr(result, "filter_failures", None) or []),
+        "failures": [] if passed else failures,
     }
 
 

@@ -88,7 +88,10 @@ export const DEFAULT_CONFIG = {
   slippage_pct: 0.01,
   taker_fee: 0.00055,
   maker_fee: 0.00020,
-  screening_gates: { min_trades_floor: 5, min_trades_per_day: 0.15, max_trades_per_day: 30, min_active_bucket_pct: 0.30 },
+  screening_gates: { min_trades_floor: 5, min_trades_per_day: 0.15, max_trades_per_day: 30, min_active_bucket_pct: 0.30 } as {
+    min_trades_floor: number; min_trades_per_day: number; max_trades_per_day: number
+    min_active_bucket_pct: number; prefilter_min_pf?: number
+  },
   min_profit_factor: 1.0,
   max_drawdown_pct: 15.0,
   min_trades: 30,

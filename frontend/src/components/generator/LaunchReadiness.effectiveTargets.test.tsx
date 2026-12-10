@@ -16,10 +16,22 @@ describe('LLM preflight effective targets', () => {
     } } })
     render(<LLMLaunchPreflight />)
     const block = screen.getByRole('group', { name: 'Prefiltro financiero efectivo' })
+    expect(within(block).getByText('Profit Factor mínimo').nextElementSibling).toHaveTextContent('1')
+    expect(within(block).queryByText(/PF Cribado ≥/)).not.toBeInTheDocument()
     expect(within(block).getByText('Win Rate mínimo %').nextElementSibling).toHaveTextContent('40')
     expect(within(block).getByText('Estancamiento máximo %').nextElementSibling).toHaveTextContent('30')
     expect(within(block).getByText('PnL promedio por trade').nextElementSibling).toHaveTextContent('desactivado')
     expect(within(block).getByText(/métricas aproximadas de Cribado, no aprueba/)).toBeInTheDocument()
+  })
+
+  it('shows the checked experimental floor separately from the Replay target', () => {
+    useGeneratorStore.setState({ config: { ...initialState.config, screening_gates: {
+      ...initialState.config.screening_gates, prefilter_min_pf: 0.6 } },
+    llmPreflight: { ready: true, prefilter_min_pf: 0.85, effective_fitness_targets: { min_pf: 1 } } })
+    render(<LLMLaunchPreflight />)
+    const block = screen.getByRole('group', { name: 'Prefiltro financiero efectivo' })
+    expect(within(block).getByText(/PF Cribado ≥ 0,85 \(experimento\); aprobación Replay PF ≥ 1/)).toBeInTheDocument()
+    expect(within(block).queryByText('Profit Factor mínimo')).not.toBeInTheDocument()
   })
 
   it('keeps older preflight reports compatible', () => {

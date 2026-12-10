@@ -23,7 +23,17 @@ export function ScreeningGateControls() {
           onChange={(e) => setConfig({ screening_gates: { ...gates,
             [key]: key === 'min_trades_floor' ? Math.trunc(Number(e.target.value)) : Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
       </label>)}
+      <label style={{ flex: '1 1 150px' }}>
+        Piso PF del Cribado (solo experimentos)
+        <input type="number" aria-label="Piso PF del Cribado (solo experimentos)" min={0} max={1} step="any" style={inputStyle}
+          value={gates.prefilter_min_pf ?? ''}
+          onChange={(e) => {
+            const { prefilter_min_pf: _previous, ...otherGates } = gates
+            setConfig({ screening_gates: e.target.value === '' ? otherGates : { ...otherGates, prefilter_min_pf: Number(e.target.value) } })
+          }} />
+      </label>
     </div>
+    <p>Solo permite que las casi-candidatas lleguen al Replay; nunca aprueba. La aprobación sigue requiriendo que el PF del Replay sea mayor o igual al mínimo de fitness.</p>
   </fieldset>
 }
 
@@ -31,9 +41,9 @@ const num = (value: unknown) => typeof value === 'number' && Number.isFinite(val
   ? value.toLocaleString('de-DE', { maximumFractionDigits: 4 }) : '—'
 
 /** Effective LLM fitness thresholds (iterator defaults merged), as the approximate Cribado prefilter applies them. */
-function EffectiveFitnessTargets({ targets }: { targets: Record<string, unknown> }) {
+function EffectiveFitnessTargets({ targets, prefilterMinPf }: { targets: Record<string, unknown>; prefilterMinPf?: number }) {
   const rows: [string, string][] = [
-    ['Profit Factor mínimo', num(targets.min_pf)],
+    ...(prefilterMinPf == null ? [['Profit Factor mínimo', num(targets.min_pf)] as [string, string]] : []),
     ['Drawdown máximo %', num(targets.max_dd)],
     ['Trades mínimos', num(targets.min_trades)],
     ['Win Rate mínimo %', num(targets.min_win_rate)],
@@ -44,6 +54,7 @@ function EffectiveFitnessTargets({ targets }: { targets: Record<string, unknown>
   ]
   return <div role="group" aria-label="Prefiltro financiero efectivo">
     <p>Prefiltro financiero efectivo (métricas aproximadas de Cribado, no aprueba). Solo descarta candidatas; la aprobación sale de un fresh Replay Nautilus.</p>
+    {prefilterMinPf != null && <p>PF Cribado ≥ {num(prefilterMinPf)} (experimento); aprobación Replay PF ≥ {num(targets.min_pf)}</p>}
     <dl style={{ display: 'grid', gridTemplateColumns: 'auto auto', gap: '2px 12px', margin: 0 }}>
       {rows.map(([label, value]) => <div key={label} style={{ display: 'contents' }}>
         <dt>{label}</dt><dd style={{ margin: 0 }}>{value}</dd>
@@ -77,7 +88,7 @@ export function LLMLaunchPreflight() {
         </p>
       })}
       {report.effective_fitness_targets && typeof report.effective_fitness_targets === 'object'
-        && <EffectiveFitnessTargets targets={report.effective_fitness_targets} />}
+        && <EffectiveFitnessTargets targets={report.effective_fitness_targets} prefilterMinPf={report.prefilter_min_pf} />}
       <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>
       {typeof report.cost?.upper_bound_usd === 'number' ? <>
         {typeof report.cost.realistic_estimate_usd === 'number'

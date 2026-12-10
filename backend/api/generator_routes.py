@@ -26,7 +26,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_serializer, model_validator
 import yaml
 
 from backend.signals.semantic_validator import (
@@ -508,6 +508,14 @@ class ScreeningGatesBody(BaseModel):
     min_trades_per_day: float = Field(default=0.15, ge=0, allow_inf_nan=False)
     max_trades_per_day: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     min_active_bucket_pct: float = Field(default=0.30, ge=0, le=1, allow_inf_nan=False)
+    prefilter_min_pf: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _serialize_gates(self, handler):
+        data = handler(self)
+        if self.prefilter_min_pf is None:
+            data.pop("prefilter_min_pf", None)
+        return data
 
 
 def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGatesBody, minimum: int) -> None:
@@ -520,7 +528,7 @@ def _validate_activity_window(date_from: str, date_to: str, gates: ScreeningGate
         return  # existing date validation remains authoritative
     if days < 1:
         return
-    config = ScreeningGateConfig(**gates.model_dump(), min_trades_override=minimum)
+    config = ScreeningGateConfig(**gates.model_dump(exclude={"prefilter_min_pf"}), min_trades_override=minimum)
     low, high = activity_trade_bounds(days, config)
     if low > high:
         raise ValueError(f'activity minimum {low} exceeds maximum {high} for {days} days')
@@ -893,7 +901,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         sizing_params=dict(rc.sizing_params),
         exit_constraints=dict(rc.exit_constraints),
         fitness_targets=dict(rc.fitness_targets),
-        screening_gates=rc.screening_gates.model_dump(exclude_unset=True),
+        screening_gates=rc.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
         indicator_filters=dict(rc.indicator_filters),
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
@@ -1485,7 +1493,7 @@ async def _start_run_locked(body: RunBody) -> dict:
         # financial_prefilter: the operator's financial filters reject on the
         # APPROXIMATE Cribado metrics only to pick who earns a full Replay.
         "screening_gates": {
-            **body.screening_gates.model_dump(exclude_unset=True),
+            **body.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
             "enabled": True,
             "min_trades": body.min_trades,
             "financial_prefilter": True,
@@ -3195,7 +3203,9 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
             "launch": launch, "excluded_families": excluded_families,
             "provider_fallback": {"mode": body.designer.provider_fallback,
                                   "target": "openai/gpt-6.1-sol", "configured": fallback_configured},
-            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets)}
+            "effective_fitness_targets": effective_llm_fitness_targets(body.run_config.fitness_targets),
+            **({"prefilter_min_pf": body.run_config.screening_gates.prefilter_min_pf}
+               if body.run_config.screening_gates.prefilter_min_pf is not None else {})}
 
 
 def _preflight_launch_checks(body: LLMRunBody) -> dict:
