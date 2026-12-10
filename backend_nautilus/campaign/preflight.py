@@ -146,6 +146,23 @@ def _oi_coverage(start, end):
     return historical_feed_coverage(str(_ROOT / 'data'), 'btcusdt', start, end)['feeds']['oi_history']['missing_dates']
 
 
+# Fixed public messages avoid leaking provider details, paths or reserved dates.
+ADVISORY_MESSAGES = {
+    'aggtrades_coverage_is': 'In-sample aggTrades coverage is incomplete or unavailable.',
+    'depth_routing': 'Fresh Replay Nautilus is required for depth routing.',
+    'oi_window': 'In-sample OI history is incomplete or unavailable.',
+    'funding_table': 'Funding coverage is incomplete or unavailable.',
+    'smoke_window': 'A short smoke window with zero trades is inconclusive.',
+    'oi_history_coverage': 'In-sample OI history is incomplete or unavailable.',
+}
+
+
+def preflight_advisories(report):
+    return [dict(id=item['id'], severity='advisory', message=ADVISORY_MESSAGES[item['id']])
+            for item in report['items'] if item.get('severity') == 'advisory'
+            and item.get('status') in ('fail', 'unknown') and item.get('id') in ADVISORY_MESSAGES]
+
+
 def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, providers=None, smoke_from=None, smoke_to=None):
     """Return deterministic JSON-ready readiness evidence, without any writes."""
     if not isinstance(db_path_or_store, CampaignStore):

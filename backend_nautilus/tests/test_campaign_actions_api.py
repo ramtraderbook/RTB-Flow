@@ -142,6 +142,10 @@ def test_job_result_public_projection(tmp_path, monkeypatch):
     expected = {'status': 'OPTIMIZED', 'config_id': config, 'next_action': 'rerun_with_config', 'steps': 2}
     assert request(app, '/api/campaigns/jobs/j').json()['result'] == expected
     assert request(app, '/api/campaigns/jobs?campaign_id=c').json()[0]['result'] == expected
+    advisory = {'id': 'funding_table', 'severity': 'advisory', 'message': 'Funding coverage is incomplete or unavailable.'}
+    runner.records['j']['result'] = {'status': 'STEP_LIMIT', 'advisories': [advisory]}
+    assert request(app, '/api/campaigns/jobs/j').json()['result']['advisories'] == [advisory]
+    assert request(app, '/api/campaigns/jobs?campaign_id=c').json()[0]['result']['advisories'] == [advisory]
     runner.records['j']['result'] = {'status': 'CONTROL', 'config_id': '../secret', 'next_action': 'C:/secret', 'steps': True}
     assert request(app, '/api/campaigns/jobs/j').json()['result'] == {'status': 'CONTROL'}
     runner.records['j']['result'] = {'status': 'BLOCKED', 'error': 'C:/secret'}

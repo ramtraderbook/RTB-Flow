@@ -32,7 +32,7 @@ from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.stage_runs import StageRunStore
 from backend_nautilus.campaign.process_identity import SystemProcessProbe, ProbeError
-from backend_nautilus.campaign.preflight import run_preflight
+from backend_nautilus.campaign.preflight import run_preflight, preflight_advisories
 from backend_nautilus.approval import optimization_checkpoint
 
 
@@ -54,15 +54,28 @@ def compute_stage_budgets(run_timeout_s, approved_params_json, sensitivity_overr
     return sensitivity, optimization
 
 
-async def execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
+async def execute_library(**kwargs):
+    advisories = []
+    result = await _execute_library(**kwargs, _advisories=advisories)
+    return {**result, 'advisories': advisories}
+
+
+async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, staging_root,
                           results_root, examples_path, smoke_from, smoke_to, run_timeout_s,
                           cleanup_timeout_s, max_steps, now_ms, actor, stage_inputs=None, clock=None,
                           preflight_providers=None, allow_real_approval_evidence=False,
-                          sensitivity_timeout_s=None, optimization_timeout_s=None):
+                          sensitivity_timeout_s=None, optimization_timeout_s=None, _advisories=None):
     """Advance at most max_steps, evaluating post-paper evidence only.
 
     Time is supplied by the caller; budgets apply per process, not globally.
     """
+    def collect_preflight(*args, **kwargs):
+        report = run_preflight(*args, **kwargs)
+        for advisory in preflight_advisories(report):
+            if advisory not in _advisories:
+                _advisories.append(advisory)
+        return report
+
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise ValueError('max_steps must be a positive integer')
     factory = BoundedJobProcessFactory(run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s)
@@ -246,7 +259,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         # JD-A-113: the wrapper runs both Cribado and fresh Replay, so both
                         # preflights (incl. Replay fidelity freshness and IS OI coverage) gate it.
                         for stage_name in ('cribado', 'replay'):
-                            report = run_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
+                            report = collect_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
                                                    providers=preflight_providers)
                             if not report['ok']:
                                 return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
@@ -294,8 +307,8 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                         remaining = max_steps - steps - 1
                         if remaining < 1:
                             return {**optimized, 'next_action': f"rerun with --config-id {optimized['config_id']}"}
-                        return await execute_library(
-                            db_path=db_path, config_id=optimized['config_id'], campaign_id=campaign_id,
+                        return await _execute_library(
+                            _advisories=_advisories, db_path=db_path, config_id=optimized['config_id'], campaign_id=campaign_id,
                             candidate_id=candidate_id, staging_root=staging_root, results_root=results_root,
                             examples_path=examples_path, smoke_from=smoke_from, smoke_to=smoke_to,
                             run_timeout_s=run_timeout_s, cleanup_timeout_s=cleanup_timeout_s, max_steps=remaining,
@@ -322,7 +335,7 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                             return {'complete': all(r['complete'] for r in results),
                                     'missing_days': [day for r in results for day in r['missing_days']]}
                         providers['aggtrades_coverage_is'] = selected_coverage
-                        report = run_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers,
+                        report = collect_preflight(db_path, campaign_id, candidate_id, stage='replay', providers=providers,
                                                smoke_from=smoke_from, smoke_to=smoke_to)
                         if not report['ok']:
                             return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
@@ -381,14 +394,14 @@ async def execute_library(*, db_path, config_id, campaign_id, candidate_id, stag
                                 and 'true_wfo' in params)
                     if true_wfo:
                         for stage_name in ('cribado', 'replay'):
-                            report = run_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
+                            report = collect_preflight(db_path, campaign_id, candidate_id, stage=stage_name,
                                                    providers=preflight_providers)
                             if not report['ok']:
                                 return {'status': 'PREFLIGHT_BLOCKED', 'report': report}
                     # Until the true-WFO stage is wired into the driver, WFO_PASSED
                     # still dispatches sensitivity and must retain its preflight.
                     if planned and (planned[1] is None or planned[0] == 'cribado'):
-                        report = run_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
+                        report = collect_preflight(db_path, campaign_id, candidate_id, stage=planned[0],
                                                providers=preflight_providers)
                         if planned[1] is None:
                             blocked = not report['ok']

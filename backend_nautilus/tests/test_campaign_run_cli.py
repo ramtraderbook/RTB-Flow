@@ -103,7 +103,7 @@ def test_run_then_resume_real_service_without_replay(inputs, tmp_path):
     for state in ('GENERATED', 'STATIC_VALIDATED'):
         result = invoke(tmp_path, *command(inputs))
         assert (result.returncode, result.stdout, result.stderr) == (
-            0, json.dumps(dict(state=state, status='STEP_LIMIT', steps=1),
+            0, json.dumps(dict(state=state, status='STEP_LIMIT', steps=1, advisories=[]),
                           sort_keys=True, separators=(',', ':'))+'\n', '')
     with CampaignStore(str(inputs['db_path']), read_only=True) as store:
         row = store.get_candidate_full('d')
@@ -118,7 +118,8 @@ def test_run_then_resume_real_service_without_replay(inputs, tmp_path):
 @pytest.mark.parametrize('status,dsr', [('AWAITING_APPROVAL',0.9),('BLOCKED',0.0),('BLOCKED',1.0),('AWAITING_APPROVAL',None)])
 def test_run_forwards_explicit_inputs_and_preserves_outcome(inputs, tmp_path, monkeypatch, capsys, status, dsr):
     seen = {}
-    result = dict(status=status, state='SEMANTIC_VERIFIED', steps=1)
+    result = dict(status=status, state='SEMANTIC_VERIFIED', steps=1, advisories=[
+        {'id': 'funding_table', 'severity': 'advisory', 'message': 'Funding coverage is incomplete or unavailable.'}])
     async def service(**kwargs):
         seen.update(kwargs)
         return result

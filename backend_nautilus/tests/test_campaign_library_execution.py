@@ -60,6 +60,29 @@ position_size:
         })
 
 
+def test_successful_preflight_advisories_survive_execution(inputs, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign.contracts import Verdict
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MINTED', yaml_sha256=?", (version,))
+    inputs['preflight_providers']['funding_table'] = lambda: False
+    class Driver:
+        def __init__(self, store, **kwargs): self.store = store
+        async def resume(self, **kwargs):
+            self.store._conn.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='d'")
+            return SimpleNamespace(verdict=Verdict.PASS)
+    monkeypatch.setattr(execution, 'CampaignDriver', Driver)
+    result = asyncio.run(execute_library(**inputs))
+    assert result['status'] == 'STEP_LIMIT' and result['state'] == 'CRIBADO_PASSED'
+    assert any(item['id'] == 'funding_table' and item['severity'] == 'advisory' for item in result['advisories'])
+    assert all(set(item) == {'id', 'severity', 'message'} for item in result['advisories'])
+    assert '2024-03-01' not in str(result['advisories']) and str(inputs['db_path']) not in str(result['advisories'])
+
+
 @pytest.mark.parametrize('declared,expected', [(True, ['cribado', 'replay', 'sensitivity']), (False, ['sensitivity'])])
 def test_wfo_passed_selects_preflight_and_propagates_original_timeout(inputs, monkeypatch, declared, expected):
     import sqlite3
@@ -187,7 +210,7 @@ def test_testnet_rejected_evidence_is_blocked(inputs, monkeypatch):
     def reject(*args):
         raise EvidenceRejected('testnet digest mismatch')
     monkeypatch.setattr(execution.EvidenceIngestStore, 'testnet_evidence_file', reject)
-    assert asyncio.run(execute_library(**inputs)) == {'status': 'BLOCKED', 'state': 'PAPER_PASSED', 'steps': 0, 'error': 'testnet digest mismatch'}
+    assert asyncio.run(execute_library(**inputs)) == {'status': 'BLOCKED', 'state': 'PAPER_PASSED', 'steps': 0, 'error': 'testnet digest mismatch', 'advisories': []}
 
 
 def test_writable_store_is_existing_only_and_rechecked(inputs, monkeypatch):
