@@ -258,8 +258,10 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
                    "approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
     monkeypatch.setattr(execution.true_wfo_checkpoint, 'replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
-                                                              'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+    provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                  'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
+    monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance', lambda: provenance)
     calls = []
     class Runner:
         def __init__(self, **kwargs): pass

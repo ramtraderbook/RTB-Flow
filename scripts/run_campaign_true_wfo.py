@@ -23,11 +23,8 @@ def digest(data):
 
 
 def engine_identity():
-    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
-    from backend_nautilus.native.engine_provenance import engine_provenance
-    import nautilus_trader
-    return {'indicator_engine': engine_provenance(), 'nautilus_version': nautilus_trader.__version__,
-            'cache_code_hash': _compute_hash_for_backend_nautilus()}
+    from backend_nautilus.campaign.true_wfo import runtime_engine_provenance
+    return runtime_engine_provenance()
 
 
 def execute(args, runner=None):

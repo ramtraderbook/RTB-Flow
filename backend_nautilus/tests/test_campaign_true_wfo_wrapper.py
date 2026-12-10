@@ -65,15 +65,15 @@ def test_produces_evidence_and_resumes(setup):
     assert runner.calls == []
 
 
-def test_engine_change_discards_progress(setup, monkeypatch):
+def test_engine_change_rejects_progress(setup, monkeypatch):
     runner = Runner()
     assert wrapper.execute(setup, runner) == 0
     original = json.loads(Path(setup.out_dir, 'progress.json').read_text())['identity']
     runner.calls.clear()
     monkeypatch.setenv('RTB_NATIVE_ENGINE', 'delta')
-    assert wrapper.execute(setup, runner) == 0
-    assert runner.calls
-    assert json.loads(Path(setup.out_dir, 'progress.json').read_text())['identity'] != original
+    assert wrapper.execute(setup, runner) == 1
+    assert not runner.calls
+    assert json.loads(Path(setup.out_dir, 'progress.json').read_text())['identity'] == original
 
 
 def test_budget_refusal_launches_nothing(setup):

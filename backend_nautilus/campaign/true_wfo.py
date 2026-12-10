@@ -200,6 +200,15 @@ def combine_verdicts(native, legacy, *, integrity_ok):
     return worst_verdict((native, legacy))
 
 
+def runtime_engine_provenance():
+    """Resolve the normalized engine and cache identity of the current runtime."""
+    from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+    from backend_nautilus.native.engine_provenance import engine_provenance
+    import nautilus_trader
+    return {'indicator_engine': engine_provenance(), 'nautilus_version': nautilus_trader.__version__,
+            'cache_code_hash': _compute_hash_for_backend_nautilus()}
+
+
 def pre_mint_base_yaml(store, campaign_id, candidate_id, minted_yaml, minted_sha256):
     """Resolve the last audited optimization's input, never its promoted output."""
     if not isinstance(minted_yaml, bytes) or hashlib.sha256(minted_yaml).hexdigest() != minted_sha256:
@@ -370,17 +379,23 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                     raise ValueError('run binding mismatch')
 
             train = {}
+            eligible = []
             for point in points:
                 run = fold['train'][point['point_id']]
                 check_run(run, point['yaml_sha256'], fold['train_window'], 'native_bracket')
                 raw = load(run['metrics'])
                 check_metrics(json.loads(raw), point['yaml_sha256'], fold['train_window'], 'native_bracket')
                 trade_bytes = load(run['trades'])
-                if not forward_trade_integrity(raw, run['metrics']['sha256'], trade_bytes,
-                                               run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'])['ok']:
+                integrity = forward_trade_integrity(raw, run['metrics']['sha256'], trade_bytes,
+                                                    run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'],
+                                                    window=fold['train_window'])
+                if integrity['ok']:
+                    eligible.append(point)
+                elif integrity['reason'] not in ('forward trade exceeds holding bound',
+                        'open position at forward window end (entry time not exported)'):
                     return reject('train integrity failure')
                 train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
-            selection = select_train(points, train, min_trades=expected['min_trades'])
+            selection = select_train(eligible, train, min_trades=expected['min_trades'])
             if selection != fold['selection'] or selection['verdict'] not in ('PASS', 'FAIL'):
                 return reject('selection mismatch or incomplete')
             if selection['verdict'] == 'FAIL':
@@ -394,7 +409,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             check_metrics(legacy_train, winner['yaml_sha256'], fold['train_window'], 'bar_close_heuristic')
             legacy_trades = load(legacy_run['trades'])
             if not forward_trade_integrity(legacy_raw, legacy_run['metrics']['sha256'], legacy_trades,
-                                           legacy_run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'])['ok']:
+                                           legacy_run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'],
+                                           window=fold['train_window'])['ok']:
                 return reject('train integrity failure')
             for model, training, exit_model in (('native', native_train, 'native_bracket'),
                                                 ('legacy', legacy_train, 'bar_close_heuristic')):

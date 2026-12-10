@@ -33,8 +33,10 @@ def env(tmp_path, monkeypatch):
     store._conn.commit()
     monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr(wrapper, 'engine_identity', lambda: {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
-                                                              'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+    provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
+                  'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
+    monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance', lambda: provenance)
     def stage(root, name, data, version):
         root.mkdir(parents=True, exist_ok=True)
         path = root / (name + '.yaml')

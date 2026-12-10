@@ -107,7 +107,8 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
 
 
 @pytest.mark.parametrize('case', ('pass', 'fail', 'missing', 'edited_metrics', 'edited_selection', 'wrong_verdict',
-                                  'wrong_campaign', 'wrong_candidate', 'wrong_window', 'wrong_plan', 'wrong_declaration'))
+                                  'wrong_campaign', 'wrong_candidate', 'wrong_window', 'wrong_plan', 'wrong_declaration',
+                                  'runtime_selection', 'runtime_artifact', 'runtime_cache', 'runtime_version'))
 def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     import pytest
     from pathlib import Path
@@ -116,6 +117,13 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
 
     def read(path): return Path(path).read_bytes()
+    import copy
+    runtime = copy.deepcopy(PROVENANCE)
+    if case == 'runtime_selection': runtime['indicator_engine']['selection'] = 'foreign'
+    if case == 'runtime_artifact': runtime['indicator_engine']['artifact_sha256'] = 'foreign'
+    if case == 'runtime_cache': runtime['cache_code_hash'] = 'foreign'
+    if case == 'runtime_version': runtime['nautilus_version'] = 'foreign'
+    monkeypatch.setattr(true_wfo, 'runtime_engine_provenance', lambda: runtime, raising=False)
     folder = tmp_path / case
     folder.mkdir()
     folds = _stage_fixture(folder, forward=-10 if case == 'fail' else 18)
@@ -157,9 +165,9 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     elif case == 'wrong_declaration':
         evidence['declaration_sha256'] = '0' * 64
     ok, derived, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read, initial_capital=500)
-    assert ok == (case in ('pass', 'fail')), (case, reason)
+    assert ok == (case in ('pass', 'fail') or case.startswith('runtime_')), (case, reason)
     if ok:
-        assert derived == ('PASS' if case == 'pass' else 'FAIL')
+        assert derived == ('FAIL' if case == 'fail' else 'PASS')
     db, store = _make_store(folder)
     _seed_campaign(db, 'c')
     _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256=base_hash,
@@ -207,7 +215,8 @@ def test_stage_rejects_unapproved_grid_and_shortlist(tmp_path, case):
 
 
 @pytest.mark.parametrize('case', ('pass', 'foreign', 'no_winner', 'missing', 'incomplete', 'forged_fail'))
-def test_real_grid_machine_binding_and_no_winner(tmp_path, case):
+def test_real_grid_machine_binding_and_no_winner(tmp_path, case, monkeypatch):
+    monkeypatch.setattr(true_wfo, 'runtime_engine_provenance', lambda: PROVENANCE)
     from pathlib import Path
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict

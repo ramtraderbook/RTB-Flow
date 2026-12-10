@@ -34,7 +34,7 @@ def harness(tmp_path):
         metrics = {'total_trades': 10, 'total_pnl': pnl, 'total_pnl_haircut': pnl,
                    'total_pnl_pct_haircut': pnl, 'max_drawdown_abs': 1, 'result_class': 'VALIDATED',
                    'execution_mode': 'nautilus_trade_fill', 'strategy_yaml_sha256': point['yaml_sha256'],
-                   'exit_model': model, 'native_open_trades': int(state.get('open_train') == model and window[0] == '2026-01-01'),
+                   'exit_model': model, 'native_open_trades': int(window[0] == '2026-01-01' and (state.get('open_train') == model or (model == 'native_bracket' and state.get('open_point') == point['point_id']))),
                    'date_from': window[0], 'date_to': window[1],
                    'indicator_engine': bindings['engine_provenance']['indicator_engine'],
                    'cache_stats': {'code_hash': bindings['engine_provenance']['cache_code_hash']} }
@@ -214,11 +214,43 @@ def test_forward_ledger_integrity(harness, mutation):
     assert not verify(result)[0]
 
 
+def test_native_invalid_point_is_not_selected_and_is_rederived(harness):
+    invoke, verify, _, _, _, state = harness
+    state['open_point'] = 'p0000'
+    result = invoke()
+    assert result['verdict'] == 'PASS'
+    assert result['folds'][0]['selection']['winner']['point_id'] == 'p0001'
+    assert verify(result) == (True, 'PASS', '')
+    result['folds'][0]['selection']['winner']['point_id'] = 'p0000'
+    assert not verify(result)[0]
+
+
 @pytest.mark.parametrize('model', ['native_bracket', 'bar_close_heuristic'])
 def test_train_open_position_makes_run_inconclusive(harness, model):
     invoke, _, _, _, _, state = harness
     state['open_train'] = model
     assert invoke()['verdict'] == 'INCONCLUSIVE'
+
+
+@pytest.mark.parametrize('kind', ['native', 'legacy'])
+def test_train_overlong_trade_cannot_verify(harness, kind):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    fold = result['folds'][0]
+    run = next(iter(fold['train'].values())) if kind == 'native' else fold['legacy_train']
+    path = Path(run['trades']['path'])
+    trades = json.loads(path.read_bytes())
+    trades[0]['exit_time'] = trades[0]['entry_time'] + 86400001
+    raw = json.dumps(trades).encode()
+    path.write_bytes(raw)
+    run['trades']['sha256'] = hashlib.sha256(raw).hexdigest()
+    metrics_path = Path(run['metrics']['path'])
+    metrics = json.loads(metrics_path.read_bytes())
+    metrics['companion_sha256']['trades'] = run['trades']['sha256']
+    raw_metrics = json.dumps(metrics).encode()
+    metrics_path.write_bytes(raw_metrics)
+    run['metrics']['sha256'] = hashlib.sha256(raw_metrics).hexdigest()
+    assert not verify(result)[0]
 
 
 @pytest.mark.parametrize('kind', ['native', 'legacy'])
@@ -264,6 +296,22 @@ def test_resume_skips_verified_steps_and_refuses_tamper(harness):
     assert invoke()['verdict'] == 'ENGINE_ERROR'
     assert len(calls) == count
     assert not verify(first)[0]
+
+
+@pytest.mark.parametrize('field', ['selection', 'artifact_sha256', 'cache_code_hash', 'nautilus_version'])
+def test_resume_rejects_changed_engine_identity(harness, field):
+    invoke, _, calls, _, progress, _ = harness
+    assert invoke()['verdict'] == 'PASS'
+    count = len(calls)
+    identity = json.loads(progress['identity'])
+    provenance = identity['bindings']['engine_provenance']
+    if field in ('selection', 'artifact_sha256'):
+        provenance['indicator_engine'][field] = 'foreign'
+    else:
+        provenance[field] = 'foreign'
+    progress['identity'] = json.dumps(identity, sort_keys=True, separators=(',', ':'))
+    assert invoke()['verdict'] == 'ENGINE_ERROR'
+    assert len(calls) == count
 
 
 def test_spawn_exception_finishes_and_retry(harness):

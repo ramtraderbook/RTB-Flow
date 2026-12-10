@@ -316,7 +316,7 @@ def apply_gate_result(
     if gate_result.gate_id == 'true_wfo':
         from pathlib import Path
         from backend_nautilus.campaign.authoring import compute_params_sha256
-        from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, brief_initial_capital, pre_mint_base_yaml
+        from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, brief_initial_capital, pre_mint_base_yaml, runtime_engine_provenance
         from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
         from backend_nautilus.analysis.optimization_grid import build_grid_plan
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -349,6 +349,7 @@ def apply_gate_result(
                         'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
                         'min_trades': config['min_trades'],
                         'economics': json.loads(campaign['brief_json']).get('execution', {}),
+                        'engine_provenance': runtime_engine_provenance(),
                         'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                           'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
             evidence = gate_result.to_plain_dict()['true_wfo_evidence']
