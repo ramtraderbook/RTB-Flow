@@ -1,0 +1,60 @@
+"""Opt-in PF floor applies only to the approximate financial prefilter."""
+
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from backend.api.generator_routes import LLMRunBody, RunBody, ScreeningGatesBody, _build_llm_run_config
+from backend.generator.replay_approval import operator_filters_from_run_config, replay_approval
+from backend_nautilus.generator.nautilus_batch_worker import _build_financial_prefilter
+
+
+def test_api_floor_validation_and_unchanged_default_serialization():
+    assert ScreeningGatesBody().model_dump(exclude_unset=True, exclude_none=True) == {}
+    assert ScreeningGatesBody(prefilter_min_pf=None).model_dump(exclude_unset=True, exclude_none=True) == {}
+    assert RunBody(screening_gates={"prefilter_min_pf": 0.85}).screening_gates.prefilter_min_pf == 0.85
+    assert ScreeningGatesBody(prefilter_min_pf=1).prefilter_min_pf == 1
+    without = LLMRunBody(strategy_brief='test', run_config={'screening_gates': {'min_trades_floor': 5}})
+    null = LLMRunBody(strategy_brief='test', run_config={'screening_gates': {'min_trades_floor': 5, 'prefilter_min_pf': None}})
+    expected = {'min_trades_floor': 5}
+    assert _build_llm_run_config(without, 'fixed').to_db_dict()['screening_gates'] == expected
+    assert _build_llm_run_config(null, 'fixed').to_db_dict()['screening_gates'] == expected
+    for value in (0, -0.1, 1.01, float('nan'), float('inf')):
+        with pytest.raises(ValidationError, match='prefilter_min_pf'):
+            ScreeningGatesBody(prefilter_min_pf=value)
+
+
+@pytest.mark.parametrize(('pf', 'failures', 'expected'), [
+    (0.90, ['PF 0.90 < 1.0'], 'candidate'),
+    (0.80, ['PF 0.80 < 1.0'], 'rejected'),
+    (0.90, ['PF 0.90 < 1.0', 'DD -30.0% > -15.0%'], 'rejected'),
+    (0.90, ['PF 0.90 < 1.0', 'PF data unavailable'], 'rejected'),
+])
+def test_prefilter_floor_only_changes_pf(pf, failures, expected):
+    config = {'screening_gates': {'enabled': True, 'financial_prefilter': True, 'prefilter_min_pf': 0.85}}
+    result = SimpleNamespace(profit_factor=pf, passes_filters=False, filter_failures=failures)
+    verdict = _build_financial_prefilter(config, result)
+    assert verdict['verdict'] == expected
+    for failure in failures[1:]:
+        assert failure in verdict['failures']
+    if pf < 0.85:
+        assert verdict['failures'] == ['PF 0.80 < 0.85']
+
+
+def test_prefilter_without_floor_preserves_previous_verdict():
+    result = SimpleNamespace(profit_factor=0.9, passes_filters=False, filter_failures=['PF 0.90 < 1.0'])
+    config = {'screening_gates': {'enabled': True, 'financial_prefilter': True}}
+    assert _build_financial_prefilter(config, result) == {
+        'verdict': 'rejected', 'approximate': True, 'failures': ['PF 0.90 < 1.0']}
+
+
+def test_replay_approval_uses_original_pf_target():
+    filters = operator_filters_from_run_config({'fitness_targets': {'min_pf': 1.0}, 'screening_gates': {'prefilter_min_pf': 0.85}})
+    metrics = {'total_trades': 20, 'profit_factor': 0.9, 'max_drawdown_pct': -1, 'win_rate': 50,
+               'max_consecutive_losses': 1, 'avg_trade': 1}
+    def judge(pf):
+        return replay_approval({**metrics, 'profit_factor': pf}, [{'equity': 100}, {'equity': 101}], [],
+                               filters, '2026-01-01', '2026-01-10', 'fresh')
+    assert judge(0.9)['verdict'] == 'REJECTED'
+    assert judge(1.0)['verdict'] == 'APPROVED'
