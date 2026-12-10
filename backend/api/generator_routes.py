@@ -3068,11 +3068,17 @@ def _preflight_cost_bound(body, model, fallback_model=None):
         history_budget = max(0, int(model.context_window * cfg.context_window_budget) - prompt_tokens)
         def base_cost(inp, out):
             return (inp * model.input_price_per_1m + out * model.output_price_per_1m) / 1_000_000
-        designer = sum(base_cost(prompt_tokens + min(history_budget, 5000 * min(i, max(0, cfg.max_context_turns))), output)
+        classic = body.generator_features is not None
+        embedded_overhead = 15000 if body.designer.planner_mode == 'embedded' else 0
+        designer = sum(base_cost(prompt_tokens + embedded_overhead + min(history_budget, 5000 * min(i, max(0, cfg.max_context_turns))), output)
                        for i in range(iterations))
-        planner = base_cost(prompt_tokens, min(planner_tokens, 1000)) if planner_cost else 0
-        critic = base_cost(prompt_tokens, min(critic_tokens, 500)) if critic_cost else 0
-        realistic = designer + iterations * (planner + critic)
+        # Milestone's aggregate curve already includes repairs. K1 saw 0.5
+        # repairs/iteration; K2 saw none, so embedded uses a blended proxy.
+        repair_rate = 0.25 if body.designer.planner_mode == 'embedded' else 0.5
+        repair = repair_rate * designer if classic and repair_calls > 0 else 0
+        planner = base_cost(8056, 2054) if planner_cost else 0
+        critic = base_cost(4000, min(critic_tokens, 500)) if critic_cost else 0
+        realistic = designer + repair + iterations * (planner + critic)
     except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
         logger.warning("No se pudo estimar el prompt de preflight: %s", exc)
     below = None if realistic is None else body.designer.max_budget_usd < realistic
