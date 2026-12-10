@@ -2969,7 +2969,9 @@ def _preflight_cost_bound(body, model, fallback_model=None):
 
     unavailable = {"upper_bound_usd": None, "breakdown": None, "cap_below_bound": None,
                    "message": "No se puede estimar el límite con el modelo o los tokens indicados."}
-    if model is None or body.designer.max_tokens <= 0 or body.run_config.max_iterations <= 0:
+    iterations = (body.strategy_request.execution_constraints.max_iterations
+                  if body.strategy_request is not None else body.run_config.max_iterations)
+    if model is None or body.designer.max_tokens <= 0 or iterations <= 0:
         return unavailable
     models = [model] + ([fallback_model] if fallback_model is not None else [])
     attempts = signature(with_retry).parameters['max_retries'].default
@@ -2987,7 +2989,6 @@ def _preflight_cost_bound(body, model, fallback_model=None):
     critic_cost = call_cost(critic_tokens) if body.designer.critic_mode == 'llm' else 0
     if any(value is None for value in (designer_cost, planner_cost, critic_cost)):
         return unavailable
-    iterations = body.run_config.max_iterations
     breakdown = {'designer': iterations * designer_cost,
                  'planner': iterations * planner_calls * planner_cost,
                  'repair': iterations * max(0, repair_calls) * designer_cost,
@@ -3033,7 +3034,12 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         cache["ready"] = False
     catalog = load_catalog()
     provider = catalog.get(body.designer.provider)
-    model_id = body.designer.model or (provider.default_model if provider else None)
+    if body.designer.model or provider is None:
+        model_id = body.designer.model
+    else:
+        from backend.config import settings
+        from backend.llm.factory import _default_model_for
+        model_id = _default_model_for(body.designer.provider, settings)
     model = provider.models.get(model_id) if provider else None
     available_providers = list_available_providers()
     configured = any(p["provider"] == body.designer.provider and p["configured"]
@@ -3047,7 +3053,8 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         "currency": "USD", "max_budget_usd": body.designer.max_budget_usd,
         "total_estimate_available": False,
         "output_only_upper_usd": (
-            body.run_config.max_iterations * (body.designer.max_tokens + critic_tokens)
+            (body.strategy_request.execution_constraints.max_iterations if body.strategy_request is not None
+             else body.run_config.max_iterations) * (body.designer.max_tokens + critic_tokens)
             * model.output_price_per_1m / 1_000_000 if model_available else None
         ),
         "note": "Output tokens only, excluding variable input, retries and price tiers; not a total quote or guaranteed cap.",
@@ -3356,7 +3363,8 @@ async def _start_llm_run_locked(
             prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
             allowed_catalog = {mod: [ind for ind in indicators if not ind["name"].lower().startswith(prefixes)]
                                for mod, indicators in allowed_catalog.items()}
-            run_config.catalog_snapshot["excluded_families"] = excluded
+            if excluded:
+                run_config.catalog_snapshot["excluded_families"] = excluded
             run_config.catalog_snapshot["allowed_catalog"] = {
                 mod: [
                     {

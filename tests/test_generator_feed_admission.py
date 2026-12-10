@@ -64,6 +64,27 @@ def test_admission_snapshot_excludes_missing_families_and_reuses_identity(storag
         assert asyncio.run(storage.get_llm_run_config(run_id)).catalog_snapshot == saved.catalog_snapshot
 
 
+def test_retry_preserves_pre_upgrade_empty_exclusion_snapshot(storage, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_LLM_LOGS_ROOT', str(tmp_path))
+    client, routes = route_client(storage)
+    routes._engine.data_dir = str(tmp_path)
+    catalog = {'orderflow': [{'name': 'delta_1h', 'module': 'orderflow', 'type': 'float', 'description': ''}]}
+    coverage = {family: {'covered_days': ['2026-01-01'], 'missing_days': []}
+                for family in ('oi', 'liquidations')}
+    payload = {'strategy_request': request_payload(mode='staged', ambiguities=['pending'])}
+    with patch.object(routes, 'build_allowed_catalog_from_registry', return_value=catalog), \
+         patch('backend.backtest.indicator_availability.generator_feed_coverage', return_value=coverage):
+        first = client.post('/api/generator/llm/runs', json=payload)
+        assert first.status_code == 200, first.text
+        run_id = first.json()['run_id']
+        snapshot = asyncio.run(storage.get_llm_run_config(run_id)).catalog_snapshot
+        assert 'excluded_families' not in snapshot
+        second = client.post('/api/generator/llm/runs', json=payload)
+        assert second.status_code == 200, second.text
+        assert second.json()['run_id'] == run_id
+        assert second.json()['idempotent_replay'] is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('indicator,family', [('oi_trend_1h', 'oi'), ('liq_long_volume_1h', 'liquidations')])
 async def test_excluded_indicator_rejected_before_screening(indicator, family, tmp_path):
