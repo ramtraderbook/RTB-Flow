@@ -1547,11 +1547,59 @@ class StrategyIterator:
         logger.warning("[StrategyIterator] Zen credit exhaustion: switched to openai/gpt-6.1-sol at iteration %d", iteration)
         return True
 
+    async def _transcribed_generate(self, provider, request, iteration, phase):
+        """Record each outer provider call without affecting its result or accounting."""
+        from dataclasses import asdict
+        import hashlib
+        from backend.generator.llm_designer import transcript
+
+        try:
+            response = await provider.generate(request)
+        except Exception as exc:
+            response, error = None, exc
+        else:
+            error = None
+        try:
+            attempts = getattr(self, '_transcript_attempts', None)
+            if attempts is None:
+                self._transcript_attempts = attempts = {}
+            key = (iteration, phase)
+            attempts[key] = attempts.get(key, 0) + 1
+            serialized = json.dumps(asdict(request), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            system = request.system_prompt or ''
+            usage = getattr(response if error is None else error, 'usage', None)
+            record = {
+                'iteration': iteration, 'phase': phase, 'attempt': attempts[key],
+                'provider': getattr(response, 'provider', None) or provider.provider_name,
+                'model': getattr(response, 'model', None) or request.model or provider.default_model,
+                'system_prompt_sha256': hashlib.sha256(system.encode('utf-8')).hexdigest(),
+                'request_sha256': hashlib.sha256(serialized.encode('utf-8')).hexdigest(),
+                'messages': transcript.variable_messages(request.messages, system, [
+                    ('## ALLOWED INDICATORS', '## Cómo usar los indicadores — REGLA ÚNICA'),
+                ]),
+                'response': getattr(response, 'content', None),
+                'tokens_in': getattr(usage, 'prompt_tokens', 0),
+                'tokens_out': getattr(usage, 'completion_tokens', 0),
+                'cost': getattr(usage, 'estimated_cost_usd', 0.0),
+                'outcome': 'error' if error else 'success',
+                'error_class': type(error).__name__ if error else None,
+            }
+            timestamp = getattr(response, 'timestamp', None)
+            if timestamp is not None:
+                record['timestamp'] = str(timestamp)
+            root = os.environ.get('RTB_LLM_LOGS_ROOT', os.path.join(os.getcwd(), 'logs'))
+            await asyncio.to_thread(transcript.append_transcript, root, self._run.run_id, record)
+        except Exception:
+            logger.warning('[StrategyIterator] Could not record LLM transcript', exc_info=True)
+        if error is not None:
+            raise error
+        return response
+
     async def _generate_with_credit_fallback(self, request, iteration, current_cost=0.0, provider=None, phase='designer'):
         """Retry the same request once after a run-wide credit switch."""
         from backend.llm.base import LLMUsage
         try:
-            return await (provider or self._provider).generate(request)
+            return await self._transcribed_generate(provider or self._provider, request, iteration, phase)
         except (BudgetReservationExhausted, BudgetCheckpointError):
             raise
         except Exception as exc:
@@ -1567,7 +1615,7 @@ class StrategyIterator:
                 usage = None  # Already included in the active iteration; do not merge again.
             request.model = self._cfg.model
             try:
-                response = await self._provider.generate(request)
+                response = await self._transcribed_generate(self._provider, request, iteration, phase)
             except Exception as retry_error:
                 if isinstance(usage, LLMUsage):
                     retry_usage = getattr(retry_error, 'usage', None)
@@ -3553,7 +3601,16 @@ class StrategyIterator:
         t0 = time.time()
         usage, issues = None, None
         try:
-            critic = LLMCritic(self._provider, model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
+            owner = self
+            provider = self._provider
+            class CriticProvider:
+                def __getattr__(self, name):
+                    return getattr(provider, name)
+
+                async def generate(self, request):
+                    return await owner._transcribed_generate(provider, request, iteration, 'critic')
+
+            critic = LLMCritic(CriticProvider(), model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
             issues, usage = await critic.inspect(stored_card.get('card') if isinstance(stored_card, dict) else None, strategy)
         except (LLMConfigError, BudgetReservationExhausted, BudgetCheckpointError):
             raise
