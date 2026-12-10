@@ -2959,11 +2959,12 @@ async def get_catalog() -> list[dict]:
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
 
-def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exclusions=False):
+def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exclusions=False, fixed_exclusions=None):
     """Build the exact admission snapshot, also used to measure preflight prompts."""
     if run_config.catalog_snapshot.get("allowed_catalog"):
         return run_config.catalog_snapshot.get("excluded_families", {})
-    excluded = ({} if legacy_no_exclusions else
+    excluded = (fixed_exclusions if fixed_exclusions is not None else
+                {} if legacy_no_exclusions else
                 _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to))
     allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
     runtime_registry = getattr(engine, "_indicator_registry", None)
