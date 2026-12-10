@@ -146,6 +146,47 @@ class CampaignStore:
             self._reconcile_columns(table, added_columns)
         self._conn.commit()
 
+    def record_dispatch_started(self, campaign_id: str, candidate_id: str, stage: str,
+                                dispatch_type: str, trial_identity: str, trial_class: str,
+                                ts_ms: int) -> int:
+        """Registra el inicio antes de despachar el proceso."""
+        if trial_class not in ('selection', 'validation'):
+            raise ValueError('invalid trial class')
+        if any(not isinstance(value, str) or not value.strip() for value in
+               (campaign_id, candidate_id, stage, dispatch_type, trial_identity)):
+            raise ValueError('dispatch identity fields must be nonempty strings')
+        if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
+            raise ValueError('invalid dispatch timestamp')
+        cursor = self._conn.execute(
+            'INSERT INTO campaign_dispatch_ledger '
+            '(campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, started_at_ms) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, ts_ms),
+        )
+        return cursor.lastrowid
+
+    def record_dispatch_outcome(self, dispatch_id: int, outcome: str, ts_ms: int) -> None:
+        """Fija el resultado una sola vez, incluso ante escritores concurrentes."""
+        if not isinstance(outcome, str) or not outcome.strip():
+            raise ValueError('invalid dispatch outcome')
+        if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
+            raise ValueError('invalid outcome timestamp')
+        cursor = self._conn.execute(
+            'UPDATE campaign_dispatch_ledger SET outcome=?, outcome_at_ms=? '
+            'WHERE dispatch_id=? AND outcome IS NULL', (outcome, ts_ms, dispatch_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError('dispatch not found or outcome already recorded')
+
+    def list_dispatches(self, campaign_id: str | None = None) -> list[sqlite3.Row]:
+        """Lista los despachos en orden de insercion."""
+        if campaign_id is None:
+            return list(self._conn.execute('SELECT * FROM campaign_dispatch_ledger ORDER BY dispatch_id'))
+        return list(self._conn.execute(
+            'SELECT * FROM campaign_dispatch_ledger WHERE campaign_id=? ORDER BY dispatch_id',
+            (campaign_id,),
+        ))
+
     def _reconcile_columns(self, table: str, expected: dict[str, str]) -> None:
         """Espejo sincrono de `Database._reconcile_columns` (aiosqlite,
         `backend/storage/database.py:305-324`), incluida la tolerancia a la

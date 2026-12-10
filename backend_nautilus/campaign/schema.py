@@ -139,6 +139,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS campaign_stage_runs_active
 ON campaign_stage_runs(candidate_id, stage) WHERE status IN ('SPAWNING', 'RUNNING');
 """
 
+CREATE_CAMPAIGN_DISPATCH_LEDGER = """
+CREATE TABLE IF NOT EXISTS campaign_dispatch_ledger (
+    dispatch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
+    stage TEXT NOT NULL, dispatch_type TEXT NOT NULL, trial_identity TEXT NOT NULL,
+    trial_class TEXT NOT NULL CHECK (trial_class IN ('selection', 'validation')),
+    started INTEGER NOT NULL DEFAULT 1 CHECK (started = 1),
+    started_at_ms INTEGER NOT NULL, outcome TEXT, outcome_at_ms INTEGER,
+    CHECK ((outcome IS NULL AND outcome_at_ms IS NULL) OR
+           (outcome IS NOT NULL AND outcome_at_ms IS NOT NULL))
+);
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.
@@ -154,6 +167,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_STAGE_RUNS,
     CREATE_CAMPAIGN_STAGE_RUNS_ACTIVE_INDEX,
     CREATE_CAMPAIGN_OPTIMIZATION_PROMOTIONS,
+    CREATE_CAMPAIGN_DISPATCH_LEDGER,
 )
 
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).
