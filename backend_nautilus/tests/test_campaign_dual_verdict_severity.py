@@ -105,6 +105,59 @@ def test_unsealed_wfo_report_refuses_forged_model_verdict(tmp_path, model):
         report()
 
 
+def test_wfo_engine_error_model_cannot_hide_stored_fail(tmp_path):
+    db, store = setup(tmp_path)
+    assert advance(tmp_path, store, [lambda tag=tag: replay(tmp_path / tag, tag) for tag in TAGS])[0].verdict.value == 'PASS'
+    result, _ = advance(tmp_path, store, [lambda: wfo(tmp_path / 'native.json', 0, 'legacy'), lambda: wfo(tmp_path / 'legacy.json', 1, 'legacy')], stage_inputs=StageInputs(wfo_workers=2))
+    assert result.verdict.value == 'FAIL'
+    row = store.list_gate_results('cand1')[-1]
+    details = json.loads(row['details_json'])
+    details['exit_models']['legacy'].update(verdict='ENGINE_ERROR', reason='simulated execution error')
+    before = store.list_transitions('cand1')
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(details), row['id']))
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert store.list_gate_results('cand1')[-1]['verdict'] == 'FAIL'
+    assert store.get_candidate('cand1')['state'] == 'CANDIDATE_REJECTED'
+    assert store.list_transitions('cand1') == before
+
+
+@pytest.mark.parametrize('stage', ['replay', 'wfo'])
+@pytest.mark.parametrize('verdict', ['ENGINE_ERROR', 'INCONCLUSIVE'])
+@pytest.mark.parametrize('historical', [False, True])
+def test_dual_report_refuses_tampered_combined_verdict(tmp_path, stage, verdict, historical):
+    db, store = setup(tmp_path)
+    counts = (20, 1) if stage == 'replay' else (20, 20)
+    result, _ = advance(tmp_path, store, [lambda i=i: replay(tmp_path / TAGS[i], TAGS[i], total_trades=counts[i]) for i in range(2)])
+    if stage == 'wfo':
+        assert result.verdict.value == 'PASS'
+        result, _ = advance(tmp_path, store, [lambda i=i: wfo(tmp_path / f'wfo{i}.json', i, 'legacy') for i in range(2)])
+    assert result.verdict.value == 'FAIL'
+    row = store.list_gate_results('cand1')[-1]
+    before = store.list_transitions('cand1')
+    with sqlite3.connect(db) as conn:
+        details = json.loads(row['details_json'])
+        if historical:
+            details.pop('dual_verdict_rule')
+        conn.execute('UPDATE campaign_gate_results SET verdict=?, details_json=? WHERE id=?', (verdict, json.dumps(details), row['id']))
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert store.get_candidate('cand1')['state'] == 'CANDIDATE_REJECTED'
+    assert store.list_transitions('cand1') == before
+
+
+def test_dual_engine_error_without_transition_renders(tmp_path):
+    _, store = setup(tmp_path)
+    assert advance(tmp_path, store, [lambda tag=tag: replay(tmp_path / tag, tag) for tag in TAGS])[0].verdict.value == 'PASS'
+    before = store.list_transitions('cand1')
+    result, _ = advance(tmp_path, store, [lambda i=i: wfo(tmp_path / f'wfo{i}.json', i, 'windows') for i in range(2)])
+    assert result.verdict.value == 'ENGINE_ERROR'
+    assert store.list_transitions('cand1') == before
+    report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert next(s for s in report.stages if s.gate_id == 'wfo').verdict == 'ENGINE_ERROR'
+
+
 CASES = [
     (Verdict.INCONCLUSIVE, Verdict.FAIL, Verdict.FAIL, 'legacy'),
     (Verdict.FAIL, Verdict.INCONCLUSIVE, Verdict.FAIL, 'native'),

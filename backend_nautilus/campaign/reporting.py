@@ -1183,6 +1183,21 @@ def build_candidate_status_report(
     gate_rows = store.list_gate_results(candidate_id)
     rows_by_id: dict[int, Any] = {row["id"]: row for row in gate_rows}
     transition_rows = store.list_transitions(candidate_id)
+    # Check every linked dual row, not only the latest row selected for display.
+    for gate_row in gate_rows:
+        if gate_row['gate_id'] not in ('replay', 'wfo'):
+            continue
+        dual_details = _parse_details_json(candidate_id=candidate_id, gate_id=gate_row['gate_id'],
+                                           details_json=gate_row['details_json'])
+        if dual_details.get('exit_models') is None:
+            continue
+        for transition in transition_rows:
+            if transition['gate_result_id'] != gate_row['id']:
+                continue
+            expected = ('FAIL' if transition['to_state'] == 'CANDIDATE_REJECTED' else
+                        'PASS' if transition['to_state'] == GATE_TARGETS[gate_row['gate_id']] else None)
+            if expected is None or gate_row['verdict'] != expected:
+                raise ReportIntegrityError('dual verdict disagrees with linked transition')
 
     linked_gate_result_ids: set[int] = {
         row["gate_result_id"]
@@ -1278,6 +1293,12 @@ def build_candidate_status_report(
                 _verify_versioned_model_verdicts(gate_id, models, candidate_id=candidate_id)
 
         integrity_checked = False
+        if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
+                and details.get('exit_models') is not None):
+            recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
+            if recomputed.value != stored_verdict:
+                raise ReportIntegrityError('dual verdict disagrees with model evidence')
+            integrity_checked = True
         if gate_id == "optimization" and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):
             from backend_nautilus.campaign.library import get_config_candidate_link, get_strategy_config, list_optimization_promotions
             from backend_nautilus.campaign.optimization_policy import verify_optimization_artifact
