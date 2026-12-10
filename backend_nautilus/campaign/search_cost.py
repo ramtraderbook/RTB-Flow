@@ -110,7 +110,8 @@ def _attempts(conn, campaign_id):
             has_ledger = False
             if isinstance(plan, str) and plan:
                 ledger_rows = conn.execute(
-                    "SELECT trial_identity FROM campaign_dispatch_ledger WHERE campaign_id=? AND candidate_id=? AND stage='optimization'",
+                    "SELECT trial_identity FROM campaign_dispatch_ledger WHERE campaign_id=? AND candidate_id=? "
+                    "AND stage='optimization' AND (outcome IS NULL OR outcome != 'not_started')",
                     (row['campaign_id'], row['candidate_id']),
                 )
                 for ledger_row in ledger_rows:

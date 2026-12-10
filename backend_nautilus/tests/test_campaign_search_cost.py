@@ -59,6 +59,45 @@ def test_refused_optimizer_does_not_erase_historical_trials(tmp_path):
         assert projection(store._conn, 'camp1')['trials'] == 1
 
 
+def test_same_plan_refusal_preserves_historical_started_trial(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    with store:
+        _seed_campaign(db, 'camp1')
+        _seed_candidate_at(db, 'camp1', 'cand1', 'IDEA')
+        receipt = {'plan_digest': 'p1', 'dispatches': [{'phase': 'replay', 'point_id': 'p0000',
+            'yaml_sha256': 'a' * 64, 'window_from': '2026-02-01', 'window_to': '2026-02-28',
+            'execution_config': {'execution_mode': 'nautilus_trade_fill'}}]}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='optimization',
+            verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps(receipt), produced_at_ms=1)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+        identity = json.dumps({'plan_digest': 'p1', 'yaml_sha256': 'a' * 64})
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'optimization', 'replay', identity, 'selection', 2)
+        store.record_dispatch_outcome(dispatch, 'not_started', 3)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+
+
+@pytest.mark.parametrize('outcome', [None, 'ENGINE_ERROR'])
+def test_same_plan_started_ledger_supersedes_receipt(tmp_path, outcome):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    with store:
+        _seed_campaign(db, 'camp1')
+        _seed_candidate_at(db, 'camp1', 'cand1', 'IDEA')
+        receipt = {'plan_digest': 'p1', 'dispatches': [{'phase': 'replay', 'point_id': 'p0000',
+            'yaml_sha256': 'a' * 64, 'window_from': '2026-02-01', 'window_to': '2026-02-28',
+            'execution_config': {'execution_mode': 'nautilus_trade_fill'}}]}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='optimization',
+            verdict='INCONCLUSIVE', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps(receipt), produced_at_ms=1)
+        identity = json.dumps({'plan_digest': 'p1', 'yaml_sha256': 'different-identity'})
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'optimization', 'replay', identity, 'selection', 2)
+        if outcome is not None:
+            store.record_dispatch_outcome(dispatch, outcome, 3)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+
+
 def test_optimization_ledger_precedence_is_candidate_and_plan_scoped(tmp_path):
     from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
     db, store = _make_store(tmp_path)

@@ -108,7 +108,9 @@ def execute(args, runner=None):
                 command += ['--output', str(directory), '--yes']
                 # JD-A-106: mark the dispatch BEFORE running so an interrupted point is
                 # still counted as a DSR trial by the parent.
-                progress.setdefault('dispatched', {})[key] = point['yaml_sha256']
+                dispatched = progress.setdefault('dispatched', {})
+                previous_dispatch = dispatched.get(key)
+                dispatched[key] = point['yaml_sha256']
                 progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
                 dispatch_id = None
                 if context[0] is not None:
@@ -129,6 +131,11 @@ def execute(args, runner=None):
                     if dispatch_id is not None:
                         with CampaignStore(context[0], create=False) as ledger:
                             ledger.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
+                    if previous_dispatch is None:
+                        dispatched.pop(key, None)
+                    else:
+                        dispatched[key] = previous_dispatch
+                    progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
                     raise
                 if child.returncode != 0:
                     raise ValueError('child failed')
