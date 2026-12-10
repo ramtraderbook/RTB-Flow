@@ -341,7 +341,8 @@ def apply_gate_result(
                           purge_days=declaration['purge_days'], embargo_days=declaration['embargo_days'])
             expected = {'campaign_id': gate_result.campaign_id, 'candidate_id': gate_result.candidate_id,
                         'yaml_sha256': full['yaml_sha256'],
-                        'plan_sha256': compute_params_sha256(json.dumps(declaration)),
+                        'plan_sha256': plan['plan_sha256'],
+                        'declaration_sha256': compute_params_sha256(json.dumps(declaration)),
                         'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
                         'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
                         'min_trades': config['min_trades'],

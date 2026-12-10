@@ -342,6 +342,7 @@ _NEXT_GATE_ID: dict[CampaignState, str] = {
     CampaignState.CRIBADO_PASSED: "replay",
     CampaignState.REPLAY_PASSED: "wfo",
     CampaignState.WFO_PASSED: "sensitivity",
+    CampaignState.TRUE_WFO_PASSED: "sensitivity",
     CampaignState.SENSITIVITY_PASSED: "scenarios",
     CampaignState.SCENARIOS_PASSED: "latency",
     CampaignState.LATENCY_PASSED: "oos",

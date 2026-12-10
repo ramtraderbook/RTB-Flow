@@ -188,7 +188,9 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
         if not isinstance(evidence, dict) or not isinstance(expected, dict) or evidence.get('rule') != 'true-wfo-v1':
             return reject('invalid evidence')
         bindings = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
-        if any(key not in expected or evidence.get(key) != expected[key] for key in bindings):
+        if (any(key not in expected or evidence.get(key) != expected[key] for key in bindings)
+                or ('declaration_sha256' in expected
+                    and evidence.get('declaration_sha256') != expected['declaration_sha256'])):
             return reject('binding mismatch')
         grid = expected['grid_points']
         k = expected['shortlist_k']

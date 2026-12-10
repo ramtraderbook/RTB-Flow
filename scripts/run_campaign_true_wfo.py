@@ -139,6 +139,9 @@ def execute(args, runner=None):
             is_window=[args.is_from, args.is_to], bindings=bindings, spawn_cribado=cribado, spawn_replay=replay,
             record_dispatch=record_dispatch, progress=progress, budget_limit_s=args.run_timeout_s,
             read_bytes=lambda path: Path(path).read_bytes(), persist_progress=persist))
+        if result.get('rule') == 'true-wfo-v1':
+            from backend_nautilus.campaign.authoring import compute_params_sha256
+            result['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
         if replay_identity(args.is_from, args.is_to) != identity:
             raise ValueError('replay identity changed')
         artifact.write_text(json.dumps(result, sort_keys=True, allow_nan=False), encoding='utf-8')
