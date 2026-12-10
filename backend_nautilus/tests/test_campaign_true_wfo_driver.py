@@ -41,6 +41,66 @@ def test_machine_true_wfo_is_opt_in_and_sensitivity_requires_it(tmp_path):
     store.close()
 
 
+def test_combined_optional_ladder_requires_both_declared_stages(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import monte_carlo
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.driver import _next_gate_id
+    from backend_nautilus.campaign.errors import GateOwnershipError
+    from backend_nautilus.campaign.machine import apply_gate_result
+    from backend_nautilus.campaign.states import CampaignState
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+
+    declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
+    params = {'true_wfo': declaration,
+              'optimization': {'parameters': {'x': {'step': 1, 'n_steps': 1}}, 'max_points': 2, 'shortlist_k': 2},
+              'monte_carlo': {'seed': 7, 'cost_ranges': {'source': 'fixture', 'maker_fee': [0, 0],
+                                                          'taker_fee': [0, 0], 'slippage': [0, 0]}}}
+    params_json = json.dumps(params)
+    source = b'fixture'
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'c')
+    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256=hashlib.sha256(source).hexdigest(),
+                       owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(params_json),
+                       params_json=params_json)
+    monkeypatch.setattr(store, 'get_strategy_version', lambda version: {'yaml_bytes': source})
+    monkeypatch.setattr('backend_nautilus.analysis.optimization_grid.build_grid_plan',
+                        lambda *args, **kwargs: ({'points': [], 'plan_sha256': 'fixture'}, {}))
+    monkeypatch.setattr(true_wfo, 'runtime_engine_provenance', lambda: PROVENANCE)
+    monkeypatch.setattr(true_wfo, 'verify_stage_evidence', lambda *args, **kwargs: (True, 'PASS', None))
+    evidence = {'verdict': 'PASS'}
+    monkeypatch.setattr(monte_carlo, 'evaluate_candidate', lambda *args: evidence)
+    monkeypatch.setattr(monte_carlo, 'input_snapshot', lambda *args: {'digest': 'fixture'})
+
+    def apply(gate, details=None):
+        return apply_gate_result(store, GateResult(gate, 'c', 'd', Verdict.PASS, None, None,
+                                                  details or {}, 1), ts_ms=1)
+
+    def assert_rejected_skip(gate, state):
+        before_results = len(store.list_gate_results('d'))
+        before_transitions = len(store.list_transitions('d'))
+        with pytest.raises(GateOwnershipError):
+            apply(gate)
+        assert store.get_candidate('d')['state'] == state
+        assert len(store.list_gate_results('d')) == before_results
+        assert len(store.list_transitions('d')) == before_transitions
+
+    assert_rejected_skip('sensitivity', 'WFO_PASSED')
+    apply('true_wfo', {'true_wfo_evidence': {'folds': [{'holding_bound_days': 1}]}})
+    assert store.get_candidate('d')['state'] == 'TRUE_WFO_PASSED'
+    apply('sensitivity')
+    assert store.get_candidate('d')['state'] == 'SENSITIVITY_PASSED'
+    assert_rejected_skip('scenarios', 'SENSITIVITY_PASSED')
+    apply('monte_carlo', {'monte_carlo_evidence': evidence})
+    assert store.get_candidate('d')['state'] == 'MONTE_CARLO_PASSED'
+    assert _next_gate_id(CampaignState(store.get_candidate('d')['state'])) == 'scenarios'
+    apply('scenarios')
+    assert store.get_candidate('d')['state'] == 'SCENARIOS_PASSED'
+    assert [row['to_state'] for row in store.list_transitions('d')] == [
+        'TRUE_WFO_PASSED', 'SENSITIVITY_PASSED', 'MONTE_CARLO_PASSED', 'SCENARIOS_PASSED']
+    store.close()
+
+
 def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
     points = ([dict(p) for p in grid[:2]] if grid is not None else
               [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},

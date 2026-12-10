@@ -455,6 +455,12 @@ def _canonicalize_params_json(params_json: str) -> str:
             f"params_json debe serializar un objeto JSON (dict); recibido "
             f"{type(parsed).__name__}"
         )
+    if "monte_carlo" in parsed:
+        from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
+        try:
+            validate_monte_carlo(parsed['monte_carlo'])
+        except (ValueError, TypeError) as exc:
+            raise InvalidApprovedParametersError(f'invalid monte_carlo declaration: {exc}') from exc
     if "true_wfo" in parsed:
         from backend_nautilus.campaign.optimization_policy import validate_true_wfo
         try:

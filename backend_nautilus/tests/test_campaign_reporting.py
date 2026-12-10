@@ -33,6 +33,19 @@ from backend_nautilus.campaign.reporting import (
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 
+def test_monte_carlo_engine_error_renders_without_claiming_integrity(tmp_path):
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', CampaignState.MINTED.value)
+    _insert_gate_result(db, campaign_id='camp1', candidate_id='cand1', gate_id='monte_carlo',
+                        verdict='ENGINE_ERROR', details={'reason': 'private/path failure'})
+    status = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    panel = next(stage for stage in status.stages if stage.gate_id == 'monte_carlo')
+    assert panel.verdict == 'ENGINE_ERROR' and not panel.integrity_checked
+    assert 'private/path' not in json.dumps(panel.details)
+    assert build_run_report(store, campaign_id='camp1', candidate_id='cand1').monte_carlo is None
+
+
 @pytest.mark.parametrize("details", [
     {"reason": "other_rejection", "live_trade_count": 1, "replay_trade_count": 1, "comparisons": []},
     {"reason": "direction_mismatch", "comparisons": [{"matched": True}]},

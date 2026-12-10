@@ -2,6 +2,19 @@
 
 Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado solo puede ordenar qué puntos reciben Replay en la optimización pre-mint y dentro de cada train de true WFO; nunca decide aprobación ni verdict. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
+## Monte Carlo opcional
+
+Si el brief omite `maker_fees_pct` o `fees_pct`, Monte Carlo usa la tasa correspondiente registrada en `metrics.json` del Replay; si falta allí también, el resultado es INCONCLUSIVE. Una tasa declarada debe coincidir con la del Replay.
+
+Agregar al JSON de `approve-parameters` un objeto `monte_carlo` antes de correr; sustituya las cifras ilustrativas y la fuente por supuestos documentados del operador, no son calibración BTC:
+
+```json
+{"monte_carlo":{"seed":7,"n_sims":1000,"dropout":0.1,"method":"moving_block","block_length":5,"cost_ranges":{"source":"supuesto ilustrativo del operador; sustituir por fuente y fecha","maker_fee":[0,0],"taker_fee":[0,0],"slippage":[0,0]},"policy":{"version":"pilot-v1","min_trades":30,"drawdown_percentile":90,"max_drawdown_pct":30,"min_profit_p10_pct":0}}}
+```
+
+Los rangos son tasas adicionales por notional y por leg. Declarar `funding` requiere exposición por settlement verificable, hoy ausente; sin ella el resultado es INCONCLUSIVE. Sin `funding`, el stress de funding no se aplica. El cómputo esperado es de segundos, no medido como garantía, y no ejecuta Replays adicionales; depende de trades y simulaciones. Ver [pipeline](CAMPAIGN_PIPELINE.md).
+
+
 Preflight deriva el primer día de OI de los archivos locales e informa los días IS faltantes; no revela fechas OOS. Comprueba también cada liquidación de funding de 8 horas en IS y advierte el número y rango de las faltantes. Ambos avisos conservan los gates existentes. Para evaluar el smoke agregue `--smoke-from YYYY-MM-DD --smoke-to YYYY-MM-DD` a `preflight`: menos de tres días genera un aviso porque cero trades no es concluyente; prefiera una ventana de varios días dentro de IS.
 
 Antes de Replay, OOS o WFO, el checkout que ejecuta Campaign necesita un resumen de fidelity gates vigente y aprobado: `scripts/run_fidelity_gates.py --gate-scope pr`. Asegure cobertura `oi_history` para las ventanas IS y OOS; preflight revisa solo IS y no revela OOS. Un resumen ausente, obsoleto o fallido bloquea preflight.
@@ -47,7 +60,7 @@ Ejecute/reanude el siguiente comando, inspeccionando `status` y `state` en cada 
 "$PY" -B scripts/run_campaign.py run --db "$DB" --config-id "$CONFIG" --campaign-id "$CAMPAIGN" --candidate-id "$CANDIDATE" --staging-root "$STAGING" --results-root "$RESULTS" --examples "$EXAMPLES" --smoke-from "$FROM" --smoke-to "$TO" --actor operator --run-timeout-s "$RUN_TIMEOUT" --cleanup-timeout-s "$CLEANUP_TIMEOUT" --max-steps 20 --dsr-min "$DSR_MIN"
 ```
 
-El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → sensibilidad → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`. Si los replays del WFO abortan por timeout (`replay timed out after ...`, ENGINE_ERROR no terminal), agregue `--wfo-seconds-per-day` y `--wfo-fixed-overhead-s` (solo amplian el tiempo de espera de `run_wfo_nautilus.py`; nunca cambian el veredicto). Referencia medida 2026-11-23: ~340 s por dia de replay y >2.000 s de arranque por replay; por ejemplo `--wfo-seconds-per-day 450 --wfo-fixed-overhead-s 2400`.
+El recorrido es validación estática, smoke, semántica y mint → Cribado → Replay fresco → WFO → true WFO (si declarado) → sensibilidad → Monte Carlo (si declarado) → escenarios → latencia → OOS → `APPROVED_FOR_PAPER`. Escenarios y latencia requieren evidencia existente; no se fabrica. Preflight se repite antes de cada spawn IS, incluido smoke/semántica; cobertura OOS se difiere al gate de una sola mirada. Si hace falta, agregue al comando `--wfo-max-fold-profit-share "$MAX_SHARE"`. Si los replays del WFO abortan por timeout (`replay timed out after ...`, ENGINE_ERROR no terminal), agregue `--wfo-seconds-per-day` y `--wfo-fixed-overhead-s` (solo amplian el tiempo de espera de `run_wfo_nautilus.py`; nunca cambian el veredicto). Referencia medida 2026-11-23: ~340 s por dia de replay y >2.000 s de arranque por replay; por ejemplo `--wfo-seconds-per-day 450 --wfo-fixed-overhead-s 2400`.
 
 Para producir evidencia del candidato minted, obtenga `STAGED_NAME` del campo `staged_strategy_name` de `run_campaign.py status` y use `STAGED_DIR`, el directorio que contiene su YAML. Con el `--results-root "$RESULTS"` del comando anterior, ambos gates buscan allí por defecto: escenarios en `scenarios_<STAGED_NAME>_*/scenarios.json` y latencia en `<STAGED_NAME>_*/summary.json`. Si usa `--scenarios-results-root` o `--latency-results-root`, sustituya la raíz correspondiente. Elija un sufijo único `SUFFIX` y un `SCENARIO_WORK` vacío o previamente propiedad de la herramienta:
 

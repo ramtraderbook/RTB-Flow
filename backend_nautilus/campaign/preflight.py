@@ -9,10 +9,11 @@ from backend_nautilus.campaign.store import CampaignStore
 from backend_nautilus.campaign.optimization_policy import _civil_day
 
 _ROOT = Path(__file__).resolve().parents[2]
-_STAGES = {'cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'}
+_STAGES = {'cribado', 'replay', 'wfo', 'sensitivity', 'monte_carlo', 'scenarios', 'latency', 'oos', 'approved_for_paper'}
 _IS_SPAWNING = {'cribado', 'replay', 'wfo', 'sensitivity'}
 _NEXT = {'MINTED': 'cribado', 'CRIBADO_PASSED': 'replay', 'REPLAY_PASSED': 'wfo',
-         'WFO_PASSED': 'sensitivity', 'SENSITIVITY_PASSED': 'scenarios',
+         'WFO_PASSED': 'sensitivity', 'TRUE_WFO_PASSED': 'sensitivity', 'SENSITIVITY_PASSED': 'scenarios',
+         'MONTE_CARLO_PASSED': 'scenarios',
          'SCENARIOS_PASSED': 'latency', 'LATENCY_PASSED': 'oos',
          'OOS_PASSED': 'approved_for_paper'}
 

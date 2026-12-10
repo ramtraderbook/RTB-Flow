@@ -1169,8 +1169,8 @@ class CampaignStore:
     # mintear o no) es terminal, no tiene arista de salida, y no deberia
     # poder quemar la unica mirada OOS de la campana.
     _STATES_MINTED_OR_LATER = frozenset({
-        "MINTED", "CRIBADO_PASSED", "REPLAY_PASSED", "WFO_PASSED",
-        "SENSITIVITY_PASSED", "SCENARIOS_PASSED", "LATENCY_PASSED",
+        "MINTED", "CRIBADO_PASSED", "REPLAY_PASSED", "WFO_PASSED", "TRUE_WFO_PASSED",
+        "SENSITIVITY_PASSED", "MONTE_CARLO_PASSED", "SCENARIOS_PASSED", "LATENCY_PASSED",
         "OOS_PASSED", "APPROVED_FOR_PAPER", "PAPER_PASSED", "TESTNET_PASSED",
         "APPROVED_FOR_REAL",
     })

@@ -45,9 +45,19 @@ def verify_replay_snapshots(models):
             content[key] = data
         payloads.append(payload)
         companions.append(content)
-    for key in ('equity', 'trades'):
-        if companions[0][key] == companions[1][key]:
-            raise ValueError(f'legacy exit model failed: {key} duplicates native')
+    duplicates = [key for key in ('equity', 'trades') if companions[0][key] == companions[1][key]]
+    if duplicates:
+        # Equal results are legitimate if neither run reached a bracket exit.
+        # Both ledgers must be readable: equality alone does not prove that.
+        bracket_exits = {'stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop'}
+        for content in companions:
+            trades = json.loads(content['trades'])
+            if not isinstance(trades, list) or any(
+                not isinstance(trade, dict) or not isinstance(trade.get('exit_reason'), str)
+                or not trade['exit_reason'] or trade['exit_reason'] in bracket_exits
+                for trade in trades
+            ):
+                raise ValueError(f'legacy exit model failed: {duplicates[0]} duplicates native')
     return payloads
 
 

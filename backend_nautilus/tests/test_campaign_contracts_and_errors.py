@@ -115,7 +115,8 @@ def test_gate_result_to_plain_dict_round_trips_through_json():
 def test_gate_targets_maps_fifteen_gate_owned_states_and_is_immutable():
     # 18 chain/optional states minus IDEA, GENERATED and MINTED.
     assert isinstance(GATE_TARGETS, MappingProxyType)
-    assert len(GATE_TARGETS) == 15
+    assert len(GATE_TARGETS) == 16
+    assert GATE_TARGETS['monte_carlo'] == 'MONTE_CARLO_PASSED'
     assert GATE_TARGETS['true_wfo'] == 'TRUE_WFO_PASSED'
     assert GATE_TARGETS["smoke"] == "SMOKE_PASSED"
     assert GATE_TARGETS["approved_for_real"] == "APPROVED_FOR_REAL"

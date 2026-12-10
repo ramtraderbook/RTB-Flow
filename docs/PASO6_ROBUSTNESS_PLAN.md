@@ -1,5 +1,7 @@
 # Paso 6 — Análisis de Sensibilidad, Robustez y Walk-Forward
 
+En Campaign, el p-value Monte Carlo de Familia A permanece diagnóstico. El gate opt-in posterior a sensibilidad es el Monte Carlo de Campaign con política explícita y evidencia dual de Replay; ninguno demuestra edge ni habilita órdenes. Ver [pipeline](CAMPAIGN_PIPELINE.md).
+
 > **Estado (backend):** IMPLEMENTADO y MERGEADO a master. Familia A (post-procesadores puros),
 > Familia B (WFO + Optuna) y Fase C (escenarios de estrés) están completas en
 > `backend_nautilus/analysis/`.

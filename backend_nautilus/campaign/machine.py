@@ -265,6 +265,40 @@ def apply_gate_result(
 
     candidate_row = store.get_candidate(gate_result.candidate_id)
     from_state = _resolve_persisted_state(candidate_row["state"])
+    if (from_state in (CampaignState.SENSITIVITY_PASSED, CampaignState.MONTE_CARLO_PASSED)
+            and (gate_result.gate_id == 'monte_carlo'
+                 or gate_result.gate_id == 'scenarios' and gate_result.verdict == Verdict.PASS)):
+        try:
+            from backend_nautilus.campaign.monte_carlo import approved_parameters, verify_committed_pass
+            params = approved_parameters(store, gate_result.campaign_id, gate_result.candidate_id)
+            if from_state == CampaignState.MONTE_CARLO_PASSED:
+                verify_committed_pass(store, gate_result.campaign_id, gate_result.candidate_id)
+        except Exception as exc:
+            raise GateOwnershipError('invalid approved parameters or monte carlo receipt') from exc
+        declared = 'monte_carlo' in params
+        if (gate_result.gate_id == 'monte_carlo' and not declared
+                or gate_result.gate_id == 'scenarios' and declared and from_state == CampaignState.SENSITIVITY_PASSED):
+            raise GateOwnershipError('monte carlo declaration does not permit this gate')
+    if gate_result.gate_id == 'monte_carlo':
+        if from_state is not CampaignState.SENSITIVITY_PASSED:
+            raise GateOwnershipError('monte carlo requires SENSITIVITY_PASSED')
+        try:
+            from backend_nautilus.campaign.monte_carlo import evaluate_candidate, input_snapshot, _hash
+            snapshot_before = input_snapshot(store, gate_result.campaign_id, gate_result.candidate_id,
+                                             gate_result.to_plain_dict()['monte_carlo_evidence'])
+            derived = evaluate_candidate(store, gate_result.campaign_id, gate_result.candidate_id)
+            if derived != gate_result.to_plain_dict().get('monte_carlo_evidence') or derived.get('verdict') != gate_result.verdict.value:
+                raise ValueError('monte carlo evidence mismatch')
+            snapshot = input_snapshot(store, gate_result.campaign_id, gate_result.candidate_id, derived)
+            if snapshot != snapshot_before:
+                raise ValueError('monte carlo inputs changed during verification')
+            gate_result = replace(gate_result, artifact_sha256=_hash({'evidence': derived, 'snapshot': snapshot}),
+                                  details={**gate_result.to_plain_dict(), 'monte_carlo_snapshot': snapshot})
+            details_json = json.dumps(gate_result.to_plain_dict())
+        except Exception as exc:
+            error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                            details={**gate_result.to_plain_dict(), 'reason': f'monte carlo verification failed: {exc}'})
+            return apply_gate_result(store, error, ts_ms=ts_ms)
     if from_state in (CampaignState.WFO_PASSED, CampaignState.TRUE_WFO_PASSED):
         full = store.get_candidate_full(gate_result.candidate_id)
         try:
@@ -366,6 +400,40 @@ def apply_gate_result(
                                      'reason': f'true WFO evidence verification failed: {exc}'})
             return apply_gate_result(store, error, ts_ms=ts_ms)
 
+    if (gate_result.gate_id == 'scenarios' and gate_result.verdict is Verdict.PASS
+            and from_state in (CampaignState.SENSITIVITY_PASSED, CampaignState.MONTE_CARLO_PASSED)):
+        previous_callback = before_commit
+        def verify_scenario_admission(conn, result_id):
+            if previous_callback is not None:
+                previous_callback(conn, result_id)
+            try:
+                current = approved_parameters(store, gate_result.campaign_id, gate_result.candidate_id)
+                if current != params:
+                    raise ValueError('approved parameters changed')
+                if from_state is CampaignState.MONTE_CARLO_PASSED:
+                    verify_committed_pass(store, gate_result.campaign_id, gate_result.candidate_id)
+                elif 'monte_carlo' in current:
+                    raise ValueError('monte carlo is required')
+            except Exception as exc:
+                raise SnapshotVerificationError(f'monte carlo admission changed: {exc}') from exc
+        before_commit = verify_scenario_admission
+
+    if gate_result.gate_id == 'monte_carlo':
+        previous_callback = before_commit
+        def verify_mc_before_commit(conn, result_id):
+            if previous_callback is not None:
+                previous_callback(conn, result_id)
+            try:
+                evidence = gate_result.to_plain_dict()['monte_carlo_evidence']
+                stored = conn.execute('SELECT details_json, artifact_sha256 FROM campaign_gate_results WHERE id=?', (result_id,)).fetchone()
+                details = json.loads(stored['details_json'])
+                if (details.get('monte_carlo_evidence') != evidence or details.get('monte_carlo_snapshot') != snapshot
+                        or input_snapshot(store, gate_result.campaign_id, gate_result.candidate_id, evidence) != snapshot
+                        or stored['artifact_sha256'] != _hash({'evidence': evidence, 'snapshot': snapshot})):
+                    raise ValueError('monte carlo inputs or evidence changed')
+            except Exception as exc:
+                raise SnapshotVerificationError(f'monte carlo commit verification failed: {exc}') from exc
+        before_commit = verify_mc_before_commit
     try:
         return _apply_gate_transition(store, gate_result, details_json, from_state, to_state, ts_ms, before_commit)
     except SnapshotVerificationError as exc:

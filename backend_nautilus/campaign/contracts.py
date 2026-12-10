@@ -118,6 +118,7 @@ GATE_TARGETS: MappingProxyType[str, str] = MappingProxyType(
         "wfo": "WFO_PASSED",
         "true_wfo": "TRUE_WFO_PASSED",
         "sensitivity": "SENSITIVITY_PASSED",
+        "monte_carlo": "MONTE_CARLO_PASSED",
         "scenarios": "SCENARIOS_PASSED",
         "latency": "LATENCY_PASSED",
         "oos": "OOS_PASSED",
