@@ -133,6 +133,32 @@ def test_retry_preserves_pre_upgrade_empty_exclusion_snapshot(storage, tmp_path,
         assert second.json()['idempotent_replay'] is True
 
 
+def test_seeded_pre_upgrade_admission_ignores_new_warmup_exclusions(storage, tmp_path, monkeypatch):
+    monkeypatch.setenv('RTB_LLM_LOGS_ROOT', str(tmp_path))
+    client, routes = route_client(storage)
+    routes._engine.data_dir = str(tmp_path)
+    catalog = {'orderflow': [{'name': name, 'module': 'orderflow', 'type': 'float', 'description': ''}
+                             for name in ('oi_trend_1h', 'delta_1h')]}
+    payload = {'strategy_request': request_payload(mode='staged', ambiguities=['pending'])}
+    original_admit = storage.admit_request_aware_llm_run
+    capture = AsyncMock(side_effect=RuntimeError('capture only'))
+    with patch.object(routes, 'build_allowed_catalog_from_registry', return_value=catalog), \
+         patch.object(routes, '_feed_exclusions', return_value={}):
+        with patch.object(storage, 'admit_request_aware_llm_run', capture):
+            client.post('/api/generator/llm/runs', json=payload)
+    run, intent, runtime = capture.await_args.args
+    assert 'excluded_families' not in run.catalog_snapshot
+    asyncio.run(original_admit(run, intent, runtime))
+    coverage = {'oi': {'covered_days': [], 'missing_days': ['2025-12-01']},
+                'liquidations': {'covered_days': ['2025-12-01'], 'missing_days': []}}
+    with patch.object(routes, 'build_allowed_catalog_from_registry', return_value=catalog), \
+         patch('backend.backtest.indicator_availability.generator_feed_coverage', return_value=coverage):
+        replay = client.post('/api/generator/llm/runs', json=payload)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()['run_id'] == run.run_id
+    assert replay.json()['idempotent_replay'] is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('indicator,family', [('oi_trend_1h', 'oi'), ('bar_stats_5m_avg_oi_change', 'oi'), ('liq_long_volume_1h', 'liquidations')])
 async def test_excluded_indicator_rejected_before_screening(indicator, family, tmp_path):

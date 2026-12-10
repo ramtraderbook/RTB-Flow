@@ -63,6 +63,70 @@ async def test_retry_restores_settlement_before_parsing(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_first_call_refusal_has_consistent_iteration_summary(tmp_path, monkeypatch):
+    monkeypatch.setenv('BINANCE_API_KEY', 'test-only')
+    monkeypatch.setenv('BINANCE_API_SECRET', 'test-only')
+    db = Database(str(tmp_path / 'refusal.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        iterator = _make_iterator(use_nautilus=True)
+        _prepare(iterator, storage, 3, False)
+        iterator._cfg.max_budget_usd = 1.0
+        iterator._persist_iteration = iterator.__class__._persist_iteration.__get__(iterator)
+        @retry_llm()
+        async def generate(request):
+            raise AssertionError('reservation should refuse before call')
+        iterator._provider.generate = generate
+        await storage.save_llm_run(iterator._run)
+        with patch('backend.generator.llm_designer.iterator._request_attempt_cost', return_value=2.0):
+            summary = await _run(iterator)
+        rows = await storage.get_run_iterations(iterator._run.run_id)
+        assert summary.stop_reason.value == 'budget_reservation_exhausted'
+        assert summary.total_cost_usd == 0
+        assert summary.total_iterations == len(summary.iterations) == len(rows)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_settlement_checkpoint_aborts_before_parsing(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setenv('BINANCE_API_KEY', 'test-only')
+    monkeypatch.setenv('BINANCE_API_SECRET', 'test-only')
+    db = Database(str(tmp_path / 'failed-checkpoint.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        iterator = _make_iterator(use_nautilus=True)
+        _prepare(iterator, storage, 3, False)
+        iterator._cfg.max_budget_usd = 1.0
+        response = _response()
+        response.usage = LLMUsage.from_counts(10, 5, 0.6)
+        @retry_llm()
+        async def generate(request):
+            return response
+        iterator._provider.generate = generate
+        iterator._parser.parse = Mock()
+        await storage.save_llm_run(iterator._run)
+        await db._conn.execute("CREATE TRIGGER reject_checkpoint BEFORE INSERT ON llm_iterations "
+                               "WHEN NEW.outcome = 'backtesting' BEGIN SELECT RAISE(FAIL, 'checkpoint failed'); END")
+        with patch('backend.generator.llm_designer.iterator._request_attempt_cost', return_value=0.5):
+            with pytest.raises(Exception, match='checkpoint'):
+                await _run(iterator)
+        iterator._parser.parse.assert_not_called()
+        assert iterator._total_cost == pytest.approx(0.6)
+        async with db._conn.execute('SELECT status, stop_reason FROM generator_runs WHERE run_id = ?',
+                                    (iterator._run.run_id,)) as cursor:
+            row = await cursor.fetchone()
+        assert tuple(row) == ('failed', 'error')
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_retry_restores_ambiguous_failed_attempt(tmp_path, monkeypatch):
     import asyncio
     from backend.llm.exceptions import LLMTimeoutError

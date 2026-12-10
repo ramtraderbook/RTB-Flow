@@ -2959,11 +2959,12 @@ async def get_catalog() -> list[dict]:
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
 
-def _populate_runtime_catalog(run_config, engine, use_nautilus):
+def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exclusions=False):
     """Build the exact admission snapshot, also used to measure preflight prompts."""
     if run_config.catalog_snapshot.get("allowed_catalog"):
         return run_config.catalog_snapshot.get("excluded_families", {})
-    excluded = _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to)
+    excluded = ({} if legacy_no_exclusions else
+                _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to))
     allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
     runtime_registry = getattr(engine, "_indicator_registry", None)
     if runtime_registry is None:
@@ -3419,7 +3420,13 @@ async def _start_llm_run_locked(
     # así que debe arrancar con el snapshot ya embebido en DB.
     _t_catalog = time.perf_counter()
     try:
-        excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus)
+        legacy_no_exclusions = False
+        if supplied_request is not None and prior is not None:
+            existing_config = await storage.get_llm_run_config(prior[0])
+            snapshot = getattr(existing_config, 'catalog_snapshot', None)
+            legacy_no_exclusions = isinstance(snapshot, dict) and 'excluded_families' not in snapshot
+        excluded = await asyncio.to_thread(_populate_runtime_catalog, run_config, engine, body.use_nautilus,
+                                           legacy_no_exclusions=legacy_no_exclusions)
         from backend.backtest.indicator_availability import generator_feed_family_matches
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)

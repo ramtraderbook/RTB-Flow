@@ -990,6 +990,7 @@ class GeneratorStorage:
         tokens_in: int | None = None,
         tokens_out: int | None = None,
         audit_blob: str | None = None,
+        raise_on_error: bool = False,
     ) -> None:
         """Persiste una iteración rechazada (parse/sintáctica/semántica) con trazabilidad.
 
@@ -1071,6 +1072,8 @@ class GeneratorStorage:
                 ),
             )
         except Exception as exc:
+            if raise_on_error:
+                raise
             # Antes esto era logger.warning — un rechazo perdido por drift de
             # schema (ej: falta la columna llm_audit_json) desaparecía en
             # silencio y RA01 perdía observabilidad sin señal visible. Se

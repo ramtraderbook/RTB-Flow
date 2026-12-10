@@ -45,7 +45,7 @@ def _clearly_unbilled(exc: BaseException) -> bool:
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
-        if isinstance(exc, httpx.ConnectError):
+        if isinstance(exc, (httpx.ConnectError, httpx.PoolTimeout)):
             return True
         exc = exc.__cause__
     return False
@@ -118,10 +118,11 @@ async def with_retry(
                         await settled(amount, usage)
                     raise
                 else:
-                    usage = getattr(response, 'usage', None)
-                    settled = budget_settlement_observer.get()
-                    if guard is not None and settled is not None and usage is not None:
-                        await settled(usage.estimated_cost_usd, usage)
+                    if guard is not None:
+                        usage = getattr(response, 'usage', None)
+                        settled = budget_settlement_observer.get()
+                        if settled is not None and usage is not None:
+                            await settled(usage.estimated_cost_usd, usage)
                     return response
             finally:
                 if guard is not None:

@@ -102,6 +102,10 @@ def _request_attempt_cost(provider: LLMProvider, request: Any) -> float:
     return max(cost, settlement_cost)
 
 
+class BudgetCheckpointError(RuntimeError):
+    """A settled LLM charge could not be durably checkpointed."""
+
+
 class _DuplicateOutcome(str, Enum):
     DUPLICATE = "duplicate"
 
@@ -671,11 +675,19 @@ class StrategyIterator:
             if usage is not None:
                 ledger[1] += usage.prompt_tokens
                 ledger[2] += usage.completion_tokens
-            await self._storage.save_rejected_strategy(
-                run_id=run_id, iteration_number=number, strategy_name=f'iter_{number}',
-                raw_yaml='', rejection_layer='', rejection_details=None, outcome='backtesting',
-                cost_usd=ledger[0], tokens_in=ledger[1], tokens_out=ledger[2], latency_ms=0,
-            )
+            try:
+                await self._storage.save_rejected_strategy(
+                    run_id=run_id, iteration_number=number, strategy_name=f'iter_{number}',
+                    raw_yaml='', rejection_layer='', rejection_details=None, outcome='backtesting',
+                    cost_usd=ledger[0], tokens_in=ledger[1], tokens_out=ledger[2], latency_ms=0,
+                    raise_on_error=True,
+                )
+            except Exception as exc:
+                if usage is not None:
+                    active.cost_usd += amount
+                    active.prompt_tokens += usage.prompt_tokens
+                    active.completion_tokens += usage.completion_tokens
+                raise BudgetCheckpointError(f'budget checkpoint failed: {exc}; charged ${amount:.6f}') from exc
         settlement_token = budget_settlement_observer.set(persist_settlement)
         guard_token = current_budget_guard.set((BudgetGuard(self._cfg.max_budget_usd, accounted_total), _request_attempt_cost))
         observer_token = budget_unpriced_attempt_observer.set(charge_unpriced)
@@ -950,6 +962,8 @@ class StrategyIterator:
                     summary.total_iterations = active.iteration
             summary.stop_reason = StopReason.BUDGET_RESERVATION_EXHAUSTED
         except Exception as exc:
+            if isinstance(exc, BudgetCheckpointError) and self._active_budget_result is not None:
+                self._total_cost += self._active_budget_result.cost_usd
             logger.exception(
                 "[StrategyIterator] Loop LLM abortado por excepción no manejada en run %s",
                 run_id,
@@ -1538,7 +1552,7 @@ class StrategyIterator:
         from backend.llm.base import LLMUsage
         try:
             return await (provider or self._provider).generate(request)
-        except BudgetReservationExhausted:
+        except (BudgetReservationExhausted, BudgetCheckpointError):
             raise
         except Exception as exc:
             usage = getattr(exc, 'usage', None)
@@ -1761,7 +1775,7 @@ class StrategyIterator:
         t_llm_start = time.time()
         try:
             response = await self._generate_with_credit_fallback(request, iteration, result.cost_usd)
-        except BudgetReservationExhausted:
+        except (BudgetReservationExhausted, BudgetCheckpointError):
             raise
         except Exception as exc:
             from backend.llm.exceptions import (
@@ -2994,7 +3008,7 @@ class StrategyIterator:
                     retry_timeout_observer.reset(observer_token)
                     if unpriced_timeouts:
                         result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + unpriced_timeouts
-            except BudgetReservationExhausted:
+            except (BudgetReservationExhausted, BudgetCheckpointError):
                 raise
             except Exception as exc:
 
