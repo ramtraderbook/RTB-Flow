@@ -182,6 +182,33 @@ def test_exit_causes_restart(lab, monkeypatch):
     assert launched == [1]
 
 
+def test_restart_logs_child_exit_before_delay(lab, monkeypatch, caplog):
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: SimpleNamespace(pid=42, poll=lambda: 17))
+    monkeypatch.setattr(lab, 'restart_delay', lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        lab.supervise()
+    assert ('root', 30, 'Lab exited with code 17') in caplog.record_tuples
+
+
+def test_restart_logs_health_failure_before_termination(lab, monkeypatch, caplog):
+    events = []
+    child = SimpleNamespace(pid=42, poll=lambda: None,
+                            terminate=lambda: events.append('terminate'),
+                            wait=lambda timeout: events.append(('wait', timeout)))
+    monkeypatch.setattr(lab, 'launch_child', lambda *args: child)
+    monkeypatch.setattr(lab, 'healthy', lambda *args: False)
+    monkeypatch.setattr(lab.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(lab, 'restart_delay', lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    def terminate():
+        assert ('root', 30, 'Lab health check failed 3 times (timeout 5s); terminating') in caplog.record_tuples
+        events.append('terminate')
+    child.terminate = terminate
+    with pytest.raises(KeyboardInterrupt):
+        lab.supervise()
+    assert events == ['terminate', ('wait', 10)]
+    assert not any('Lab exited with code' in record.message for record in caplog.records)
+
+
 @pytest.mark.parametrize('command,expected', [('other process', 1), ('python -m backend.lab_app', 0), (None, 1)])
 def test_stop_identity(lab, monkeypatch, capsys, command, expected):
     lab.save_state({'pid': 42, 'pid_created': 123, 'supervisor_pid': None, 'restart_count': 0})

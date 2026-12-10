@@ -1022,6 +1022,14 @@ Decisión del owner (2026-11-12): los filtros financieros que el operador config
 descartan** en el Cribado, tal como los puso, para decidir qué candidatas se ganan
 un Replay Nautilus completo.
 
+Para experimentos únicamente, el owner eligió un piso PF separado y optativo
+`screening_gates.prefilter_min_pf` (mayor que 0 y hasta 1); si se omite, el
+comportamiento por defecto no cambia. Solo permite que casi-candidatas lleguen al
+Replay: no aprueba ni ordena, y la aprobación sigue exigiendo el PF mínimo de
+fitness en el Replay fresco. En la evidencia de
+[`odd/tasks/screening-pf-floor.md`](../odd/tasks/screening-pf-floor.md), X3 pasó de
+0,92 en Cribado a 1,00 en Replay y X5 de 0,76 a 0,92.
+
 - **Es aproximado.** Las métricas del Cribado deciden exits al cierre de vela 5m.
   El error contra Replay no está medido: el prefiltro puede descartar estrategias
   que en Replay cumplirían, y dejar pasar otras que no.

@@ -32,6 +32,7 @@ COOLDOWN_WINDOW = 600
 COOLDOWN_SECONDS = 1800
 HEALTH_INTERVAL = 10
 HEALTH_FAILURES = 3
+HEALTH_TIMEOUT = 5
 
 
 def print(*values, sep=' ', end='\n', file=None, flush=False):
@@ -167,7 +168,7 @@ def healthy(port=None, instance=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     request = urllib.request.Request(f'http://127.0.0.1:{port}/api/lab/health', method='GET')
     try:
-        with opener.open(request, timeout=5) as response:
+        with opener.open(request, timeout=HEALTH_TIMEOUT) as response:
             if getattr(response, 'status', None) != 200:
                 return False
             if instance is None:
@@ -312,16 +313,20 @@ def supervise():
                 stop_child(child)
                 return
             failures = 0
-            while child.poll() is None:
+            health_terminated = False
+            while (exit_code := child.poll()) is None:
                 time.sleep(HEALTH_INTERVAL)
                 if load_state().get('stopped'):
                     stop_child(child)
                     return
-                if child.poll() is not None:
+                exit_code = child.poll()
+                if exit_code is not None:
                     break
                 failures = 0 if healthy(None, state.get('instance')) else failures + 1
                 if failures >= HEALTH_FAILURES:
                     # Only the child handle created by this supervisor is signalled here.
+                    logging.warning('Lab health check failed %s times (timeout %ss); terminating', HEALTH_FAILURES, HEALTH_TIMEOUT)
+                    health_terminated = True
                     child.terminate()
                     try:
                         child.wait(timeout=10)
@@ -335,6 +340,8 @@ def supervise():
             return
         if load_state().get('stopped'):
             return
+        if not health_terminated:
+            logging.warning('Lab exited with code %s', exit_code)
         state['restart_count'] += 1
         save_state(state)
         restart_delay(state['restart_count'], history)

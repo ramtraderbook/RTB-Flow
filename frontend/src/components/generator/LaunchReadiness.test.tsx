@@ -21,6 +21,20 @@ it('exposes activity controls on the LLM panel and converts percentage into the 
   expect(screen.getByRole('button', { name: 'Comprobar requisitos' })).toBeInTheDocument()
 })
 
+it('sends an optional experimental PF floor only while filled', () => {
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  const floor = screen.getByRole('spinbutton', { name: 'Piso PF del Cribado (solo experimentos)' })
+  expect(floor).toHaveValue(null)
+  expect(screen.getByText(/solo permite que las casi-candidatas lleguen al Replay/i)).toHaveTextContent(/nunca aprueba/i)
+  expect(screen.getByText(/solo permite que las casi-candidatas lleguen al Replay/i)).toHaveTextContent(/PF del Replay.*mínimo de fitness/i)
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.screening_gates).not.toHaveProperty('prefilter_min_pf')
+  fireEvent.change(floor, { target: { value: '0.85' } })
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.screening_gates).toHaveProperty('prefilter_min_pf', 0.85)
+  fireEvent.change(floor, { target: { value: '' } })
+  expect(buildLLMRunBody(useGeneratorStore.getState().config).run_config.screening_gates).not.toHaveProperty('prefilter_min_pf')
+})
+
 it('rounds displayed percentages and stores an integer floor', () => {
   useGeneratorStore.setState({ config: { ...DEFAULT_CONFIG, screening_gates: { ...DEFAULT_CONFIG.screening_gates, min_active_bucket_pct: 0.07 } } })
   render(<ConfigPanel />)

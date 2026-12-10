@@ -23,7 +23,17 @@ export function ScreeningGateControls() {
           onChange={(e) => setConfig({ screening_gates: { ...gates,
             [key]: key === 'min_trades_floor' ? Math.trunc(Number(e.target.value)) : Number(e.target.value) / (key === 'min_active_bucket_pct' ? 100 : 1) } })} />
       </label>)}
+      <label style={{ flex: '1 1 150px' }}>
+        Piso PF del Cribado (solo experimentos)
+        <input type="number" aria-label="Piso PF del Cribado (solo experimentos)" min={0} max={1} step="any" style={inputStyle}
+          value={gates.prefilter_min_pf ?? ''}
+          onChange={(e) => {
+            const { prefilter_min_pf: _previous, ...otherGates } = gates
+            setConfig({ screening_gates: e.target.value === '' ? otherGates : { ...otherGates, prefilter_min_pf: Number(e.target.value) } })
+          }} />
+      </label>
     </div>
+    <p>Solo permite que las casi-candidatas lleguen al Replay; nunca aprueba. La aprobación sigue requiriendo que el PF del Replay sea mayor o igual al mínimo de fitness.</p>
   </fieldset>
 }
 
