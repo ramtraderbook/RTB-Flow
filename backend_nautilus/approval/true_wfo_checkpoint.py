@@ -14,7 +14,7 @@ from backend_nautilus.analysis.optimization_grid import build_grid_plan
 from backend_nautilus.campaign import authoring
 from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.campaign.driver import brief_execution_argv
-from backend_nautilus.campaign.machine import apply_gate_result
+from backend_nautilus.campaign.machine import apply_gate_result, verify_true_wfo_gate
 from backend_nautilus.campaign.oat_policy import replay_identity
 from backend_nautilus.campaign.optimization_policy import validate_declaration, validate_true_wfo
 from backend_nautilus.campaign.states import CampaignState
@@ -115,13 +115,47 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
     _, release = claim
     ok = False
     try:
+        out = work_dir(results_root, campaign_id, candidate_id, digest)
+        artifact = out / 'true_wfo.json'
+        if artifact.exists():
+            try:
+                saved = artifact.read_bytes()
+                evidence = json.loads(saved)
+                if not isinstance(evidence, dict):
+                    raise ValueError('invalid artifact')
+                terminal = evidence.get('verdict') in ('PASS', 'FAIL')
+                if not terminal and (evidence.get('rule') == 'true-wfo-v1' or 'folds' in evidence):
+                    raise ValueError('existing sealed evidence is not terminal')
+                if terminal:
+                    verdict = Verdict(evidence['verdict'])
+                    progress = json.loads((out / 'progress.json').read_bytes())
+                    if progress.get('identity') != evidence.get('progress_identity'):
+                        raise ValueError('progress identity mismatch')
+                    if evidence.get('replay_identity') != identity:
+                        raise ValueError('replay identity mismatch')
+                    brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
+                    _check_economics(out, evidence, brief)
+                    gate = GateResult(gate_id=GATE_ID, campaign_id=campaign_id, candidate_id=candidate_id,
+                        verdict=verdict, artifact_path=str(artifact), artifact_sha256=hashlib.sha256(saved).hexdigest(),
+                        details={'plan_digest': digest, 'approved_params_sha256': candidate['approved_params_sha256'],
+                                 'true_wfo_evidence': evidence}, produced_at_ms=timestamp)
+                    verify_true_wfo_gate(store, gate)
+                    if artifact.read_bytes() != saved:
+                        raise ValueError('artifact changed during verification')
+                    gate_id = apply_gate_result(store, gate, ts_ms=timestamp)
+                    row = next(row for row in store.list_gate_results(candidate_id) if row['id'] == gate_id)
+                    if row['verdict'] != verdict.value:
+                        raise ValueError(json.loads(row['details_json']).get('reason', 'gate verification failed'))
+                    ok = True
+                    return {'status': 'ADVANCED', 'state': store.get_candidate_full(candidate_id)['state'], 'gate': GATE_ID}
+            except Exception as exc:
+                return {'status': 'BLOCKED', 'state': candidate['state'],
+                        'error': f'true WFO evidence recovery failed: {exc}'}
         staged = stage_validated_yaml(staging_root, staged_name, base_yaml, config['version_id'])
         read_verified_staged_yaml(staged, config['version_id'])
-        out = work_dir(results_root, campaign_id, candidate_id, digest)
         out.mkdir(parents=True, exist_ok=True)
-        artifact = out / 'true_wfo.json'
-        # Never accept an artifact from a previous invocation; progress is retained.
-        artifact.write_text('{"status":"pending"}', encoding='utf-8')
+        # Preserve previous evidence; an unchanged artifact cannot certify this invocation.
+        previous_artifact = artifact.read_bytes() if artifact.exists() else None
         previous = {row['dispatch_id'] for row in store.list_dispatches(campaign_id)}
         try:
             result = runner([sys.executable, str(_PROJECT_ROOT / 'scripts' / 'run_campaign_true_wfo.py'),
@@ -141,6 +175,8 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             if code != 0:
                 raise ValueError(f'wrapper exit {code}')
             raw = artifact.read_bytes()
+            if raw == previous_artifact:
+                raise ValueError('wrapper did not produce fresh evidence')
             evidence = json.loads(raw)
             verdict = Verdict(evidence['verdict'])
             if verdict in (Verdict.PASS, Verdict.FAIL):

@@ -64,10 +64,22 @@ def test_combined_optional_ladder_requires_both_declared_stages(tmp_path, monkey
                        owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(params_json),
                        params_json=params_json)
     monkeypatch.setattr(store, 'get_strategy_version', lambda version: {'yaml_bytes': source})
+    from pathlib import Path
+    folds = _stage_fixture(tmp_path, forward=18)
+    points = folds[0]['points']
+    plan_hash = 'a' * 64
     monkeypatch.setattr('backend_nautilus.analysis.optimization_grid.build_grid_plan',
-                        lambda *args, **kwargs: ({'points': [], 'plan_sha256': 'fixture'}, {}))
+                        lambda *args, **kwargs: ({'points': points, 'plan_sha256': plan_hash}, {}))
     monkeypatch.setattr(true_wfo, 'runtime_engine_provenance', lambda: PROVENANCE)
-    monkeypatch.setattr(true_wfo, 'verify_stage_evidence', lambda *args, **kwargs: (True, 'PASS', None))
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
+    wfo_evidence = true_wfo.build_stage_evidence(
+        campaign_id='c', candidate_id='d', yaml_sha256=hashlib.sha256(source).hexdigest(),
+        plan_sha256=plan_hash, folds=folds, initial_capital=500, read_bytes=lambda p: Path(p).read_bytes())
+    wfo_evidence['base_yaml_sha256'] = hashlib.sha256(source).hexdigest()
+    wfo_evidence['engine_provenance'] = PROVENANCE
+    wfo_evidence['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
+    _bind_progress(wfo_evidence, points, declaration)
+    _bind_dispatches(store, wfo_evidence, points)
     evidence = {'verdict': 'PASS'}
     monkeypatch.setattr(monte_carlo, 'evaluate_candidate', lambda *args: evidence)
     monkeypatch.setattr(monte_carlo, 'input_snapshot', lambda *args: {'digest': 'fixture'})
@@ -86,7 +98,7 @@ def test_combined_optional_ladder_requires_both_declared_stages(tmp_path, monkey
         assert len(store.list_transitions('d')) == before_transitions
 
     assert_rejected_skip('sensitivity', 'WFO_PASSED')
-    apply('true_wfo', {'true_wfo_evidence': {'folds': [{'holding_bound_days': 1}]}})
+    apply('true_wfo', {'true_wfo_evidence': wfo_evidence})
     assert store.get_candidate('d')['state'] == 'TRUE_WFO_PASSED'
     apply('sensitivity')
     assert store.get_candidate('d')['state'] == 'SENSITIVITY_PASSED'
@@ -99,6 +111,40 @@ def test_combined_optional_ladder_requires_both_declared_stages(tmp_path, monkey
     assert [row['to_state'] for row in store.list_transitions('d')] == [
         'TRUE_WFO_PASSED', 'SENSITIVITY_PASSED', 'MONTE_CARLO_PASSED', 'SCENARIOS_PASSED']
     store.close()
+
+
+def _bind_progress(evidence, points, declaration):
+    bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': evidence['yaml_sha256'],
+        'plan_sha256': evidence['plan_sha256'], 'base_yaml_sha256': evidence['base_yaml_sha256'],
+        'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
+        'economics': true_wfo.brief_trial_economics({}), 'initial_capital': 500,
+        'engine_provenance': PROVENANCE, 'replay_identity': 'identity'}
+    evidence['replay_identity'] = 'identity'
+    evidence['progress_identity'] = json.dumps({'points': points, 'declaration': declaration,
+        'is_window': ['2026-01-01', '2026-04-30'], 'bindings': bindings}, sort_keys=True, separators=(',', ':'))
+
+
+def _bind_dispatches(store, evidence, points):
+    from backend_nautilus.campaign.search_cost import dispatch_trial_identity
+    approved = {p['point_id']: p for p in points}
+    economics = true_wfo.brief_trial_economics({})
+    def bind(ref, point, window, kind, trial_class):
+        if trial_class == 'selection':
+            value = json.loads(true_wfo.selection_identity(point, window, economics, kind))
+        else:
+            value = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
+        value.update(point_id=point['point_id'], plan_digest='fixture', replay_identity='identity')
+        ref['dispatch_id'] = store.record_dispatch_started('c', 'd', 'true_wfo', kind,
+            json.dumps(value, sort_keys=True, separators=(',', ':')), trial_class, 0)
+    for fold in evidence['folds']:
+        for point_id, ref in fold['cribado'].items():
+            bind(ref, approved[point_id], fold['train_window'], 'cribado', 'selection')
+        for point_id, result in fold['train'].items():
+            bind(result['metrics'], approved[point_id], fold['train_window'], 'replay', 'selection')
+        if fold['selection']['verdict'] == 'PASS':
+            winner = approved[fold['selection']['winner']['point_id']]
+            for key, window in (('legacy_train', fold['train_window']), ('forward_native', fold['forward_window']), ('forward_legacy', fold['forward_window'])):
+                bind(fold[key]['metrics'], winner, window, 'replay', 'validation')
 
 
 def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
@@ -121,7 +167,8 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
                                        'date_to': train_window[1], 'result_class': 'SCREENING',
                                        'execution_mode': 'compat_fixed_slippage',
                                        'indicator_engine': PROVENANCE['indicator_engine'],
-                                       'cache_stats': {'code_hash': PROVENANCE['cache_code_hash']}})
+                                       'cache_stats': {'code_hash': PROVENANCE['cache_code_hash']},
+                                       'days_requested': 10, 'days_covered': 10, 'days_missing': []})
                    for n, p in enumerate(grid or points)}
         def run(name, point, model, pct):
             metrics = {'total_trades': 10, 'total_pnl_haircut': pct, 'total_pnl_pct_haircut': pct,
@@ -205,6 +252,8 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     evidence['base_yaml_sha256'] = base_hash
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = declaration_hash
+    _bind_progress(evidence, expected['grid_points'], declaration)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     if case == 'missing':
         folds[0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
         evidence['folds'][0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
@@ -237,6 +286,7 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
                         lambda *args, **kwargs: ({'points': expected['grid_points'], 'plan_sha256': plan_hash}, {}))
     store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', (params, 'd'))
     verdict = Verdict.FAIL if case == 'fail' else Verdict.PASS
+    _bind_dispatches(store, evidence, expected['grid_points'])
     gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
                       artifact_path=None, artifact_sha256=None, details={'true_wfo_evidence': evidence}, produced_at_ms=0)
     gate_id = apply_gate_result(store, gate, ts_ms=0)
@@ -314,6 +364,8 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case, monkeypatch):
     evidence['base_yaml_sha256'] = base_hash
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
+    _bind_progress(evidence, plan['points'], declaration)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     if case in ('no_winner', 'missing', 'incomplete'):
         assert folds[0]['selection']['verdict'] == 'FAIL'
         assert evidence['verdict'] == 'FAIL'
@@ -326,6 +378,7 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case, monkeypatch):
     store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?',
                         (params, str(path), 'd'))
     verdict = Verdict.FAIL if case in ('no_winner', 'missing', 'incomplete', 'forged_fail') else Verdict.PASS
+    _bind_dispatches(store, evidence, plan['points'])
     gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
                       artifact_path=None, artifact_sha256=None, details={'true_wfo_evidence': evidence}, produced_at_ms=0)
     gate_id = apply_gate_result(store, gate, ts_ms=0)

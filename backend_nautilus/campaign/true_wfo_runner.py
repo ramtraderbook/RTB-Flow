@@ -51,7 +51,7 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             trial_class = 'selection' if key.startswith(('cribado:', 'train:')) else 'validation'
             trial_identity = (true_wfo.selection_identity(point, window, bindings['economics'], kind)
                               if trial_class == 'selection' else
-                              dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': bindings['economics']}))
+                              dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': true_wfo.brief_trial_economics({'execution': bindings['economics']})}))
             if trial_class == 'selection':
                 selection_identities.append(trial_identity)
             if key in steps:
@@ -68,6 +68,9 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             try:
                 raw = await (spawn_cribado(point, window) if model is None else spawn_replay(point, window, model))
                 result = {'metrics': {'path': raw['metrics_path'], 'sha256': raw['metrics_sha256']}}
+                dispatch_id = getattr(finish, 'dispatch_id', None)
+                if dispatch_id is not None:
+                    result['metrics']['dispatch_id'] = dispatch_id
                 if kind == 'replay':
                     result.update(trades={'path': raw['trades_path'], 'sha256': raw['trades_sha256']},
                                   strategy=raw['strategy'], window=raw['window'],
@@ -98,7 +101,10 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             for point in plan_points:
                 result = await run(f'cribado:{index}:{point["point_id"]}', point, train_window)
                 cribado[point['point_id']] = result['metrics']
-            ordered = true_wfo.order_train(plan_points, {p: json.loads(load(ref)) for p, ref in cribado.items()},
+            cribado_metrics = {p: json.loads(load(ref)) for p, ref in cribado.items()}
+            if not all(true_wfo.complete_cribado_coverage(m, train_window) for m in cribado_metrics.values()):
+                return {'verdict': 'INCONCLUSIVE', 'reason': 'incomplete cribado coverage', 'evidence': None}
+            ordered = true_wfo.order_train(plan_points, cribado_metrics,
                                            policy=bindings['shortlist_policy'], min_trades=bindings['min_trades'])
             points = [by_id[p] for p in ordered]
             train = {}
@@ -149,6 +155,8 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
         keys = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
         evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected,
                                                  initial_capital=bindings['initial_capital'], read_bytes=read_bytes)
+        evidence['replay_identity'] = bindings.get('replay_identity')
+        evidence['progress_identity'] = identity
         evidence['engine_provenance'] = bindings['engine_provenance']
         evidence['base_yaml_sha256'] = bindings['base_yaml_sha256']
         expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,

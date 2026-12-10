@@ -183,6 +183,115 @@ def transition(
     )
 
 
+def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, economics, replay):
+    """Require every evidence run to reference its replay-bound dispatch row."""
+    from backend_nautilus.campaign.search_cost import dispatch_trial_identity
+    from backend_nautilus.campaign.true_wfo import selection_identity
+
+    rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
+    approved = {point['point_id']: point for point in grid}
+    seen = set()
+    def check(ref, point, window, kind, trial_class):
+        dispatch_id = ref.get('dispatch_id')
+        if type(dispatch_id) is not int or dispatch_id in seen:
+            raise ValueError('missing or invalid dispatch identity reference')
+        seen.add(dispatch_id)
+        row = rows.get(dispatch_id)
+        if row is None:
+            raise ValueError('missing dispatch identity row')
+        if (row['campaign_id'] != gate_result.campaign_id or row['candidate_id'] != gate_result.candidate_id
+                or row['stage'] != 'true_wfo' or row['dispatch_type'] != kind
+                or row['trial_class'] != trial_class or row['outcome'] == 'not_started'):
+            raise ValueError('dispatch identity binding mismatch')
+        payload = json.loads(row['trial_identity'])
+        if payload.pop('replay_identity', None) != replay:
+            raise ValueError('dispatch replay identity mismatch or unanchored')
+        if payload.pop('point_id', None) != point['point_id']:
+            raise ValueError('dispatch point identity mismatch')
+        payload.pop('plan_digest', None)
+        if trial_class == 'selection':
+            expected = json.loads(selection_identity(point, window, economics, kind))
+        else:
+            expected = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
+        if payload != expected:
+            raise ValueError('dispatch trial identity mismatch')
+
+    for fold in evidence['folds']:
+        train_window, forward_window = fold['train_window'], fold['forward_window']
+        for point_id, ref in fold['cribado'].items():
+            check(ref, approved[point_id], train_window, 'cribado', 'selection')
+        for point_id, run in fold['train'].items():
+            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection')
+        if fold['selection']['verdict'] == 'PASS':
+            winner = approved[fold['selection']['winner']['point_id']]
+            for key, window in (('legacy_train', train_window), ('forward_native', forward_window),
+                                ('forward_legacy', forward_window)):
+                check(fold[key]['metrics'], winner, window, 'replay', 'validation')
+
+
+def verify_true_wfo_gate(store, gate_result):
+    """Reconstruct and verify the machine's true-WFO evidence bindings."""
+    from pathlib import Path
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, brief_initial_capital, brief_trial_economics, pre_mint_base_yaml, runtime_engine_provenance
+    from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+
+    full = store.get_candidate_full(gate_result.candidate_id)
+    campaign = store.get_campaign_full(gate_result.campaign_id)
+    params_json = full['params_json']
+    if (full['owner_approval_ts_ms'] is None or not full['yaml_sha256']
+            or compute_params_sha256(params_json) != full['approved_params_sha256']):
+        raise ValueError('missing or stale approved bindings')
+    params = json.loads(params_json)
+    declaration = params['true_wfo']
+    validate_true_wfo(declaration, params['optimization'])
+    config = validate_declaration({**params['optimization'], 'shortlist_k': params['optimization'].get('shortlist_k', 2)})
+    version = store.get_strategy_version(full['yaml_sha256'])
+    source = version['yaml_bytes'] if version is not None else Path(full['yaml_path']).read_bytes()
+    if hashlib.sha256(source).hexdigest() != full['yaml_sha256']:
+        raise ValueError('minted YAML mismatch')
+    grid_source = pre_mint_base_yaml(store, gate_result.campaign_id, gate_result.candidate_id, source, full['yaml_sha256'])
+    plan, _ = build_grid_plan(grid_source, config['parameters'], config['max_points'], load_strategy=parse_strategy_dict)
+    specs = folds(campaign['is_from'], campaign['is_to'],
+                  purge_days=declaration['purge_days'], embargo_days=declaration['embargo_days'])
+    expected = {'campaign_id': gate_result.campaign_id, 'candidate_id': gate_result.candidate_id,
+                'yaml_sha256': full['yaml_sha256'],
+                'plan_sha256': plan['plan_sha256'],
+                'base_yaml_sha256': hashlib.sha256(grid_source).hexdigest(),
+                'declaration_sha256': compute_params_sha256(json.dumps(declaration)),
+                'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
+                'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
+                'min_trades': config['min_trades'],
+                'economics': brief_trial_economics(json.loads(campaign['brief_json'])),
+                'engine_provenance': runtime_engine_provenance(),
+                'fold_windows': [{'train_window': [s.is_from, s.is_to],
+                                  'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
+    evidence = gate_result.to_plain_dict()['true_wfo_evidence']
+    from backend_nautilus.campaign.oat_policy import replay_identity
+    current_replay = replay_identity(campaign['is_from'], campaign['is_to'])
+    if evidence.get('replay_identity') != current_replay:
+        raise ValueError('replay identity mismatch')
+    progress_identity = json.loads(evidence['progress_identity'])
+    progress_bindings = progress_identity['bindings']
+    if (progress_bindings.get('replay_identity') != current_replay
+            or progress_identity.get('points') != plan['points']
+            or progress_identity.get('declaration') != declaration
+            or progress_identity.get('is_window') != [campaign['is_from'], campaign['is_to']]
+            or any(progress_bindings.get(k) != expected[k] for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
+            or progress_bindings.get('initial_capital') != brief_initial_capital(json.loads(campaign['brief_json']))):
+        raise ValueError('progress identity mismatch')
+    _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
+    if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+        raise ValueError('holding bound mismatch')
+    ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
+                                                 initial_capital=brief_initial_capital(json.loads(campaign['brief_json'])),
+                                                 read_bytes=lambda path: Path(path).read_bytes())
+    if not ok or derived != gate_result.verdict.value:
+        raise ValueError(reason or 'recorded verdict mismatch')
+
+
 def apply_gate_result(
     store: CampaignStore,
     gate_result: GateResult,
@@ -348,52 +457,8 @@ def apply_gate_result(
     _guard_legal_edge(from_state, to_state)
 
     if gate_result.gate_id == 'true_wfo':
-        from pathlib import Path
-        from backend_nautilus.campaign.authoring import compute_params_sha256
-        from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, brief_initial_capital, pre_mint_base_yaml, runtime_engine_provenance
-        from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
-        from backend_nautilus.analysis.optimization_grid import build_grid_plan
-        from backend_nautilus.signals.strategy_loader import parse_strategy_dict
-
         try:
-            full = store.get_candidate_full(gate_result.candidate_id)
-            campaign = store.get_campaign_full(gate_result.campaign_id)
-            params_json = full['params_json']
-            if (full['owner_approval_ts_ms'] is None or not full['yaml_sha256']
-                    or compute_params_sha256(params_json) != full['approved_params_sha256']):
-                raise ValueError('missing or stale approved bindings')
-            params = json.loads(params_json)
-            declaration = params['true_wfo']
-            validate_true_wfo(declaration, params['optimization'])
-            config = validate_declaration({**params['optimization'], 'shortlist_k': params['optimization'].get('shortlist_k', 2)})
-            version = store.get_strategy_version(full['yaml_sha256'])
-            source = version['yaml_bytes'] if version is not None else Path(full['yaml_path']).read_bytes()
-            if hashlib.sha256(source).hexdigest() != full['yaml_sha256']:
-                raise ValueError('minted YAML mismatch')
-            grid_source = pre_mint_base_yaml(store, gate_result.campaign_id, gate_result.candidate_id, source, full['yaml_sha256'])
-            plan, _ = build_grid_plan(grid_source, config['parameters'], config['max_points'], load_strategy=parse_strategy_dict)
-            specs = folds(campaign['is_from'], campaign['is_to'],
-                          purge_days=declaration['purge_days'], embargo_days=declaration['embargo_days'])
-            expected = {'campaign_id': gate_result.campaign_id, 'candidate_id': gate_result.candidate_id,
-                        'yaml_sha256': full['yaml_sha256'],
-                        'plan_sha256': plan['plan_sha256'],
-                        'base_yaml_sha256': hashlib.sha256(grid_source).hexdigest(),
-                        'declaration_sha256': compute_params_sha256(json.dumps(declaration)),
-                        'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
-                        'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
-                        'min_trades': config['min_trades'],
-                        'economics': json.loads(campaign['brief_json']).get('execution', {}),
-                        'engine_provenance': runtime_engine_provenance(),
-                        'fold_windows': [{'train_window': [s.is_from, s.is_to],
-                                          'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
-            evidence = gate_result.to_plain_dict()['true_wfo_evidence']
-            if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
-                raise ValueError('holding bound mismatch')
-            ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
-                                                         initial_capital=brief_initial_capital(json.loads(campaign['brief_json'])),
-                                                         read_bytes=lambda path: Path(path).read_bytes())
-            if not ok or derived != gate_result.verdict.value:
-                raise ValueError(reason or 'recorded verdict mismatch')
+            verify_true_wfo_gate(store, gate_result)
         except Exception as exc:
             error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
                             details={**gate_result.to_plain_dict(),

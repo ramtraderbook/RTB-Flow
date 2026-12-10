@@ -39,7 +39,8 @@ def harness(tmp_path):
                    'indicator_engine': bindings['engine_provenance']['indicator_engine'],
                    'cache_stats': {'code_hash': bindings['engine_provenance']['cache_code_hash']} }
         if model is None:
-            metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage')
+            metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage',
+                           days_requested=10, days_covered=10, days_missing=[])
             metrics.pop('exit_model')
             metrics.pop('native_open_trades')
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
@@ -149,7 +150,8 @@ def test_happy_path_and_dispatch_classes(harness):
     assert all(d['stage'] == 'true_wfo' and d['outcome'] == 'PASS' for d in dispatches)
     assert json.loads(dispatches[0]['identity_json']) == {
         'yaml_sha256': 'a' * 64, 'window_from': calls[0][2][0], 'window_to': calls[0][2][1],
-        'execution_config': {'capital': 1000.0, 'maker_fees_pct': 0.02}, 'dispatch_type': 'cribado',
+        'execution_config': {'capital': 1000.0, 'leverage': 5.0, 'fees_pct': 0.055,
+                             'maker_fees_pct': 0.02, 'slippage_pct': 0.01}, 'dispatch_type': 'cribado',
     }
 
 

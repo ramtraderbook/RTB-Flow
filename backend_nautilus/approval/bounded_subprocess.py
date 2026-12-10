@@ -24,7 +24,7 @@ class BoundedSubprocessRunner:
 
     def __call__(
         self, args: list[str] | tuple[str, ...], *, cwd: str | Path,
-        text: bool, capture_output: bool, check: bool,
+        text: bool, capture_output: bool, check: bool, on_spawn=None,
     ) -> subprocess.CompletedProcess[str]:
         if text is not True or capture_output is not True or check is not False:
             raise ValueError("bounded runner requires text=True, capture_output=True, check=False")
@@ -34,6 +34,8 @@ class BoundedSubprocessRunner:
                 args, cwd=cwd, run_timeout_s=self.run_timeout_s,
                 cleanup_timeout_s=self.cleanup_timeout_s, stdout=stdout, stderr=stderr,
             ) as process:
+                if on_spawn is not None:
+                    on_spawn(process.pid)
                 returncode = process.wait()
             return subprocess.CompletedProcess(
                 args, returncode, _read_text(stdout), _read_text(stderr),

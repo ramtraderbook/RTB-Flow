@@ -257,6 +257,7 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
         db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?, "
                    "approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
     monkeypatch.setattr(execution.true_wfo_checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
     provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                   'cache_code_hash': 'hash', 'nautilus_version': 'test'}
@@ -287,6 +288,8 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
                 provenance = wrapper.engine_identity()
                 metrics['indicator_engine'] = provenance['indicator_engine']
                 metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
+                if crib:
+                    metrics.update(days_requested=10, days_covered=10, days_missing=[])
                 out = Path(g('--output'))
                 from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
                 timestamp = _date_str_to_epoch_ms(g('--from'))

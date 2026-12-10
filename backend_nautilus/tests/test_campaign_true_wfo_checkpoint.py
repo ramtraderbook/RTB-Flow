@@ -32,6 +32,7 @@ def env(tmp_path, monkeypatch):
                         (params, str(minted), 'd'))
     store._conn.commit()
     monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
     monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
     provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                   'cache_code_hash': 'hash', 'nautilus_version': 'test'}
@@ -80,6 +81,7 @@ class WrapperRunner:
             metrics['indicator_engine'] = provenance['indicator_engine']
             metrics['cache_stats'] = {'code_hash': provenance['cache_code_hash']}
             if crib:
+                metrics.update(days_requested=10, days_covered=10, days_missing=[])
                 for key in ('maker_fees_pct', 'exit_model', 'native_open_trades'):
                     metrics.pop(key)
             out = Path(g('--output'))
@@ -146,6 +148,61 @@ def test_failed_gate_commit_does_not_finalize_dispatches(env, monkeypatch):
     assert env[2].list_dispatches('c')
     assert all(row['outcome'] is None for row in env[2].list_dispatches('c'))
     assert env[2].get_candidate('d')['state'] == 'WFO_PASSED'
+
+
+@pytest.mark.parametrize('pnl,expected', [(10, 'TRUE_WFO_PASSED'), (-10, 'CANDIDATE_REJECTED')])
+def test_interrupted_terminal_evidence_recovers_without_dispatch(env, monkeypatch, pnl, expected):
+    original = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs):
+        raise RuntimeError('interrupted before commit')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted before commit'):
+        run(env, WrapperRunner(pnl=pnl), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    before = artifact.read_bytes()
+    count = len(env[2].list_dispatches('c'))
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    def no_wrapper(*args, **kwargs):
+        pytest.fail('must not dispatch wrapper')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'ADVANCED' and result['state'] == expected
+    assert artifact.read_bytes() == before
+    assert len(env[2].list_dispatches('c')) == count
+
+
+@pytest.mark.parametrize('case', ['tamper', 'provenance', 'verdict', 'stripped'])
+def test_interrupted_terminal_evidence_refuses_invalid_without_dispatch(env, monkeypatch, case):
+    original = checkpoint.apply_gate_result
+    def interrupted(*args, **kwargs):
+        raise RuntimeError('interrupted before commit')
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', interrupted)
+    with pytest.raises(RuntimeError, match='interrupted before commit'):
+        run(env, WrapperRunner(), [])
+    artifact = next((env[0] / 'results').rglob('true_wfo.json'))
+    if case == 'tamper':
+        evidence = json.loads(artifact.read_bytes())
+        evidence['folds'][0]['selection']['winner']['point_id'] = 'foreign'
+        artifact.write_text(json.dumps(evidence))
+    elif case in ('verdict', 'stripped'):
+        evidence = json.loads(artifact.read_bytes())
+        evidence['verdict'] = 'INCONCLUSIVE'
+        if case == 'stripped':
+            evidence.pop('rule')
+        artifact.write_text(json.dumps(evidence))
+    else:
+        monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance',
+            lambda: {'indicator_engine': {'selection': 'foreign', 'artifact_sha256': 'foreign'},
+                     'cache_code_hash': 'hash', 'nautilus_version': 'test'})
+    before = artifact.read_bytes()
+    count = len(env[2].list_dispatches('c'))
+    monkeypatch.setattr(checkpoint, 'apply_gate_result', original)
+    def no_wrapper(*args, **kwargs):
+        pytest.fail('must not dispatch wrapper')
+    result = run(env, no_wrapper, [])
+    assert result['status'] == 'BLOCKED' and result['state'] == 'WFO_PASSED'
+    assert 'evidence' in result['error'].lower()
+    assert artifact.read_bytes() == before
+    assert len(env[2].list_dispatches('c')) == count
 
 
 def test_optimized_candidate_uses_frozen_pre_mint_grid(env):

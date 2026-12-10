@@ -1159,7 +1159,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
     """Rebuild the machine's approved bindings before projecting any fold data."""
     from backend_nautilus.campaign.authoring import compute_params_sha256
     from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
-    from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability, brief_initial_capital, pre_mint_base_yaml
+    from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability, brief_initial_capital, brief_trial_economics, pre_mint_base_yaml
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
@@ -1188,7 +1188,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                     'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
                     'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
                     'min_trades': config['min_trades'],
-                    'economics': json.loads(campaign['brief_json']).get('execution', {}),
+                    'economics': brief_trial_economics(json.loads(campaign['brief_json'])),
                     'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                       'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
         evidence = details['true_wfo_evidence']
@@ -1210,7 +1210,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
         axes = list(config['parameters'])
         trials = set()
         for fold in evidence['folds']:
-            trials.update((point['yaml_sha256'], *fold['train_window']) for point in plan['points'])
+            trials.update(fold['selection_identities'])
             winner = fold['selection']['winner']
             item = {'train_window': fold['train_window'], 'forward_window': fold['forward_window'],
                     'selected_point_id': winner['point_id'] if winner else None,
