@@ -27,7 +27,7 @@ Evidence base: prod DB read-only (Desktop `rtbflow.db`), Engram obs 15741.
 - T8 — S3, S4 — preflight/admission follow-ups: JD-A-005, JD-A-006, JD-B-004 (realistic estimate vs worst-case bound), JD-A-007/JD-B-006 (admission hash unchanged when nothing excluded), JD-A-014/JD-B-005 (stop reason in LLMSummaryBar) — worker — commit: `53208bc6`, `005ef319`
 - T9 — S4 — coverage follow-ups: JD-B-002 (OI-derived keys), JD-A-008 (CLI), JD-A-009/JD-B-007 (warmup and cache state), JD-A-010, JD-A-011, JD-A-012, JD-B-008 — worker — commit: `e3e2ecd2`, `fd8a04f8`, `452e649a`
 - T10 — S3, S4 — first independent verification PARTIALs (unguarded retry untouched, fail-closed checkpoint, PoolTimeout, legacy admission retry, CLI paths) — worker — commit: `6fbd326d`, `565f8eee`
-- T11 — S3, S4 — second verification (new admissions store empty exclusions, bare CLI resume rechecks coverage, checkpoint failure stops planner/critic, unguarded errors intact) + verifier regression tests — worker — commit: `19d041ec`, pending tests
+- T11 — S3, S4 — second verification (new admissions store empty exclusions, bare CLI resume rechecks coverage, checkpoint failure stops planner/critic, unguarded errors intact) + verifier regression tests — worker — commit: `19d041ec`, `35671a29` (regression tests)
 
 ## Log
 
