@@ -358,8 +358,15 @@ def apply_gate_result(
             gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
                                   details={**gate_result.to_plain_dict(),
                                            'reason': f'replay snapshot verification failed: {exc}'})
+    if (gate_result.gate_id == 'true_wfo' and gate_result.verdict is Verdict.INCONCLUSIVE
+            and 'true_wfo_evidence' in gate_result.details):
+        try:
+            verify_true_wfo_gate(store, gate_result)
+        except Exception as exc:
+            gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                                  details={**gate_result.to_plain_dict(), 'reason': f'true WFO evidence verification failed: {exc}'})
     details_json = json.dumps(gate_result.to_plain_dict())
-
+ 
     if gate_result.verdict in (Verdict.INCONCLUSIVE, Verdict.ENGINE_ERROR):
         if gate_result.gate_id not in GATE_TARGETS:
             raise GateOwnershipError(

@@ -15,19 +15,20 @@ def folds(start, end, *, purge_days, embargo_days):
                           oos_days=5, purge_days=purge_days, embargo_days=embargo_days)
 
 
-def estimate_budget(points, margin, *, replay_seconds_per_day=100, cribado_seconds_per_point=20):
+def estimate_budget(points, margin, *, replay_seconds_per_day=161, cribado_seconds_per_point=20, fixed_overhead_s=600):
     if type(points) is not int or not 1 <= points <= 50:
         raise ValueError('points must be between 1 and 50')
-    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (margin, replay_seconds_per_day, cribado_seconds_per_point)) or not replay_seconds_per_day or not cribado_seconds_per_point:
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (margin, replay_seconds_per_day, cribado_seconds_per_point, fixed_overhead_s)) or not replay_seconds_per_day or not cribado_seconds_per_point:
         raise ValueError('invalid budget inputs')
-    return 3 * (points * cribado_seconds_per_point + 40 * replay_seconds_per_day) * (1 + margin)
+    # K=2 native train replays, one legacy train, and two forward replays.
+    return round(3 * (points * cribado_seconds_per_point + 40 * replay_seconds_per_day + 5 * fixed_overhead_s) * (1 + margin), 9)
 
 
-def budget_admitted(points, margin, limit, *, replay_seconds_per_day=100, cribado_seconds_per_point=20):
+def budget_admitted(points, margin, limit, *, replay_seconds_per_day=161, cribado_seconds_per_point=20, fixed_overhead_s=600):
     if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
         raise ValueError('invalid budget limit')
     return estimate_budget(points, margin, replay_seconds_per_day=replay_seconds_per_day,
-                           cribado_seconds_per_point=cribado_seconds_per_point) <= limit
+                           cribado_seconds_per_point=cribado_seconds_per_point, fixed_overhead_s=fixed_overhead_s) <= limit
 
 
 def complete_cribado_coverage(metrics, window):

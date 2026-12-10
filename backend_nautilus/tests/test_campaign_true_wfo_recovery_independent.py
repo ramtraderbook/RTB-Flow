@@ -263,7 +263,7 @@ def test_library_recovers_after_owner_death_with_real_stage_store(inputs, monkey
             assert code == 0
             raise RuntimeError('simulated owner death after publication')
     monkeypatch.setattr(execution, 'BoundedSubprocessRunner', DyingRunner)
-    inputs.update(run_timeout_s=20000, max_steps=1)
+    inputs.update(run_timeout_s=50000, max_steps=1)
     first = asyncio.run(execution.execute_library(**inputs))
     assert first['status'] == 'BLOCKED'
     artifact = next((inputs['results_root']).rglob('true_wfo.json'))

@@ -106,6 +106,12 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
     plan, _ = build_grid_plan(grid_yaml, optimization['parameters'], optimization['max_points'], load_strategy=_load_strategy)
     identity = replay_identity(*window)
     digest = plan_digest(plan['plan_sha256'], window, identity, candidate['approved_params_sha256'])
+    from backend_nautilus.campaign.true_wfo import budget_admitted, estimate_budget
+    projected = estimate_budget(len(plan['points']), declaration['budget_margin'])
+    budget_error = f'true WFO budget exceeded: projected {projected:.1f}s exceeds --run-timeout-s {run_timeout_s}s'
+    artifact = work_dir(results_root, campaign_id, candidate_id, digest) / 'true_wfo.json'
+    if not artifact.exists() and not budget_admitted(len(plan['points']), declaration['budget_margin'], run_timeout_s):
+        return {'status': 'BLOCKED', 'state': candidate['state'], 'error': budget_error}
     blocked = preflight()
     if blocked is not None:
         return blocked
@@ -123,7 +129,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 evidence = json.loads(saved)
                 if not isinstance(evidence, dict):
                     raise ValueError('invalid artifact')
-                terminal = evidence.get('verdict') in ('PASS', 'FAIL')
+                terminal = evidence.get('verdict') in ('PASS', 'FAIL', 'INCONCLUSIVE') and evidence.get('rule') == 'true-wfo-v1'
                 if not terminal and (evidence.get('rule') == 'true-wfo-v1' or 'folds' in evidence):
                     raise ValueError('existing sealed evidence is not terminal')
                 if terminal:
@@ -147,10 +153,14 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                     if row['verdict'] != verdict.value:
                         raise ValueError(json.loads(row['details_json']).get('reason', 'gate verification failed'))
                     ok = True
+                    if verdict is Verdict.INCONCLUSIVE:
+                        return {'status': 'BLOCKED', 'state': candidate['state'], 'error': 'true WFO: INCONCLUSIVE'}
                     return {'status': 'ADVANCED', 'state': store.get_candidate_full(candidate_id)['state'], 'gate': GATE_ID}
             except Exception as exc:
                 return {'status': 'BLOCKED', 'state': candidate['state'],
                         'error': f'true WFO evidence recovery failed: {exc}'}
+        if not budget_admitted(len(plan['points']), declaration['budget_margin'], run_timeout_s):
+            return {'status': 'BLOCKED', 'state': candidate['state'], 'error': budget_error}
         staged = stage_validated_yaml(staging_root, staged_name, base_yaml, config['version_id'])
         read_verified_staged_yaml(staged, config['version_id'])
         out.mkdir(parents=True, exist_ok=True)
@@ -179,7 +189,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                 raise ValueError('wrapper did not produce fresh evidence')
             evidence = json.loads(raw)
             verdict = Verdict(evidence['verdict'])
-            if verdict in (Verdict.PASS, Verdict.FAIL):
+            if verdict in (Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE) and evidence.get('rule') == 'true-wfo-v1':
                 brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
                 _check_economics(out, evidence, brief)
                 details['true_wfo_evidence'] = evidence
@@ -205,8 +215,11 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             if (dispatch['dispatch_id'] not in previous and dispatch['candidate_id'] == candidate_id
                     and dispatch['stage'] == GATE_ID and dispatch['outcome'] is None):
                 store.record_dispatch_outcome(dispatch['dispatch_id'],
-                                              'PASS' if actual in ('PASS', 'FAIL') else 'ENGINE_ERROR', timestamp)
+                                              'PASS' if actual in ('PASS', 'FAIL', 'INCONCLUSIVE') and 'true_wfo_evidence' in details else 'ENGINE_ERROR', timestamp)
         ok = actual in ('PASS', 'FAIL')
+        if actual == 'INCONCLUSIVE' and 'true_wfo_evidence' in details:
+            ok = True
+            return {'status': 'BLOCKED', 'state': store.get_candidate_full(candidate_id)['state'], 'error': 'true WFO: INCONCLUSIVE'}
         state = store.get_candidate_full(candidate_id)['state']
         if not ok:
             return {'status': 'BLOCKED', 'state': state, 'error': f'true WFO: {actual}'}

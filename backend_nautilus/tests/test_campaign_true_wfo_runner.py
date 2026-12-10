@@ -41,6 +41,8 @@ def harness(tmp_path):
         if model is None:
             metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage',
                            days_requested=10, days_covered=10, days_missing=[])
+            if state.get('missing_coverage') and point['point_id'] == 'p0001':
+                metrics.update(days_covered=9, days_missing=[window[0]])
             metrics.pop('exit_model')
             metrics.pop('native_open_trades')
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
@@ -73,7 +75,8 @@ def harness(tmp_path):
             entry['outcome'] = outcome
         return finish
 
-    def invoke(limit=20000):
+    def invoke(limit=50000):
+        bindings['shortlist_policy'] = state.get('policy', 'cribado-rank-v2')
         return asyncio.run(run_true_wfo(plan_points=points, declaration=declaration,
             is_window=['2026-01-01', '2026-04-30'], bindings=bindings, spawn_cribado=cribado,
             spawn_replay=replay, record_dispatch=record, progress=progress, budget_limit_s=limit,
@@ -268,6 +271,23 @@ def test_train_open_position_cannot_verify(harness, kind):
     path.write_bytes(raw)
     run['metrics']['sha256'] = hashlib.sha256(raw).hexdigest()
     assert not verify(result)[0]
+
+
+def test_budget_estimate_includes_fixed_wfo_overheads():
+    # Three folds, two grid screenings, two native train replays, one legacy
+    # train replay and two five-day forward replays per fold.
+    assert true_wfo.estimate_budget(2, 0.1) == pytest.approx(
+        3 * (2 * 20 + 40 * 161 + 5 * 600) * 1.1)
+
+
+def test_plateau_refuses_incomplete_grid_coverage_before_ranking(harness):
+    invoke, _, calls, dispatches, _, state = harness
+    state.update(policy='cribado-plateau-v1', missing_coverage=True)
+    result = invoke()
+    assert result['verdict'] == 'INCONCLUSIVE'
+    assert result['reason'] == 'incomplete cribado coverage'
+    assert [call[0] for call in calls] == ['cribado', 'cribado']
+    assert len(dispatches) == 2
 
 
 def test_budget_refusal_has_no_side_effects(harness):

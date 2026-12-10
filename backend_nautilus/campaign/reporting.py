@@ -1377,7 +1377,8 @@ def build_candidate_status_report(
 
         integrity_checked = False
         true_wfo_public = None
-        if gate_id == 'true_wfo' and stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value):
+        if gate_id == 'true_wfo' and (stored_verdict in (Verdict.PASS.value, Verdict.FAIL.value)
+                                      or stored_verdict == Verdict.INCONCLUSIVE.value and 'true_wfo_evidence' in details):
             if row['artifact_path'] is not None or row['artifact_sha256'] is not None:
                 try:
                     artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))

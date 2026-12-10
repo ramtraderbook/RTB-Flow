@@ -21,7 +21,7 @@ def setup(tmp_path, monkeypatch):
         return {'indicator_engine': {'selection': selection, 'artifact_sha256': selection},
                 'cache_code_hash': 'hash-' + selection, 'nautilus_version': 'test'}
     monkeypatch.setattr(wrapper, 'engine_identity', provenance)
-    args = Namespace(yaml=str(source), opt_json=json.dumps({'parameters': {'a': {'step': 1, 'n_steps': 1}}, 'max_points': 50, 'shortlist_k': 2}), true_wfo_json=json.dumps({'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}), is_from='2026-01-01', is_to='2026-04-30', out_dir=str(tmp_path / 'out'), capital=1000, leverage=2, run_timeout_s=20000)
+    args = Namespace(yaml=str(source), opt_json=json.dumps({'parameters': {'a': {'step': 1, 'n_steps': 1}}, 'max_points': 50, 'shortlist_k': 2}), true_wfo_json=json.dumps({'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}), is_from='2026-01-01', is_to='2026-04-30', out_dir=str(tmp_path / 'out'), capital=1000, leverage=2, run_timeout_s=50000)
     return args
 
 
@@ -82,12 +82,13 @@ def test_engine_change_rejects_progress(setup, monkeypatch):
     assert json.loads(Path(setup.out_dir, 'progress.json').read_text())['identity'] == original
 
 
-def test_budget_refusal_launches_nothing(setup):
+def test_budget_refusal_launches_nothing(setup, capsys):
     setup.run_timeout_s = 1
     runner = Runner()
-    assert wrapper.execute(setup, runner) == 0
+    assert wrapper.execute(setup, runner) == 1
     assert not runner.calls
-    assert json.loads(Path(setup.out_dir, 'true_wfo.json').read_text())['reason'] == 'budget'
+    assert not Path(setup.out_dir).exists()
+    assert 'budget' in capsys.readouterr().err.lower()
 
 
 def test_ledger_and_launch_refusal(setup, monkeypatch):

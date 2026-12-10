@@ -50,8 +50,9 @@ def env(tmp_path, monkeypatch):
 
 
 class WrapperRunner:
-    def __init__(self, *, pnl=10, mismatch=False, interrupt=False):
+    def __init__(self, *, pnl=10, mismatch=False, interrupt=False, low_forward=False):
         self.pnl, self.mismatch, self.interrupt = pnl, mismatch, interrupt
+        self.low_forward = low_forward
         self.children = 0
 
     def __call__(self, command, **kwargs):
@@ -87,7 +88,9 @@ class WrapperRunner:
             out = Path(g('--output'))
             from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
             timestamp = _date_str_to_epoch_ms(g('--from'))
-            trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10).encode()
+            count = 9 if self.low_forward and not crib and _date_str_to_epoch_ms(g('--to')) - timestamp == 4 * 86400000 else 10
+            metrics['total_trades'] = count
+            trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * count).encode()
             (out / 'trades.json').write_bytes(trades)
             metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
             (out / 'metrics.json').write_text(json.dumps(metrics))
@@ -95,13 +98,13 @@ class WrapperRunner:
         return SimpleNamespace(returncode=wrapper.execute(args, child))
 
 
-def run(env, runner, released):
+def run(env, runner, released, timeout=50000):
     root, db, store, sha = env
     return checkpoint.run_checkpoint(store=store, db_path=db, campaign_id='c', candidate_id='d',
         config_id='config', config={'version_id': sha}, base_yaml=SOURCE,
         staging_root=root / 'staging', results_root=root / 'results', staged_name='campaign_x',
         runner=runner, timestamp=5, actor='test', preflight=lambda: None,
-        claim_run=lambda digest: (None, released.append), run_timeout_s=20000)
+        claim_run=lambda digest: (None, released.append), run_timeout_s=timeout)
 
 
 @pytest.mark.parametrize('pnl,expected', [(10, 'TRUE_WFO_PASSED'), (-10, 'CANDIDATE_REJECTED')])
@@ -117,6 +120,41 @@ def test_verdict_and_ledger_finalization(env, monkeypatch, pnl, expected):
     assert result['state'] == expected
     assert released == [True]
     assert all(row['outcome'] == 'PASS' for row in store.list_dispatches('c'))
+
+
+def test_budget_refusal_before_claim_or_output(env):
+    root, _, store, _ = env
+    released = []
+    runner = WrapperRunner()
+    result = run(env, runner, released, timeout=1)
+    assert result['status'] == 'BLOCKED' and 'budget' in result['error'].lower()
+    assert runner.children == 0 and not released
+    assert not (root / 'staging').exists() and not (root / 'results').exists()
+    assert not store.list_dispatches('c') and not store.list_gate_results('d')
+
+
+def test_inconclusive_sealed_evidence_is_retained_and_reported(env):
+    from backend_nautilus.campaign.reporting import build_candidate_status_report
+    store = env[2]
+    result = run(env, WrapperRunner(low_forward=True), [])
+    assert result['status'] == 'BLOCKED'
+    row = store.list_gate_results('d')[-1]
+    assert row['verdict'] == 'INCONCLUSIVE'
+    evidence = json.loads(row['details_json'])['true_wfo_evidence']
+    assert evidence == json.loads(Path(row['artifact_path']).read_bytes())
+    dispatches = store.list_dispatches('c')
+    assert len(dispatches) == 24 and all(d['outcome'] == 'PASS' for d in dispatches)
+    # The fixture seeds WFO_PASSED directly; provide its prior transition so
+    # the public report's gate-owned-state invariant remains enforced.
+    prior = store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='prior_wfo',
+        verdict='PASS', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=1)
+    store._conn.execute("INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,gate_result_id) VALUES (?,?,?,?,?,?,?)",
+                        ('c', 'd', 'REPLAY_PASSED', 'WFO_PASSED', 1, 'test', prior))
+    store._conn.commit()
+    report = build_candidate_status_report(store, campaign_id='c', candidate_id='d')
+    panel = next(stage for stage in report.stages if stage.gate_id == 'true_wfo')
+    assert panel.verdict == 'INCONCLUSIVE' and panel.integrity_checked
+    assert panel.details['verdict'] == 'INCONCLUSIVE'
 
 
 def test_mismatched_economics_is_engine_error(env):

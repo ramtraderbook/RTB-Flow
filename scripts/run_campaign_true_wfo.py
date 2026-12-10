@@ -86,6 +86,9 @@ def execute(args, runner=None):
             with CampaignStore(context[0], read_only=True) as store:
                 grid_source = pre_mint_base_yaml(store, context[1], context[2], source, candidate['yaml_sha256'])
         plan, files = build_grid_plan(grid_source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
+        from backend_nautilus.campaign.true_wfo import budget_admitted, estimate_budget
+        if not budget_admitted(len(plan['points']), declaration['budget_margin'], args.run_timeout_s):
+            raise ValueError(f"true WFO budget exceeded: projected {estimate_budget(len(plan['points']), declaration['budget_margin']):.1f}s exceeds --run-timeout-s {args.run_timeout_s}s")
         identity = replay_identity(args.is_from, args.is_to)
         from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
         economics = brief_trial_economics(brief if brief is not None else {'execution': {
@@ -99,7 +102,7 @@ def execute(args, runner=None):
             previous = json.loads(artifact.read_bytes())
             if not isinstance(previous, dict):
                 raise ValueError('invalid existing true WFO artifact')
-            if previous.get('rule') == 'true-wfo-v1' and previous.get('verdict') in ('PASS', 'FAIL'):
+            if previous.get('rule') == 'true-wfo-v1' and previous.get('verdict') in ('PASS', 'FAIL', 'INCONCLUSIVE'):
                 raise ValueError('existing terminal true WFO evidence')
         out.mkdir(parents=True, exist_ok=True)
         progress_path = out / 'progress.json'

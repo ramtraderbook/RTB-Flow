@@ -311,7 +311,7 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
     monkeypatch.setattr(execution, 'BoundedSubprocessRunner', Runner)
     monkeypatch.setattr(execution, 'CampaignDriver', Driver)
     monkeypatch.setattr(execution, 'run_preflight', lambda *a, **kw: {'ok': True, 'items': []})
-    inputs.update(max_steps=2, run_timeout_s=20000)
+    inputs.update(max_steps=2, run_timeout_s=50000)
     result = asyncio.run(execute_library(**inputs))
     assert result['status'] == 'STEP_LIMIT' and result['state'] == 'SENSITIVITY_PASSED'
     assert len(calls) == 24
