@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -135,23 +136,60 @@ class TapeRecorder:
         return segments[0][0] if segments else None
 
     def read_contiguous(self, day, from_id):
-        rows = []
+        tables = []
         expected = int(from_id)
         for first, last, path in self._segments(day):
             if last < expected:
                 continue
             if first > expected:
                 break
-            frame = pq.read_table(path).to_pandas()
-            for row in frame.to_dict('records'):
-                trade_id = int(row['agg_trade_id'])
-                if trade_id < expected:
-                    continue
-                if trade_id != expected:
-                    return pd.DataFrame(rows, columns=_SCHEMA.names)
-                rows.append(row)
-                expected += 1
-        return pd.DataFrame(rows, columns=_SCHEMA.names)
+            table = pq.read_table(path)
+            n = table.num_rows
+            if n == 0:
+                continue
+            id_col = table.column('agg_trade_id')
+            if id_col.null_count > 0:
+                raise ValueError(f'agg_trade_id contains null values in {path}')
+            ids = id_col.to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            pos = 0
+            stopped = False
+            while pos < n:
+                tail = ids[pos:]
+                ge = tail >= expected
+                if not ge.any():
+                    break
+                start = pos + int(np.argmax(ge))
+                if ids[start] != expected:
+                    stopped = True
+                    break
+                run = ids[start:]
+                if len(run) == 1:
+                    tables.append(table.slice(start, 1))
+                    expected += 1
+                    break
+                diffs = np.diff(run)
+                non_step = diffs != 1
+                if not non_step.any():
+                    tables.append(table.slice(start, len(run)))
+                    expected += len(run)
+                    break
+                run_len = int(np.argmax(non_step)) + 1
+                tables.append(table.slice(start, run_len))
+                expected += run_len
+                next_pos = start + run_len
+                if ids[next_pos] > expected:
+                    stopped = True
+                    break
+                pos = next_pos
+            if stopped:
+                break
+        if not tables:
+            return pd.DataFrame(columns=_SCHEMA.names)
+        combined = tables[0] if len(tables) == 1 else pa.concat_tables(tables, promote_options='permissive')
+        frame = combined.to_pandas()
+        if list(frame.columns) != _SCHEMA.names:
+            frame = frame.reindex(columns=_SCHEMA.names)
+        return frame
 
     def state(self):
         today = datetime.now(timezone.utc).date().isoformat()

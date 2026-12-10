@@ -285,3 +285,307 @@ def test_invalid_file_and_errors_retry(tmp_path):
     job.run_once()
     assert job.health()['last_error'] and calls == []
     assert (folder / '2026-01-02.parquet').read_bytes() == b'invalid'
+
+
+def _make_tape_and_dv(tmp_path, dv_frame, tape_rows, *, day='2026-03-10'):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from backend_nautilus.live.tape_recorder import _SCHEMA
+
+    data = tmp_path / 'data'
+    target = data / 'btcusdt' / 'aggTrades' / f'{day}.parquet'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dv_frame.to_parquet(target, index=False)
+    tape_dir = data / 'btcusdt' / 'aggTrades_tape' / day
+    tape_dir.mkdir(parents=True, exist_ok=True)
+    if tape_rows:
+        first_id = int(tape_rows[0]['agg_trade_id'])
+        last_id = int(tape_rows[-1]['agg_trade_id'])
+        seg = tape_dir / f'seg-{first_id}-{last_id}.parquet'
+        pq.write_table(pa.Table.from_pylist(tape_rows, schema=_SCHEMA), seg)
+    job = DailyMaintenance(data, tmp_path / 'state', latest=lambda: {'day': day, 'id': 0},
+                           extend=lambda: None, today=lambda: date(2026, 3, 11))
+    return job, target
+
+
+def _base_dv_frame(n=5):
+    return pd.DataFrame({
+        'agg_trade_id': [100 + i for i in range(n)],
+        'price': [50000.0 + i for i in range(n)],
+        'quantity': [0.1 * (i + 1) for i in range(n)],
+        'first_trade_id': [1000 + i for i in range(n)],
+        'last_trade_id': [1000 + i for i in range(n)],
+        'timestamp': [1773100800000 + i * 1000 for i in range(n)],
+        'is_buyer_maker': [bool(i % 2) for i in range(n)],
+    })
+
+
+def test_compare_tape_mismatch_precedence(tmp_path):
+    # Case 1: Earlier row beats later row regardless of field order (row 1 is_buyer_maker beats row 2 price and row 3 missing id).
+    dv = _base_dv_frame(5)
+    tape_rows = dv.to_dict('records')
+    tape_rows[1]['is_buyer_maker'] = not tape_rows[1]['is_buyer_maker']
+    tape_rows[2]['price'] += 10.0
+    dv_missing_3 = dv[dv['agg_trade_id'] != 103].reset_index(drop=True)
+    job, target = _make_tape_and_dv(tmp_path / 'c1', dv_missing_3, tape_rows)
+    res = job._compare_tape('2026-03-10', target)
+    assert res == {
+        'status': 'mismatch',
+        'id': 101,
+        'field': 'is_buyer_maker',
+        'coverage': {'first_id': 100, 'last_id': 101, 'rows_compared': 2, 'dv_rows': 4},
+    }
+
+    # Case 2: Earlier field beats later field on the same row (quantity beats timestamp on row 1).
+    tape_rows2 = dv.to_dict('records')
+    tape_rows2[1]['quantity'] += 5.0
+    tape_rows2[1]['timestamp'] += 500
+    job2, target2 = _make_tape_and_dv(tmp_path / 'c2', dv, tape_rows2)
+    res2 = job2._compare_tape('2026-03-10', target2)
+    assert res2 == {
+        'status': 'mismatch',
+        'id': 101,
+        'field': 'quantity',
+        'coverage': {'first_id': 100, 'last_id': 101, 'rows_compared': 2, 'dv_rows': 5},
+    }
+
+    # Case 3: Missing agg_trade_id beats field mismatch (and missing required column) on the same row.
+    dv_no_100 = dv[dv['agg_trade_id'] != 100].drop(columns=['price']).reset_index(drop=True)
+    tape_rows3 = dv.to_dict('records')
+    job3, target3 = _make_tape_and_dv(tmp_path / 'c3', dv_no_100, tape_rows3)
+    res3 = job3._compare_tape('2026-03-10', target3)
+    assert res3 == {
+        'status': 'mismatch',
+        'id': 100,
+        'field': 'agg_trade_id',
+        'coverage': {'first_id': 100, 'last_id': 100, 'rows_compared': 1, 'dv_rows': 4},
+    }
+
+
+def test_compare_tape_missing_columns_and_nan_semantics(tmp_path):
+    # Missing optional columns (first_trade_id, last_trade_id) -> match.
+    dv = _base_dv_frame(4)
+    tape_rows = dv.to_dict('records')
+    job_opt, target_opt = _make_tape_and_dv(
+        tmp_path / 'opt', dv.drop(columns=['first_trade_id', 'last_trade_id']), tape_rows
+    )
+    assert job_opt._compare_tape('2026-03-10', target_opt)['status'] == 'match'
+
+    # Missing required column (quantity) -> mismatch at row 0 even if price mismatches at row 2.
+    tape_rows_req = dv.to_dict('records')
+    tape_rows_req[2]['price'] += 1.0
+    job_req, target_req = _make_tape_and_dv(tmp_path / 'req', dv.drop(columns=['quantity']), tape_rows_req)
+    res_req = job_req._compare_tape('2026-03-10', target_req)
+    assert res_req == {
+        'status': 'mismatch',
+        'id': 100,
+        'field': 'quantity',
+        'coverage': {'first_id': 100, 'last_id': 100, 'rows_compared': 1, 'dv_rows': 4},
+    }
+
+    # NaN in first_trade_id / last_trade_id is skipped, while non-NaN mismatch is reported.
+    dv_nan_opt = dv.copy()
+    dv_nan_opt['first_trade_id'] = dv_nan_opt['first_trade_id'].astype(float)
+    dv_nan_opt.loc[1, 'first_trade_id'] = float('nan')
+    tape_nan_opt = dv.to_dict('records')
+    tape_nan_opt[0]['first_trade_id'] = None
+    tape_nan_opt[2]['last_trade_id'] = None
+    job_nan_opt, target_nan_opt = _make_tape_and_dv(tmp_path / 'nan_opt', dv_nan_opt, tape_nan_opt)
+    assert job_nan_opt._compare_tape('2026-03-10', target_nan_opt)['status'] == 'match'
+
+    tape_nan_opt_bad = dv.to_dict('records')
+    tape_nan_opt_bad[2]['first_trade_id'] = 9999
+    job_bad_opt, target_bad_opt = _make_tape_and_dv(tmp_path / 'bad_opt', dv_nan_opt, tape_nan_opt_bad)
+    res_bad_opt = job_bad_opt._compare_tape('2026-03-10', target_bad_opt)
+    assert res_bad_opt['status'] == 'mismatch'
+    assert (res_bad_opt['id'], res_bad_opt['field']) == (102, 'first_trade_id')
+
+    # NaN in price (even when BOTH tape and Data Vision have NaN) is a mismatch (matches Python nan != nan).
+    dv_nan_price = dv.copy()
+    dv_nan_price.loc[2, 'price'] = float('nan')
+    tape_nan_price = dv.to_dict('records')
+    tape_nan_price[2]['price'] = float('nan')
+    job_nan_price, target_nan_price = _make_tape_and_dv(tmp_path / 'nan_price', dv_nan_price, tape_nan_price)
+    res_nan_price = job_nan_price._compare_tape('2026-03-10', target_nan_price)
+    assert res_nan_price == {
+        'status': 'mismatch',
+        'id': 102,
+        'field': 'price',
+        'coverage': {'first_id': 100, 'last_id': 102, 'rows_compared': 3, 'dv_rows': 4},
+    }
+
+
+def test_compare_tape_unsorted_and_duplicate_dv_ids(tmp_path):
+    dv = _base_dv_frame(5)
+    tape_rows = dv.to_dict('records')
+
+    # Unsorted (unique) agg_trade_id matches properly.
+    dv_unsorted = dv.iloc[[3, 1, 4, 0, 2]].reset_index(drop=True)
+    job_u, target_u = _make_tape_and_dv(tmp_path / 'unsorted', dv_unsorted, tape_rows)
+    res_u = job_u._compare_tape('2026-03-10', target_u)
+    assert res_u == {
+        'status': 'match',
+        'coverage': {'first_id': 100, 'last_id': 104, 'rows_compared': 5, 'dv_rows': 5},
+    }
+
+    # Duplicate agg_trade_id in Data Vision raises ValueError -> _compare_day returns unavailable.
+    dv_dup = pd.concat([dv, dv.iloc[[2]]], ignore_index=True)
+    job_d, target_d = _make_tape_and_dv(tmp_path / 'dup', dv_dup, tape_rows)
+    with pytest.raises(ValueError, match='Duplicate agg_trade_id'):
+        job_d._compare_tape('2026-03-10', target_d)
+    day_res = job_d._compare_day('2026-03-10', target_d)
+    assert day_res == {
+        'status': 'unavailable',
+        'coverage': {'first_id': None, 'last_id': None, 'rows_compared': 0, 'dv_rows': None},
+    }
+
+
+def test_comparison_cache_hit_invalidation_and_no_exception_caching(tmp_path, monkeypatch, caplog):
+    import os
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from backend_nautilus.live.tape_recorder import _SCHEMA
+
+    dv = _base_dv_frame(4)
+    tape_rows = dv.iloc[:2].to_dict('records')
+    job, target = _make_tape_and_dv(tmp_path / 'cache', dv, tape_rows)
+
+    real_compare = job._compare_tape
+    calls = []
+    def spy_compare(day, t):
+        calls.append(day)
+        return real_compare(day, t)
+    monkeypatch.setattr(job, '_compare_tape', spy_compare)
+
+    # First pass computes comparison; second pass with unchanged files hits cache.
+    job.run_once(downloads_only=True)
+    assert calls == ['2026-03-10']
+    first_result = job.health()['tape_vs_datavision']['2026-03-10']
+    assert first_result['status'] == 'match'
+    first_result['coverage']['rows_compared'] = 999  # Mutating returned copy must not affect cache.
+
+    job.run_once(downloads_only=True)
+    assert calls == ['2026-03-10']
+    assert job.health()['tape_vs_datavision']['2026-03-10']['coverage']['rows_compared'] == 2
+
+    # Modifying target parquet invalidates cache.
+    dv_modified = dv.copy()
+    dv_modified.loc[1, 'price'] += 5.0
+    dv_modified.to_parquet(target, index=False)
+    st = target.stat()
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    caplog.clear()
+    job.run_once(downloads_only=True)
+    assert calls == ['2026-03-10', '2026-03-10']
+    assert job.health()['tape_vs_datavision']['2026-03-10']['status'] == 'mismatch'
+    assert 'mismatch' in caplog.text.lower()
+
+    # Cached mismatch still logs warning without re-running _compare_tape.
+    caplog.clear()
+    job.run_once(downloads_only=True)
+    assert calls == ['2026-03-10', '2026-03-10']
+    assert 'mismatch' in caplog.text.lower()
+
+    # Adding a new tape segment invalidates cache.
+    seg2 = job.data_dir / 'btcusdt' / 'aggTrades_tape' / '2026-03-10' / 'seg-102-103.parquet'
+    pq.write_table(pa.Table.from_pylist(dv.iloc[2:4].to_dict('records'), schema=_SCHEMA), seg2)
+    job.run_once(downloads_only=True)
+    assert calls == ['2026-03-10', '2026-03-10', '2026-03-10']
+
+    # Transient exceptions are never cached.
+    job_err, target_err = _make_tape_and_dv(tmp_path / 'err', dv, tape_rows)
+    err_calls = []
+    def flaky_compare(day, t):
+        err_calls.append(day)
+        if len(err_calls) == 1:
+            raise RuntimeError('transient io failure')
+        return DailyMaintenance._compare_tape(job_err, day, t)
+    monkeypatch.setattr(job_err, '_compare_tape', flaky_compare)
+    job_err.run_once(downloads_only=True)
+    assert job_err.health()['tape_vs_datavision']['2026-03-10']['status'] == 'unavailable'
+    assert job_err.health()['tape_vs_datavision']['2026-03-10']['coverage']['dv_rows'] is None
+    job_err.run_once(downloads_only=True)
+    assert err_calls == ['2026-03-10', '2026-03-10']
+    assert job_err.health()['tape_vs_datavision']['2026-03-10']['status'] == 'match'
+
+
+def test_extend_in_subprocess_cli_success(days, tmp_path, monkeypatch):
+    import threading
+    from backend_nautilus.live import warm_checkpoint
+    from backend_nautilus.live.daily_maintenance import _extend_in_subprocess
+
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    state = tmp_path / 'state'
+    warm_checkpoint.bootstrap(days, state, '2026-03-10', warmup_days=1)
+    retention = _extend_in_subprocess(days, state, stop_event=threading.Event(), keep=2, poll_interval=0.05)
+    assert retention == {'retained': ['2026-03-10', '2026-03-11'], 'removed': []}
+    _, manifest = warm_checkpoint.load_latest(state, warm_checkpoint._identity())
+    assert manifest['end_day'] == '2026-03-11'
+
+
+def test_extend_in_subprocess_nonzero_exit_and_stop_termination(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import threading
+    from backend_nautilus.live import daily_maintenance
+    from backend_nautilus.live.daily_maintenance import _extend_in_subprocess
+
+    # Non-zero exit (no checkpoint in empty state_dir) propagates as RuntimeError with stderr tail.
+    empty_state = tmp_path / 'empty_state'
+    empty_state.mkdir()
+    with pytest.raises(RuntimeError, match='exited with code'):
+        _extend_in_subprocess(tmp_path, empty_state, stop_event=threading.Event(), poll_interval=0.05)
+
+    # Already-set stop_event aborts immediately without spawning a subprocess.
+    already_stopped = threading.Event()
+    already_stopped.set()
+    with pytest.raises(RuntimeError, match='stop signal'):
+        _extend_in_subprocess(tmp_path, empty_state, stop_event=already_stopped)
+
+    # Setting stop_event while child is running terminates the child cleanly,
+    # and repo_root is unconditionally prepended (and deduplicated) in PYTHONPATH.
+    import os
+    import time
+    from pathlib import Path
+    repo_root = str(Path(daily_maintenance.__file__).resolve().parents[2])
+    other_path = str(tmp_path / 'other_site')
+    dup_root = repo_root.replace('\\', '/').lower() if os.name == 'nt' else repo_root
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join([other_path, dup_root]))
+
+    spawned = []
+    seen_env = []
+    started = threading.Event()
+    real_popen = subprocess.Popen
+    def slow_popen(cmd, **kwargs):
+        seen_env.append(kwargs.get('env', {}).get('PYTHONPATH', ''))
+        proc = real_popen([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)
+        spawned.append(proc)
+        started.set()
+        return proc
+    monkeypatch.setattr(daily_maintenance.subprocess, 'Popen', slow_popen)
+
+    # DailyMaintenance.stop() immediately terminates a tracked active extend subprocess.
+    job = DailyMaintenance(tmp_path, empty_state)
+    errors = []
+    def run_extend():
+        try:
+            job.extend()
+        except Exception as exc:
+            errors.append(exc)
+    worker = threading.Thread(target=run_extend, daemon=True)
+    worker.start()
+    assert started.wait(5)
+    # Wait briefly for on_proc registration before calling stop().
+    deadline = time.monotonic() + 2
+    while job._active_proc is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert job._active_proc is spawned[0]
+    job.stop()
+    assert spawned[0].poll() is not None
+    worker.join(5)
+    assert not worker.is_alive()
+    assert job._active_proc is None
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError) and 'stop signal' in str(errors[0])
+
+    pp_entries = [p for p in seen_env[0].split(os.pathsep) if p]
+    assert pp_entries == [repo_root, other_path]

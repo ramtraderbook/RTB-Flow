@@ -223,3 +223,26 @@ def extend(data_dir, out_dir, keep=2):
         path.with_suffix('.json').unlink()
     return {'retained': [day for day, _ in pairs[-keep:]],
             'removed': [day for day, _ in removed]}
+
+
+def _main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description='Offline UTC-day warm checkpoint builder.')
+    parser.add_argument('--extend', action='store_true', required=True,
+                        help='Extend the latest warm checkpoint by one UTC day.')
+    parser.add_argument('--data-dir', required=True, help='Root data directory.')
+    parser.add_argument('--out-dir', required=True, help='Checkpoint output directory.')
+    parser.add_argument('--keep', type=int, default=2, help='Number of checkpoints to retain.')
+    parser.add_argument('--result-file', default=None,
+                        help='Optional path to atomically write the JSON retention result.')
+    args = parser.parse_args(argv)
+    retention = extend(args.data_dir, args.out_dir, keep=args.keep)
+    encoded = json.dumps(retention, sort_keys=True)
+    if args.result_file:
+        _atomic(Path(args.result_file), encoded.encode('utf-8'))
+    else:
+        print(encoded, flush=True)
+
+
+if __name__ == '__main__':
+    _main()
