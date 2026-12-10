@@ -774,6 +774,9 @@ def test_run_report_carries_is_window_oos_status_and_candidate_id(tmp_path):
     assert not hasattr(report, "oos_from")
     assert not hasattr(report, "oos_to")
     assert report.minted_yaml_sha256 == "hash123"
+    assert report.search_cost == {'trials': 0, 'selection_trials': 0, 'validation_runs': 0,
+        'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only',
+        'by_stage_family': {'cribado': 0, 'replay': 0}}
 
 
 # ---------------------------------------------------------------------

@@ -84,6 +84,61 @@ def test_driver_preflight_refusal_creates_no_row(tmp_path):
     store.close()
 
 
+def test_search_cost_counts_started_selection_and_reports_validation(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    for identity, kind, outcome in [('a', 'selection', 'ENGINE_ERROR'),
+                                     ('a', 'selection', 'PASS'),
+                                     ('b', 'selection', None),
+                                     ('c', 'selection', 'not_started'),
+                                     ('v', 'validation', 'PASS')]:
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'replay', 'native', identity, kind, 10)
+        if outcome is not None:
+            store.record_dispatch_outcome(dispatch, outcome, 11)
+    summary = SearchCostStore(db).summary('camp1')
+    assert summary['selection_trials'] == 2
+    assert summary['validation_runs'] == 1
+    assert summary['sources']['camp1'] == 'ledger+historical'
+    store.close()
+
+
+def test_mixed_projection_unions_historical_and_unfinished_dispatches(tmp_path):
+    import json
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+
+    db, store = _make_store(tmp_path)
+    for cid in ('camp1', 'camp2'):
+        _seed_campaign(db, cid)
+        _seed_candidate_at(db, cid, cid + '-candidate', 'MINTED')
+    config = {'capital': 1000, 'leverage': 2, 'fees_pct': 0.05, 'slippage_pct': 0.02}
+    details = {'search_cost': {'identity_version': 2, 'yaml_sha256': 'x',
+        'window_from': '2026-02-01', 'window_to': '2026-02-28',
+        'execution_config': config, 'config_complete': True}}
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='camp1-candidate',
+        gate_id='cribado', verdict='PASS', artifact_path=None, artifact_sha256=None,
+        details_json=json.dumps(details), produced_at_ms=1)
+    matching = dispatch_trial_identity('x', '2026-02-01', '2026-02-28', {'execution': config})
+    for identity, kind, outcome in [(matching, 'selection', 'ENGINE_ERROR'),
+                                     ('extra', 'selection', 'ENGINE_ERROR'),
+                                     ('crashed', 'selection', None),
+                                     ('rejected', 'selection', 'not_started'),
+                                     ('done', 'selection', 'PASS'),
+                                     ('validation', 'validation', 'PASS')]:
+        dispatch = store.record_dispatch_started('camp2', 'camp2-candidate', 'replay', 'native', identity, kind, 10)
+        if outcome is not None:
+            store.record_dispatch_outcome(dispatch, outcome, 11)
+    summary = SearchCostStore(db).summary('camp1')
+    assert summary['trials'] == summary['selection_trials'] == 3
+    assert summary['validation_runs'] == 1
+    assert summary['sources'] == {'camp1': 'historical', 'camp2': 'ledger+historical'}
+    assert summary['scope_note'] == 'search cost counts this database only'
+    store.close()
+
+
 def test_invalid_trial_class_is_refused_without_writing(tmp_path):
     with CampaignStore(str(tmp_path / 'campaign.db')) as store:
         store.ensure_schema()

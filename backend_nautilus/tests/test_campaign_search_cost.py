@@ -42,7 +42,7 @@ def test_optimization_dispatches_count_each_phase_and_point(tmp_path):
         gate_id='optimization', verdict='ENGINE_ERROR', artifact_path=None,
         artifact_sha256=None, details_json=json.dumps({'dispatches': dispatches}), produced_at_ms=1)
     ledger = SearchCostStore(db)
-    assert ledger.summary('camp1') == {'trials': 3, 'by_stage_family': {'cribado': 2, 'replay': 1}}
+    assert ledger.summary('camp1') == {'trials': 3, 'selection_trials': 3, 'validation_runs': 0, 'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only', 'by_stage_family': {'cribado': 2, 'replay': 1}}
     ledger.record_attempt('camp1')
     import sqlite3
     with sqlite3.connect(db) as conn:
@@ -63,7 +63,7 @@ def test_empty_or_invalid_optimization_dispatches(tmp_path, dispatches):
         with pytest.raises(ValueError, match='invalid optimization search-cost evidence'):
             ledger.summary('camp1')
     else:
-        assert ledger.summary('camp1') == {'trials': 0, 'by_stage_family': {'cribado': 0, 'replay': 0}}
+        assert ledger.summary('camp1') == {'trials': 0, 'selection_trials': 0, 'validation_runs': 0, 'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only', 'by_stage_family': {'cribado': 0, 'replay': 0}}
 
 
 def test_projection_without_optimization_matches_previous_projection(tmp_path):
@@ -78,9 +78,11 @@ def test_projection_without_optimization_matches_previous_projection(tmp_path):
         store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1',
             gate_id=stage, verdict='PASS', artifact_path=None, artifact_sha256=None,
             details_json=details, produced_at_ms=1)
-    # Exact projection of this fixture under the previous implementation.
-    assert json.dumps(SearchCostStore(db).summary('camp1'), separators=(',', ':')) == (
-        '{"trials":1,"by_stage_family":{"cribado":1,"replay":1}}')
+    # The historical count is unchanged; the projection adds provenance fields.
+    assert SearchCostStore(db).summary('camp1') == {
+        'trials': 1, 'selection_trials': 1, 'validation_runs': 0,
+        'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only',
+        'by_stage_family': {'cribado': 1, 'replay': 1}}
 
 
 def test_fill_model_metadata_does_not_create_distinct_trials(tmp_path):
@@ -137,7 +139,7 @@ def test_backfill_counts_crash_and_missing_configuration(tmp_path):
     ledger = SearchCostStore(db)
     assert ledger.count_trials('camp1') == 1
     assert ledger.count_trials('camp1') == 1
-    assert ledger.summary('camp1') == {'trials': 1, 'by_stage_family': {'cribado': 1, 'replay': 0}}
+    assert ledger.summary('camp1') == {'trials': 1, 'selection_trials': 1, 'validation_runs': 0, 'sources': {'camp1': 'historical'}, 'scope_note': 'search cost counts this database only', 'by_stage_family': {'cribado': 1, 'replay': 0}}
 
 
 def test_contained_windows_and_distinct_candidates(tmp_path):
@@ -311,6 +313,31 @@ def test_driver_override_refuses_and_accepts(tmp_path):
         replay_results_dir=str(tmp_path), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))))
     assert result.verdict == Verdict.PASS
     assert result.details['n_trials_source'] == 'override'
+    assert jobs.spawn_calls[0]['cmd_args'][-1] == '3'
+
+
+def test_sensitivity_uses_unfinished_dispatches_and_rejects_lower_override(tmp_path):
+    from backend_nautilus.campaign.driver import StageInputs, SensitivityTrialCountTooLow
+    from backend_nautilus.tests.test_campaign_driver import _make_driver, _FakeJobManager, _run, _write_robustness, _NOW_MS
+    from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds, DSR_MIN
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_wfo_fixture(db, store, tmp_path)
+    for i in range(2):
+        dispatch = store.record_dispatch_started('camp1', 'cand1', 'cribado', 'native', f'failed-{i}', 'selection', 10)
+        store.record_dispatch_outcome(dispatch, 'ENGINE_ERROR', 11)
+    output = tmp_path / 'robustness.json'
+    def produce():
+        _write_robustness(output)
+        return output, 'done', None
+    jobs = _FakeJobManager([produce])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    with pytest.raises(SensitivityTrialCountTooLow, match='override=2 ledger=3'):
+        _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=2)))
+    assert not jobs.spawn_calls
+    result = _run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(
+        replay_results_dir=str(tmp_path), sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN))))
+    assert result.verdict == Verdict.PASS
     assert jobs.spawn_calls[0]['cmd_args'][-1] == '3'
 
 

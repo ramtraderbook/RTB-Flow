@@ -915,6 +915,7 @@ class RunReport:
     inferred_parameters_approved: bool
     owner_approval_ts_ms: Optional[int]
     minted_yaml_sha256: Optional[str]
+    search_cost: Mapping[str, Any]
 
 
 def _approved_parameters(candidate_row: Mapping[str, Any]) -> tuple[bool, Any]:
@@ -1640,7 +1641,10 @@ def build_run_report(
     owner_approval_ts_ms = candidate_row["owner_approval_ts_ms"]
     inferred_parameters_approved, params_json = _approved_parameters(candidate_row)
 
+    from backend_nautilus.campaign.search_cost import projection
+    search_cost = projection(store._conn, campaign_id)
     return RunReport(
+        search_cost=search_cost,
         campaign_id=campaign_id,
         candidate_id=candidate_id,
         is_from=campaign_row["is_from"],

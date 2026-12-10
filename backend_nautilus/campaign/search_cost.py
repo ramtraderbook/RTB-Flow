@@ -141,9 +141,40 @@ def _attempts(conn, campaign_id):
 
 def projection(conn, campaign_id):
     """Calculate the same projection from atomic evidence without writing in read snapshots."""
-    attempts = list(_attempts(conn, campaign_id))
-    by_stage = {stage: len({a[3] for a in attempts if a[4] == stage}) for stage in ('cribado', 'replay')}
-    return {'trials': len({a[3] for a in attempts}), 'by_stage_family': by_stage}
+    campaigns = conn.execute('''SELECT p.campaign_id FROM campaigns p
+        JOIN campaigns target ON target.campaign_id=? AND target.symbol=p.symbol
+        WHERE p.is_from <= target.is_to AND p.is_to >= target.is_from
+        ORDER BY p.campaign_id''', (campaign_id,)).fetchall()
+    sources = {}
+    historical = list(_attempts(conn, campaign_id))
+    identities = {attempt[3] for attempt in historical}
+    stages = {stage: {attempt[3] for attempt in historical if attempt[4] == stage}
+              for stage in ('cribado', 'replay')}
+    validation_runs = 0
+    for campaign in campaigns:
+        cid = campaign['campaign_id']
+        rows = conn.execute('SELECT * FROM campaign_dispatch_ledger WHERE campaign_id=?', (cid,)).fetchall()
+        sources[cid] = 'ledger+historical' if rows else 'historical'
+        for row in rows:
+            outcome = row['outcome']
+            if outcome == 'not_started':
+                continue
+            if row['trial_class'] == 'validation':
+                validation_runs += 1
+                continue
+            # Count successful gate outcomes through their historical receipt only.
+            # Crashed/ENGINE_ERROR work has no countable receipt: union its canonical
+            # identity with historical hashes, including across campaigns.
+            if outcome not in (None, 'ENGINE_ERROR'):
+                continue
+            identity = _digest(json.loads(row['trial_identity'])) if row['trial_identity'].startswith('{') else _digest(row['trial_identity'])
+            identities.add(identity)
+            if row['stage'] in stages:
+                stages[row['stage']].add(identity)
+    return {'trials': len(identities), 'selection_trials': len(identities),
+            'validation_runs': validation_runs, 'sources': sources,
+            'scope_note': 'search cost counts this database only',
+            'by_stage_family': {stage: len(values) for stage, values in stages.items()}}
 
 
 class SearchCostStore:
