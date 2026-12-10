@@ -37,6 +37,15 @@ def test_invalid_or_empty_feed_is_not_coverage(tmp_path):
     assert result['liquidations']['missing_days'] == ['2026-03-01']
 
 
+def test_liquidation_invalid_price_does_not_count_as_coverage(tmp_path):
+    _parquet(tmp_path, 'liquidations', '2026-03-01', {
+        'timestamp': [_timestamp('2026-03-01')], 'price': ['not-a-price'],
+        'quantity': [2.], 'side': ['BUY'],
+    })
+    result = generator_feed_coverage(tmp_path, '2026-03-01', '2026-03-01')
+    assert result['liquidations']['missing_days'] == ['2026-03-01']
+
+
 def test_reversed_window_is_rejected(tmp_path):
     with pytest.raises(ValueError):
         generator_feed_coverage(tmp_path, '2026-03-02', '2026-03-01')

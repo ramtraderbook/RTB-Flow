@@ -27,6 +27,7 @@ def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str 
     """
     from datetime import date, datetime, timedelta, timezone
     import math
+    import pandas as pd
 
     from backend_nautilus.backtest.data_loader import DataLoader
     from backend_nautilus.data.oi_lookup import OILookup
@@ -48,7 +49,11 @@ def generator_feed_coverage(data_dir, date_from: str, date_to: str, symbol: str 
         start_ms = int(datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp() * 1000)
         timestamps = frame["timestamp"]
         try:
-            if ((timestamps >= start_ms) & (timestamps < start_ms + 86_400_000)).any():
+            price = pd.to_numeric(frame["price"], errors="coerce")
+            quantity = pd.to_numeric(frame["quantity"], errors="coerce")
+            valid = ((timestamps >= start_ms) & (timestamps < start_ms + 86_400_000)
+                     & price.map(math.isfinite) & quantity.map(math.isfinite))
+            if valid.any():
                 liq_days.add(day)
         except (TypeError, ValueError):
             continue
