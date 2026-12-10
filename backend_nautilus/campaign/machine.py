@@ -317,6 +317,9 @@ def apply_gate_result(
         from pathlib import Path
         from backend_nautilus.campaign.authoring import compute_params_sha256
         from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence
+        from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
+        from backend_nautilus.analysis.optimization_grid import build_grid_plan
+        from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
         try:
             full = store.get_candidate_full(gate_result.candidate_id)
@@ -325,12 +328,23 @@ def apply_gate_result(
             if (full['owner_approval_ts_ms'] is None or not full['yaml_sha256']
                     or compute_params_sha256(params_json) != full['approved_params_sha256']):
                 raise ValueError('missing or stale approved bindings')
-            declaration = json.loads(params_json)['true_wfo']
+            params = json.loads(params_json)
+            declaration = params['true_wfo']
+            validate_true_wfo(declaration, params['optimization'])
+            config = validate_declaration({**params['optimization'], 'shortlist_k': params['optimization'].get('shortlist_k', 2)})
+            version = store.get_strategy_version(full['yaml_sha256'])
+            source = version['yaml_bytes'] if version is not None else Path(full['yaml_path']).read_bytes()
+            if hashlib.sha256(source).hexdigest() != full['yaml_sha256']:
+                raise ValueError('minted YAML mismatch')
+            plan, _ = build_grid_plan(source, config['parameters'], config['max_points'], load_strategy=parse_strategy_dict)
             specs = folds(campaign['is_from'], campaign['is_to'],
                           purge_days=declaration['purge_days'], embargo_days=declaration['embargo_days'])
             expected = {'campaign_id': gate_result.campaign_id, 'candidate_id': gate_result.candidate_id,
                         'yaml_sha256': full['yaml_sha256'],
                         'plan_sha256': compute_params_sha256(json.dumps(declaration)),
+                        'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
+                        'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
+                        'min_trades': config['min_trades'],
                         'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                           'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
             evidence = gate_result.to_plain_dict()['true_wfo_evidence']

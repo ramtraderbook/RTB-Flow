@@ -39,7 +39,7 @@ def test_machine_true_wfo_is_opt_in_and_sensitivity_requires_it(tmp_path):
 
 
 def _stage_fixture(tmp_path, *, forward=8):
-    points = [{'point_id': 'p0000', 'yaml_sha256': 'a' * 64, 'params': {'x': 1}},
+    points = [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
               {'point_id': 'p0001', 'yaml_sha256': 'b' * 64, 'params': {'x': 2}}]
     def ref(name, value):
         raw, digest = _seal(value)
@@ -87,7 +87,7 @@ def _stage_fixture(tmp_path, *, forward=8):
 
 @pytest.mark.parametrize('case', ('pass', 'fail', 'missing', 'edited_metrics', 'edited_selection', 'wrong_verdict',
                                   'wrong_campaign', 'wrong_candidate', 'wrong_window', 'wrong_plan'))
-def test_stage_verification_and_machine_commit(tmp_path, case):
+def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     import pytest
     from pathlib import Path
     from backend_nautilus.campaign.contracts import GateResult, Verdict
@@ -103,12 +103,15 @@ def test_stage_verification_and_machine_commit(tmp_path, case):
     params = json.dumps({'true_wfo': declaration, 'optimization': {
         'parameters': {'x': {'step': 1, 'n_steps': 1}}, 'max_points': 2, 'shortlist_k': 2}})
     plan_hash = compute_params_sha256(json.dumps(declaration))
-    expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': 'a' * 64,
+    base_hash = hashlib.sha256(b'fixture').hexdigest()
+    expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': base_hash,
+                'grid_points': [dict(p) for p in folds[0]['points']], 'shortlist_k': 2,
+                'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
                 'plan_sha256': plan_hash, 'fold_windows': [
                     {'train_window': f['train_window'][:], 'forward_window': f['forward_window'][:]}
                     for f in folds]}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
-                                             yaml_sha256='a' * 64, plan_sha256=plan_hash, folds=folds)
+                                             yaml_sha256=base_hash, plan_sha256=plan_hash, folds=folds)
     if case == 'missing':
         folds[0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
         evidence['folds'][0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
@@ -132,8 +135,11 @@ def test_stage_verification_and_machine_commit(tmp_path, case):
         assert derived == ('PASS' if case == 'pass' else 'FAIL')
     db, store = _make_store(folder)
     _seed_campaign(db, 'c')
-    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256='a' * 64,
+    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256=base_hash,
                        owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(params))
+    monkeypatch.setattr(store, 'get_strategy_version', lambda version: {'yaml_bytes': b'fixture'})
+    monkeypatch.setattr('backend_nautilus.analysis.optimization_grid.build_grid_plan',
+                        lambda *args, **kwargs: ({'points': expected['grid_points']}, {}))
     store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', (params, 'd'))
     verdict = Verdict.FAIL if case == 'fail' else Verdict.PASS
     gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
@@ -143,6 +149,34 @@ def test_stage_verification_and_machine_commit(tmp_path, case):
     assert row['verdict'] == (verdict.value if case in ('pass', 'fail') else 'ENGINE_ERROR'), (case, row['details_json'])
     assert store.get_candidate('d')['state'] == ({'pass': 'TRUE_WFO_PASSED', 'fail': 'CANDIDATE_REJECTED'}.get(case, 'WFO_PASSED'))
     store.close()
+
+
+@pytest.mark.parametrize('case', ('foreign_point', 'wrong_shortlist', 'wrong_k'))
+def test_stage_rejects_unapproved_grid_and_shortlist(tmp_path, case):
+    from pathlib import Path
+    folds = _stage_fixture(tmp_path, forward=18)
+    points = folds[0]['points']
+    base_hash = hashlib.sha256(b'fixture').hexdigest()
+    expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': base_hash,
+                'plan_sha256': 'plan', 'fold_windows': [
+                    {'train_window': f['train_window'], 'forward_window': f['forward_window']} for f in folds],
+                'grid_points': [dict(p) for p in points], 'shortlist_k': 2,
+                'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10}
+    if case == 'foreign_point':
+        expected['grid_points'][1] = dict(expected['grid_points'][1], yaml_sha256='f' * 64)
+    elif case == 'wrong_shortlist':
+        expected['grid_points'].append({'point_id': 'p0002', 'yaml_sha256': 'c' * 64, 'params': {'x': 3}})
+        for i, fold in enumerate(folds):
+            raw, digest = _seal({'total_trades': 10, 'total_pnl': 100})
+            path = tmp_path / f'{i}-extra-c'
+            path.write_bytes(raw)
+            fold['cribado']['p0002'] = {'path': str(path), 'sha256': digest}
+    else:
+        expected['shortlist_k'] = 1
+    evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
+                                             yaml_sha256=base_hash, plan_sha256='plan', folds=folds)
+    ok, _, _ = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes())
+    assert not ok
 
 
 def test_open_forward_position_is_inconclusive():

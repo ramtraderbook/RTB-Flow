@@ -180,6 +180,12 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
         bindings = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
         if any(key not in expected or evidence.get(key) != expected[key] for key in bindings):
             return reject('binding mismatch')
+        grid = expected['grid_points']
+        k = expected['shortlist_k']
+        if (not isinstance(grid, list) or not grid or type(k) is not int or k != 2
+                or len({p['point_id'] for p in grid}) != len(grid)):
+            return reject('invalid approved grid')
+        approved = {p['point_id']: p['yaml_sha256'] for p in grid}
         folds = evidence['folds']
         if not isinstance(folds, list) or len(folds) != 3 or len(expected['fold_windows']) != 3:
             return reject('invalid folds')
@@ -194,8 +200,16 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
             if any(fold.get(key) != windows[key] for key in ('train_window', 'forward_window')):
                 return reject('window mismatch')
             points = fold['points']
-            for ref in fold['cribado'].values():
-                load(ref)
+            if (not isinstance(points, list) or len({p['point_id'] for p in points}) != len(points)
+                    or any(approved.get(p['point_id']) != p['yaml_sha256'] for p in points)
+                    or set(fold['train']) != {p['point_id'] for p in points}
+                    or set(fold['cribado']) != set(approved)):
+                return reject('approved grid mismatch')
+            cribado = {point_id: json.loads(load(ref)) for point_id, ref in fold['cribado'].items()}
+            chosen = order_train(grid, cribado, policy=expected['shortlist_policy'],
+                                 min_trades=expected['min_trades'])
+            if {p['point_id'] for p in points} != set(chosen):
+                return reject('shortlist mismatch')
             def check_run(run, strategy, window, model):
                 if (run['strategy'] != strategy or run['window'] != window
                         or run['execution_mode'] != 'nautilus_trade_fill' or run['exit_model'] != model):
