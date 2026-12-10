@@ -8,7 +8,49 @@ import pytest
 from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.campaign.driver import CampaignDriver, StageInputs
 from backend_nautilus.campaign.gates.base import GateContext
-from backend_nautilus.campaign.reporting import _recompute_verdict
+from backend_nautilus.campaign.reporting import _recompute_verdict, build_candidate_status_report
+from backend_nautilus.campaign import driver as mod
+from backend_nautilus.tests.test_dual_contract_probe import TAGS, setup, replay, advance, wfo
+from pathlib import Path
+from backend_nautilus.tests import test_campaign_driver as h
+
+
+def test_wfo_snapshot_lost_before_rejection_stays_retryable(tmp_path, monkeypatch):
+    _, store = setup(tmp_path)
+    assert advance(tmp_path, store, [lambda tag=tag: replay(tmp_path / tag, tag) for tag in TAGS])[0].verdict.value == 'PASS'
+    before = store.list_transitions('cand1')
+    apply = mod.apply_gate_result
+    def lose_snapshot(store, result, **kwargs):
+        assert result.verdict.value == 'FAIL'
+        Path(result.details['exit_models']['native']['artifact_path']).unlink()
+        return apply(store, result, **kwargs)
+    monkeypatch.setattr(mod, 'apply_gate_result', lose_snapshot)
+    result, _ = advance(tmp_path, store, [lambda: wfo(tmp_path / 'native.json', 0, 'legacy'), lambda: wfo(tmp_path / 'legacy.json', 1, 'legacy')], stage_inputs=StageInputs(wfo_workers=2))
+    assert result.verdict.value == 'ENGINE_ERROR'
+    assert store.get_candidate('cand1')['state'] == 'REPLAY_PASSED'
+    assert store.list_transitions('cand1') == before
+
+
+@pytest.mark.parametrize('counts,classes,expected', [
+    ((1, None), ('VALIDATED', 'VALIDATED'), 'FAIL'),
+    ((None, 1), ('VALIDATED', 'VALIDATED'), 'FAIL'),
+    ((20, 20), ('OTHER', 'VALIDATED'), 'INCONCLUSIVE'),
+    ((20, 20), ('VALIDATED', 'OTHER'), 'INCONCLUSIVE'),
+    ((20, 20), ('OTHER', 'OTHER'), 'INCONCLUSIVE'),
+])
+def test_mixed_replay_renders_in_status(tmp_path, counts, classes, expected):
+    _, store = setup(tmp_path, 'MINTED')
+    def screen():
+        path = tmp_path / 'screen'
+        h._write_metrics(path, dict(date_from=h._IS_FROM, date_to=h._IS_TO,
+            result_class='SCREENING', execution_mode='nautilus_cache', total_trades=20,
+            capital=1000, leverage=5, slippage_pct=0.02, fees_pct=0.05))
+        return str(path), 'done', None
+    assert advance(tmp_path, store, [screen])[0].verdict.value == 'PASS'
+    result, _ = advance(tmp_path, store, [lambda i=i: replay(tmp_path / TAGS[i], TAGS[i], total_trades=counts[i], result_class=classes[i]) for i in range(2)])
+    assert result.verdict.value == expected
+    report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    assert next(x for x in report.stages if x.gate_id == 'replay').verdict == expected
 
 
 CASES = [

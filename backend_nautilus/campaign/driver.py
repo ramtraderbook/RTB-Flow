@@ -910,29 +910,13 @@ class CampaignDriver:
                                                              'stage_run_id': self._active_run['run_id']})
             before_commit = None
             atomic_dual = (self._active_run and gate_id in ('replay', 'wfo')
-                           and gate_result.verdict == Verdict.PASS)
+                           and gate_result.verdict in (Verdict.PASS, Verdict.FAIL))
             if atomic_dual:
                 models = gate_result.to_plain_dict()['exit_models']
                 def before_commit(conn, result_id):
-                    from backend_nautilus.campaign.stage_runs import (
-                        verify_replay_snapshots, wfo_pair_matches, wfo_exit_model_matches,
-                    )
+                    from backend_nautilus.campaign.stage_runs import verify_dual_pair
                     try:
-                        if gate_id == 'replay':
-                            verify_replay_snapshots(models)
-                        else:
-                            payloads = []
-                            for name, tag in (('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')):
-                                item = models[name]
-                                raw = Path(item['artifact_path']).read_bytes()
-                                if hashlib.sha256(raw).hexdigest() != item['artifact_sha256']:
-                                    raise ValueError(f'{name} snapshot digest mismatch')
-                                payload = json.loads(raw)
-                                if not wfo_exit_model_matches(payload, tag):
-                                    raise ValueError(f'{name} snapshot exit model mismatch')
-                                payloads.append(payload)
-                            if not wfo_pair_matches(*payloads):
-                                raise ValueError('WFO snapshot pair mismatch')
+                        verify_dual_pair(gate_id, models)
                     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                         raise SnapshotVerificationError(f'{gate_id} snapshot verification failed: {exc}') from exc
                     self._stage_runs._owned(conn, self._active_run['run_id'], self._owner_id)
@@ -945,7 +929,7 @@ class CampaignDriver:
             if stored_result['verdict'] != gate_result.verdict.value:
                 gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
                                       details=json.loads(stored_result['details_json']))
-            if atomic_dual and gate_result.verdict == Verdict.PASS:
+            if atomic_dual and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                 self._active_run = None
             if self._active_run and gate_id == 'replay' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
                 evidence_ref = dual_replay_evidence_ref(gate_result_id, gate_result.to_plain_dict()['exit_models'])

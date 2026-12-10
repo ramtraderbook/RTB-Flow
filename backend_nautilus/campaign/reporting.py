@@ -1287,13 +1287,16 @@ def build_candidate_status_report(
                     if not isinstance(payload, Mapping):
                         raise ValueError('invalid replay artifact')
                     assert_content_bound(artifact_path=row['artifact_path'], stored_hash=payload.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
-                    if details.get('result_class') != payload.get('result_class'):
+                    models = details.get('exit_models')
+                    versioned = details.get('dual_verdict_rule') == 'severity-v1' and isinstance(models, Mapping)
+                    native_details = models.get('native', {}) if versioned else details
+                    if native_details.get('verdict') != 'ENGINE_ERROR' and native_details.get('result_class') != payload.get('result_class'):
                         raise ValueError('replay classification differs')
                     for key in ('execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
-                        if key in details and details[key] != payload.get(key):
+                        if key in native_details and native_details[key] != payload.get(key):
                             raise ValueError('replay evidence differs')
                     verdict, _ = _replay_verdict(payload)
-                    minimum = details.get('min_trades_check')
+                    minimum = native_details.get('min_trades_check')
                     if isinstance(minimum, Mapping):
                         count, threshold = payload.get('total_trades'), minimum.get('min_trades')
                         if not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0 or minimum.get('total_trades') != count or minimum.get('below_min') is not (count < threshold):
@@ -1312,7 +1315,7 @@ def build_candidate_status_report(
                         from backend_nautilus.campaign.stage_runs import dual_replay_evidence_ref
                         if models is None or seal['evidence_ref'] != dual_replay_evidence_ref(row['id'], models):
                             raise ValueError('dual replay receipt seal differs')
-                    elif models is not None:
+                    elif models is not None and (not versioned or stored_verdict == Verdict.PASS.value):
                         raise ValueError('dual replay receipt lacks independent seal')
                     if models is not None:
                         if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
@@ -1346,11 +1349,20 @@ def build_candidate_status_report(
                                 or legacy_path == row['artifact_path']):
                             raise ValueError('legacy replay identity differs')
                         assert_content_bound(artifact_path=legacy_path, stored_hash=other.get('strategy_yaml_sha256'), expected_yaml_sha256=candidate_row['yaml_sha256'])
+                        if versioned and legacy.get('verdict') != 'ENGINE_ERROR':
+                            for key in ('result_class', 'execution_mode', 'total_trades', 'validation_status', 'is_promotable', 'gate_status'):
+                                if key in legacy and legacy[key] != other.get(key):
+                                    raise ValueError('legacy replay evidence differs')
                         legacy_verdict, _ = _replay_verdict(other)
                         legacy_minimum = legacy.get('min_trades_check')
-                        if isinstance(minimum, Mapping):
-                            count, threshold = other.get('total_trades'), minimum.get('min_trades')
-                            if (not _is_integer_count(count) or not isinstance(legacy_minimum, Mapping)
+                        if (versioned and isinstance(minimum, Mapping) and isinstance(legacy_minimum, Mapping)
+                                and minimum.get('min_trades') != legacy_minimum.get('min_trades')):
+                            raise ValueError('minimum thresholds differ')
+                        if isinstance(legacy_minimum if versioned else minimum, Mapping):
+                            count = other.get('total_trades')
+                            threshold = (legacy_minimum if versioned else minimum).get('min_trades')
+                            if (not _is_integer_count(count) or not _is_integer_count(threshold) or threshold <= 0
+                                    or not isinstance(legacy_minimum, Mapping)
                                     or legacy_minimum.get('min_trades') != threshold
                                     or legacy_minimum.get('total_trades') != count
                                     or legacy_minimum.get('below_min') is not (count < threshold)):
