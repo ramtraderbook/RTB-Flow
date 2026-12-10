@@ -1,12 +1,126 @@
 """Request-specific runtime reservation price estimates."""
+import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from backend.generator.llm_designer.iterator import _request_attempt_cost
-from backend.llm.base import LLMMessage, LLMRequest, LLMRole
+from backend.llm.base import LLMMessage, LLMRequest, LLMRole, LLMResponse, LLMUsage
 from backend.llm.catalog import get_model_info
-from backend.llm.exceptions import LLMConfigError
+from backend.llm.exceptions import LLMConfigError, LLMTimeoutError
+from backend.llm.retry import retry_llm
+from backend.llm.cost_tracker import calculate_cost
+from backend.generator.llm_designer import iterator as it
+from backend.generator.llm_designer.models import DesignerConfig
+from backend.generator.models import LLMRunConfig
+
+
+def test_run_refuses_designer_attempt_before_crossing_budget(monkeypatch):
+    model = 'gpt-6.1-sol'
+    request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=model, max_tokens=100)
+    cost = calculate_cost(model, 1, 100)
+    assert cost > 0
+
+    class Provider:
+        default_model = model
+        provider_name = 'openai'
+        calls = 0
+        def count_tokens(self, text, model=None):
+            return len(text) // 4
+        @retry_llm()
+        async def generate(self, req):
+            self.calls += 1
+            return LLMResponse(content='invalid', model=model, provider='openai',
+                               usage=LLMUsage.from_counts(1, 100, cost))
+
+    provider = Provider()
+    builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
+                              build_request=lambda **kwargs: request)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    loop = it.StrategyIterator(
+        LLMRunConfig(run_id='budget-run', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
+        DesignerConfig(max_budget_usd=2.5 * cost, provider='openai', model=model),
+        AsyncMock(), provider,
+    )
+    loop._persist_nearmiss_to_memory = Mock()
+    summary = asyncio.run(loop.run())
+    assert provider.calls == 2
+    assert summary.stop_reason.value == 'budget_reservation_exhausted'
+    assert summary.total_cost_usd == pytest.approx(2 * cost)
+
+
+def test_run_timeout_charged_once_before_retry_refusal(monkeypatch):
+    model = 'gpt-6.1-sol'
+    request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=model, max_tokens=100)
+    cost = calculate_cost(model, 1, 100)
+    class Provider:
+        default_model = model
+        provider_name = 'openai'
+        calls = 0
+        def count_tokens(self, text, model=None):
+            return len(text) // 4
+        @retry_llm()
+        async def generate(self, req):
+            self.calls += 1
+            raise LLMTimeoutError('timeout')
+    provider = Provider()
+    builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
+                              build_request=lambda **kwargs: request)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    loop = it.StrategyIterator(
+        LLMRunConfig(run_id='budget-retry', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
+        DesignerConfig(max_budget_usd=1.5 * cost, provider='openai', model=model),
+        AsyncMock(), provider,
+    )
+    with patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock):
+        summary = asyncio.run(loop.run())
+    assert provider.calls == 1
+    assert summary.stop_reason.value == 'budget_reservation_exhausted'
+    assert summary.total_cost_usd == pytest.approx(cost)
+
+
+def test_repair_timeout_is_charged_once_before_retry_refusal(monkeypatch):
+    model = 'gpt-6.1-sol'
+    request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=model, max_tokens=100)
+    reported = calculate_cost(model, 1, 10)
+    worst = calculate_cost(model, 1, 100)
+    class Provider:
+        default_model = model
+        provider_name = 'openai'
+        calls = 0
+        def count_tokens(self, text, model=None):
+            return len(text) // 4
+        @retry_llm()
+        async def generate(self, req):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(content='name: probe', model=model, provider='openai',
+                                   usage=LLMUsage.from_counts(1, 10, reported))
+            raise LLMTimeoutError('repair timeout')
+    provider = Provider()
+    builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
+                              build_request=lambda **kwargs: request,
+                              build_semantic_retry_request=lambda **kwargs: request)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    loop = it.StrategyIterator(
+        LLMRunConfig(run_id='budget-repair', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
+        DesignerConfig(max_budget_usd=reported + 1.5 * worst, provider='openai', model=model),
+        AsyncMock(), provider,
+    )
+    loop._semantic_catalog = {'probe': {}}
+    loop._parser.parse = Mock(return_value=SimpleNamespace(
+        success=True, reasoning='', audit_blob='', yaml_raw='name: probe',
+        yaml_content='name: probe', yaml_dict={'name': 'probe', 'exit_config': {}}))
+    monkeypatch.setattr('backend.signals.strategy_validator.autocorrect_modules_from_catalog', lambda value: ([], []))
+    monkeypatch.setattr(it, 'validate_strategy_dict_with_catalog', lambda *args, **kwargs: [])
+    issue = SimpleNamespace(rule_id='R02', message='probe conflict', offending_indicators=[], details={})
+    monkeypatch.setattr(it, 'validate_strategy_for_archetype', lambda **kwargs: SimpleNamespace(is_valid=False, errors=[issue]))
+    with patch('backend.llm.retry.asyncio.sleep', new_callable=AsyncMock):
+        summary = asyncio.run(loop.run())
+    assert provider.calls == 2
+    assert summary.stop_reason.value == 'budget_reservation_exhausted'
+    assert summary.total_cost_usd == pytest.approx(reported + worst)
 
 
 def test_attempt_cost_includes_system_history_and_max_output():

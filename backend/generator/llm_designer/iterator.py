@@ -55,6 +55,8 @@ from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
+from backend.llm.budget_guard import BudgetGuard, BudgetReservationExhausted
+from backend.llm.retry import current_budget_guard, budget_unpriced_attempt_observer
 from backend.llm.factory import get_provider
 from backend.signals.strategy_validator import (
     validate_strategy_dict,
@@ -620,6 +622,19 @@ class StrategyIterator:
         if resume_started is not None and not exploration_enabled:
             rows = await self._storage.get_run_iterations(run_id)
         loop_entered = False
+        self._active_budget_result = None
+        self._active_budget_planner = None
+        def accounted_total():
+            active = self._active_budget_result
+            planner = self._active_budget_planner
+            planned = getattr(planner, '_active_result', None)
+            return (self._total_cost + (active.cost_usd if active is not None else 0.0)
+                    + (planned.cost_usd if planned is not None else 0.0))
+        def charge_unpriced(amount, exc):
+            if self._active_budget_result is not None:
+                self._active_budget_result.cost_usd += amount
+        guard_token = current_budget_guard.set((BudgetGuard(self._cfg.max_budget_usd, accounted_total), _request_attempt_cost))
+        observer_token = budget_unpriced_attempt_observer.set(charge_unpriced)
         try:
             start_iteration = 1
             if exploration_enabled:
@@ -728,6 +743,7 @@ class StrategyIterator:
                 summary.total_completion_tokens += iter_result.completion_tokens
                 summary.total_latency_ms += iter_result.latency_ms
                 self._total_cost = summary.total_cost_usd
+                self._active_budget_result = None
 
                 if exploration_enabled and getattr(iter_result, '_operator_stopped', False):
                     # El costo ya se contabilizó; una parada no consume fallos ni paciencia.
@@ -867,6 +883,12 @@ class StrategyIterator:
                                        else StopReason.MAX_ITERATIONS)
                 summary.total_iterations = max_iter
 
+        except BudgetReservationExhausted:
+            if self._active_budget_result is not None:
+                summary.total_cost_usd += self._active_budget_result.cost_usd
+                summary.total_prompt_tokens += self._active_budget_result.prompt_tokens
+                summary.total_completion_tokens += self._active_budget_result.completion_tokens
+            summary.stop_reason = StopReason.BUDGET_RESERVATION_EXHAUSTED
         except Exception as exc:
             logger.exception(
                 "[StrategyIterator] Loop LLM abortado por excepción no manejada en run %s",
@@ -890,6 +912,10 @@ class StrategyIterator:
                 )
             raise
         finally:
+            budget_unpriced_attempt_observer.reset(observer_token)
+            current_budget_guard.reset(guard_token)
+            self._active_budget_result = None
+            self._active_budget_planner = None
             # Also flush the last completed iteration on early exit or cancellation.
             if resume_started is None or loop_entered:
                 try:
@@ -905,7 +931,7 @@ class StrategyIterator:
         # Marcar run como completado en storage
         stop_reason_met = summary.stop_reason in (
             StopReason.TARGET_REACHED, StopReason.MAX_ITERATIONS,
-            StopReason.BUDGET_EXCEEDED, StopReason.PATIENCE_REACHED,
+            StopReason.BUDGET_EXCEEDED, StopReason.BUDGET_RESERVATION_EXHAUSTED, StopReason.PATIENCE_REACHED,
             StopReason.MAX_FAILURES, StopReason.STOPPED,
             StopReason.PROVIDER_UNAVAILABLE,
         )
@@ -1450,6 +1476,8 @@ class StrategyIterator:
         from backend.llm.base import LLMUsage
         try:
             return await (provider or self._provider).generate(request)
+        except BudgetReservationExhausted:
+            raise
         except Exception as exc:
             usage = getattr(exc, 'usage', None)
             billed = usage.estimated_cost_usd if isinstance(usage, LLMUsage) else 0.0
@@ -1486,6 +1514,7 @@ class StrategyIterator:
         """Ejecuta una iteración completa: LLM → parse → validate → backtest → fitness → persist."""
 
         result = IterationResult(iteration=iteration, outcome=IterationOutcome.FAIL_PARSE)
+        self._active_budget_result = result
         t0 = time.time()
         run_id = self._run.run_id
 
@@ -1504,10 +1533,21 @@ class StrategyIterator:
             allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
             catalog = {name: value for name, value in self._get_semantic_catalog().items() if name in allowed}
             archetypes = [self._prompt_builder.prepare_iteration(iteration, last_result)]
-            planned = await planner.plan_brief(
-                {'direction': self._run.direction, 'archetypes': archetypes, 'strategy_brief': self._run.strategy_brief},
-                self._strategy_intent, catalog, self._prior_hypotheses,
-            )
+            self._active_budget_planner = planner
+            try:
+                planned = await planner.plan_brief(
+                    {'direction': self._run.direction, 'archetypes': archetypes, 'strategy_brief': self._run.strategy_brief},
+                    self._strategy_intent, catalog, self._prior_hypotheses,
+                )
+            except BudgetReservationExhausted:
+                planned = getattr(planner, '_active_result', None)
+                if planned is not None:
+                    result.prompt_tokens += planned.prompt_tokens
+                    result.completion_tokens += planned.completion_tokens
+                    result.cost_usd += planned.cost_usd
+                raise
+            finally:
+                self._active_budget_planner = None
             result.prompt_tokens += planned.prompt_tokens
             result.completion_tokens += planned.completion_tokens
             result.cost_usd += planned.cost_usd
@@ -1655,6 +1695,8 @@ class StrategyIterator:
         t_llm_start = time.time()
         try:
             response = await self._generate_with_credit_fallback(request, iteration, result.cost_usd)
+        except BudgetReservationExhausted:
+            raise
         except Exception as exc:
             from backend.llm.exceptions import (
                 LLMConfigError, LLMAPIError, LLMTimeoutError, LLMConnectionError,
@@ -2886,6 +2928,8 @@ class StrategyIterator:
                     retry_timeout_observer.reset(observer_token)
                     if unpriced_timeout:
                         result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + 1
+            except BudgetReservationExhausted:
+                raise
             except Exception as exc:
 
                 billed_usage = getattr(exc, "usage", None)
@@ -3431,7 +3475,7 @@ class StrategyIterator:
         try:
             critic = LLMCritic(self._provider, model=self._cfg.model, max_tokens=max(64, min(1500, int(self._cfg.max_tokens))))
             issues, usage = await critic.inspect(stored_card.get('card') if isinstance(stored_card, dict) else None, strategy)
-        except LLMConfigError:
+        except (LLMConfigError, BudgetReservationExhausted):
             raise
         except Exception as exc:  # incluye LLMCriticError; su uso facturado se cobra igual
             usage = getattr(exc, 'usage', None)

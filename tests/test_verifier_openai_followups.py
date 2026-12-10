@@ -55,8 +55,8 @@ def make_loop(monkeypatch, provider, budget):
     builder = NS(
         strategy_brief_context="",
         current_archetype="momentum_continuation",
-        build_request=lambda **kw: request(),
-        build_semantic_retry_request=lambda **kw: request(),
+        build_request=lambda **kw: request(max_tokens=612),
+        build_semantic_retry_request=lambda **kw: request(max_tokens=612),
     )
     monkeypatch.setattr(it, "PromptBuilder", lambda *a, **kw: builder)
     storage = AsyncMock()
@@ -106,7 +106,7 @@ def test_billed_failure_reaches_budget_and_storage(monkeypatch, kind):
                 ),
             }[kind]
             assert str(caught.value) == expected
-            obj, storage = make_loop(monkeypatch, provider, .006)
+            obj, storage = make_loop(monkeypatch, provider, .006954)
             summary = await obj.run()
             result, = summary.iterations
             assert result.outcome.value == "fail_provider"
@@ -145,7 +145,7 @@ def test_semantic_retry_cost_is_additive_end_to_end(monkeypatch, kind):
         )
         tracker = SessionCostTracker()
         monkeypatch.setattr(op, "cost_tracker", tracker)
-        obj, storage = make_loop(monkeypatch, provider, .007)
+        obj, storage = make_loop(monkeypatch, provider, .007438)
         obj._semantic_catalog = {"probe": {}}
         obj._parser.parse = Mock(return_value=NS(
             success=True,

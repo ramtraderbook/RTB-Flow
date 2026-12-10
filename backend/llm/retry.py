@@ -18,6 +18,10 @@ T = TypeVar("T")
 
 # Opt-in observer for the current call chain; never changes retry behavior.
 retry_timeout_observer: ContextVar[Callable[[], None] | None] = ContextVar("retry_timeout_observer", default=None)
+# The owner of run accounting may charge an unpriced failed attempt immediately.
+budget_unpriced_attempt_observer: ContextVar[Callable[[float, BaseException], None] | None] = ContextVar(
+    "budget_unpriced_attempt_observer", default=None,
+)
 # Run-local guard and pricing callback; inherited by child asyncio tasks.
 current_budget_guard: ContextVar[tuple[BudgetGuard, Callable[..., float]] | None] = ContextVar(
     "current_budget_guard", default=None,
@@ -73,10 +77,16 @@ async def with_retry(
     last_exc: LLMError | None = None
 
     for attempt in range(1, max_retries + 1):
-        reservation = guard.reserve(worst_case()) if guard is not None and worst_case is not None else None
+        estimate = worst_case() if guard is not None and worst_case is not None else None
+        reservation = guard.reserve(estimate) if guard is not None else None
         try:
             try:
                 return await fn()
+            except Exception as exc:
+                observer = budget_unpriced_attempt_observer.get()
+                if guard is not None and observer is not None and getattr(exc, 'usage', None) is None:
+                    observer(estimate, exc)
+                raise
             finally:
                 if guard is not None:
                     guard.settle(reservation)
