@@ -180,10 +180,15 @@ class CampaignStore:
 
     def list_dispatches(self, campaign_id: str | None = None) -> list[sqlite3.Row]:
         """Lista los despachos en orden de insercion."""
+        self._conn.create_function('_ledger_oos_digest', 1,
+            lambda value: hashlib.sha256(value.encode('utf-8')).hexdigest())
+        columns = ('dispatch_id, campaign_id, candidate_id, stage, dispatch_type, '
+                   "CASE WHEN stage='oos' THEN _ledger_oos_digest(trial_identity) ELSE trial_identity END AS trial_identity, "
+                   'trial_class, started, started_at_ms, outcome, outcome_at_ms')
         if campaign_id is None:
-            return list(self._conn.execute('SELECT * FROM campaign_dispatch_ledger ORDER BY dispatch_id'))
+            return list(self._conn.execute(f'SELECT {columns} FROM campaign_dispatch_ledger ORDER BY dispatch_id'))
         return list(self._conn.execute(
-            'SELECT * FROM campaign_dispatch_ledger WHERE campaign_id=? ORDER BY dispatch_id',
+            f'SELECT {columns} FROM campaign_dispatch_ledger WHERE campaign_id=? ORDER BY dispatch_id',
             (campaign_id,),
         ))
 

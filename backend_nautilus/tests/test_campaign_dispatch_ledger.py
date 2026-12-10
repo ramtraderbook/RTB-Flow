@@ -104,6 +104,51 @@ def test_successful_dispatch_records_outcome_after_receipt(tmp_path):
     store.close()
 
 
+def test_driver_oos_dispatch_does_not_disclose_dates(tmp_path):
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at, _make_driver, _FakeJobManager
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    class Jobs:
+        async def spawn(self, **kwargs):
+            return None
+    driver = _make_driver(store, tmp_path, job_manager=Jobs())
+    asyncio.run(driver._ledger_spawn('oos', 'native', '2099-01-01', '2099-01-31'))
+    assert '2099-01-' not in str([dict(row) for row in store.list_dispatches()])
+    assert '2099-01-' not in store._conn.execute('SELECT trial_identity FROM campaign_dispatch_ledger').fetchone()[0]
+    store.close()
+
+
+def test_ledger_spawn_missing_store_fails_closed():
+    from backend_nautilus.campaign.driver import CampaignDriver
+    class Jobs:
+        async def spawn(self, **kwargs):
+            pytest.fail('must not launch without the ledger')
+    driver = CampaignDriver.__new__(CampaignDriver)
+    driver._store, driver._campaign_id, driver._candidate_id, driver._jobs = None, 'c', 'd', Jobs()
+    with pytest.raises((ValueError, RuntimeError)):
+        asyncio.run(driver._ledger_spawn('cribado', 'native', '2026-01-01', '2026-01-02'))
+
+
+def test_failed_dispatch_outcome_waits_for_gate_commit(tmp_path, monkeypatch):
+    import backend_nautilus.campaign.driver as driver_module
+    from backend_nautilus.tests.test_campaign_driver import (
+        _make_store, _seed_campaign, _seed_candidate_at, _make_driver, _FakeJobManager,
+    )
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    def fail_commit(*args, **kwargs):
+        assert store.list_dispatches('camp1')[0]['outcome'] is None
+        raise RuntimeError('gate commit failed')
+    monkeypatch.setattr(driver_module, 'apply_gate_result', fail_commit)
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([lambda: (None, 'error', 'failure')]))
+    with pytest.raises(RuntimeError, match='gate commit failed'):
+        asyncio.run(driver.advance(now_ms=42, poll_interval_s=0))
+    assert store.list_dispatches('camp1')[0]['outcome'] is None
+    store.close()
+
+
 def test_driver_launch_refusal_is_not_started(tmp_path):
     from fastapi import HTTPException
     from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at, _make_driver

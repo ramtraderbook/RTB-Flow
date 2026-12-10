@@ -1222,11 +1222,10 @@ class CampaignDriver:
         try:
             result = await fn(*args, **kwargs)
         except BaseException:
-            self._finish_dispatch('ENGINE_ERROR')
+            # Without committed gate evidence the started row stays outcome-less.
+            self._pending_dispatch = None
             raise
-        if result.verdict == Verdict.ENGINE_ERROR:
-            self._finish_dispatch(result.verdict.value)
-        elif getattr(self, '_pending_dispatch', None) is not None:
+        if getattr(self, '_pending_dispatch', None) is not None:
             self._completed_dispatches.append(self._pending_dispatch)
             self._pending_dispatch = None
         return result
@@ -1886,14 +1885,18 @@ class CampaignDriver:
             self._pending_dispatch = None
 
     async def _ledger_spawn(self, stage, dispatch_type, date_from, date_to, **kwargs):
-        if self._store is None or (self._campaign_id is None and self._candidate_id is None):
+        if self._campaign_id is None and self._candidate_id is None:
             return await self._jobs.spawn(**kwargs)
+        if self._store is None or self._campaign_id is None or self._candidate_id is None:
+            raise ValueError('dispatch ledger campaign/candidate context unavailable')
         candidate = self._store.get_candidate(self._candidate_id)
         campaign = self._store.get_campaign_full(self._campaign_id)
         if candidate is None or campaign is None or candidate['campaign_id'] != self._campaign_id:
             raise ValueError('dispatch ledger campaign/candidate context unavailable')
         identity = dispatch_trial_identity(candidate['yaml_sha256'], date_from, date_to,
                                            json.loads(campaign['brief_json']))
+        if stage == 'oos':
+            identity = hashlib.sha256(identity.encode('utf-8')).hexdigest()
         self._pending_dispatch = self._store.record_dispatch_started(
             self._campaign_id, self._candidate_id, stage, dispatch_type, identity,
             'selection' if stage in ('cribado', 'replay') else 'validation', self._clock())

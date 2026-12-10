@@ -21,7 +21,8 @@ Master tracker to make /campaigns fully operational and adapt every worthwhile R
 - B10 — Final dossier/API + frontend (optimization surface, sensitivity matrix + Original/Median + direction groups, WFO fold table/chart, MC bands, provenance) — last, with visual QA.
 - B11 — Operations observability (notifications/watchdog for long campaigns) — pending comparison.
 - B12 — Full real campaign end to end on a DB copy with all stages, then final verification — closing.
-- B13 — Forced e2e post-WFO test (campaign g) — running.
+- B13 — Forced e2e post-WFO test — four hindsight fixtures (d, e, e2, g) all stopped at WFO (d FAIL; e semantic FAIL from a hypothesis example; e2 WFO native WARNING + legacy FAIL, which exposed the dual-verdict bug fixed in B5; g WFO FAIL, 1/3 profitable folds, median decay -144% both models). Post-WFO stages still unexercised inside a campaign with real data.
+- B14 — Export accrued funding per trade from Replay so Monte Carlo can stress funding on verified exposure (today MC records funding_stress not_applied).
 
 ## Not worth porting literally
 

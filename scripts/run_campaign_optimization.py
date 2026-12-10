@@ -118,16 +118,16 @@ def execute(args, runner=None):
                     with CampaignStore(context[0], create=False) as ledger:
                         dispatch_id = ledger.record_dispatch_started(context[1], context[2], 'optimization', stage,
                                                                      trial, 'selection', context[3])
-                outcome = 'ENGINE_ERROR'
                 try:
-                    if runner(command).returncode != 0:
-                        raise ValueError('child failed')
-                    data, item = read_valid()
-                    outcome = 'PASS'
-                finally:
+                    child = runner(command)
+                except OSError:
                     if dispatch_id is not None:
                         with CampaignStore(context[0], create=False) as ledger:
-                            ledger.record_dispatch_outcome(dispatch_id, outcome, context[3])
+                            ledger.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
+                    raise
+                if child.returncode != 0:
+                    raise ValueError('child failed')
+                data, item = read_valid()
                 progress['points'][key] = {'yaml_sha256': point['yaml_sha256'], 'metrics_sha256': _digest(data)}
                 progress_path.write_text(json.dumps(progress, sort_keys=True), encoding='utf-8')
             values = _trades_pnl(item, cribado=(stage == 'cribado'))

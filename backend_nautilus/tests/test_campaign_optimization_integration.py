@@ -172,6 +172,51 @@ def _run(env, store, config, runner, released):
         claim_run=lambda digest: (None, released.append))
 
 
+@pytest.mark.parametrize('refused,expected', [(True, 0), (False, 1)])
+def test_optimizer_counts_failed_start_only_once(opt_env, refused, expected):
+    db, store, config, _ = _opt_store(opt_env)
+    def wrapper_runner(command, **kwargs):
+        get = lambda flag: command[command.index(flag) + 1]
+        args = Namespace(yaml=get('--yaml'), opt_json=get('--opt-json'), is_from=get('--is-from'),
+            is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None,
+            db_path=get('--db-path'), campaign_id=get('--campaign-id'),
+            candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')))
+        def child(cmd):
+            if refused:
+                raise OSError('refused')
+            return SimpleNamespace(returncode=1)
+        return SimpleNamespace(returncode=opt_wrapper.execute(args, child), stdout='', stderr='')
+    assert _run(opt_env, store, config, wrapper_runner, [])['status'] == 'BLOCKED'
+    row = store.list_dispatches('c')[0]
+    assert row['outcome'] == ('not_started' if refused else 'ENGINE_ERROR')
+    assert search_cost.SearchCostStore(db).count_trials('c') == expected
+
+
+def test_optimizer_keeps_started_trials_visible_before_gate_commit(opt_env, monkeypatch):
+    db, store, config, _ = _opt_store(opt_env)
+    original = store.record_gate_evidence_only
+    def check(*args, **kwargs):
+        rows = store.list_dispatches('c')
+        assert rows and all(row['outcome'] is None for row in rows)
+        assert search_cost.SearchCostStore(db).count_trials('c') > 0
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, 'record_gate_evidence_only', check)
+    assert _run(opt_env, store, config, _Child(lambda data: 10), [])['status'] == 'OPTIMIZED'
+
+
+def test_optimizer_gate_commit_failure_leaves_trials_countable(opt_env, monkeypatch):
+    db, store, config, _ = _opt_store(opt_env)
+    def fail_commit(*args, **kwargs):
+        raise RuntimeError('gate commit failed')
+    monkeypatch.setattr(store, 'record_gate_evidence_only', fail_commit)
+    with pytest.raises(RuntimeError, match='gate commit failed'):
+        _run(opt_env, store, config, _Child(lambda data: 10), [])
+    rows = store.list_dispatches('c')
+    assert rows and all(row['outcome'] is None for row in rows)
+    assert search_cost.SearchCostStore(db).count_trials('c') > 0
+    assert store.list_gate_results('d') == []
+
+
 def test_checkpoint_undeclared_does_nothing(opt_env):
     db, store, config, _ = _opt_store(opt_env, declare=False)
     runner = _Child(lambda data: 10)

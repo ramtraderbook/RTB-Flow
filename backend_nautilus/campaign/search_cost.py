@@ -12,7 +12,7 @@ IDENTITY_VERSION = 2
 
 # The YAML digest covers strategy parameters; campaign symbol scopes the query.
 # Economics are candidate settings, not execution-producer metadata.
-_CANDIDATE_ECONOMICS = ('capital', 'leverage', 'fees_pct', 'slippage_pct')
+_CANDIDATE_ECONOMICS = ('capital', 'leverage', 'fees_pct', 'maker_fees_pct', 'slippage_pct')
 
 _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
     attempt_id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
@@ -24,18 +24,21 @@ _DDL = '''CREATE TABLE IF NOT EXISTS campaign_search_attempts (
 
 def execution_config_from_metrics(payload):
     """Project only candidate-defining economics, never producer metadata."""
-    return {key: payload[key] for key in _CANDIDATE_ECONOMICS if key in payload}
+    config = {key: float(payload[key]) if isinstance(payload[key], (int, float)) and not isinstance(payload[key], bool) else payload[key]
+              for key in _CANDIDATE_ECONOMICS if key in payload}
+    config.setdefault('maker_fees_pct', 0.02)
+    return config
 
 def dispatch_trial_identity(yaml_sha256, window_from, window_to, brief):
     """Canonical dispatch identity from the approved brief, not producer metadata."""
     if not isinstance(brief, dict) or not isinstance(brief.get('execution', {}), dict):
         raise ValueError('invalid execution brief')
     execution = brief.get('execution', {})
-    config = {key: execution[key] for key in _CANDIDATE_ECONOMICS if key in execution}
+    config = execution_config_from_metrics(execution)
     if brief.get('reference_capital') is not None:
         if 'capital' in config and config['capital'] != brief['reference_capital']:
             raise ValueError('conflicting capital declarations')
-        config['capital'] = brief['reference_capital']
+        config['capital'] = float(brief['reference_capital'])
     return json.dumps({'yaml_sha256': yaml_sha256, 'window_from': window_from,
                        'window_to': window_to, 'execution_config': config},
                       sort_keys=True, separators=(',', ':'), allow_nan=False)
@@ -97,7 +100,14 @@ def _attempts(conn, campaign_id):
              OR g.gate_id = 'optimization') ORDER BY g.id''', (campaign_id,))
     for row in rows:
         if row['gate_id'] == 'optimization':
-            yield from _optimization_attempts(row)
+            # Progress receipts are a historical fallback only. Once a campaign
+            # has optimization ledger rows, those rows are the canonical source.
+            has_ledger = conn.execute(
+                "SELECT 1 FROM campaign_dispatch_ledger WHERE campaign_id=? AND stage='optimization' LIMIT 1",
+                (row['campaign_id'],),
+            ).fetchone()
+            if not has_ledger:
+                yield from _optimization_attempts(row)
             continue
         try:
             details = json.loads(row['details_json'])
@@ -165,7 +175,7 @@ def projection(conn, campaign_id):
             # Count successful gate outcomes through their historical receipt only.
             # Crashed/ENGINE_ERROR work has no countable receipt: union its canonical
             # identity with historical hashes, including across campaigns.
-            if outcome not in (None, 'ENGINE_ERROR'):
+            if row['stage'] != 'optimization' and outcome not in (None, 'ENGINE_ERROR'):
                 continue
             identity = _digest(json.loads(row['trial_identity'])) if row['trial_identity'].startswith('{') else _digest(row['trial_identity'])
             identities.add(identity)

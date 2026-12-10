@@ -9,6 +9,22 @@ from backend_nautilus.tests.test_campaign_driver import (
 )
 
 
+@pytest.mark.parametrize('first,second,expected', [
+    ({'capital': 1000}, {'capital': 1000.0}, 1),
+    ({'maker_fees_pct': 0.02}, {'maker_fees_pct': 0.04}, 2),
+])
+def test_dispatch_economics_identity(tmp_path, first, second, expected):
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    for config in (first, second):
+        identity = dispatch_trial_identity('same', '2026-02-01', '2026-02-28', {'execution': config})
+        store.record_dispatch_started('camp1', 'cand1', 'replay', 'native', identity, 'selection', 1)
+    assert SearchCostStore(db).count_trials('camp1') == expected
+    store.close()
+
+
 def _seed_wfo_fixture(db, store, tmp_path):
     _seed_candidate_at(db, 'camp1', 'cand1', 'CRIBADO_PASSED')
     _seed_dual_replay_proof(store, tmp_path)
