@@ -16,7 +16,7 @@ def harness(tmp_path):
     declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
     bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': 'a' * 64,
                 'plan_sha256': 'plan', 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
-                'economics': {'capital': 1000}, 'engine_provenance': {
+                'economics': {'capital': 1000}, 'initial_capital': 1000, 'engine_provenance': {
                     'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                     'cache_code_hash': 'hash', 'nautilus_version': 'test'}}
     calls, dispatches, progress = [], [], {}
@@ -44,7 +44,7 @@ def harness(tmp_path):
             metrics.pop('native_open_trades')
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
         timestamp = _date_str_to_epoch_ms(window[0])
-        trades = [{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10
+        trades = [{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10
         tp, th = seal(suffix + 't', trades)
         metrics['companion_sha256'] = {'trades': th}
         mp, mh = seal(suffix + 'm', metrics)
@@ -83,8 +83,53 @@ def harness(tmp_path):
         expected = {**bindings, 'grid_points': points, 'shortlist_k': 2,
                     'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                       'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
-        return true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes())
+        return true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes(), initial_capital=1000)
     return invoke, verify, calls, dispatches, progress, state
+
+
+def test_stage_binds_selection_trial_count_and_dsr(harness):
+    invoke, _, _, dispatches, _, _ = harness
+    result = invoke()
+    identities = [d['identity_json'] for d in dispatches if d['trial_class'] == 'selection']
+    assert result['dsr']['n_trials'] == len(set(identities))
+    assert [identity for fold in result['folds'] for identity in fold['selection_identities']] == identities
+
+
+@pytest.mark.parametrize('mutation', ['add', 'remove', 'substitute'])
+def test_selection_identity_tampering_is_rejected(harness, mutation):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    identities = result['folds'][0]['selection_identities']
+    if mutation == 'add':
+        identities.append('forged')
+    elif mutation == 'remove':
+        identities.pop()
+    else:
+        identities[0] = 'forged'
+    assert not verify(result)[0]
+
+
+def test_incomplete_dsr_downgrades_passing_evidence(harness, monkeypatch):
+    invoke, verify, _, _, _, _ = harness
+    monkeypatch.setattr(true_wfo, 'stage_dsr', lambda returns, n: (None, True, {'n_trials': n, 'n_returns': len(returns), 'dsr': None}))
+    result = invoke()
+    assert result['verdict'] == 'INCONCLUSIVE'
+    assert verify(result) == (True, 'INCONCLUSIVE', '')
+
+
+def test_dsr_tampering_is_rejected(harness):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    result['dsr']['n_trials'] += 1
+    assert not verify(result)[0]
+
+
+def test_untrusted_evidence_capital_cannot_change_verdict(harness):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    baseline = verify(result)
+    result['initial_capital'] = 1
+    assert verify(result) == baseline == (True, 'PASS', '')
 
 
 def test_happy_path_and_dispatch_classes(harness):
@@ -202,7 +247,10 @@ def test_resume_skips_verified_steps_and_refuses_tamper(harness):
     invoke, verify, calls, dispatches, progress, _ = harness
     first = invoke()
     count = len(calls)
-    assert invoke() == first
+    resumed = invoke()
+    assert resumed == first
+    assert [identity for fold in resumed['folds'] for identity in fold['selection_identities']] == [
+        d['identity_json'] for d in dispatches if d['trial_class'] == 'selection']
     assert len(calls) == count == len(dispatches)
     ref = next(iter(progress['steps'].values()))['metrics']
     Path(ref['path']).write_bytes(b'changed')

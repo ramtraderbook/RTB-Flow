@@ -1158,7 +1158,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
     """Rebuild the machine's approved bindings before projecting any fold data."""
     from backend_nautilus.campaign.authoring import compute_params_sha256
     from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
-    from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability
+    from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, stability, brief_initial_capital
     from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
@@ -1185,6 +1185,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                     'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
                     'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),
                     'min_trades': config['min_trades'],
+                    'economics': json.loads(campaign['brief_json']).get('execution', {}),
                     'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                       'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
         evidence = details['true_wfo_evidence']
@@ -1195,7 +1196,8 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
             if path not in verified_bytes:
                 verified_bytes[path] = Path(path).read_bytes()
             return verified_bytes[path]
-        ok, verdict, reason = verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes)
+        ok, verdict, reason = verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes,
+                                                    initial_capital=brief_initial_capital(json.loads(campaign['brief_json'])))
         if not ok or verdict != stored_verdict:
             raise ValueError(reason or 'recorded verdict mismatch')
 
@@ -1225,7 +1227,8 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
         bounds = {axis: (-spec['n_steps'], spec['n_steps']) for axis, spec in config['parameters'].items()}
         diagnostic = stability(winners, bounds) if len(winners) == 3 else None
         return {'rule': 'true-wfo-v1', 'folds': projected, 'aggregates': dict(evidence['aggregates']),
-                'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials)}
+                'verdict': verdict, 'parameter_stability': diagnostic, 'selection_trials': len(trials),
+                'dsr': evidence['dsr']}
     except Exception as exc:
         # The machine treats any binding or verifier failure as a technical error.
         raise ReportIntegrityError('invalid true WFO evidence or bindings') from exc

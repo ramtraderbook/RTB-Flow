@@ -50,9 +50,16 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
         if len(by_id) != len(plan_points):
             raise ValueError('duplicate points')
 
+        selection_identities = []
+
         async def run(key, point, window, model=None):
             kind = 'cribado' if model is None else 'replay'
             trial_class = 'selection' if key.startswith(('cribado:', 'train:')) else 'validation'
+            trial_identity = (true_wfo.selection_identity(point, window, bindings['economics'], kind)
+                              if trial_class == 'selection' else
+                              dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': bindings['economics']}))
+            if trial_class == 'selection':
+                selection_identities.append(trial_identity)
             if key in steps:
                 result = steps[key]
                 load(result['metrics'])
@@ -62,11 +69,6 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                             'window': window, 'execution_mode': 'nautilus_trade_fill', 'exit_model': model}.items()):
                         raise ValueError('cached run binding mismatch')
                 return result
-            trial_identity = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window,
-                                                                {'execution': bindings['economics']}))
-            if trial_class == 'selection':
-                trial_identity['dispatch_type'] = kind
-            trial_identity = _canonical(trial_identity)
             finish = record_dispatch(stage='true_wfo', dispatch_type=kind,
                                      trial_class=trial_class, identity_json=trial_identity)
             try:
@@ -96,6 +98,7 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
 
         collected = []
         for index, window in enumerate(windows):
+            selection_identities = []
             train_window, forward_window = window['train_window'], window['forward_window']
             cribado = {}
             for point in plan_points:
@@ -120,7 +123,8 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
             if selection['verdict'] == 'INCONCLUSIVE':
                 return {'verdict': 'INCONCLUSIVE', 'reason': selection['reason'], 'evidence': None}
             fold = {**window, 'holding_bound_days': declaration['holding_bound_days'], 'points': points,
-                    'cribado': cribado, 'train': train, 'selection': selection}
+                    'cribado': cribado, 'train': train, 'selection': selection,
+                    'selection_identities': selection_identities}
             if selection['verdict'] == 'PASS':
                 winner = selection['winner']
                 native = await run(f'forward_native:{index}', winner, forward_window, 'native_bracket')
@@ -143,12 +147,15 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                 fold.update(forward_native=native, forward_legacy=legacy, legacy_train=legacy_train)
             collected.append(fold)
         keys = ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256')
-        evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected)
+        evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected,
+                                                 initial_capital=bindings['initial_capital'], read_bytes=read_bytes)
         evidence['engine_provenance'] = bindings['engine_provenance']
         expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,
                     'shortlist_policy': bindings['shortlist_policy'], 'min_trades': bindings['min_trades'],
-                    'fold_windows': windows, 'engine_provenance': bindings['engine_provenance']}
-        ok, _, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes)
+                    'fold_windows': windows, 'engine_provenance': bindings['engine_provenance'],
+                    'economics': bindings['economics']}
+        ok, _, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes,
+                                                        initial_capital=bindings['initial_capital'])
         if not ok:
             raise ValueError(reason)
         return evidence

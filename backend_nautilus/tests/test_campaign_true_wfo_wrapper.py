@@ -42,7 +42,7 @@ class Runner:
         out = Path(get('--output'))
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
         timestamp = _date_str_to_epoch_ms(get('--from'))
-        trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10).encode()
+        trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10).encode()
         (out / 'trades.json').write_bytes(trades)
         metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
         (out / 'metrics.json').write_text(json.dumps(metrics))
@@ -57,8 +57,8 @@ def test_produces_evidence_and_resumes(setup):
     from backend_nautilus.campaign import true_wfo
     plan, _ = wrapper.build_grid_plan(Path(setup.yaml).read_bytes(), json.loads(setup.opt_json)['parameters'], 50, load_strategy=lambda x: x)
     specs = true_wfo.folds(setup.is_from, setup.is_to, purge_days=1, embargo_days=1)
-    expected = {'campaign_id': None, 'candidate_id': None, 'yaml_sha256': hashlib.sha256(Path(setup.yaml).read_bytes()).hexdigest(), 'plan_sha256': plan['plan_sha256'], 'grid_points': plan['points'], 'shortlist_k': 2, 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'fold_windows': [{'train_window': [s.is_from, s.is_to], 'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
-    assert true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes()) == (True, 'PASS', '')
+    expected = {'campaign_id': None, 'candidate_id': None, 'yaml_sha256': hashlib.sha256(Path(setup.yaml).read_bytes()).hexdigest(), 'plan_sha256': plan['plan_sha256'], 'grid_points': plan['points'], 'shortlist_k': 2, 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {'capital': 1000, 'leverage': 2}, 'fold_windows': [{'train_window': [s.is_from, s.is_to], 'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
+    assert true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes(), initial_capital=1000) == (True, 'PASS', '')
     assert len({c[c.index('--strategies-dir') + 1] for c in runner.calls}) == 3
     runner.calls.clear()
     assert wrapper.execute(setup, runner) == 0

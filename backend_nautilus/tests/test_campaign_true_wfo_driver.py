@@ -72,7 +72,7 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
                        'date_to': (forward_window if 'forward' in name else train_window)[1]}
             from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
             timestamp = _date_str_to_epoch_ms(metrics['date_from'])
-            trades = ref(f'{i}-{name}-t', [{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10)
+            trades = ref(f'{i}-{name}-t', [{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10)
             metrics['companion_sha256'] = {'trades': trades['sha256']}
             return {'metrics': ref(f'{i}-{name}-m', metrics), 'trades': trades}
         train = {p['point_id']: run(f'{p["point_id"]}-train', p, 'native_bracket',
@@ -97,7 +97,9 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
                           execution_mode='nautilus_trade_fill', exit_model=model)
         fold = {'points': points, 'cribado': cribado, 'train': train,
                 'train_window': train_window, 'forward_window': forward_window,
-                'holding_bound_days': 1, 'selection': selection}
+                'holding_bound_days': 1, 'selection': selection,
+                'selection_identities': ([true_wfo.selection_identity(p, train_window, {}, 'cribado') for p in (grid or points)]
+                                         + [true_wfo.selection_identity(p, train_window, {}, 'replay') for p in points])}
         if selection['verdict'] == 'PASS':
             fold.update(legacy_train=legacy_train, forward_native=native, forward_legacy=legacy)
         folds.append(fold)
@@ -126,12 +128,12 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     base_hash = hashlib.sha256(b'fixture').hexdigest()
     expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': base_hash,
                 'grid_points': [dict(p) for p in folds[0]['points']], 'shortlist_k': 2,
-                'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
+                'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {},
                 'plan_sha256': plan_hash, 'declaration_sha256': declaration_hash, 'fold_windows': [
                     {'train_window': f['train_window'][:], 'forward_window': f['forward_window'][:]}
                     for f in folds]}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
-                                             yaml_sha256=base_hash, plan_sha256=plan_hash, folds=folds)
+                                             yaml_sha256=base_hash, plan_sha256=plan_hash, folds=folds, initial_capital=500, read_bytes=read)
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = declaration_hash
     if case == 'missing':
@@ -153,7 +155,7 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
         evidence['plan_sha256'] = '0' * 64
     elif case == 'wrong_declaration':
         evidence['declaration_sha256'] = '0' * 64
-    ok, derived, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read)
+    ok, derived, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read, initial_capital=500)
     assert ok == (case in ('pass', 'fail')), (case, reason)
     if ok:
         assert derived == ('PASS' if case == 'pass' else 'FAIL')
@@ -185,7 +187,7 @@ def test_stage_rejects_unapproved_grid_and_shortlist(tmp_path, case):
                 'plan_sha256': 'plan', 'fold_windows': [
                     {'train_window': f['train_window'], 'forward_window': f['forward_window']} for f in folds],
                 'grid_points': [dict(p) for p in points], 'shortlist_k': 2,
-                'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10}
+                'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {}}
     if case == 'foreign_point':
         expected['grid_points'][1] = dict(expected['grid_points'][1], yaml_sha256='f' * 64)
     elif case == 'wrong_shortlist':
@@ -198,8 +200,8 @@ def test_stage_rejects_unapproved_grid_and_shortlist(tmp_path, case):
     else:
         expected['shortlist_k'] = 1
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
-                                             yaml_sha256=base_hash, plan_sha256='plan', folds=folds)
-    ok, _, _ = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes())
+                                             yaml_sha256=base_hash, plan_sha256='plan', folds=folds, initial_capital=500, read_bytes=lambda p: Path(p).read_bytes())
+    ok, _, _ = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes(), initial_capital=500)
     assert not ok
 
 
@@ -238,7 +240,7 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case):
         folds[0]['selection'] = {'verdict': 'FAIL', 'winner': None,
                                  'reason': 'no financially selectable train Replay'}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
-        yaml_sha256=base_hash, plan_sha256=plan['plan_sha256'], folds=folds)
+        yaml_sha256=base_hash, plan_sha256=plan['plan_sha256'], folds=folds, initial_capital=500, read_bytes=lambda p: Path(p).read_bytes())
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
     if case in ('no_winner', 'missing', 'incomplete'):

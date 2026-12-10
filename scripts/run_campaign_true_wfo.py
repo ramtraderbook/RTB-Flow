@@ -72,7 +72,9 @@ def execute(args, runner=None):
         plan, files = build_grid_plan(source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
         identity = replay_identity(args.is_from, args.is_to)
         economics = brief.get('execution', {}) if brief is not None else {k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}
-        bindings = {'campaign_id': context[1], 'candidate_id': context[2], 'yaml_sha256': digest(source),
+        from backend_nautilus.campaign.true_wfo import brief_initial_capital
+        initial_capital = brief_initial_capital(brief if brief is not None else {'execution': economics})
+        bindings = {'initial_capital': initial_capital, 'campaign_id': context[1], 'candidate_id': context[2], 'yaml_sha256': digest(source),
                     'plan_sha256': plan['plan_sha256'], 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),
                     'min_trades': optimization['min_trades'], 'economics': economics, 'replay_identity': identity,
                     'engine_provenance': engine_identity()}

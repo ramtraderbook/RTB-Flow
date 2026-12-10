@@ -83,7 +83,7 @@ class WrapperRunner:
             out = Path(g('--output'))
             from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
             timestamp = _date_str_to_epoch_ms(g('--from'))
-            trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000}] * 10).encode()
+            trades = json.dumps([{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10).encode()
             (out / 'trades.json').write_bytes(trades)
             metrics['companion_sha256'] = {'trades': hashlib.sha256(trades).hexdigest()}
             (out / 'metrics.json').write_text(json.dumps(metrics))

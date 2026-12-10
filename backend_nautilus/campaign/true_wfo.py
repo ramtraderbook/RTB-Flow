@@ -200,8 +200,28 @@ def combine_verdicts(native, legacy, *, integrity_ok):
     return worst_verdict((native, legacy))
 
 
-def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256, folds):
+def selection_identity(point, window, economics, dispatch_type):
+    """Use the dispatch ledger's canonical identity for a selection trial."""
+    from backend_nautilus.campaign.search_cost import dispatch_trial_identity
+    identity = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
+    identity['dispatch_type'] = dispatch_type
+    return json.dumps(identity, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def brief_initial_capital(brief):
+    """Resolve validated campaign capital exactly as the Replay launcher does."""
+    from backend_nautilus.campaign.driver import brief_execution_argv
+    argv = brief_execution_argv(brief, stage='replay')
+    return float(argv[argv.index('--capital') + 1]) if '--capital' in argv else 500.0
+
+
+def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256, folds,
+                         initial_capital, read_bytes):
     """Bind already collected fold evidence and derive its verdicts."""
+    identities = [identity for fold in folds for identity in fold['selection_identities']]
+    returns = forward_returns([read_bytes(fold['forward_native']['trades']['path']) for fold in folds
+                               if fold['selection']['verdict'] == 'PASS'], initial_capital)
+    dsr, incomplete, inputs = stage_dsr(returns, len(set(identities)))
     aggregates = {}
     complete = isinstance(folds, list) and len(folds) == 3
     no_winner = False
@@ -213,7 +233,7 @@ def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256,
         try:
             samples = [fold['forward_' + model]['sample'] for fold in folds
                        if fold['selection']['verdict'] == 'PASS']
-            aggregates[model] = forward_verdict(samples)
+            aggregates[model] = forward_verdict(samples, dsr=dsr, dsr_incomplete=incomplete)
             for fold in folds:
                 selection = fold['selection']['verdict']
                 complete = complete and selection in ('PASS', 'FAIL')
@@ -231,11 +251,11 @@ def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256,
     combined = (Verdict.FAIL if complete and no_winner else
                 combine_verdicts(Verdict(aggregates['native']), Verdict(aggregates['legacy']), integrity_ok=complete))
     return {'campaign_id': campaign_id, 'candidate_id': candidate_id, 'yaml_sha256': yaml_sha256,
-            'plan_sha256': plan_sha256, 'folds': folds, 'aggregates': aggregates,
+            'plan_sha256': plan_sha256, 'folds': folds, 'aggregates': aggregates, 'dsr': inputs,
             'verdict': combined.value, 'rule': 'true-wfo-v1'}
 
 
-def verify_stage_evidence(evidence, *, expected, read_bytes):
+def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
     """Re-hash artefacts and rederive selection, samples and verdicts."""
     def reject(reason):
         return False, None, reason
@@ -274,6 +294,10 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                 raise ValueError('artifact hash mismatch')
             return raw
 
+        reconstructed_folds = []
+        economics = expected['economics']
+        if not isinstance(economics, dict):
+            return reject('invalid trusted economics')
         for fold, windows in zip(folds, expected['fold_windows']):
             if any(fold.get(key) != windows[key] for key in ('train_window', 'forward_window')):
                 return reject('window mismatch')
@@ -302,6 +326,11 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                                  min_trades=expected['min_trades'])
             if [p['point_id'] for p in points] != chosen:
                 return reject('shortlist mismatch')
+            identities = ([selection_identity(p, fold['train_window'], economics, 'cribado') for p in grid]
+                          + [selection_identity(p, fold['train_window'], economics, 'replay') for p in points])
+            if fold['selection_identities'] != identities:
+                return reject('selection identities mismatch')
+            reconstructed_folds.append({**fold, 'selection_identities': identities})
             def check_run(run, strategy, window, model):
                 if (run['strategy'] != strategy or run['window'] != window
                         or run['execution_mode'] != 'nautilus_trade_fill' or run['exit_model'] != model):
@@ -359,8 +388,10 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                           'forward_pct': metrics['total_pnl_pct_haircut'], 'open_beyond_bound': False}
                 if sample != run['sample']:
                     return reject('sample mismatch')
-        derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=folds)
-        if evidence.get('aggregates') != derived['aggregates'] or evidence.get('verdict') != derived['verdict']:
+        derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=reconstructed_folds,
+                                       initial_capital=initial_capital, read_bytes=read_bytes)
+        if (evidence.get('dsr') != derived['dsr'] or evidence.get('aggregates') != derived['aggregates']
+                or evidence.get('verdict') != derived['verdict']):
             return reject('verdict mismatch')
         return True, derived['verdict'], ''
     except (KeyError, TypeError, ValueError, UnicodeDecodeError, OSError, OverflowError):
