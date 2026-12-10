@@ -1,8 +1,10 @@
 """Conditional trade simulations; not evidence of edge or permission to trade.
 
 Cost ranges are adverse incremental fractions of notional, not base fees. Funding
-windows must be supplied by the caller from verified settlement exposures. The
-caller is responsible for authenticating their provenance and completeness.
+windows must be supplied by the caller from verified settlement exposures. UTC
+integer millisecond timestamps use (entry, exit] for settlement inclusion.
+The caller must authenticate source bytes, times, legs and settlement notionals;
+this module checks structure and grid coverage, not provenance or economics.
 """
 import hashlib
 import json
@@ -49,16 +51,40 @@ def _ranges(cost_ranges):
     return True
 
 
-def _exposure_ok(trade):
-    if not isinstance(trade, dict) or not isinstance(trade.get('legs'), list) or len(trade['legs']) < 2 or not isinstance(trade.get('funding_windows'), list):
-        return False
+def _exposure_error(trade):
+    if not isinstance(trade, dict):
+        return 'trade exposure missing'
+    legs = trade.get('legs')
+    if not isinstance(legs, list) or len(legs) < 2:
+        return 'entry and exit legs required'
+
     def valid_notional(obj):
         v = obj.get('notional') if isinstance(obj, dict) else None
         return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
-    return all(valid_notional(leg) and leg.get('liquidity') in ('maker', 'taker') for leg in trade['legs']) and all(valid_notional(w) for w in trade['funding_windows'])
+
+    if not all(valid_notional(leg) and leg.get('role') in ('entry', 'exit') and leg.get('liquidity') in ('maker', 'taker') for leg in legs):
+        return 'invalid leg role, liquidity or notional'
+    if {leg['role'] for leg in legs} != {'entry', 'exit'}:
+        return 'entry and exit legs required'
+    start, end = trade.get('entry_time_ms'), trade.get('exit_time_ms')
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (start, end)) or end < start:
+        return 'invalid entry or exit UTC milliseconds'
+    windows = trade.get('funding_windows')
+    if not isinstance(windows, list):
+        return 'funding windows missing'
+    grid = 8 * 60 * 60 * 1000
+    first = (start // grid + 1) * grid
+    count = max(0, (end - first) // grid + 1)
+    if len(windows) != count:
+        return 'funding window coverage mismatch'
+    for i, window in enumerate(windows):
+        timestamp = window.get('timestamp_ms') if isinstance(window, dict) else None
+        if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp != first + i * grid or not valid_notional(window):
+            return 'invalid funding window timestamp or notional'
+    return None
 
 
-def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block_length=5, dropout=0.1, cost_ranges=None):
+def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block_length=5, dropout=0.1, cost_ranges=None, source_sha256=None):
     """Simulate cost, resampling and dropout; PnLs are already net of base costs.
 
     Block length defaults to five trades (declared heuristic, not calibration).
@@ -78,11 +104,17 @@ def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block
     pnls = [t.get('pnl') if isinstance(t, dict) else t for t in trades]
     if not pnls or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in pnls):
         raise ValueError('invalid trade pnl')
-    config = {'version': 'campaign-mc-v1', 'rng': 'PCG64', 'numpy_version': np.__version__, 'seed': seed, 'n_sims': n_sims, 'capital': capital, 'method': method, 'block_length': block_length, 'block_policy': 'fixed-trades', 'dropout': dropout, 'cost_ranges': cost_ranges, 'ruin_equity_fraction': 0.5, 'percentile_method': 'linear'}
+    config = {'version': 'campaign-mc-v1', 'rng': 'PCG64', 'numpy_version': np.__version__, 'seed': seed, 'n_sims': n_sims, 'capital': capital, 'method': method, 'block_length': block_length, 'block_policy': 'fixed-trades-uncalibrated-heuristic', 'dropout': dropout, 'cost_ranges': cost_ranges, 'ruin_equity_fraction': 0.5, 'percentile_method': 'linear'}
     config_hash = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
-    result = {'config': config, 'config_sha256': config_hash, 'trade_count': len(pnls)}
-    if not _ranges(cost_ranges) or not all(_exposure_ok(t) for t in trades):
-        return {**result, 'status': 'insufficient'}
+    result = {'config': config, 'config_sha256': config_hash, 'trade_count': len(pnls), 'source_sha256': source_sha256}
+    if not isinstance(source_sha256, str) or len(source_sha256) != 64 or any(c not in '0123456789abcdef' for c in source_sha256):
+        return {**result, 'status': 'insufficient', 'reason': 'invalid source artefact sha256'}
+    if not _ranges(cost_ranges):
+        return {**result, 'status': 'insufficient', 'reason': 'invalid or missing sourced cost ranges'}
+    for i, trade in enumerate(trades):
+        error = _exposure_error(trade)
+        if error:
+            return {**result, 'status': 'insufficient', 'reason': f'trade {i}: {error}'}
     costs_rng, rng = [np.random.Generator(np.random.PCG64(s)) for s in np.random.SeedSequence(seed).spawn(2)]
     dds, profits, ruins, streaks, expectancies = [], [], [], [], []
     for _ in range(n_sims):
