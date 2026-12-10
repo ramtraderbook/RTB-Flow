@@ -3999,6 +3999,18 @@ async def llm_run_status(run_id: str) -> dict:
     }
 
 
+@router.get("/llm/runs/{run_id}/transcript")
+async def llm_run_transcript(run_id: str, iteration: int | None = Query(default=None, ge=1)) -> list[dict]:
+    """Lee la conversación comprimida sin bloquear el event loop."""
+    from backend.generator.llm_designer.transcript import read_transcript
+    try:
+        return await asyncio.to_thread(read_transcript, _resolve_llm_logs_root(), run_id, iteration)
+    except ValueError:
+        raise HTTPException(status_code=400, detail='Invalid run_id') from None
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail='Transcript not found') from None
+
+
 @router.get("/llm/runs/{run_id}/iterations")
 async def llm_run_iterations(
     run_id: str,
