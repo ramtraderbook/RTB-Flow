@@ -29,6 +29,8 @@ El wrapper de optimización recibe automáticamente `--run-timeout-s × (shortli
 
 ## True WFO opt-in
 
+El ledger de despachos es estado confiable de la base de datos y no es evidencia independiente contra manipulación: quien pueda editar la base y los archivos puede falsificar una aceptación.
+
 Para añadir true WFO después del WFO dual fijo, apruebe ambas secciones juntas en `PARAMS`, por ejemplo:
 
 ```json

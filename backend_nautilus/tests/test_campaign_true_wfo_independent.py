@@ -169,6 +169,8 @@ def test_trial_identity_binds_reference_capital(setup, monkeypatch):
             identities.append(json.loads(identity))
             return len(identities)
         def record_dispatch_outcome(self, *args): pass
+        def record_dispatch_output_hashes(self, ident, hashes):
+            identities[ident - 1]['output_hashes'] = hashes
     monkeypatch.setattr(store, 'CampaignStore', Ledger)
     import sys
     monkeypatch.setattr(sys.modules[Runner.__module__], 'wrapper', wrapper)

@@ -131,7 +131,12 @@ def execute(args, runner=None):
                 if dispatch_id is not None and active['not_started']:
                     with CampaignStore(context[0], create=False) as store:
                         store.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
+            def seal_outputs(hashes):
+                if dispatch_id is not None:
+                    with CampaignStore(context[0], create=False) as store:
+                        store.record_dispatch_output_hashes(dispatch_id, hashes)
             finish.dispatch_id = dispatch_id
+            finish.seal_outputs = seal_outputs
             return finish
         async def spawn(point, window, model):
             point_id = point['point_id']

@@ -85,6 +85,12 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                 outcome = metrics.get('verdict', 'PASS')
                 if outcome not in ('PASS', 'FAIL', 'INCONCLUSIVE'):
                     outcome = 'INCONCLUSIVE'
+                seal_outputs = getattr(finish, 'seal_outputs', None)
+                if seal_outputs is not None:
+                    hashes = {'metrics': result['metrics']['sha256']}
+                    if kind == 'replay':
+                        hashes['trades'] = result['trades']['sha256']
+                    seal_outputs(hashes)
             except Exception:
                 finish('ENGINE_ERROR')
                 raise

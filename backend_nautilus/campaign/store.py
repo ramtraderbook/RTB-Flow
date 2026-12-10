@@ -28,6 +28,7 @@ caller (spec `campaign-state-machine` "No Clock, No Random Source").
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,6 +60,14 @@ _DEFAULT_BUSY_TIMEOUT_MS = 10000
 # expirado; un driver con politica de retry-on-busy reintentaria un error de
 # schema para siempre si lo mal-tipamos aca.
 _BUSY_MESSAGE_MARKERS = ("database is locked", "database is busy")
+
+
+def _validate_dispatch_output_hashes(hashes):
+    if (not isinstance(hashes, dict) or set(hashes) not in ({'metrics'}, {'metrics', 'trades'})
+            or any(not isinstance(value, str) or len(value) != 64
+                   or any(ch not in '0123456789abcdef' for ch in value) for value in hashes.values())):
+        raise ValueError('invalid dispatch output hashes')
+    return hashes
 
 
 def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
@@ -164,6 +173,31 @@ class CampaignStore:
             (campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, ts_ms),
         )
         return cursor.lastrowid
+
+    def record_dispatch_output_hashes(self, dispatch_id: int, hashes: dict) -> None:
+        """Seal child outputs once without changing trial identity or legacy rows."""
+        if type(dispatch_id) is not int:
+            raise ValueError('invalid dispatch output hashes')
+        _validate_dispatch_output_hashes(hashes)
+        self._reconcile_columns('campaign_dispatch_ledger', {'output_hashes_json': 'TEXT'})
+        encoded = json.dumps(hashes, sort_keys=True, separators=(',', ':'))
+        cursor = self._conn.execute(
+            "UPDATE campaign_dispatch_ledger SET output_hashes_json=? "
+            "WHERE dispatch_id=? AND stage='true_wfo' AND outcome IS NULL AND output_hashes_json IS NULL",
+            (encoded, dispatch_id))
+        if cursor.rowcount != 1:
+            raise ValueError('dispatch output hashes already sealed or dispatch unavailable')
+
+    def get_dispatch_output_hashes(self, dispatch_id: int):
+        """Return None for legacy rows or databases without output seals."""
+        columns = {row['name'] for row in self._conn.execute('PRAGMA table_info(campaign_dispatch_ledger)')}
+        if 'output_hashes_json' not in columns:
+            return None
+        row = self._conn.execute('SELECT output_hashes_json FROM campaign_dispatch_ledger WHERE dispatch_id=?',
+                                 (dispatch_id,)).fetchone()
+        if row is None or row['output_hashes_json'] is None:
+            return None
+        return _validate_dispatch_output_hashes(json.loads(row['output_hashes_json']))
 
     def record_dispatch_outcome(self, dispatch_id: int, outcome: str, ts_ms: int) -> None:
         """Fija el resultado una sola vez, incluso ante escritores concurrentes."""

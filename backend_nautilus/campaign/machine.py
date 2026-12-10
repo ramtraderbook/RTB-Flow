@@ -191,7 +191,7 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
     rows = {row['dispatch_id']: row for row in store.list_dispatches(gate_result.campaign_id)}
     approved = {point['point_id']: point for point in grid}
     seen = set()
-    def check(ref, point, window, kind, trial_class):
+    def check(ref, point, window, kind, trial_class, trades=None):
         dispatch_id = ref.get('dispatch_id')
         if type(dispatch_id) is not int or dispatch_id in seen:
             raise ValueError('missing or invalid dispatch identity reference')
@@ -215,18 +215,23 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             expected = json.loads(dispatch_trial_identity(point['yaml_sha256'], *window, {'execution': economics}))
         if payload != expected:
             raise ValueError('dispatch trial identity mismatch')
+        hashes = {'metrics': ref['sha256']}
+        if trades is not None:
+            hashes['trades'] = trades['sha256']
+        if store.get_dispatch_output_hashes(dispatch_id) != hashes:
+            raise ValueError('dispatch replay identity mismatch or unanchored')
 
     for fold in evidence['folds']:
         train_window, forward_window = fold['train_window'], fold['forward_window']
         for point_id, ref in fold['cribado'].items():
             check(ref, approved[point_id], train_window, 'cribado', 'selection')
         for point_id, run in fold['train'].items():
-            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection')
+            check(run['metrics'], approved[point_id], train_window, 'replay', 'selection', run['trades'])
         if fold['selection']['verdict'] == 'PASS':
             winner = approved[fold['selection']['winner']['point_id']]
             for key, window in (('legacy_train', train_window), ('forward_native', forward_window),
                                 ('forward_legacy', forward_window)):
-                check(fold[key]['metrics'], winner, window, 'replay', 'validation')
+                check(fold[key]['metrics'], winner, window, 'replay', 'validation', fold[key]['trades'])
 
 
 def verify_true_wfo_gate(store, gate_result):
