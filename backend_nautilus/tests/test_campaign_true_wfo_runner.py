@@ -15,7 +15,7 @@ def harness(tmp_path):
               {'point_id': 'p0001', 'yaml_sha256': 'b' * 64}]
     declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
     bindings = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': 'a' * 64,
-                'plan_sha256': 'plan', 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
+                'plan_sha256': 'plan', 'base_yaml_sha256': 'a' * 64, 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10,
                 'economics': {'capital': 1000}, 'initial_capital': 1000, 'engine_provenance': {
                     'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                     'cache_code_hash': 'hash', 'nautilus_version': 'test'}}
@@ -93,6 +93,13 @@ def test_stage_binds_selection_trial_count_and_dsr(harness):
     identities = [d['identity_json'] for d in dispatches if d['trial_class'] == 'selection']
     assert result['dsr']['n_trials'] == len(set(identities))
     assert [identity for fold in result['folds'] for identity in fold['selection_identities']] == identities
+
+
+def test_foreign_base_is_rejected(harness):
+    invoke, verify, _, _, _, _ = harness
+    result = invoke()
+    result['base_yaml_sha256'] = 'f' * 64
+    assert not verify(result)[0]
 
 
 @pytest.mark.parametrize('mutation', ['add', 'remove', 'substitute'])

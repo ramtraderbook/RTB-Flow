@@ -150,10 +150,11 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
         evidence = true_wfo.build_stage_evidence(**{k: bindings[k] for k in keys}, folds=collected,
                                                  initial_capital=bindings['initial_capital'], read_bytes=read_bytes)
         evidence['engine_provenance'] = bindings['engine_provenance']
+        evidence['base_yaml_sha256'] = bindings['base_yaml_sha256']
         expected = {**{k: bindings[k] for k in keys}, 'grid_points': plan_points, 'shortlist_k': 2,
                     'shortlist_policy': bindings['shortlist_policy'], 'min_trades': bindings['min_trades'],
                     'fold_windows': windows, 'engine_provenance': bindings['engine_provenance'],
-                    'economics': bindings['economics']}
+                    'economics': bindings['economics'], 'base_yaml_sha256': bindings['base_yaml_sha256']}
         ok, _, reason = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=read_bytes,
                                                         initial_capital=bindings['initial_capital'])
         if not ok:

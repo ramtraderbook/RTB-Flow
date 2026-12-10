@@ -127,13 +127,14 @@ def test_stage_verification_and_machine_commit(tmp_path, case, monkeypatch):
     plan_hash = 'a' * 64
     base_hash = hashlib.sha256(b'fixture').hexdigest()
     expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': base_hash,
-                'grid_points': [dict(p) for p in folds[0]['points']], 'shortlist_k': 2,
+                'base_yaml_sha256': base_hash, 'grid_points': [dict(p) for p in folds[0]['points']], 'shortlist_k': 2,
                 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {},
                 'plan_sha256': plan_hash, 'declaration_sha256': declaration_hash, 'fold_windows': [
                     {'train_window': f['train_window'][:], 'forward_window': f['forward_window'][:]}
                     for f in folds]}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
                                              yaml_sha256=base_hash, plan_sha256=plan_hash, folds=folds, initial_capital=500, read_bytes=read)
+    evidence['base_yaml_sha256'] = base_hash
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = declaration_hash
     if case == 'missing':
@@ -186,7 +187,7 @@ def test_stage_rejects_unapproved_grid_and_shortlist(tmp_path, case):
     expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': base_hash,
                 'plan_sha256': 'plan', 'fold_windows': [
                     {'train_window': f['train_window'], 'forward_window': f['forward_window']} for f in folds],
-                'grid_points': [dict(p) for p in points], 'shortlist_k': 2,
+                'base_yaml_sha256': base_hash, 'grid_points': [dict(p) for p in points], 'shortlist_k': 2,
                 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {}}
     if case == 'foreign_point':
         expected['grid_points'][1] = dict(expected['grid_points'][1], yaml_sha256='f' * 64)
@@ -241,6 +242,7 @@ def test_real_grid_machine_binding_and_no_winner(tmp_path, case):
                                  'reason': 'no financially selectable train Replay'}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
         yaml_sha256=base_hash, plan_sha256=plan['plan_sha256'], folds=folds, initial_capital=500, read_bytes=lambda p: Path(p).read_bytes())
+    evidence['base_yaml_sha256'] = base_hash
     evidence['engine_provenance'] = PROVENANCE
     evidence['declaration_sha256'] = compute_params_sha256(json.dumps(declaration))
     if case in ('no_winner', 'missing', 'incomplete'):

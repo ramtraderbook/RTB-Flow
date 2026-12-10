@@ -69,13 +69,18 @@ def execute(args, runner=None):
             if any(canonical(actual) != canonical(expected) for actual, expected in
                    zip((optimization, declaration), approved)):
                 raise ValueError('approved declaration mismatch')
-        plan, files = build_grid_plan(source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
+        grid_source = source
+        if candidate is not None:
+            from backend_nautilus.campaign.true_wfo import pre_mint_base_yaml
+            with CampaignStore(context[0], read_only=True) as store:
+                grid_source = pre_mint_base_yaml(store, context[1], context[2], source, candidate['yaml_sha256'])
+        plan, files = build_grid_plan(grid_source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
         identity = replay_identity(args.is_from, args.is_to)
         economics = brief.get('execution', {}) if brief is not None else {k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}
         from backend_nautilus.campaign.true_wfo import brief_initial_capital
         initial_capital = brief_initial_capital(brief if brief is not None else {'execution': economics})
         bindings = {'initial_capital': initial_capital, 'campaign_id': context[1], 'candidate_id': context[2], 'yaml_sha256': digest(source),
-                    'plan_sha256': plan['plan_sha256'], 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),
+                    'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': digest(grid_source), 'shortlist_policy': optimization.get('shortlist_policy', 'cribado-rank-v2'),
                     'min_trades': optimization['min_trades'], 'economics': economics, 'replay_identity': identity,
                     'engine_provenance': engine_identity()}
         progress_path = out / 'progress.json'

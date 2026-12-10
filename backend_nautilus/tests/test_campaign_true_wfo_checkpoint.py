@@ -146,6 +146,34 @@ def test_failed_gate_commit_does_not_finalize_dispatches(env, monkeypatch):
     assert env[2].get_candidate('d')['state'] == 'WFO_PASSED'
 
 
+def test_optimized_candidate_uses_frozen_pre_mint_grid(env):
+    from backend_nautilus.campaign import true_wfo
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    store = env[2]
+    base = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 10\n'
+    minted = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 11\n'
+    base_sha = hashlib.sha256(base).hexdigest()
+    minted_sha = hashlib.sha256(minted).hexdigest()
+    store._promotion_history = lambda _: [{'campaign_id': 'c', 'candidate_id': 'd',
+        'previous_config_id': 'base', 'config_id': 'winner'}]
+    store.list_gate_results = lambda _: [{'gate_id': 'optimization', 'verdict': 'PASS',
+        'details_json': json.dumps({'base_config_id': 'base', 'winner_config_id': 'winner'})}]
+    store._promotion_link = lambda *_: {'config_id': 'winner'}
+    store._get_strategy_config = lambda config: {'version_id': minted_sha if config == 'winner' else base_sha}
+    store.get_strategy_version = lambda _: {'yaml_bytes': base}
+    resolved = true_wfo.pre_mint_base_yaml(store, 'c', 'd', minted, minted_sha)
+    import yaml
+    plan, files = build_grid_plan(resolved, {'max_daily_trades': {'step': 1, 'n_steps': 1}}, 3, load_strategy=parse_strategy_dict)
+    assert {yaml.safe_load(files[p['point_id']])['max_daily_trades'] for p in plan['points']} == {9, 10, 11}
+    assert true_wfo.pre_mint_base_yaml(store, 'c', 'd', minted, minted_sha) != minted
+
+
+def test_no_optimization_uses_minted_yaml(env):
+    from backend_nautilus.campaign.true_wfo import pre_mint_base_yaml
+    assert pre_mint_base_yaml(env[2], 'c', 'd', SOURCE, env[3]) == SOURCE
+
+
 def test_undeclared_is_unchanged(env):
     store = env[2]
     raw = '{}'

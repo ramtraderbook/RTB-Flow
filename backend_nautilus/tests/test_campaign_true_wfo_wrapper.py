@@ -57,7 +57,7 @@ def test_produces_evidence_and_resumes(setup):
     from backend_nautilus.campaign import true_wfo
     plan, _ = wrapper.build_grid_plan(Path(setup.yaml).read_bytes(), json.loads(setup.opt_json)['parameters'], 50, load_strategy=lambda x: x)
     specs = true_wfo.folds(setup.is_from, setup.is_to, purge_days=1, embargo_days=1)
-    expected = {'campaign_id': None, 'candidate_id': None, 'yaml_sha256': hashlib.sha256(Path(setup.yaml).read_bytes()).hexdigest(), 'plan_sha256': plan['plan_sha256'], 'grid_points': plan['points'], 'shortlist_k': 2, 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {'capital': 1000, 'leverage': 2}, 'fold_windows': [{'train_window': [s.is_from, s.is_to], 'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
+    expected = {'campaign_id': None, 'candidate_id': None, 'yaml_sha256': hashlib.sha256(Path(setup.yaml).read_bytes()).hexdigest(), 'plan_sha256': plan['plan_sha256'], 'base_yaml_sha256': hashlib.sha256(Path(setup.yaml).read_bytes()).hexdigest(), 'grid_points': plan['points'], 'shortlist_k': 2, 'shortlist_policy': 'cribado-rank-v2', 'min_trades': 10, 'economics': {'capital': 1000, 'leverage': 2}, 'fold_windows': [{'train_window': [s.is_from, s.is_to], 'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
     assert true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes(), initial_capital=1000) == (True, 'PASS', '')
     assert len({c[c.index('--strategies-dir') + 1] for c in runner.calls}) == 3
     runner.calls.clear()
@@ -93,6 +93,8 @@ def test_ledger_and_launch_refusal(setup, monkeypatch):
         def __init__(self, *args, **kwargs): pass
         def __enter__(self): return self
         def __exit__(self, *args): pass
+        def _promotion_history(self, candidate): return []
+        def list_gate_results(self, candidate): return []
         def get_campaign_full(self, campaign): return {'brief_json': json.dumps({'execution': {'capital': 1000}}),
                                                        'is_from': '2026-01-01', 'is_to': '2026-04-30'}
         def get_candidate_full(self, candidate):

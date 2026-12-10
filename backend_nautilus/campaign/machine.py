@@ -316,7 +316,7 @@ def apply_gate_result(
     if gate_result.gate_id == 'true_wfo':
         from pathlib import Path
         from backend_nautilus.campaign.authoring import compute_params_sha256
-        from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, brief_initial_capital
+        from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence, brief_initial_capital, pre_mint_base_yaml
         from backend_nautilus.campaign.optimization_policy import validate_true_wfo, validate_declaration
         from backend_nautilus.analysis.optimization_grid import build_grid_plan
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
@@ -336,12 +336,14 @@ def apply_gate_result(
             source = version['yaml_bytes'] if version is not None else Path(full['yaml_path']).read_bytes()
             if hashlib.sha256(source).hexdigest() != full['yaml_sha256']:
                 raise ValueError('minted YAML mismatch')
-            plan, _ = build_grid_plan(source, config['parameters'], config['max_points'], load_strategy=parse_strategy_dict)
+            grid_source = pre_mint_base_yaml(store, gate_result.campaign_id, gate_result.candidate_id, source, full['yaml_sha256'])
+            plan, _ = build_grid_plan(grid_source, config['parameters'], config['max_points'], load_strategy=parse_strategy_dict)
             specs = folds(campaign['is_from'], campaign['is_to'],
                           purge_days=declaration['purge_days'], embargo_days=declaration['embargo_days'])
             expected = {'campaign_id': gate_result.campaign_id, 'candidate_id': gate_result.candidate_id,
                         'yaml_sha256': full['yaml_sha256'],
                         'plan_sha256': plan['plan_sha256'],
+                        'base_yaml_sha256': hashlib.sha256(grid_source).hexdigest(),
                         'declaration_sha256': compute_params_sha256(json.dumps(declaration)),
                         'grid_points': plan['points'], 'shortlist_k': config['shortlist_k'],
                         'shortlist_policy': config.get('shortlist_policy', 'cribado-rank-v2'),

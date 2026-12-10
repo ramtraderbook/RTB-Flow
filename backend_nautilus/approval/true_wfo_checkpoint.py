@@ -98,7 +98,12 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
     if hashlib.sha256(base_yaml).hexdigest() != candidate['yaml_sha256'] or config['version_id'] != candidate['yaml_sha256']:
         return {'status': 'BLOCKED', 'state': candidate['state'], 'error': 'minted YAML mismatch'}
     window = tuple(store.get_in_sample_window(campaign_id))
-    plan, _ = build_grid_plan(base_yaml, optimization['parameters'], optimization['max_points'], load_strategy=_load_strategy)
+    from backend_nautilus.campaign.true_wfo import pre_mint_base_yaml
+    try:
+        grid_yaml = pre_mint_base_yaml(store, campaign_id, candidate_id, base_yaml, candidate['yaml_sha256'])
+    except (ValueError, KeyError, TypeError) as exc:
+        return {'status': 'BLOCKED', 'state': candidate['state'], 'error': str(exc)}
+    plan, _ = build_grid_plan(grid_yaml, optimization['parameters'], optimization['max_points'], load_strategy=_load_strategy)
     identity = replay_identity(*window)
     digest = plan_digest(plan['plan_sha256'], window, identity, candidate['approved_params_sha256'])
     blocked = preflight()

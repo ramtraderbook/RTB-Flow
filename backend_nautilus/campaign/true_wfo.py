@@ -200,6 +200,37 @@ def combine_verdicts(native, legacy, *, integrity_ok):
     return worst_verdict((native, legacy))
 
 
+def pre_mint_base_yaml(store, campaign_id, candidate_id, minted_yaml, minted_sha256):
+    """Resolve the last audited optimization's input, never its promoted output."""
+    if not isinstance(minted_yaml, bytes) or hashlib.sha256(minted_yaml).hexdigest() != minted_sha256:
+        raise ValueError('minted YAML mismatch')
+    history = store._promotion_history(candidate_id)
+    passes = [row for row in store.list_gate_results(candidate_id)
+              if row['gate_id'] == 'optimization' and row['verdict'] == 'PASS']
+    if not passes:
+        if history:
+            raise ValueError('optimization promotion without PASS')
+        return minted_yaml
+    details = json.loads(passes[-1]['details_json'])
+    link = store._promotion_link(campaign_id, candidate_id)
+    base_id, winner_id = details['base_config_id'], details['winner_config_id']
+    if not link or link['config_id'] != winner_id:
+        raise ValueError('optimization promotion link mismatch')
+    if base_id != winner_id and not any(
+            row['campaign_id'] == campaign_id and row['candidate_id'] == candidate_id
+            and row['previous_config_id'] == base_id and row['config_id'] == winner_id
+            for row in history):
+        raise ValueError('optimization promotion missing')
+    winner = store._get_strategy_config(winner_id)
+    base = store._get_strategy_config(base_id)
+    if not winner or winner['version_id'] != minted_sha256 or not base:
+        raise ValueError('optimization base binding mismatch')
+    version = store.get_strategy_version(base['version_id'])
+    if not version or hashlib.sha256(version['yaml_bytes']).hexdigest() != base['version_id']:
+        raise ValueError('optimization base YAML mismatch')
+    return version['yaml_bytes']
+
+
 def selection_identity(point, window, economics, dispatch_type):
     """Use the dispatch ledger's canonical identity for a selection trial."""
     from backend_nautilus.campaign.search_cost import dispatch_trial_identity
@@ -268,6 +299,8 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 or ('declaration_sha256' in expected
                     and evidence.get('declaration_sha256') != expected['declaration_sha256'])):
             return reject('binding mismatch')
+        if evidence.get('base_yaml_sha256') != expected['base_yaml_sha256']:
+            return reject('base YAML binding mismatch')
         provenance = evidence['engine_provenance']
         engine = provenance['indicator_engine']
         if (not isinstance(engine, dict) or not isinstance(engine.get('selection'), str)
