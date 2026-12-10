@@ -100,12 +100,27 @@ def _attempts(conn, campaign_id):
              OR g.gate_id = 'optimization') ORDER BY g.id''', (campaign_id,))
     for row in rows:
         if row['gate_id'] == 'optimization':
-            # Progress receipts are a historical fallback only. Once a campaign
-            # has optimization ledger rows, those rows are the canonical source.
-            has_ledger = conn.execute(
-                "SELECT 1 FROM campaign_dispatch_ledger WHERE campaign_id=? AND stage='optimization' LIMIT 1",
-                (row['campaign_id'],),
-            ).fetchone()
+            # A ledger supersedes only receipts bound to the same candidate and
+            # plan. Older unbound evidence remains conservatively countable.
+            try:
+                details = json.loads(row['details_json'])
+                plan = details.get('plan_digest') if isinstance(details, dict) else None
+            except (TypeError, ValueError):
+                plan = None
+            has_ledger = False
+            if isinstance(plan, str) and plan:
+                ledger_rows = conn.execute(
+                    "SELECT trial_identity FROM campaign_dispatch_ledger WHERE campaign_id=? AND candidate_id=? AND stage='optimization'",
+                    (row['campaign_id'], row['candidate_id']),
+                )
+                for ledger_row in ledger_rows:
+                    try:
+                        identity = json.loads(ledger_row['trial_identity'])
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(identity, dict) and identity.get('plan_digest') == plan:
+                        has_ledger = True
+                        break
             if not has_ledger:
                 yield from _optimization_attempts(row)
             continue
@@ -177,7 +192,13 @@ def projection(conn, campaign_id):
             # identity with historical hashes, including across campaigns.
             if row['stage'] != 'optimization' and outcome not in (None, 'ENGINE_ERROR'):
                 continue
-            identity = _digest(json.loads(row['trial_identity'])) if row['trial_identity'].startswith('{') else _digest(row['trial_identity'])
+            if row['trial_identity'].startswith('{'):
+                payload = json.loads(row['trial_identity'])
+                if row['stage'] == 'optimization' and isinstance(payload, dict):
+                    payload.pop('plan_digest', None)
+                identity = _digest(payload)
+            else:
+                identity = _digest(row['trial_identity'])
             identities.add(identity)
             if row['stage'] in stages:
                 stages[row['stage']].add(identity)

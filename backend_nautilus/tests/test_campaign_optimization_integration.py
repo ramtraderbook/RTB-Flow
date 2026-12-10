@@ -122,7 +122,8 @@ class _Child:
         args = Namespace(yaml=get('--yaml'), opt_json=get('--opt-json'), is_from=get('--is-from'),
                          is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None,
                          db_path=get('--db-path'), campaign_id=get('--campaign-id'),
-                         candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')))
+                         candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')),
+                         plan_digest=get('--plan-digest'))
 
         def backtest(cmd):
             with CampaignStore(args.db_path) as ledger:
@@ -131,7 +132,9 @@ class _Child:
                 assert rows[-1]['trial_class'] == 'selection'
             g = lambda flag: cmd[cmd.index(flag) + 1]
             assert float(g('--capital')) == 1000
-            assert json.loads(rows[-1]['trial_identity'])['execution_config']['capital'] == 1000
+            ledger_identity = json.loads(rows[-1]['trial_identity'])
+            assert ledger_identity['execution_config']['capital'] == 1000
+            assert ledger_identity['plan_digest'] == get('--plan-digest')
             out = Path(g('--output'))
             crib = '--use-nautilus-cache' in cmd
             data = (Path(g('--strategies-dir')) / (g('--strategy') + '.yaml')).read_bytes()
@@ -180,7 +183,8 @@ def test_optimizer_counts_failed_start_only_once(opt_env, refused, expected):
         args = Namespace(yaml=get('--yaml'), opt_json=get('--opt-json'), is_from=get('--is-from'),
             is_to=get('--is-to'), out_dir=get('--out-dir'), capital=None, leverage=None,
             db_path=get('--db-path'), campaign_id=get('--campaign-id'),
-            candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')))
+            candidate_id=get('--candidate-id'), timestamp=int(get('--timestamp')),
+            plan_digest=get('--plan-digest'))
         def child(cmd):
             if refused:
                 raise OSError('refused')

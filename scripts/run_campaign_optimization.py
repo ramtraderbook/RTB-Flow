@@ -115,6 +115,11 @@ def execute(args, runner=None):
                     from backend_nautilus.campaign.store import CampaignStore
                     from backend_nautilus.campaign.search_cost import dispatch_trial_identity
                     trial = dispatch_trial_identity(point['yaml_sha256'], args.is_from, args.is_to, brief)
+                    plan_digest = getattr(args, 'plan_digest', None)
+                    if plan_digest is not None:
+                        if not isinstance(plan_digest, str) or not plan_digest:
+                            raise ValueError('invalid plan digest')
+                        trial = json.dumps({**json.loads(trial), 'plan_digest': plan_digest}, sort_keys=True, separators=(',', ':'))
                     with CampaignStore(context[0], create=False) as ledger:
                         dispatch_id = ledger.record_dispatch_started(context[1], context[2], 'optimization', stage,
                                                                      trial, 'selection', context[3])
@@ -190,6 +195,7 @@ def main():
     parser.add_argument('--campaign-id', help='Campaign owning the dispatches')
     parser.add_argument('--candidate-id', help='Candidate owning the dispatches')
     parser.add_argument('--timestamp', type=int, help='Caller-supplied dispatch timestamp in milliseconds')
+    parser.add_argument('--plan-digest', help='Optimization plan identity for dispatch accounting')
     # JobManager appends these arguments to every spawned CLI. The evidence is
     # written under --out-dir; its generic output path is deliberately unused.
     parser.add_argument('--output', help=argparse.SUPPRESS)

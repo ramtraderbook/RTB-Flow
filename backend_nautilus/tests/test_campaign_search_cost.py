@@ -44,6 +44,51 @@ def _replay_jobs(tmp_path, native):
     return _FakeJobManager([legacy])
 
 
+def test_refused_optimizer_does_not_erase_historical_trials(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    db, store = _make_store(tmp_path)
+    with store:
+        _seed_campaign(db, 'camp1')
+        for candidate in ('historical', 'new'):
+            _seed_candidate_at(db, 'camp1', candidate, 'IDEA')
+        receipt = {'dispatches': [{'phase': 'replay', 'point_id': 'p0000', 'yaml_sha256': 'a' * 64, 'window_from': '2026-02-01', 'window_to': '2026-02-28', 'execution_config': {'execution_mode': 'nautilus_trade_fill'}}]}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id='historical', gate_id='optimization', verdict='PASS', artifact_path=None, artifact_sha256=None, details_json=json.dumps(receipt), produced_at_ms=1)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+        dispatch = store.record_dispatch_started('camp1', 'new', 'optimization', 'replay', 'unrelated', 'selection', 2)
+        store.record_dispatch_outcome(dispatch, 'not_started', 3)
+        assert projection(store._conn, 'camp1')['trials'] == 1
+
+
+def test_optimization_ledger_precedence_is_candidate_and_plan_scoped(tmp_path):
+    from backend_nautilus.campaign.search_cost import SearchCostStore, dispatch_trial_identity
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    for candidate in ('a', 'b'):
+        _seed_candidate_at(db, 'camp1', candidate, 'IDEA')
+    def receipt(candidate, plan, sha):
+        point = {'point_id': 'p0000', 'phase': 'cribado', 'yaml_sha256': sha,
+                 'window_from': '2026-02-01', 'window_to': '2026-02-28',
+                 'execution_config': {'execution_mode': 'compat_fixed_slippage'}}
+        store.record_gate_evidence_only(campaign_id='camp1', candidate_id=candidate,
+            gate_id='optimization', verdict='PASS', artifact_path=None, artifact_sha256=None,
+            details_json=json.dumps({'plan_digest': plan, 'dispatches': [point]}), produced_at_ms=1)
+    receipt('a', 'old-plan', 'historical')
+    cost = SearchCostStore(db)
+    assert cost.count_trials('camp1') == 1
+    identity = dispatch_trial_identity('new', '2026-02-01', '2026-02-28', {'execution': {}})
+    trial = json.dumps({**json.loads(identity), 'plan_digest': 'new-plan'})
+    refused = store.record_dispatch_started('camp1', 'b', 'optimization', 'cribado', trial, 'selection', 2)
+    store.record_dispatch_outcome(refused, 'not_started', 3)
+    assert cost.count_trials('camp1') == 1
+    started = store.record_dispatch_started('camp1', 'b', 'optimization', 'cribado', trial, 'selection', 4)
+    store.record_dispatch_outcome(started, 'ENGINE_ERROR', 5)
+    receipt('b', 'new-plan', 'new')
+    assert cost.count_trials('camp1') == 2
+    receipt('b', 'other-plan', 'other')
+    assert cost.count_trials('camp1') == 3
+    store.close()
+
+
 def test_optimization_dispatches_count_each_phase_and_point(tmp_path):
     from backend_nautilus.campaign.search_cost import SearchCostStore
     db, store = _make_store(tmp_path)

@@ -232,7 +232,7 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                              '--yaml', str(staged), '--opt-json', json.dumps(declaration, sort_keys=True, separators=(',', ':')),
                              '--is-from', is_window[0], '--is-to', is_window[1], '--out-dir', str(out),
                              '--db-path', str(db_path or store._db_path), '--campaign-id', campaign_id,
-                             '--candidate-id', candidate_id, '--timestamp', str(timestamp)],
+                             '--candidate-id', candidate_id, '--timestamp', str(timestamp), '--plan-digest', digest],
                             cwd=_PROJECT_ROOT, text=True, capture_output=True, check=False)
             returncode = result.returncode
         except subprocess.TimeoutExpired:
