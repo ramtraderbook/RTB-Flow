@@ -6,6 +6,7 @@ import pytest
 
 from backend_nautilus.approval import true_wfo_checkpoint as checkpoint
 from backend_nautilus.tests.test_campaign_true_wfo_checkpoint import env, run, WrapperRunner
+from backend_nautilus.tests.test_campaign_library_execution import inputs
 
 
 def test_copied_terminal_evidence_cannot_cross_replay_identity(env, monkeypatch):
@@ -60,3 +61,97 @@ def test_changed_identity_runs_in_new_directory_preserving_old(env, monkeypatch)
     artifacts = list((env[0] / 'results').rglob('true_wfo.json'))
     assert len(artifacts) == 2
     assert (old_artifact.read_bytes(), old_progress.read_bytes()) == before
+
+
+@pytest.mark.parametrize('case', ['pass', 'fail', 'owner_alive', 'child_alive'])
+def test_library_recovers_after_owner_death_with_real_stage_store(inputs, monkeypatch, case):
+    import asyncio
+    import hashlib
+    import sqlite3
+    import sys
+    from argparse import Namespace
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from backend_nautilus.approval import library_execution as execution
+    from backend_nautilus.campaign import library
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.search_cost import projection
+    from backend_nautilus.campaign.stage_runs import StageRunStore
+    from backend_nautilus.campaign.store import CampaignStore
+    from backend_nautilus.tests.test_campaign_true_wfo_wrapper import Runner as ChildRunner
+    from scripts import run_campaign_true_wfo as wrapper
+
+    with CampaignStore(str(inputs['db_path']), read_only=True) as store:
+        version = library.get_strategy_config(store, inputs['config_id'])['version_id']
+    params = json.dumps({'true_wfo': {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1},
+        'optimization': {'parameters': {'exit_config.stop_loss.value': {'step': 0.1, 'n_steps': 1}}, 'max_points': 3, 'shortlist_k': 2}})
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
+    monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
+    monkeypatch.setattr(execution, 'run_preflight', lambda *args, **kwargs: {'ok': True, 'items': []})
+    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
+    provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'}, 'cache_code_hash': 'hash', 'nautilus_version': 'test'}
+    monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
+    monkeypatch.setattr(sys.modules[ChildRunner.__module__], 'wrapper', wrapper)
+    monkeypatch.setattr('backend_nautilus.campaign.true_wfo.runtime_engine_provenance', lambda: provenance)
+    state = {'owner': 100, 'alive': {100, 200}, 'calls': 0}
+    class Probe:
+        def current_identity(self): return state['owner'], self.identity(state['owner'])
+        def identity(self, pid): return SimpleNamespace(alive=pid in state['alive'], created_at={100: 1000, 101: 1001, 200: 2000}.get(pid))
+    monkeypatch.setattr(execution, 'SystemProcessProbe', Probe)
+    class Child(ChildRunner):
+        def __call__(self, command):
+            result = super().__call__(command)
+            path = Path(command[command.index('--output') + 1], 'metrics.json')
+            metrics = json.loads(path.read_bytes())
+            metrics.update(initial_capital=1000, leverage=5, fees_pct=0.055, maker_fees_pct=0.02, slippage_pct=0.01)
+            if case == 'fail' and '--use-nautilus-cache' not in command:
+                metrics['total_pnl_haircut'] = -10
+            path.write_text(json.dumps(metrics))
+            return result
+    class DyingRunner:
+        def __init__(self, **kwargs): pass
+        def __call__(self, command, **kwargs):
+            state['calls'] += 1
+            kwargs['on_spawn'](200)
+            get = lambda flag: command[command.index(flag) + 1]
+            args = Namespace(**{key.replace('-', '_'): get('--' + key) for key in ('yaml', 'opt-json', 'true-wfo-json', 'is-from', 'is-to', 'out-dir', 'db-path', 'campaign-id', 'candidate-id', 'plan-digest')}, timestamp=int(get('--timestamp')), run_timeout_s=float(get('--run-timeout-s')), capital=None, leverage=None)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                code = pool.submit(wrapper.execute, args, Child()).result()
+            assert code == 0
+            raise RuntimeError('simulated owner death after publication')
+    monkeypatch.setattr(execution, 'BoundedSubprocessRunner', DyingRunner)
+    inputs.update(run_timeout_s=20000, max_steps=1)
+    first = asyncio.run(execution.execute_library(**inputs))
+    assert first['status'] == 'BLOCKED'
+    artifact = next((inputs['results_root']).rglob('true_wfo.json'))
+    progress = artifact.with_name('progress.json')
+    before = artifact.read_bytes(), progress.read_bytes()
+    runs = StageRunStore(inputs['db_path'], lambda: 0, Probe()).list_runs('d')
+    assert runs[-1]['status'] == 'RUNNING'
+    state['owner'] = 101
+    state['alive'] = {101} | ({100} if case == 'owner_alive' else set()) | ({200} if case == 'child_alive' else set())
+    second = asyncio.run(execution.execute_library(**inputs))
+    assert state['calls'] == 1
+    assert (artifact.read_bytes(), progress.read_bytes()) == before
+    if case in ('owner_alive', 'child_alive'):
+        assert second['status'] == 'BUSY'
+        return
+    expected = 'CANDIDATE_REJECTED' if case == 'fail' else 'TRUE_WFO_PASSED'
+    assert second['state'] == expected
+    with CampaignStore(str(inputs['db_path']), create=False) as store:
+        counts = projection(store._conn, 'c')
+        assert counts['selection_trials'] == 15
+        assert counts['validation_runs'] == (0 if case == 'fail' else 9)
+        selection = next(row for row in store.list_dispatches('c') if row['trial_class'] == 'selection')
+        for trial_class in ('selection', 'validation'):
+            ident = store.record_dispatch_started('c', 'd', 'true_wfo', 'cribado',
+                json.dumps({'unstarted': trial_class}), trial_class, 10)
+            store.record_dispatch_outcome(ident, 'not_started', 10)
+        for _ in range(2):
+            ident = store.record_dispatch_started('c', 'd', 'true_wfo', 'cribado',
+                selection['trial_identity'], 'selection', 10)
+            store.record_dispatch_outcome(ident, 'ENGINE_ERROR', 10)
+        assert projection(store._conn, 'c') == counts
