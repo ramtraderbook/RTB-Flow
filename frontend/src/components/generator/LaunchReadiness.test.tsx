@@ -48,6 +48,20 @@ it('shows the bound, components and budget warning in European format', async ()
   expect(screen.getByText(/no informa/)).toBeInTheDocument()
 })
 
+it('shows realistic estimate first and theoretical worst case without a warning when only that exceeds the cap', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5, realistic_estimate_usd: 1.25, worst_case_usd: 1234.5,
+        upper_bound_usd: 1234.5, cap_below_bound: false } } : {} })))
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText(/Estimación realista.*1,25/)).toBeInTheDocument()
+  expect(screen.getByText(/peor caso teórico.*1\.234,50/)).toBeInTheDocument()
+  expect(screen.getByText(/reserva en ejecución corta antes de pasar el tope/)).toBeInTheDocument()
+  expect(screen.queryByText(/presupuesto configurado es inferior/i)).not.toBeInTheDocument()
+})
+
 it('shows excluded feed families and missing days without starting a run', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: true, cache: { ready: true }, provider: { configured: true, model_available: true },

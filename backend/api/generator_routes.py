@@ -2959,6 +2959,64 @@ async def get_catalog() -> list[dict]:
 
 # ── Endpoints LLM (proveedores, modelos, health-check) ───────────────────────
 
+def _populate_runtime_catalog(run_config, engine, use_nautilus):
+    """Build the exact admission snapshot, also used to measure preflight prompts."""
+    if run_config.catalog_snapshot.get("allowed_catalog"):
+        return run_config.catalog_snapshot.get("excluded_families", {})
+    excluded = _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to)
+    allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
+    runtime_registry = getattr(engine, "_indicator_registry", None)
+    if runtime_registry is None:
+        raise RuntimeError("El backend principal no tiene IndicatorRegistry inicializado; no se puede construir el catalog_snapshot para el worker subprocess.")
+    allowed_catalog = build_allowed_catalog_from_registry(
+        registry=runtime_registry, modules=allowed_modules, backtest_mode=run_config.backtest_mode,
+        use_nautilus=use_nautilus, has_liquidation_data="liquidations" not in excluded,
+    )
+    prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
+    allowed_catalog = {mod: [ind for ind in indicators if not ind["name"].lower().startswith(prefixes)]
+                       for mod, indicators in allowed_catalog.items()}
+    if excluded:
+        run_config.catalog_snapshot["excluded_families"] = excluded
+    run_config.catalog_snapshot["allowed_catalog"] = {
+        mod: [{key: ind[key] for key in ("name", "module", "type", "description")} for ind in indicators]
+        for mod, indicators in allowed_catalog.items()
+    }
+    run_config.catalog_snapshot["allowed_modules"] = allowed_modules
+    run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+    return excluded
+
+
+def _preflight_prompt_tokens(body):
+    """Measure the worker's first prompt without creating a run or provider."""
+    from backend.generator.llm_designer.prompt_builder import PromptBuilder
+    run = _build_llm_run_config(body, "llm_preflight")
+    request = body.strategy_request
+    intent = None
+    if request is not None:
+        intent = StrategyIntent.seal(request)
+        run.direction = request.direction.value
+        run.trigger_timeframes = [value.value for value in request.trigger_timeframes]
+        run.context_timeframes = [value.value for value in request.context_timeframes]
+        run.date_from = request.date_window.date_from.isoformat()
+        run.date_to = request.date_window.date_to.isoformat()
+        run.initial_capital = request.economics.initial_capital
+        run.leverage = request.economics.leverage
+        run.slippage_pct = request.economics.slippage_pct
+        run.taker_fee = request.economics.taker_fee
+        run.maker_fee = request.economics.maker_fee
+        run.backtest_mode = request.execution_constraints.backtest_mode
+        run.max_iterations = request.execution_constraints.max_iterations
+        run.indicator_filters["modules"] = [value.value for value in request.allowed_modules]
+    use_nautilus = request.execution_constraints.use_nautilus if request is not None else body.use_nautilus
+    if not isinstance(getattr(_engine, "data_dir", None), (str, Path)):
+        raise RuntimeError("Directorio de datos del catálogo no disponible")
+    _populate_runtime_catalog(run, _engine, use_nautilus)
+    prompt = PromptBuilder(run, _build_designer_config(body), use_nautilus=use_nautilus,
+                           strategy_intent=intent).build_request(1, [])
+    # All providers use the same local len(text) / 4 approximation.
+    return max(1, (len(prompt.system_prompt) + sum(len(m.content) for m in prompt.messages)) // 4)
+
+
 def _preflight_cost_bound(body, model, fallback_model=None):
     """Estima el gasto local máximo bajo las ventanas y tarifas del catálogo."""
     from inspect import signature
@@ -2967,7 +3025,7 @@ def _preflight_cost_bound(body, model, fallback_model=None):
     from backend.llm.cost_tracker import maximum_attempt_cost
     from backend.llm.retry import with_retry
 
-    unavailable = {"upper_bound_usd": None, "breakdown": None, "cap_below_bound": None,
+    unavailable = {"upper_bound_usd": None, "worst_case_usd": None, "realistic_estimate_usd": None, "breakdown": None, "cap_below_bound": None,
                    "message": "No se puede estimar el límite con el modelo o los tokens indicados."}
     iterations = (body.strategy_request.execution_constraints.max_iterations
                   if body.strategy_request is not None else body.run_config.max_iterations)
@@ -2997,9 +3055,26 @@ def _preflight_cost_bound(body, model, fallback_model=None):
     if fallback_model is not None:
         breakdown['fallback_switch'] = max(designer_cost, planner_cost, critic_cost)
     total = sum(breakdown.values())
-    below = body.designer.max_budget_usd < total
-    return {'upper_bound_usd': total, 'breakdown': breakdown, 'cap_below_bound': below,
-            'message': ('El presupuesto configurado es inferior al límite estimado.' if below else ''),
+    realistic = None
+    try:
+        prompt_tokens = _preflight_prompt_tokens(body)
+        cfg = _build_designer_config(body)
+        # Estimate retained turns at one max-sized response per turn. ContextManager
+        # also caps the entire history at its configured fraction of the window.
+        history = min(max(0, cfg.max_context_turns) * body.designer.max_tokens,
+                      max(0, int(model.context_window * cfg.context_window_budget) - prompt_tokens))
+        input_tokens = prompt_tokens + history
+        designer = maximum_attempt_cost(models, body.designer.max_tokens, input_tokens=input_tokens)
+        planner = maximum_attempt_cost(models, planner_tokens, input_tokens=input_tokens) if planner_cost else 0
+        critic = maximum_attempt_cost(models, critic_tokens, input_tokens=input_tokens) if critic_cost else 0
+        if all(value is not None for value in (designer, planner, critic)):
+            realistic = iterations * (designer * (1 + bool(repair_calls)) + planner + critic)
+    except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("No se pudo estimar el prompt de preflight: %s", exc)
+    below = None if realistic is None else body.designer.max_budget_usd < realistic
+    return {'upper_bound_usd': total, 'worst_case_usd': total, 'realistic_estimate_usd': realistic,
+            'breakdown': breakdown, 'cap_below_bound': below,
+            'message': ('El presupuesto configurado es inferior a la estimación realista.' if below else ''),
             'tier_pricing_known': all(m.tier_pricing_known for m in models)}
 
 
@@ -3344,41 +3419,8 @@ async def _start_llm_run_locked(
     # así que debe arrancar con el snapshot ya embebido en DB.
     _t_catalog = time.perf_counter()
     try:
-        if not run_config.catalog_snapshot.get("allowed_catalog"):
-            excluded = _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to)
-            allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
-            runtime_registry = getattr(engine, "_indicator_registry", None)
-            if runtime_registry is None:
-                raise RuntimeError(
-                    "El backend principal no tiene IndicatorRegistry inicializado; "
-                    "no se puede construir el catalog_snapshot para el worker subprocess."
-                )
-            allowed_catalog = build_allowed_catalog_from_registry(
-                registry=runtime_registry,
-                modules=allowed_modules,
-                backtest_mode=run_config.backtest_mode,
-                use_nautilus=body.use_nautilus,
-                has_liquidation_data="liquidations" not in excluded,
-            )
-            prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
-            allowed_catalog = {mod: [ind for ind in indicators if not ind["name"].lower().startswith(prefixes)]
-                               for mod, indicators in allowed_catalog.items()}
-            if excluded:
-                run_config.catalog_snapshot["excluded_families"] = excluded
-            run_config.catalog_snapshot["allowed_catalog"] = {
-                mod: [
-                    {
-                        "name": ind["name"],
-                        "module": ind["module"],
-                        "type": ind["type"],
-                        "description": ind["description"],
-                    }
-                    for ind in indicators
-                ]
-                for mod, indicators in allowed_catalog.items()
-            }
-            run_config.catalog_snapshot["allowed_modules"] = allowed_modules
-            run_config.catalog_snapshot["backtest_mode"] = run_config.backtest_mode
+        excluded = _populate_runtime_catalog(run_config, engine, body.use_nautilus)
+        prefixes = tuple(prefix for family, prefix in (("oi", "oi_"), ("liquidations", "liq_")) if family in excluded)
     except Exception as exc:
         logger.error("No se pudo construir catalog_snapshot runtime para LLM run: %s", exc)
         raise HTTPException(

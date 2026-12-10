@@ -79,7 +79,10 @@ export function LLMLaunchPreflight() {
         && <EffectiveFitnessTargets targets={report.effective_fitness_targets} />}
       <p>Presupuesto configurado: ${money(report.cost?.max_budget_usd ?? 0)}.</p>
       {typeof report.cost?.upper_bound_usd === 'number' ? <>
-        <p>Límite estimado del costo contabilizado: ${money(report.cost.upper_bound_usd)}.</p>
+        {typeof report.cost.realistic_estimate_usd === 'number'
+          ? <p>Estimación realista del costo: ${money(report.cost.realistic_estimate_usd)}.</p>
+          : <p>Estimación realista no disponible.</p>}
+        <p>En el peor caso teórico ${money(report.cost.worst_case_usd ?? report.cost.upper_bound_usd)}; la reserva en ejecución corta antes de pasar el tope.</p>
         {report.cost.breakdown && <dl aria-label="Desglose del costo estimado">
           {Object.entries(report.cost.breakdown as Record<string, number>).map(([key, value]) => <div key={key}>
             <dt>{({ designer: 'Diseñador', planner: 'Planner', repair: 'Reparación', critic: 'Crítico', fallback_switch: 'Cambio de proveedor' } as Record<string, string>)[key] ?? key}</dt>

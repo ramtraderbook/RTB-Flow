@@ -1,5 +1,6 @@
 """Preflight must price the execution selected at admission."""
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -19,6 +20,45 @@ def check(body):
         result = client.post('/api/generator/llm/preflight', json=body)
     assert result.status_code == 200, result.text
     return result.json()
+
+
+def test_realistic_quote_drives_warning_and_preserves_worst_case():
+    body = {'strategy_brief': 'scalping', 'designer': {'provider': 'openai', 'model': 'gpt-6.1-terra',
+            'max_tokens': 1000, 'max_budget_usd': 1000}, 'run_config': {'max_iterations': 3}}
+    engine = SimpleNamespace(data_dir='data', _indicator_registry=object())
+    catalog = {'orderflow': [{'name': 'delta_1h', 'module': 'orderflow', 'type': 'float', 'description': 'delta'}]}
+    with patch.object(routes, '_engine', engine), \
+         patch.object(routes, 'build_allowed_catalog_from_registry', return_value=catalog), \
+         patch.object(routes, '_feed_exclusions', return_value={}):
+        high = check(body)['cost']
+        assert 0 < high['realistic_estimate_usd'] < high['worst_case_usd']
+        assert high['upper_bound_usd'] == high['worst_case_usd']
+        body['designer']['max_budget_usd'] = (high['realistic_estimate_usd'] + high['worst_case_usd']) / 2
+        middle = check(body)['cost']
+        assert middle['cap_below_bound'] is False
+        body['designer']['max_budget_usd'] = high['realistic_estimate_usd'] / 2
+        low = check(body)['cost']
+        assert low['cap_below_bound'] is True
+        assert low['message']
+
+
+def test_realistic_quote_prices_configured_calls_once_without_retries():
+    body = {'strategy_brief': 'scalping', 'designer': {'provider': 'openai', 'model': 'gpt-6.1-terra',
+            'max_tokens': 1000, 'max_budget_usd': 1000, 'max_context_turns': 2,
+            'planner_mode': 'separate', 'critic_mode': 'llm'},
+            'generator_features': {'hypothesis_planner_v1': True, 'hypothesis_critic_v1': True},
+            'run_config': {'max_iterations': 3}}
+    engine = SimpleNamespace(data_dir='data', _indicator_registry=object())
+    catalog = {'orderflow': [{'name': 'delta_1h', 'module': 'orderflow', 'type': 'float', 'description': 'delta'}]}
+    with patch.object(routes, '_engine', engine), \
+         patch.object(routes, 'build_allowed_catalog_from_registry', return_value=catalog), \
+         patch.object(routes, '_feed_exclusions', return_value={}):
+        prompt_tokens = routes._preflight_prompt_tokens(routes.LLMRunBody.model_validate(body))
+        cost = check(body)['cost']
+    inputs = prompt_tokens + 2000
+    designer = (inputs + 1000 * 5) / 1e6
+    planner = (inputs + 4096 * 5) / 1e6
+    assert cost['realistic_estimate_usd'] == pytest.approx(3 * (designer * 3 + planner))
 
 
 def test_structured_iterations_are_priced():

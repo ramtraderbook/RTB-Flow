@@ -13,7 +13,8 @@ def preflight(designer, features=None, iterations=10, fallback=False):
             'generator_features': features}
     app = FastAPI()
     app.include_router(routes.router)
-    with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400'), \
+    with patch.object(routes, '_preflight_prompt_tokens', return_value=1000), \
+         patch.object(routes, '_ensure_nautilus_cache_coverage_or_400'), \
          patch.object(routes, '_preflight_launch_checks', return_value={'milestone_configured': True,
              'engine_available': True, 'run_in_progress': None, 'config_errors': []}), \
          patch('backend.llm.factory.list_available_providers', return_value=[
@@ -34,7 +35,7 @@ def test_bound_accounts_for_planner_repair_critic_and_retries():
     assert cost['breakdown']['planner'] == pytest.approx(2 * call(4096))
     assert cost['breakdown']['critic'] == pytest.approx(call(1000))
     assert cost['upper_bound_usd'] == pytest.approx(sum(cost['breakdown'].values()))
-    assert cost['cap_below_bound'] is True and cost['message']
+    assert cost['cap_below_bound'] is False
     assert cost['output_only_upper_usd'] == pytest.approx(0.1)
 
 
