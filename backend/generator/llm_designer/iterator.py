@@ -921,6 +921,8 @@ class StrategyIterator:
                     active.outcome = IterationOutcome.SKIPPED
                     active.error_msg = 'budget_reservation_exhausted'
                     await self._persist_iteration(active, active.iteration)
+                    summary.iterations.append(active)
+                    summary.total_iterations = active.iteration
             summary.stop_reason = StopReason.BUDGET_RESERVATION_EXHAUSTED
         except Exception as exc:
             logger.exception(

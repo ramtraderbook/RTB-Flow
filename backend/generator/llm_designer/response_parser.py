@@ -149,6 +149,13 @@ class ResponseParser:
     _AUDIT_FIELDS = frozenset({"hypothesis", "why_changed", "expected_frequency", "main_risk"})
 
     def parse(self, response_content: str) -> ParseResult:
+        """Convert parser failures into rejected responses, not worker crashes."""
+        try:
+            return self._parse(response_content)
+        except Exception as exc:
+            return ParseResult(success=False, error=f"Respuesta inválida: {exc}")
+
+    def _parse(self, response_content: str) -> ParseResult:
         """Parsea el contenido de la respuesta del LLM.
 
         Orden de extracción (YAML-first):

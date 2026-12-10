@@ -9,7 +9,7 @@ import pytest
 from backend.generator.llm_designer.iterator import _request_attempt_cost
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, LLMResponse, LLMUsage
 from backend.llm.catalog import get_model_info
-from backend.llm.exceptions import LLMConfigError, LLMTimeoutError, LLMResponseError
+from backend.llm.exceptions import LLMConfigError, LLMTimeoutError, LLMResponseError, LLMAPIError
 from backend.llm.retry import retry_llm
 from backend.llm.cost_tracker import calculate_cost
 from backend.generator.llm_designer import iterator as it
@@ -192,6 +192,42 @@ def test_billed_credit_failure_is_accounted_before_fallback_reservation(monkeypa
     assert summary.total_cost_usd == pytest.approx(billed)
 
 
+def test_unbilled_credit_failure_allows_fallback(monkeypatch):
+    model = 'gpt-6.1-sol'
+    request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=model, max_tokens=100)
+    cost = calculate_cost(model, 1, 100)
+    class Provider:
+        default_model = model
+        provider_name = 'opencode_zen'
+        def __init__(self, fails):
+            self.fails, self.calls = fails, 0
+        def count_tokens(self, text, model=None):
+            return len(text) // 4
+        @retry_llm()
+        async def generate(self, req):
+            self.calls += 1
+            if self.fails:
+                raise LLMAPIError('insufficient credits', status_code=402, provider='opencode_zen')
+            return LLMResponse(content='invalid', model=model, provider='opencode_zen',
+                               usage=LLMUsage.from_counts(1, 100, cost))
+    primary, fallback = Provider(True), Provider(False)
+    builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation', build_request=lambda **kwargs: request)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    loop = it.StrategyIterator(
+        LLMRunConfig(run_id='unbilled-fallback', max_iterations=1, date_from='2025-02-01', date_to='2025-02-03'),
+        DesignerConfig(max_budget_usd=1.5 * _request_attempt_cost(primary, request), provider='opencode_zen', model=model), AsyncMock(), primary,
+    )
+    async def switch(*args):
+        loop._provider = fallback
+        return True
+    loop._switch_credit_provider = switch
+    loop._persist_nearmiss_to_memory = Mock()
+    summary = asyncio.run(loop.run())
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    assert summary.total_cost_usd == pytest.approx(cost)
+
+
 def test_repair_timeout_is_charged_once_before_retry_refusal(monkeypatch, tmp_path):
     model = 'gpt-6.1-sol'
     request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=model, max_tokens=100)
@@ -249,6 +285,10 @@ def test_repair_timeout_is_charged_once_before_retry_refusal(monkeypatch, tmp_pa
     assert summary.total_cost_usd == pytest.approx(reported + 2 * _request_attempt_cost(provider, request))
     assert len(rows) == 1
     assert rows[0]['cost_usd'] == pytest.approx(summary.total_cost_usd)
+    assert summary.total_iterations == 1
+    assert len(summary.iterations) == 1
+    assert summary.iterations[0].iteration == rows[0]['iteration']
+    assert summary.iterations[0].cost_usd == pytest.approx(rows[0]['cost_usd'])
     assert json.loads(rows[0]['llm_audit_json'])['unpriced_repair_timeouts'] == 2
 
 

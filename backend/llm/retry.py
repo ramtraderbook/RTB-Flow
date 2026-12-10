@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import TypeVar
 
-from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError, LLMTimeoutError
+from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError, LLMTimeoutError, LLMRateLimitError
 from backend.llm.budget_guard import BudgetGuard
 from backend.utils.logger import get_logger
 
@@ -87,7 +87,9 @@ async def with_retry(
                 return await fn()
             except Exception as exc:
                 observer = budget_unpriced_attempt_observer.get()
-                if guard is not None and observer is not None and getattr(exc, 'usage', None) is None:
+                clearly_unbilled = (isinstance(exc, LLMRateLimitError)
+                                     or isinstance(exc, LLMAPIError) and exc.status_code in (401, 402, 403, 429))
+                if guard is not None and observer is not None and getattr(exc, 'usage', None) is None and not clearly_unbilled:
                     observer(estimate, exc)
                 raise
             finally:

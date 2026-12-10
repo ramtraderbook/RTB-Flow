@@ -12,6 +12,13 @@ from test_generator_rejection_loop import _prepare, _response, _run
 from test_llm_nautilus_dispatch import _make_iterator
 
 
+def test_deep_yaml_is_a_parse_failure():
+    from backend.generator.llm_designer.response_parser import ResponseParser
+    result = ResponseParser().parse('name: probe\nnested: ' + '[' * 2000 + '0' + ']' * 2000)
+    assert not result.success
+    assert result.error
+
+
 @pytest.mark.asyncio
 async def test_retry_restores_charged_provisional_iteration(tmp_path, monkeypatch):
     monkeypatch.setenv('BINANCE_API_KEY', 'test-only')
