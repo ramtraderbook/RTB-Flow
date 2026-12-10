@@ -313,13 +313,38 @@ def apply_gate_result(
 
     _guard_legal_edge(from_state, to_state)
 
-    # No true-WFO verifier exists yet. Never accept a decisive transition
-    # until hash-bound fold evidence can be rederived at the commit boundary.
     if gate_result.gate_id == 'true_wfo':
-        error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
-                        details={**gate_result.to_plain_dict(),
-                                 'reason': 'true WFO fold evidence verifier unavailable'})
-        return apply_gate_result(store, error, ts_ms=ts_ms)
+        from pathlib import Path
+        from backend_nautilus.campaign.authoring import compute_params_sha256
+        from backend_nautilus.campaign.true_wfo import folds, verify_stage_evidence
+
+        try:
+            full = store.get_candidate_full(gate_result.candidate_id)
+            campaign = store.get_campaign_full(gate_result.campaign_id)
+            params_json = full['params_json']
+            if (full['owner_approval_ts_ms'] is None or not full['yaml_sha256']
+                    or compute_params_sha256(params_json) != full['approved_params_sha256']):
+                raise ValueError('missing or stale approved bindings')
+            declaration = json.loads(params_json)['true_wfo']
+            specs = folds(campaign['is_from'], campaign['is_to'],
+                          purge_days=declaration['purge_days'], embargo_days=declaration['embargo_days'])
+            expected = {'campaign_id': gate_result.campaign_id, 'candidate_id': gate_result.candidate_id,
+                        'yaml_sha256': full['yaml_sha256'],
+                        'plan_sha256': compute_params_sha256(json.dumps(declaration)),
+                        'fold_windows': [{'train_window': [s.is_from, s.is_to],
+                                          'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
+            evidence = gate_result.to_plain_dict()['true_wfo_evidence']
+            if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+                raise ValueError('holding bound mismatch')
+            ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
+                                                         read_bytes=lambda path: Path(path).read_bytes())
+            if not ok or derived != gate_result.verdict.value:
+                raise ValueError(reason or 'recorded verdict mismatch')
+        except Exception as exc:
+            error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                            details={**gate_result.to_plain_dict(),
+                                     'reason': f'true WFO evidence verification failed: {exc}'})
+            return apply_gate_result(store, error, ts_ms=ts_ms)
 
     try:
         return _apply_gate_transition(store, gate_result, details_json, from_state, to_state, ts_ms, before_commit)

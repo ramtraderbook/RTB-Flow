@@ -66,8 +66,9 @@ def _stage_fixture(tmp_path, *, forward=8):
         legacy = run('legacy-forward', points[1], 'bar_close_heuristic', forward)
         for result in (native, legacy):
             result['sample'] = {'trades': 10, 'train_pct': 20, 'forward_pct': forward, 'open_beyond_bound': False}
-        train_window = [f'train-{i}', f'train-end-{i}']
-        forward_window = [f'forward-{i}', f'forward-end-{i}']
+        spec = true_wfo.folds('2026-01-01', '2026-04-30', purge_days=1, embargo_days=1)[i]
+        train_window = [spec.is_from, spec.is_to]
+        forward_window = [spec.oos_from, spec.oos_to]
         legacy_train = run('legacy-train', points[1], 'bar_close_heuristic', 20)
         for point in points:
             train[point['point_id']].update(strategy=point['yaml_sha256'], window=train_window[:],
@@ -97,12 +98,17 @@ def test_stage_verification_and_machine_commit(tmp_path, case):
     folder = tmp_path / case
     folder.mkdir()
     folds = _stage_fixture(folder, forward=-10 if case == 'fail' else 18)
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
+    params = json.dumps({'true_wfo': declaration, 'optimization': {
+        'parameters': {'x': {'step': 1, 'n_steps': 1}}, 'max_points': 2, 'shortlist_k': 2}})
+    plan_hash = compute_params_sha256(json.dumps(declaration))
     expected = {'campaign_id': 'c', 'candidate_id': 'd', 'yaml_sha256': 'a' * 64,
-                'plan_sha256': 'b' * 64, 'fold_windows': [
+                'plan_sha256': plan_hash, 'fold_windows': [
                     {'train_window': f['train_window'][:], 'forward_window': f['forward_window'][:]}
                     for f in folds]}
     evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
-                                             yaml_sha256='a' * 64, plan_sha256='b' * 64, folds=folds)
+                                             yaml_sha256='a' * 64, plan_sha256=plan_hash, folds=folds)
     if case == 'missing':
         folds[0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
         evidence['folds'][0]['train']['p0000']['metrics']['path'] = str(folder / 'missing')
@@ -126,18 +132,15 @@ def test_stage_verification_and_machine_commit(tmp_path, case):
         assert derived == ('PASS' if case == 'pass' else 'FAIL')
     db, store = _make_store(folder)
     _seed_campaign(db, 'c')
-    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED')
-    store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?',
-                        (json.dumps({'true_wfo': {}}), 'd'))
+    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256='a' * 64,
+                       owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(params))
+    store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', (params, 'd'))
     verdict = Verdict.FAIL if case == 'fail' else Verdict.PASS
     gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
                       artifact_path=None, artifact_sha256=None, details={'true_wfo_evidence': evidence}, produced_at_ms=0)
     gate_id = apply_gate_result(store, gate, ts_ms=0)
     row = next(row for row in store.list_gate_results('d') if row['id'] == gate_id)
-    if row['verdict'] != (verdict.value if case in ('pass', 'fail') else 'ENGINE_ERROR'):
-        store.close()
-        pytest.xfail(reason='machine guard swap pending')
-    assert row['verdict'] == (verdict.value if case in ('pass', 'fail') else 'ENGINE_ERROR'), case
+    assert row['verdict'] == (verdict.value if case in ('pass', 'fail') else 'ENGINE_ERROR'), (case, row['details_json'])
     assert store.get_candidate('d')['state'] == ({'pass': 'TRUE_WFO_PASSED', 'fail': 'CANDIDATE_REJECTED'}.get(case, 'WFO_PASSED'))
     store.close()
 
