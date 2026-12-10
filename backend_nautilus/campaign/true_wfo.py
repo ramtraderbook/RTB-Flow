@@ -148,14 +148,23 @@ def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256,
     """Bind already collected fold evidence and derive its verdicts."""
     aggregates = {}
     complete = isinstance(folds, list) and len(folds) == 3
+    no_winner = False
+    try:
+        no_winner = any(fold['selection']['verdict'] == 'FAIL' for fold in folds)
+    except (KeyError, TypeError):
+        complete = False
     for model in ('native', 'legacy'):
         try:
-            samples = [fold['forward_' + model]['sample'] for fold in folds]
+            samples = [fold['forward_' + model]['sample'] for fold in folds
+                       if fold['selection']['verdict'] == 'PASS']
             aggregates[model] = forward_verdict(samples)
             for fold in folds:
-                complete = complete and fold['selection']['verdict'] == 'PASS'
-                complete = complete and all(key in fold for key in ('train_window', 'forward_window', 'points', 'cribado', 'train', 'legacy_train', 'holding_bound_days'))
-                runs = list(fold['train'].values()) + [fold['legacy_train'], fold['forward_native'], fold['forward_legacy']]
+                selection = fold['selection']['verdict']
+                complete = complete and selection in ('PASS', 'FAIL')
+                complete = complete and all(key in fold for key in ('train_window', 'forward_window', 'points', 'cribado', 'train', 'holding_bound_days'))
+                runs = list(fold['train'].values())
+                if selection == 'PASS':
+                    runs += [fold['legacy_train'], fold['forward_native'], fold['forward_legacy']]
                 for run in runs:
                     complete = complete and all(key in run for key in ('strategy', 'window', 'execution_mode', 'exit_model'))
                     for kind in ('metrics', 'trades'):
@@ -163,7 +172,8 @@ def build_stage_evidence(*, campaign_id, candidate_id, yaml_sha256, plan_sha256,
         except (KeyError, TypeError):
             aggregates[model] = 'INCONCLUSIVE'
             complete = False
-    combined = combine_verdicts(Verdict(aggregates['native']), Verdict(aggregates['legacy']), integrity_ok=complete)
+    combined = (Verdict.FAIL if complete and no_winner else
+                combine_verdicts(Verdict(aggregates['native']), Verdict(aggregates['legacy']), integrity_ok=complete))
     return {'campaign_id': campaign_id, 'candidate_id': candidate_id, 'yaml_sha256': yaml_sha256,
             'plan_sha256': plan_sha256, 'folds': folds, 'aggregates': aggregates,
             'verdict': combined.value, 'rule': 'true-wfo-v1'}
@@ -223,8 +233,10 @@ def verify_stage_evidence(evidence, *, expected, read_bytes):
                 load(run['trades'])
                 train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
             selection = select_train(points, train)
-            if selection != fold['selection'] or selection['verdict'] != 'PASS':
+            if selection != fold['selection'] or selection['verdict'] not in ('PASS', 'FAIL'):
                 return reject('selection mismatch or incomplete')
+            if selection['verdict'] == 'FAIL':
+                continue
             winner = selection['winner']
             native_train = json.loads(train[winner['point_id']]['metrics_bytes'])
             legacy_run = fold['legacy_train']

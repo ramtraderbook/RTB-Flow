@@ -38,9 +38,10 @@ def test_machine_true_wfo_is_opt_in_and_sensitivity_requires_it(tmp_path):
     store.close()
 
 
-def _stage_fixture(tmp_path, *, forward=8):
-    points = [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
-              {'point_id': 'p0001', 'yaml_sha256': 'b' * 64, 'params': {'x': 2}}]
+def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
+    points = ([dict(p) for p in grid[:2]] if grid is not None else
+              [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
+               {'point_id': 'p0001', 'yaml_sha256': 'b' * 64, 'params': {'x': 2}}])
     def ref(name, value):
         raw, digest = _seal(value)
         path = tmp_path / name
@@ -48,15 +49,17 @@ def _stage_fixture(tmp_path, *, forward=8):
         return {'path': str(path), 'sha256': digest}
     folds = []
     for i in range(3):
-        cribado = {p['point_id']: ref(f'{i}-{p["point_id"]}-c', {'total_trades': 10, 'total_pnl': n})
-                   for p, n in zip(points, (1, 2))}
+        cribado = {p['point_id']: ref(f'{i}-{p["point_id"]}-c',
+                                      {'total_trades': 10, 'total_pnl': 2 if n == 1 else 1})
+                   for n, p in enumerate(grid or points)}
         def run(name, point, model, pct):
             metrics = {'total_trades': 10, 'total_pnl_haircut': pct, 'total_pnl_pct_haircut': pct,
                        'max_drawdown_abs': 1, 'result_class': 'VALIDATED',
                        'execution_mode': 'nautilus_trade_fill', 'strategy_yaml_sha256': point['yaml_sha256'],
                        'exit_model': model, 'native_open_trades': 0}
             return {'metrics': ref(f'{i}-{name}-m', metrics), 'trades': ref(f'{i}-{name}-t', [])}
-        train = {p['point_id']: run(f'{p["point_id"]}-train', p, 'native_bracket', n)
+        train = {p['point_id']: run(f'{p["point_id"]}-train', p, 'native_bracket',
+                                          -1 if no_winner and i == 0 else n)
                  for p, n in zip(points, (10, 20))}
         from pathlib import Path
         selection = true_wfo.select_train(points, {p['point_id']: {
@@ -78,10 +81,12 @@ def _stage_fixture(tmp_path, *, forward=8):
                                       (legacy, forward_window, 'bar_close_heuristic')):
             result.update(strategy=points[1]['yaml_sha256'], window=window[:],
                           execution_mode='nautilus_trade_fill', exit_model=model)
-        folds.append({'points': points, 'cribado': cribado, 'train': train,
-                      'train_window': train_window, 'forward_window': forward_window,
-                      'holding_bound_days': 1, 'selection': selection,
-                      'legacy_train': legacy_train, 'forward_native': native, 'forward_legacy': legacy})
+        fold = {'points': points, 'cribado': cribado, 'train': train,
+                'train_window': train_window, 'forward_window': forward_window,
+                'holding_bound_days': 1, 'selection': selection}
+        if selection['verdict'] == 'PASS':
+            fold.update(legacy_train=legacy_train, forward_native=native, forward_legacy=legacy)
+        folds.append(fold)
     return folds
 
 
@@ -177,6 +182,64 @@ def test_stage_rejects_unapproved_grid_and_shortlist(tmp_path, case):
                                              yaml_sha256=base_hash, plan_sha256='plan', folds=folds)
     ok, _, _ = true_wfo.verify_stage_evidence(evidence, expected=expected, read_bytes=lambda p: Path(p).read_bytes())
     assert not ok
+
+
+@pytest.mark.parametrize('case', ('pass', 'foreign', 'no_winner', 'missing', 'incomplete', 'forged_fail'))
+def test_real_grid_machine_binding_and_no_winner(tmp_path, case):
+    from pathlib import Path
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.contracts import GateResult, Verdict
+    from backend_nautilus.campaign.machine import apply_gate_result
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+
+    source = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 10\n'
+    axes = {'cooldown_seconds': {'step': 1, 'n_steps': 1},
+            'max_daily_trades': {'step': 1, 'n_steps': 1}}
+    plan, _ = build_grid_plan(source, axes, 9, load_strategy=parse_strategy_dict)
+    assert len(plan['points']) == 9
+    declaration = {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}
+    params = json.dumps({'true_wfo': declaration, 'optimization': {
+        'parameters': axes, 'max_points': 9, 'shortlist_k': 2}})
+    base_hash = hashlib.sha256(source).hexdigest()
+    folds = _stage_fixture(tmp_path, forward=18, grid=plan['points'],
+                           no_winner=case in ('no_winner', 'missing', 'incomplete'))
+    if case == 'foreign':
+        folds[0]['points'][1]['yaml_sha256'] = 'f' * 64
+    if case == 'missing':
+        folds[0]['train']['p0001']['metrics']['path'] = str(tmp_path / 'absent')
+    if case == 'incomplete':
+        ref = folds[0]['train']['p0001']['metrics']
+        raw = json.loads(Path(ref['path']).read_bytes())
+        raw.pop('total_pnl_haircut')
+        data, ref['sha256'] = _seal(raw)
+        Path(ref['path']).write_bytes(data)
+    if case == 'forged_fail':
+        folds[0]['selection'] = {'verdict': 'FAIL', 'winner': None,
+                                 'reason': 'no financially selectable train Replay'}
+    evidence = true_wfo.build_stage_evidence(campaign_id='c', candidate_id='d',
+        yaml_sha256=base_hash, plan_sha256=compute_params_sha256(json.dumps(declaration)), folds=folds)
+    if case in ('no_winner', 'missing', 'incomplete'):
+        assert folds[0]['selection']['verdict'] == 'FAIL'
+        assert evidence['verdict'] == 'FAIL'
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'c')
+    _seed_candidate_at(db, 'c', 'd', 'WFO_PASSED', yaml_sha256=base_hash,
+                       owner_approval_ts_ms=1, approved_params_sha256=compute_params_sha256(params))
+    path = tmp_path / 'minted.yaml'
+    path.write_bytes(source)
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?',
+                        (params, str(path), 'd'))
+    verdict = Verdict.FAIL if case in ('no_winner', 'missing', 'incomplete', 'forged_fail') else Verdict.PASS
+    gate = GateResult(gate_id='true_wfo', campaign_id='c', candidate_id='d', verdict=verdict,
+                      artifact_path=None, artifact_sha256=None, details={'true_wfo_evidence': evidence}, produced_at_ms=0)
+    gate_id = apply_gate_result(store, gate, ts_ms=0)
+    row = next(row for row in store.list_gate_results('d') if row['id'] == gate_id)
+    assert row['verdict'] == {'pass': 'PASS', 'no_winner': 'FAIL'}.get(case, 'ENGINE_ERROR'), row['details_json']
+    assert store.get_candidate('d')['state'] == {'pass': 'TRUE_WFO_PASSED',
+        'no_winner': 'CANDIDATE_REJECTED'}.get(case, 'WFO_PASSED')
+    store.close()
 
 
 def test_open_forward_position_is_inconclusive():
