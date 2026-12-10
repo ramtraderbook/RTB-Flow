@@ -10,8 +10,9 @@ Persist what each LLM call was asked, compactly and outside the main database, s
 
 ## Tasks
 
-- T1 — S1-S3 — transcript writer + hooks on designer/planner/repair/critic calls + retention + read API + Lab viewer + docs — worker — commit: `8b8cac03`, `cf137888`, next commit
+- T1 — S1-S3 — transcript writer + hooks on designer/planner/repair/critic calls + retention + read API + Lab viewer + docs — worker — commit: PR #347 (`e2db4da5`)
 
 ## Log
 
 - L1 (user, verbatim): S1 and S2 above.
+- L2 (deploy + live check): PR #347 merged as e2db4da5; Desktop fast-forwarded; only Lab restarted. Real run llm_6fad175b7f69 (OpenAI gpt-6.1-sol, LLM critic, 2 iterations, $0.068): transcript `logs/llm_transcripts/llm_6fad175b7f69.jsonl.gz` 13.7 KB for 3 calls (designer x2, critic x1 returning `{"issues": []}`), per-call cost and tokens recorded, system prompt absent, the v2 user message carries "Screening window 41 days, min 10 trades → ≥0.24 trades/day" and the run rejection tally. API: 200 for the new run, 404 for older runs and for a traversal attempt. Real-test series before the feature: A Zen milestone $0.102, B budget stop $0.0076 (`budget_reservation_exhausted`), C OpenAI $0.065, D Anthropic Sonnet 5.5 $0.116; no candidate reached PF ≥ 1. Minor open item: `/api/generator/llm/runs/active` only tracks milestone runs (classic runs visible through `/runs/{id}/status`).
