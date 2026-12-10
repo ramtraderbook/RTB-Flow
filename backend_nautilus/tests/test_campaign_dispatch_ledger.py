@@ -56,6 +56,54 @@ def test_driver_records_before_failed_child(tmp_path):
     store.close()
 
 
+def test_gate_persistence_failure_leaves_started_trial_countable(tmp_path, monkeypatch):
+    import backend_nautilus.campaign.driver as driver_module
+    from backend_nautilus.campaign.search_cost import SearchCostStore
+    from backend_nautilus.tests.test_campaign_driver import (
+        _make_store, _seed_campaign, _seed_candidate_at, _make_driver, _FakeJobManager,
+        _write_metrics, _IS_FROM, _IS_TO,
+    )
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    result_dir = tmp_path / 'result'
+    def produce():
+        _write_metrics(result_dir, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+            'result_class': 'SCREENING', 'total_trades': 1})
+        return result_dir, 'done', None
+    def fail_persistence(*args, **kwargs):
+        assert store.list_dispatches('camp1')[0]['outcome'] is None
+        raise RuntimeError('persistence failed')
+    monkeypatch.setattr(driver_module, 'apply_gate_result', fail_persistence)
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([produce]))
+    with pytest.raises(RuntimeError, match='persistence failed'):
+        asyncio.run(driver.advance(now_ms=42, poll_interval_s=0))
+    assert store.list_dispatches('camp1')[0]['outcome'] is None
+    assert store.list_gate_results('cand1') == []
+    assert SearchCostStore(db).count_trials('camp1') == 1
+    store.close()
+
+
+def test_successful_dispatch_records_outcome_after_receipt(tmp_path):
+    from backend_nautilus.tests.test_campaign_driver import (
+        _make_store, _seed_campaign, _seed_candidate_at, _make_driver, _FakeJobManager,
+        _write_metrics, _IS_FROM, _IS_TO,
+    )
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    result_dir = tmp_path / 'result'
+    def produce():
+        _write_metrics(result_dir, {'date_from': _IS_FROM, 'date_to': _IS_TO,
+            'result_class': 'SCREENING', 'total_trades': 1})
+        return result_dir, 'done', None
+    result = asyncio.run(_make_driver(store, tmp_path, job_manager=_FakeJobManager([produce])).advance(now_ms=42, poll_interval_s=0))
+    assert result.verdict.value == 'PASS'
+    assert store.list_gate_results('cand1')[-1]['verdict'] == 'PASS'
+    assert store.list_dispatches('camp1')[0]['outcome'] == 'PASS'
+    store.close()
+
+
 def test_driver_launch_refusal_is_not_started(tmp_path):
     from fastapi import HTTPException
     from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at, _make_driver

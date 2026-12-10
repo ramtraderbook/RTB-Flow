@@ -572,6 +572,7 @@ class CampaignDriver:
         self._job_started = False
         self._active_job = None
         self._pending_dispatch = None
+        self._completed_dispatches = []
         self._defer_job_cleanup = defer_job_cleanup
         self._campaign_id = campaign_id
         self._candidate_id = candidate_id
@@ -826,6 +827,8 @@ class CampaignDriver:
         )
         ctx = GateContext(**ctx_base)
 
+        # A previous interrupted advance leaves its durable rows outcome-less.
+        self._completed_dispatches = []
         self._sensitivity_recovered = False
         self._recovered_wfo = None
         if gate_id in SPAWNING_GATES:
@@ -929,6 +932,11 @@ class CampaignDriver:
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms, before_commit=before_commit)
             stored_result = self._store._conn.execute(
                 'SELECT verdict, details_json FROM campaign_gate_results WHERE id=?', (gate_result_id,)).fetchone()
+            # The evidence transaction has committed. A crash before these updates
+            # leaves outcome-less dispatches, which search accounting still counts.
+            for dispatch_id in self._completed_dispatches:
+                self._store.record_dispatch_outcome(dispatch_id, stored_result['verdict'], self._clock())
+            self._completed_dispatches = []
             if stored_result['verdict'] != gate_result.verdict.value:
                 gate_result = replace(gate_result, verdict=Verdict(stored_result['verdict']),
                                       details=json.loads(stored_result['details_json']))
@@ -1216,7 +1224,11 @@ class CampaignDriver:
         except BaseException:
             self._finish_dispatch('ENGINE_ERROR')
             raise
-        self._finish_dispatch(result.verdict.value)
+        if result.verdict == Verdict.ENGINE_ERROR:
+            self._finish_dispatch(result.verdict.value)
+        elif getattr(self, '_pending_dispatch', None) is not None:
+            self._completed_dispatches.append(self._pending_dispatch)
+            self._pending_dispatch = None
         return result
 
     async def _evaluate_backtest_family(self, *args, **kwargs):
