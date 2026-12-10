@@ -56,7 +56,8 @@ def test_approval_validates_mc_declaration():
             compute_params_sha256(json.dumps({'monte_carlo': bad}))
 
 
-def test_dual_evaluation_rederives_and_detects_tampering(tmp_path):
+def test_dual_evaluation_rederives_and_detects_tampering(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import monte_carlo
     from backend_nautilus.campaign.monte_carlo import evaluate, verify
     declaration = {'seed': 7, 'n_sims': 4, 'dropout': 0, 'cost_ranges': {'source': 'operator', 'maker_fee': [0, 0], 'taker_fee': [0, 0], 'slippage': [0, 0]}}
     brief = {'execution': {'fees_pct': 0.05, 'maker_fees_pct': 0.02}}
@@ -80,7 +81,29 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path):
     assert evidence['trade_order'] == 'exit_time'
     assert evidence['models']['native']['unexplained_pnl_residual'] == pytest.approx(0)
     assert evidence['models']['native']['funding_stress'] == 'not_applied (no verified exposure)'
+    for model in evidence['models'].values():
+        iid = model['iid_comparison']
+        assert iid['config']['method'] == 'iid'
+        assert iid['config']['seed'] == declaration['seed']
+        for key in ('drawdown_pct', 'profit', 'ruin_probability', 'losing_streak', 'expectancy'):
+            assert key in iid
+    edited_iid = json.loads(json.dumps(evidence))
+    edited_iid['models']['legacy']['iid_comparison']['profit']['p10'] += 1
+    assert not verify(edited_iid, models, declaration, brief)
+    assert evaluate(models, declaration, brief) == evidence
     assert verify(evidence, models, declaration, brief)
+    original_simulate = monte_carlo.simulate
+    def adverse_iid(*args, **kwargs):
+        result = original_simulate(*args, **kwargs)
+        if kwargs['method'] == 'iid':
+            result['profit']['p10'] = -1e9
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(monte_carlo, 'simulate', adverse_iid)
+        changed = evaluate(models, declaration, brief)
+        assert changed['models']['native']['iid_comparison']['profit']['p10'] == -1e9
+        assert changed['verdict'] == evidence['verdict']
+        assert changed['models']['native']['stats'] == evidence['models']['native']['stats']
     strict = {**declaration, 'policy': {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 100}}
     assert evaluate(models, strict, brief)['verdict'] == 'FAIL'
     assert evaluate(models, declaration, {'execution': {'fees_pct': 0.05, 'maker_fees_pct': 0.05}})['verdict'] == 'INCONCLUSIVE'
@@ -178,18 +201,29 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
         assert panel.integrity_checked
         assert panel.details['monte_carlo']['rule'] == 'mc-v1'
         assert panel.details['monte_carlo']['models']['native']['stats']['profit']['p10'] is not None
+        assert panel.details['monte_carlo']['models']['native']['iid_comparison']['method'] == 'iid'
+        assert panel.details['monte_carlo']['models']['native']['iid_comparison']['profit']['p10'] is not None
         assert 'path' not in json.dumps(panel.details)
         build_run_report(store, campaign_id='camp1', candidate_id='cand1')
         row = store._conn.execute("SELECT id, details_json FROM campaign_gate_results WHERE gate_id='monte_carlo' ORDER BY id DESC LIMIT 1").fetchone()
         original = json.loads(row['details_json'])
-        for mutate in ('stats', 'verdict', 'seed'):
+        for verdict in ('FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR'):
+            store._conn.execute('UPDATE campaign_gate_results SET verdict=? WHERE id=?', (verdict, row['id']))
+            with pytest.raises(ReportIntegrityError):
+                build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+            with pytest.raises(ReportIntegrityError):
+                build_run_report(store, campaign_id='camp1', candidate_id='cand1')
+        store._conn.execute("UPDATE campaign_gate_results SET verdict='PASS' WHERE id=?", (row['id'],))
+        for mutate in ('stats', 'verdict', 'seed', 'iid'):
             evidence = json.loads(json.dumps(original))
             if mutate == 'stats':
                 evidence['monte_carlo_evidence']['models']['native']['stats']['profit']['p10'] += 1
             elif mutate == 'verdict':
                 evidence['monte_carlo_evidence']['models']['native']['verdict'] = 'FAIL'
-            else:
+            elif mutate == 'seed':
                 evidence['monte_carlo_evidence']['seed'] += 1
+            else:
+                evidence['monte_carlo_evidence']['models']['native']['iid_comparison']['profit']['p10'] += 1
             store._conn.execute('UPDATE campaign_gate_results SET details_json=? WHERE id=?', (json.dumps(evidence), row['id']))
             with pytest.raises(ReportIntegrityError):
                 build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
@@ -200,6 +234,15 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
             handle.write(b' ')
         with pytest.raises(ReportIntegrityError):
             build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+    if case == 'few':
+        # The fixture jumps to SENSITIVITY_PASSED without creating that stage's transition.
+        store._conn.execute("UPDATE campaign_candidates SET state='MINTED' WHERE candidate_id='cand1'")
+        from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+        report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+        panel = next(stage for stage in report.stages if stage.gate_id == 'monte_carlo')
+        assert panel.verdict == 'INCONCLUSIVE' and panel.integrity_checked
+        assert panel.details['monte_carlo']['models']['native']['iid_comparison']['method'] == 'iid'
+        assert build_run_report(store, campaign_id='camp1', candidate_id='cand1').monte_carlo == panel.details['monte_carlo']
     store.close()
 
 

@@ -110,9 +110,12 @@ def evaluate(models, declaration, brief):
             label = 'not_applied (no verified exposure)'
             if adapted is None or 'funding' in config['cost_ranges']:
                 stats = {'status': 'insufficient', 'reason': detail if adapted is None else 'verified funding exposure missing', 'trade_count': len(trades) if isinstance(trades, list) else 0}
+                iid = dict(stats)
             else:
-                stats = simulate(adapted, capital=capital, seed=config['seed'], n_sims=config['n_sims'], method=config['method'], block_length=config['block_length'], dropout=config['dropout'], cost_ranges=config['cost_ranges'], source_sha256=item['companion_artifacts']['trades']['sha256'])
-            entries[name] = {'verdict': evaluate_policy(stats, config['policy'], capital), 'stats': stats, 'funding_stress': label,
+                args = dict(capital=capital, seed=config['seed'], n_sims=config['n_sims'], block_length=config['block_length'], dropout=config['dropout'], cost_ranges=config['cost_ranges'], source_sha256=item['companion_artifacts']['trades']['sha256'])
+                stats = simulate(adapted, method=config['method'], **args)
+                iid = simulate(adapted, method='iid', **args)
+            entries[name] = {'verdict': evaluate_policy(stats, config['policy'], capital), 'stats': stats, 'iid_comparison': iid, 'funding_stress': label,
                              'unexplained_pnl_residual': detail if adapted is not None else None, 'pnl_tolerance_usdt': 1e-6,
                              'input_hashes': {'metrics': item['artifact_sha256'], 'trades': item['companion_artifacts']['trades']['sha256']}}
         verdicts = [Verdict(entries[n]['verdict']) for n in ('native', 'legacy')]

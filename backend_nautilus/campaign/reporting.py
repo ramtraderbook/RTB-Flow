@@ -1319,9 +1319,13 @@ def build_candidate_status_report(
                 for name in ('native', 'legacy'):
                     model = derived['models'][name]
                     stats = model['stats']
+                    iid = model['iid_comparison']
+                    fields = ('status', 'trade_count', 'drawdown_pct', 'profit', 'ruin_probability', 'losing_streak', 'expectancy')
                     models[name] = {
                         'verdict': model['verdict'],
-                        'stats': {key: stats[key] for key in ('status', 'trade_count', 'drawdown_pct', 'profit', 'ruin_probability', 'losing_streak', 'expectancy') if key in stats},
+                        'stats': {key: stats[key] for key in fields if key in stats},
+                        'iid_comparison': {'method': 'iid', 'diagnostic_only': True,
+                                           **{key: iid[key] for key in fields if key in iid}},
                         'funding_stress': model['funding_stress'],
                         'unexplained_pnl_residual': model['unexplained_pnl_residual'],
                     }
