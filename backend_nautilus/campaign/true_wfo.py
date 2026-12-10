@@ -223,6 +223,12 @@ def pre_mint_base_yaml(store, campaign_id, candidate_id, minted_yaml, minted_sha
     details = json.loads(passes[-1]['details_json'])
     link = store._promotion_link(campaign_id, candidate_id)
     base_id, winner_id = details['base_config_id'], details['winner_config_id']
+    if history:
+        latest = history[-1]
+        if (latest['campaign_id'] != campaign_id or latest['candidate_id'] != candidate_id
+                or latest['config_id'] != winner_id or latest['previous_config_id'] != base_id):
+            raise ValueError('optimization promotion history mismatch')
+        base_id = latest['previous_config_id']
     if not link or link['config_id'] != winner_id:
         raise ValueError('optimization promotion link mismatch')
     if base_id != winner_id and not any(
@@ -330,9 +336,16 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
         if not isinstance(folds, list) or len(folds) != 3 or len(expected['fold_windows']) != 3:
             return reject('invalid folds')
 
+        verified_bytes = {}
         def load(ref):
-            raw = read_bytes(ref['path'])
-            if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != ref['sha256']:
+            path = ref['path']
+            if path not in verified_bytes:
+                raw = read_bytes(path)
+                if not isinstance(raw, bytes):
+                    raise ValueError('invalid artifact')
+                verified_bytes[path] = raw
+            raw = verified_bytes[path]
+            if hashlib.sha256(raw).hexdigest() != ref['sha256']:
                 raise ValueError('artifact hash mismatch')
             return raw
 
@@ -438,7 +451,7 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 if sample != run['sample']:
                     return reject('sample mismatch')
         derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=reconstructed_folds,
-                                       initial_capital=initial_capital, read_bytes=read_bytes)
+                                       initial_capital=initial_capital, read_bytes=verified_bytes.__getitem__)
         if (evidence.get('dsr') != derived['dsr'] or evidence.get('aggregates') != derived['aggregates']
                 or evidence.get('verdict') != derived['verdict']):
             return reject('verdict mismatch')
