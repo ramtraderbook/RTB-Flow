@@ -40,7 +40,8 @@ def resample(values, method, rng, *, block_length=5, dropout=0.1):
 def _ranges(cost_ranges):
     if not isinstance(cost_ranges, dict) or not isinstance(cost_ranges.get('source'), str) or not cost_ranges['source'].strip():
         return False
-    for key in ('maker_fee', 'taker_fee', 'slippage', 'funding'):
+    keys = ('maker_fee', 'taker_fee', 'slippage') + (('funding',) if 'funding' in cost_ranges else ())
+    for key in keys:
         pair = cost_ranges.get(key)
         if not isinstance(pair, (list, tuple)) or len(pair) != 2:
             return False
@@ -51,7 +52,7 @@ def _ranges(cost_ranges):
     return True
 
 
-def _exposure_error(trade):
+def _exposure_error(trade, *, funding_required=True):
     if not isinstance(trade, dict):
         return 'trade exposure missing'
     legs = trade.get('legs')
@@ -66,6 +67,10 @@ def _exposure_error(trade):
         return 'invalid leg role, liquidity or notional'
     if {leg['role'] for leg in legs} != {'entry', 'exit'}:
         return 'entry and exit legs required'
+    if not funding_required:
+        return None
+    if not isinstance(trade.get('funding_windows'), list):
+        return 'verified funding exposure missing'
     start, end = trade.get('entry_time_ms'), trade.get('exit_time_ms')
     if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (start, end)) or end < start:
         return 'invalid entry or exit UTC milliseconds'
@@ -111,8 +116,10 @@ def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block
         return {**result, 'status': 'insufficient', 'reason': 'invalid source artefact sha256'}
     if not _ranges(cost_ranges):
         return {**result, 'status': 'insufficient', 'reason': 'invalid or missing sourced cost ranges'}
+    funding_required = 'funding' in cost_ranges
+    result['funding_stress'] = 'applied' if funding_required else 'not_applied (no verified exposure)'
     for i, trade in enumerate(trades):
-        error = _exposure_error(trade)
+        error = _exposure_error(trade, funding_required=funding_required)
         if error:
             return {**result, 'status': 'insufficient', 'reason': f'trade {i}: {error}'}
     costs_rng, rng = [np.random.Generator(np.random.PCG64(s)) for s in np.random.SeedSequence(seed).spawn(2)]
@@ -123,8 +130,9 @@ def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block
             cost = 0.0
             for leg in trade['legs']:
                 cost += leg['notional'] * (costs_rng.uniform(*cost_ranges[leg['liquidity'] + '_fee']) + costs_rng.uniform(*cost_ranges['slippage']))
-            for window in trade['funding_windows']:
-                cost += window['notional'] * costs_rng.uniform(*cost_ranges['funding'])
+            if funding_required:
+                for window in trade['funding_windows']:
+                    cost += window['notional'] * costs_rng.uniform(*cost_ranges['funding'])
             adjusted.append(pnl - cost)
         seq = resample(adjusted, method, rng, block_length=block_length, dropout=dropout)
         seq = resample(seq, 'dropout', rng, block_length=block_length, dropout=dropout)
