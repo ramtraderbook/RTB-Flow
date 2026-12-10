@@ -247,6 +247,22 @@ def test_preflight_keeps_database_bytes(inputs):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
+def test_monte_carlo_state_preflight_and_admission(inputs):
+    from backend_nautilus.approval.service import validate_candidate_admission
+    from backend_nautilus.campaign.preflight import run_preflight
+    from backend_nautilus.campaign.store import CampaignStore
+
+    with sqlite3.connect(inputs['db_path']) as db:
+        db.execute("UPDATE campaign_candidates SET state='MONTE_CARLO_PASSED' WHERE candidate_id='d'")
+        digest = db.execute("SELECT yaml_sha256 FROM campaign_candidates WHERE candidate_id='d'").fetchone()[0]
+    implicit = run_preflight(inputs['db_path'], 'c', 'd', providers=providers())
+    explicit = run_preflight(inputs['db_path'], 'c', 'd', stage='scenarios', providers=providers())
+    assert implicit == explicit
+    assert run_preflight(inputs['db_path'], 'c', 'd', stage='monte_carlo', providers=providers())['ok']
+    validate_candidate_admission(inputs['db_path'], 'd', digest)
+    assert 'MONTE_CARLO_PASSED' in CampaignStore._STATES_MINTED_OR_LATER
+
+
 def test_depth_strategy_uses_real_planner(inputs):
     from backend_nautilus.campaign.preflight import _depth
     data = b'''name: depth_test

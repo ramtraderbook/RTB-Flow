@@ -12,6 +12,7 @@ export const GATE_LABELS: Record<string, string> = {
   replay: 'Replay Nautilus',
   wfo: 'WFO',
   sensitivity: 'Sensibilidad',
+  monte_carlo: 'Monte Carlo',
   scenarios: 'Escenarios',
   latency: 'Latencia',
   oos: 'Out-of-sample',

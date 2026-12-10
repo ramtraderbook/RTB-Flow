@@ -416,6 +416,41 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     store.close()
 
 
+def test_partial_position_and_replay_fee_defaults():
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.analysis.stats.mc_engine import evaluate_policy
+
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 2, 'date_from': '2026-01-01', 'date_to': '2026-01-30'}
+    base = {'direction': 'LONG', 'entry_time': '2026-01-02T00:00:00Z',
+            'entry_price': 100, 'position_size_usdt': 50}
+    trades = [
+        {**base, 'exit_time': '2026-01-02T01:00:00Z', 'exit_price': 110,
+         'pnl_gross': 5, 'entry_fee': 0.02, 'exit_fee': 0.011,
+         'pnl_net': 4.969, 'is_partial': True},
+        {**base, 'exit_time': '2026-01-02T02:00:00Z', 'exit_price': 120,
+         'pnl_gross': 10, 'entry_fee': 0, 'exit_fee': 0.03,
+         'pnl_net': 9.97, 'is_partial': False},
+    ]
+    adapted, _ = _adapt(trades, metrics, {})
+    assert len(adapted) == 1
+    assert adapted[0]['pnl'] == pytest.approx(14.939)
+    assert adapted[0]['legs'] == [
+        {'role': 'entry', 'liquidity': 'maker', 'notional': 100},
+        {'role': 'exit', 'liquidity': 'maker', 'notional': 55},
+        {'role': 'exit', 'liquidity': 'taker', 'notional': 60},
+    ]
+    costs = {'source': 'operator', 'maker_fee': [0, 0], 'taker_fee': [0, 0], 'slippage': [0, 0]}
+    stats = simulate(adapted, capital=1000, seed=7, n_sims=2, dropout=0,
+                     cost_ranges=costs, source_sha256='a' * 64)
+    assert stats['trade_count'] == 1
+    policy = {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90,
+              'max_drawdown_pct': 30, 'min_profit_p10_pct': 0}
+    assert evaluate_policy(stats, policy, 1000) == 'INCONCLUSIVE'
+    assert _adapt(trades, {k: v for k, v in metrics.items() if k != 'maker_fees_pct'}, {})[0] is None
+    assert _adapt(trades, metrics, {'execution': {'fees_pct': 0.07}})[0] is None
+
+
 def test_undeclared_funding_stress_needs_no_settlement_exposure():
     trade = {'pnl': 1, 'legs': [
         {'role': 'entry', 'notional': 100, 'liquidity': 'maker'},

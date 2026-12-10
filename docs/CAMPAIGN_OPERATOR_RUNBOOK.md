@@ -2,6 +2,8 @@
 
 ## Monte Carlo opcional
 
+Si el brief omite `maker_fees_pct` o `fees_pct`, Monte Carlo usa la tasa correspondiente registrada en `metrics.json` del Replay; si falta allí también, el resultado es INCONCLUSIVE. Una tasa declarada debe coincidir con la del Replay.
+
 Agregar al JSON de `approve-parameters` un objeto `monte_carlo` antes de correr; sustituya las cifras ilustrativas y la fuente por supuestos documentados del operador, no son calibración BTC:
 
 ```json

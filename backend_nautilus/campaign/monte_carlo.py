@@ -31,10 +31,10 @@ def _adapt(trades, metrics, brief):
     if not isinstance(trades, list) or not trades:
         return None, 'no replay trades'
     execution = brief.get('execution', {}) if isinstance(brief, dict) else {}
-    maker, taker = execution.get('maker_fees_pct'), execution.get('fees_pct')
+    maker, taker = (execution.get(k, metrics.get(k)) for k in ('maker_fees_pct', 'fees_pct'))
     if not all(_number(v) and v >= 0 for v in (maker, taker)) or maker == taker:
-        return None, 'missing or ambiguous brief fee rates'
-    if any(not _number(metrics.get(k)) or metrics[k] != execution.get(k) for k in ('maker_fees_pct', 'fees_pct')):
+        return None, 'missing or ambiguous fee rates'
+    if any(not _number(metrics.get(k)) or metrics[k] != rate for k, rate in (('maker_fees_pct', maker), ('fees_pct', taker))):
         return None, 'replay fee rates differ from brief'
     slip = metrics.get('slippage_pct')
     if not _number(slip) or slip < 0 or metrics.get('total_trades') != len(trades):
@@ -70,20 +70,46 @@ def _adapt(trades, metrics, brief):
         ordered.append((exit_, index, t))
     trades = [t for _, _, t in sorted(ordered, key=lambda row: (row[0], row[1]))]
     costs = BacktestMetrics.execution_haircut_per_trade(trades, slip)
-    converted = []
+    def identity(trade):
+        return trade['entry_time'], trade['direction'], trade['entry_price']
+
+    partial_keys = {identity(t) for t in trades if t.get('is_partial') is True}
+    groups = []
+    partial_groups = {}
     for trade, cost in zip(trades, costs):
         if cost['anomalous'] or cost['sided'] != 'roundtrip':
             return None, 'unverifiable trade legs'
-        notional = trade['position_size_usdt']
-        legs = []
-        for role in ('entry', 'exit'):
-            leg_notional = notional if role == 'entry' else notional * trade['exit_price'] / trade['entry_price']
-            rate = trade[role + '_fee'] / leg_notional
-            matches = [name for name, value in (('maker', maker / 100), ('taker', taker / 100)) if math.isclose(rate, value, rel_tol=1e-6, abs_tol=1e-10)]
-            if len(matches) != 1:
+        key = identity(trade)
+        if key in partial_keys:
+            partial_groups.setdefault(key, []).append((trade, cost))
+        else:
+            groups.append([(trade, cost)])
+    groups.extend(partial_groups.values())
+    groups.sort(key=lambda group: max(_epoch_ms(t['exit_time']) for t, _ in group))
+
+    def side(fee, notional):
+        rate = fee / notional
+        matches = [name for name, value in (('maker', maker / 100), ('taker', taker / 100)) if math.isclose(rate, value, rel_tol=1e-6, abs_tol=1e-10)]
+        return matches[0] if len(matches) == 1 else None
+
+    converted = []
+    for group in groups:
+        if len(group) > 1 and sum(t.get('is_partial') is not True for t, _ in group) != 1:
+            return None, 'unverifiable partial position'
+        if len(group) == 1 and group[0][0].get('is_partial') is True:
+            return None, 'unverifiable partial position'
+        notional = math.fsum(t['position_size_usdt'] for t, _ in group)
+        entry_side = side(math.fsum(t['entry_fee'] for t, _ in group), notional)
+        if entry_side is None:
+            return None, 'ambiguous liquidity side'
+        legs = [{'role': 'entry', 'liquidity': entry_side, 'notional': notional}]
+        for trade, _ in group:
+            exit_notional = trade['position_size_usdt'] * trade['exit_price'] / trade['entry_price']
+            exit_side = side(trade['exit_fee'], exit_notional)
+            if exit_side is None:
                 return None, 'ambiguous liquidity side'
-            legs.append({'role': role, 'liquidity': matches[0], 'notional': leg_notional})
-        converted.append({'pnl': trade['pnl_net'] - cost['cost_usdt'], 'legs': legs})
+            legs.append({'role': 'exit', 'liquidity': exit_side, 'notional': exit_notional})
+        converted.append({'pnl': math.fsum(t['pnl_net'] - cost['cost_usdt'] for t, cost in group), 'legs': legs})
     return converted, math.fsum(residuals)
 
 

@@ -7,7 +7,7 @@ type Row = ExecutionIndex | ResultIndex
 // Labels only: transitions and approval are exclusively backend-owned.
 const states = ['IDEA', 'GENERATED', 'STATIC_VALIDATED', 'SMOKE_PASSED', 'SEMANTIC_VERIFIED',
   'MINTED', 'CRIBADO_PASSED', 'REPLAY_PASSED', 'WFO_PASSED', 'SENSITIVITY_PASSED',
-  'SCENARIOS_PASSED', 'LATENCY_PASSED', 'OOS_PASSED', 'APPROVED_FOR_PAPER',
+  'MONTE_CARLO_PASSED', 'SCENARIOS_PASSED', 'LATENCY_PASSED', 'OOS_PASSED', 'APPROVED_FOR_PAPER',
   'PAPER_PASSED', 'TESTNET_PASSED', 'APPROVED_FOR_REAL', 'CANDIDATE_REJECTED']
 
 export default function CampaignPagedIndex({ view, children, externalRevision = 0, onDirtyChange, headingControl }: {

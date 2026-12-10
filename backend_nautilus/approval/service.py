@@ -13,7 +13,8 @@ from backend_nautilus.campaign.states import CampaignState
 
 _ADMISSIBLE_STATES = frozenset({
     CampaignState.MINTED, CampaignState.CRIBADO_PASSED, CampaignState.REPLAY_PASSED,
-    CampaignState.WFO_PASSED, CampaignState.SENSITIVITY_PASSED, CampaignState.SCENARIOS_PASSED,
+    CampaignState.WFO_PASSED, CampaignState.SENSITIVITY_PASSED, CampaignState.MONTE_CARLO_PASSED,
+    CampaignState.SCENARIOS_PASSED,
     CampaignState.LATENCY_PASSED, CampaignState.OOS_PASSED, CampaignState.APPROVED_FOR_PAPER,
     CampaignState.PAPER_PASSED, CampaignState.TESTNET_PASSED,
 })
