@@ -154,6 +154,24 @@ def plan_discard(run_id: str, rows: list[dict]) -> tuple[list[dict], float]:
     return orphans, estimate
 
 
+def include_inflight_totals(run_id: str, rows: list[dict], totals: dict) -> dict:
+    """Account paid provisional rows once, without changing terminal progress."""
+    terminal = {number for number, _ in final_rows(run_id, rows)}
+    seen = set(terminal)
+    for row in rows:
+        number = row.get('iteration')
+        if (row.get('run_id') != run_id or type(number) is not int or number <= 0
+                or number in seen or row.get('outcome') != 'backtesting'):
+            continue
+        seen.add(number)
+        totals['iterations'] = max(totals['iterations'], number)
+        totals['cost_usd'] += _non_negative(row, 'cost_usd', float)
+        totals['tokens_in'] += _non_negative(row, 'tokens_in', int)
+        totals['tokens_out'] += _non_negative(row, 'tokens_out', int)
+        totals['latency_ms'] += _non_negative(row, 'latency_ms', float)
+    return totals
+
+
 def restore_totals(run_id: str, rows: list[dict], assumed: dict[int, dict] | None = None) -> dict:
     """Totales acumulados; valores no finitos o negativos rechazan el resume (fail-closed)."""
     if assumed:

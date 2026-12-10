@@ -261,6 +261,17 @@ def test_attempt_cost_includes_system_history_and_max_output():
     assert _request_attempt_cost(provider, request) == pytest.approx(((13 + 3 * 256) * inp + 20 * out) / 1_000_000)
 
 
+def test_attempt_cost_reserves_system_message_and_separate_system_prompt():
+    provider = SimpleNamespace(provider_name='openai', default_model='gpt-6.1-sol')
+    prompt = '界' * 10000
+    request = LLMRequest(system_prompt=prompt, messages=[
+        LLMMessage(LLMRole.SYSTEM, 'existing system'),
+        LLMMessage(LLMRole.USER, 'history'),
+    ], max_tokens=20)
+    bounded_input = len(prompt.encode('utf-8')) + len(b'existing system') + len(b'history') + 4 * 256
+    assert _request_attempt_cost(provider, request) >= calculate_cost('gpt-6.1-sol', bounded_input, 20)
+
+
 def test_attempt_cost_uses_top_tier_and_rejects_unknown_model():
     provider = SimpleNamespace(provider_name='opencode_zen', default_model='gpt-6.1-sol',
                                count_tokens=lambda text, model=None: len(text))

@@ -91,8 +91,10 @@ def _request_attempt_cost(provider: LLMProvider, request: Any) -> float:
     model_name = request.model or provider.default_model
     model = get_model_info(provider.provider_name, model_name)
     # UTF-8 bytes bound text token counts; reserve extra for message framing.
-    messages = request.get_effective_messages()
+    messages = request.messages
     input_tokens = sum(len(message.content.encode('utf-8')) + 256 for message in messages) + 256
+    if request.system_prompt:
+        input_tokens += len(request.system_prompt.encode('utf-8')) + 256
     cost = maximum_attempt_cost([model], request.max_tokens, input_tokens=input_tokens)
     if cost is None:
         raise LLMConfigError('Cannot estimate LLM attempt cost')
@@ -622,14 +624,14 @@ class StrategyIterator:
         if not callable(resume_started):
             resume_started = None
         if not exploration_enabled:
-            from backend.generator.llm_designer.exploration_checkpoint import restore_totals
+            from backend.generator.llm_designer.exploration_checkpoint import restore_totals, include_inflight_totals
             import inspect
             getter = getattr(self._storage, 'get_run_iterations', None)
             pending = getter(run_id) if callable(getter) else None
             loaded = await pending if inspect.isawaitable(pending) else None
             rows = loaded if isinstance(loaded, list) else []
             if rows:
-                restored_totals = restore_totals(run_id, rows)
+                restored_totals = include_inflight_totals(run_id, rows, restore_totals(run_id, rows))
                 summary.total_cost_usd = restored_totals['cost_usd']
                 self._total_cost = summary.total_cost_usd
         loop_entered = False
@@ -2341,20 +2343,18 @@ class StrategyIterator:
             f"nautilus {self._run.date_from} → {self._run.date_to}",
         )
 
-        # Persistencia temprana
+        # Persist the paid request with the provisional row before starting Cribado.
+        # The terminal write replaces this row, so each iteration is counted once.
         try:
-            await self._storage.upsert_llm_iteration_early(
-                run_id=run_id,
-                iteration_number=iteration,
-                outcome="backtesting",
-                strategy_name=result.strategy_name,
-                yaml_content=result.yaml_content,
+            await self._storage.save_rejected_strategy(
+                run_id=run_id, iteration_number=iteration,
+                strategy_name=result.strategy_name, raw_yaml=result.yaml_content,
+                rejection_layer='', rejection_details=None, outcome='backtesting',
+                cost_usd=result.cost_usd, tokens_in=result.prompt_tokens,
+                tokens_out=result.completion_tokens, latency_ms=result.latency_ms,
             )
-        except Exception as _early_exc:
-            logger.warning(
-                "[StrategyIterator] No se pudo persistir fila temprana iter=%d (nautilus): %s",
-                iteration, _early_exc,
-            )
+        except Exception as exc:
+            logger.warning("[StrategyIterator] No se pudo persistir fila temprana iter=%d: %s", iteration, exc)
 
         hypothesis_card = getattr(result, '_hypothesis_card', None)
         if hypothesis_card is not None:
