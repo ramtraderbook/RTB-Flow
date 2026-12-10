@@ -56,7 +56,7 @@ from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
 from backend.llm.budget_guard import BudgetGuard, BudgetReservationExhausted
-from backend.llm.retry import current_budget_guard, budget_unpriced_attempt_observer, budget_billed_retry_observer
+from backend.llm.retry import current_budget_guard, budget_unpriced_attempt_observer, budget_billed_retry_observer, budget_settlement_observer
 from backend.llm.factory import get_provider
 from backend.signals.strategy_validator import (
     validate_strategy_dict,
@@ -652,6 +652,23 @@ class StrategyIterator:
                 active.prompt_tokens += usage.prompt_tokens
                 active.completion_tokens += usage.completion_tokens
                 active.cost_usd += usage.estimated_cost_usd
+        settled_by_iteration = {}
+        async def persist_settlement(amount, usage):
+            active = self._active_budget_result
+            if active is None:
+                return
+            number = active.iteration
+            ledger = settled_by_iteration.setdefault(number, [0.0, 0, 0])
+            ledger[0] += amount
+            if usage is not None:
+                ledger[1] += usage.prompt_tokens
+                ledger[2] += usage.completion_tokens
+            await self._storage.save_rejected_strategy(
+                run_id=run_id, iteration_number=number, strategy_name=f'iter_{number}',
+                raw_yaml='', rejection_layer='', rejection_details=None, outcome='backtesting',
+                cost_usd=ledger[0], tokens_in=ledger[1], tokens_out=ledger[2], latency_ms=0,
+            )
+        settlement_token = budget_settlement_observer.set(persist_settlement)
         guard_token = current_budget_guard.set((BudgetGuard(self._cfg.max_budget_usd, accounted_total), _request_attempt_cost))
         observer_token = budget_unpriced_attempt_observer.set(charge_unpriced)
         billed_observer_token = budget_billed_retry_observer.set(charge_billed)
@@ -947,6 +964,7 @@ class StrategyIterator:
                 )
             raise
         finally:
+            budget_settlement_observer.reset(settlement_token)
             budget_billed_retry_observer.reset(billed_observer_token)
             budget_unpriced_attempt_observer.reset(observer_token)
             current_budget_guard.reset(guard_token)

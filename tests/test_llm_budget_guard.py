@@ -9,6 +9,41 @@ from backend.llm.exceptions import LLMTimeoutError
 from backend.llm.retry import with_retry, retry_llm
 
 
+@pytest.mark.parametrize('kind,expected', [
+    ('connect', 0), ('wrapped_connect', 0), ('wrapped_dns', 0), ('auth', 0),
+    ('read', 1), ('timeout', 1), ('server', 1),
+])
+def test_failed_attempt_charge_classification(kind, expected):
+    import httpx
+    import socket
+    from backend.llm.budget_guard import BudgetGuard
+    from backend.llm.exceptions import LLMAPIError, LLMConfigError, LLMConnectionError
+    from backend.llm.retry import budget_unpriced_attempt_observer
+    connect = httpx.ConnectError('connect')
+    dns = httpx.ConnectError('dns')
+    dns.__cause__ = socket.gaierror('dns')
+    wrapped = LLMConnectionError('wrapped')
+    wrapped.__cause__ = connect if kind == 'wrapped_connect' else dns
+    read = LLMConnectionError('read')
+    read.__cause__ = httpx.ReadError('read')
+    errors = {'connect': connect, 'wrapped_connect': wrapped, 'wrapped_dns': wrapped,
+              'auth': LLMConfigError('API key invalida'), 'read': read,
+              'timeout': LLMTimeoutError('timeout'), 'server': LLMAPIError('server', status_code=500)}
+    charges = []
+    guard = BudgetGuard(2, lambda: sum(charges))
+    async def fail():
+        raise errors[kind]
+    async def run():
+        token = budget_unpriced_attempt_observer.set(lambda amount, exc: charges.append(amount))
+        try:
+            with pytest.raises(type(errors[kind])):
+                await with_retry(fail, guard=guard, worst_case=lambda: 1, max_retries=1)
+        finally:
+            budget_unpriced_attempt_observer.reset(token)
+    asyncio.run(run())
+    assert sum(charges) == expected
+
+
 def test_retry_refuses_before_next_attempt_after_external_timeout_charge():
     from backend.llm.budget_guard import BudgetGuard, BudgetReservationExhausted
     charges = []

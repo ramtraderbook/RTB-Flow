@@ -8,7 +8,9 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import TypeVar
 
-from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError, LLMTimeoutError, LLMRateLimitError
+import httpx
+
+from backend.llm.exceptions import NON_RETRYABLE_ERRORS, RETRYABLE_ERRORS, LLMAPIError, LLMError, LLMTimeoutError, LLMRateLimitError, LLMConfigError
 from backend.llm.budget_guard import BudgetGuard
 from backend.utils.logger import get_logger
 
@@ -25,10 +27,28 @@ budget_unpriced_attempt_observer: ContextVar[Callable[[float, BaseException], No
 budget_billed_retry_observer: ContextVar[Callable[[object], None] | None] = ContextVar(
     "budget_billed_retry_observer", default=None,
 )
+# Durable per-attempt settlement hook, awaited before control returns to the caller.
+budget_settlement_observer: ContextVar[Callable[[float, object | None], Awaitable[None]] | None] = ContextVar(
+    "budget_settlement_observer", default=None,
+)
 # Run-local guard and pricing callback; inherited by child asyncio tasks.
 current_budget_guard: ContextVar[tuple[BudgetGuard, Callable[..., float]] | None] = ContextVar(
     "current_budget_guard", default=None,
 )
+
+
+def _clearly_unbilled(exc: BaseException) -> bool:
+    if isinstance(exc, (LLMConfigError, LLMRateLimitError)):
+        return True
+    if isinstance(exc, LLMAPIError) and exc.status_code in (401, 402, 403, 429):
+        return True
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, httpx.ConnectError):
+            return True
+        exc = exc.__cause__
+    return False
 
 
 def _is_retryable_api_error(exc: LLMAPIError) -> bool:
@@ -84,14 +104,25 @@ async def with_retry(
         reservation = guard.reserve(estimate) if guard is not None else None
         try:
             try:
-                return await fn()
-            except Exception as exc:
-                observer = budget_unpriced_attempt_observer.get()
-                clearly_unbilled = (isinstance(exc, LLMRateLimitError)
-                                     or isinstance(exc, LLMAPIError) and exc.status_code in (401, 402, 403, 429))
-                if guard is not None and observer is not None and getattr(exc, 'usage', None) is None and not clearly_unbilled:
-                    observer(estimate, exc)
-                raise
+                try:
+                    response = await fn()
+                except Exception as exc:
+                    observer = budget_unpriced_attempt_observer.get()
+                    usage = getattr(exc, 'usage', None)
+                    clearly_unbilled = _clearly_unbilled(exc)
+                    amount = usage.estimated_cost_usd if usage is not None else (0 if clearly_unbilled else estimate)
+                    if guard is not None and observer is not None and usage is None and not clearly_unbilled:
+                        observer(estimate, exc)
+                    settled = budget_settlement_observer.get()
+                    if guard is not None and settled is not None and amount:
+                        await settled(amount, usage)
+                    raise
+                else:
+                    usage = getattr(response, 'usage', None)
+                    settled = budget_settlement_observer.get()
+                    if guard is not None and settled is not None and usage is not None:
+                        await settled(usage.estimated_cost_usd, usage)
+                    return response
             finally:
                 if guard is not None:
                     guard.settle(reservation)
