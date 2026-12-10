@@ -22,6 +22,9 @@ retry_timeout_observer: ContextVar[Callable[[], None] | None] = ContextVar("retr
 budget_unpriced_attempt_observer: ContextVar[Callable[[float, BaseException], None] | None] = ContextVar(
     "budget_unpriced_attempt_observer", default=None,
 )
+budget_billed_retry_observer: ContextVar[Callable[[object], None] | None] = ContextVar(
+    "budget_billed_retry_observer", default=None,
+)
 # Run-local guard and pricing callback; inherited by child asyncio tasks.
 current_budget_guard: ContextVar[tuple[BudgetGuard, Callable[..., float]] | None] = ContextVar(
     "current_budget_guard", default=None,
@@ -108,6 +111,11 @@ async def with_retry(
                 )
                 raise
 
+            billed = getattr(exc, 'usage', None)
+            billed_observer = budget_billed_retry_observer.get()
+            if guard is not None and billed is not None and billed_observer is not None:
+                billed_observer(billed)
+
             # Calcular delay: respetar retry_after si el proveedor lo indica
             retry_after: float | None = getattr(exc, "retry_after", None)
             if retry_after and retry_after > 0:
@@ -142,6 +150,10 @@ async def with_retry(
                 )
                 raise
 
+            billed = getattr(exc, 'usage', None)
+            billed_observer = budget_billed_retry_observer.get()
+            if guard is not None and billed is not None and billed_observer is not None:
+                billed_observer(billed)
             raw_delay = min(base_delay * (backoff_multiplier ** (attempt - 1)), max_delay)
             if jitter:
                 raw_delay *= 1.0 + random.uniform(-0.2, 0.2)

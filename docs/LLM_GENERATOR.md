@@ -1274,6 +1274,8 @@ El valor de `memory_mode` se transmite end-to-end:
 
 ### Presupuesto
 
+El límite por run aplica un corte previo sobre el costo contabilizado localmente: antes de cada intento del designer, planner, reparación y crítico, incluidos los reintentos, se reserva el costo estimado de la solicitud (entrada más `max_tokens`, con la tarifa máxima conocida del catálogo). Si la reserva cruzaría `max_budget_usd`, no se envía la llamada y el run termina con `budget_reservation_exhausted`. Un intento fallido sin uso reportado se contabiliza por su reserva. Los tokens de entrada son estimaciones, no una garantía de factura: diferencias de tokenización, uso o precios reales, tarifas superiores desconocidas y cargos externos al run quedan fuera; un cargo reportado mayor que la reserva puede superar el límite.
+
 Con `claude-haiku-4-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
 Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
 
@@ -1657,7 +1659,7 @@ cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
 
 The web exposes **Comprobar requisitos** and always rechecks before **Iniciar LLM**. Nonready, HTTP errors and unreadable preflight responses stop the launch without clearing previous iteration rows. The designer default is 8192 output tokens; an explicit value overrides it. `upper_bound_usd` and `breakdown` estimate locally accounted cost using each model's context window less output tokens for input (including system, catalog and protected history), full provider retry attempts, designer and configured semantic repairs, the separate planner's own attempts, and the optional critic, for every iteration. Known maximum catalog tiers are used; otherwise base rates are used and `tier_pricing_known=false` discloses the uncertainty. A configured Zen-to-OpenAI fallback uses the more expensive model-specific call and includes one extra call for the credit switch. The UI warns when `cap_below_bound` is true. `output_only_upper_usd` and its note remain for compatibility; `total_estimate_available=false` preserves the old field contract.
 
-This estimate assumes the catalog context windows and prices, not an enforcement mechanism. It excludes charges the provider does not report and price changes after the catalog date; unknown higher tiers can also exceed it. The iterator checks accumulated reported spend, not a per-attempt reservation, so neither the estimate nor the configured budget guarantees a spending cap.
+This preflight estimate assumes catalog context windows and prices; it is separate from the runtime per-attempt reservation described in § Presupuesto. Neither guarantees the provider invoice: token estimates, unreported charges, price changes and unknown higher tiers can differ from local accounting.
 
 AUTO and LLM requests accept optional `screening_gates`: `min_trades_floor` (default 5), `min_trades_per_day` (0.15), `max_trades_per_day` (30), and `min_active_bucket_pct` (0.30, fraction). The web displays the last field as a percentage. Controls are under **ACTIVIDAD EN CRIBADO** (AUTO advanced filters and LLM configuration). MIN TRADES > 0 still overrides the automatic minimum. Omitted gate controls preserve previous defaults and old stored-run compatibility. Web LLM requests now default to `response_format="yaml_strategy"`, matching the generator prompt; backend/CLI format defaults and supported alternatives are unchanged.
 

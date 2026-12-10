@@ -56,7 +56,7 @@ from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 from backend.llm.base import LLMProvider
 from backend.llm.budget_guard import BudgetGuard, BudgetReservationExhausted
-from backend.llm.retry import current_budget_guard, budget_unpriced_attempt_observer
+from backend.llm.retry import current_budget_guard, budget_unpriced_attempt_observer, budget_billed_retry_observer
 from backend.llm.factory import get_provider
 from backend.signals.strategy_validator import (
     validate_strategy_dict,
@@ -633,8 +633,15 @@ class StrategyIterator:
         def charge_unpriced(amount, exc):
             if self._active_budget_result is not None:
                 self._active_budget_result.cost_usd += amount
+        def charge_billed(usage):
+            active = self._active_budget_result
+            if active is not None:
+                active.prompt_tokens += usage.prompt_tokens
+                active.completion_tokens += usage.completion_tokens
+                active.cost_usd += usage.estimated_cost_usd
         guard_token = current_budget_guard.set((BudgetGuard(self._cfg.max_budget_usd, accounted_total), _request_attempt_cost))
         observer_token = budget_unpriced_attempt_observer.set(charge_unpriced)
+        billed_observer_token = budget_billed_retry_observer.set(charge_billed)
         try:
             start_iteration = 1
             if exploration_enabled:
@@ -885,9 +892,14 @@ class StrategyIterator:
 
         except BudgetReservationExhausted:
             if self._active_budget_result is not None:
-                summary.total_cost_usd += self._active_budget_result.cost_usd
-                summary.total_prompt_tokens += self._active_budget_result.prompt_tokens
-                summary.total_completion_tokens += self._active_budget_result.completion_tokens
+                active = self._active_budget_result
+                summary.total_cost_usd += active.cost_usd
+                summary.total_prompt_tokens += active.prompt_tokens
+                summary.total_completion_tokens += active.completion_tokens
+                if active.cost_usd or getattr(active, '_unpriced_repair_timeouts', 0):
+                    active.outcome = IterationOutcome.SKIPPED
+                    active.error_msg = 'budget_reservation_exhausted'
+                    await self._persist_iteration(active, active.iteration)
             summary.stop_reason = StopReason.BUDGET_RESERVATION_EXHAUSTED
         except Exception as exc:
             logger.exception(
@@ -912,6 +924,7 @@ class StrategyIterator:
                 )
             raise
         finally:
+            budget_billed_retry_observer.reset(billed_observer_token)
             budget_unpriced_attempt_observer.reset(observer_token)
             current_budget_guard.reset(guard_token)
             self._active_budget_result = None
@@ -1485,6 +1498,10 @@ class StrategyIterator:
                 raise
             if not await self._switch_credit_provider(exc, iteration, phase):
                 raise
+            billed_observer = budget_billed_retry_observer.get()
+            if isinstance(usage, LLMUsage) and billed_observer is not None:
+                billed_observer(usage)
+                usage = None  # Already included in the active iteration; do not merge again.
             request.model = self._cfg.model
             try:
                 response = await self._provider.generate(request)
@@ -2910,24 +2927,24 @@ class StrategyIterator:
             from backend.llm.exceptions import LLMTimeoutError
             from backend.llm.retry import retry_timeout_observer
 
-            unpriced_timeout = False
+            unpriced_timeouts = 0
 
             def observe_timeout():
-                nonlocal unpriced_timeout
-                unpriced_timeout = True
+                nonlocal unpriced_timeouts
+                unpriced_timeouts += 1
 
             observer_token = retry_timeout_observer.set(observe_timeout)
             try:
                 try:
                     retry_response = await self._generate_with_credit_fallback(retry_request, iteration, result.cost_usd, phase='repair')
                 except (LLMTimeoutError, TimeoutError) as exc:
-                    if not isinstance(getattr(exc, 'usage', None), LLMUsage):
+                    if not isinstance(getattr(exc, 'usage', None), LLMUsage) and not unpriced_timeouts:
                         observe_timeout()
                     raise
                 finally:
                     retry_timeout_observer.reset(observer_token)
-                    if unpriced_timeout:
-                        result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + 1
+                    if unpriced_timeouts:
+                        result._unpriced_repair_timeouts = getattr(result, '_unpriced_repair_timeouts', 0) + unpriced_timeouts
             except BudgetReservationExhausted:
                 raise
             except Exception as exc:
