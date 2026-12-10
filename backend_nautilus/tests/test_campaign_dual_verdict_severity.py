@@ -38,7 +38,7 @@ def test_dual_severity(tmp_path, monkeypatch, stage, native, legacy, expected, c
     driver._resolve_min_trades = lambda: 10
     driver._evaluate_backtest_family = AsyncMock(side_effect=results)
     driver._evaluate_wfo = AsyncMock(side_effect=results)
-    monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_replay_snapshots', lambda models: None)
+    monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_dual_pair', lambda stage, models: None)
     result = asyncio.run(driver._evaluate_stage(stage, ctx, StageInputs(), 0))
     assert result.verdict is expected
     if chosen:
@@ -46,7 +46,7 @@ def test_dual_severity(tmp_path, monkeypatch, stage, native, legacy, expected, c
 
 
 @pytest.mark.parametrize('stage', ['replay', 'wfo'])
-def test_shared_path_does_not_downgrade_fail(tmp_path, stage):
+def test_shared_path_fails_closed_even_with_fail(tmp_path, stage):
     ctx = GateContext('camp', 'cand', 'strategy', str(tmp_path), 1)
     results = [GateResult(stage, 'camp', 'cand', verdict, None, None,
                           {'reason': str(i), 'source_results_dir': 'shared', 'source_path': 'shared'}, 1)
@@ -58,16 +58,73 @@ def test_shared_path_does_not_downgrade_fail(tmp_path, stage):
     driver._evaluate_backtest_family = AsyncMock(side_effect=results)
     driver._evaluate_wfo = AsyncMock(side_effect=results)
     result = asyncio.run(driver._evaluate_stage(stage, ctx, StageInputs(), 0))
-    assert result.verdict is Verdict.FAIL
-    assert result.details['reason'].startswith('legacy exit model failed:')
+    assert result.verdict is Verdict.ENGINE_ERROR
+    assert result.details['reason'].startswith('pair exit model failed:')
 
 
-def test_reporting_rederives_worst_wfo_verdict():
+@pytest.mark.parametrize('stage,problem', [('wfo', 'missing'), ('wfo', 'windows'), ('replay', 'leverage')])
+def test_invalid_pair_does_not_reject(tmp_path, stage, problem, monkeypatch):
+    import hashlib
+    from backend_nautilus.campaign.machine import apply_gate_result
+    from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
+
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    state = 'REPLAY_PASSED' if stage == 'wfo' else 'CRIBADO_PASSED'
+    _seed_candidate_at(db, 'camp1', 'cand1', state)
+    ctx = GateContext('camp1', 'cand1', 'strategy', str(tmp_path), 1)
+    results = []
+    for i, verdict in enumerate((Verdict.INCONCLUSIVE, Verdict.FAIL)):
+        path = tmp_path / f'{i}.json'
+        tag = ('native_bracket', 'bar_close_heuristic')[i]
+        payload = {'run': {}, 'folds': [{'is_window': [0, 1], 'oos_window': [2, 3 if i == 0 or problem != 'windows' else 4],
+                                         'is_metrics': {'exit_model': tag}, 'oos_metrics': {'exit_model': tag}}],
+                   'leverage': 1 if i == 0 or problem != 'leverage' else 2}
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        results.append(GateResult(stage, 'camp1', 'cand1', verdict,
+                                  None if i == 0 and problem == 'missing' else str(path), digest,
+                                  {'reason': str(i), 'source_path': str(i), 'source_results_dir': str(i)}, 1))
+    if stage == 'replay':
+        monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_replay_snapshots',
+                            lambda models: [json.loads((tmp_path / f'{i}.json').read_bytes()) for i in range(2)])
+    driver = object.__new__(CampaignDriver)
+    driver._store, driver._active_run = store, None
+    driver._resolve_min_trades = lambda: 10
+    driver._evaluate_backtest_family = AsyncMock(side_effect=results)
+    driver._evaluate_wfo = AsyncMock(side_effect=results)
+    before = len(store.list_transitions('cand1'))
+    result = asyncio.run(driver._evaluate_stage(stage, ctx, StageInputs(), 0))
+    assert result.verdict is Verdict.ENGINE_ERROR
+    apply_gate_result(store, result, ts_ms=1)
+    assert store.get_candidate('cand1')['state'] == state
+    assert len(store.list_transitions('cand1')) == before
+
+
+def test_wfo_historical_and_versioned_rules(monkeypatch):
     models = {'native': {'verdict': 'INCONCLUSIVE', 'wfo_verdict': 'WARNING', 'accept_warning_opt_in': False},
               'legacy': {'verdict': 'FAIL', 'wfo_verdict': 'FAIL'}}
-    assert _recompute_verdict('wfo', {'exit_models': models}, candidate_id='cand') is Verdict.FAIL
+    assert _recompute_verdict('wfo', {'exit_models': models}, candidate_id='cand') is Verdict.INCONCLUSIVE
+    assert _recompute_verdict('wfo', {'exit_models': models, 'dual_verdict_rule': 'severity-v1'}, candidate_id='cand') is Verdict.ENGINE_ERROR
+    monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_dual_pair', lambda stage, models: None)
+    assert _recompute_verdict('wfo', {'exit_models': models, 'dual_verdict_rule': 'severity-v1'}, candidate_id='cand') is Verdict.FAIL
+
+
+def test_replay_versioned_rule_rederives_both_models(monkeypatch):
+    models = {'native': {'verdict': 'INCONCLUSIVE', 'result_class': 'OTHER', 'reason': 'missing historical feed'},
+              'legacy': {'verdict': 'FAIL', 'result_class': 'VALIDATED', 'min_trades_check': {'below_min': True}}}
+    assert _recompute_verdict('replay', {'exit_models': models, 'dual_verdict_rule': 'severity-v1'}, candidate_id='cand') is Verdict.ENGINE_ERROR
+    monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_dual_pair', lambda stage, models: None)
+    assert _recompute_verdict('replay', {'exit_models': models, 'dual_verdict_rule': 'severity-v1'}, candidate_id='cand') is Verdict.FAIL
+
+
+def test_reporting_rederives_worst_wfo_verdict(monkeypatch):
+    monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_dual_pair', lambda stage, models: None)
+    models = {'native': {'verdict': 'INCONCLUSIVE', 'wfo_verdict': 'WARNING', 'accept_warning_opt_in': False},
+              'legacy': {'verdict': 'FAIL', 'wfo_verdict': 'FAIL'}}
+    assert _recompute_verdict('wfo', {'exit_models': models, 'dual_verdict_rule': 'severity-v1'}, candidate_id='cand') is Verdict.FAIL
     models['native'] = {'verdict': 'ENGINE_ERROR', 'reason': 'process failed'}
-    assert _recompute_verdict('wfo', {'exit_models': models}, candidate_id='cand') is Verdict.FAIL
+    assert _recompute_verdict('wfo', {'exit_models': models, 'dual_verdict_rule': 'severity-v1'}, candidate_id='cand') is Verdict.FAIL
 
 
 def test_verified_replay_fail_rejects_candidate(tmp_path):
@@ -97,7 +154,8 @@ def test_unverifiable_replay_fail_is_retryable_engine_error(tmp_path):
     assert store.get_candidate('cand1')['state'] == 'CRIBADO_PASSED'
 
 
-def test_wfo_worst_fail_rejects_candidate(tmp_path):
+def test_wfo_worst_fail_rejects_candidate(tmp_path, monkeypatch):
+    monkeypatch.setattr('backend_nautilus.campaign.stage_runs.verify_dual_pair', lambda stage, models: None)
     from backend_nautilus.campaign.machine import apply_gate_result
     from backend_nautilus.tests.test_campaign_driver import _make_store, _seed_campaign, _seed_candidate_at
 

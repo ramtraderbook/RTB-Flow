@@ -344,6 +344,36 @@ def _recompute_verdict(
             return Verdict.PASS
         return Verdict.FAIL
 
+    if gate_id in ('replay', 'wfo') and details.get('exit_models') is not None:
+        models = details['exit_models']
+        if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
+            raise ReportIntegrityError('invalid dual model evidence')
+        rule = details.get('dual_verdict_rule')
+        if rule not in (None, 'severity-v1'):
+            raise ReportIntegrityError('unknown dual verdict rule')
+        if rule == 'severity-v1':
+            from backend_nautilus.campaign.stage_runs import verify_dual_pair
+            try:
+                verify_dual_pair(gate_id, dict(models))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return Verdict.ENGINE_ERROR
+        verdicts = []
+        for name in ('native', 'legacy'):
+            model = models[name]
+            if not isinstance(model, Mapping):
+                raise ReportIntegrityError('invalid dual model')
+            if model.get('verdict') == Verdict.ENGINE_ERROR.value:
+                if not isinstance(model.get('reason'), str) or not model['reason'].strip():
+                    raise ReportIntegrityError('dual engine error lacks reason')
+                verdict = Verdict.ENGINE_ERROR
+            else:
+                verdict = _recompute_verdict(gate_id, model, candidate_id=candidate_id)
+            if model.get('verdict') != verdict.value:
+                raise ReportIntegrityError('dual model verdict disagrees')
+            verdicts.append(verdict)
+        return (worst_verdict(verdicts) if rule == 'severity-v1' else
+                next((v for v in verdicts if v is not Verdict.PASS), Verdict.PASS))
+
     if gate_id in ("replay", "oos"):
         # ReplayGate/OosGate.evaluate(): `verdict = PASS if result_class ==
         # VALIDATED else FAIL`. La clave SIEMPRE esta estampada por ambos
@@ -367,24 +397,6 @@ def _recompute_verdict(
         return verdict
 
     if gate_id == "wfo":
-        models = details.get('exit_models')
-        if models is not None:
-            if not isinstance(models, Mapping) or set(models) != {'native', 'legacy'}:
-                raise ReportIntegrityError('invalid dual WFO evidence')
-            verdicts = []
-            for model in models.values():
-                if not isinstance(model, Mapping):
-                    raise ReportIntegrityError('invalid dual WFO model')
-                if model.get('verdict') == Verdict.ENGINE_ERROR.value:
-                    if not isinstance(model.get('reason'), str) or not model['reason'].strip():
-                        raise ReportIntegrityError('dual WFO engine error lacks reason')
-                    verdict = Verdict.ENGINE_ERROR
-                else:
-                    verdict = _recompute_verdict('wfo', model, candidate_id=candidate_id)
-                if model.get('verdict') != verdict.value:
-                    raise ReportIntegrityError('dual WFO model verdict disagrees')
-                verdicts.append(verdict)
-            return worst_verdict(verdicts)
         # WfoGate.evaluate(): PASS si wfo_verdict=="PASS"; WARNING mapea a
         # PASS SOLO con accept_warning_opt_in (estampado en la MISMA fila);
         # FAIL mapea a FAIL. Cualquier otro valor de wfo_verdict nunca
@@ -1369,7 +1381,8 @@ def build_candidate_status_report(
                 raise ReportIntegrityError("paper inconclusive reason is malformed")
             # A reason alone cannot independently re-derive the verdict.
         elif (stored_verdict != Verdict.ENGINE_ERROR.value and gate_id != "optimization"
-              and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value)):
+              and not (gate_id == "replay" and stored_verdict != Verdict.PASS.value
+                       and details.get('dual_verdict_rule') != 'severity-v1')):
             # Historical non-PASS replay decisions are not reclassified by today's gate.
             recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
             if recomputed is not None:
