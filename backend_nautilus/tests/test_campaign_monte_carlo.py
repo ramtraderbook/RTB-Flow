@@ -99,6 +99,80 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path):
     assert evaluate(models, declaration, brief)['verdict'] == 'ENGINE_ERROR'
 
 
+# Real-store driver integration: Replay and WFO receipts are produced by the
+# existing driver test helpers; only market data and subprocesses are stubbed.
+@pytest.mark.parametrize(('case', 'expected_verdict', 'expected_state'), [
+    ('pass', 'PASS', 'MONTE_CARLO_PASSED'),
+    ('fail', 'FAIL', 'CANDIDATE_REJECTED'),
+    ('few', 'INCONCLUSIVE', 'SENSITIVITY_PASSED'),
+    ('tamper', 'ENGINE_ERROR', 'SENSITIVITY_PASSED'),
+    ('undeclared', 'INCONCLUSIVE', 'SENSITIVITY_PASSED'),
+])
+def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_verdict, expected_state):
+    from backend_nautilus.tests import test_campaign_driver as helpers
+    from backend_nautilus.campaign import authoring
+    from backend_nautilus.api import campaign_actions
+
+    db_path, store = helpers._make_store(tmp_path)
+    helpers._seed_campaign(db_path, 'camp1')
+    brief = {'execution': {'fees_pct': 0.05, 'maker_fees_pct': 0.02}}
+    store._conn.execute('UPDATE campaigns SET brief_json=? WHERE campaign_id=?', (json.dumps(brief), 'camp1'))
+    helpers._seed_candidate_at(db_path, 'camp1', 'cand1', 'IDEA', yaml_sha256='a' * 64)
+    costs = {'source': 'operator', 'maker_fee': [0, 0], 'taker_fee': [0, 0], 'slippage': [0, 0]}
+    declaration = {'seed': 7, 'n_sims': 4, 'dropout': 0, 'cost_ranges': costs}
+    if case == 'fail':
+        declaration['policy'] = {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 100}
+    params = {} if case == 'undeclared' else {'monte_carlo': declaration}
+    authoring.approve_parameters(store, campaign_id='camp1', candidate_id='cand1', params_json=json.dumps(params), ts_ms=1)
+    store._conn.execute("UPDATE campaign_candidates SET state='CRIBADO_PASSED' WHERE candidate_id='cand1'")
+    monkeypatch.setattr(campaign_actions, '_RESULTS_ROOT', tmp_path / 'results')
+    original_metrics = helpers._write_metrics
+    count = 29 if case == 'few' else 30
+    def write_metrics(path, payload):
+        original_metrics(path, {**payload, 'total_trades': count, 'capital': 1000, 'initial_capital': 1000,
+                                'leverage': 1, 'fees_pct': 0.05, 'maker_fees_pct': 0.02, 'slippage_pct': 0})
+    def write_companions(path):
+        metrics_path = path / 'metrics.json'
+        metrics = json.loads(metrics_path.read_text(encoding='utf-8'))
+        trades = [{'capital_at_entry': 1000, 'direction': 'LONG', 'duration_seconds': 3600,
+                   'entry_fee': 0.02, 'entry_price': 100, 'entry_time': '2026-01-02T00:00:00Z',
+                   'exit_fee': 0.05, 'exit_price': 110, 'exit_reason': 'take_profit_1',
+                   'exit_time': '2026-01-02T01:00:00Z', 'is_partial': False, 'leverage': 1,
+                   'pnl_gross': 10.07, 'pnl_net': 10, 'position_size_usdt': 100} for _ in range(count)]
+        # Distinct output bytes authenticate the independent model snapshots.
+        trades[0]['exit_reason'] = metrics['exit_model']
+        for name, value in (('trades', trades), ('equity', [metrics['exit_model']])):
+            raw = json.dumps(value).encode()
+            (path / f'{name}.json').write_bytes(raw)
+            metrics['companion_sha256'][name] = hashlib.sha256(raw).hexdigest()
+        metrics_path.write_text(json.dumps(metrics), encoding='utf-8')
+    monkeypatch.setattr(helpers, '_write_metrics', write_metrics)
+    monkeypatch.setattr(helpers, '_write_replay_companions', write_companions)
+    helpers._seed_dual_replay_proof(store, tmp_path)
+    helpers._seed_dual_wfo_proof(store, tmp_path)
+    store._conn.execute("UPDATE campaign_candidates SET state='SENSITIVITY_PASSED' WHERE candidate_id='cand1'")
+    driver = helpers._make_driver(store, tmp_path, job_manager=helpers._FakeJobManager([]))
+    if case == 'tamper':
+        receipt = store._conn.execute("SELECT details_json FROM campaign_gate_results WHERE gate_id='replay' AND verdict='PASS'").fetchone()
+        path = json.loads(receipt['details_json'])['exit_models']['native']['companion_artifacts']['trades']['path']
+        original_commit = store.apply_gate_evidence_and_transition
+        def tampering_commit(**kwargs):
+            previous = kwargs.get('before_commit')
+            def tamper(conn, result_id):
+                with open(path, 'ab') as handle:
+                    handle.write(b' ')
+                if previous:
+                    previous(conn, result_id)
+            kwargs['before_commit'] = tamper
+            return original_commit(**kwargs)
+        monkeypatch.setattr(store, 'apply_gate_evidence_and_transition', tampering_commit)
+    result = helpers._run(driver.advance(now_ms=helpers._NOW_MS, poll_interval_s=0))
+    assert result.verdict.value == expected_verdict
+    assert result.gate_id == ('scenarios' if case == 'undeclared' else 'monte_carlo')
+    assert store.get_candidate('cand1')['state'] == expected_state
+    store.close()
+
+
 def test_undeclared_funding_stress_needs_no_settlement_exposure():
     trade = {'pnl': 1, 'legs': [
         {'role': 'entry', 'notional': 100, 'liquidity': 'maker'},
