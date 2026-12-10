@@ -47,6 +47,38 @@ def validate_declaration(declaration, *, for_approval=False):
     return result
 
 
+def validate_monte_carlo(declaration):
+    """Validate and resolve the immutable pilot MC declaration."""
+    allowed = {'seed', 'n_sims', 'dropout', 'method', 'block_length', 'cost_ranges', 'policy'}
+    if not isinstance(declaration, dict) or set(declaration) - allowed:
+        raise ValueError('invalid monte_carlo declaration')
+    seed = declaration.get('seed')
+    n_sims = declaration.get('n_sims', 1000)
+    dropout = declaration.get('dropout', 0.1)
+    method = declaration.get('method', 'moving_block')
+    block_length = declaration.get('block_length', 5)
+    if type(seed) is not int or seed < 0 or type(n_sims) is not int or not 1 <= n_sims <= 100000:
+        raise ValueError('invalid seed or n_sims')
+    if not _number(dropout) or not 0 <= dropout <= 1 or method not in ('moving_block', 'stationary_block') or type(block_length) is not int or block_length < 1:
+        raise ValueError('invalid dropout or block policy')
+    costs = declaration.get('cost_ranges')
+    if not isinstance(costs, dict) or set(costs) - {'source', 'maker_fee', 'taker_fee', 'slippage', 'funding'} or not isinstance(costs.get('source'), str) or not costs['source'].strip():
+        raise ValueError('sourced cost ranges required')
+    for key in ('maker_fee', 'taker_fee', 'slippage') + (('funding',) if 'funding' in costs else ()):
+        pair = costs.get(key)
+        if not isinstance(pair, list) or len(pair) != 2 or not all(_number(v) for v in pair) or not 0 <= pair[0] <= pair[1]:
+            raise ValueError('invalid cost range')
+    policy = declaration.get('policy', {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 0})
+    if (not isinstance(policy, dict) or set(policy) != {'version', 'min_trades', 'drawdown_percentile', 'max_drawdown_pct', 'min_profit_p10_pct'}
+            or policy['version'] != 'pilot-v1' or type(policy['min_trades']) is not int or policy['min_trades'] < 30
+            or type(policy['drawdown_percentile']) is not int or policy['drawdown_percentile'] not in (50, 80, 90, 95)
+            or not _number(policy['max_drawdown_pct']) or not 0 <= policy['max_drawdown_pct'] <= 100
+            or not _number(policy['min_profit_p10_pct'])):
+        raise ValueError('invalid monte_carlo policy')
+    return {'seed': seed, 'n_sims': n_sims, 'dropout': dropout, 'method': method,
+            'block_length': block_length, 'cost_ranges': costs, 'policy': policy}
+
+
 def validate_true_wfo(declaration, optimization, yaml_document=None):
     """Validate the approved fold policy; days are UTC calendar days."""
     required = {'holding_bound_days', 'purge_days', 'embargo_days', 'budget_margin'}

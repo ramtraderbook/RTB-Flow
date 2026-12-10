@@ -1,5 +1,61 @@
 """Monte Carlo campaign funding exposure contract."""
+import hashlib
+import json
+
+import pytest
+
 from backend_nautilus.analysis.stats.mc_engine import simulate
+
+
+def test_approval_validates_mc_declaration():
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.errors import InvalidApprovedParametersError
+    declaration = {'seed': 7, 'cost_ranges': {'source': 'operator', 'maker_fee': [0, 0], 'taker_fee': [0, 0], 'slippage': [0, 0]}}
+    assert len(compute_params_sha256(json.dumps({'monte_carlo': declaration}))) == 64
+    for bad in ({**declaration, 'seed': -1}, {**declaration, 'cost_ranges': {}}, {**declaration, 'dropout': 2}):
+        with pytest.raises(InvalidApprovedParametersError):
+            compute_params_sha256(json.dumps({'monte_carlo': bad}))
+
+
+def test_dual_evaluation_rederives_and_detects_tampering(tmp_path):
+    from backend_nautilus.campaign.monte_carlo import evaluate, verify
+    declaration = {'seed': 7, 'n_sims': 4, 'dropout': 0, 'cost_ranges': {'source': 'operator', 'maker_fee': [0, 0], 'taker_fee': [0, 0], 'slippage': [0, 0]}}
+    brief = {'execution': {'fees_pct': 0.05, 'maker_fees_pct': 0.02}}
+    models = {}
+    for name, tag in [('native', 'native_bracket'), ('legacy', 'bar_close_heuristic')]:
+        root = tmp_path / name
+        root.mkdir()
+        trades = [{'pnl_net': 10, 'position_size_usdt': 100, 'entry_fee': 0.02, 'exit_fee': 0.05, 'entry_price': 100, 'exit_price': 100} for _ in range(30)]
+        trades[0]['marker'] = name
+        def write(file, value):
+            data = json.dumps(value).encode()
+            (root / file).write_bytes(data)
+            return {'path': str(root / file), 'sha256': hashlib.sha256(data).hexdigest()}
+        refs = {'trades': write('trades.json', trades), 'equity': write('equity.json', [name])}
+        metrics = {'exit_model': tag, 'strategy': 'test', 'strategy_yaml_sha256': 'a' * 64, 'date_from': '2026-01-01', 'date_to': '2026-01-30', 'execution_mode': 'nautilus_trade_fill', 'capital': 1000, 'initial_capital': 1000, 'leverage': 1, 'fees_pct': 0.05, 'maker_fees_pct': 0.02, 'slippage_pct': 0, 'total_trades': 30, 'companion_sha256': {k: v['sha256'] for k, v in refs.items()}}
+        metric_ref = write('metrics.json', metrics)
+        models[name] = {'artifact_path': metric_ref['path'], 'artifact_sha256': metric_ref['sha256'], 'source_results_dir': str(root), 'companion_artifacts': refs, 'verdict': 'PASS'}
+    evidence = evaluate(models, declaration, brief)
+    assert evidence['verdict'] == 'PASS'
+    assert evidence['rule'] == 'mc-v1'
+    assert evidence['models']['native']['funding_stress'] == 'not_applied (no verified exposure)'
+    assert verify(evidence, models, declaration, brief)
+    strict = {**declaration, 'policy': {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 100}}
+    assert evaluate(models, strict, brief)['verdict'] == 'FAIL'
+    assert evaluate(models, declaration, {'execution': {'fees_pct': 0.05, 'maker_fees_pct': 0.05}})['verdict'] == 'INCONCLUSIVE'
+    funded = {**declaration, 'cost_ranges': {**declaration['cost_ranges'], 'funding': [0, 0]}}
+    insufficient = evaluate(models, funded, brief)
+    assert insufficient['verdict'] == 'INCONCLUSIVE'
+    assert 'funding exposure' in insufficient['models']['native']['stats']['reason']
+    assert verify(insufficient, models, funded, brief)
+    edited = json.loads(json.dumps(evidence))
+    edited['models']['native']['stats']['profit']['p10'] += 1
+    assert not verify(edited, models, declaration, brief)
+    assert not verify(evidence, models, {**declaration, 'seed': 8}, brief)
+    with open(models['legacy']['companion_artifacts']['trades']['path'], 'ab') as handle:
+        handle.write(b' ')
+    assert not verify(evidence, models, declaration, brief)
+    assert evaluate(models, declaration, brief)['verdict'] == 'ENGINE_ERROR'
 
 
 def test_undeclared_funding_stress_needs_no_settlement_exposure():

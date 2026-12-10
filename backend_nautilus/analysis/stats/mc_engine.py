@@ -151,13 +151,20 @@ def simulate(trades, *, capital, seed, n_sims=1000, method='moving_block', block
     return {**result, 'status': 'ok', 'drawdown_pct': percentiles(dds, (50, 80, 90, 95)), 'profit': percentiles(profits, (10, 50, 90)), 'ruin_probability': float(np.mean(ruins)), 'losing_streak': percentiles(streaks, (50, 90)), 'expectancy': percentiles(expectancies, (2.5, 50, 97.5))}
 
 
-def evaluate_policy(result):
-    """Apply pilot policy; missing or non-finite evidence is inconclusive."""
+def evaluate_policy(result, policy=None, capital=None):
+    """Apply the declared policy; defaults preserve the original pilot."""
     try:
-        dd, profit = result['drawdown_pct']['p90'], result['profit']['p10']
+        policy = policy or {'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 0}
+        dd = result['drawdown_pct'][f"p{policy['drawdown_percentile']}"]
+        profit = result['profit']['p10']
         count = result['trade_count']
-        if result['status'] != 'ok' or isinstance(count, bool) or not isinstance(count, int) or count < 30 or not math.isfinite(dd) or not math.isfinite(profit) or dd < 0:
+        if result['status'] != 'ok' or isinstance(count, bool) or not isinstance(count, int) or count < policy['min_trades'] or not math.isfinite(dd) or not math.isfinite(profit) or dd < 0:
             return 'INCONCLUSIVE'
-        return 'PASS' if dd <= 30 and profit >= 0 else 'FAIL'
+        threshold = policy['min_profit_p10_pct']
+        if threshold != 0:
+            if capital is None or not math.isfinite(capital) or capital <= 0:
+                return 'INCONCLUSIVE'
+            threshold = capital * threshold / 100
+        return 'PASS' if dd <= policy['max_drawdown_pct'] and profit >= threshold else 'FAIL'
     except (KeyError, TypeError, ValueError):
         return 'INCONCLUSIVE'
