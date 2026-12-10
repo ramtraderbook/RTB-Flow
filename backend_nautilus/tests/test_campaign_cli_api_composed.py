@@ -81,7 +81,7 @@ def test_cli_authored_yaml_reaches_read_api_on_the_same_store(tmp_path, monkeypa
     for state in ('GENERATED', 'STATIC_VALIDATED'):  # second call resumes the first
         step = invoke(tmp_path, *run)
         assert (step.returncode, step.stdout, step.stderr) == (
-            0, compact(dict(state=state, status='STEP_LIMIT', steps=1)), '')
+            0, compact(dict(state=state, status='STEP_LIMIT', steps=1, advisories=[])), '')
     assert not (tmp_path / 'results').exists()  # no Replay, no manufactured evidence
 
     monkeypatch.setattr(routes, '_DB_PATH', str(db))

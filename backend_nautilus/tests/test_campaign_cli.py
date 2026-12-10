@@ -182,7 +182,7 @@ def test_funnel_busy_passes_library_and_cli(inputs, monkeypatch, capsys):
     monkeypatch.setattr(library_execution, 'CampaignDriver', Driver)
     inputs['stage_inputs'] = StageInputs(replay_results_dir=str(inputs['results_root']))
     result = asyncio.run(library_execution.execute_library(**inputs))
-    assert result == {'status': 'BUSY', 'reason': 'funnel_out_of_order', 'run_id': None, 'stage': None}
+    assert result == {'status': 'BUSY', 'reason': 'funnel_out_of_order', 'run_id': None, 'stage': None, 'advisories': []}
     monkeypatch.setattr(run_campaign, 'run_candidate', lambda args: result)
     monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'run', '--db', 'db', '--config-id', 'config', '--campaign-id', 'c', '--candidate-id', 'd', '--staging-root', 'stage', '--results-root', 'results', '--examples', 'examples', '--smoke-from', '2024-01-01', '--smoke-to', '2024-01-01', '--actor', 'test', '--ts-ms', '1', '--run-timeout-s', '1', '--cleanup-timeout-s', '1', '--max-steps', '1'])
     assert run_campaign.main() == 3

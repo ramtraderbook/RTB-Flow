@@ -1435,11 +1435,28 @@ class TestOosNeverReSpentOnRestart:
 # ---------------------------------------------------------------------
 
 
+def test_production_dispatch_is_recorded_and_missing_context_fails_closed(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, 'camp1')
+    _seed_candidate_at(db_path, 'camp1', 'cand1', 'MINTED')
+    jobs = _FakeJobManager([lambda: (str(tmp_path / 'out'), 'done', None)])
+    driver = _make_driver(store, tmp_path, job_manager=jobs)
+    _run(driver._spawn_backtest(gate_id='replay', date_from=_IS_FROM, date_to=_IS_TO, poll_interval_s=0))
+    rows = store.list_dispatches('camp1')
+    assert len(rows) == 1 and rows[0]['candidate_id'] == 'cand1' and rows[0]['stage'] == 'replay'
+    missing = _make_driver(store, tmp_path, job_manager=jobs, candidate_id='missing')
+    with pytest.raises(ValueError, match='context unavailable'):
+        _run(missing._spawn_backtest(gate_id='replay', date_from=_IS_FROM, date_to=_IS_TO, poll_interval_s=0))
+    assert len(store.list_dispatches('camp1')) == 1
+    assert len(jobs.spawn_calls) == 1
+
+
 class TestAntiCacheGuardForReplay:
     def test_spawn_backtest_never_includes_cache_flag_for_replay(self, tmp_path):
         db_path, store = _make_store(tmp_path)
-        # Spawns read the persisted brief's economics; a campaign row is required.
+        # Spawns read the persisted brief and record a candidate-bound dispatch.
         _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
         jobs = _FakeJobManager([lambda: (str(tmp_path / "replay_out"), "done", None)])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         _run(
@@ -1453,6 +1470,7 @@ class TestAntiCacheGuardForReplay:
     def test_spawn_backtest_includes_cache_flag_only_for_cribado(self, tmp_path):
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
         jobs = _FakeJobManager([lambda: (str(tmp_path / "cribado_out"), "done", None)])
         driver = _make_driver(store, tmp_path, job_manager=jobs)
         _run(

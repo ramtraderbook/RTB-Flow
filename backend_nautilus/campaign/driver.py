@@ -1869,13 +1869,17 @@ class CampaignDriver:
         return brief_execution_argv(brief, stage=stage)
 
     def _finish_dispatch(self, outcome):
-        if self._pending_dispatch is not None:
+        if getattr(self, '_pending_dispatch', None) is not None:
             self._store.record_dispatch_outcome(self._pending_dispatch, outcome, self._clock())
             self._pending_dispatch = None
 
     async def _ledger_spawn(self, stage, dispatch_type, date_from, date_to, **kwargs):
+        if self._store is None or (self._campaign_id is None and self._candidate_id is None):
+            return await self._jobs.spawn(**kwargs)
         candidate = self._store.get_candidate(self._candidate_id)
         campaign = self._store.get_campaign_full(self._campaign_id)
+        if candidate is None or campaign is None or candidate['campaign_id'] != self._campaign_id:
+            raise ValueError('dispatch ledger campaign/candidate context unavailable')
         identity = dispatch_trial_identity(candidate['yaml_sha256'], date_from, date_to,
                                            json.loads(campaign['brief_json']))
         self._pending_dispatch = self._store.record_dispatch_started(

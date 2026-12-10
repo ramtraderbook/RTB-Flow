@@ -28,15 +28,17 @@ _EXPECTED_CHAIN = (
 )
 
 
-def test_full_state_set_matches_frozen_eighteen():
+def test_full_state_set_matches_frozen_nineteen():
     all_states = {state.value for state in CampaignState}
-    assert all_states == set(_EXPECTED_CHAIN) | {"CANDIDATE_REJECTED"}
-    assert len(all_states) == 18
+    assert all_states == set(_EXPECTED_CHAIN) | {"CANDIDATE_REJECTED", "TRUE_WFO_PASSED"}
+    assert len(all_states) == 19
 
 
-def test_transitions_table_has_exactly_32_edges():
+def test_transitions_table_has_exactly_35_edges():
     total_edges = sum(len(targets) for targets in TRANSITIONS.values())
-    assert total_edges == 32
+    assert total_edges == 35
+    assert CampaignState.TRUE_WFO_PASSED in TRANSITIONS[CampaignState.WFO_PASSED]
+    assert CampaignState.SENSITIVITY_PASSED in TRANSITIONS[CampaignState.TRUE_WFO_PASSED]
 
 
 def test_chain_edges_are_declared_in_order():
@@ -44,8 +46,8 @@ def test_chain_edges_are_declared_in_order():
         assert CampaignState(target) in TRANSITIONS[CampaignState(source)]
 
 
-def test_non_terminal_states_are_exactly_sixteen():
-    assert len(NON_TERMINAL_STATES) == 16
+def test_non_terminal_states_are_exactly_seventeen():
+    assert len(NON_TERMINAL_STATES) == 17
     assert CampaignState.APPROVED_FOR_REAL not in NON_TERMINAL_STATES
     assert CampaignState.CANDIDATE_REJECTED not in NON_TERMINAL_STATES
 

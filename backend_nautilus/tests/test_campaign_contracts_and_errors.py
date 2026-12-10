@@ -112,11 +112,11 @@ def test_gate_result_to_plain_dict_round_trips_through_json():
     assert json.loads(serialized) == details
 
 
-def test_gate_targets_maps_fourteen_gate_owned_states_and_is_immutable():
-    # 14 estados gate-owned: 17 de la cadena - IDEA - GENERATED (genericos)
-    # - MINTED (entrypoint propio mint(), design.md D-3).
+def test_gate_targets_maps_fifteen_gate_owned_states_and_is_immutable():
+    # 18 chain/optional states minus IDEA, GENERATED and MINTED.
     assert isinstance(GATE_TARGETS, MappingProxyType)
-    assert len(GATE_TARGETS) == 14
+    assert len(GATE_TARGETS) == 15
+    assert GATE_TARGETS['true_wfo'] == 'TRUE_WFO_PASSED'
     assert GATE_TARGETS["smoke"] == "SMOKE_PASSED"
     assert GATE_TARGETS["approved_for_real"] == "APPROVED_FOR_REAL"
     assert "MINTED" not in GATE_TARGETS.values()

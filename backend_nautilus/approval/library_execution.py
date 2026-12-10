@@ -71,7 +71,7 @@ async def _execute_library(*, db_path, config_id, campaign_id, candidate_id, sta
     """
     def collect_preflight(*args, **kwargs):
         report = run_preflight(*args, **kwargs)
-        for advisory in preflight_advisories(report):
+        for advisory in preflight_advisories({**report, 'items': report.get('items', [])}):
             if advisory not in _advisories:
                 _advisories.append(advisory)
         return report

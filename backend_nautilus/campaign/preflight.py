@@ -1,12 +1,12 @@
 """Read-only readiness checks; the reserved OOS window is never accessed."""
 import json
 import os
-from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from backend_nautilus.api import _subprocess_job as jobs
 
 from backend_nautilus.campaign.store import CampaignStore
+from backend_nautilus.campaign.optimization_policy import _civil_day
 
 _ROOT = Path(__file__).resolve().parents[2]
 _STAGES = {'cribado', 'replay', 'wfo', 'sensitivity', 'scenarios', 'latency', 'oos', 'approved_for_paper'}
@@ -86,33 +86,42 @@ def _funding():
     return (_ROOT / 'data/btcusdt/funding_rate/funding_rates.json').is_file()
 
 
+def _days(start, end):
+    """Iterate strict Gregorian UTC dates without a clock dependency."""
+    first, last = _civil_day(start), _civil_day(end)
+    if first is None or last is None:
+        raise ValueError('invalid date')
+    year, month, day = int(start[:4]), int(start[5:7]), int(start[8:])
+    for ordinal in range(first, last + 1):
+        yield f'{year:04d}-{month:02d}-{day:02d}', ordinal
+        leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+        lengths = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        day += 1
+        if day > lengths[month - 1]:
+            day = 1
+            month += 1
+            if month == 13:
+                month = 1
+                year += 1
+
+
 def _funding_coverage(start, end):
     from backend_nautilus.backtest.funding_rates import FUNDING_GRID_MS, load_table
     table = load_table(str(_ROOT / 'data/btcusdt/funding_rate/funding_rates.json'))
-    first = int(datetime.fromisoformat(start).replace(tzinfo=timezone.utc).timestamp() * 1000)
-    last = int((datetime.fromisoformat(end).replace(tzinfo=timezone.utc) + timedelta(days=1)).timestamp() * 1000)
     rates = table.rates if table else {}
-    return [datetime.fromtimestamp(ms / 1000, timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
-            for ms in range(first, last, FUNDING_GRID_MS) if ms not in rates]
+    epoch = _civil_day('1970-01-01')
+    return [f'{day}T{hour:02d}:00Z'
+            for day, ordinal in _days(start, end)
+            for hour in range(0, 24, FUNDING_GRID_MS // 3_600_000)
+            if (ordinal - epoch) * 86_400_000 + hour * 3_600_000 not in rates]
 
 
 def _oi_details(start, end):
     folder = _ROOT / 'data/btcusdt/oi_history'
-    days = set()
-    for path in folder.glob('*.parquet'):
-        try:
-            day = date.fromisoformat(path.stem)
-            if day.isoformat() == path.stem and path.is_file() and path.stem <= end:
-                days.add(path.stem)
-        except ValueError:
-            continue
+    days = {path.stem for path in folder.glob('*.parquet')
+            if _civil_day(path.stem) is not None and path.is_file() and path.stem <= end}
     first = min(days) if days else None
-    missing = []
-    current, stop = date.fromisoformat(start), date.fromisoformat(end)
-    while current <= stop:
-        if current.isoformat() not in days:
-            missing.append(current.isoformat())
-        current += timedelta(days=1)
+    missing = [day for day, _ in _days(start, end) if day not in days]
     return first, missing
 
 
@@ -250,11 +259,11 @@ def run_preflight(db_path_or_store, campaign_id, candidate_id, *, stage=None, pr
     if smoke_from is not None or smoke_to is not None:
         if smoke_from is None or smoke_to is None:
             raise ValueError('both smoke dates are required')
-        first, last = date.fromisoformat(smoke_from), date.fromisoformat(smoke_to)
-        if first.isoformat() != smoke_from or last.isoformat() != smoke_to or first > last:
+        first, last = _civil_day(smoke_from), _civil_day(smoke_to)
+        if first is None or last is None or first > last:
             raise ValueError('invalid smoke window')
         store.assert_window_is_in_sample(campaign_id=campaign_id, window_from=smoke_from, window_to=smoke_to)
-        short = (last - first).days + 1 < 3
+        short = last - first + 1 < 3
         items.append(dict(id='smoke_window', severity='advisory', status='fail' if short else 'pass',
                           detail='zero trades on a short smoke is inconclusive; use a multi-day window' if short else 'smoke window is at least three days', stage_scope='smoke'))
     def fidelity(fn):
