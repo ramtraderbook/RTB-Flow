@@ -847,9 +847,11 @@ class CampaignDriver:
         self._completed_dispatches = []
         self._sensitivity_recovered = False
         self._recovered_wfo = None
-        if gate_id in SPAWNING_GATES:
+        if gate_id in SPAWNING_GATES or gate_id == 'monte_carlo':
             plan = {"gate_id": gate_id, "minted_yaml_sha256": candidate_row["yaml_sha256"],
-                    "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS[gate_id]}}
+                    "stage_inputs": {key: asdict(stage_inputs)[key] for key in _STAGE_INPUT_FIELDS.get(gate_id, ())}}
+            if gate_id == 'monte_carlo':
+                plan['approved_params_sha256'] = self._store.get_candidate_full(self._candidate_id)['approved_params_sha256']
             if gate_id == 'sensitivity':
                 ledger_count = self._search_cost.count_trials(self._campaign_id)
                 override = stage_inputs.sensitivity_n_trials
@@ -927,6 +929,16 @@ class CampaignDriver:
             if decisive_marker is not None:
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'funnel_decisive': decisive_marker})
+            if gate_id == 'monte_carlo' and gate_result.verdict == Verdict.INCONCLUSIVE:
+                from backend_nautilus.campaign.monte_carlo import input_snapshot, _hash
+                try:
+                    evidence = gate_result.to_plain_dict()['monte_carlo_evidence']
+                    snapshot = input_snapshot(self._store, self._campaign_id, self._candidate_id, evidence)
+                    gate_result = replace(gate_result, artifact_sha256=_hash({'evidence': evidence, 'snapshot': snapshot}),
+                                          details={**gate_result.to_plain_dict(), 'monte_carlo_snapshot': snapshot})
+                except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+                    gate_result = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                                          details={'reason': f'monte carlo snapshot failed: {exc}'})
             if self._active_run and gate_id in ('replay', 'wfo'):
                 gate_result = replace(gate_result, details={**gate_result.to_plain_dict(),
                                                              'stage_run_id': self._active_run['run_id']})
@@ -945,6 +957,9 @@ class CampaignDriver:
                     seal = (dual_replay_evidence_ref if gate_id == 'replay' else dual_wfo_evidence_ref)(result_id, models)
                     conn.execute("UPDATE campaign_stage_runs SET status='COMPLETE', completed_at_ms=?, evidence_ref=? WHERE run_id=?",
                                  (self._clock(), seal, self._active_run['run_id']))
+            if self._active_run and gate_id == 'monte_carlo' and gate_result.verdict in (Verdict.PASS, Verdict.FAIL):
+                def before_commit(conn, result_id):
+                    self._stage_runs._owned(conn, self._active_run['run_id'], self._owner_id)
             gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms, before_commit=before_commit)
             stored_result = self._store._conn.execute(
                 'SELECT verdict, details_json FROM campaign_gate_results WHERE id=?', (gate_result_id,)).fetchone()

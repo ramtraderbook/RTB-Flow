@@ -253,6 +253,9 @@ def test_dual_evaluation_rederives_and_detects_tampering(tmp_path, monkeypatch):
     ('drift', 'ENGINE_ERROR', 'SENSITIVITY_PASSED'),
     ('lock', 'PASS', 'MONTE_CARLO_PASSED'),
     ('undeclared', 'INCONCLUSIVE', 'SENSITIVITY_PASSED'),
+    ('version', 'PASS', 'MONTE_CARLO_PASSED'),
+    ('funded', 'INCONCLUSIVE', 'SENSITIVITY_PASSED'),
+    ('concurrent', 'PASS', 'MONTE_CARLO_PASSED'),
 ])
 def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_verdict, expected_state):
     from backend_nautilus.tests import test_campaign_driver as helpers
@@ -266,6 +269,8 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
     helpers._seed_candidate_at(db_path, 'camp1', 'cand1', 'IDEA', yaml_sha256='a' * 64)
     costs = {'source': 'operator', 'maker_fee': [0, 0], 'taker_fee': [0, 0], 'slippage': [0, 0]}
     declaration = {'seed': 7, 'n_sims': 4, 'dropout': 0, 'cost_ranges': costs}
+    if case == 'funded':
+        declaration['cost_ranges'] = {**costs, 'funding': [0, 0]}
     if case == 'fail':
         declaration['policy'] = {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90, 'max_drawdown_pct': 30, 'min_profit_p10_pct': 100}
     params = {} if case == 'undeclared' else {'monte_carlo': declaration}
@@ -334,10 +339,54 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
             kwargs['before_commit'] = tamper
             return original_commit(**kwargs)
         monkeypatch.setattr(store, 'apply_gate_evidence_and_transition', tampering_commit)
-    result = helpers._run(driver.advance(now_ms=helpers._NOW_MS, poll_interval_s=0))
+    if case == 'concurrent':
+        import asyncio
+        from backend_nautilus.campaign.store import CampaignStore
+        from backend_nautilus.campaign.driver import StageRunBusy
+        second_store = CampaignStore(str(db_path), create=False)
+        second = helpers._make_driver(second_store, tmp_path, job_manager=helpers._FakeJobManager([]))
+        calls = []
+        for instance in (driver, second):
+            original = instance._evaluate_stage
+            async def wrapped(*args, original=original, **kwargs):
+                calls.append(args[0])
+                await asyncio.sleep(0.05)
+                return await original(*args, **kwargs)
+            monkeypatch.setattr(instance, '_evaluate_stage', wrapped)
+        async def run_both():
+            return await asyncio.gather(*(d.advance(now_ms=helpers._NOW_MS, poll_interval_s=0)
+                                          for d in (driver, second)), return_exceptions=True)
+        outcomes = helpers._run(run_both())
+        second_store.close()
+        assert calls == ['monte_carlo']
+        assert sum(isinstance(outcome, StageRunBusy) for outcome in outcomes) == 1
+        result = next(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
+    else:
+        result = helpers._run(driver.advance(now_ms=helpers._NOW_MS, poll_interval_s=0))
     assert result.verdict.value == expected_verdict
     assert result.gate_id == ('scenarios' if case == 'undeclared' else 'monte_carlo')
     assert store.get_candidate('cand1')['state'] == expected_state
+    if case == 'version':
+        import numpy as np
+        from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+        old = np.__version__
+        with monkeypatch.context() as patch:
+            patch.setattr(np, '__version__', '99.0-test')
+            report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+            panel = next(stage for stage in report.stages if stage.gate_id == 'monte_carlo')
+            assert not panel.integrity_checked
+            assert panel.details['monte_carlo']['rederivation'] == f'skipped (numpy {old} → 99.0-test)'
+            assert any(stage.gate_id == 'replay' and stage.present for stage in report.stages)
+            assert build_run_report(store, campaign_id='camp1', candidate_id='cand1').monte_carlo == panel.details['monte_carlo']
+    if case == 'funded':
+        from backend_nautilus.campaign.reporting import build_candidate_status_report
+        store._conn.execute("UPDATE campaign_candidates SET state='MINTED' WHERE candidate_id='cand1'")
+        report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+        panel = next(stage for stage in report.stages if stage.gate_id == 'monte_carlo')
+        mc = panel.details['monte_carlo']
+        assert mc['models']['native']['stats']['reason'] == 'verified funding exposure missing'
+        assert mc['policy'] == {'version': 'pilot-v1', 'min_trades': 30, 'drawdown_percentile': 90,
+                                'max_drawdown_pct': 30, 'min_profit_p10_pct': 0}
     if case == 'canonical':
         from backend_nautilus.campaign import monte_carlo
         row = store.get_candidate_full('cand1')
@@ -412,7 +461,15 @@ def test_real_store_driver_monte_carlo(tmp_path, monkeypatch, case, expected_ver
         panel = next(stage for stage in report.stages if stage.gate_id == 'monte_carlo')
         assert panel.verdict == 'INCONCLUSIVE' and panel.integrity_checked
         assert panel.details['monte_carlo']['models']['native']['iid_comparison']['method'] == 'iid'
+        assert panel.details['monte_carlo']['models']['native']['stats']['reason'] == 'trade count below minimum'
         assert build_run_report(store, campaign_id='camp1', candidate_id='cand1').monte_carlo == panel.details['monte_carlo']
+        import numpy as np
+        old_version = np.__version__
+        with monkeypatch.context() as patch:
+            patch.setattr(np, '__version__', '99.0-test')
+            report = build_candidate_status_report(store, campaign_id='camp1', candidate_id='cand1')
+            panel = next(stage for stage in report.stages if stage.gate_id == 'monte_carlo')
+            assert panel.details['monte_carlo']['rederivation'] == f'skipped (numpy {old_version} → 99.0-test)'
     store.close()
 
 

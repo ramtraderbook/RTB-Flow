@@ -1307,12 +1307,28 @@ def build_candidate_status_report(
         integrity_checked = False
         mc_public = None
         if gate_id == 'monte_carlo' and stored_verdict != Verdict.ENGINE_ERROR.value:
-            from backend_nautilus.campaign.monte_carlo import evaluate_candidate
+            from backend_nautilus.campaign.monte_carlo import evaluate_candidate, input_snapshot, _hash
+            from backend_nautilus.analysis.stats.mc_engine import np
             try:
-                derived = evaluate_candidate(store, campaign_id, candidate_id)
+                evidence = details['monte_carlo_evidence']
+                versions = {result['config']['numpy_version']
+                            for model in evidence['models'].values()
+                            for result in (model['stats'], model['iid_comparison'])
+                            if 'config' in result}
+                if any(not isinstance(version, str) or not version for version in versions) or len(versions) > 1:
+                    raise ValueError('invalid NumPy version evidence')
+                old_version = next(iter(versions), None)
+                skipped = old_version is not None and old_version != np.__version__
+                if skipped:
+                    snapshot = details['monte_carlo_snapshot']
+                    if (snapshot != input_snapshot(store, campaign_id, candidate_id, evidence)
+                            or row['artifact_sha256'] != _hash({'evidence': evidence, 'snapshot': snapshot})):
+                        raise ValueError('Monte Carlo snapshot disagrees')
+                    derived = evidence
+                else:
+                    derived = evaluate_candidate(store, campaign_id, candidate_id)
                 if (derived.get('rule') != 'mc-v1' or derived.get('verdict') == 'ENGINE_ERROR'
-                        or derived != details.get('monte_carlo_evidence')
-                        or derived.get('verdict') != stored_verdict):
+                        or derived != evidence or derived.get('verdict') != stored_verdict):
                     raise ValueError('Monte Carlo evidence disagrees')
                 config = derived['config']
                 models = {}
@@ -1320,10 +1336,14 @@ def build_candidate_status_report(
                     model = derived['models'][name]
                     stats = model['stats']
                     iid = model['iid_comparison']
-                    fields = ('status', 'trade_count', 'drawdown_pct', 'profit', 'ruin_probability', 'losing_streak', 'expectancy')
+                    fields = ('status', 'reason', 'trade_count', 'drawdown_pct', 'profit', 'ruin_probability', 'losing_streak', 'expectancy')
+                    public_stats = {key: stats[key] for key in fields if key in stats}
+                    if (model['verdict'] == 'INCONCLUSIVE' and 'reason' not in public_stats
+                            and stats.get('trade_count', 0) < config['policy']['min_trades']):
+                        public_stats['reason'] = 'trade count below minimum'
                     models[name] = {
                         'verdict': model['verdict'],
-                        'stats': {key: stats[key] for key in fields if key in stats},
+                        'stats': public_stats,
                         'iid_comparison': {'method': 'iid', 'diagnostic_only': True,
                                            **{key: iid[key] for key in fields if key in iid}},
                         'funding_stress': model['funding_stress'],
@@ -1334,8 +1354,10 @@ def build_candidate_status_report(
                              'n_sims': config['n_sims'], 'method': config['method'],
                              'block_length': config['block_length'],
                              'block_policy': 'fixed-trades-uncalibrated-heuristic',
-                             'dropout': config['dropout'], 'models': models}
-                integrity_checked = True
+                             'dropout': config['dropout'], 'policy': config['policy'], 'models': models}
+                if skipped:
+                    mc_public['rederivation'] = f'skipped (numpy {old_version} → {np.__version__})'
+                integrity_checked = not skipped
             except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
                 raise ReportIntegrityError('invalid Monte Carlo evidence') from exc
         if (gate_id in ('replay', 'wfo') and details.get('dual_verdict_rule') == 'severity-v1'
