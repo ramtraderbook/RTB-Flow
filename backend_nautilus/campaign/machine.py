@@ -313,6 +313,14 @@ def apply_gate_result(
 
     _guard_legal_edge(from_state, to_state)
 
+    # No true-WFO verifier exists yet. Never accept a decisive transition
+    # until hash-bound fold evidence can be rederived at the commit boundary.
+    if gate_result.gate_id == 'true_wfo':
+        error = replace(gate_result, verdict=Verdict.ENGINE_ERROR,
+                        details={**gate_result.to_plain_dict(),
+                                 'reason': 'true WFO fold evidence verifier unavailable'})
+        return apply_gate_result(store, error, ts_ms=ts_ms)
+
     try:
         return _apply_gate_transition(store, gate_result, details_json, from_state, to_state, ts_ms, before_commit)
     except SnapshotVerificationError as exc:

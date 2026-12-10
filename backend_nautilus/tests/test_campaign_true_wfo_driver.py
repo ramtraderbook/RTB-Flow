@@ -30,10 +30,10 @@ def test_machine_true_wfo_is_opt_in_and_sensitivity_requires_it(tmp_path):
     with pytest.raises(Exception):
         apply_gate_result(store, result('sensitivity'), ts_ms=0)
     assert store.get_candidate('d')['state'] == 'WFO_PASSED'
-    apply_gate_result(store, result('true_wfo'), ts_ms=0)
-    assert store.get_candidate('d')['state'] == 'TRUE_WFO_PASSED'
-    apply_gate_result(store, result('sensitivity'), ts_ms=0)
-    assert store.get_candidate('d')['state'] == 'SENSITIVITY_PASSED'
+    gate_id = apply_gate_result(store, result('true_wfo'), ts_ms=0)
+    assert store.get_candidate('d')['state'] == 'WFO_PASSED'
+    row = next(row for row in store.list_gate_results('d') if row['id'] == gate_id)
+    assert row['verdict'] == 'ENGINE_ERROR'
     store.close()
 
 
