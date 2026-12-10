@@ -11,7 +11,8 @@ def _canonical(value):
 
 
 async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_cribado,
-                       spawn_replay, record_dispatch, progress, budget_limit_s, read_bytes) -> dict:
+                       spawn_replay, record_dispatch, progress, budget_limit_s, read_bytes,
+                       persist_progress=lambda: None) -> dict:
     """Run fold-local selection and dual validation, returning bound stage evidence.
 
     ``bindings`` contains the verifier bindings, shortlist policy/minimum and
@@ -81,6 +82,7 @@ async def run_true_wfo(*, plan_points, declaration, is_window, bindings, spawn_c
                 raise
             finish(outcome)
             steps[key] = result
+            persist_progress()
             return result
 
         collected = []
