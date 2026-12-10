@@ -26,9 +26,10 @@ def _identity():
 def _day(data_dir, symbol, day, previous):
     import pandas as pd
     path = Path(data_dir) / symbol.lower() / 'aggTrades' / f'{day}.parquet'
-    frame = pd.read_parquet(path).sort_values('timestamp', kind='mergesort').reset_index(drop=True)
-    if frame.empty:
+    raw = pd.read_parquet(path)
+    if raw.empty:
         raise ValueError(f'{day}: empty aggTrades')
+    frame = raw.sort_values(['timestamp', 'agg_trade_id'], kind='mergesort').reset_index(drop=True)
     start = int(pd.Timestamp(day, tz='UTC').value // 1000000)
     end = start + 86400000
     ids = frame.agg_trade_id
@@ -108,8 +109,9 @@ def _save(out_dir, day, payload, manifest):
     raw = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
     manifest['checkpoint_sha256'] = hashlib.sha256(raw).hexdigest()
     path = Path(out_dir) / f'warm_{day}.ckpt'
-    _atomic(path, raw)
+    # Publish manifest before .ckpt so load_latest() never sees an orphan .ckpt if killed mid-save.
     _atomic(path.with_suffix('.json'), json.dumps(manifest, sort_keys=True, indent=2).encode())
+    _atomic(path, raw)
 
 
 def load_latest(out_dir, expected_context_without_boundary):
@@ -219,6 +221,7 @@ def extend(data_dir, out_dir, keep=2):
     pairs.sort()
     removed = pairs[:-keep]
     for _, path in removed:
+        # Unlink .ckpt before .json so mid-prune termination never leaves an orphan .ckpt.
         path.unlink()
         path.with_suffix('.json').unlink()
     return {'retained': [day for day, _ in pairs[-keep:]],

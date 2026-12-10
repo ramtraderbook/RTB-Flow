@@ -59,16 +59,23 @@ def _terminate_process(proc):
     try:
         proc.terminate()
         proc.wait(timeout=5)
+        return
     except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        return
+    try:
         proc.kill()
         proc.wait(timeout=5)
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
 def _extend_in_subprocess(data_dir, state_dir, *, stop_event=None, keep=2, poll_interval=0.5, on_proc=None):
     if stop_event is not None and stop_event.is_set():
         raise RuntimeError('warm checkpoint extend aborted due to stop signal')
+    data_dir = Path(os.path.abspath(data_dir))
+    state_dir = Path(os.path.abspath(state_dir))
     repo_root = str(Path(__file__).resolve().parents[2])
     norm_root = os.path.normcase(os.path.normpath(repo_root))
     env = os.environ.copy()
@@ -91,13 +98,18 @@ def _extend_in_subprocess(data_dir, state_dir, *, stop_event=None, keep=2, poll_
             '--keep', str(keep),
             '--result-file', str(result_path),
         ]
+        popen_kwargs = {}
+        if os.name == 'nt':
+            popen_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
         with stdout_path.open('wb') as stdout_file, stderr_path.open('wb') as stderr_file:
             proc = subprocess.Popen(
                 cmd,
                 cwd=repo_root,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
+                **popen_kwargs,
             )
             try:
                 if on_proc is not None:
@@ -144,12 +156,14 @@ def _latest(state_dir):
 
 class DailyMaintenance:
     def __init__(self, data_dir, state_dir, *, download=_download, latest=None, extend=None, today=None, interval=3600):
-        self.data_dir, self.state_dir = Path(data_dir), Path(state_dir)
+        self.data_dir = Path(os.path.abspath(data_dir))
+        self.state_dir = Path(os.path.abspath(state_dir))
         self.download = download
         self.latest = latest or (lambda: _latest(self.state_dir))
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._active_proc = None
+        self._uses_subprocess_extend = extend is None
         if extend is None:
             extend = lambda: _extend_in_subprocess(
                 self.data_dir, self.state_dir, stop_event=self._stop, on_proc=self._set_active_proc
@@ -393,7 +407,6 @@ class DailyMaintenance:
     def _run_pass(self, downloads_only, deadline):
         self._set(tape_removed_days=[])
         try:
-            from backend_nautilus.live.warm_checkpoint import _day
             checkpoint = self.latest()
             current = date.fromisoformat(checkpoint['day']) + timedelta(days=1)
             yesterday = self.today() - timedelta(days=1)
@@ -424,7 +437,9 @@ class DailyMaintenance:
                     self._compare_day(day, target)
                 if downloads_only:
                     continue
-                _day(self.data_dir, 'BTCUSDT', day, checkpoint['id'])
+                if not self._uses_subprocess_extend:
+                    from backend_nautilus.live.warm_checkpoint import _day
+                    _day(self.data_dir, 'BTCUSDT', day, checkpoint['id'])
                 retention = self.extend()
                 if retention is not None:
                     self._set(retained=retention['retained'], removed=retention['removed'])

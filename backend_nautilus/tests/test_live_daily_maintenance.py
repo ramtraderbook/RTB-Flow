@@ -554,10 +554,12 @@ def test_extend_in_subprocess_nonzero_exit_and_stop_termination(tmp_path, monkey
 
     spawned = []
     seen_env = []
+    seen_kwargs = []
     started = threading.Event()
     real_popen = subprocess.Popen
     def slow_popen(cmd, **kwargs):
         seen_env.append(kwargs.get('env', {}).get('PYTHONPATH', ''))
+        seen_kwargs.append(kwargs)
         proc = real_popen([sys.executable, '-c', 'import time; time.sleep(30)'], **kwargs)
         spawned.append(proc)
         started.set()
@@ -589,3 +591,142 @@ def test_extend_in_subprocess_nonzero_exit_and_stop_termination(tmp_path, monkey
 
     pp_entries = [p for p in seen_env[0].split(os.pathsep) if p]
     assert pp_entries == [repo_root, other_path]
+    assert seen_kwargs[0]['stdin'] == subprocess.DEVNULL
+    if os.name == 'nt':
+        assert seen_kwargs[0]['creationflags'] == getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+
+def test_relative_paths_outside_repo_root_and_subprocess_skips_in_process_day(days, tmp_path, monkeypatch):
+    import os
+    import shutil
+    import threading
+    from pathlib import Path
+    from backend_nautilus.live import warm_checkpoint
+    from backend_nautilus.live.daily_maintenance import _extend_in_subprocess
+
+    monkeypatch.setenv('RTB_INDICATOR_NODE_ENGINE', 'python')
+    outside_cwd = tmp_path / 'outside_cwd'
+    outside_cwd.mkdir()
+
+    # Copy 2-day fixture under outside_cwd with relative directory names.
+    shutil.copytree(days, outside_cwd / 'rel_data')
+    shutil.copytree(days, outside_cwd / 'rel_data_direct')
+    warm_checkpoint.bootstrap(outside_cwd / 'rel_data', outside_cwd / 'rel_state', '2026-03-10', warmup_days=1)
+    warm_checkpoint.bootstrap(outside_cwd / 'rel_data_direct', outside_cwd / 'rel_state_direct', '2026-03-10', warmup_days=1)
+
+    monkeypatch.chdir(outside_cwd)
+
+    # Direct _extend_in_subprocess resolves relative paths against parent cwd, not repo_root.
+    direct_ret = _extend_in_subprocess('rel_data_direct', 'rel_state_direct', stop_event=threading.Event(), poll_interval=0.05)
+    assert direct_ret == {'retained': ['2026-03-10', '2026-03-11'], 'removed': []}
+    assert (outside_cwd / 'rel_state_direct' / 'warm_2026-03-11.ckpt').is_file()
+
+    # DailyMaintenance anchors relative paths at __init__ and skips redundant in-process _day() when extend=None.
+    job = DailyMaintenance('rel_data', 'rel_state', today=lambda: date(2026, 3, 12))
+    assert job._uses_subprocess_extend is True
+    assert job.data_dir == Path(os.path.abspath(outside_cwd / 'rel_data'))
+    assert job.state_dir == Path(os.path.abspath(outside_cwd / 'rel_state'))
+
+    # Even if cwd changes again later, DailyMaintenance keeps the paths anchored at construction time.
+    other_cwd = tmp_path / 'other_cwd'
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    def forbidden_in_process_day(*args, **kwargs):
+        raise AssertionError('in-process _day must not run when _uses_subprocess_extend is True')
+
+    monkeypatch.setattr(warm_checkpoint, '_day', forbidden_in_process_day)
+    job.run_once()
+    health = job.health()
+    assert health['last_error'] is None
+    assert health['checkpoint_day'] == '2026-03-11'
+    assert health['pending_days'] == []
+    assert health['retained'] == ['2026-03-10', '2026-03-11']
+    assert (outside_cwd / 'rel_state' / 'warm_2026-03-11.ckpt').is_file()
+
+    # Subprocess validation failure still sets last_error without calling in-process _day().
+    bad_target = outside_cwd / 'rel_data' / 'btcusdt' / 'aggTrades' / '2026-03-12.parquet'
+    bad_target.write_bytes(b'corrupt_parquet')
+    job_fail = DailyMaintenance(outside_cwd / 'rel_data', outside_cwd / 'rel_state', today=lambda: date(2026, 3, 13))
+    job_fail.run_once()
+    fail_health = job_fail.health()
+    assert fail_health['last_error'] is not None and 'RuntimeError' in fail_health['last_error']
+    assert fail_health['checkpoint_day'] == '2026-03-11'
+
+
+def test_terminate_process_swallows_timeout_and_oserror(tmp_path):
+    import subprocess
+    from backend_nautilus.live.daily_maintenance import _terminate_process
+
+    # Case 1: initial wait raises TimeoutExpired, fallback kill raises PermissionError (WinError 5).
+    calls = []
+    class TimeoutThenPermissionProc:
+        def poll(self):
+            return None
+        def terminate(self):
+            calls.append('terminate')
+        def wait(self, timeout=None):
+            calls.append(('wait', timeout))
+            raise subprocess.TimeoutExpired(cmd=['python'], timeout=timeout)
+        def kill(self):
+            calls.append('kill')
+            raise PermissionError(5, 'Access is denied')
+
+    proc1 = TimeoutThenPermissionProc()
+    job = DailyMaintenance(tmp_path / 'data', tmp_path / 'state', extend=lambda: None)
+    job._active_proc = proc1
+    job.stop()
+    assert calls == ['terminate', ('wait', 5), 'kill']
+
+    # Case 2: both initial wait and post-kill wait raise TimeoutExpired.
+    calls2 = []
+    class DoubleTimeoutProc:
+        def terminate(self):
+            calls2.append('terminate')
+        def wait(self, timeout=None):
+            calls2.append(('wait', timeout))
+            raise subprocess.TimeoutExpired(cmd=['python'], timeout=timeout)
+        def kill(self):
+            calls2.append('kill')
+
+    _terminate_process(DoubleTimeoutProc())
+    assert calls2 == ['terminate', ('wait', 5), 'kill', ('wait', 5)]
+
+
+def test_extend_in_subprocess_popen_kwargs_windows_and_posix(tmp_path, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import types
+    from pathlib import Path
+    from backend_nautilus.live import daily_maintenance
+    from backend_nautilus.live.daily_maintenance import _extend_in_subprocess
+
+    captured = []
+    class DummyProc:
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        captured.append((cmd, kwargs))
+        result_idx = cmd.index('--result-file') + 1
+        Path(cmd[result_idx]).write_text(json.dumps({'retained': ['2026-03-11'], 'removed': []}), encoding='utf-8')
+        return DummyProc()
+
+    monkeypatch.setattr(daily_maintenance.subprocess, 'Popen', fake_popen)
+
+    # Windows branch: stdin=DEVNULL and creationflags=CREATE_NO_WINDOW.
+    win_os = types.SimpleNamespace(**{**vars(os), 'name': 'nt'})
+    monkeypatch.setattr(daily_maintenance, 'os', win_os)
+    res_nt = _extend_in_subprocess(tmp_path / 'data', tmp_path / 'state')
+    assert res_nt == {'retained': ['2026-03-11'], 'removed': []}
+    assert captured[-1][1]['stdin'] == subprocess.DEVNULL
+    assert captured[-1][1]['creationflags'] == getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+    # POSIX branch: stdin=DEVNULL and no creationflags passed.
+    posix_os = types.SimpleNamespace(**{**vars(os), 'name': 'posix'})
+    monkeypatch.setattr(daily_maintenance, 'os', posix_os)
+    res_posix = _extend_in_subprocess(tmp_path / 'data', tmp_path / 'state')
+    assert res_posix == {'retained': ['2026-03-11'], 'removed': []}
+    assert captured[-1][1]['stdin'] == subprocess.DEVNULL
+    assert 'creationflags' not in captured[-1][1]
