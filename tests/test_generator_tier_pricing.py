@@ -23,8 +23,15 @@ def test_documented_zen_tier_prices(model, input_price, output_price):
     assert info.pricing_max == (input_price, output_price)
 
 
-def test_undocumented_tier_is_explicitly_unknown_without_changing_base():
+def test_documented_anthropic_haiku_tier_without_changing_base():
     info = get_model_info("anthropic", "claude-haiku-5-5")
+    assert info.tier_pricing_known is True
+    assert info.pricing_max == (0.50, 2.50)
+    assert (info.input_price_per_1m, info.output_price_per_1m) == (0.10, 0.50)
+
+
+def test_undocumented_tier_is_explicitly_unknown_without_changing_base():
+    info = get_model_info("anthropic", "claude-haiku-4-5")
     assert info.tier_pricing_known is False
     assert info.pricing_max is None
-    assert (info.input_price_per_1m, info.output_price_per_1m) == (0.10, 0.50)
+    assert (info.input_price_per_1m, info.output_price_per_1m) == (0.80, 4.00)
