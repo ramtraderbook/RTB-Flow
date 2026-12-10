@@ -56,9 +56,10 @@ def test_realistic_quote_prices_configured_calls_once_without_retries():
         prompt_tokens = routes._preflight_prompt_tokens(routes.LLMRunBody.model_validate(body))
         cost = check(body)['cost']
     designer = sum((prompt_tokens + 5000 * i + 500 * 5) / 1e6 for i in range(3))
-    planner = (prompt_tokens + 1000 * 5) / 1e6
-    critic = (prompt_tokens + 500 * 5) / 1e6
-    assert cost['realistic_estimate_usd'] == pytest.approx(designer + 3 * (planner + critic))
+    planner = (8056 + 2054 * 5) / 1e6
+    critic = (4000 + 500 * 5) / 1e6
+    repair = sum((prompt_tokens + 5000 * i + 500 * 5) / 1e6 for i in range(3)) * 0.5
+    assert cost['realistic_estimate_usd'] == pytest.approx(designer + repair + 3 * (planner + critic))
 
 
 def test_realistic_quote_uses_primary_base_price_for_observed_run():
@@ -88,6 +89,24 @@ def test_realistic_quote_matches_observed_run_totals(provider, model, prompt, it
             'run_config': {'max_iterations': iterations}}
     with patch.object(routes, '_preflight_prompt_tokens', return_value=prompt):
         cost = check(body)['cost']
+    assert cost['realistic_estimate_usd'] == pytest.approx(actual, rel=0.35)
+    assert cost['worst_case_usd'] == cost['upper_bound_usd']
+
+
+@pytest.mark.parametrize('provider,model,planner,critic,prompt,iterations,actual', [
+    ('opencode_zen', 'deepseek-v4.1-flash', 'separate', 'deterministic', 16000, 6, 0.1546),
+    ('anthropic', 'claude-sonnet-5-5', 'embedded', 'llm', 19800, 4, 0.4895),
+])
+def test_classic_quote_matches_observed_run_totals(provider, model, planner, critic, prompt, iterations, actual):
+    body = {'strategy_brief': 'scalping', 'designer': {'provider': provider, 'model': model,
+            'max_tokens': 8192, 'max_budget_usd': 100, 'max_context_turns': 6,
+            'planner_mode': planner, 'critic_mode': critic},
+            'generator_features': {'hypothesis_planner_v1': True, 'hypothesis_critic_v1': True,
+                                   'structured_strategy_draft_v1': True},
+            'run_config': {'max_iterations': iterations}}
+    with patch.object(routes, '_preflight_prompt_tokens', return_value=prompt):
+        cost = check(body)['cost']
+    print(f'{planner}: {cost["realistic_estimate_usd"]:.6f}')
     assert cost['realistic_estimate_usd'] == pytest.approx(actual, rel=0.35)
     assert cost['worst_case_usd'] == cost['upper_bound_usd']
 
