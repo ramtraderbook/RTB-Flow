@@ -1,0 +1,56 @@
+{
+  "title": "Generador · sistema visual y centro de misión",
+  "brief": "Exploración visual de preparación y seguimiento de búsquedas del Generador; prototipos sintéticos sin conexión.",
+  "feature": "odd/tasks/generator-search-quality.md",
+  "artboards": [
+    {
+      "file": "00-palette.html",
+      "title": "Paleta RTB-Flow",
+      "tradeoff": "Base de la referencia del owner más semántica de trading.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "01-mission-control.html",
+      "title": "Centro de misión · LLM · ELEGIDA",
+      "tradeoff": "Permite preparar y seguir una búsqueda en paralelo; la densidad obliga a desplazar el contenido y aún faltan funciones.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "04-results.html",
+      "title": "Resultados de la corrida",
+      "tradeoff": "Separa resultados de Cribado y Replay.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "05-auto-mode.html",
+      "title": "Modo AUTO",
+      "tradeoff": "Presenta la configuración combinatoria sin LLM.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "06-history-compare.html",
+      "title": "Historial y comparación",
+      "tradeoff": "Compara corridas sin mezclar evidencia de Cribado y Replay.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-research-workbench.html",
+      "title": "Mesa de investigación · alternativa",
+      "tradeoff": "El historial y el inspector permiten contrastar evidencia sin perder contexto; el área central es más estrecha y requiere pestañas.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-explained-dashboard.html",
+      "title": "La búsqueda explicada · alternativa",
+      "tradeoff": "Hace comprensibles las etapas y descartes para principiantes; los detalles técnicos y controles quedan bajo divulgación progresiva.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

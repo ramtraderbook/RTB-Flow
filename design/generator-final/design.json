@@ -1,0 +1,16 @@
+{
+  "title": "Generador · diseño final (Centro de misión)",
+  "brief": "La dirección 01 elegida por el owner presenta la página completa del Generador para AUTO y LLM, con la paleta de su referencia y una base reutilizable para futuras adaptaciones de Cache, Backtest y Live.",
+  "feature": "odd/tasks/generator-search-quality.md",
+  "artboards": [
+    {"file":"00-page-map.html","title":"00 · Mapa de la página","tradeoff":"Ordena el recorrido completo; no sustituye los detalles de cada pantalla.","width":1440,"height":900},
+    {"file":"01-launch-llm.html","title":"01 · Lanzar · LLM","tradeoff":"Reúne configuración y revisión; los ajustes avanzados requieren desplegarse.","width":1440,"height":900},
+    {"file":"02-launch-auto.html","title":"02 · Lanzar · AUTO","tradeoff":"Enfoca la búsqueda combinatoria; separa sus controles de los de LLM.","width":1440,"height":900},
+    {"file":"03-live-run.html","title":"03 · En vivo","tradeoff":"Muestra etapas y seguimiento juntos; el detalle requiere interacción.","width":1440,"height":900},
+    {"file":"04-results.html","title":"04 · Resultados","tradeoff":"Separa Cribado de Replay; la tabla extensa requiere desplazamiento.","width":1440,"height":900},
+    {"file":"05-strategy-detail.html","title":"05 · Detalle de estrategia","tradeoff":"Profundiza en la evidencia individual; deja la comparación para otra pantalla.","width":1440,"height":900},
+    {"file":"06-history-compare.html","title":"06 · Historial y comparación","tradeoff":"Contrasta corridas y evidencia; la selección requiere controles adicionales.","width":1440,"height":900},
+    {"file":"07-quality.html","title":"07 · Calidad","tradeoff":"Explica diversidad y diagnóstico; no convierte métricas descriptivas en aprobación.","width":1440,"height":900},
+    {"file":"08-design-system.html","title":"08 · Sistema de diseño","tradeoff":"Documenta una base reutilizable; su adaptación a otras secciones queda pendiente.","width":1440,"height":900}
+  ]
+}
