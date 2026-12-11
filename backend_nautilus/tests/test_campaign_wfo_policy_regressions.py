@@ -344,3 +344,126 @@ def test_public_store_rejects_bad_coverage_metadata(tmp_path, path, value):
             symbol=brief.symbol, brief_json=brief.to_json(), is_from=brief.is_from,
             is_to=brief.is_to, oos_from=brief.oos_from, oos_to=brief.oos_to)
     assert store.get_campaign('c') is None
+
+
+@pytest.mark.parametrize('field,value', [
+    ('timeframe', '7m'), ('mode', 'anchored'), ('is_days', 11),
+    ('oos_days', 6), ('usable_from', '2025-12-31'),
+    ('usable_to', '2026-07-01'),
+])
+def test_store_refuses_impossible_policy(tmp_path, field, value):
+    _, store = _make_store(tmp_path)
+    p = policy()
+    p[field] = value
+    brief = StrategyBrief(**BASE, wfo_policy=p)
+    with pytest.raises((ValueError, CampaignError)):
+        store.create_campaign(campaign_id='c', candidate_id='d', created_at_ms=1,
+            symbol=brief.symbol, brief_json=brief.to_json(), is_from=brief.is_from,
+            is_to=brief.is_to, oos_from=brief.oos_from, oos_to=brief.oos_to)
+    assert store.get_campaign('c') is None
+
+
+def test_store_gate_rejects_pinless_wfo(tmp_path):
+    _, store = _make_store(tmp_path)
+    p = policy()
+    create_campaign(store, StrategyBrief(**BASE, wfo_policy=p), campaign_id='c',
+                    candidate_id='d', ts_ms=1, wfo_recommendation=p)
+    store._conn.execute("UPDATE campaign_candidates SET state='REPLAY_PASSED'")
+    with pytest.raises((ValueError, CampaignError)):
+        store.apply_gate_evidence_and_transition(
+            campaign_id='c', candidate_id='d', gate_id='wfo', verdict='PASS',
+            artifact_path=None, artifact_sha256=None, details_json='{}',
+            produced_at_ms=2, from_state='REPLAY_PASSED', to_state='WFO_PASSED',
+            ts_ms=2, actor='gate:wfo')
+    assert store.get_candidate('d')['state'] == 'REPLAY_PASSED'
+    assert not store.list_gate_results('d')
+
+
+@pytest.mark.parametrize('bad', [
+    {'timeframe': '7m'},
+    {'mode': 'anchored'},
+    {'usable_from': '2026-01-11', 'usable_to': '2026-01-12', 'usable_is_days': 999},
+    {'usable_from': '2026-07-01', 'usable_to': '2026-07-15'},
+])
+def test_public_store_rejects_semantically_invalid_pin(tmp_path, bad):
+    _, store = _make_store(tmp_path)
+    brief = StrategyBrief(**BASE, wfo_policy={**policy(), **bad})
+    with pytest.raises((ValueError, CampaignError)):
+        store.create_campaign(
+            campaign_id='c', candidate_id='d', created_at_ms=1,
+            symbol=brief.symbol, brief_json=brief.to_json(),
+            is_from=brief.is_from, is_to=brief.is_to,
+            oos_from=brief.oos_from, oos_to=brief.oos_to,
+        )
+    assert store.get_campaign('c') is None
+
+
+def test_public_store_cannot_commit_pinless_wfo_pass(tmp_path):
+    _, store = _make_store(tmp_path)
+    p = policy()
+    create_campaign(store, StrategyBrief(**BASE, wfo_policy=p),
+                    campaign_id='c', candidate_id='d', ts_ms=1,
+                    wfo_recommendation=p)
+    store._conn.execute("UPDATE campaign_candidates SET state='REPLAY_PASSED'")
+    with pytest.raises((ValueError, CampaignError)):
+        store.apply_gate_evidence_and_transition(
+            campaign_id='c', candidate_id='d', gate_id='wfo', verdict='PASS',
+            artifact_path=None, artifact_sha256=None, details_json='{}',
+            produced_at_ms=2, from_state='REPLAY_PASSED',
+            to_state='WFO_PASSED', ts_ms=2, actor='gate:wfo',
+        )
+    assert store.get_candidate('d')['state'] == 'REPLAY_PASSED'
+    assert not store.list_gate_results('d')
+
+
+def test_foreign_wfo_receipts_cannot_cross_campaigns(tmp_path):
+    from dataclasses import replace
+    from backend_nautilus.campaign.machine import apply_gate_result
+    from scripts.run_wfo_nautilus import _parse_args
+
+    _, store = _make_store(tmp_path)
+    p = policy()
+    for campaign, candidate in [('camp1', 'cand1'), ('camp2', 'cand2')]:
+        create_campaign(store, StrategyBrief(**BASE, wfo_policy=p), campaign_id=campaign,
+                        candidate_id=candidate, ts_ms=1, wfo_recommendation=p)
+        store._conn.execute('UPDATE campaign_candidates SET state=?, yaml_sha256=? WHERE candidate_id=?',
+                            ('CRIBADO_PASSED' if campaign == 'camp1' else 'REPLAY_PASSED', _MINTED_HASH, candidate))
+    _seed_dual_replay_proof(store, tmp_path)
+
+    class Jobs(_FakeJobManager):
+        async def spawn(self, **kw):
+            run = _parse_args(kw['cmd_args'])
+            model = 'bar_close_heuristic' if run.legacy_bar_exits else 'native_bracket'
+            folds = generate_folds(run.date_from, run.date_to, k_folds=run.k_folds,
+                                   is_days=run.is_days, oos_days=run.oos_days,
+                                   purge_days=run.purge_days, embargo_days=run.embargo_days)
+            path = tmp_path / (model + '.json')
+            path.write_text(json.dumps({'run': {'strategy': run.strategy, 'date_from': run.date_from, 'date_to': run.date_to},
+                'verdict': 'PASS', 'strategy_yaml_sha256': _MINTED_HASH, 'folds': [
+                    {'is_window': [f.is_from, f.is_to], 'oos_window': [f.oos_from, f.oos_to],
+                     'is_metrics': {'exit_model': model}, 'oos_metrics': {'exit_model': model}} for f in folds]}), encoding='utf-8')
+            self._plan.append(lambda: (str(path), 'done', None))
+            return await super().spawn(**kw)
+
+    driver = _make_driver(store, tmp_path, job_manager=Jobs([]))
+    result = asyncio.run(driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(), poll_interval_s=0))
+    assert result.verdict.value == 'PASS'
+    assert verified_dual_wfo(store, 'camp1', 'cand1')
+    before = [dict(row) for row in store.list_gate_results('cand1')]
+    with pytest.raises((ValueError, CampaignError)):
+        apply_gate_result(store, replace(result, campaign_id='camp2', candidate_id='cand2'), ts_ms=_NOW_MS)
+    assert store.get_candidate('cand2')['state'] == 'REPLAY_PASSED'
+    assert not store.list_gate_results('cand2')
+    assert [dict(row) for row in store.list_gate_results('cand1')] == before
+
+
+@pytest.mark.parametrize('verb', ['REPLACE', 'INSERT OR REPLACE'])
+def test_seal_replace_rejected_from_second_connection(tmp_path, verb):
+    import sqlite3
+    db, store = _make_store(tmp_path)
+    create_campaign(store, StrategyBrief(**BASE), campaign_id='c', candidate_id='d', ts_ms=1)
+    original = tuple(store._conn.execute("SELECT * FROM campaign_wfo_policy_seals WHERE campaign_id='c'").fetchone())
+    with sqlite3.connect(db) as other:
+        with pytest.raises(sqlite3.IntegrityError):
+            other.execute(f'{verb} INTO campaign_wfo_policy_seals VALUES (?,?,?,?)', (*original[:3], 2))
+    assert tuple(store._conn.execute("SELECT * FROM campaign_wfo_policy_seals WHERE campaign_id='c'").fetchone()) == original

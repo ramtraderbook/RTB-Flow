@@ -177,6 +177,14 @@ CREATE TRIGGER IF NOT EXISTS campaign_events_no_delete BEFORE DELETE ON campaign
 BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
 """
 
+# Trusted DB boundary: a principal able to DROP TRIGGER can bypass these guards.
+CREATE_CAMPAIGN_EVENTS_NO_REPLACE = """
+CREATE TRIGGER IF NOT EXISTS campaign_events_no_replace BEFORE INSERT ON campaign_events
+WHEN EXISTS (SELECT 1 FROM campaign_events WHERE id = NEW.id OR
+             (NEW.dedup_key IS NOT NULL AND dedup_key = NEW.dedup_key))
+BEGIN SELECT RAISE(ABORT, 'campaign events are append-only'); END;
+"""
+
 # Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
 # `database.py`), asi que el orden es cosmetico -- se conserva el orden
 # logico del DDL de design.md D-6.

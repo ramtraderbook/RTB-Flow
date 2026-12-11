@@ -1160,7 +1160,7 @@ class CampaignDriver:
             return replace(native, verdict=failed[1].verdict if failed else Verdict.PASS, details=details)
         if gate_id == "wfo":
             from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, attach_wfo_policy_binding
-            binding = (_campaign_wfo_binding(self._store._conn, ctx.campaign_id)
+            binding = (_campaign_wfo_binding(self._store._conn, ctx.campaign_id, ctx.candidate_id)
                        if self._store is not None else None)
             recovered = getattr(self, '_recovered_wfo', None)
             native_inputs = replace(stage_inputs, wfo_json_path=recovered['native']['artifact_path'], wfo_workers=None) if recovered else stage_inputs

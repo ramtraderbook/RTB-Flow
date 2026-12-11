@@ -423,7 +423,7 @@ def apply_gate_result(
     if gate_result.gate_id == 'wfo':
         from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, _verified_wfo_recovery
         def wfo_check(conn, result_id):
-            binding = _campaign_wfo_binding(conn, gate_result.campaign_id)
+            binding = _campaign_wfo_binding(conn, gate_result.campaign_id, gate_result.candidate_id)
             if binding is not None and 'seal_sha256' in binding:
                 models = gate_result.to_plain_dict().get('exit_models')
                 ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))

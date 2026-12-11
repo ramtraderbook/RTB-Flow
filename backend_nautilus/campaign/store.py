@@ -50,7 +50,7 @@ from backend_nautilus.campaign.errors import (
 from backend_nautilus.campaign.schema import (
     CAMPAIGN_RECONCILE_TARGETS,
     CAMPAIGN_TABLES_DDL,
-    CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE,
+    CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE, CREATE_CAMPAIGN_EVENTS_NO_REPLACE,
     CREATE_WFO_POLICY_SEALS, CREATE_WFO_POLICY_SEALS_NO_UPDATE,
     CREATE_WFO_POLICY_SEALS_NO_DELETE, CREATE_WFO_POLICY_SEALS_NO_REPLACE,
 )
@@ -166,6 +166,21 @@ def _validate_wfo_policy_types(policy):
         boolean(warmup['ok']); dates(warmup['gaps'])
 
 
+def _verify_wfo_gate_binding(conn, campaign_id, candidate_id, gate_id, details_json):
+    if gate_id != 'wfo':
+        return
+    from backend_nautilus.campaign.stage_runs import _campaign_wfo_binding, _verified_wfo_recovery
+    binding = _campaign_wfo_binding(conn, campaign_id, candidate_id)
+    if binding is None or 'seal_sha256' not in binding:
+        return
+    candidate = conn.execute('SELECT yaml_sha256 FROM campaign_candidates WHERE campaign_id=? AND candidate_id=?',
+                             (campaign_id, candidate_id)).fetchone()
+    models = json.loads(details_json).get('exit_models')
+    ref = 'dual-wfo-recovery-v1:' + json.dumps(models, sort_keys=True, separators=(',', ':'))
+    if candidate is None or not _verified_wfo_recovery(ref, candidate['yaml_sha256'], binding):
+        raise ValueError('WFO gate missing valid pinned evidence')
+
+
 def _validate_dispatch_output_hashes(hashes):
     if (not isinstance(hashes, dict) or set(hashes) not in ({'metrics'}, {'metrics', 'trades'})
             or any(not isinstance(value, str) or len(value) != 64
@@ -258,7 +273,7 @@ class CampaignStore:
         """
         for ddl in CAMPAIGN_TABLES_DDL:
             self._conn.execute(ddl)
-        for ddl in (CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE):
+        for ddl in (CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE, CREATE_CAMPAIGN_EVENTS_NO_REPLACE):
             self._conn.execute(ddl)
         for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
             self._reconcile_columns(table, added_columns)
@@ -282,7 +297,7 @@ class CampaignStore:
         if dedup_key is not None and (not isinstance(dedup_key, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', dedup_key)):
             raise ValueError('invalid event dedup key')
         encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False)
-        for ddl in (CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE):
+        for ddl in (CREATE_CAMPAIGN_EVENTS, CREATE_CAMPAIGN_EVENTS_NO_UPDATE, CREATE_CAMPAIGN_EVENTS_NO_DELETE, CREATE_CAMPAIGN_EVENTS_NO_REPLACE):
             conn.execute(ddl)
         cursor = conn.execute(
             'INSERT INTO campaign_events (campaign_id,candidate_id,stage_run_id,kind,stage,payload_json,at_ms,dedup_key) '
@@ -865,6 +880,7 @@ class CampaignStore:
             )
             if before_commit is not None:
                 before_commit(self._conn, cursor.lastrowid)
+            _verify_wfo_gate_binding(self._conn, campaign_id, candidate_id, gate_id, details_json)
             self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
                               kind='engine_error' if verdict == 'ENGINE_ERROR' else 'verdict',
                               stage=gate_id, payload={'verdict': verdict if verdict in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR') else 'UNKNOWN',
@@ -966,6 +982,7 @@ class CampaignStore:
             )
             if before_commit is not None:
                 before_commit(self._conn, gate_result_id)
+            _verify_wfo_gate_binding(self._conn, campaign_id, candidate_id, gate_id, details_json)
             self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
                               kind='verdict', stage=gate_id,
                               payload={'verdict': verdict, 'gate_result_id': gate_result_id}, at_ms=produced_at_ms)
@@ -1123,11 +1140,20 @@ class CampaignStore:
             # normally collapses it to the indistinguishable integer 0.
             policy = json.loads(brief_json, parse_int=lambda raw: -0.0 if raw == '-0' else int(raw)).get('wfo_policy')
             if policy is not None:
-                from backend_nautilus.campaign.wfo_tf_policy import validate_pinned_policy
+                from backend_nautilus.campaign.wfo_tf_policy import validate_pinned_policy, resolve_wfo_policy
                 if not isinstance(policy, dict):
                     raise ValueError('invalid WFO policy')
                 _validate_wfo_policy_types(policy)
-                validate_pinned_policy(policy, {k: v for k, v in policy.items() if k != 'override_reason'})
+                if policy['mode'] != 'rolling' or not (is_from <= policy['usable_from'] <= policy['usable_to'] <= is_to) or not (policy['usable_to'] < oos_from or policy['usable_from'] > oos_to):
+                    raise ValueError('WFO policy bounds or mode invalid')
+                recommendation = resolve_wfo_policy(policy['timeframe'], is_from=is_from, is_to=is_to,
+                    coverage_from=policy['usable_from'], coverage_to=policy['usable_to'])
+                if policy['usable_is_days'] != recommendation['usable_is_days']:
+                    raise ValueError('WFO policy coverage length mismatch')
+                recommendation.update({key: policy[key] for key in ('cribado_engine_selection', 'cribado_code_hash', 'coverage_gaps', 'warmup') if key in policy})
+                # reason may describe additional preflight findings, not geometry.
+                recommendation['reason'] = policy['reason']
+                validate_pinned_policy(policy, recommendation)
             sealed = json.dumps({'policy': policy}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
             self._conn.execute('INSERT INTO campaign_wfo_policy_seals VALUES (?, ?, ?, ?)',
                 (campaign_id, sealed, hashlib.sha256(sealed.encode('utf-8')).hexdigest(), created_at_ms))

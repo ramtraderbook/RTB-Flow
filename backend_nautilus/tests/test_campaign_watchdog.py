@@ -139,3 +139,38 @@ def test_completed_run_clears_an_open_stall():
             assert evaluate(store, now_ms=107, heartbeat_ms=10, budgets={'replay': 100}) == []
             assert [e['kind'] for e in store.list_events('campaign')].count('stall_cleared') == 1
             assert [tuple(row) for row in store._conn.execute('SELECT * FROM campaign_stage_runs')] == before
+
+
+def test_malformed_stall_history_remains_uncertain(tmp_path):
+    db = str(tmp_path / 'campaign.db')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    run = runs.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 100).run
+    with CampaignStore(db) as store:
+        store.ensure_schema()
+        store._conn.execute("INSERT INTO campaign_events (campaign_id,candidate_id,stage_run_id,kind,stage,payload_json,at_ms) VALUES (?,?,?,?,?,?,?)",
+                            ('campaign', 'candidate', run['run_id'], 'stall_detected', 'replay', '{broken', 100))
+        before = runs.list_runs()
+        alerts = evaluate(store, now_ms=101, heartbeat_ms=10, budgets={'replay': 100})
+        assert len(alerts) == 1 and alerts[0]['status'] == 'uncertain'
+        assert not any(e['kind'] == 'stall_cleared' for e in store.list_events('campaign'))
+        assert runs.list_runs() == before
+
+
+def test_finished_run_clears_stall_with_malformed_historical_payload(tmp_path):
+    db = str(tmp_path / 'campaign.db')
+    runs = StageRunStore(db, lambda: 100, Probe())
+    run = runs.claim('c', 'd', 'replay', 'plan', 'input', 'owner', 5).run
+    with CampaignStore(db) as store:
+        store._conn.execute(
+            'INSERT INTO campaign_events '
+            '(campaign_id,candidate_id,stage_run_id,kind,payload_json,at_ms) '
+            'VALUES (?,?,?,?,?,?)',
+            ('c', 'd', run['run_id'], 'stall_detected', '{broken', 105),
+        )
+        runs.complete(run['run_id'], 'owner')
+        before = runs.list_runs()
+        for _ in range(2):
+            assert evaluate(store, now_ms=110, heartbeat_ms=10,
+                            budgets={'replay': 100}) == []
+        assert runs.list_runs() == before
+        assert [e['kind'] for e in store.list_events('c')].count('stall_cleared') == 1

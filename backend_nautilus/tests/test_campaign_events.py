@@ -264,3 +264,46 @@ def test_one_malformed_legacy_payload_does_not_hide_history(tmp_path):
             stage='wfo', payload={'verdict': 'PASS'}, at_ms=2,
         )
         assert any(e['id'] == good for e in store.list_events('c'))
+
+
+@pytest.mark.parametrize('verb', ['REPLACE', 'INSERT OR REPLACE'])
+@pytest.mark.parametrize('collision', ['id', 'dedup_key'])
+def test_event_replace_rejected_from_other_connection(tmp_path, verb, collision):
+    db = str(tmp_path / 'events.db')
+    with CampaignStore(db) as store:
+        store.ensure_schema()
+        event_id = store.append_event(campaign_id='c', candidate_id='d', kind='verdict',
+            stage='wfo', payload={'verdict': 'PASS'}, at_ms=1, dedup_key='verdict:one')
+        before = tuple(store._conn.execute('SELECT * FROM campaign_events WHERE id=?', (event_id,)).fetchone())
+        with sqlite3.connect(db) as other:
+            with pytest.raises(sqlite3.IntegrityError):
+                if collision == 'id':
+                    other.execute(f"{verb} INTO campaign_events(id,campaign_id,kind,payload_json,at_ms) VALUES(?,?,?,?,?)",
+                                  (event_id, 'x', 'verdict', '{}', 2))
+                else:
+                    other.execute(f"{verb} INTO campaign_events(campaign_id,kind,payload_json,at_ms,dedup_key) VALUES(?,?,?,?,?)",
+                                  ('x', 'verdict', '{}', 2, 'verdict:one'))
+        assert tuple(store._conn.execute('SELECT * FROM campaign_events WHERE id=?', (event_id,)).fetchone()) == before
+
+
+@pytest.mark.parametrize('by_id', [True, False])
+def test_events_cannot_be_replaced_from_second_connection(tmp_path, by_id):
+    from contextlib import closing
+
+    db = tmp_path / 'campaign.db'
+    with CampaignStore(str(db)) as store:
+        event_id = store.append_event(
+            campaign_id='c', candidate_id='d', kind='verdict', stage='wfo',
+            payload={'verdict': 'PASS'}, at_ms=1, dedup_key='verdict:probe',
+        )
+        before = store.list_events('c')
+        with closing(sqlite3.connect(db)) as other:
+            with pytest.raises(sqlite3.IntegrityError):
+                other.execute(
+                    'REPLACE INTO campaign_events '
+                    '(id,campaign_id,kind,payload_json,at_ms,dedup_key) '
+                    'VALUES (?,?,?,?,?,?)',
+                    (event_id if by_id else None, 'c', 'verdict',
+                     '{"verdict":"FAIL"}', 2, 'verdict:probe'),
+                )
+        assert store.list_events('c') == before

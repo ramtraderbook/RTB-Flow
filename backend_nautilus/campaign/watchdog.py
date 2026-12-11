@@ -59,8 +59,18 @@ def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None, record=T
                 elif type(created) is int and now_ms - created >= budget:
                     reasons.append('stage_budget_exceeded')
             if previous is not None and not reasons:
-                previous_reasons = json.loads(previous['payload_json']).get('reasons', [])
-                unresolved = any(item.startswith('invalid_') or item == 'clock_or_timestamp_in_future'
+                try:
+                    payload = json.loads(previous['payload_json'])
+                    previous_reasons = payload['reasons']
+                    if not isinstance(previous_reasons, list) or not all(isinstance(item, str) for item in previous_reasons):
+                        raise ValueError('invalid historical stall reasons')
+                    malformed = False
+                except (ValueError, TypeError, KeyError):
+                    previous_reasons = []
+                    malformed = True
+                    if is_active:
+                        uncertain.append('malformed_stall_history')
+                unresolved = malformed or any(item.startswith('invalid_') or item == 'clock_or_timestamp_in_future'
                                  for item in uncertain)
                 unresolved |= heartbeat_ms is None and 'heartbeat_expired' in previous_reasons
                 unresolved |= run['stage'] not in budgets and 'stage_budget_exceeded' in previous_reasons
