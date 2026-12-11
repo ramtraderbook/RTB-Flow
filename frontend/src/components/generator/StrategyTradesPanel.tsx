@@ -19,21 +19,23 @@ import { formatNumber } from '../../utils/formatNumber'
 
 const pnlColor = (v: any) => v == null ? '#94a3b8' : v > 0 ? '#22c55e' : v < 0 ? '#ef4444' : '#94a3b8'
 const wrColor  = (v: any) => v >= 55 ? '#22c55e' : v >= 45 ? '#f59e0b' : '#ef4444'
+// Generator --muted. #6b7280/#4b5563 fail 4.5:1 on navy #0B1026 and deep #121A3A.
+const CHROME = '#A7B3D0'
 // ── StatsBar ──────────────────────────────────────────────────────────────────
 
 function StatCard({ label, value, color, hint }: { label?: any; value?: any; color?: any; hint?: any }) {
   return (
     <div className="bg-panel-alt border border-border" style={{
-      borderRadius: 6,
-      padding: '8px 12px',
-      minWidth: 110,
-      flex: '1 1 110px',
+      borderRadius: 4,
+      padding: '4px 6px',
+      minWidth: 72,
+      flex: '1 1 72px',
     }}>
-      <div style={{ color: '#6b7280', fontSize: 10, marginBottom: 2 }}>{label}</div>
+      <div style={{ color: CHROME, fontSize: 10, marginBottom: 0 }}>{label}</div>
       <div style={{ color: color || '#e5e7eb', fontFamily: 'monospace', fontSize: 14, fontWeight: 'bold' }}>
         {value}
       </div>
-      {hint && <div style={{ color: '#4b5563', fontSize: 9, marginTop: 2 }}>{hint}</div>}
+      {hint && <div style={{ color: CHROME, fontSize: 9, marginTop: 1 }}>{hint}</div>}
     </div>
   )
 }
@@ -41,7 +43,7 @@ function StatCard({ label, value, color, hint }: { label?: any; value?: any; col
 function StatsBar({ stats }: { stats?: any }) {
   if (!stats) {
     return (
-      <div style={{ color: '#4b5563', fontFamily: 'monospace', fontSize: 11, padding: '8px 0' }}>
+      <div style={{ color: CHROME, fontFamily: 'monospace', fontSize: 11, padding: '2px 0' }}>
         Cargando estadísticas...
       </div>
     )
@@ -52,10 +54,10 @@ function StatsBar({ stats }: { stats?: any }) {
   return (
     <div>
       {/* Nota: estadísticas GLOBALES de la estrategia, no del filtro activo */}
-      <div style={{ color: '#4b5563', fontSize: 10, marginBottom: 6, fontFamily: 'monospace' }}>
+      <div style={{ color: CHROME, fontSize: 10, marginBottom: 2, fontFamily: 'monospace' }}>
         ℹ️ Estadísticas globales de la estrategia — no reflejan el filtro activo
       </div>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
         <StatCard
           label="WIN RATE"
           value={`${formatNumber(wr, 1)}%`}
@@ -120,9 +122,9 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
     <div style={{
       display: 'flex',
       flexWrap: 'wrap',
-      gap: 8,
+      gap: 4,
       alignItems: 'center',
-      padding: '6px 0',
+      padding: '2px 0',
     }}>
       {/* PnL filter */}
       <div style={{ display: 'flex', gap: 4 }}>
@@ -148,6 +150,7 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
 
       {/* Dirección */}
       <select
+        aria-label="Dirección"
         style={selectStyle}
         value={filters.direction}
         onChange={(e) => setFilters({ direction: e.target.value })}
@@ -159,6 +162,7 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
 
       {/* Market mode */}
       <select
+        aria-label="Modo de mercado"
         style={selectStyle}
         value={filters.market_mode}
         onChange={(e) => setFilters({ market_mode: e.target.value })}
@@ -169,6 +173,7 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
 
       {/* Exit reason */}
       <select
+        aria-label="Razón de salida"
         style={selectStyle}
         value={filters.exit_reason}
         onChange={(e) => setFilters({ exit_reason: e.target.value })}
@@ -179,6 +184,7 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
 
       {/* Parciales */}
       <select
+        aria-label="Parciales"
         style={selectStyle}
         value={filters.is_partial}
         onChange={(e) => setFilters({ is_partial: e.target.value })}
@@ -188,7 +194,7 @@ function FilterBar({ filters, setFilters, total, stats }: { filters: any; setFil
         <option value="true">Solo parciales</option>
       </select>
 
-      <span style={{ color: '#4b5563', fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
+      <span style={{ color: CHROME, fontFamily: 'monospace', fontSize: 11, marginLeft: 'auto' }}>
         {formatNumber(total, 0)} trades
       </span>
 
@@ -237,14 +243,15 @@ export default function StrategyTradesPanel({
   return (
     <div className="bg-panel border border-border gen-trades-detail" style={{
       borderRadius: 8,
-      padding: '14px 16px',
+      padding: '8px 10px',
       fontFamily: 'monospace',
       fontSize: 12,
       color: '#e5e7eb',
       display: 'flex',
       flexDirection: 'column',
-      gap: 10,
+      gap: 4,
     }}>
+      <style>{".gen-trades-detail :is(button,select):focus-visible{outline:2px solid #C4B5FD;outline-offset:1px}"}</style>
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
@@ -252,12 +259,12 @@ export default function StrategyTradesPanel({
             Operaciones cerradas
           </span>
           {strategyName && (
-            <span style={{ color: '#6b7280', marginLeft: 8, fontSize: 11 }}>
+            <span style={{ color: CHROME, marginLeft: 8, fontSize: 11 }}>
               — {strategyName}
             </span>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 6 }}>
+        <div style={{ display: 'flex', gap: 4 }}>
           <button
             style={{
               background: 'transparent',
@@ -279,7 +286,7 @@ export default function StrategyTradesPanel({
                 background: 'transparent',
                 border: '1px solid #374151',
                 borderRadius: 4,
-                color: '#6b7280',
+                color: CHROME,
                 fontFamily: 'monospace',
                 fontSize: 11,
                 padding: '2px 8px',
@@ -310,7 +317,7 @@ export default function StrategyTradesPanel({
           background: '#450a0a',
           border: '1px solid #ef4444',
           borderRadius: 4,
-          padding: '6px 10px',
+          padding: '4px 8px',
           color: '#fca5a5',
           fontSize: 11,
         }}>
@@ -320,7 +327,7 @@ export default function StrategyTradesPanel({
 
       {/* Loading inicial */}
       {loading && trades.length === 0 && (
-        <div style={{ color: '#4b5563', textAlign: 'center', padding: '16px 0' }}>
+        <div style={{ color: CHROME, textAlign: 'center', padding: '8px 0' }}>
           Cargando trades...
         </div>
       )}

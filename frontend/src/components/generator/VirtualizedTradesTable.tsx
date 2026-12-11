@@ -45,8 +45,11 @@ const COLUMNS = [
   { key: 'exit_reason',       label: 'RAZÓN SALIDA', sortable: false, width: 110, align: 'left' },
 ]
 
-const ROW_H = 36
+const ROW_H = 28
 const OVERSCAN = 10
+const SCROLL_MAX_H = 264
+// Generator --muted. Inactive #6b7280/#4b5563 fail 4.5:1 on navy #0B1026 and deep #121A3A.
+const CHROME = '#A7B3D0'
 
 // ── Estilos ───────────────────────────────────────────────────────────────────
 
@@ -59,7 +62,7 @@ const S: Record<string, any> = {
     width: '100%',
   },
   scrollBox: {
-    height: 600,
+    maxHeight: SCROLL_MAX_H,
     overflowY: 'auto',
     overflowX: 'auto',
     position: 'relative',
@@ -78,9 +81,9 @@ const S: Record<string, any> = {
     background: '#0f172a',
   },
   th: (active, sortable, align) => ({
-    padding: '5px 6px',
+    padding: '2px 4px',
     textAlign: align,
-    color: active ? '#93c5fd' : '#6b7280',
+    color: active ? '#93c5fd' : CHROME,
     fontWeight: active ? 'bold' : 'normal',
     cursor: sortable ? 'pointer' : 'default',
     userSelect: 'none',
@@ -103,7 +106,7 @@ const S: Record<string, any> = {
     cursor: clickable ? 'pointer' : 'default',
   }),
   td: (align = 'left') => ({
-    padding: '4px 6px',
+    padding: '1px 4px',
     color: '#e5e7eb',
     display: 'flex',
     alignItems: 'center',
@@ -114,23 +117,23 @@ const S: Record<string, any> = {
     fontSize: 11,
   }),
   emptyMsg: {
-    padding: '32px 0',
+    padding: '8px 0',
     textAlign: 'center',
-    color: '#4b5563',
+    color: CHROME,
     fontFamily: 'monospace',
     fontSize: 12,
   },
   loader: {
-    padding: '8px 0',
+    padding: '4px 0',
     textAlign: 'center',
-    color: '#4b5563',
+    color: CHROME,
     fontFamily: 'monospace',
     fontSize: 11,
   },
   chevron: (active) => ({
     display: 'inline-block',
     marginLeft: 3,
-    color: active ? '#93c5fd' : '#4b5563',
+    color: active ? '#93c5fd' : CHROME,
     fontSize: 9,
   }),
 }
@@ -140,7 +143,7 @@ const S: Record<string, any> = {
 function renderCell(col: any, trade: any) {
   switch (col.key) {
     case 'trade_idx':
-      return <span style={{ color: '#4b5563' }}>{trade.trade_idx ?? '—'}</span>
+      return <span style={{ color: CHROME }}>{trade.trade_idx ?? '—'}</span>
     case 'direction':
       return (
         <span style={{
@@ -255,26 +258,44 @@ export default function VirtualizedTradesTable({
   const virtualItems = rowVirtualizer.getVirtualItems()
 
   return (
-    <div style={S.container}>
+    <div className="gen-trades-table" style={S.container}>
+      <style>{".gen-trades-table :is(button,[role=\"button\"]):focus-visible{outline:2px solid #C4B5FD;outline-offset:1px}"}</style>
       <div ref={parentRef} style={S.scrollBox}>
         <div style={S.inner}>
           {/* Header row (sticky) — single grid */}
           <div className="border-b border-border" style={S.headerRow}>
             {COLUMNS.map((col) => {
               const isActive = sort.field === col.key
-              return (
-                <div
-                  key={col.key}
-                  style={S.th(isActive, col.sortable, col.align)}
-                  onClick={col.sortable ? () => setSort(col.key) : undefined}
-                >
+              const headerStyle = {
+                ...S.th(isActive, col.sortable, col.align),
+                background: 'transparent',
+                border: 0,
+                fontFamily: 'inherit',
+                width: '100%',
+              }
+              const label = (
+                <>
                   {col.label}
                   {col.sortable && (
-                    <span style={S.chevron(isActive)}>
+                    <span aria-hidden="true" style={S.chevron(isActive)}>
                       {isActive ? (sort.order === 'asc' ? ' ▲' : ' ▼') : ' ⇅'}
                     </span>
                   )}
-                </div>
+                </>
+              )
+              if (!col.sortable) {
+                return <div key={col.key} style={headerStyle}>{label}</div>
+              }
+              return (
+                <button
+                  key={col.key}
+                  type="button"
+                  style={headerStyle}
+                  aria-sort={isActive ? (sort.order === 'asc' ? 'ascending' : 'descending') : 'none'}
+                  onClick={() => setSort(col.key)}
+                >
+                  {label}
+                </button>
               )
             })}
           </div>
@@ -287,11 +308,20 @@ export default function VirtualizedTradesTable({
               return (
                 <div
                   key={trade.id ?? virtualRow.index}
+                  role={onSelectTrade ? 'button' : undefined}
+                  tabIndex={onSelectTrade ? 0 : undefined}
+                  aria-label={onSelectTrade ? `Abrir operación ${trade.trade_idx ?? virtualRow.index + 1}` : undefined}
                   style={{
                     ...S.row(virtualRow.index % 2 === 1, !!onSelectTrade),
                     top: virtualRow.start,
                   }}
                   onClick={onSelectTrade ? () => onSelectTrade(trade) : undefined}
+                  onKeyDown={onSelectTrade ? (event) => {
+                    if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                      event.preventDefault()
+                      onSelectTrade(trade)
+                    }
+                  } : undefined}
                 >
                   {COLUMNS.map((col) => (
                     <div key={col.key} style={S.td(col.align)}>
