@@ -1399,11 +1399,6 @@ def build_candidate_status_report(
             from backend_nautilus.campaign.contracts import GateResult
             from backend_nautilus.campaign.machine import verify_true_wfo_gate
             try:
-                from backend_nautilus.approval.true_wfo_checkpoint import _check_economics
-                campaign = store.get_campaign_full(campaign_id)
-                out = Path(row['artifact_path']).parent if row['artifact_path'] is not None else None
-                _check_economics(out, details['true_wfo_evidence'],
-                                 json.loads(campaign['brief_json']))
                 verify_true_wfo_gate(store, GateResult(gate_id=gate_id, campaign_id=campaign_id,
                     candidate_id=candidate_id, verdict=Verdict(stored_verdict), artifact_path=row['artifact_path'],
                     artifact_sha256=row['artifact_sha256'], details=details, produced_at_ms=row['produced_at_ms']))

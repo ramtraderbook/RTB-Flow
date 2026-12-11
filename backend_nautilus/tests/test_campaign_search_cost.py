@@ -49,24 +49,31 @@ def test_true_wfo_unverified_history_counts_separately_from_verified_retries(tmp
     from backend_nautilus.campaign.true_wfo import stage_dsr
     db, store = _make_store(tmp_path)
     _seed_campaign(db, 'camp1')
-    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED')
+    _seed_candidate_at(db, 'camp1', 'cand1', 'MINTED', owner_approval_ts_ms=1)
     from backend_nautilus.campaign.authoring import compute_params_sha256
     from backend_nautilus.approval.optimization_checkpoint import plan_digest
     params = {'optimization': {'parameters': {'cooldown_seconds': {'step': 1, 'n_steps': 1}},
                                'max_points': 3, 'shortlist_k': 2},
               'true_wfo': {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}}
+    import hashlib
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
     raw = json.dumps(params)
     approved = compute_params_sha256(raw)
-    store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=? WHERE candidate_id=?',
-                        (raw, approved, 'cand1'))
+    source = b'name: fixture\ncooldown_seconds: 300\nmax_daily_trades: 10\n'
+    yaml_path = tmp_path / 'fixture.yaml'
+    yaml_path.write_bytes(source)
+    grid = build_grid_plan(source, params['optimization']['parameters'], 3, load_strategy=parse_strategy_dict)[0]['plan_sha256']
+    store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=?, yaml_path=?, yaml_sha256=? WHERE candidate_id=?',
+                        (raw, approved, str(yaml_path), hashlib.sha256(source).hexdigest(), 'cand1'))
     store._conn.commit()
-    plan = plan_digest('a' * 64, ('2026-01-01', '2026-04-30'), 'b' * 64, approved)
+    plan = plan_digest(grid, ('2026-01-01', '2026-04-30'), 'b' * 64, approved)
     params['true_wfo']['budget_margin'] = 0.0
     neutral = compute_params_sha256(json.dumps(params))
-    cost_plan = plan_digest('a' * 64, ('2026-01-01', '2026-04-30'), 'b' * 64, neutral)
+    cost_plan = plan_digest(grid, ('2026-01-01', '2026-04-30'), 'b' * 64, neutral)
     base = json.loads(dispatch_trial_identity('d' * 64, '2026-02-01', '2026-02-10', {'execution': {'capital': 1000}}))
     base.update(dispatch_type='replay', point_id='p0000', plan_digest=plan,
-                plan_bound=True, grid_plan_sha256='a' * 64, selection_plan_digest=cost_plan)
+                plan_bound=True, grid_plan_sha256=grid, selection_plan_digest=cost_plan)
     old = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(base), 'selection', 1)
     store.record_dispatch_outcome(old, 'ENGINE_ERROR', 2)
     before = projection(store._conn, 'camp1')

@@ -67,17 +67,26 @@ def _check_economics(out, evidence, brief):
     expected = {'initial_capital': brief_initial_capital(brief), 'leverage': economics['leverage'],
                 'fees_pct': economics['fees_pct'], 'maker_fees_pct': economics['maker_fees_pct'],
                 'slippage_pct': economics['slippage_pct']}
+    # The sealed stage references, not the resumable progress journal, are
+    # the authoritative receipts shared by commit, recovery and reporting.
     refs = []
-    if out is not None:
-        progress = json.loads((out / 'progress.json').read_bytes())
-        steps = progress['steps']
-        if not isinstance(steps, dict) or not steps:
-            raise ValueError('missing child metrics')
-        refs.extend(step['metrics'] for step in steps.values())
     for fold in evidence['folds']:
         refs.extend(fold['cribado'].values())
         refs.extend(run['metrics'] for run in fold['train'].values())
         refs.extend(fold[key]['metrics'] for key in ('legacy_train', 'forward_native', 'forward_legacy') if key in fold)
+    if evidence.get('partial') is True and evidence.get('stopped_at', {}).get('stage') == 'legacy_train':
+        if out is None:
+            raise ValueError('missing partial forward output root')
+        fold = evidence['folds'][-1]
+        point = fold['selection']['winner']['point_id']
+        window = '_'.join(fold['forward_window'])
+        seals = {entry['output_hashes']['metrics'] for entry in fold['started_dispatches']}
+        for model in ('native_bracket', 'bar_close_heuristic'):
+            path = out / model / window / point / 'metrics.json'
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest not in seals:
+                raise ValueError('partial forward metrics seal mismatch')
+            refs.append({'path': str(path), 'sha256': digest})
     if not refs:
         raise ValueError('missing child metrics')
     for ref in refs:
@@ -151,8 +160,6 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
                         raise ValueError('progress identity mismatch')
                     if evidence.get('replay_identity') != identity:
                         raise ValueError('replay identity mismatch')
-                    brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
-                    _check_economics(out, evidence, brief)
                     gate = GateResult(gate_id=GATE_ID, campaign_id=campaign_id, candidate_id=candidate_id,
                         verdict=verdict, artifact_path=str(artifact), artifact_sha256=hashlib.sha256(saved).hexdigest(),
                         details={'plan_digest': digest, 'approved_params_sha256': candidate['approved_params_sha256'],
@@ -202,8 +209,6 @@ def run_checkpoint(*, store, db_path, campaign_id, candidate_id, config_id, conf
             evidence = json.loads(raw)
             verdict = Verdict(evidence['verdict'])
             if verdict in (Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE) and evidence.get('rule') == 'true-wfo-v1':
-                brief = json.loads(store.get_campaign_full(campaign_id)['brief_json'])
-                _check_economics(out, evidence, brief)
                 details['true_wfo_evidence'] = evidence
             else:
                 details['reason'] = evidence.get('reason', 'incomplete true WFO')

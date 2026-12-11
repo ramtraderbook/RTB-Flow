@@ -359,6 +359,9 @@ def verify_true_wfo_gate(store, gate_result):
                                                  read_bytes=lambda path: Path(path).read_bytes())
     if not ok or derived != gate_result.verdict.value:
         raise ValueError(reason or 'recorded verdict mismatch')
+    from backend_nautilus.approval.true_wfo_checkpoint import _check_economics
+    out = Path(gate_result.artifact_path).parent if gate_result.artifact_path is not None else None
+    _check_economics(out, evidence, json.loads(campaign['brief_json']))
 
 
 def apply_gate_result(

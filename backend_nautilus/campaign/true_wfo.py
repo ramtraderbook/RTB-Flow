@@ -368,7 +368,14 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
         approved = {p['point_id']: p['yaml_sha256'] for p in grid}
         approved_points = {p['point_id']: p for p in grid}
         folds = evidence['folds']
-        if 'partial' in evidence and type(evidence['partial']) is not bool:
+        def valid_nested_booleans(value):
+            if isinstance(value, dict):
+                return all((key not in ('partial', 'open_beyond_bound') or type(item) is bool)
+                           and valid_nested_booleans(item) for key, item in value.items())
+            if isinstance(value, list):
+                return all(valid_nested_booleans(item) for item in value)
+            return True
+        if not valid_nested_booleans(evidence):
             return reject('invalid partial flag')
         partial = evidence.get('partial') is True
         if (not isinstance(folds, list) or len(expected['fold_windows']) != 3

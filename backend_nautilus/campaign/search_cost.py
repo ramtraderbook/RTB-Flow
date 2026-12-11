@@ -168,13 +168,32 @@ def _attempts(conn, campaign_id):
 
 def _verified_cost_plans(conn, campaigns):
     """Derive budget-neutral plan identities only from independently bound rows."""
+    from pathlib import Path
     from backend_nautilus.approval.optimization_checkpoint import plan_digest
+    from backend_nautilus.analysis.optimization_grid import build_grid_plan
     from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.campaign.optimization_policy import validate_declaration
+    from backend_nautilus.campaign.store import CampaignStore
+    from backend_nautilus.campaign.true_wfo import pre_mint_base_yaml
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
 
+    class ReadView:
+        _promotion_history = CampaignStore._promotion_history
+        _promotion_link = CampaignStore._promotion_link
+        _get_strategy_config = CampaignStore._get_strategy_config
+        get_strategy_version = CampaignStore.get_strategy_version
+        get_candidate_full = CampaignStore.get_candidate_full
+        list_gate_results = CampaignStore.list_gate_results
+
+        def __init__(self, connection):
+            self._conn = connection
+
+    view = ReadView(conn)
+    grids = {}
     plans = {}
     for campaign in campaigns:
         cid = campaign['campaign_id']
-        rows = conn.execute('''SELECT d.dispatch_id, d.trial_identity, c.params_json, c.approved_params_sha256,
+        rows = conn.execute('''SELECT d.dispatch_id, d.candidate_id, d.trial_identity, c.params_json, c.approved_params_sha256,
                               p.is_from, p.is_to FROM campaign_dispatch_ledger d
                               JOIN campaign_candidates c ON c.candidate_id=d.candidate_id AND c.campaign_id=d.campaign_id
                               JOIN campaigns p ON p.campaign_id=d.campaign_id
@@ -196,6 +215,25 @@ def _verified_cost_plans(conn, campaigns):
                 if not isinstance(approval, str) or not re.fullmatch(r'[0-9a-f]{64}', approval):
                     continue
                 if compute_params_sha256(row['params_json']) != approval:
+                    continue
+                candidate_key = (cid, row['candidate_id'])
+                if candidate_key not in grids:
+                    try:
+                        full = view.get_candidate_full(row['candidate_id'])
+                        if (full is None or full['campaign_id'] != cid or full['owner_approval_ts_ms'] is None
+                                or full['approved_params_sha256'] != approval):
+                            raise ValueError('missing frozen grid approval')
+                        version = view.get_strategy_version(full['yaml_sha256'])
+                        minted = version['yaml_bytes'] if version is not None else Path(full['yaml_path']).read_bytes()
+                        base = pre_mint_base_yaml(view, cid, row['candidate_id'], minted, full['yaml_sha256'])
+                        declarations = json.loads(row['params_json'])
+                        opt = validate_declaration({**declarations['optimization'],
+                                                    'shortlist_k': declarations['optimization'].get('shortlist_k', 2)})
+                        plan, _ = build_grid_plan(base, opt['parameters'], opt['max_points'], load_strategy=parse_strategy_dict)
+                        grids[candidate_key] = plan['plan_sha256']
+                    except Exception:
+                        grids[candidate_key] = None
+                if grid != grids[candidate_key]:
                     continue
                 window = (row['is_from'], row['is_to'])
                 if plan_digest(grid, window, replay, approval) != actual:
