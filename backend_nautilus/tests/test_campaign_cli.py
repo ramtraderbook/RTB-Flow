@@ -16,6 +16,23 @@ from backend_nautilus.tests.test_campaign_library_execution import inputs
 from backend_nautilus.tests.test_campaign_evidence_ingest import evidence, ingest, count
 
 
+def test_watchdog_and_events_commands(monkeypatch, capsys):
+    from tempfile import TemporaryDirectory
+    from scripts import run_campaign
+    from backend_nautilus.campaign.store import CampaignStore
+    with TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / 'campaign.db')
+        runs = StageRunStore(db, lambda: 100, Probe())
+        runs.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 5)
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'watchdog', '--db', db, '--campaign-id', 'campaign', '--now-ms', '105'])
+        assert run_campaign.main() == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result[0]['status'] == 'stalled' and 'lease_expired' in result[0]['reasons']
+        monkeypatch.setattr(sys, 'argv', ['run_campaign.py', 'events', '--db', db, '--campaign-id', 'campaign'])
+        assert run_campaign.main() == 0
+        assert [x['kind'] for x in json.loads(capsys.readouterr().out)] == ['stage_started', 'stall_detected']
+
+
 def test_recommend_wfo_read_only_with_injected_coverage(tmp_path, monkeypatch, capsys):
     from scripts import run_campaign
     from backend_nautilus.campaign import preflight

@@ -57,6 +57,17 @@ def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None):
                     uncertain.append('stage_budget_missing')
                 elif type(created) is int and now_ms - created >= budget:
                     reasons.append('stage_budget_exceeded')
+            if previous is not None and not reasons:
+                previous_reasons = json.loads(previous['payload_json']).get('reasons', [])
+                unresolved = any(item.startswith('invalid_') or item == 'clock_or_timestamp_in_future'
+                                 for item in uncertain)
+                unresolved |= heartbeat_ms is None and 'heartbeat_expired' in previous_reasons
+                unresolved |= run['stage'] not in budgets and 'stage_budget_exceeded' in previous_reasons
+                if not is_active or not unresolved:
+                    store.append_event(campaign_id=run['campaign_id'], candidate_id=run['candidate_id'],
+                        kind='stall_cleared', stage=run['stage'], stage_run_id=run_id,
+                        payload={'attempt': run['attempt'], 'cause': 'run_finished' if not is_active else 'conditions_absent',
+                                 'policy_version': 1}, at_ms=now_ms)
             if is_active and (reasons or uncertain):
                 alert = {'campaign_id': run['campaign_id'], 'candidate_id': run['candidate_id'],
                          'run_id': run_id, 'stage': run['stage'], 'attempt': run['attempt'],
@@ -66,13 +77,8 @@ def evaluate(store, *, now_ms, heartbeat_ms, budgets, campaign_id=None):
                 if reasons and previous is None:
                     event_id = store.append_event(campaign_id=run['campaign_id'], candidate_id=run['candidate_id'],
                         kind='stall_detected', stage=run['stage'], stage_run_id=run_id,
-                        payload=alert, at_ms=now_ms)
+                        payload={key: alert[key] for key in ('attempt', 'status', 'reasons', 'uncertainty', 'policy_version')}, at_ms=now_ms)
                     opened.append((event_id, alert))
-            elif previous is not None and (not is_active or not uncertain):
-                store.append_event(campaign_id=run['campaign_id'], candidate_id=run['candidate_id'],
-                    kind='stall_cleared', stage=run['stage'], stage_run_id=run_id,
-                    payload={'attempt': run['attempt'], 'cause': 'run_finished' if not is_active else 'conditions_absent',
-                             'policy_version': 1}, at_ms=now_ms)
         return alerts
 
     alerts = store._link_transaction(operation, write=True)

@@ -141,12 +141,17 @@ def promote_optimized_version(store: CampaignStore, *, campaign_id: str, candida
     being installed (nor the winner without its evidence)."""
     def insert_evidence():
         if gate_evidence is not None:
-            store._conn.execute(
+            cursor = store._conn.execute(
                 "INSERT INTO campaign_gate_results (campaign_id, candidate_id, gate_id, verdict, "
                 "artifact_path, artifact_sha256, details_json, produced_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (gate_evidence['campaign_id'], gate_evidence['candidate_id'], gate_evidence['gate_id'],
                  gate_evidence['verdict'], gate_evidence['artifact_path'], gate_evidence['artifact_sha256'],
                  gate_evidence['details_json'], gate_evidence['produced_at_ms']))
+            store.append_event(campaign_id=gate_evidence['campaign_id'],
+                candidate_id=gate_evidence['candidate_id'], kind='verdict',
+                stage=gate_evidence['gate_id'],
+                payload={'verdict': gate_evidence['verdict'], 'gate_result_id': cursor.lastrowid},
+                at_ms=gate_evidence['produced_at_ms'])
 
     def operation():
         candidate = store.get_candidate(candidate_id)

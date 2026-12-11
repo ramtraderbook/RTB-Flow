@@ -392,6 +392,20 @@ def test_no_plain_read_method_leaks_oos_dates(_seeded_store, method_name):
     assert _OOS_TO not in rendered, f"{method_name}() leaked oos_to"
 
 
+def test_event_payload_rejects_reserved_dates_and_secrets(_seeded_store):
+    _db_path, store = _seeded_store
+    before = store.list_events('camp1')
+    with pytest.raises(ValueError):
+        store.append_event(campaign_id='camp1', candidate_id='cand1', kind='verdict', stage='oos',
+                           payload={'verdict': 'PASS', 'contents': _OOS_FROM + ' secret'}, at_ms=123)
+    store.record_gate_evidence_only(campaign_id='camp1', candidate_id='cand1', gate_id='oos',
+                                    verdict='ENGINE_ERROR', artifact_path=None, artifact_sha256=None,
+                                    details_json=json.dumps({'raw': _OOS_TO + ' secret'}), produced_at_ms=124)
+    events = store.list_events('camp1')
+    assert len(events) == len(before) + 1
+    assert _OOS_FROM not in str(events) and _OOS_TO not in str(events) and 'secret' not in str(events)
+
+
 def test_list_gate_results_details_json_never_carries_reserved_window_keys(_seeded_store):
     """Explicit `details_json` scan (Finding A, judgment day round 2 de fix
     -- BLOCKER: "extend the enumeration to scan details_json payloads, not

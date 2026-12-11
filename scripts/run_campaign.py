@@ -261,6 +261,13 @@ def main():
     for option in ('db', 'campaign-id', 'candidate-id'):
         listing.add_argument('--' + option, required=True)
     listing.add_argument('--kind', choices=('paper', 'testnet'))
+    watchdog = commands.add_parser('watchdog', description='On-demand diagnostics only; never recovers or relaunches. Alerts do not change exit status.')
+    watchdog.add_argument('--db', required=True)
+    watchdog.add_argument('--campaign-id')
+    watchdog.add_argument('--now-ms', type=int, help='Injected UTC milliseconds; defaults to current time.')
+    events = commands.add_parser('events', description='Read campaign event history; earlier history may be incomplete.')
+    events.add_argument('--db', required=True)
+    events.add_argument('--campaign-id', required=True)
     jobs = commands.add_parser('jobs', description='List durable stage runs.')
     jobs.add_argument('--db', required=True)
     jobs.add_argument('--candidate-id')
@@ -313,6 +320,18 @@ def main():
             result = funnels.status(args.campaign_id)
             if result['funnel'] is None:
                 raise ValueError('campaign funnel not found')
+        elif args.command in ('watchdog', 'events'):
+            if not Path(args.db).is_file():
+                raise ValueError('campaign database not found')
+            with CampaignStore(args.db, read_only=args.command == 'events', create=False) as store:
+                if args.command == 'events':
+                    result = store.list_events(args.campaign_id)
+                else:
+                    from backend_nautilus.campaign.watchdog import evaluate
+                    result = evaluate(store, now_ms=args.now_ms if args.now_ms is not None else int(time.time() * 1000),
+                                      heartbeat_ms=None, budgets={}, campaign_id=args.campaign_id)
+                from backend_nautilus.api.campaign_routes import _redact_items
+                result = _redact_items(store, result)
         elif args.command in ('jobs', 'release-run'):
             if not Path(args.db).is_file():
                 raise ValueError('campaign database not found')

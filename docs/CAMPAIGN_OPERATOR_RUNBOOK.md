@@ -2,6 +2,17 @@
 
 Campaign no lanza sesiones paper ni testnet y no arma mainnet. El PnL de Cribado solo puede ordenar qué puntos reciben Replay en la optimización pre-mint y dentro de cada train de true WFO; nunca decide aprobación ni verdict. `APPROVED_FOR_REAL` es solo evidencia: el armado real sigue la cadena manual separada de cinco gates de `CLAUDE.md`. Una aprobación o exit 0 no garantiza rentabilidad.
 
+## Eventos y watchdog bajo demanda
+
+```sh
+"$PY" -B scripts/run_campaign.py watchdog --db "$DB" --campaign-id "$CAMPAIGN"
+"$PY" -B scripts/run_campaign.py events --db "$DB" --campaign-id "$CAMPAIGN"
+```
+
+`watchdog` evalúa solo al invocarlo, devuelve JSON y sale con código 0 incluso con alertas. Una lease o deadline vencida no demuestra que el proceso haya muerto; `uncertain` señala datos o política insuficientes. El CLI no configura un umbral de heartbeat ni budgets por etapa: declara esa incertidumbre, sin inventar una duración. `--now-ms` permite inspección determinista. Cada apertura de stall se registra una sola vez; una línea de log identifica la alerta nueva. `events` lista el historial; la historia anterior a la instalación puede estar incompleta. `GET /api/campaigns/{campaign_id}/observability` consulta eventos y alertas registradas sin evaluar ni escribir.
+
+El watchdog no cambia estado, claims ni procesos, no cancela ni relanza y no envía mensajes externos. La recuperación sigue siendo manual: verifique identidad de dueño e hijo y siga las reglas existentes de `jobs`/`release-run`; una alerta por sí sola no autoriza liberar ni relanzar.
+
 ## Monte Carlo opcional
 
 Si el brief omite `maker_fees_pct` o `fees_pct`, Monte Carlo usa la tasa correspondiente registrada en `metrics.json` del Replay; si falta allí también, el resultado es INCONCLUSIVE. Una tasa declarada debe coincidir con la del Replay.

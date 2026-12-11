@@ -167,8 +167,10 @@ class CampaignStore:
     @staticmethod
     def _append_event_on_connection(conn, *, campaign_id, candidate_id, kind, stage,
                                     payload, at_ms, stage_run_id=None, dedup_key=None):
-        if not isinstance(payload, dict) or type(at_ms) is not int:
-            raise ValueError('invalid event payload or timestamp')
+        from backend_nautilus.campaign.events import validate_payload
+        if type(at_ms) is not int:
+            raise ValueError('invalid event timestamp')
+        validate_payload(kind, payload)
         encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False)
         conn.execute(CREATE_CAMPAIGN_EVENTS)
         cursor = conn.execute(
@@ -726,7 +728,8 @@ class CampaignStore:
             )
             self.append_event(campaign_id=campaign_id, candidate_id=candidate_id,
                               kind='engine_error' if verdict == 'ENGINE_ERROR' else 'verdict',
-                              stage=gate_id, payload={'verdict': verdict, 'gate_result_id': cursor.lastrowid},
+                              stage=gate_id, payload={'verdict': verdict if verdict in ('PASS', 'FAIL', 'INCONCLUSIVE', 'ENGINE_ERROR') else 'UNKNOWN',
+                                                      'gate_result_id': cursor.lastrowid},
                               at_ms=produced_at_ms)
             self._conn.execute("COMMIT;")
             return cursor.lastrowid

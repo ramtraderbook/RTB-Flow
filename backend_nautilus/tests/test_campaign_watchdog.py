@@ -70,6 +70,21 @@ def test_concurrent_evaluations_open_one_episode():
         assert runs.list_runs() == before
 
 
+def test_heartbeat_clears_lease_when_optional_policies_are_absent():
+    with TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / 'db')
+        clock = [100]
+        runs = StageRunStore(db, lambda: clock[0], Probe())
+        run = runs.claim('campaign', 'candidate', 'replay', 'plan', 'input', 'owner', 5).run
+        with CampaignStore(db) as store:
+            evaluate(store, now_ms=105, heartbeat_ms=None, budgets={})
+            clock[0] = 106
+            runs.heartbeat(run['run_id'], 'owner', 20)
+            result = evaluate(store, now_ms=106, heartbeat_ms=None, budgets={})
+            assert result[0]['status'] == 'uncertain'
+            assert [e['kind'] for e in store.list_events('campaign')].count('stall_cleared') == 1
+
+
 def test_completed_run_clears_an_open_stall():
     with TemporaryDirectory() as tmp:
         db = str(Path(tmp) / 'db')
