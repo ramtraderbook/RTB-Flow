@@ -60,17 +60,20 @@ def test_true_wfo_unverified_history_counts_separately_from_verified_retries(tmp
     store._conn.execute('UPDATE campaign_candidates SET params_json=?, approved_params_sha256=? WHERE candidate_id=?',
                         (raw, approved, 'cand1'))
     store._conn.commit()
-    plan = plan_digest('grid', ('2026-01-01', '2026-04-30'), 'replay-context', approved)
-    base = json.loads(dispatch_trial_identity('same', '2026-02-01', '2026-02-10', {'execution': {'capital': 1000}}))
+    plan = plan_digest('a' * 64, ('2026-01-01', '2026-04-30'), 'b' * 64, approved)
+    params['true_wfo']['budget_margin'] = 0.0
+    neutral = compute_params_sha256(json.dumps(params))
+    cost_plan = plan_digest('a' * 64, ('2026-01-01', '2026-04-30'), 'b' * 64, neutral)
+    base = json.loads(dispatch_trial_identity('d' * 64, '2026-02-01', '2026-02-10', {'execution': {'capital': 1000}}))
     base.update(dispatch_type='replay', point_id='p0000', plan_digest=plan,
-                plan_bound=True, grid_plan_sha256='grid', selection_plan_digest='producer-metadata')
+                plan_bound=True, grid_plan_sha256='a' * 64, selection_plan_digest=cost_plan)
     old = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(base), 'selection', 1)
     store.record_dispatch_outcome(old, 'ENGINE_ERROR', 2)
     before = projection(store._conn, 'camp1')
     returns = [0.01, -0.02, 0.03, -0.01, 0.02]
     dsr_before = stage_dsr(returns, before['selection_trials'])
     for i, role in enumerate(('native', 'legacy_bar_exits')):
-        value = {**base, 'exit_model': role, 'replay_identity': 'replay-context',
+        value = {**base, 'exit_model': role, 'replay_identity': 'b' * 64,
                  'output_hashes': {'metrics': str(i) * 64}}
         did = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(value), 'selection', 3 + i)
         store.record_dispatch_outcome(did, 'PASS', 5 + i)

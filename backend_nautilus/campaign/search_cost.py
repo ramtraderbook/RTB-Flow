@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 
 from backend_nautilus.campaign.store import _open_db
@@ -184,9 +185,16 @@ def _verified_cost_plans(conn, campaigns):
                 if payload.get('plan_bound') is not True:
                     continue
                 grid, replay, actual = (payload[k] for k in ('grid_plan_sha256', 'replay_identity', 'plan_digest'))
-                if not all(isinstance(value, str) and value for value in (grid, replay, actual)):
+                if not all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+                           for value in (grid, replay, actual, payload.get('yaml_sha256'))):
+                    continue
+                hint = payload.get('selection_plan_digest')
+                if ('selection_plan_digest' in payload
+                        and (not isinstance(hint, str) or not re.fullmatch(r'[0-9a-f]{64}', hint))):
                     continue
                 approval = row['approved_params_sha256']
+                if not isinstance(approval, str) or not re.fullmatch(r'[0-9a-f]{64}', approval):
+                    continue
                 if compute_params_sha256(row['params_json']) != approval:
                     continue
                 window = (row['is_from'], row['is_to'])
@@ -195,7 +203,10 @@ def _verified_cost_plans(conn, campaigns):
                 params = json.loads(row['params_json'])
                 params['true_wfo']['budget_margin'] = 0.0
                 neutral = compute_params_sha256(json.dumps(params))
-                plans[(cid, row['dispatch_id'])] = plan_digest(grid, window, replay, neutral)
+                budget_free = plan_digest(grid, window, replay, neutral)
+                if hint is not None and hint != budget_free:
+                    continue
+                plans[(cid, row['dispatch_id'])] = budget_free
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
     return plans
@@ -234,7 +245,15 @@ def projection(conn, campaign_id):
                 # No row may inherit another dispatch's verified binding.
                 identity = _digest({'unverified_true_wfo_dispatch': [cid, row['dispatch_id']]})
             elif row['trial_identity'].startswith('{'):
-                payload = json.loads(row['trial_identity'])
+                try:
+                    payload = json.loads(row['trial_identity'])
+                    _digest(payload)
+                except (TypeError, ValueError, OverflowError):
+                    identity = _digest({'unprojectable_dispatch': [cid, row['dispatch_id']]})
+                    identities.add(identity)
+                    if row['stage'] in stages:
+                        stages[row['stage']].add(identity)
+                    continue
                 if isinstance(payload, dict):
                     if row['stage'] == 'optimization':
                         payload.pop('plan_digest', None)

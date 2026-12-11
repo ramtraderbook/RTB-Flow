@@ -256,9 +256,9 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
     with sqlite3.connect(inputs['db_path']) as db:
         db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?, "
                    "approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
-    monkeypatch.setattr(execution.true_wfo_checkpoint, 'replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(execution.true_wfo_checkpoint, 'replay_identity', lambda *_: 'a' * 64)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'a' * 64)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'a' * 64)
     provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                   'cache_code_hash': 'hash', 'nautilus_version': 'test'}
     monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
@@ -283,7 +283,7 @@ def test_true_wfo_real_checkpoint_with_stubbed_wrapper_and_driver(inputs, monkey
                     'max_drawdown_abs': 1, 'result_class': 'SCREENING' if crib else 'VALIDATED',
                     'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill',
                     'exit_model': 'bar_close_heuristic' if '--legacy-bar-exits' in cmd else 'native_bracket',
-                    'native_open_trades': 0, 'initial_capital': 1000, 'leverage': 5,
+                    'native_open_trades': 0, 'initial_capital': 1000.0, 'leverage': 5,
                     'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
                 provenance = wrapper.engine_identity()
                 metrics['indicator_engine'] = provenance['indicator_engine']

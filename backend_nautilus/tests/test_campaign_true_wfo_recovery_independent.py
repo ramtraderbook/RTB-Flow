@@ -229,9 +229,9 @@ def test_library_recovers_after_owner_death_with_real_stage_store(inputs, monkey
         db.execute("UPDATE campaign_candidates SET state='WFO_PASSED', yaml_sha256=?, params_json=?, approved_params_sha256=?, owner_approval_ts_ms=1", (version, params, compute_params_sha256(params)))
     monkeypatch.setattr(execution, 'verified_dual_wfo', lambda *args: True)
     monkeypatch.setattr(execution, 'run_preflight', lambda *args, **kwargs: {'ok': True, 'items': []})
-    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'a' * 64)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'a' * 64)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'a' * 64)
     provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'}, 'cache_code_hash': 'hash', 'nautilus_version': 'test'}
     monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
     monkeypatch.setattr(sys.modules[ChildRunner.__module__], 'wrapper', wrapper)
@@ -246,7 +246,7 @@ def test_library_recovers_after_owner_death_with_real_stage_store(inputs, monkey
             result = super().__call__(command)
             path = Path(command[command.index('--output') + 1], 'metrics.json')
             metrics = json.loads(path.read_bytes())
-            metrics.update(initial_capital=1000, leverage=5, fees_pct=0.055, maker_fees_pct=0.02, slippage_pct=0.01)
+            metrics.update(initial_capital=1000.0, leverage=5, fees_pct=0.055, maker_fees_pct=0.02, slippage_pct=0.01)
             if case == 'fail' and '--use-nautilus-cache' not in command:
                 metrics['total_pnl_haircut'] = -10
             path.write_text(json.dumps(metrics))

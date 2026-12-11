@@ -85,6 +85,9 @@ def _stage_fixture(tmp_path, *, forward=8, grid=None, no_winner=False):
               [{'point_id': 'p0000', 'yaml_sha256': hashlib.sha256(b'fixture').hexdigest(), 'params': {'x': 1}},
                {'point_id': 'p0001', 'yaml_sha256': 'b' * 64, 'params': {'x': 2}}])
     def ref(name, value):
+        if isinstance(value, dict) and 'result_class' in value:
+            value = {**value, 'initial_capital': 500.0, 'leverage': 5,
+                     'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
         raw, digest = _seal(value)
         path = tmp_path / name
         path.write_bytes(raw)

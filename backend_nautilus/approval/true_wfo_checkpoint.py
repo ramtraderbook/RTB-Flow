@@ -51,23 +51,35 @@ def work_dir(results_root, campaign_id, candidate_id, digest):
     return path
 
 
+def _strict_economic_equal(actual, expected):
+    """Compare numeric values without coercion or signed-zero loss."""
+    return (type(actual) in (int, float) and type(actual) is type(expected)
+            and math.isfinite(actual) and math.isfinite(expected)
+            and (actual != 0 or math.copysign(1.0, actual) == math.copysign(1.0, expected))
+            and actual == expected)
+
+
 def _check_economics(out, evidence, brief):
     """Check every persisted child receipt, including steps reused on a retry."""
     brief_execution_argv(brief, stage='replay')
-    execution = brief.get('execution', {})
-    expected = {'initial_capital': brief.get('reference_capital', execution.get('capital', 500.0)),
-                'leverage': execution.get('leverage', 5), 'fees_pct': execution.get('fees_pct', 0.055),
-                'maker_fees_pct': execution.get('maker_fees_pct', 0.02),
-                'slippage_pct': execution.get('slippage_pct', 0.01)}
-    progress = json.loads((out / 'progress.json').read_bytes())
-    steps = progress['steps']
-    if not isinstance(steps, dict) or not steps:
-        raise ValueError('missing child metrics')
-    refs = [step['metrics'] for step in steps.values()]
+    from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
+    economics = brief_trial_economics(brief)
+    expected = {'initial_capital': brief_initial_capital(brief), 'leverage': economics['leverage'],
+                'fees_pct': economics['fees_pct'], 'maker_fees_pct': economics['maker_fees_pct'],
+                'slippage_pct': economics['slippage_pct']}
+    refs = []
+    if out is not None:
+        progress = json.loads((out / 'progress.json').read_bytes())
+        steps = progress['steps']
+        if not isinstance(steps, dict) or not steps:
+            raise ValueError('missing child metrics')
+        refs.extend(step['metrics'] for step in steps.values())
     for fold in evidence['folds']:
         refs.extend(fold['cribado'].values())
         refs.extend(run['metrics'] for run in fold['train'].values())
         refs.extend(fold[key]['metrics'] for key in ('legacy_train', 'forward_native', 'forward_legacy') if key in fold)
+    if not refs:
+        raise ValueError('missing child metrics')
     for ref in refs:
         raw = Path(ref['path']).read_bytes()
         if hashlib.sha256(raw).hexdigest() != ref['sha256']:
@@ -78,7 +90,7 @@ def _check_economics(out, evidence, brief):
             if key == 'maker_fees_pct' and metrics.get('result_class') == 'SCREENING':
                 continue
             actual = metrics.get(key)
-            if type(actual) not in (int, float) or not math.isfinite(actual) or actual != value:
+            if not _strict_economic_equal(actual, value):
                 raise ValueError(f'child economics mismatch: {key}')
 
 

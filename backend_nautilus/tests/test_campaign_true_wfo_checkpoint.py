@@ -31,9 +31,9 @@ def env(tmp_path, monkeypatch):
     store._conn.execute('UPDATE campaign_candidates SET params_json=?, yaml_path=? WHERE candidate_id=?',
                         (params, str(minted), 'd'))
     store._conn.commit()
-    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'identity')
-    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'identity')
+    monkeypatch.setattr(checkpoint, 'replay_identity', lambda *_: 'a' * 64)
+    monkeypatch.setattr('backend_nautilus.campaign.oat_policy.replay_identity', lambda *_: 'a' * 64)
+    monkeypatch.setattr(wrapper, 'replay_identity', lambda *_: 'a' * 64)
     provenance = {'indicator_engine': {'selection': 'python', 'artifact_sha256': 'python'},
                   'cache_code_hash': 'hash', 'nautilus_version': 'test'}
     monkeypatch.setattr(wrapper, 'engine_identity', lambda: provenance)
@@ -78,7 +78,7 @@ class WrapperRunner:
                        'result_class': 'SCREENING' if crib else 'VALIDATED',
                        'execution_mode': 'compat_fixed_slippage' if crib else 'nautilus_trade_fill',
                        'exit_model': model, 'native_open_trades': 0,
-                       'initial_capital': 501 if self.mismatch else 500, 'leverage': 5,
+                       'initial_capital': 501.0 if self.mismatch else 500.0, 'leverage': 5,
                        'fees_pct': 0.055, 'maker_fees_pct': 0.02, 'slippage_pct': 0.01}
             provenance = wrapper.engine_identity()
             metrics['indicator_engine'] = provenance['indicator_engine']
