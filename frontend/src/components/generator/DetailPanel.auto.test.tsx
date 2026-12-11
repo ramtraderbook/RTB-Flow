@@ -16,11 +16,12 @@ it('labels AUTO screening detail and returns to results without removing existin
   expect(header.getByText('Cribado aprox.')).toBeInTheDocument()
   expect(header.getByText('LONG')).toBeInTheDocument()
   expect(header.getByText('5m')).toBeInTheDocument()
-  const screening = screen.getByRole('region', { name: 'Cribado (aproximado)' })
+  const screening = screen.getByRole('region', { name: 'Métricas' })
   expect(screening).toHaveTextContent('aprox. (Cribado)')
   expect(screening).toHaveTextContent('no constituyen aprobación financiera')
+  expect(screening).not.toHaveTextContent('Cribado (aproximado)')
   expect(within(screening).getByText('1,25')).toBeInTheDocument()
-  expect(screen.getByRole('region', { name: 'Equity Curve' })).toHaveTextContent('aprox. (Cribado)')
+  expect(screen.getByRole('region', { name: 'Curva de equity' })).toHaveTextContent('aprox. (Cribado)')
   expect(screen.getByRole('button', { name: 'Ver operaciones' })).toBeInTheDocument()
   for (const name of ['Copiar', 'Descargar YAML', 'Save en Prod', 'Cerrar']) expect(screen.getByRole('button', { name, exact: true })).toBeInTheDocument()
   expect(screen.queryByRole('region', { name: 'Replay Nautilus (fresco)' })).not.toBeInTheDocument()
@@ -31,7 +32,7 @@ it('labels AUTO screening detail and returns to results without removing existin
 it('keeps fresh Replay evidence separate from approximate metrics', () => {
   const replay_approval = { verdict: 'REJECTED', checks: [{ filter: 'min_pf', observed: 0.7, required: 1, comparison: '>=', passed: false }] }
   render(<DetailPanel strategy={{ ...strategy, fitness_json: { replay_approval } }} />)
-  const screening = screen.getByRole('region', { name: 'Cribado (aproximado)' })
+  const screening = screen.getByRole('region', { name: 'Métricas' })
   const replay = screen.getByRole('region', { name: 'Replay Nautilus (fresco)' })
   expect(within(replay).getByTestId('replay-approval')).toHaveTextContent('RECHAZADA')
   expect(replay).toHaveTextContent('0,70')

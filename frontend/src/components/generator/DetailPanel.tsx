@@ -27,6 +27,14 @@ const ddColor    = (v: any) => { const a = Math.abs(v || 0); return a < 5 ? '#4a
 const fitColor   = (v: any) => v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171'
 const sharpeColor= (v: any) => v >= 1 ? '#4ade80' : v >= 0 ? '#fbbf24' : '#f87171'
 const pnlColor   = (v: any) => (v || 0) >= 0 ? '#4ade80' : '#f87171'
+const READABLE = '#c4cce4'
+const READABLE_SIZE = 12
+
+const fmtMoney = (v: any) => {
+  if (v == null) return '—'
+  const sign = v > 0 ? '+' : v < 0 ? '-' : ''
+  return `${sign}$${formatNumber(Math.abs(v), 2)}`
+}
 
 function fmtLabel(ms: any) {
   if (!ms) return ''
@@ -48,10 +56,10 @@ function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
       borderRadius: 4,
       padding: '6px 10px',
       fontFamily: 'monospace',
-      fontSize: 11,
+      fontSize: READABLE_SIZE,
       minWidth: 120,
     }}>
-      {pt.label && <div style={{ color: '#6b7280', marginBottom: 3 }}>{pt.label}</div>}
+      {pt.label && <div style={{ color: READABLE, marginBottom: 3 }}>{pt.label}</div>}
       <div style={{ color: '#93c5fd' }}>Equity: <b>${fmt(pt.equity)}</b></div>
       {pt.drawdown_pct != null && (
         <div style={{ color: pt.drawdown_pct < -5 ? '#f87171' : '#fbbf24' }}>
@@ -75,8 +83,8 @@ function MetricCard({ label, value, color }: { label?: any; value?: any; color?:
       borderRadius: 4,
       padding: '6px 10px',
     }}>
-      <div style={{ color: '#6b7280', fontSize: 10, marginBottom: 2 }}>{label}</div>
-      <div style={{ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 12, fontFamily: 'monospace' }}>
+      <div style={{ color: READABLE, fontSize: READABLE_SIZE, marginBottom: 2 }}>{label}</div>
+      <div style={{ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 13, fontFamily: 'monospace', fontVariantNumeric: 'tabular-nums' }}>
         {value}
       </div>
     </div>
@@ -88,28 +96,28 @@ function MetricCard({ label, value, color }: { label?: any; value?: any; color?:
 function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
   const rows = [
     [
-      { label: 'Net Profit',      value: `$${fmt(s.net_profit)}`,              color: pnlColor(s.net_profit) },
-      { label: 'Profit Factor',   value: fmtRatio(s.profit_factor),            color: pfColor(s.profit_factor) },
-      { label: 'Win Rate',        value: fmtPct(s.win_rate),                   color: wrColor(s.win_rate) },
-      { label: 'Max Drawdown',    value: `${fmt(s.max_drawdown_pct, 1)}%`,     color: ddColor(s.max_drawdown_pct) },
+      { label: 'Beneficio neto', value: fmtMoney(s.net_profit),             color: pnlColor(s.net_profit) },
+      { label: 'Factor de beneficio', value: fmtRatio(s.profit_factor),        color: pfColor(s.profit_factor) },
+      { label: 'Aciertos (%)',    value: fmtPct(s.win_rate),                   color: wrColor(s.win_rate) },
+      { label: 'Drawdown máximo', value: `${fmt(s.max_drawdown_pct, 1)}%`, color: ddColor(s.max_drawdown_pct) },
     ],
     [
-      { label: 'Ret / DD',        value: fmt(s.ret_dd_ratio),                  color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280' },
+      { label: 'Retorno / DD',   value: fmt(s.ret_dd_ratio),                  color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : READABLE },
       { label: 'Sharpe',          value: fmt(fit?.sharpe),                     color: sharpeColor(fit?.sharpe) },
       { label: 'Sortino',         value: fmtRatio(fit?.sortino),               color: isInfMetric(fit?.sortino) ? (fit?.sortino < 0 ? '#f87171' : '#4ade80') : sharpeColor(fit?.sortino) },
-      { label: 'Stability (R²)',  value: fmt(fit?.stability, 3),               color: (fit?.stability || 0) > 0.7 ? '#4ade80' : '#fbbf24' },
+      { label: 'Estabilidad (R²)', value: fmt(fit?.stability, 3),             color: (fit?.stability || 0) > 0.7 ? '#4ade80' : '#fbbf24' },
     ],
     [
-      { label: 'Trades',          value: s.total_trades ?? '—',                color: (s.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24' },
-      { label: 'Avg Trade',       value: `$${fmt(fit?.avg_trade_pnl)}`,        color: pnlColor(fit?.avg_trade_pnl) },
-      { label: 'Avg Duration',    value: fit?.avg_duration_minutes ? `${fmt(fit.avg_duration_minutes, 0)}m` : '—', color: '#e5e7eb' },
-      { label: 'Payout Ratio',    value: fmt(fit?.payout_ratio),               color: '#e5e7eb' },
+      { label: 'Operaciones',     value: s.total_trades ?? '—',                color: (s.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24' },
+      { label: 'Operación media', value: fmtMoney(fit?.avg_trade_pnl),       color: pnlColor(fit?.avg_trade_pnl) },
+      { label: 'Duración media', value: fit?.avg_duration_minutes ? `${fmt(fit.avg_duration_minutes, 0)} min` : '—', color: '#e5e7eb' },
+      { label: 'Ratio de pago',   value: fmt(fit?.payout_ratio),               color: '#e5e7eb' },
     ],
     [
-      { label: 'Stagnation',      value: fmtPct(s.stagnation_pct),             color: (s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24' },
-      { label: 'Max Consec Loss', value: fit?.max_consecutive_losses ?? '—',   color: (fit?.max_consecutive_losses || 0) <= 5 ? '#e5e7eb' : '#fbbf24' },
-      { label: 'Period (days)',   value: fit?.period_days ?? '—',              color: '#e5e7eb' },
-      { label: 'Fitness Score',   value: fmt(s.fitness_score, 3),              color: fitColor(s.fitness_score) },
+      { label: 'Estancamiento',   value: fmtPct(s.stagnation_pct),             color: (s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24' },
+      { label: 'Máx. pérdidas consecutivas', value: fit?.max_consecutive_losses ?? '—', color: (fit?.max_consecutive_losses || 0) <= 5 ? '#e5e7eb' : '#fbbf24' },
+      { label: 'Período (días)', value: fit?.period_days ?? '—',            color: '#e5e7eb' },
+      { label: 'Puntuación de fitness', value: fmt(s.fitness_score, 3),        color: fitColor(s.fitness_score) },
     ],
   ]
 
@@ -142,8 +150,8 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
 
   if (data.length === 0) {
     return (
-      <div style={{ textAlign: 'center', color: '#4b5563', padding: '24px 0', fontSize: 11 }}>
-        Sin datos de equity curve
+      <div style={{ textAlign: 'center', color: READABLE, padding: '24px 0', fontSize: READABLE_SIZE }}>
+        Sin datos de curva de equity
       </div>
     )
   }
@@ -170,12 +178,12 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
         <XAxis
           dataKey="label"
           stroke="#374151"
-          tick={{ fill: '#4b5563', fontSize: 9 }}
+          tick={{ fill: READABLE, fontSize: READABLE_SIZE }}
           interval="preserveStartEnd"
         />
         <YAxis
           stroke="#374151"
-          tick={{ fill: '#4b5563', fontSize: 9 }}
+          tick={{ fill: READABLE, fontSize: READABLE_SIZE }}
           domain={[yMin, yMax]}
           tickFormatter={(v) => `$${formatNumber(v, 0)}`}
           width={52}
@@ -198,11 +206,22 @@ function EquityCurveChart({ equityCurve, initialCapital }: { equityCurve?: any[]
 
 // ── Sección 3: Exit Reasons ───────────────────────────────────────────────────
 
+const EXIT_LABELS: Record<string, string> = {
+  stop_loss: 'Stop loss',
+  take_profit: 'Take profit',
+  take_profit_1: 'Take profit 1',
+  take_profit_2: 'Take profit 2',
+  trailing_stop: 'Trailing stop',
+  liquidation: 'Liquidación',
+  context_invalidation: 'Invalidación de contexto',
+  time_exit: 'Salida por tiempo',
+}
+
 function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   if (!exitReasons || Object.keys(exitReasons).length === 0) {
     return (
-      <div style={{ color: '#4b5563', fontSize: 11, padding: '8px 0' }}>
-        Sin datos de exit reasons
+      <div style={{ color: READABLE, fontSize: READABLE_SIZE, padding: '8px 0' }}>
+        Sin datos de motivos de salida
       </div>
     )
   }
@@ -218,18 +237,16 @@ function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
         const barWidth = maxCount > 0 ? (stats.count / maxCount) * 100 : 0
         const wrC = wrColor(stats.win_rate || 0)
         const pnlC = pnlColor(stats.total_pnl || 0)
-        const reasonLabel = reason
-          .replace(/_/g, ' ')
-          .replace(/\b\w/g, (c) => c.toUpperCase())
+        const reasonLabel = EXIT_LABELS[reason] || reason.replace(/_/g, ' ')
 
         return (
           <div key={reason}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-              <span style={{ color: '#9ca3af', fontSize: 10, fontFamily: 'monospace' }}>
+              <span style={{ color: READABLE, fontSize: READABLE_SIZE, fontFamily: 'monospace' }}>
                 {reasonLabel}
               </span>
-              <div style={{ display: 'flex', gap: 10, fontSize: 10, fontFamily: 'monospace' }}>
-                <span style={{ color: '#6b7280' }}>{stats.count} trades</span>
+              <div style={{ display: 'flex', gap: 10, fontSize: READABLE_SIZE, fontFamily: 'monospace', fontVariantNumeric: 'tabular-nums' }}>
+                <span style={{ color: READABLE }}>{stats.count} operaciones</span>
                 <span style={{ color: wrC }}>WR {fmt(stats.win_rate, 1)}%</span>
                 <span style={{ color: pnlC }}>PnL {fmtSign(stats.total_pnl)}</span>
               </div>
@@ -286,19 +303,19 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; st
           {copied ? 'Copiado!' : 'Copiar'}
         </button>
         <button
-          style={btnStyle('#6b7280')}
+          style={btnStyle(READABLE)}
           onClick={() => downloadYaml(strategyId, strategyName)}
         >
           Descargar YAML
         </button>
         <button
-          style={btnStyle(confirmSave ? '#fbbf24' : saving ? '#6b7280' : '#4ade80')}
+          style={btnStyle(confirmSave ? '#fbbf24' : saving ? READABLE : '#4ade80')}
           onClick={handleSave}
           disabled={saving}
         >
           {saving ? '...' : confirmSave ? 'Confirmar Save' : 'Save en Prod'}
         </button>
-        <button style={{ ...btnStyle('#6b7280'), marginLeft: 'auto' }} onClick={onClose}>
+        <button style={{ ...btnStyle(READABLE), marginLeft: 'auto' }} onClick={onClose}>
           Cerrar
         </button>
       </div>
@@ -309,7 +326,8 @@ function YamlPanel({ yaml, strategyId, strategyName, onClose }: { yaml?: any; st
         borderRadius: 4,
         padding: '10px 12px',
         fontFamily: 'monospace',
-        fontSize: 10,
+        fontSize: READABLE_SIZE,
+        color: '#e2e8f0',
         maxHeight: 260,
         overflowY: 'auto',
         whiteSpace: 'pre',
@@ -329,7 +347,7 @@ function btnStyle(color: any): Record<string, any> {
     color,
     padding: '2px 8px',
     fontFamily: 'monospace',
-    fontSize: 10,
+    fontSize: READABLE_SIZE,
     cursor: 'pointer',
   }
 }
@@ -339,8 +357,8 @@ function btnStyle(color: any): Record<string, any> {
 function SectionHeader({ title }: { title?: any }) {
   return (
     <div style={{
-      color: '#6b7280',
-      fontSize: 10,
+      color: READABLE,
+      fontSize: READABLE_SIZE,
       fontWeight: 'bold',
       letterSpacing: '0.1em',
       textTransform: 'uppercase',
@@ -404,7 +422,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
             background: '#78350f44',
             border: '1px solid #f59e0b88',
             color: '#fbbf24',
-            fontSize: 11,
+            fontSize: READABLE_SIZE,
             lineHeight: 1.4,
           }}
         >
@@ -416,16 +434,16 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
               background: '#78350f88',
               border: '1px solid #f59e0b',
               color: '#fbbf24',
-              fontSize: 9,
+              fontSize: READABLE_SIZE,
               fontWeight: 'bold',
               letterSpacing: '0.04em',
               marginRight: 6,
             }}
           >
-            SCREENING
+            Cribado
           </span>
-          Net Profit, Win Rate and per-trade PnL are APPROXIMATE (5m bar-close, not
-          tick-by-tick). Re-run a fresh replay to confirm edge before promoting.
+          aprox. (Cribado). Beneficio neto, tasa de acierto y PnL por operación son aproximados
+          (cierre de vela de 5m, no tick a tick). Volvé a correr un Replay fresco para confirmar el edge antes de promover.
         </div>
       )}
 
@@ -439,7 +457,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
             background: '#450a0a',
             border: '1px solid #ef4444',
             color: '#fca5a5',
-            fontSize: 11,
+            fontSize: READABLE_SIZE,
             lineHeight: 1.4,
           }}
         >
@@ -451,22 +469,21 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
               background: '#7f1d1d',
               border: '1px solid #ef4444',
               color: '#fca5a5',
-              fontSize: 9,
+              fontSize: READABLE_SIZE,
               fontWeight: 'bold',
               letterSpacing: '0.04em',
               marginRight: 6,
             }}
           >
-            💀 LIQUIDATED
+            LIQUIDADA
           </span>
-          The account was LIQUIDATED (equity floored to zero) during this backtest — a
-          wipeout, not a recoverable drawdown. Discard this strategy.
+          La cuenta fue liquidada (el equity quedó en cero) durante este backtest: es una quiebra, no un drawdown recuperable. Descartá esta estrategia.
         </div>
       )}
 
-      <section className="gen-detail-card gen-auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
-        <SectionHeader title={isScreening ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
-        {isScreening && <p>Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</p>}
+      <section className="gen-detail-card gen-auto-metrics" aria-label="Métricas">
+        <SectionHeader title="Métricas" />
+        {isScreening && <p>aprox. (Cribado). Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</p>}
         <MetricsGrid s={strategy} fit={fit} />
       </section>
 
@@ -475,18 +492,21 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
         {hasApproval ? <ReplayApprovalTable approval={approval} /> : <p>Replay vinculado: {replayRunId} · veredicto no disponible.</p>}
       </section>}
 
-      <section className="gen-detail-card" aria-label="Equity Curve">
-        <SectionHeader title={isScreening ? 'Equity Curve · aprox. (Cribado)' : 'Equity Curve'} />
+      <section className="gen-detail-card" aria-label="Curva de equity">
+        <SectionHeader title="Curva de equity" />
+        {isScreening && <p>aprox. (Cribado)</p>}
         <EquityCurveChart equityCurve={equityCurve} initialCapital={initialCapital} />
       </section>
 
-      <section className="gen-detail-card" aria-label="Exit Reasons">
-        <SectionHeader title={isScreening ? 'Exit Reasons · aprox. (Cribado)' : 'Exit Reasons'} />
+      <section className="gen-detail-card" aria-label="Motivos de salida">
+        <SectionHeader title="Motivos de salida" />
+        {isScreening && <p>aprox. (Cribado)</p>}
         <ExitReasonsPanel exitReasons={exitReasons} />
       </section>
 
       <section className="gen-detail-card" aria-label="Operaciones">
-        <SectionHeader title={isScreening ? 'Operaciones · aprox. (Cribado)' : 'Operaciones'} />
+        <SectionHeader title="Operaciones" />
+        {isScreening && <p>aprox. (Cribado)</p>}
         <button type="button" className="gen-results-detail" onClick={() => setShowTrades(!showTrades)}>{showTrades ? 'Ocultar operaciones' : 'Ver operaciones'}</button>
         {showTrades && <StrategyTradesPanel strategyId={strategy?.id} strategyName={strategy?.strategy_name} onClose={() => setShowTrades(false)} />}
       </section>

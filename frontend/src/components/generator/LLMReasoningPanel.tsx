@@ -7,6 +7,9 @@ import {
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor } from '../../utils/metricFormat'
 
+const READABLE = '#c4cce4'
+const READABLE_SIZE = 12
+
 const S: Record<string, any> = {
   panel: {
     background: '#0a0f1a',
@@ -26,16 +29,16 @@ const S: Record<string, any> = {
     gap: 12,
   },
   title: { color: '#93c5fd', fontWeight: 'bold', fontSize: 13 },
-  subtitle: { fontSize: 10, marginLeft: 10 },
+  subtitle: { color: READABLE, fontSize: READABLE_SIZE, marginLeft: 10 },
   tabs: { display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' },
   tab: (active) => ({
     background: active ? '#1e293b' : 'transparent',
-    color: active ? '#f9fafb' : '#6b7280',
+    color: active ? '#f9fafb' : READABLE,
     border: '1px solid',
     borderColor: active ? '#3b82f6' : '#374151',
     borderRadius: 4,
     padding: '4px 10px',
-    fontSize: 11,
+    fontSize: READABLE_SIZE,
     fontFamily: 'monospace',
     cursor: 'pointer',
   }),
@@ -50,11 +53,11 @@ const S: Record<string, any> = {
     borderRadius: 4,
     padding: '6px 10px',
   },
-  metricLabel: { color: '#6b7280', fontSize: 10, marginBottom: 2 },
-  metricValue: (color) => ({ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 12 }),
+  metricLabel: { color: READABLE, fontSize: READABLE_SIZE, marginBottom: 2 },
+  metricValue: (color) => ({ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 13, fontFamily: 'monospace', fontVariantNumeric: 'tabular-nums' }),
   sectionHeader: {
-    color: '#6b7280',
-    fontSize: 10,
+    color: READABLE,
+    fontSize: READABLE_SIZE,
     fontWeight: 'bold',
     letterSpacing: '0.1em',
     textTransform: 'uppercase',
@@ -105,7 +108,7 @@ const S: Record<string, any> = {
     marginBottom: 8,
     whiteSpace: 'pre-wrap',
   },
-  empty: { color: '#4b5563', fontSize: 11, padding: '8px 0' },
+  empty: { color: READABLE, fontSize: READABLE_SIZE, padding: '8px 0' },
   reasonRow: { display: 'flex', flexDirection: 'column', gap: 5 },
 }
 
@@ -143,10 +146,10 @@ function ChartTooltip({ active, payload }: { active?: any; payload?: any }) {
       borderRadius: 4,
       padding: '6px 10px',
       fontFamily: 'monospace',
-      fontSize: 11,
+      fontSize: READABLE_SIZE,
       minWidth: 120,
     }}>
-      {pt.label && <div style={{ color: '#6b7280', marginBottom: 3 }}>{pt.label}</div>}
+      {pt.label && <div style={{ color: READABLE, marginBottom: 3 }}>{pt.label}</div>}
       <div style={{ color: '#93c5fd' }}>Equity: <b>${fmt(pt.equity)}</b></div>
       {pt.drawdown_pct != null && (
         <div style={{ color: pt.drawdown_pct < -5 ? '#f87171' : '#fbbf24' }}>
@@ -230,9 +233,20 @@ function HypothesisPanel({ hypothesis }: { hypothesis?: any }) {
   )
 }
 
+const EXIT_LABELS: Record<string, string> = {
+  stop_loss: 'Stop loss',
+  take_profit: 'Take profit',
+  take_profit_1: 'Take profit 1',
+  take_profit_2: 'Take profit 2',
+  trailing_stop: 'Trailing stop',
+  liquidation: 'Liquidación',
+  context_invalidation: 'Invalidación de contexto',
+  time_exit: 'Salida por tiempo',
+}
+
 function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
   if (!exitReasons || Object.keys(exitReasons).length === 0) {
-    return <div style={S.empty}>Sin datos de exit reasons</div>
+    return <div style={S.empty}>Sin datos de motivos de salida</div>
   }
 
   const entries: [string, any][] = Object.entries(exitReasons).sort((a: any, b: any) => (b[1]?.count || 0) - (a[1]?.count || 0))
@@ -245,13 +259,13 @@ function ExitReasonsPanel({ exitReasons }: { exitReasons?: any }) {
         const winRate = stats?.win_rate ?? null
         const totalPnl = stats?.total_pnl ?? null
         const barWidth = ((count ?? 0) / maxCount) * 100
-        const label = reason.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+        const label = EXIT_LABELS[reason] || reason.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
         return (
           <div key={reason}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-              <span style={{ color: '#9ca3af', fontSize: 10 }}>{label}</span>
-              <div style={{ display: 'flex', gap: 10, fontSize: 10 }}>
-                <span style={{ color: '#6b7280' }}>{count ?? '—'} trades</span>
+              <span style={{ color: READABLE, fontSize: READABLE_SIZE }}>{label}</span>
+              <div style={{ display: 'flex', gap: 10, fontSize: READABLE_SIZE, fontVariantNumeric: 'tabular-nums' }}>
+                <span style={{ color: READABLE }}>{count ?? '—'} operaciones</span>
                 <span style={{ color: wrColor(winRate) }}>WR {fmtPct(winRate)}</span>
                 <span style={{ color: pnlColor(totalPnl) }}>PnL {fmt(totalPnl)}</span>
               </div>
@@ -279,7 +293,7 @@ function EquityCurvePanel({ equityCurve, initialCapital }: { equityCurve?: any[]
   }, [equityCurve])
 
   if (data.length === 0) {
-    return <div style={S.empty}>Sin datos de equity curve</div>
+    return <div style={S.empty}>Sin datos de curva de equity</div>
   }
 
   const minEq = Math.min(...data.map((d: any) => d.equity))
@@ -300,10 +314,10 @@ function EquityCurvePanel({ equityCurve, initialCapital }: { equityCurve?: any[]
           </linearGradient>
         </defs>
         <CartesianGrid strokeDasharray="3 3" stroke="#1f2937" />
-        <XAxis dataKey="label" stroke="#374151" tick={{ fill: '#4b5563', fontSize: 9 }} interval="preserveStartEnd" />
+        <XAxis dataKey="label" stroke="#374151" tick={{ fill: READABLE, fontSize: READABLE_SIZE }} interval="preserveStartEnd" />
         <YAxis
           stroke="#374151"
-          tick={{ fill: '#4b5563', fontSize: 9 }}
+          tick={{ fill: READABLE, fontSize: READABLE_SIZE }}
           domain={[yMin, yMax]}
           tickFormatter={(v) => `$${formatNumber(v, 0)}`}
           width={52}
@@ -342,7 +356,7 @@ export default function LLMReasoningPanel({ iteration, screeningDetail = false, 
     { key: 'overview', label: 'Resumen' },
     ...(hasYaml ? [{ key: 'yaml', label: 'YAML' }] : []),
     ...(hasFailures ? [{ key: 'failures', label: 'Fallos' }] : []),
-    ...(hasReasoning ? [{ key: 'reasoning', label: 'Reasoning' }] : []),
+    ...(hasReasoning ? [{ key: 'reasoning', label: 'Razonamiento' }] : []),
   ]
   const activeTab = availableTabs.find((t) => t.key === tab)?.key || 'overview'
 
@@ -373,7 +387,7 @@ export default function LLMReasoningPanel({ iteration, screeningDetail = false, 
       <div style={S.header}>
         <div>
           <span style={S.title}>{iteration.strategy_name || '—'}</span>
-          <span className="text-fg-muted" style={S.subtitle}>
+          <span style={S.subtitle}>
             ITER #{iteration.iteration ?? iteration.iteration_number ?? '—'} | {m.direction} | {(m.backtest_mode || '—').toString().toUpperCase()}
           </span>
         </div>
@@ -410,34 +424,36 @@ export default function LLMReasoningPanel({ iteration, screeningDetail = false, 
               <CriticIssuesPanel issues={iteration.critic_issues} />
             </div>
           )}
-          <div className={screeningDetail ? 'gen-detail-card gen-screening-card' : undefined} aria-label={screeningDetail ? 'Cribado (aproximado)' : undefined} role={screeningDetail ? 'region' : undefined} style={S.section}>
-            <SectionHeader title={screeningDetail ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
-            {screeningDetail && <p>Cribado es aproximado y no constituye aprobación financiera.</p>}
+          <section className={screeningDetail ? 'gen-detail-card gen-screening-card' : undefined} aria-label="Métricas" role="region" style={S.section}>
+            <SectionHeader title="Métricas" />
+            {screeningDetail && <p>aprox. (Cribado). Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</p>}
             <div style={S.metricGrid}>
-              <MetricCard label="Net Profit" value={fmtUSD(m.net_profit)} color={pnlColor(m.net_profit)} />
-              <MetricCard label="Profit Factor" value={fmtRatio(m.profit_factor)} color={pfColor(m.profit_factor)} />
-              <MetricCard label="Win Rate" value={fmtPct(m.win_rate)} color={wrColor(m.win_rate)} />
-              <MetricCard label="Max Drawdown" value={m.max_drawdown_pct == null ? '—' : `${fmt(m.max_drawdown_pct, 1)}%`} color={ddColor(m.max_drawdown_pct)} />
-              <MetricCard label="Trades" value={m.total_trades ?? '—'} color={(m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24'} />
-              <MetricCard label="Avg Trade" value={fmtUSD(m.avg_trade_pnl)} color={pnlColor(m.avg_trade_pnl)} />
-              <MetricCard label="Ret / DD" value={fmt(m.ret_dd_ratio)} color={(m.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280'} />
-              <MetricCard label="Stagnation" value={fmtPct(m.stagnation_pct)} color={(m.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24'} />
-              <MetricCard label="Payout Ratio" value={fmt(m.payout_ratio)} color="#e5e7eb" />
-              <MetricCard label="Avg Duration" value={m.avg_duration_minutes != null ? `${fmt(m.avg_duration_minutes, 0)}m` : '—'} color="#e5e7eb" />
-              <MetricCard label="Max Consec Loss" value={m.max_consecutive_losses ?? '—'} color={(m.max_consecutive_losses || 0) <= 5 ? '#e5e7eb' : '#fbbf24'} />
-              <MetricCard label="Fitness Score" value={fmt(m.fitness_score, 3)} color={fitColor(m.fitness_score)} />
+              <MetricCard label="Beneficio neto" value={fmtUSD(m.net_profit)} color={pnlColor(m.net_profit)} />
+              <MetricCard label="Factor de beneficio" value={fmtRatio(m.profit_factor)} color={pfColor(m.profit_factor)} />
+              <MetricCard label="Aciertos (%)" value={fmtPct(m.win_rate)} color={wrColor(m.win_rate)} />
+              <MetricCard label="Drawdown máximo" value={m.max_drawdown_pct == null ? '—' : `${fmt(m.max_drawdown_pct, 1)}%`} color={ddColor(m.max_drawdown_pct)} />
+              <MetricCard label="Operaciones" value={m.total_trades ?? '—'} color={(m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24'} />
+              <MetricCard label="Operación media" value={fmtUSD(m.avg_trade_pnl)} color={pnlColor(m.avg_trade_pnl)} />
+              <MetricCard label="Retorno / DD" value={fmt(m.ret_dd_ratio)} color={(m.ret_dd_ratio || 0) > 0 ? '#93c5fd' : READABLE} />
+              <MetricCard label="Estancamiento" value={fmtPct(m.stagnation_pct)} color={(m.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24'} />
+              <MetricCard label="Ratio de pago" value={fmt(m.payout_ratio)} color="#e5e7eb" />
+              <MetricCard label="Duración media" value={m.avg_duration_minutes != null ? `${fmt(m.avg_duration_minutes, 0)} min` : '—'} color="#e5e7eb" />
+              <MetricCard label="Máx. pérdidas consecutivas" value={m.max_consecutive_losses ?? '—'} color={(m.max_consecutive_losses || 0) <= 5 ? '#e5e7eb' : '#fbbf24'} />
+              <MetricCard label="Puntuación de fitness" value={fmt(m.fitness_score, 3)} color={fitColor(m.fitness_score)} />
             </div>
-          </div>
+          </section>
 
-          <div className={screeningDetail ? 'gen-detail-card' : undefined} style={S.section}>
-            <SectionHeader title={screeningDetail ? 'Equity Curve · aprox. (Cribado)' : 'Equity Curve'} />
+          <section className={screeningDetail ? 'gen-detail-card' : undefined} aria-label="Curva de equity" role="region" style={S.section}>
+            <SectionHeader title="Curva de equity" />
+            {screeningDetail && <p>aprox. (Cribado)</p>}
             <EquityCurvePanel equityCurve={equityCurve} initialCapital={iteration.initial_capital ?? null} />
-          </div>
+          </section>
 
-          <div className={screeningDetail ? 'gen-detail-card' : undefined} style={S.section}>
-            <SectionHeader title={screeningDetail ? 'Exit Reasons · aprox. (Cribado)' : 'Exit Reasons'} />
+          <section className={screeningDetail ? 'gen-detail-card' : undefined} aria-label="Motivos de salida" role="region" style={S.section}>
+            <SectionHeader title="Motivos de salida" />
+            {screeningDetail && <p>aprox. (Cribado)</p>}
             <ExitReasonsPanel exitReasons={exitReasons} />
-          </div>
+          </section>
 
           {hasFailures && (
             <div style={S.section}>
@@ -486,7 +502,7 @@ export default function LLMReasoningPanel({ iteration, screeningDetail = false, 
 
       {activeTab === 'reasoning' && hasReasoning && (
         <div>
-          <SectionHeader title="Reasoning" />
+          <SectionHeader title="Razonamiento" />
           <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 11, lineHeight: 1.5 }}>
             {iteration.llm_reasoning}
           </pre>

@@ -1,6 +1,25 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import LLMReasoningPanel from './LLMReasoningPanel'
+
+describe('preserved controls and values', () => {
+  it('keeps YAML controls and the existing European money format', () => {
+    render(<LLMReasoningPanel iteration={{
+      net_profit: 12.5,
+      avg_trade_pnl: -1.2,
+      win_rate: 48,
+      yaml_content: 'name: Alpha',
+    }} />)
+    expect(screen.getByText('$12,50')).toBeInTheDocument()
+    expect(screen.getByText('$-1,20')).toBeInTheDocument()
+    expect(screen.getByText('48,0%')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'YAML' }))
+    expect(screen.getByText('name: Alpha')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copiar' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Resumen' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Fallos' })).not.toBeInTheDocument()
+  })
+})
 
 describe('hypothesis card', () => {
   it('renders all card fields and fingerprint as plain text', () => {

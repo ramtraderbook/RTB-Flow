@@ -7,7 +7,10 @@ import { useGeneratorStore } from '../hooks/useGenerator'
 vi.mock('../components/generator/ConfigPanel', () => ({ default: ({ mode }: any) => <div>Config {mode}</div> }))
 vi.mock('../components/generator/ProgressPanel', () => ({ default: () => <div>Progress marker</div> }))
 vi.mock('../components/generator/ResultsTable', () => ({ default: () => <div>Results marker</div> }))
-vi.mock('../components/generator/RunHistory', () => ({ default: () => <div>History marker</div> }))
+vi.mock('../components/generator/RunHistory', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../components/generator/RunHistory')>()
+  return { ...actual, default: () => <div>History marker</div> }
+})
 vi.mock('../components/generator/MilestoneFunnel', () => ({ default: () => <div>Milestone marker</div> }))
 vi.mock('../components/generator/LLMResultsPanel', () => ({ default: () => <div>LLM marker</div> }))
 function Location() { return <output data-testid="location">{useLocation().search}</output> }
