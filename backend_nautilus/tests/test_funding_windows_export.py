@@ -6,6 +6,43 @@ from backend_nautilus.tests.test_funding_settlement_seam import (
 )
 
 
+def test_bar_close_condition_exit_fill_timestamp_and_funding(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend.signals.exit_manager import ExitSignal
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(strategies_dir='backend/signals/strategies',
+        registry=RegistryAdapter(), backtest_config=BacktestConfig(strategy_file=''),
+        execution_mode='nautilus_trade_fill'))
+    strat._native_submitted_client_ids.add('entry')
+    strat.on_order_filled(SimpleNamespace(ts_event=1_000_000_000, client_order_id='entry',
+        order_id='entry-order', position_id='pos', order_side='BUY', last_px=60000.0,
+        last_qty=0.007, commission=0.0))
+    strat._current_position = SimpleNamespace(update_extremes=lambda _: None)
+    strat._exit_manager = SimpleNamespace(check_exit=lambda **_: ExitSignal(reason='max_hold_time', exit_price=60000.0, close_pct=100.0))
+    strat._context = None
+    strat.close_all_positions = Mock()
+    strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
+    assert strat._check_exit_at_price(60000.0, _GRID_MS, conditions_only=True)
+    row = strat._native_ledger_trade_pending_close
+    assert row['exit_intended_time'] == _GRID_MS
+    strat._accrue_funding(_bar(_GRID_MS, 60000))
+    fill_ns = (_GRID_MS - 444) * 1_000_000
+    strat.on_order_filled(SimpleNamespace(ts_event=fill_ns, client_order_id='exit',
+        order_id='exit-order', position_id='pos', order_side='SELL', last_px=60000.0,
+        last_qty=0.007, commission=0.0))
+    strat.on_position_closed({'position_id': 'pos', 'realized_pnl': 0.0, 'price': 60000.0, 'ts_event': fill_ns})
+    exported = strat.native_trades_for_metrics()[0]
+    assert row['exit_fill_time'] == fill_ns
+    assert exported['exit_time'] == fill_ns
+    assert row['accrued_funding'] == -0.042
+    assert row['funding_windows'][0]['timestamp_ms'] == _GRID_MS
+
+
 def test_three_window_export_sum_is_exact(monkeypatch):
     rates = iter((0.0001, 0.000083, 0.000083))
     monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 3})

@@ -93,6 +93,8 @@ def _adapt(trades, metrics, brief):
         matches = [name for name, value in (('maker', maker / 100), ('taker', taker / 100)) if math.isclose(rate, value, rel_tol=1e-6, abs_tol=1e-10)]
         return matches[0] if len(matches) == 1 else None
 
+    ambiguous_records = sum(1 for trade in trades for window in (trade.get('funding_windows') if isinstance(trade.get('funding_windows'), list) else [])
+                            if isinstance(window, dict) and window.get('exit_timing') == 'ambiguous_bracket')
     converted = []
     for group in groups:
         if len(group) > 1 and sum(t.get('is_partial') is not True for t, _ in group) != 1:
@@ -158,19 +160,38 @@ def _adapt(trades, metrics, brief):
         if not error:
             terminal = max(_epoch_ms(t['exit_time']) for t, _ in group)
             coverage_end = terminal
-            initial_qty = math.fsum(t['position_size_usdt'] / t['entry_price'] for t, _ in group)
+            partials = sorted((t for t, _ in group if t.get('is_partial') is True),
+                              key=lambda t: _epoch_ms(t['exit_time']))
+            initial_qty = (partials[0].get('funding_quantity_before_exit') if partials
+                           else group[0][0].get('entry_quantity'))
+            if not _number(initial_qty) or initial_qty <= 0:
+                error = 'exact position quantity unavailable'
             for record in windows:
+                if error:
+                    break
                 ts = record['timestamp_ms']
-                if ts > terminal:
-                    if (record.get('exit_timing') not in ('ambiguous_bracket', 'bar_close_stash')
-                            or not 0 < ts - terminal < 300_000 or ts % 300_000):
-                        error = 'unverified settlement after terminal exit'
+                if record.get('exit_timing') == 'ambiguous_bracket':
+                    count = metrics.get('funding_ambiguous_charged')
+                    terminal_trade = next(t for t, _ in group if t.get('is_partial') is not True)
+                    if (type(count) is not int or count < ambiguous_records
+                            or terminal_trade.get('exit_reason') not in ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')):
+                        error = 'ambiguous bracket marker inconsistent with replay evidence'
                         break
-                    coverage_end = ts
-                exited = math.fsum(t['position_size_usdt'] / t['entry_price'] for t, _ in group
-                                   if t.get('is_partial') is True and _epoch_ms(t['exit_time']) < ts)
-                available = initial_qty - exited
-                if record['quantity'] != available:
+                if ts > terminal:
+                    error = 'settlement after terminal exit lacks verified fill timing'
+                    break
+                available = initial_qty
+                for partial in partials:
+                    before = partial.get('funding_quantity_before_exit')
+                    after = partial.get('funding_quantity_after_exit')
+                    if (not _number(before) or not _number(after) or before != available
+                            or not 0 < after <= before):
+                        error = 'exact partial position quantity unavailable'
+                        break
+                    if _epoch_ms(partial['exit_time']) >= ts:
+                        break
+                    available = after
+                if not error and record['quantity'] != available:
                     error = 'funding quantity does not match open position'
                     break
         if not error:

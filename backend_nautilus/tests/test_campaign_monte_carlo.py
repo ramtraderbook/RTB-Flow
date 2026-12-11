@@ -544,7 +544,7 @@ def test_funding_adaptation_uses_verified_windows_and_rejects_mismatch(monkeypat
               'rate': 0.001, 'cash_flow': -0.1}
     trade = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
              'exit_time': '2026-01-02T09:00:00Z', 'entry_price': 100,
-             'exit_price': 110, 'position_size_usdt': 100, 'entry_fee': 0.02,
+             'exit_price': 110, 'entry_quantity': 1.0, 'position_size_usdt': 100, 'entry_fee': 0.02,
              'exit_fee': 0.055, 'pnl_gross': 10, 'pnl_net': 9.825,
              'accrued_funding': -0.1, 'funding_windows': [window]}
     adapted, _ = _adapt([trade], metrics, {})
@@ -574,7 +574,7 @@ def test_funding_adaptation_uses_verified_windows_and_rejects_mismatch(monkeypat
     assert adapted[0]['funding_exposure_error'] == 'funding rate table unavailable or invalid'
 
 
-def test_funding_accepts_explicit_ambiguous_bar_close_after_exit(monkeypatch):
+def test_funding_rejects_unverified_ambiguous_bar_close_after_exit(monkeypatch):
     from backend_nautilus.backtest import funding_rates
     from backend_nautilus.campaign.monte_carlo import _adapt
     from backend_nautilus.campaign.performance import _epoch_ms
@@ -590,10 +590,76 @@ def test_funding_accepts_explicit_ambiguous_bar_close_after_exit(monkeypatch):
     metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
                    total_trades=1, date_from='2026-09-01', date_to='2026-09-02')
     adapted, _ = _adapt([trade], metrics, {})
-    assert adapted[0]['funding_windows'] == [window]
+    assert 'funding_windows' not in adapted[0]
     unmarked = {**trade, 'funding_windows': [{k: v for k, v in window.items() if k != 'exit_timing'}]}
     adapted, _ = _adapt([unmarked], metrics, {})
     assert 'funding_windows' not in adapted[0]
+
+
+def test_funding_rejects_forged_marker_and_accepts_exact_exported_quantity(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    price = 100.0
+    qty = 0.007
+    assert qty * price / price != qty
+    window = dict(timestamp_ms=_epoch_ms('2026-09-01T08:00:00Z'), side=1.0,
+                  quantity=qty, mark_price=100.0, notional=qty * 100.0,
+                  rate=0.001, cash_flow=-qty * 100.0 * 0.001)
+    trade = dict(direction='LONG', entry_time='2026-09-01T07:00:00Z',
+                 exit_time='2026-09-01T09:00:00Z', entry_price=price, exit_price=110,
+                 entry_quantity=qty, position_size_usdt=qty * price,
+                 entry_fee=qty * price * 0.0002, exit_fee=qty * 110 * 0.0005,
+                 pnl_gross=0.0693, accrued_funding=window['cash_flow'],
+                 pnl_net=0.0693-qty*price*0.0002-qty*110*0.0005+window['cash_flow'],
+                 funding_windows=[window])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
+                   total_trades=1, date_from='2026-09-01', date_to='2026-09-02',
+                   funding_ambiguous_charged=0)
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    late = {**trade, 'exit_time': '2026-09-01T07:59:59.556Z', 'exit_reason': 'max_hold_time',
+            'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
+    adapted, _ = _adapt([late], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    assert adapted[0]['funding_exposure_error']
+    marked = {**trade, 'exit_reason': 'stop_loss',
+              'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
+    adapted, _ = _adapt([marked], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'ambiguous bracket marker inconsistent with replay evidence'
+    metrics['funding_ambiguous_charged'] = 1
+    adapted, _ = _adapt([marked], metrics, {})
+    assert adapted[0]['funding_windows'] == marked['funding_windows']
+
+
+def test_funding_uses_exact_quantities_across_partial_exits(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 2})
+    def win(hour, qty):
+        return {'timestamp_ms': _epoch_ms(f'2026-01-02T{hour}:00:00Z'), 'side': 1.0,
+                'quantity': qty, 'mark_price': 100.0, 'notional': qty * 100.0,
+                'rate': 0.001, 'cash_flow': -qty * 100.0 * 0.001}
+    base = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
+            'entry_price': 100, 'position_size_usdt': 50, 'entry_quantity': 0.5}
+    trades = [
+        {**base, 'exit_time': '2026-01-02T09:00:00Z', 'exit_price': 110,
+         'pnl_gross': 5, 'entry_fee': 0.02, 'exit_fee': 0.011, 'pnl_net': 4.969,
+         'is_partial': True, 'accrued_funding': 0.0, 'funding_windows': [],
+         'funding_quantity_before_exit': 1.0, 'funding_quantity_after_exit': 0.5},
+        {**base, 'exit_time': '2026-01-02T17:00:00Z', 'exit_price': 120,
+         'pnl_gross': 10, 'entry_fee': 0, 'exit_fee': 0.03,
+         'pnl_net': 9.82, 'is_partial': False, 'accrued_funding': -0.15000000000000002,
+         'funding_windows': [win('08', 1.0), win('16', 0.5)]},
+    ]
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 2, 'date_from': '2026-01-01', 'date_to': '2026-01-30'}
+    adapted, _ = _adapt(trades, metrics, {})
+    assert adapted[0]['funding_windows'] == trades[1]['funding_windows']
 
 
 def test_funding_stress_evaluation_uses_verified_replay_windows(tmp_path, monkeypatch):
@@ -610,7 +676,7 @@ def test_funding_stress_evaluation_uses_verified_replay_windows(tmp_path, monkey
              'exit_time': '2026-01-02T09:00:00Z', 'entry_price': 100,
              'exit_price': 110, 'position_size_usdt': 100, 'entry_fee': 0.02,
              'exit_fee': 0.055, 'pnl_gross': 10, 'pnl_net': 9.825,
-             'accrued_funding': -0.1, 'funding_windows': [window]}
+             'entry_quantity': 1.0, 'accrued_funding': -0.1, 'funding_windows': [window]}
     metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
                'total_trades': 30, 'date_from': '2026-01-01', 'date_to': '2026-01-30',
                'execution_mode': 'nautilus_trade_fill', 'capital': 1000, 'initial_capital': 1000}

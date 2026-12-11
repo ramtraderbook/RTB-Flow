@@ -1082,6 +1082,10 @@ class YAMLSignalStrategy(Strategy):
                     "direction": self._native_direction_from_side(trade.get("entry_side")),
                     "entry_time": entry_time,
                     "entry_price": trade.get("entry_price"),
+                    "entry_quantity": trade.get("entry_quantity"),
+                    **({"funding_quantity_before_exit": trade["funding_quantity_before_exit"],
+                        "funding_quantity_after_exit": trade["funding_quantity_after_exit"]}
+                       if "funding_quantity_before_exit" in trade else {}),
                     "entry_intended_price": trade.get("entry_intended_price"),
                     "entry_fill_delta": self._native_price_delta(
                         trade.get("entry_price"), trade.get("entry_intended_price")
@@ -4005,6 +4009,8 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_position_changed",
+                "funding_quantity_before_exit": original_entry_qty,
+                "funding_quantity_after_exit": remaining_qty,
                 # Funding follows the remainder, including its settlement records.
                 "accrued_funding": 0.0,
                 "funding_windows": [],
@@ -4205,6 +4211,8 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_deferred_partial_before_full_close",
+                "funding_quantity_before_exit": original_entry_qty,
+                "funding_quantity_after_exit": remaining_qty,
                 # Funding-settlement carry: closed leg books ZERO funding.
                 "accrued_funding": 0.0,
                 "funding_windows": [],
