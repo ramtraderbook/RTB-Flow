@@ -779,7 +779,7 @@ function ErrorBox({ msg }) {
 // COMPONENTE PRINCIPAL
 // ═══════════════════════════════════════════════════════════════════════════════
 
-export default function ProgressPanel({ children = null, terminalElapsedSeconds = null }: { children?: React.ReactNode; terminalElapsedSeconds?: number | null }) {
+export default function ProgressPanel({ children = null, terminalElapsedSeconds = null, omitLegacyLlmCounters = false }: { children?: React.ReactNode; terminalElapsedSeconds?: number | null; omitLegacyLlmCounters?: boolean }) {
   const { status, progress, runId, runType } = useGeneratorStore()
   const notificationSoundEnabled = useGeneratorStore((s) => s.config.notification_sound_enabled)
   // NOTA (FIX 4 / R4 #6): el bridge store.generatorProgress -> syncProgress
@@ -888,7 +888,7 @@ export default function ProgressPanel({ children = null, terminalElapsedSeconds 
       {runType === 'auto' && (
         <AutoPanel status={status} progress={progress} elapsed={elapsed} />
       )}
-      {runType === 'llm' && (
+      {runType === 'llm' && !omitLegacyLlmCounters && (
         <LLMPanel status={status} progress={progress} elapsed={elapsed} />
       )}
       {children}

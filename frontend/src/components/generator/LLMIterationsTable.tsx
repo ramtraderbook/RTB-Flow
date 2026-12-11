@@ -117,14 +117,16 @@ function downloadYaml(iteration: any) {
 
 // ── Columns ────────────────────────────────────────────────────────────────────
 
+const CRIBADO_APPROX_TITLE = 'Aproximado del Cribado (cierre de vela 5m), no Replay Nautilus ni aprobación.'
+
 const COLUMNS = [
   { key: 'iteration_number', label: '#',          width: 30 },
   { key: 'outcome',          label: 'OUTCOME',    width: 95 },
   { key: 'strategy_name',    label: 'NOMBRE',     width: 160 },
-  { key: 'net_profit',       label: 'NET P&L',    width: 80 },
-  { key: 'profit_factor',    label: 'PF',         width: 50 },
-  { key: 'win_rate',         label: 'WR%',        width: 50 },
-  { key: 'max_drawdown_pct', label: 'DD%',        width: 50 },
+  { key: 'net_profit',       label: 'P&L aprox.', width: 90, title: CRIBADO_APPROX_TITLE },
+  { key: 'profit_factor',    label: 'PF aprox.',  width: 70, title: CRIBADO_APPROX_TITLE },
+  { key: 'win_rate',         label: 'WR% aprox.', width: 70, title: CRIBADO_APPROX_TITLE },
+  { key: 'max_drawdown_pct', label: 'DD% aprox.', width: 70, title: CRIBADO_APPROX_TITLE },
   { key: 'total_trades',     label: 'TRADES',     width: 50 },
   { key: 'stagnation_pct',   label: 'STAG%',      width: 60 },
   { key: 'fitness_score',    label: 'FITNESS',    width: 60 },
@@ -136,7 +138,7 @@ const COLUMNS = [
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
-export default function LLMIterationsTable({ iterations }: { iterations?: any[] }) {
+export default function LLMIterationsTable({ iterations, emptyMessage }: { iterations?: any[]; emptyMessage?: string }) {
   const [expandedId, setExpandedId] = useState<any>(null)
   const [tradesPanel, setTradesPanel] = useState<any>(null) // { id, name }
   const [transcript, setTranscript] = useState<{ runId: string; iteration: number } | null>(null)
@@ -147,7 +149,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
         <div style={S.header}>
           <div style={S.title}>Iteraciones</div>
         </div>
-        <div style={S.emptyMsg}>Sin iteraciones aun</div>
+        <div style={S.emptyMsg}>{emptyMessage || 'Sin iteraciones aun'}</div>
       </div>
     )
   }
@@ -163,12 +165,13 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
         </div>
       </div>
 
+      <p style={{ color: '#94a3b8', fontSize: 11, margin: '0 0 8px' }}>Métricas financieras aproximadas del Cribado; no son Replay ni aprobación.</p>
       <div style={{ overflowX: 'auto' }}>
         <table style={S.table}>
           <thead>
             <tr>
               {COLUMNS.map(col => (
-                <th key={col.key} style={{ ...S.th, width: col.width }}>
+                <th key={col.key} title={col.title} style={{ ...S.th, width: col.width }}>
                   {col.label}
                 </th>
               ))}

@@ -28,6 +28,27 @@ describe('LLMIterationsTable', () => {
     expect(await screen.findByText('Sin transcripción (corrida anterior a esta función)')).toBeInTheDocument()
   })
 
+  it('keeps the classic empty copy when no milestone explanation is supplied', () => {
+    render(<LLMIterationsTable iterations={[]} />)
+    expect(screen.getByText('Sin iteraciones aun')).toBeInTheDocument()
+  })
+
+  it('does not claim an empty milestone has no iterations when ten were recorded', () => {
+    render(<LLMIterationsTable iterations={[]} emptyMessage="Este carril no lista filas de iteraciones clásicas. El embudo informa 10 iteraciones." />)
+    expect(screen.queryByText('Sin iteraciones aun')).not.toBeInTheDocument()
+    expect(screen.getByText(/informa 10 iteraciones/)).toBeInTheDocument()
+  })
+
+  it('labels screening financial columns as approximate Cribado, not Replay', () => {
+    render(<LLMIterationsTable iterations={[{ id: 1, run_id: 'classic-1', iteration: 1, outcome: 'pass', net_profit: 12.5, profit_factor: 1.4, win_rate: 55, max_drawdown_pct: 3.2, total_trades: 8, cost_usd: 0.1 }]} />)
+    expect(screen.getByText(/aproximadas del Cribado/)).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'P&L aprox.' })).toHaveAttribute('title', expect.stringMatching(/Cribado/))
+    expect(screen.getByRole('columnheader', { name: 'PF aprox.' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'WR% aprox.' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'DD% aprox.' })).toBeInTheDocument()
+    expect(screen.queryByRole('columnheader', { name: 'NET P&L' })).not.toBeInTheDocument()
+  })
+
   it('shows same-thesis annotation separately from the fitness rejection', () => {
     render(<LLMIterationsTable iterations={[{ id: 1, outcome: 'fail_fitness', filter_failures: ['PF bajo'], cross_run_note: 'same thesis as run prior strategy 1' }]} />)
     expect(screen.getByText(/Misma tesis: same thesis as run prior strategy 1/)).toBeInTheDocument()

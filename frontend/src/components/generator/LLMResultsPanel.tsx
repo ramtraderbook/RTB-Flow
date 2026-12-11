@@ -13,6 +13,7 @@ import MilestoneFunnel from './MilestoneFunnel'
 import ProgressPanel from './ProgressPanel'
 import LiveKpis, { terminalElapsed } from './live/LiveKpis'
 import ResultsSummary from './results/ResultsSummary'
+import { formatNumber } from '../../utils/format'
 
 // Why a milestone ended without a validated candidate (GET /llm/milestones/{run_id}).
 const MILESTONE_REASON_LABELS: Record<string, string> = {
@@ -23,6 +24,13 @@ const MILESTONE_REASON_LABELS: Record<string, string> = {
 
 export function milestoneReasonLabel(reason: string): string {
   return MILESTONE_REASON_LABELS[reason] ?? reason
+}
+
+export function milestoneRowsUnavailableMessage(count: number | null): string {
+  if (typeof count === 'number' && Number.isFinite(count)) {
+    return `Este carril no lista filas de iteraciones clásicas. El embudo informa ${formatNumber(count, 0)} iteraciones.`
+  }
+  return 'Este carril no lista filas de iteraciones clásicas.'
 }
 
 function milestoneEndOf(data: { terminal_reason?: unknown; attempts?: unknown }): { reason: string | null; lastRejection: string | null } {
@@ -519,6 +527,8 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
   const passedCount = currentIterations.filter((i) => i.outcome === 'pass').length
   const historyRun = llmHistory.find((run) => run.run_id === runId)
   const runData = { ...historyRun, ...runStatus }
+  // El created_at del milestone es el alta de esa fila, no el inicio de la corrida.
+  if (runType === 'milestone' && historyRun?.created_at) runData.created_at = historyRun.created_at
   const completedElapsed = terminalElapsed(runData)
   const shownElapsed = TERMINAL_STATES.has(status) ? (completedElapsed ?? elapsedSeconds) : elapsedSeconds
   const model = runData.model ?? runData.llm_model ?? runData.config?.model ?? currentIterations.find(i => i.llm_model)?.llm_model
@@ -549,7 +559,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <LLMLiveSection active={!section || section === 'live'}>
       <div className="gen-live-stack">
-      <ProgressPanel terminalElapsedSeconds={completedElapsed}><div data-testid="milestone-stepper-block">
+      <ProgressPanel terminalElapsedSeconds={completedElapsed} omitLegacyLlmCounters><div data-testid="milestone-stepper-block">
         <div className="gen-live-header-meta">
           <span>Modelo: {provider ? `${provider} / ` : ''}{model ?? (runType === 'milestone' ? <span title="El API del milestone no informa el modelo.">no disponible</span> : '—')}</span>
           {runStatus?.design_window && <span>Diseño / Cribado: {runStatus.design_window.from ?? runStatus.design_window.date_from} → {runStatus.design_window.to ?? runStatus.design_window.date_to}</span>}
@@ -589,7 +599,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
         </label>
       </div>
 
-      <LLMIterationsTable iterations={runType === 'milestone' ? [] : displayIterations.filter(i => i.run_id === runId)} /></section>
+      <LLMIterationsTable iterations={runType === 'milestone' ? [] : displayIterations.filter(i => i.run_id === runId)} emptyMessage={runType === 'milestone' ? milestoneRowsUnavailableMessage(milestoneCount ?? (typeof runData.total_tested === 'number' ? runData.total_tested : typeof runData.total_iterations === 'number' ? runData.total_iterations : null)) : undefined} /></section>
       <div className="gen-live-grid">
         <section className="gen-live-card" aria-label="Razonamiento"><h3>Razonamiento</h3>{selectedIteration ? <LLMReasoningPanel iteration={selectedIteration} /> : <p>Seleccioná una iteración para inspeccionar su razonamiento.</p>}</section>
         <div className="gen-live-card"><NicheArchive runId={runId} /></div>

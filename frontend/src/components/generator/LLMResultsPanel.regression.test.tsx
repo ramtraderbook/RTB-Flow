@@ -72,6 +72,54 @@ it('shows backend milestone windows in live and results', async () => {
   expect(within(summary).getByText('Holdout / Replay: 2026-10-06 → 2026-10-12')).toBeVisible()
 })
 
+it('does not place legacy 0/? counters beside a completed classic 10/10', async () => {
+  const iterations = Array.from({ length: 10 }, (_, index) => ({
+    id: index + 1, run_id: 'classic-1', iteration: index + 1, outcome: index < 3 ? 'pass' : 'fail_fitness',
+    passes_filters: index < 3 ? 1 : 0, cost_usd: 0.1, strategy_name: `Candidata ${index + 1}`,
+  }))
+  useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed', progress: null,
+    llmIterations: [...iterations, { id: 99, run_id: 'otra', iteration: 1, outcome: 'pass', strategy_name: 'Corrida ajena', cost_usd: 9 }],
+    llmHistory: [{ run_id: 'classic-1', created_at: '2026-01-01T00:00:00Z', completed_at: '2026-01-01T00:02:05Z', max_iterations: 10, total_tested: 10, passed_count: 3 }],
+    loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const path = String(url)
+    if (path.endsWith('/status')) return ok({ status: 'completed', max_iterations: 10, total_tested: 10, passed_count: 3 })
+    if (path.includes('/iterations')) return ok([...iterations, { id: 99, run_id: 'otra', iteration: 1, outcome: 'pass', strategy_name: 'Corrida ajena', cost_usd: 9 }])
+    return ok([])
+  }))
+  render(<LLMResultsPanel section="live" />)
+  const kpis = screen.getByRole('region', { name: 'Indicadores de la corrida' })
+  expect(within(kpis).getByText('10 / 10')).toBeInTheDocument()
+  expect(document.body.textContent).not.toContain('0/?')
+  expect(screen.queryByText('ITERS')).not.toBeInTheDocument()
+  expect(screen.queryByText(/Run LLM en curso/)).not.toBeInTheDocument()
+  expect(screen.queryByText(/Run LLM completado — 0 estrategias pasaron/)).not.toBeInTheDocument()
+  expect(await screen.findByText('Candidata 1')).toBeInTheDocument()
+  expect(screen.queryByText('Corrida ajena')).not.toBeInTheDocument()
+  expect(screen.queryByText('Sin iteraciones aun')).not.toBeInTheDocument()
+  expect(screen.getByText('COMPLETADO')).toBeInTheDocument()
+  expect(screen.getByText('Transcurrido: 2m 5s')).toBeInTheDocument()
+  for (const name of ['Pausar', 'Reanudar', 'Detener']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
+})
+
+it('keeps the run start when a milestone payload carries a different created_at', async () => {
+  useGeneratorStore.setState({ ...initial, runId: 'milestone-1', runType: 'milestone', status: 'completed',
+    llmHistory: [{ run_id: 'milestone-1', created_at: '2026-01-01T00:00:00Z', completed_at: '2026-01-01T00:02:05Z', max_iterations: 10 }],
+    loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ok(String(url).includes('/milestones/')
+    ? { state: 'COMPLETED_NO_VALIDATED_CANDIDATE', terminal_reason: 'empty_shortlist', shortlist: [], created_at: '2026-01-01T00:02:00Z', attempts: [] }
+    : { attempts: 10, candidates: 0, stages: [] })))
+  render(<LLMResultsPanel section="live" milestoneFunnel />)
+  expect(await screen.findByText(/sin candidatas en la lista corta/)).toBeInTheDocument()
+  expect(screen.getByText('Transcurrido: 2m 5s')).toBeInTheDocument()
+  const kpis = screen.getByRole('region', { name: 'Indicadores de la corrida' })
+  expect(within(kpis).getByText('2m 5s')).toBeInTheDocument()
+  expect(screen.queryByText('Transcurrido: 5s')).not.toBeInTheDocument()
+  expect(screen.queryByText('Sin iteraciones aun')).not.toBeInTheDocument()
+  expect(screen.getByText(/no lista filas de iteraciones clásicas/)).toBeInTheDocument()
+  expect(screen.getByText(/informa 10 iteraciones/)).toBeInTheDocument()
+})
+
 it('shows and toggles classic iteration detail on the results tab', async () => {
   useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed',
     llmIterations: [{ id: 1, run_id: 'classic-1', iteration: 3, strategy_id: 11, passes_filters: 1, outcome: 'pass', strategy_name: 'Estrategia prueba' }],

@@ -30,6 +30,17 @@ it.each([
   expect(screen.getByRole('button', { name: 'Detener' }).hasAttribute('disabled')).toBe(stop)
 })
 
+it('keeps AUTO counters and controls without the classic LLM legacy line', () => {
+  useGeneratorStore.setState({ ...initial, runId: 'auto-1', runType: 'auto', status: 'generating', progress: { total_strategies: 8, tested: 3, passed: 1, failed: 2, elapsed_seconds: 12 } }, true)
+  render(<ProgressPanel />)
+  expect(screen.getByText('GENERADAS')).toBeInTheDocument()
+  expect(screen.getByText('3/8 estrategias')).toBeInTheDocument()
+  expect(screen.getByText('Transcurrido: 12s')).toBeInTheDocument()
+  expect(screen.queryByText(/Run LLM en curso/)).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Detener' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Pausar' })).toBeDisabled()
+})
+
 it('hides controls for a terminal run', () => {
   setup('llm', 'completed')
   render(<ProgressPanel />)
