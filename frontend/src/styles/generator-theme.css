@@ -58,6 +58,10 @@
 .gen-theme .gen-launch-layout :is(input[type=text],input[type=number],input[type=date],input:not([type]),select,textarea) { box-sizing:border-box; background:var(--elevated) !important; border:1px solid var(--muted) !important; border-radius:var(--r2) !important; color:var(--text) !important; font:var(--t13) system-ui,sans-serif !important; padding:8px !important; }
 .gen-theme .gen-launch-layout :is(input[type=text],input[type=number],input[type=date],input:not([type]),select) { height:40px; }
 .gen-theme .gen-launch-layout :is(input[type=checkbox],input[type=radio]) { accent-color:var(--brand) !important; }
+.gen-theme input[name=llm_lane] { box-sizing:border-box; width:24px; height:24px; min-width:24px; min-height:24px; margin:0 8px 8px 0; flex:0 0 24px; }
+.gen-theme section[aria-label="Iteraciones"] table span { font-size:12px !important; }
+/* Detail metric dashes use #6b7280/#4b5563 inline. Recolor only those greys; semantic profit colors stay. */
+.gen-theme .gen-reasoning-detail :is([style*="rgb(107, 114, 128)"],[style*="rgb(107,114,128)"],[style*="#6b7280"],[style*="rgb(75, 85, 99)"],[style*="rgb(75,85,99)"],[style*="#4b5563"]) { color:var(--muted) !important; font-size:12px !important; }
 .gen-theme .gen-launch-layout :is(label,legend,.font-mono) { font-family:system-ui,sans-serif !important; font-size:var(--t13) !important; color:var(--muted) !important; }
 .gen-theme .gen-launch-layout :is(div,span,p)[style*="font-size: 10px"], .gen-theme .gen-launch-layout :is(div,span,p)[style*="font-size: 11px"] { font-family:system-ui,sans-serif !important; font-size:var(--t12) !important; }
 .gen-theme .gen-choice-chip { padding:6px 12px !important; border:1px solid var(--muted) !important; border-radius:var(--r1) !important; background:var(--navy) !important; color:var(--secondary) !important; font:var(--t13) system-ui,sans-serif !important; }

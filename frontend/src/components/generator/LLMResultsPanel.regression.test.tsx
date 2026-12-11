@@ -120,6 +120,18 @@ it('keeps the run start when a milestone payload carries a different created_at'
   expect(screen.getByText(/informa 10 iteraciones/)).toBeInTheDocument()
 })
 
+it('keeps classic live progress and screening filter readable at 12px', async () => {
+  useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed', llmIterations: [], loadLLMIterations: vi.fn(), loadLLMTop: vi.fn() }, true)
+  vi.stubGlobal('fetch', vi.fn(async () => ok({})))
+  render(<LLMResultsPanel section="live" />)
+  expect(await screen.findByText(/Objetivo:/)).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
+  expect(screen.getByText(/Iteraciones:/)).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
+  const activity = screen.getByText('Actividad:').parentElement as HTMLElement
+  expect(screen.getByText('Actividad:')).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
+  expect(within(activity).getByText('—')).toHaveStyle({ color: '#A7B3D0' })
+  expect(screen.getByText('Solo candidatas de Cribado')).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
+})
+
 it('shows and toggles classic iteration detail on the results tab', async () => {
   useGeneratorStore.setState({ ...initial, runId: 'classic-1', runType: 'llm', status: 'completed',
     llmIterations: [{ id: 1, run_id: 'classic-1', iteration: 3, strategy_id: 11, passes_filters: 1, outcome: 'pass', strategy_name: 'Estrategia prueba' }],

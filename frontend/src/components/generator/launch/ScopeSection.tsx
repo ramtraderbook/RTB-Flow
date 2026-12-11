@@ -17,8 +17,8 @@ export default function ScopeSection({ llm, setLLMConfig, S, handleTriggerTF, ha
     <h2 className="gen-section-title">Definí el alcance</h2>
       <fieldset style={{ border: '1px solid #374151', borderRadius: 4, margin: '0 0 10px', padding: 8 }}>
         <legend>Modo de ejecución LLM</legend>
-        <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
-        <label style={S.checkRow}><input type="radio" name="llm_lane" checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
+        <label style={{ ...S.checkRow, minHeight: 24, gap: 8, marginBottom: 8 }}><input type="radio" name="llm_lane" style={{ width: 24, height: 24, minWidth: 24, minHeight: 24, margin: 0, flexShrink: 0 }} checked={llm.launch_lane !== 'classic'} onChange={() => setLLMConfig({ launch_lane: 'milestone' })} /> Milestone</label>
+        <label style={{ ...S.checkRow, minHeight: 24, gap: 8, marginBottom: 8 }}><input type="radio" name="llm_lane" style={{ width: 24, height: 24, minWidth: 24, minHeight: 24, margin: 0, flexShrink: 0 }} checked={llm.launch_lane === 'classic'} onChange={() => setLLMConfig({ launch_lane: 'classic' })} /> Exploración clásica experimental</label>
         <div style={{ color: '#9ca3af', lineHeight: 1.5 }}>Classic explora sin la identidad ni los gates del milestone; no constituye aprobación financiera. Los finalistas requieren Replay fresco.</div>
       </fieldset>
       <div style={S.row}>

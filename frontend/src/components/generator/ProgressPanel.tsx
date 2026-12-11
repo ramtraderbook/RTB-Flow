@@ -16,7 +16,7 @@ const STATUS_COLOR = {
   stopped:     '#fbbf24',
   failed:      '#f87171',
   error:       '#f87171',
-  idle:        '#6b7280',
+  idle:        '#A7B3D0',
 }
 
 const STATUS_BG = {
@@ -173,7 +173,7 @@ function BigClock({ elapsed, color = '#22c55e', dim = false }) {
   const s  = elapsed % 60
   const mm = String(m).padStart(2, '0')
   const ss = String(s).padStart(2, '0')
-  const colon = { color: dim ? '#374151' : '#4b5563', fontSize: 26, margin: '0 1px' }
+  const colon = { color: '#A7B3D0', fontSize: 26, margin: '0 1px' }
 
   return (
     <div style={{
@@ -181,7 +181,7 @@ function BigClock({ elapsed, color = '#22c55e', dim = false }) {
       fontSize: 38,
       fontWeight: 'bold',
       letterSpacing: '0.04em',
-      color: dim ? '#4b5563' : color,
+      color: dim ? '#A7B3D0' : color,
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
@@ -215,11 +215,11 @@ function StatusBadge({ status }) {
     <div style={{
       padding: '2px 10px',
       borderRadius: 4,
-      fontSize: 10,
+      fontSize: 12,
       fontWeight: 'bold',
       letterSpacing: '0.08em',
       background: STATUS_BG[status] || '#1f2937',
-      color: STATUS_COLOR[status] || '#6b7280',
+      color: STATUS_COLOR[status] || '#A7B3D0',
     }}>
       {STATUS_LABEL[status] || status.toUpperCase()}
     </div>
@@ -239,7 +239,7 @@ function StatsRow({ items }) {
           flex: 1,
         }}>
           <div style={{ color: color || '#e5e7eb', fontWeight: 'bold', fontSize: 16 }}>{val}</div>
-          <div style={{ color: '#4b5563', fontSize: 9, marginTop: 2, letterSpacing: '0.04em' }}>{label}</div>
+          <div style={{ color: '#A7B3D0', fontSize: 12, marginTop: 2, letterSpacing: '0.04em' }}>{label}</div>
         </div>
       ))}
     </div>
@@ -262,7 +262,7 @@ function PhaseTracker({ phases, active }) {
 
         const circleColor = isDone || doneAll ? '#22c55e' : isCur ? '#34d399' : '#374151'
         const circleBg    = isDone || doneAll ? '#052e16' : isCur ? '#064e3b' : '#111827'
-        const textColor   = isDone || doneAll ? '#4ade80' : isCur ? '#d1fae5' : '#4b5563'
+        const textColor   = isDone || doneAll ? '#4ade80' : isCur ? '#d1fae5' : '#A7B3D0'
         const lineColor   = (isDone || doneAll) && i < phases.length - 1
           ? '#22c55e' : '#1f2937'
 
@@ -285,7 +285,7 @@ function PhaseTracker({ phases, active }) {
                 {isDone || doneAll ? '✓' : p.icon}
               </div>
               <div style={{
-                fontSize: 9,
+                fontSize: 12,
                 color: textColor,
                 marginTop: 3,
                 textAlign: 'center',
@@ -402,7 +402,7 @@ function ManualPanel({ status, progress, elapsed }) {
       {/* Cronómetro */}
       <div style={{ textAlign: 'center', marginBottom: 12 }}>
         <BigClock elapsed={elapsed} color="#22c55e" dim={!isActive && status !== 'completed'} />
-        <div style={{ fontSize: 9, color: '#374151', marginTop: 2, letterSpacing: '0.06em' }}>
+        <div style={{ fontSize: 12, color: '#A7B3D0', marginTop: 2, letterSpacing: '0.06em' }}>
           TIEMPO TRANSCURRIDO
         </div>
       </div>
@@ -461,7 +461,7 @@ function ManualPanel({ status, progress, elapsed }) {
               Backtest completado — resultados listos
             </span>
           </div>
-          <span style={{ color: '#166534', fontSize: 10 }}>
+          <span style={{ color: '#A7B3D0', fontSize: 12 }}>
             {fmtSeconds(elapsed)}
           </span>
         </div>
@@ -488,7 +488,7 @@ function ManualPanel({ status, progress, elapsed }) {
         { val: fmtNum(total),  label: 'TOTAL',     color: '#93c5fd' },
         { val: fmtNum(tested), label: 'TESTEADAS', color: '#a78bfa' },
         { val: fmtNum(passed), label: 'PASARON',   color: '#4ade80' },
-        { val: fmtNum(failed), label: 'FALLARON',  color: '#6b7280' },
+        { val: fmtNum(failed), label: 'FALLARON',  color: '#A7B3D0' },
       ]} />
 
       {/* Error */}
@@ -553,7 +553,7 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
             <div style={{ fontSize: 28, fontWeight: 'bold', color: '#60a5fa', fontFamily: 'JetBrains Mono, monospace' }}>
               {pct}%
             </div>
-            <div style={{ fontSize: 9, color: '#374151', letterSpacing: '0.05em' }}>PROGRESO</div>
+            <div style={{ fontSize: 12, color: '#A7B3D0', letterSpacing: '0.05em' }}>PROGRESO</div>
           </div>
         )}
       </div>
@@ -565,7 +565,7 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
       }
 
       {/* Info debajo de la barra */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#4b5563', marginBottom: 10 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#A7B3D0', marginBottom: 10 }}>
         <span>{tested}/{total} estrategias</span>
         {remaining > 0 && isActive && <span>~{fmtSeconds(remaining)} restantes</span>}
       </div>
@@ -612,7 +612,7 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
               {passed} de {total} estrategias pasaron los filtros
             </span>
           </div>
-          <span style={{ color: '#166534', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>
+          <span style={{ color: '#A7B3D0', fontSize: 12 }}>{fmtSeconds(elapsed)}</span>
         </div>
       )}
 
@@ -621,7 +621,7 @@ function AutoPanel({ status, progress, elapsed }: { status?: any; progress?: any
         { val: fmtNum(total),  label: 'GENERADAS', color: '#93c5fd' },
         { val: fmtNum(tested), label: 'TESTEADAS', color: '#a78bfa' },
         { val: fmtNum(passed), label: 'PASARON',   color: '#4ade80' },
-        { val: fmtNum(failed), label: 'FALLARON',  color: '#6b7280' },
+        { val: fmtNum(failed), label: 'FALLARON',  color: '#A7B3D0' },
       ]} />
 
       {/* Error */}
@@ -674,9 +674,9 @@ function LLMPanel({ status, progress, elapsed }) {
         <BigClock elapsed={elapsed} color="#a78bfa" dim={!isActive && status !== 'completed'} />
         <div style={{ textAlign: 'right' }}>
           <div style={{ fontSize: 22, fontWeight: 'bold', color: '#c4b5fd', fontFamily: 'JetBrains Mono, monospace' }}>
-            {tested}<span style={{ color: '#4b5563', fontSize: 14 }}>/{total || '?'}</span>
+            {tested}<span style={{ color: '#A7B3D0', fontSize: 14 }}>/{total || '?'}</span>
           </div>
-          <div style={{ fontSize: 9, color: '#374151', letterSpacing: '0.05em' }}>ITERACIONES</div>
+          <div style={{ fontSize: 12, color: '#A7B3D0', letterSpacing: '0.05em' }}>ITERACIONES</div>
         </div>
       </div>
 
@@ -687,7 +687,7 @@ function LLMPanel({ status, progress, elapsed }) {
       }
 
       {remaining > 0 && isActive && (
-        <div style={{ fontSize: 10, color: '#4b5563', marginBottom: 8, textAlign: 'right' }}>
+        <div style={{ fontSize: 12, color: '#A7B3D0', marginBottom: 8, textAlign: 'right' }}>
           ~{fmtSeconds(remaining)} restantes
         </div>
       )}
@@ -734,7 +734,7 @@ function LLMPanel({ status, progress, elapsed }) {
               Run LLM completado — {passed} estrategias pasaron
             </span>
           </div>
-          <span style={{ color: '#4b3a6a', fontSize: 10 }}>{fmtSeconds(elapsed)}</span>
+          <span style={{ color: '#A7B3D0', fontSize: 12 }}>{fmtSeconds(elapsed)}</span>
         </div>
       )}
 
@@ -743,11 +743,11 @@ function LLMPanel({ status, progress, elapsed }) {
         { val: fmtNum(total),  label: 'ITERS',    color: '#93c5fd' },
         { val: fmtNum(tested), label: 'TESTEADAS', color: '#a78bfa' },
         { val: fmtNum(passed), label: 'PASARON',   color: '#4ade80' },
-        { val: fmtNum(failed), label: 'FALLARON',  color: '#6b7280' },
+        { val: fmtNum(failed), label: 'FALLARON',  color: '#A7B3D0' },
       ]} />
 
       {!isActive && !progress && (
-        <div style={{ fontSize: 10, color: '#4b5563', marginTop: 2 }}>
+        <div style={{ fontSize: 12, color: '#A7B3D0', marginTop: 2 }}>
           Run LLM en curso — ver detalles en el panel de iteraciones
         </div>
       )}

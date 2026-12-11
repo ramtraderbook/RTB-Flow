@@ -4,7 +4,9 @@ import { useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio } from '../../utils/metricFormat'
 
+const MISSING = '#A7B3D0'
 const fmt = (v: any, d = 2) => v == null ? '—' : formatNumber(v, d)
+const showMissing = (text: any) => text === '—' || text == null ? <span style={{ color: MISSING }}>—</span> : text
 
 type Props = { topResults?: any[]; onSelectIteration?: any; milestoneStatus?: any; parentOwnsAlert?: boolean }
 
@@ -78,9 +80,9 @@ function RunTopPanel({ topResults, onSelectIteration, milestoneStatus, parentOwn
       <tbody>{rows.map(({ item: iter, index, badge, reason }) => {
         const m = iter.metrics || {}
         return <tr key={iter.id || index} onClick={() => select(iter)}>
-          <td className="gen-results-pin-id">#{isMilestone ? (iter.rank ?? index + 1) : (iter.iteration_number ?? iter.iteration ?? '—')} · <span>{iter.strategy_name || '—'}</span></td><td title={iter.direction == null ? 'no informado por la API' : undefined}>{iter.direction || '—'}</td>
+          <td className="gen-results-pin-id">#{isMilestone ? (iter.rank ?? index + 1) : (iter.iteration_number ?? iter.iteration ?? showMissing('—'))} · <span style={iter.strategy_name ? undefined : { color: MISSING }}>{iter.strategy_name || '—'}</span></td><td title={iter.direction == null ? 'no informado por la API' : undefined}>{iter.direction || showMissing('—')}</td>
           <td><span className="gen-results-badge">{badge}</span>{badge === 'Rechazada' && reason && <div>{reason}</div>}</td>
-          <td title={m.profit_factor == null ? 'no informado por la API' : undefined}>{fmtRatio(m.profit_factor)}</td><td title={m.win_rate == null ? 'no informado por la API' : undefined}>{m.win_rate == null ? '—' : `${fmt(m.win_rate, 1)}%`}</td><td title={m.max_drawdown_pct == null ? 'no informado por la API' : undefined}>{m.max_drawdown_pct == null ? '—' : `${fmt(m.max_drawdown_pct, 1)}%`}</td><td title={iter.total_trades == null ? 'no informado por la API' : undefined}>{iter.total_trades == null ? '—' : fmt(iter.total_trades, 0)}</td><td title={iter.fitness_score == null ? 'no informado por la API' : undefined}>{fmt(iter.fitness_score, 3)}</td><td title={iter.replay_pf == null ? 'no informado por la API' : undefined}>{fmtRatio(iter.replay_pf)}</td>
+          <td title={m.profit_factor == null ? 'no informado por la API' : undefined}>{showMissing(fmtRatio(m.profit_factor))}</td><td title={m.win_rate == null ? 'no informado por la API' : undefined}>{m.win_rate == null ? showMissing('—') : `${fmt(m.win_rate, 1)}%`}</td><td title={m.max_drawdown_pct == null ? 'no informado por la API' : undefined}>{m.max_drawdown_pct == null ? showMissing('—') : `${fmt(m.max_drawdown_pct, 1)}%`}</td><td title={iter.total_trades == null ? 'no informado por la API' : undefined}>{iter.total_trades == null ? showMissing('—') : fmt(iter.total_trades, 0)}</td><td title={iter.fitness_score == null ? 'no informado por la API' : undefined}>{showMissing(fmt(iter.fitness_score, 3))}</td><td title={iter.replay_pf == null ? 'no informado por la API' : undefined}>{showMissing(fmtRatio(iter.replay_pf))}</td>
           <td className="gen-results-pin-action"><button className="gen-results-detail" type="button" onClick={event => { event.stopPropagation(); select(iter) }} aria-label={`Ver detalle de ${iter.strategy_name || 'candidata'}`} aria-expanded={iter.strategy_id != null && selectedRow?.item.strategy_id === iter.strategy_id}>Ver detalle</button></td>
         </tr>
       })}</tbody>

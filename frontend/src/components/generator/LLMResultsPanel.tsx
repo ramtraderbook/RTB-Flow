@@ -54,7 +54,7 @@ const S: Record<string, any> = {
     borderRadius: 8,
     padding: '32px 16px',
     textAlign: 'center',
-    color: '#4b5563',
+    color: '#A7B3D0',
     fontSize: 12,
     fontFamily: 'monospace',
   },
@@ -65,8 +65,8 @@ const S: Record<string, any> = {
     gap: 8,
   },
   checkboxLabel: {
-    color: '#6b7280',
-    fontSize: 11,
+    color: '#A7B3D0',
+    fontSize: 12,
     fontFamily: 'monospace',
     cursor: 'pointer',
     display: 'flex',
@@ -81,7 +81,7 @@ const S: Record<string, any> = {
     borderRadius: 6,
     padding: '10px 12px',
     fontFamily: 'monospace',
-    fontSize: 11,
+    fontSize: 12,
   },
   barRow: {
     display: 'flex',
@@ -89,7 +89,8 @@ const S: Record<string, any> = {
     gap: 8,
   },
   barLabel: {
-    color: '#6b7280',
+    color: '#A7B3D0',
+    fontSize: 12,
     minWidth: 120,
     flexShrink: 0,
   },
@@ -105,12 +106,13 @@ const S: Record<string, any> = {
     alignItems: 'center',
     gap: 6,
     marginTop: 2,
-    color: '#9ca3af',
-    fontSize: 11,
+    color: '#A7B3D0',
+    fontSize: 12,
     fontFamily: 'monospace',
   },
   activityLabel: {
-    color: '#6b7280',
+    color: '#A7B3D0',
+    fontSize: 12,
     flexShrink: 0,
   },
   activityValue: {
@@ -125,12 +127,12 @@ const S: Record<string, any> = {
 }
 
 const STEP_LABELS: Record<string, any> = {
-  prompting: 'prompting LLM',
-  parsing: 'parsing YAML',
-  validating: 'validating',
-  backtesting: 'backtesting',
-  evaluating_fitness: 'evaluating fitness',
-  saving: 'saving',
+  prompting: 'consultando al LLM',
+  parsing: 'interpretando YAML',
+  validating: 'validando',
+  backtesting: 'ejecutando backtest',
+  evaluating_fitness: 'evaluando fitness',
+  saving: 'guardando',
 }
 
 const API = '/api/generator'
@@ -220,8 +222,8 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
     ? `${resolvedPassedCount}/${targetPassed} candidatas de Cribado`
     : `${resolvedPassedCount} candidatas de Cribado`
   const iterLabel = maxIter != null
-    ? `${iterCount}/${maxIter} iters`
-    : `${iterCount} iters`
+    ? `${iterCount}/${maxIter}`
+    : `${iterCount}`
 
   // activity text
   let activityText = null
@@ -235,14 +237,14 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
     <div className="bg-panel gen-llm-progress" style={S.progressSection}>
       {/* Header row: titulo + elapsed */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
-        <span style={{ color: '#9ca3af', fontSize: 10, letterSpacing: '0.05em' }}>PROGRESO LLM</span>
-        <span style={{ color: '#6b7280', fontSize: 10, fontFamily: 'monospace' }}>
+        <span style={{ color: '#A7B3D0', fontSize: 12, letterSpacing: '0.05em' }}>Progreso LLM</span>
+        <span style={{ color: '#A7B3D0', fontSize: 12, fontFamily: 'monospace' }}>
           {isGenerating && <Spinner />}
           {' '}
-          <span style={{ color: elapsedSeconds > 0 ? '#d1d5db' : '#4b5563' }}>
+          <span style={{ color: elapsedSeconds > 0 ? '#d1d5db' : '#A7B3D0' }}>
             {fmtSeconds(elapsedSeconds)}
           </span>
-          {isGenerating && <span style={{ color: '#4b5563', marginLeft: 4 }}>elapsed</span>}
+          {isGenerating && <span style={{ color: '#A7B3D0', marginLeft: 4 }}>transcurrido</span>}
         </span>
       </div>
 
@@ -280,7 +282,7 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
         {isGenerating && <Spinner />}
         {activityText
           ? <span style={S.activityValue}>{activityText}</span>
-          : <span style={{ color: '#4b5563' }}>—</span>
+          : <span style={{ color: '#A7B3D0' }}>—</span>
         }
       </div>
 
@@ -537,9 +539,9 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
   const milestonePassed = runType === 'milestone' ? funnel?.candidates : null
 
   const pollingAlert = pollError && (
-    <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 11, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
+    <div role="alert" style={{ border: '1px solid #f59e0b', borderRadius: 6, padding: '6px 10px', color: '#f59e0b', fontSize: 12, fontFamily: 'monospace', display: 'flex', gap: 8, alignItems: 'center' }}>
       <span>{pollError}</span>
-      <button type="button" onClick={retryPolling} style={{ background: 'transparent', border: '1px solid #f59e0b', borderRadius: 3, color: '#f59e0b', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>Reintentar</button>
+      <button type="button" onClick={retryPolling} style={{ background: 'transparent', border: '1px solid #f59e0b', borderRadius: 3, color: '#f59e0b', fontSize: 12, fontFamily: 'monospace', cursor: 'pointer' }}>Reintentar</button>
     </div>
   )
 
@@ -561,7 +563,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
       <div className="gen-live-stack">
       <ProgressPanel terminalElapsedSeconds={completedElapsed} omitLegacyLlmCounters><div data-testid="milestone-stepper-block">
         <div className="gen-live-header-meta">
-          <span>Modelo: {provider ? `${provider} / ` : ''}{model ?? (runType === 'milestone' ? <span title="El API del milestone no informa el modelo.">no disponible</span> : '—')}</span>
+          <span>Modelo: {provider ? `${provider} / ` : ''}{model ?? (runType === 'milestone' ? <span title="El API del milestone no informa el modelo.">no disponible</span> : <span style={{ color: '#A7B3D0' }}>—</span>)}</span>
           {runStatus?.design_window && <span>Diseño / Cribado: {runStatus.design_window.from ?? runStatus.design_window.date_from} → {runStatus.design_window.to ?? runStatus.design_window.date_to}</span>}
           {runStatus?.holdout_window && <span>Holdout / Replay: {runStatus.holdout_window.from ?? runStatus.holdout_window.date_from} → {runStatus.holdout_window.to ?? runStatus.holdout_window.date_to}</span>}
         </div>

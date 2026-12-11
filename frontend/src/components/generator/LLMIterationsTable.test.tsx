@@ -54,4 +54,20 @@ describe('LLMIterationsTable', () => {
     expect(screen.getByText(/Misma tesis: same thesis as run prior strategy 1/)).toBeInTheDocument()
     expect(screen.getAllByText('PF bajo').length).toBeGreaterThan(0)
   })
+
+  it('renders Spanish outcome headings and readable 12px missing values without recoloring profit', () => {
+    render(<LLMIterationsTable iterations={[{ id: 1, iteration: 1, outcome: 'pass', strategy_name: null, net_profit: 12.5, profit_factor: null, win_rate: null, max_drawdown_pct: null, total_trades: null, cost_usd: null, latency_ms: null }]} />)
+    const resultado = screen.getByRole('columnheader', { name: 'Resultado' })
+    expect(resultado).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
+    expect(screen.queryByRole('columnheader', { name: 'OUTCOME' })).not.toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Latencia' })).toHaveStyle({ fontSize: '12px' })
+    expect(screen.getByRole('columnheader', { name: 'Operaciones' })).toBeInTheDocument()
+    expect(screen.getByText(/\+\$.*12,50|\+12,50/)).toHaveStyle({ color: '#4ade80' })
+    for (const dash of screen.getAllByText('—')) expect(dash).toHaveStyle({ color: '#A7B3D0' })
+  })
+
+  it('keeps the milestone empty explanation readable at 12px', () => {
+    render(<LLMIterationsTable iterations={[]} emptyMessage="Este carril no lista filas de iteraciones clásicas." />)
+    expect(screen.getByText(/no lista filas/)).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
+  })
 })

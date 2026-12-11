@@ -20,17 +20,17 @@ const S: Record<string, any> = {
   },
   header: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
   title: { fontWeight: 'bold', color: '#f9fafb', fontSize: 13 },
-  count: { color: '#6b7280', fontWeight: 'normal', marginLeft: 8, fontSize: 11 },
-  table: { width: '100%', borderCollapse: 'collapse', fontSize: 11 },
+  count: { color: '#A7B3D0', fontWeight: 'normal', marginLeft: 8, fontSize: 12 },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: 12 },
   th: {
-    color: '#6b7280',
+    color: '#A7B3D0',
     padding: '4px 6px',
     textAlign: 'left',
     borderBottom: '1px solid #1f2937',
     background: '#0f172a',
     whiteSpace: 'nowrap',
     fontWeight: 'normal',
-    fontSize: 10,
+    fontSize: 12,
   },
   td: {
     padding: '4px 6px',
@@ -58,18 +58,20 @@ const S: Record<string, any> = {
     background: '#0f172a',
     cursor: 'pointer',
   },
-  emptyMsg: { color: '#4b5563', fontSize: 11, padding: '12px 0', textAlign: 'center' },
+  emptyMsg: { color: '#A7B3D0', fontSize: 12, padding: '12px 0', textAlign: 'center' },
   dlBtn: {
     background: 'transparent',
     border: '1px solid #374151',
     borderRadius: 3,
     color: '#93c5fd',
-    padding: '1px 6px',
+    padding: '4px 8px',
     fontFamily: 'monospace',
-    fontSize: 10,
+    fontSize: 12,
     cursor: 'pointer',
   },
 }
+
+const MISSING = '#A7B3D0'
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -91,11 +93,11 @@ function parseFitnessBreakdown(iter: any): Record<string, any> {
   }
 }
 
-const pnlColor = (v: any) => (v == null ? '#6b7280' : v > 0 ? '#4ade80' : v < 0 ? '#f87171' : '#6b7280')
+const pnlColor = (v: any) => (v == null ? MISSING : v > 0 ? '#4ade80' : v < 0 ? '#f87171' : MISSING)
 // pfColor imported from shared metricFormat (handles the ∞ sentinel).
-const fitnessColor = (v: any) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
+const fitnessColor = (v: any) => (v == null ? MISSING : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
 const ddColor = (v: any) => {
-  if (v == null) return '#6b7280'
+  if (v == null) return MISSING
   const abs = Math.abs(v)
   return abs < 5 ? '#4ade80' : abs < 10 ? '#fbbf24' : '#f87171'
 }
@@ -121,18 +123,18 @@ const CRIBADO_APPROX_TITLE = 'Aproximado del Cribado (cierre de vela 5m), no Rep
 
 const COLUMNS = [
   { key: 'iteration_number', label: '#',          width: 30 },
-  { key: 'outcome',          label: 'OUTCOME',    width: 95 },
-  { key: 'strategy_name',    label: 'NOMBRE',     width: 160 },
-  { key: 'net_profit',       label: 'P&L aprox.', width: 90, title: CRIBADO_APPROX_TITLE },
-  { key: 'profit_factor',    label: 'PF aprox.',  width: 70, title: CRIBADO_APPROX_TITLE },
-  { key: 'win_rate',         label: 'WR% aprox.', width: 70, title: CRIBADO_APPROX_TITLE },
-  { key: 'max_drawdown_pct', label: 'DD% aprox.', width: 70, title: CRIBADO_APPROX_TITLE },
-  { key: 'total_trades',     label: 'TRADES',     width: 50 },
-  { key: 'stagnation_pct',   label: 'STAG%',      width: 60 },
-  { key: 'fitness_score',    label: 'FITNESS',    width: 60 },
-  { key: 'cost_usd',         label: 'COST$',      width: 60 },
-  { key: 'latency_ms',       label: 'LATENCY',    width: 60 },
-  { key: 'tokens',           label: 'TOKENS',      width: 60 },
+  { key: 'outcome',          label: 'Resultado',    width: 110 },
+  { key: 'strategy_name',    label: 'Nombre',       width: 160 },
+  { key: 'net_profit',       label: 'P&L aprox.',   width: 90, title: CRIBADO_APPROX_TITLE },
+  { key: 'profit_factor',    label: 'PF aprox.',    width: 70, title: CRIBADO_APPROX_TITLE },
+  { key: 'win_rate',         label: 'WR% aprox.',   width: 70, title: CRIBADO_APPROX_TITLE },
+  { key: 'max_drawdown_pct', label: 'DD% aprox.',   width: 70, title: CRIBADO_APPROX_TITLE },
+  { key: 'total_trades',     label: 'Operaciones',  width: 90 },
+  { key: 'stagnation_pct',   label: 'Estanc.%',     width: 70 },
+  { key: 'fitness_score',    label: 'Fitness',      width: 70 },
+  { key: 'cost_usd',         label: 'Costo',        width: 70 },
+  { key: 'latency_ms',       label: 'Latencia',     width: 70 },
+  { key: 'tokens',           label: 'Tokens',       width: 70 },
   { key: 'actions',          label: '',            width: 60 },
 ]
 
@@ -165,7 +167,7 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
         </div>
       </div>
 
-      <p style={{ color: '#94a3b8', fontSize: 11, margin: '0 0 8px' }}>Métricas financieras aproximadas del Cribado; no son Replay ni aprobación.</p>
+      <p style={{ color: '#A7B3D0', fontSize: 12, margin: '0 0 8px' }}>Métricas financieras aproximadas del Cribado; no son Replay ni aprobación.</p>
       <div style={{ overflowX: 'auto' }}>
         <table style={S.table}>
           <thead>
@@ -216,33 +218,33 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
                   onClick={() => setExpandedId(isExpanded ? null : iter.id)}
                 >
                   {/* # */}
-                  <td style={{ ...S.td, color: '#4b5563', textAlign: 'center' }}>
+                  <td style={{ ...S.td, color: MISSING, textAlign: 'center' }}>
                     {iterNum}
                   </td>
 
-                  {/* OUTCOME */}
+                  {/* Resultado */}
                   <td style={S.td}>
                     <LLMOutcomeBadge outcome={iter.outcome} iter={iter} />
                     {reason && (
-                      <div title={reason} style={{ fontSize: 9, color: '#94a3b8', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <div title={reason} style={{ fontSize: 12, color: '#A7B3D0', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {reason}
                       </div>
                     )}
                     {iter.cross_run_note && (
-                      <div title={iter.cross_run_note} style={{ fontSize: 9, color: '#a78bfa', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <div title={iter.cross_run_note} style={{ fontSize: 12, color: '#a78bfa', maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         Misma tesis: {iter.cross_run_note}
                       </div>
                     )}
                   </td>
 
-                  {/* NOMBRE */}
+                  {/* Nombre */}
                   <td style={S.td} title={iter.strategy_name}>
                     <span style={{
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       display: 'block',
                       maxWidth: 160,
-                      color: isPass ? '#e5e7eb' : '#6b7280',
+                      color: iter.strategy_name && isPass ? '#e5e7eb' : MISSING,
                     }}>
                       {iter.strategy_name || '—'}
                     </span>
@@ -254,12 +256,12 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
                   </td>
 
                   {/* PF */}
-                  <td style={{ ...S.td, color: pfColor(pf) }}>
+                  <td style={{ ...S.td, color: pf == null ? MISSING : pfColor(pf) }}>
                     {fmtRatio(pf)}
                   </td>
 
                   {/* WR% */}
-                  <td style={{ ...S.td, color: wr >= 55 ? '#4ade80' : wr >= 45 ? '#fbbf24' : '#f87171' }}>
+                  <td style={{ ...S.td, color: wr == null ? MISSING : wr >= 55 ? '#4ade80' : wr >= 45 ? '#fbbf24' : '#f87171' }}>
                     {fmtPct(wr)}
                   </td>
 
@@ -268,16 +270,16 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
                     {dd != null ? `${fmt(dd, 1)}%` : '—'}
                   </td>
 
-                  {/* TRADES */}
-                  <td style={{ ...S.td, color: (trds || 0) >= 30 ? '#e5e7eb' : '#fbbf24' }}>
+                  {/* Operaciones */}
+                  <td style={{ ...S.td, color: trds == null ? MISSING : trds >= 30 ? '#e5e7eb' : '#fbbf24' }}>
                     {trds ?? '—'}
                   </td>
 
-                  {/* STAG% */}
+                  {/* Estanc.% */}
                   <td
                     style={{
                       ...S.td,
-                      color: stagnationPct == null ? '#6b7280' : stagnationPct <= 30 ? '#4ade80' : stagnationPct <= 50 ? '#fbbf24' : '#f87171',
+                      color: stagnationPct == null ? MISSING : stagnationPct <= 30 ? '#4ade80' : stagnationPct <= 50 ? '#fbbf24' : '#f87171',
                       fontWeight: stagnationPct != null && stagnationPct > 50 ? 'bold' : 'normal',
                     }}
                     title={stagnationPct != null ? `Estancamiento: ${fmtPct(stagnationPct)}` : 'Sin dato de estancamiento'}
@@ -285,23 +287,23 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
                     {fmtPct(stagnationPct)}
                   </td>
 
-                  {/* FITNESS */}
+                  {/* Fitness */}
                   <td style={{ ...S.td, color: fitnessColor(iter.fitness_score), fontWeight: 'bold' }}>
                     {fmt(iter.fitness_score, 3)}
                   </td>
 
-                  {/* COST$ */}
-                  <td style={{ ...S.td, color: '#fbbf24' }}>
+                  {/* Costo */}
+                  <td style={{ ...S.td, color: iter.cost_usd == null ? MISSING : '#fbbf24' }}>
                     {fmtUSD(iter.cost_usd)}
                   </td>
 
-                  {/* LATENCY */}
-                  <td style={{ ...S.td, color: '#93c5fd' }}>
+                  {/* Latencia */}
+                  <td style={{ ...S.td, color: iter.latency_ms == null ? MISSING : '#93c5fd' }}>
                     {fmtMs(iter.latency_ms)}
                   </td>
 
-                  {/* TOKENS */}
-                  <td style={{ ...S.td, color: '#6b7280' }}>
+                  {/* Tokens */}
+                  <td style={{ ...S.td, color: MISSING }}>
                     {totalTokens > 0 ? fmtTokens(totalTokens) : '—'}
                   </td>
 
