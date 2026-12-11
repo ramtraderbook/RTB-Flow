@@ -371,11 +371,13 @@ def get_transition_log(campaign_id: str, candidate_id: str) -> list[dict[str, An
 def get_candidate_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
     """Reporte de estado fail-closed. 404 si campana/candidato no existen;
     409 si la evidencia persistida es internamente inconsistente
-    (`ReportIntegrityError` -- el reporte se rehusa a renderizar)."""
+    (`ReportIntegrityError` -- el reporte se rehusa a renderizar).
+    Incluye politica WFO sellada y observabilidad diagnostica de solo lectura."""
+    from backend_nautilus.api.campaign_actions import _now_ms
     with _store_session() as store:
         try:
             report = reporting.build_candidate_status_report(
-                store, campaign_id=campaign_id, candidate_id=candidate_id
+                store, campaign_id=campaign_id, candidate_id=candidate_id, now_ms=_now_ms()
             )
         except (CampaignNotFound, CandidateNotFound) as exc:
             raise HTTPException(status_code=404, detail='campaign not found' if isinstance(exc, CampaignNotFound) else 'candidate not found') from exc
@@ -400,12 +402,13 @@ def get_candidate_performance(campaign_id: str, candidate_id: str) -> dict[str, 
 
 @router.get("/{campaign_id}/candidates/{candidate_id}/run-report")
 def get_run_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
-    """Reporte de run autoria-hasta-backtest. Mismos codigos de error que
-    `/report` arriba."""
+    """Reporte de run con politica WFO, eventos, alertas y stress MC verificado.
+    Proyeccion diagnostica de solo lectura; mismos errores que `/report`."""
+    from backend_nautilus.api.campaign_actions import _now_ms
     with _store_session() as store:
         try:
             report = reporting.build_run_report(
-                store, campaign_id=campaign_id, candidate_id=candidate_id
+                store, campaign_id=campaign_id, candidate_id=candidate_id, now_ms=_now_ms()
             )
         except (CampaignNotFound, CandidateNotFound) as exc:
             raise HTTPException(status_code=404, detail='campaign not found' if isinstance(exc, CampaignNotFound) else 'candidate not found') from exc
