@@ -123,8 +123,8 @@ export async function validateWithFreshReplay(
   //    on, or the server window gate (PROMOTION_WINDOW_MISMATCH) rejects it.
   const runResp = await fetch(`/api/generator/runs/${runId}`)
   const run: any = runResp.ok ? await runResp.json() : {}
-  const dateFrom = run.date_from
-  const dateTo = run.date_to
+  const dateFrom = run.full_replay_window?.date_from ?? run.date_from
+  const dateTo = run.full_replay_window?.date_to ?? run.date_to
   if (!dateFrom || !dateTo) {
     throw new Error('Run has no date window; cannot launch a faithful fresh replay')
   }

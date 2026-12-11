@@ -12,7 +12,7 @@ const warnings: Record<string, string> = { low_trades: 'pocos trades (<30)', sho
 const count = (value: number | null) => value === null ? 'desconocido' : value === 0 ? '0' : formatNumber(value, 0)
 
 export default function SearchRiskCard({ risk }: { risk: Risk }) {
-  return <section aria-label="Riesgo de búsqueda" style={{ border: '1px solid #1e293b', background: '#111827', padding: 10, color: '#94a3b8', fontSize: 11 }}>
+  return <section className="gen-detail-card gen-search-risk" aria-label="Riesgo de búsqueda" style={{ border: '1px solid #1e293b', background: '#111827', padding: 10, color: '#94a3b8', fontSize: 11 }}>
     <strong>Riesgo de búsqueda · solo lectura</strong>
     <div>Iteraciones: {count(risk.attempts.iterations)} · candidatas: {count(risk.attempts.candidates)}</div>
     <div>Rechazos por etapa: {Object.entries(risk.attempts.rejections).map(([key, value]) => `${key}: ${count(value)}`).join(' · ') || 'sin datos'}</div>

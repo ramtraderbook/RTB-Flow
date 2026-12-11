@@ -4,16 +4,27 @@ import { getReplayValidationState, subscribeReplayValidation } from '../../utils
 import LLMReasoningPanel from './LLMReasoningPanel'
 import ReplayApprovalPanel from './ReplayApprovalPanel'
 import SearchRiskCard from './SearchRiskCard'
+import StrategyTradesPanel from './StrategyTradesPanel'
+import { fmtRatio } from '../../utils/metricFormat'
+import { tfColor } from '../../utils/colors'
 
 /** Load the persisted strategy, never the currently selected run's config. */
-export default function CandidateDetailPanel({ strategyId, showDetails = true }: { strategyId: number | string; showDetails?: boolean }) {
+type Props = { strategyId: number | string; expectedRunId: string | null | undefined; showDetails?: boolean; onBack?: () => void; candidate?: any; badge?: string; reason?: string; replayMetrics?: any; designWindow?: any; holdoutWindow?: any }
+
+export default function CandidateDetailPanel(props: Props) {
+  return <CandidateDetail key={JSON.stringify([props.expectedRunId, props.strategyId])} {...props} />
+}
+
+function CandidateDetail({ strategyId, expectedRunId, showDetails = true, onBack, candidate, badge, reason, replayMetrics, designWindow, holdoutWindow }: Props) {
   const [detail, setDetail] = useState<any>(null)
   const [error, setError] = useState('')
   const [risk, setRisk] = useState<Parameters<typeof SearchRiskCard>[0]['risk'] | null>(null)
   const [research, setResearch] = useState<{ id: string; data: any } | null>(null)
   const [saving, setSaving] = useState(false)
+  const [showTrades, setShowTrades] = useState(false)
   const saveLock = useRef(false)
   const saveStrategy = useGeneratorStore((s) => s.saveStrategy)
+  const downloadYaml = useGeneratorStore((s) => s.downloadYaml)
   const replay = useSyncExternalStore(subscribeReplayValidation, () => getReplayValidationState(strategyId))
 
   useEffect(() => {
@@ -46,24 +57,50 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
     return () => { current = false }
   }, [strategyId, replay.phase, replay.approval])
 
+  if (!expectedRunId) return <div role="status">Detalle de estrategia no disponible para esta corrida.</div>
   if (error) return <div role="alert">{error}</div>
   if (!detail) return <div role="status">Cargando detalle…</div>
+  if (detail.id == null || String(detail.id) !== String(strategyId) || !detail.run_id || detail.run_id !== expectedRunId) return <div role="status">Detalle de estrategia no disponible para esta corrida.</div>
   const object = (value: any): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   const fitness = object(detail.fitness_json)
   const metrics = { ...fitness, ...object(detail.metrics), ...object(fitness.metrics) }
   const approval = replay.approval ?? fitness.replay_approval
   const rejected = approval?.verdict === 'REJECTED'
-  const validIdentity = String(detail.id) === String(strategyId) && !!detail.run_id
+  const validIdentity = true
   const handleSave = async () => {
     if (!validIdentity || rejected || replay.phase || saveLock.current) return
     saveLock.current = true
     setSaving(true)
     try { await saveStrategy(strategyId, detail.strategy_name) } finally { saveLock.current = false; setSaving(false) }
   }
+  const timeframe = candidate?.timeframe ?? detail.timeframe
+  const windowLabel = (window: any) => {
+    const from = window?.from ?? window?.date_from
+    const to = window?.to ?? window?.date_to
+    return from && to ? `${from} → ${to}` : 'No disponible'
+  }
   return (
-    <div>
+    <div className="gen-detail">
+      {showDetails && <header className="gen-detail-header">
+        {onBack && <button type="button" className="gen-results-detail" onClick={onBack}>← Volver a resultados</button>}
+        <h2>{detail.strategy_name || candidate?.strategy_name || '—'}</h2>
+        {badge && <span className="gen-results-badge">{badge}</span>}
+        <span>{candidate?.direction ?? detail.direction ?? '—'}</span>
+        <span style={{ color: timeframe ? tfColor(timeframe) : undefined }}>{timeframe ?? '—'}</span>
+      </header>}
       {!validIdentity && <div role="alert">Identidad o run de la estrategia no disponible.</div>}
-      <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
+      <section className="gen-detail-card" aria-label="Replay Nautilus (fresco)">
+        <h3>Replay Nautilus (fresco)</h3>
+        {candidate && <div className="gen-detail-evidence">
+          <div>PF Replay: <strong>{fmtRatio(replayMetrics?.profit_factor)}</strong></div>
+          <div>Trades Replay: <strong>{candidate.replay_trades ?? '—'}</strong></div>
+          <div>PF ajustado por costes / haircut: <strong>{fmtRatio(replayMetrics?.profit_factor_haircut)}</strong></div>
+          <div>Ventana de diseño: {windowLabel(designWindow)}</div>
+          <div>Holdout: {windowLabel(holdoutWindow)}</div>
+          <div>Veredicto milestone: {badge ?? '—'}{reason ? ` · ${reason}` : ''}</div>
+        </div>}
+        <ReplayApprovalPanel strategyId={validIdentity ? strategyId : null} runId={validIdentity ? detail.run_id : null} initialApproval={approval} />
+      </section>
       {risk ? <SearchRiskCard risk={risk} /> : <div>Riesgo de búsqueda: sin evidencia disponible.</div>}
       {research?.id === String(strategyId) && <section aria-label="Registro de investigación">
         <h3>Registro de investigación</h3>
@@ -84,11 +121,13 @@ export default function CandidateDetailPanel({ strategyId, showDetails = true }:
       {rejected && <div>Replay rechazado: no se puede guardar.</div>}
       {showDetails && <>
         <div>Métricas del Cribado aproximadas; no constituyen aprobación financiera.</div>
-        <LLMReasoningPanel iteration={{ ...detail, strategy_id: undefined, metrics,
+        <LLMReasoningPanel screeningDetail onDownloadYaml={() => downloadYaml(strategyId, detail.strategy_name)} iteration={{ ...detail, strategy_id: undefined, metrics,
           initial_capital: detail.initial_capital ?? metrics.initial_capital,
           equity_curve_json: Array.isArray(detail.equity_curve_json) ? detail.equity_curve_json : metrics.equity_curve ?? [],
           exit_reasons_json: detail.exit_reasons_json ?? detail.exit_breakdown ?? metrics.exit_reasons_summary,
         }} />
+        <button type="button" className="gen-results-detail" onClick={() => setShowTrades(!showTrades)}>{showTrades ? 'Ocultar operaciones' : 'Ver operaciones'}</button>
+        {showTrades && <section aria-label="Operaciones aprox. (Cribado)"><h3>Operaciones · aprox. (Cribado)</h3><StrategyTradesPanel strategyId={strategyId} strategyName={detail.strategy_name} onClose={() => setShowTrades(false)} /></section>}
       </>}
     </div>
   )

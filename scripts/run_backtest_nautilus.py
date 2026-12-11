@@ -999,6 +999,17 @@ def _filter_catalog_day_boundary(
             if int(item.ts_init if use_init_timestamp else item.ts_event) < end_ns]
 
 
+def _record_processed_tick_days(days: set[str] | None, ticks, start_ns: int, end_ns: int) -> None:
+    """Record only exchange timestamps in the requested half-open UTC window."""
+    if days is None:
+        return
+    day_ns = 86_400_000_000_000
+    day_numbers = {int(t.ts_event) // day_ns for t in ticks
+                   if start_ns <= int(t.ts_event) < end_ns}
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    days.update((epoch + timedelta(days=n)).date().isoformat() for n in day_numbers)
+
+
 def _run_day_chunked_by_subwindow(
     *,
     engine: Any,
@@ -1015,6 +1026,9 @@ def _run_day_chunked_by_subwindow(
     last_tick_ts_ns: Optional[int],
     bar_carry: Any = None,
     truncated: bool = False,
+    processed_days: set[str] | None = None,
+    replay_start_ns: int = 0,
+    replay_end_ns: int = 0,
 ) -> tuple:
     """JD round1 dayloop fix — sub-window chunked replay for ONE day.
 
@@ -1123,6 +1137,7 @@ def _run_day_chunked_by_subwindow(
         df_window = df.iloc[lo:hi]
 
         added_anything = False
+        ticks_window = []
 
         if not df_window.empty:
             ticks_window = trade_ticks_from_df(df_window, instrument)
@@ -1165,6 +1180,7 @@ def _run_day_chunked_by_subwindow(
         if added_anything:
             engine.sort_data()
             engine.run(streaming=True)
+            _record_processed_tick_days(processed_days, ticks_window, replay_start_ns, replay_end_ns)
             engine.clear_data()
 
         window_start_ms = window_end_ms
@@ -3287,6 +3303,9 @@ def main() -> None:
     engine.add_strategy(strat)
 
     use_catalog = args.use_catalog
+    processed_days = set() if config.execution_mode == "nautilus_trade_fill" else None
+    replay_start_ns = int(_parse_date(args.date_from).timestamp()) * 1_000_000_000
+    replay_end_ns = int((_parse_date(args.date_to) + timedelta(days=1)).timestamp()) * 1_000_000_000
     last_tick_price: float | None = None
     last_tick_ts_ns: int | None = None
 
@@ -3389,6 +3408,7 @@ def main() -> None:
                 )
                 engine.sort_data()
                 engine.run(streaming=True)
+                _record_processed_tick_days(processed_days, ticks, replay_start_ns, replay_end_ns)
                 engine.clear_data()
 
             except Exception as exc:
@@ -3474,6 +3494,7 @@ def main() -> None:
                     if ticks or bars:
                         engine.sort_data()
                         engine.run(streaming=True)
+                        _record_processed_tick_days(processed_days, ticks, replay_start_ns, replay_end_ns)
                         engine.clear_data()
                 else:
                     last_tick_price, last_tick_ts_ns = _run_day_chunked_by_subwindow(
@@ -3491,6 +3512,9 @@ def main() -> None:
                         last_tick_ts_ns=last_tick_ts_ns,
                         bar_carry=bar_carry,
                         truncated=truncated,
+                        processed_days=processed_days,
+                        replay_start_ns=replay_start_ns,
+                        replay_end_ns=replay_end_ns,
                     )
                 if truncated:
                     # The unobserved remainder cannot seed a later day's empty bars.
@@ -3612,6 +3636,12 @@ def main() -> None:
             trades=proxies,
             initial_capital=args.capital,
             equity_curve=all_equity,
+        )
+    if processed_days is not None:
+        # Bounded smoke replays are never full-window evidence, even when the
+        # limit happens to include every tick in a particular source day.
+        metrics["processed_aggtrade_days_utc"] = (
+            [] if args.max_ticks and args.max_ticks > 0 else sorted(processed_days)
         )
     # B4: preserve calculate()'s unfloored final_capital on a liquidated run; the
     # producer-side final_capital is floored at 0 and would hide the true wipeout.

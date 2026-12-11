@@ -36,7 +36,7 @@ describe('ConfigPanel strategy brief', () => {
     const startRun = vi.fn()
     useGeneratorStore.setState({ config: { ...current.config, combinator: { ...current.config.combinator, backtest_mode: 'fast' } }, startRun })
     render(<ConfigPanel />)
-    fireEvent.click(screen.getByRole('button', { name: '▶ GENERATE & BACKTEST' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Lanzar búsqueda AUTO' }))
     expect(startRun).toHaveBeenCalledWith(expect.objectContaining({ combinator: expect.objectContaining({ backtest_mode: 'precise' }) }))
   })
 
@@ -44,7 +44,7 @@ describe('ConfigPanel strategy brief', () => {
     const current = useGeneratorStore.getState()
     useGeneratorStore.setState({ config: { ...current.config, combinator: { ...current.config.combinator, modules: ['depth'], backtest_mode: 'full' } } })
     render(<ConfigPanel />)
-    expect(screen.getByRole('button', { name: '▶ GENERATE & BACKTEST' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Lanzar búsqueda AUTO' })).toBeDisabled()
     expect(screen.getByText(/Selecciona al menos General o Order Flow/)).toBeInTheDocument()
     expect(screen.queryByText('Seleccioná General u Order Flow para iniciar.')).not.toBeInTheDocument()
   })
@@ -80,7 +80,7 @@ describe('ConfigPanel strategy brief', () => {
   it('keeps LLM launch disabled until the brief contains non-whitespace text', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
-    const launch = screen.getByRole('button', { name: '▶ INICIAR LLM' })
+    const launch = screen.getByRole('button', { name: 'Lanzar búsqueda' })
     const input = screen.getByLabelText('STRATEGY BRIEF')
 
     expect(launch).toBeDisabled()
@@ -107,6 +107,6 @@ describe('ConfigPanel strategy brief', () => {
 
     expect(screen.getByLabelText('STRATEGY BRIEF')).toHaveValue('')
     expect(screen.getByText(`0/${4000}`)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '▶ INICIAR LLM' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Lanzar búsqueda' })).toBeDisabled()
   })
 })

@@ -20,7 +20,7 @@ it('hides the research section when the endpoint is disabled', async () => {
   const pending = new Promise<Response>(resolve => { resolveResearch = resolve })
   const fetcher = vi.fn((url: string) => url.endsWith('/research') ? pending : Promise.resolve(response(detail)))
   vi.stubGlobal('fetch', fetcher)
-  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} showDetails={false} />)
   await screen.findByRole('button', { name: 'Guardar estrategia' })
   resolveResearch(response({}, 404))
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/strategies/42/research'))
@@ -35,7 +35,7 @@ it('displays research evidence and clearly labels unverified binding', async () 
     fresh_replay: { result_class: 'VALIDATED', approval: 'APPROVED', yaml_binding: 'UNVERIFIED' },
     campaigns: { state: 'NOT_LAUNCHED_BY_GENERATOR' } }
   vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/research') ? response(research) : response(detail)))
-  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} showDetails={false} />)
   expect(await screen.findByText('Registro de investigación')).toBeInTheDocument()
   for (const value of ['idea-1', 'momentum', 'fingerprint-1', 'raw-hash', 'canonical-hash', 'SCREENING', 'candidate', 'VALIDATED', 'APPROVED']) expect(screen.getByText(new RegExp(value))).toBeInTheDocument()
   expect(screen.getByText(/UNVERIFIED.*no verificado/i)).toBeInTheDocument()
@@ -46,7 +46,7 @@ it('displays research evidence and clearly labels unverified binding', async () 
 it('hides manifest and invalidates approval on mismatched bytes', async () => {
   const record = { research: {}, yaml: {}, screening: {}, fresh_replay: { result_class: 'VALIDATED', approval: 'INVALIDATED_BY_MISMATCH', yaml_binding: 'MISMATCH' } }
   vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/research') ? response(record) : response(detail)))
-  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} showDetails={false} />)
   expect(await screen.findByText('Bytes distintos a los validados — aprobación inválida')).toBeInTheDocument()
   expect(screen.queryByRole('link', { name: /manifest/i })).not.toBeInTheDocument()
 })
@@ -54,10 +54,23 @@ it('hides manifest and invalidates approval on mismatched bytes', async () => {
 it.each([response({}, 500), response({ research: 'invalid', yaml: [], screening: {}, fresh_replay: {} })])('hides unavailable or malformed research', async (researchResponse) => {
   const fetcher = vi.fn(async (url: string) => url.endsWith('/research') ? researchResponse : response(detail))
   vi.stubGlobal('fetch', fetcher)
-  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} showDetails={false} />)
   await screen.findByRole('button', { name: 'Guardar estrategia' })
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/generator/strategies/42/research'))
   expect(screen.queryByText('Registro de investigación')).not.toBeInTheDocument()
+})
+
+it('shows actual and legacy milestone windows in the Replay evidence', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
+  const view = render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{ replay_trades: 12 }}
+    designWindow={{ from: '2026-09-02', to: '2026-10-05' }}
+    holdoutWindow={{ from: '2026-10-06', to: '2026-10-12' }} />)
+  const evidence = await screen.findByRole('region', { name: 'Replay Nautilus (fresco)' })
+  expect(evidence).toHaveTextContent('Ventana de diseño: 2026-09-02 → 2026-10-05')
+  expect(evidence).toHaveTextContent('Holdout: 2026-10-06 → 2026-10-12')
+  view.rerender(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} candidate={{}} designWindow={{ date_from: '2026-01-01', date_to: '2026-01-31' }} />)
+  expect(evidence).toHaveTextContent('Ventana de diseño: 2026-01-01 → 2026-01-31')
+  expect(evidence).toHaveTextContent('Holdout: No disponible')
 })
 
 it('loads search risk for the selected candidate', async () => {
@@ -67,14 +80,14 @@ it('loads search risk for the selected candidate', async () => {
     sample_warnings: [], replay_approval: 'missing',
   } : detail))
   vi.stubGlobal('fetch', fetcher)
-  render(<CandidateDetailPanel strategyId={42} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} />)
   expect(await screen.findByText(/Fase C: sin evidencia/)).toBeInTheDocument()
   expect(fetcher).toHaveBeenCalledWith('/api/generator/strategies/42/search-risk')
 })
 
 it('maps persisted flat fitness metrics and leaves missing exit statistics unknown', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => response(detail)))
-  render(<CandidateDetailPanel strategyId={42} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} />)
   await screen.findByRole('button', { name: 'Guardar estrategia' })
   expect(screen.getByText('Avg Trade').parentElement).toHaveTextContent('$2,50')
   expect(screen.getByText('Payout Ratio').parentElement).toHaveTextContent('1,80')
@@ -89,7 +102,7 @@ it('shows the server save rejection message and allows a later retry without dup
     ? { detail: { error: 'REPLAY_APPROVAL_REJECTED', message: 'PF does not meet the operator filter' } } : detail,
     url.endsWith('/save') ? 422 : 200))
   vi.stubGlobal('fetch', fetcher)
-  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} showDetails={false} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Guardar estrategia' }))
   await waitFor(() => expect(useGeneratorStore.getState().toast).toEqual({
     msg: 'PF does not meet the operator filter', type: 'error' }))
@@ -111,7 +124,7 @@ it('launches the public Replay API with persisted owning-run identity, dates and
     throw new Error('Unexpected mocked request: ' + url)
   })
   vi.stubGlobal('fetch', fetcher)
-  render(<CandidateDetailPanel strategyId={42} showDetails={false} />)
+  render(<CandidateDetailPanel expectedRunId="owning-run" strategyId={42} showDetails={false} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Validar con Replay completo' }))
   expect(await screen.findByText('APROBADA · Replay completo')).toBeInTheDocument()
   expect(await screen.findByText(/after-replay/)).toBeInTheDocument()
@@ -123,4 +136,32 @@ it('launches the public Replay API with persisted owning-run identity, dates and
   const promote = fetcher.mock.calls.find(([url]) => url.endsWith('/42/promote'))
   expect(JSON.parse(promote![1]!.body as string)).toEqual({ nautilus_run_id: 'fresh' })
   expect(fetcher.mock.calls.filter(([url]) => url === '/api/nautilus/backtest/run')).toHaveLength(1)
+})
+
+it.each([
+  { id: 43, run_id: 'owning-run' },
+  { id: 42, run_id: 'foreign' },
+  { id: 42 },
+  { run_id: 'owning-run' },
+])('fails closed for missing or mismatched identities %#', async (identity) => {
+  const fetcher = vi.fn(async () => response({ ...detail, ...identity, id: identity.id, run_id: identity.run_id }))
+  vi.stubGlobal('fetch', fetcher)
+  render(<CandidateDetailPanel strategyId={42} expectedRunId="owning-run" />)
+  expect(await screen.findByText(/detalle.*no disponible/i)).toBeInTheDocument()
+  expect(screen.queryByText('Alpha')).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /guardar|validar|yaml|operaciones/i })).not.toBeInTheDocument()
+  expect(fetcher.mock.calls.filter(([, options]: any) => options?.method === 'POST')).toHaveLength(0)
+})
+
+it('hides old detail immediately when the selected identity changes and ignores delayed responses', async () => {
+  let finish!: (value: Response) => void
+  const pending = new Promise<Response>(resolve => { finish = resolve })
+  vi.stubGlobal('fetch', vi.fn((url: string) => url === '/api/generator/strategies/43' ? pending : Promise.resolve(response(detail))))
+  const view = render(<CandidateDetailPanel strategyId={42} expectedRunId="owning-run" />)
+  await screen.findByRole('button', { name: 'Guardar estrategia' })
+  view.rerender(<CandidateDetailPanel strategyId={43} expectedRunId="next-run" />)
+  expect(screen.queryByText('Alpha')).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /guardar|validar|yaml|operaciones/i })).not.toBeInTheDocument()
+  finish(response({ id: 43, run_id: 'next-run', strategy_name: 'Beta' }))
+  expect(await screen.findByRole('heading', { name: 'Beta' })).toBeInTheDocument()
 })

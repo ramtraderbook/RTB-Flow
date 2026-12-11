@@ -195,32 +195,33 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
   const allAttempts = costLatency.all_attempts && typeof costLatency.all_attempts === 'object' ? costLatency.all_attempts : null
   const unknownCost = isNumber(allAttempts?.cost_unknown_attempts) && allAttempts.cost_unknown_attempts > 0 ? allAttempts.cost_unknown_attempts : 0
   return (
-    <details aria-label="Calidad del generador" style={{ border: '1px solid #1e293b', borderRadius: 6, padding: 12, color: '#e2e8f0', background: '#0d1117' }}>
+    <details aria-label="Calidad del generador" className="gen-quality">
       {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
       <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
       {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
-      <h4>Embudo</h4>
+      <div className="gen-quality-grid"><section className="gen-quality-card"><h4>Embudo</h4>
       {stages.map(([stage, label]) => <div key={stage} data-stage={stage}>{label} → {formatStage(funnel[stage])}</div>)}
       <div>Crítico no disponible: {formatStage(funnel.critic_unavailable)}</div>
-      <h4>Rechazos por capa</h4>
+      </section><section className="gen-quality-card"><h4>Rechazos por capa</h4>
       {layers ? Object.entries(layers).map(([layer, count]) => <div key={layer}>{layer}: {formatCount(count)}</div>) : <div>{NO_DATA}</div>}
-      <h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
+      </section><section className="gen-quality-card"><h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
       <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={4} />
       <StatsLine label="Latencia (ms)" stats={perCandidate.latency_ms} decimals={0} />
       {allAttempts && (
         <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, 4) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
       )}
-      <h4>Diversidad de tesis</h4>
+      </section><section className="gen-quality-card"><h4>Diversidad de tesis</h4>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
-      <h4>Autoridad</h4>
+      </section><section className="gen-quality-card"><h4>Autoridad</h4>
       <div>SCREENING: {formatCount(authority.SCREENING)} · UNKNOWN: {formatCount(authority.UNKNOWN)}</div>
       <div>Replay ejecutado (VALIDATED): {formatCount(authority.VALIDATED)}</div>
       <div>Aprobado por filtros con binding verificado: {formatCount(authority.APPROVED)}</div>
       <div>Rechazado por filtros: {formatCount(authority.REJECTED)}</div>
       <div>Binding no verificado / inválido: {formatCount(authority.BINDING_UNVERIFIED)}</div>
       <p>SCREENING y Replay ejecutado no implican aprobación. Los rechazos requieren binding verificado; los bindings no verificados corresponden a Replay ejecutados.</p>
+      </section></div>
       <a href={`${url}.md`} download>Descargar Markdown</a>
-      <CompareRuns runId={runId} url={url} />
+      <section className="gen-quality-card"><CompareRuns runId={runId} url={url} /></section>
     </details>
   )
 }

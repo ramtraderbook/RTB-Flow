@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from conftest import configure_prompt_builder_stub
 
 from backend.generator.llm_designer import iterator as it
 from backend.generator.llm_designer.models import DesignerConfig
@@ -58,7 +59,7 @@ def make_loop(monkeypatch, provider, budget):
         build_request=lambda **kw: request(max_tokens=612),
         build_semantic_retry_request=lambda **kw: request(max_tokens=612),
     )
-    monkeypatch.setattr(it, "PromptBuilder", lambda *a, **kw: builder)
+    monkeypatch.setattr(it, "PromptBuilder", lambda *a, **kw: configure_prompt_builder_stub(builder))
     storage = AsyncMock()
     obj = it.StrategyIterator(
         LLMRunConfig(

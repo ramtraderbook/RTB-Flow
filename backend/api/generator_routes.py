@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -902,7 +902,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         exit_constraints=dict(rc.exit_constraints),
         fitness_targets=dict(rc.fitness_targets),
         screening_gates=rc.screening_gates.model_dump(exclude_unset=True, exclude_none=True),
-        indicator_filters=dict(rc.indicator_filters),
+        indicator_filters={'modules': ['general', 'orderflow', 'technical'], **dict(rc.indicator_filters)},
         slippage_pct=rc.slippage_pct,
         taker_fee=rc.taker_fee,
         maker_fee=rc.maker_fee,
@@ -2113,6 +2113,37 @@ async def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
     return await storage.get_runs(limit=limit)
 
 
+def _full_replay_window(config: dict) -> tuple:
+    """Resolve a complete, internally consistent inclusive Replay window."""
+    from datetime import date, timedelta
+
+    start, end = config.get("date_from"), config.get("date_to")
+    design, holdout = config.get("design_window"), config.get("holdout_window")
+    if design is None and holdout is None:
+        return start, end
+    if design is None and isinstance(holdout, dict) and not holdout.get("date_to"):
+        return start, None
+    try:
+        if design is not None or holdout is not None:
+            if not isinstance(holdout, dict) or (design is not None and not isinstance(design, dict)):
+                return None, None
+            design_start = date.fromisoformat(start)
+            design_end = date.fromisoformat(end)
+            holdout_start = date.fromisoformat(holdout["date_from"])
+            holdout_end = date.fromisoformat(holdout["date_to"])
+            if ((design is not None and (start != design.get("date_from") or end != design.get("date_to")))
+                    or design_start > design_end or holdout_start != design_end + timedelta(days=1)
+                    or holdout_start > holdout_end):
+                return None, None
+            end = holdout["date_to"]
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if first > last or first.isoformat() != start or last.isoformat() != end:
+            return None, None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, None
+    return start, end
+
+
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str) -> dict:
     """Detalle de un run con lista de estrategias (sin equity curves)."""
@@ -2120,6 +2151,9 @@ async def get_run(run_id: str) -> dict:
     run = await storage.get_run_detail(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    config = await storage.get_run_config_dict(run_id)
+    full_from, full_to = _full_replay_window(config)
+    run["full_replay_window"] = {"date_from": full_from, "date_to": full_to}
     # JD-R5 follow-up: the detail payload embeds a strategies list carrying raw
     # profit_factor / fitness_json (with real inf for a zero-loss strategy). Sanitize
     # them like the other endpoints so no consumer of this route hits the inf->null bug.
@@ -2216,12 +2250,13 @@ async def _research_record_for(storage: Any, row: dict, config: dict, iterations
     fitness = fitness if isinstance(fitness, dict) else {}
     receipt = fitness.get('replay_approval')
     replay = {}
+    full_from, full_to = _full_replay_window(config)
     if (isinstance(receipt, dict) and receipt.get('source') == 'fresh_replay'
             and receipt.get('nautilus_run_id')
             and receipt.get('nautilus_run_id') == fitness.get('promoted_to_nautilus_run_id')
-            and config.get('date_from') and config.get('date_to')
-            and receipt.get('date_from') == config['date_from']
-            and receipt.get('date_to') == config['date_to']):
+            and full_from and full_to
+            and receipt.get('date_from') == full_from
+            and receipt.get('date_to') == full_to):
         replay = {'result_class': 'VALIDATED', 'approval': receipt.get('verdict'),
                   'raw_yaml_sha256': receipt.get('raw_yaml_sha256'),
                   'nautilus_run_id': receipt.get('nautilus_run_id'),
@@ -2619,7 +2654,7 @@ async def replay_approval_preflight(strategy_id: int) -> dict:
     if row is None:
         raise HTTPException(status_code=404, detail=f"Estrategia {strategy_id} no encontrada")
     config = await storage.get_run_config_dict(row.get("run_id") or "")
-    date_from, date_to = config.get("date_from"), config.get("date_to")
+    date_from, date_to = _full_replay_window(config)
     result: dict = {"strategy_id": strategy_id, "date_from": date_from, "date_to": date_to}
     if not date_from or not date_to:
         return {**result, "ready": False, "reason": "no_date_window"}
@@ -2703,7 +2738,7 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     ambiguity (run not found, engine unavailable, fields missing).
     """
     try:
-        from backend_nautilus.api.backtest_routes import get_run_validation_state
+        from backend_nautilus.api.backtest_routes import get_run_validation_state, get_run_replay_evidence
     except ImportError:
         raise HTTPException(
             status_code=422,
@@ -2719,7 +2754,19 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
             },
         )
 
-    state = get_run_validation_state(body.nautilus_run_id)
+    evidence = get_run_replay_evidence(body.nautilus_run_id)
+    if evidence:
+        state = {**evidence['context'], 'status': evidence['status'],
+                 'result_class': evidence['result_class']}
+    else:
+        # Diagnostic state may explain a missing or running run, but never authorizes.
+        diagnostic = get_run_validation_state(body.nautilus_run_id)
+        if diagnostic is not None and diagnostic.get('status') == 'done':
+            raise HTTPException(status_code=422, detail={
+                'error': 'REPLAY_APPROVAL_UNAVAILABLE',
+                'message': 'Verified Replay evidence unavailable; nothing was recorded.',
+            })
+        state = diagnostic
     if state is None:
         raise HTTPException(
             status_code=422,
@@ -2780,6 +2827,14 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
             status_code=500,
             detail=f"Cannot verify promotion identity for strategy {strategy_id}: {exc}",
         )
+    if (strat_row is None or evidence.get('run_id') != body.nautilus_run_id
+            or type(state.get('strategy_id')) is not int
+            or state.get('strategy_id') != strategy_id
+            or state.get('generator_run_id') != strat_row.get('run_id')):
+        raise HTTPException(status_code=422, detail={
+            'error': 'PROMOTION_IDENTITY_MISMATCH',
+            'message': 'Replay association does not match the saved strategy and its owner.',
+        })
     row_fp = None
     if strat_row is not None:
         from backend_nautilus.api.backtest_routes import yaml_identity_fingerprint
@@ -2815,8 +2870,7 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     run_from = state.get("date_from")
     run_to = state.get("date_to")
     screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}
-    screen_from = screen_cfg.get("date_from")
-    screen_to = screen_cfg.get("date_to")
+    screen_from, screen_to = _full_replay_window(screen_cfg)
     if not run_from or not run_to or not screen_from or not screen_to or \
             run_from != screen_from or run_to != screen_to:
         raise HTTPException(
@@ -2881,13 +2935,19 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     operator_filters = operator_filters_from_run_config(screen_cfg)
     if operator_filters is None:
         raise _approval_unavailable("the owning run stored no operator filters")
+    metrics = evidence.get("metrics")
+    if (not isinstance(metrics, dict) or metrics.get("date_from") != run_from
+            or metrics.get("date_to") != run_to):
+        raise _approval_unavailable("Replay artifact window missing or mismatched")
     try:
-        from backend_nautilus.api.backtest_routes import get_run_replay_evidence
-        evidence = get_run_replay_evidence(body.nautilus_run_id)
-    except Exception as exc:  # noqa: BLE001 - unreadable evidence fails closed
-        raise _approval_unavailable(f"Replay evidence unreadable ({type(exc).__name__})")
-    if not evidence:
-        raise _approval_unavailable("Replay metrics/equity are not available")
+        start, end = date.fromisoformat(run_from), date.fromisoformat(run_to)
+        days = metrics.get("processed_aggtrade_days_utc")
+        if (start.isoformat() != run_from or end.isoformat() != run_to or end < start
+                or not isinstance(days, list) or len(days) != (end - start).days + 1
+                or any(day != (start + timedelta(days=i)).isoformat() for i, day in enumerate(days))):
+            raise _approval_unavailable("Replay processed aggTrade days do not cover the full window")
+    except (ValueError, TypeError, OverflowError):
+        raise _approval_unavailable("Replay processed aggTrade days do not cover the full window")
     try:
         approval = _replay_approval(
             evidence.get("metrics"),
@@ -2974,7 +3034,7 @@ def _populate_runtime_catalog(run_config, engine, use_nautilus, *, legacy_no_exc
     excluded = (fixed_exclusions if fixed_exclusions is not None else
                 {} if legacy_no_exclusions else
                 _feed_exclusions(getattr(engine, "data_dir", "data"), run_config.date_from, run_config.date_to))
-    allowed_modules = list(run_config.indicator_filters.get("modules", ["orderflow", "general"]))
+    allowed_modules = list(run_config.indicator_filters.get("modules", ["general", "orderflow", "technical"]))
     runtime_registry = getattr(engine, "_indicator_registry", None)
     if runtime_registry is None:
         raise RuntimeError("El backend principal no tiene IndicatorRegistry inicializado; no se puede construir el catalog_snapshot para el worker subprocess.")
@@ -3116,28 +3176,53 @@ def _retired_claude_message(body: LLMRunBody) -> str | None:
 
 
 @router.post("/llm/preflight")
-async def _llm_launch_preflight_route(body: LLMRunBody) -> dict:
+async def _llm_launch_preflight_route(body: LLMRunBody, lane: Literal['milestone', 'classic'] = 'milestone') -> dict:
     # The preflight also builds a prompt and checks cache coverage; keep all
     # of its synchronous IO off the event loop.
-    return await asyncio.to_thread(llm_launch_preflight, body)
+    return await asyncio.to_thread(llm_launch_preflight, body, lane)
 
 
-def llm_launch_preflight(body: LLMRunBody) -> dict:
+def llm_launch_preflight(body: LLMRunBody, lane: str = 'milestone') -> dict:
     """Comprueba requisitos sin escribir DB ni hacer llamadas al proveedor."""
     from backend.generator.fitness import effective_llm_fitness_targets
     from backend.llm.catalog import load_catalog
     from backend.llm.factory import list_available_providers
 
-    cache = {"ready": True, "coverage_method": "content_check", "missing_dates": []}
-    try:
-        _ensure_nautilus_cache_coverage_or_400(
-            body.run_config.date_from, body.run_config.date_to,
-            imbalance_warmup_days=body.run_config.imbalance_warmup_days,
-        )
-    except HTTPException as exc:
-        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
-        cache.update(detail)
-        cache["ready"] = False
+    windows = {}
+    split_error = None
+    if lane == 'milestone':
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        try:
+            request_window = body.strategy_request.date_window if body.strategy_request else body.run_config
+            design, holdout = split_design_holdout_window(
+                date.fromisoformat(str(request_window.date_from)), date.fromisoformat(str(request_window.date_to)))
+            windows = {
+                'design_window': {'date_from': design[0].isoformat(), 'date_to': design[1].isoformat()},
+                'holdout_window': {'date_from': holdout[0].isoformat(), 'date_to': holdout[1].isoformat()},
+            }
+            body = body.model_copy(deep=True)
+            body.run_config.date_from, body.run_config.date_to = design[0].isoformat(), design[1].isoformat()
+            if body.strategy_request is not None:
+                request = body.strategy_request
+                body.strategy_request = request.model_copy(update={'date_window': request.date_window.model_copy(
+                    update={'date_from': design[0], 'date_to': design[1]})})
+            _validate_activity_window(body.run_config.date_from, body.run_config.date_to,
+                                      body.run_config.screening_gates,
+                                      int(body.run_config.fitness_targets.get('min_trades', 10)))
+        except ValueError as exc:
+            split_error = str(exc)
+    cache = {"ready": split_error is None, "coverage_method": "content_check", "missing_dates": []}
+    if split_error is None:
+        try:
+            _ensure_nautilus_cache_coverage_or_400(
+                body.run_config.date_from, body.run_config.date_to,
+                imbalance_warmup_days=body.run_config.imbalance_warmup_days,
+            )
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            cache.update(detail)
+            cache["ready"] = False
     catalog = load_catalog()
     provider = catalog.get(body.designer.provider)
     if body.designer.model or provider is None:
@@ -3181,6 +3266,8 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
         text = "; ".join(extra)
         cost["note"] += " " + text[0].upper() + text[1:] + "."
     launch = _preflight_launch_checks(body)
+    if split_error:
+        launch["config_errors"].append(split_error)
     retired_message = _retired_claude_message(body)
     if retired_message:
         launch["config_errors"].append(retired_message)
@@ -3198,6 +3285,7 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
     launch_ready = (launch["milestone_configured"] and launch["engine_available"]
                     and launch["run_in_progress"] is None and not launch["config_errors"])
     return {"ready": cache["ready"] and configured and model_available and launch_ready,
+            **windows,
             "cache": cache, "provider": {"configured": configured,
             "model_available": model_available, "model": model_id}, "cost": cost,
             "launch": launch, "excluded_families": excluded_families,
@@ -3453,6 +3541,25 @@ async def _start_llm_run_locked(
         run_config.indicator_filters["modules"] = [value.value for value in request.allowed_modules]
         run_config.status = "staged" if request.mode == "staged" else "in_progress"
         body.use_nautilus = request.execution_constraints.use_nautilus
+
+    if screening_milestone:
+        from datetime import date
+        from backend.generator.fresh_window import split_design_holdout_window
+        try:
+            design, holdout = split_design_holdout_window(
+                date.fromisoformat(run_config.date_from), date.fromisoformat(run_config.date_to))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        run_config.design_window = {"date_from": design[0].isoformat(), "date_to": design[1].isoformat()}
+        run_config.holdout_window = {"date_from": holdout[0].isoformat(), "date_to": holdout[1].isoformat()}
+        run_config.date_from = run_config.design_window["date_from"]
+        run_config.date_to = run_config.design_window["date_to"]
+        try:
+            _validate_activity_window(run_config.date_from, run_config.date_to,
+                                      body.run_config.screening_gates,
+                                      int(body.run_config.fitness_targets.get("min_trades", 10)))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Inyectar target_passed en fitness_targets para persistencia
     if run_config.fitness_targets is None:
@@ -3753,18 +3860,64 @@ async def _start_llm_run_locked(
     }
 
 
+def _total_iteration_cost(iterations: list[dict]) -> float | None:
+    """Return a total only when every distinct iteration is fully priced."""
+    unique = {item["id"]: item for item in iterations}
+    if not unique:
+        return None
+    costs = []
+    for item in unique.values():
+        cost = item.get("cost_usd")
+        if not isinstance(cost, (int, float)) or not math.isfinite(cost):
+            return None
+        audit = item.get("llm_audit_json")
+        if isinstance(audit, str):
+            try:
+                audit = json.loads(audit)
+            except (ValueError, TypeError):
+                audit = None
+        if isinstance(audit, dict):
+            timeouts = audit.get("unpriced_repair_timeouts")
+            if type(timeouts) is int and timeouts > 0:
+                return None
+        costs.append(cost)
+    return sum(costs)
+
+
 @router.get("/llm/milestones/{run_id}")
 async def get_screening_milestone(run_id: str) -> dict:
     storage = _get_storage()
     milestone = await storage.get_milestone(run_id)
     if milestone is None:
         raise HTTPException(status_code=404, detail="screening milestone not found")
+    config = await storage.get_run_config_dict(run_id)
+    valid_config = isinstance(config, dict)
+    config = config if valid_config else {}
+    designer = config.get("designer") if isinstance(config.get("designer"), dict) else {}
+    max_iterations = None
+    if valid_config:
+        try:
+            run_config = await storage.get_llm_run_config(run_id)
+            max_iterations = run_config.max_iterations
+        except KeyError:
+            pass
+    iterations = await storage.get_run_iterations(run_id)
     shortlist = await storage.get_shortlist(run_id)
+    attempts = await storage.get_validation_attempts(run_id)
     candidate = await storage.get_validated_candidate(run_id)
     validated_strategy_id = int(candidate["strategy_id"]) if candidate is not None else None
     projected_shortlist = []
     for item in shortlist:
         projected = dict(item)
+        strategy = await storage.get_strategy_detail(int(item["strategy_id"])) or {}
+        strategy = _sanitize_inf_metrics(strategy)
+        for field in ("direction", "profit_factor", "win_rate", "max_drawdown_pct", "total_trades", "fitness_score"):
+            projected[field] = strategy.get(field)
+        attempt = next((a for a in reversed(attempts) if a.get("rank") == item["rank"] and a.get("status") in ("ACCEPTED", "REJECTED") and isinstance(a.get("receipt"), dict)), None)
+        metrics = (attempt["receipt"].get("metrics") or {}) if attempt else {}
+        metrics = _sanitize_inf_metrics(metrics) if isinstance(metrics, dict) else {}
+        projected["replay_pf"] = metrics.get("profit_factor_haircut", metrics.get("profit_factor"))
+        projected["replay_trades"] = metrics.get("total_trades")
         projected["id"] = int(item["strategy_id"])
         projected["canonical_yaml_sha256"] = item["yaml_sha256"]
         projected["result_class"] = (
@@ -3788,10 +3941,23 @@ async def get_screening_milestone(run_id: str) -> dict:
                 "strategy_name": selected["strategy_name"],
                 "canonical_yaml_sha256": selected["canonical_yaml_sha256"],
             }
+    def window(name: str) -> dict | None:
+        value = config.get(name)
+        if not isinstance(value, dict) or not value.get("date_from") or not value.get("date_to"):
+            return None
+        return {"from": value["date_from"], "to": value["date_to"]}
+
     return {
         **milestone,
+        "design_window": window("design_window"),
+        "holdout_window": window("holdout_window"),
+        "terminal_reason": milestone.get("terminal_reason") if milestone.get("state") in ("VALIDATED", "COMPLETED_NO_VALIDATED_CANDIDATE", "FAILED") else None,
+        "provider": designer.get("provider"),
+        "model": designer.get("model"),
+        "max_iterations": max_iterations,
+        "total_cost_usd": _total_iteration_cost(iterations),
         "shortlist": projected_shortlist,
-        "attempts": await storage.get_validation_attempts(run_id),
+        "attempts": attempts,
         "candidate": candidate,
         "downstream_calls": 0,
     }
@@ -3984,6 +4150,7 @@ async def llm_run_status(run_id: str) -> dict:
         pause_requested = bool(control_flags.get("pause_requested"))
         return {
             "run_id": run_id,
+            **({'design_window': run_config.design_window, 'holdout_window': run_config.holdout_window} if run_config.holdout_window is not None else {}),
             "status": "paused" if proc_alive and pause_requested else (run_config.status if not proc_alive else "in_progress"),
             "run_type": "llm",
             "max_iterations": run_config.max_iterations,
@@ -4015,6 +4182,7 @@ async def llm_run_status(run_id: str) -> dict:
             iteration_stats = config.get('iteration_stats', {}) if isinstance(config, dict) else {}
             return {
                 "run_id": run_id,
+                **({key: config[key] for key in ('design_window', 'holdout_window') if key in config}),
                 "status": "running",
                 "run_type": "llm",
                 "max_iterations": max_iters,
@@ -4041,6 +4209,7 @@ async def llm_run_status(run_id: str) -> dict:
 
     return {
         "run_id": run_id,
+        **({'design_window': run_config.design_window, 'holdout_window': run_config.holdout_window} if run_config.holdout_window is not None else {}),
         "status": run_config.status,
         "run_type": "llm",
         "max_iterations": run_config.max_iterations,
@@ -4065,6 +4234,18 @@ async def llm_run_transcript(run_id: str, iteration: int | None = Query(default=
         raise HTTPException(status_code=400, detail='Invalid run_id') from None
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail='Transcript not found') from None
+
+
+@router.get("/llm/runs/{run_id}/archive")
+async def llm_run_archive(run_id: str) -> dict:
+    """Proyección de sólo lectura; Replay nunca participa en la selección."""
+    from backend.generator.llm_designer.diversity import build_archive
+    storage = _get_storage()
+    if await storage.get_run_detail(run_id) is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    rows = await storage.get_run_iterations(run_id)
+    attempts = await storage.get_validation_attempts(run_id)
+    return build_archive(run_id, rows, attempts)
 
 
 @router.get("/llm/runs/{run_id}/iterations")
@@ -4093,12 +4274,17 @@ async def llm_run_iterations(
     result = []
     for iteration in iterations:
         row = dict(iteration)
+        row.pop('strategy_yaml_content', None)  # Internal archive binding, not a second API YAML copy.
         audit_json = row.pop('llm_audit_json', '')
         try:
             audit = json.loads(audit_json or '{}')
         except (TypeError, ValueError):
             audit = {}
         if isinstance(audit, dict):
+            row['niche'] = audit.get('niche_v1')
+            row['catalog_coverage'] = audit.get('catalog_coverage_v1')
+            row['niche_coverage'] = audit.get('niche_coverage_v1')
+            row['novelty'] = audit.get('novelty_v1')
             timeouts = audit.get('unpriced_repair_timeouts')
             if type(timeouts) is int and timeouts > 0:
                 row['unpriced_repair_timeouts'] = timeouts
@@ -4234,8 +4420,36 @@ async def get_active_llm_run() -> dict:
 @router.get("/llm/runs")
 async def list_llm_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[dict]:
     """Lista los últimos N runs LLM (run_type='llm')."""
+    from backend.generator.rejection_funnel import IN_PROGRESS
+
     storage = _get_storage()
-    return await storage.list_runs_by_type(run_type="llm", limit=limit)
+    runs = await storage.list_runs_by_type(run_type="llm", limit=limit)
+    for run in runs:
+        run_id = run["run_id"]
+        detail = await storage.get_run_detail(run_id) or {}
+        config = await storage.get_run_config_dict(run_id)
+        config = config if isinstance(config, dict) else {}
+        designer = config.get("designer") if isinstance(config.get("designer"), dict) else {}
+        strategies = detail.get("strategies") or []
+        iterations = await storage.get_run_iterations(run_id)
+        unique_iterations = {item["id"]: item for item in iterations}
+        milestone = await storage.get_milestone(run_id)
+        candidate = await storage.get_validated_candidate(run_id) if milestone else None
+        state = milestone.get("state") if milestone else None
+        run.update({
+            "provider": designer.get("provider") or next((s.get("llm_provider") for s in strategies if s.get("llm_provider")), None),
+            "model": designer.get("model") or next((s.get("llm_model") for s in strategies if s.get("llm_model")), None),
+            "lane": "milestone" if milestone else "classic",
+            # Match storage's SQL NOT IN, including its exclusion of NULL outcomes.
+            "iterations_completed": sum(item.get("outcome") is not None and item["outcome"] not in IN_PROGRESS for item in unique_iterations.values()),
+            "max_iterations": detail.get("max_iterations"),
+            "candidates_count": len(strategies),
+            "validated_count": int(candidate is not None) if milestone else sum(s.get("result_class") == "VALIDATED" for s in strategies),
+            "milestone_state": state,
+            "terminal_reason": milestone.get("terminal_reason") if milestone and state in ("VALIDATED", "COMPLETED_NO_VALIDATED_CANDIDATE", "FAILED") else None,
+            "total_cost_usd": _total_iteration_cost(iterations),
+        })
+    return runs
 
 
 @router.get("/data-range")

@@ -564,17 +564,33 @@ def test_promote_fail_closed_on_missing_strategy():
     storage.get_strategy_by_id = AsyncMock(return_value=None)
     storage.record_strategy_promotion = AsyncMock(return_value=None)
 
+    from backend_nautilus.api.backtest_routes import yaml_identity_fingerprint
+
     valid_state = {
-        "status": "done",
-        "cache_mode": "none",
-        "execution_mode": "nautilus_trade_fill",
-        "result_class": "VALIDATED",
-        "yaml_fingerprint": "fp_of_some_other_strategy",
+        "cache_mode": "none", "execution_mode": "nautilus_trade_fill",
+        "yaml_fingerprint": yaml_identity_fingerprint("name: test\n"),
+        "strategy_id": 999999, "generator_run_id": "gen_1",
+        "date_from": "2026-03-10", "date_to": "2026-03-12",
+        "capital": 500, "leverage": 5, "fees_pct": 0.055,
+        "maker_fees_pct": 0.02, "slippage_pct": 0.01,
+    }
+    evidence = {
+        "run_id": "nautilus_fresh_ok", "strategy": "test", "artifact_key": "test",
+        "status": "done", "context": valid_state, "result_class": "VALIDATED",
+        "metrics": {
+            "result_class": "VALIDATED", "date_from": "2026-03-10", "date_to": "2026-03-12",
+            "processed_aggtrade_days_utc": ["2026-03-10", "2026-03-11", "2026-03-12"],
+            "total_trades": 40, "profit_factor": 1.6, "max_drawdown_pct": 8.0,
+            "win_rate": 55.0, "max_consecutive_losses": 4, "avg_trade": 1.2,
+            "avg_win": 4.0, "avg_loss": -2.0, "total_pnl": 48.0,
+        },
+        "equity_curve": [{"timestamp": i, "equity": 500.0 + i} for i in range(20)],
+        "trades": [],
     }
     app = _make_app()
     with patch(
-        "backend_nautilus.api.backtest_routes.get_run_validation_state",
-        return_value=valid_state,
+        "backend_nautilus.api.backtest_routes.get_run_replay_evidence",
+        return_value=evidence,
     ):
         with TestClient(app) as client:
             resp = client.post(

@@ -239,6 +239,8 @@ class LLMRunConfig:
     backtest_mode: str = "fast"
     date_from: str = ""
     date_to: str = ""
+    design_window: dict[str, str] | None = None
+    holdout_window: dict[str, str] | None = None
     max_iterations: int = 25
 
     # Capital
@@ -439,6 +441,8 @@ class LLMRunConfig:
             "backtest_mode": self.backtest_mode,
             "date_from": self.date_from,
             "date_to": self.date_to,
+            **({"design_window": self.design_window, "holdout_window": self.holdout_window}
+               if self.holdout_window is not None else {}),
             "max_iterations": self.max_iterations,
             "initial_capital": self.initial_capital,
             "leverage": self.leverage,
@@ -504,6 +508,8 @@ class LLMRunConfig:
             backtest_mode=_field("backtest_mode", "fast"),
             date_from=_field("date_from", ""),
             date_to=_field("date_to", ""),
+            design_window=payload.get("design_window"),
+            holdout_window=payload.get("holdout_window"),
             max_iterations=int(_field("max_iterations", 25) or 25),
             initial_capital=float(_field("initial_capital", 10000.0) or 10000.0),
             leverage=int(_field("leverage", 10) or 10),

@@ -32,11 +32,20 @@ def test_retired_claude_is_rejected_before_launch_and_reported_by_preflight(prov
 
 def test_historical_run_detail_keeps_retired_model_id():
     stored = {'run_id': 'historical', 'config_json': {'designer': {'provider': 'anthropic', 'model': 'claude-sonnet-4-5'}}, 'strategies': []}
-    storage = SimpleNamespace(get_run_detail=AsyncMock(return_value=stored))
+    storage = SimpleNamespace(
+        get_run_detail=AsyncMock(return_value=stored),
+        get_run_config_dict=AsyncMock(return_value={}),
+    )
     app = FastAPI()
     app.include_router(routes.router)
     with patch.object(routes, '_get_storage', return_value=storage), TestClient(app) as client:
         response = client.get('/api/generator/runs/historical')
     assert response.status_code == 200
-    assert response.json() == stored
+    assert response.json() == {
+        'run_id': 'historical',
+        'config_json': {'designer': {'provider': 'anthropic', 'model': 'claude-sonnet-4-5'}},
+        'strategies': [],
+        'full_replay_window': {'date_from': None, 'date_to': None},
+    }
     storage.get_run_detail.assert_awaited_once_with('historical')
+    storage.get_run_config_dict.assert_awaited_once_with('historical')

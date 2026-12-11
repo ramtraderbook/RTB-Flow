@@ -96,6 +96,6 @@ describe('LLM generator defaults', () => {
     render(<ConfigPanel />)
     fireEvent.click(screen.getByText('LLM'))
     expect(screen.queryByText(/DRY RUN/i)).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /INICIAR LLM$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Lanzar búsqueda$/ })).toBeInTheDocument()
   })
 })

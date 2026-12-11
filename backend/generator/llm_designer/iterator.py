@@ -549,6 +549,14 @@ class StrategyIterator:
         run_id = self._run.run_id
         max_iter = self._run.max_iterations
         start_time = time.time()
+        from backend.generator.llm_designer.diversity import catalog_version
+        version = catalog_version(self._prompt_builder._get_allowed_catalog(), self._prompt_builder._semantic_lookup)
+        self._prompt_builder._cross_run_niche_counts = {}
+        if version:
+            try:
+                self._prompt_builder._cross_run_niche_counts = await self._storage.get_prior_niche_counts(run_id, version)
+            except Exception:
+                logger.warning('[StrategyIterator] Cross-run niche counts unavailable; using this run only', exc_info=True)
         try:
             from backend.generator.llm_designer.transcript import prune_transcripts
             logs_root = os.environ.get('RTB_LLM_LOGS_ROOT', os.path.join(os.getcwd(), 'logs'))
@@ -686,7 +694,7 @@ class StrategyIterator:
                     run_id=run_id, iteration_number=number, strategy_name=f'iter_{number}',
                     raw_yaml='', rejection_layer='', rejection_details=None, outcome='backtesting',
                     cost_usd=ledger[0], tokens_in=ledger[1], tokens_out=ledger[2], latency_ms=0,
-                    raise_on_error=True,
+                    audit_blob=self._iteration_audit_blob(active), raise_on_error=True,
                 )
             except Exception as exc:
                 if usage is not None:
@@ -1661,12 +1669,26 @@ class StrategyIterator:
             if self._hypothesis_planner is None:
                 self._hypothesis_planner = HypothesisPlanner(self._provider)
             planner = self._hypothesis_planner
-            planner.generate_request = lambda request, cost: self._generate_with_credit_fallback(request, iteration, cost, planner.provider, phase='planner')
             # Respect the remaining run budget, including retries inside the planner.
             planner.max_budget_usd = max(0.0, self._cfg.max_budget_usd - self._total_cost)
-            allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
+            archetypes = [self._prompt_builder.prepare_iteration(iteration, last_result, getattr(self, '_rejection_history', None))]
+            self._prompt_builder.select_catalog(getattr(self, '_rejection_history', None))
+            niche_instruction = self._prompt_builder.select_niche(getattr(self, '_rejection_history', None))
+            result._niche = self._prompt_builder.current_niche
+            result._niche_coverage = dict(self._prompt_builder.current_niche_coverage)
+            result._catalog_version = self._prompt_builder.current_catalog_version
+            result._niche_universe_size = self._prompt_builder.current_niche_universe_size
+            async def generate_planner_request(request, cost):
+                messages = list(request.messages)
+                if messages:
+                    messages[-1] = replace(messages[-1], content=messages[-1].content + '\n' + niche_instruction)
+                return await self._generate_with_credit_fallback(replace(request, messages=messages), iteration, cost, planner.provider, phase='planner')
+            planner.generate_request = generate_planner_request
+            allowed = set(self._prompt_builder.current_catalog_exposure)
             catalog = {name: value for name, value in self._get_semantic_catalog().items() if name in allowed}
-            archetypes = [self._prompt_builder.prepare_iteration(iteration, last_result)]
+            from backend.generator.llm_designer.archetypes import filter_catalog_for_archetype
+            planner_catalog = filter_catalog_for_archetype(catalog, archetypes[0])
+            result._catalog_exposure = [name for name, entry in planner_catalog.items() if planner._supported(name, entry)]
             self._active_budget_planner = planner
             try:
                 planned = await planner.plan_brief(
@@ -1749,10 +1771,12 @@ class StrategyIterator:
                 and self._cfg.features.structured_strategy_draft_v1):
             # M2.6 embedded: sin llamada previa; la ficha llega en la respuesta tipada y se
             # valida con el mismo snapshot que usa el planner separado.
-            allowed = {entry['name'] for entries in self._prompt_builder._get_allowed_catalog().values() for entry in entries}
+            archetype = self._prompt_builder.prepare_iteration(iteration, last_result, getattr(self, '_rejection_history', None))
+            self._prompt_builder.select_catalog(getattr(self, '_rejection_history', None))
+            allowed = set(self._prompt_builder.current_catalog_exposure)
             embedded_snapshot = {
                 'direction': self._run.direction,
-                'archetypes': [self._prompt_builder.prepare_iteration(iteration, last_result)],
+                'archetypes': [archetype],
                 'filtered_catalog': {name: value for name, value in self._get_semantic_catalog().items() if name in allowed},
                 'prior_fingerprints': list(self._prior_hypotheses), 'strategy_intent': self._strategy_intent,
             }
@@ -1772,10 +1796,16 @@ class StrategyIterator:
             previous_results=getattr(self, '_rejection_history', None),
             **hypothesis_kwargs,
         )
+        result._catalog_exposure = list(self._prompt_builder.current_catalog_exposure)
+        result._catalog_coverage = dict(self._prompt_builder.current_catalog_coverage)
+        result._catalog_version = self._prompt_builder.current_catalog_version
+        result._niche_universe_size = self._prompt_builder.current_niche_universe_size
+        result._niche = self._prompt_builder.current_niche
+        result._niche_coverage = dict(self._prompt_builder.current_niche_coverage)
         history_user_msg = request.messages[-1] if request.messages else None
         structured_adapter = self._structured_adapter()
         if structured_adapter is not None:
-            request = self._structured_request(request, structured_adapter)
+            request = self._structured_request(request, self._prompt_catalog_adapter(structured_adapter))
 
         # Fix C (light) — capturar el feedback que VA al LLM (último USER msg
         # del request, que es el prompt iterate construido para esta iter).
@@ -2263,6 +2293,35 @@ class StrategyIterator:
             sort_keys=False,
             width=120,
         )
+
+        # Evaluate the final YAML after retries; neither niche nor novelty uses validation outcomes.
+        from backend.generator.llm_designer.diversity import compare_ideas, complexity_errors
+        semantic_catalog = self._get_semantic_catalog()
+        complexity = complexity_errors(yaml_dict, semantic_catalog)
+        if complexity:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.filter_failures = complexity
+            result.error_msg = ' '.join(complexity)
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(result, iteration, 'complexity', result.error_msg, {'errors': complexity})
+            return result
+        exact, similarity, previous_iteration = compare_ideas(
+            yaml_dict, getattr(self, '_rejection_history', None) or [], semantic_catalog)
+        result._novelty = {'score': similarity if previous_iteration is not None else None,
+                           'reason': 'exact' if exact else ('similar' if similarity >= 0.8 else
+                                     ('distinct' if previous_iteration is not None else 'no_previous_idea')),
+                           'previous_iteration': previous_iteration}
+        if exact:
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            result.error_msg = f'idea repetida de la iteración {previous_iteration}: proponé una tesis distinta'
+            result.filter_failures = [result.error_msg]
+            await self._persist_iteration(result, iteration)
+            await self._persist_rejected(result, iteration, 'novelty', result.error_msg,
+                                         {'previous_iteration': previous_iteration, 'similarity': similarity})
+            return result
+        if similarity >= 0.8:
+            result._novelty_warning = (f'Advertencia: idea similar a la iteración {previous_iteration} '
+                                       f'(similitud {similarity:.2f}); proponé una tesis distinta.')
 
         # Validate the final YAML after semantic retries and policy coercion, before dedupe or Cribado.
         exit_bounds_errors = validate_generated_exit_bounds(yaml_dict, self._run.exit_constraints)
@@ -3038,7 +3097,7 @@ class StrategyIterator:
             retry_history_user = retry_request.messages[-1]
             retry_adapter = self._structured_adapter()
             if retry_adapter is not None:
-                retry_request = self._structured_request(retry_request, retry_adapter)
+                retry_request = self._structured_request(retry_request, self._prompt_catalog_adapter(retry_adapter))
 
             from backend.llm.base import LLMUsage
             from backend.llm.exceptions import LLMTimeoutError
@@ -3456,7 +3515,18 @@ class StrategyIterator:
         structured = getattr(result, '_structured_draft_audit', None)
         critic = getattr(result, '_critic_issues', None)
         unpriced_timeouts = getattr(result, '_unpriced_repair_timeouts', 0)
-        if card is None and structured is None and critic is None and not unpriced_timeouts:
+        exposure = getattr(result, '_catalog_exposure', None)
+        niche = getattr(result, '_niche', None)
+        novelty_warning = getattr(result, '_novelty_warning', None)
+        coverage = getattr(result, '_catalog_coverage', None)
+        niche_coverage = getattr(result, '_niche_coverage', None)
+        novelty = getattr(result, '_novelty', None)
+        version = getattr(result, '_catalog_version', None)
+        universe_size = getattr(result, '_niche_universe_size', None)
+        planner_failure = getattr(result, '_planner_failure', False)
+        if planner_failure:
+            raw = raw or '{}'
+        if not planner_failure and card is None and structured is None and critic is None and not unpriced_timeouts and exposure is None and niche is None and novelty_warning is None and coverage is None and niche_coverage is None and novelty is None and version is None and universe_size is None:
             return raw
         try:
             audit = json.loads(raw)
@@ -3466,6 +3536,24 @@ class StrategyIterator:
             audit = {'audit_raw': raw}
         if structured is not None:
             audit = json.loads(StrategyIterator._safe_draft_audit(json.dumps(audit, ensure_ascii=False)))
+        if planner_failure:
+            audit['planner_failure_v1'] = True
+        if exposure is not None:
+            audit['catalog_exposure_v1'] = exposure
+        if niche is not None:
+            audit['niche_v1'] = niche
+        if version is not None:
+            audit['catalog_version_v1'] = version
+        if universe_size is not None:
+            audit['niche_universe_size_v1'] = universe_size
+        if novelty_warning:
+            audit['novelty_warning_v1'] = novelty_warning
+        if coverage is not None:
+            audit['catalog_coverage_v1'] = coverage
+        if niche_coverage is not None:
+            audit['niche_coverage_v1'] = niche_coverage
+        if novelty is not None:
+            audit['novelty_v1'] = novelty
         if unpriced_timeouts:
             audit['unpriced_repair_timeouts'] = unpriced_timeouts
         if card is not None:
@@ -3734,6 +3822,13 @@ class StrategyIterator:
             adapter = GeneratorStructuredAdapter(compact, embedded=embedded)
             self._structured_adapter_instance = adapter
         return adapter
+
+    def _prompt_catalog_adapter(self, adapter: Any) -> Any:
+        """Use the displayed slice in instructions, without narrowing validation."""
+        from backend.generator.llm_designer.structured_adapter import GeneratorStructuredAdapter
+        compact = {module: [entry['name'] for entry in entries]
+                   for module, entries in self._prompt_builder._active_catalog.items()}
+        return GeneratorStructuredAdapter(compact, embedded=adapter.embedded)
 
     @staticmethod
     def _structured_request(request: Any, adapter: Any) -> Any:

@@ -324,7 +324,7 @@ function EquityCurvePanel({ equityCurve, initialCapital }: { equityCurve?: any[]
   )
 }
 
-export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
+export default function LLMReasoningPanel({ iteration, screeningDetail = false, onDownloadYaml }: { iteration?: any; screeningDetail?: boolean; onDownloadYaml?: () => void }) {
   // Candidate -> approved only through a full-window Replay (ReplayApprovalPanel).
   const [tab, setTab] = useState('overview')
 
@@ -369,7 +369,7 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
   }
 
   return (
-    <div style={S.panel}>
+    <div className={screeningDetail ? 'gen-reasoning-detail' : undefined} style={S.panel}>
       <div style={S.header}>
         <div>
           <span style={S.title}>{iteration.strategy_name || '—'}</span>
@@ -388,7 +388,7 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
       </div>
 
       {activeTab === 'overview' && iteration.strategy_id && (iteration.outcome === 'pass' || iteration.passes_filters === 1) && (
-        <CandidateDetailPanel key={iteration.strategy_id} strategyId={iteration.strategy_id} showDetails={false} />
+        <CandidateDetailPanel key={iteration.strategy_id} strategyId={iteration.strategy_id} expectedRunId={iteration.run_id} showDetails={false} />
       )}
 
       {activeTab === 'overview' && (
@@ -410,8 +410,9 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
               <CriticIssuesPanel issues={iteration.critic_issues} />
             </div>
           )}
-          <div style={S.section}>
-            <SectionHeader title="Métricas" />
+          <div className={screeningDetail ? 'gen-detail-card gen-screening-card' : undefined} aria-label={screeningDetail ? 'Cribado (aproximado)' : undefined} role={screeningDetail ? 'region' : undefined} style={S.section}>
+            <SectionHeader title={screeningDetail ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
+            {screeningDetail && <p>Cribado es aproximado y no constituye aprobación financiera.</p>}
             <div style={S.metricGrid}>
               <MetricCard label="Net Profit" value={fmtUSD(m.net_profit)} color={pnlColor(m.net_profit)} />
               <MetricCard label="Profit Factor" value={fmtRatio(m.profit_factor)} color={pfColor(m.profit_factor)} />
@@ -428,13 +429,13 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
             </div>
           </div>
 
-          <div style={S.section}>
-            <SectionHeader title="Equity Curve" />
+          <div className={screeningDetail ? 'gen-detail-card' : undefined} style={S.section}>
+            <SectionHeader title={screeningDetail ? 'Equity Curve · aprox. (Cribado)' : 'Equity Curve'} />
             <EquityCurvePanel equityCurve={equityCurve} initialCapital={iteration.initial_capital ?? null} />
           </div>
 
-          <div style={S.section}>
-            <SectionHeader title="Exit Reasons" />
+          <div className={screeningDetail ? 'gen-detail-card' : undefined} style={S.section}>
+            <SectionHeader title={screeningDetail ? 'Exit Reasons · aprox. (Cribado)' : 'Exit Reasons'} />
             <ExitReasonsPanel exitReasons={exitReasons} />
           </div>
 
@@ -457,8 +458,9 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
       )}
 
       {activeTab === 'yaml' && hasYaml && (
-        <div>
+        <div className={screeningDetail ? 'gen-detail-card' : undefined}>
           <SectionHeader title="Estrategia YAML" />
+          {onDownloadYaml && <button type="button" className="gen-results-detail" onClick={onDownloadYaml}>Descargar YAML</button>}
           <div style={S.yamlWrap}>
             <button style={S.copyBtn} onClick={handleCopyYaml}>Copiar</button>
             <pre style={S.yamlPre}>{iteration.yaml_content}</pre>

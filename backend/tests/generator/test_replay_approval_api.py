@@ -27,6 +27,8 @@ GOOD_METRICS = {
     "total_trades": 40, "profit_factor": 1.6, "max_drawdown_pct": 8.0, "win_rate": 55.0,
     "max_consecutive_losses": 4, "avg_trade": 1.2, "avg_win": 4.0, "avg_loss": -2.0,
     "total_pnl": 48.0, "result_class": "VALIDATED",
+    "date_from": "2026-03-01", "date_to": "2026-03-31",
+    "processed_aggtrade_days_utc": [f"2026-03-{day:02d}" for day in range(1, 32)],
 }
 EQUITY = [{"timestamp": i, "equity": 500.0 + i} for i in range(20)]
 
@@ -51,7 +53,9 @@ def _call_promote(run_config, metrics, *, evidence_available=True):
     app = FastAPI()
     app.include_router(_gr.router)
     evidence = (
-        {"metrics": metrics, "equity_curve": EQUITY, "trades": []} if evidence_available else None
+        {"run_id": "nautilus_fresh_1", "status": "done", "context": {**_state(),
+         "generator_run_id": "gen_1", "strategy_id": 42}, "result_class": metrics.get('result_class'),
+         "metrics": metrics, "equity_curve": EQUITY, "trades": []} if evidence_available else None
     )
     base = "backend_nautilus.api.backtest_routes."
     with patch(base + "get_run_validation_state", return_value=_state()), \
@@ -293,7 +297,9 @@ def test_promote_fails_closed_on_an_empty_equity_curve():
     app = FastAPI()
     app.include_router(_gr.router)
     base = "backend_nautilus.api.backtest_routes."
-    evidence = {"metrics": GOOD_METRICS, "equity_curve": [], "trades": []}
+    evidence = {"run_id": "nautilus_fresh_1", "status": "done", "context": {**_state(),
+                "generator_run_id": "gen_1", "strategy_id": 42}, "result_class": "VALIDATED",
+                "metrics": GOOD_METRICS, "equity_curve": [], "trades": []}
     with patch(base + "get_run_validation_state", return_value=_state()), \
             patch(base + "yaml_identity_fingerprint", return_value="fp"), \
             patch(base + "get_run_replay_evidence", return_value=evidence), \

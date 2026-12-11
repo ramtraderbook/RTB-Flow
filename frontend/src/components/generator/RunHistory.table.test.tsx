@@ -1,0 +1,79 @@
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import RunHistory from './RunHistory'
+import { useGeneratorStore } from '../../hooks/useGenerator'
+
+const initial = useGeneratorStore.getState()
+afterEach(() => useGeneratorStore.setState(initial, true))
+
+it('filters runs, loads a row and compares selected runs without ranking', () => {
+  const loadRun = vi.fn()
+  useGeneratorStore.setState({ ...initial, status: 'idle', loadRun, loadHistory: vi.fn(), runHistory: [
+    { run_id: 'a', run_type: 'auto', status: 'completed', iters_total: 1234, total_generated: 10 },
+    { run_id: 'b', run_type: 'llm', status: 'error', terminal_reason: 'failed' },
+  ] }, true)
+  render(<RunHistory />)
+  fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
+  expect(screen.getByRole('columnheader', { name: 'Iteraciones' })).toBeInTheDocument()
+  expect(screen.getByText('1.234')).toBeInTheDocument()
+  expect(screen.getByTitle('failed')).toHaveTextContent('Fallida')
+  fireEvent.click(screen.getByRole('button', { name: 'AUTO' }))
+  expect(screen.queryByRole('button', { name: 'b' })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Todos' }))
+  fireEvent.change(screen.getByLabelText('Estado'), { target: { value: 'completed' } })
+  expect(screen.queryByRole('button', { name: 'b' })).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Estado'), { target: { value: 'all' } })
+  fireEvent.click(screen.getByRole('button', { name: 'a' }))
+  expect(loadRun).toHaveBeenCalledWith('a')
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar a' }))
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Comparar b' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Comparar (2/4)' }))
+  const comparison = screen.getByRole('region', { name: 'Comparación de runs' })
+  expect(within(comparison).getByText('Sin ranking ni ganador. Cribado es aproximado; Replay es evidencia separada.')).toBeInTheDocument()
+  expect(within(comparison).getByText('Validadas (Replay)')).toBeInTheDocument()
+})
+
+it('shows enriched LLM history with localised state, dates and accessible deletion', () => {
+  const deleteRun = vi.fn()
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), deleteRun, runHistory: [{ run_id: 'm', run_type: 'llm', status: 'completed' }], llmHistory: [{ run_id: 'm', run_type: 'llm', status: 'completed', lane: 'milestone', milestone_state: 'VALIDATED', terminal_reason: 'accepted', provider: 'zen', model: 'model-x', iterations_completed: 3, max_iterations: 10, candidates_count: 2, validated_count: 1, created_at: '2026-12-10T21:15:00' }] }, true)
+  render(<RunHistory embedded />)
+  expect(screen.getByText('LLM · milestone')).toBeVisible()
+  expect(screen.getByText('zen / model-x')).toBeVisible()
+  expect(screen.getByText('3 / 10')).toBeVisible()
+  expect(screen.getByText('10/12/2026 21:15')).toBeVisible()
+  expect(screen.getByTitle('accepted')).toHaveTextContent('Validada')
+  expect(screen.getByRole('button', { name: 'Todos' })).toHaveAttribute('aria-pressed', 'true')
+  fireEvent.click(screen.getByRole('button', { name: 'Eliminar corrida m' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Confirmar eliminación m' }))
+  expect(deleteRun).toHaveBeenCalledWith('m')
+})
+
+it('filters by the displayed milestone state rather than the raw status', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), runHistory: [
+    { run_id: 'validated', run_type: 'llm', status: 'completed', milestone_state: 'VALIDATED' },
+    { run_id: 'classic', run_type: 'llm', status: 'completed' },
+  ], llmHistory: [] }, true)
+  render(<RunHistory embedded />)
+  expect(screen.getByRole('option', { name: 'Validada' })).toHaveValue('VALIDATED')
+  fireEvent.change(screen.getByLabelText('Estado'), { target: { value: 'VALIDATED' } })
+  expect(screen.getByRole('button', { name: 'validated' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'classic' })).not.toBeInTheDocument()
+})
+
+it('limits comparison to four runs', () => {
+  useGeneratorStore.setState({ ...initial, loadHistory: vi.fn(), runHistory: ['a', 'b', 'c', 'd', 'e'].map(run_id => ({ run_id, run_type: 'auto' })) }, true)
+  render(<RunHistory />)
+  fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
+  expect(screen.getByRole('button', { name: 'Comparar (0/4)' })).toBeDisabled()
+  for (const id of ['a', 'b', 'c', 'd']) fireEvent.click(screen.getByRole('checkbox', { name: `Comparar ${id}` }))
+  expect(screen.getByRole('checkbox', { name: 'Comparar e' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Comparar (4/4)' }))
+  expect(screen.getByRole('region', { name: 'Comparación de runs' })).toBeInTheDocument()
+})
+
+it('shows an empty history', () => {
+  useGeneratorStore.setState({ ...initial, runHistory: [], loadHistory: vi.fn() }, true)
+  render(<RunHistory />)
+  fireEvent.click(screen.getByRole('button', { name: /Historial de Runs/ }))
+  expect(screen.getByText('Sin runs registrados aun')).toBeInTheDocument()
+})
