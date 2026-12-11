@@ -135,7 +135,7 @@ const COLUMNS = [
   { key: 'cost_usd',         label: 'Costo',        width: 70 },
   { key: 'latency_ms',       label: 'Latencia',     width: 70 },
   { key: 'tokens',           label: 'Tokens',       width: 70 },
-  { key: 'actions',          label: '',            width: 60 },
+  { key: 'actions',          label: 'Acciones',    width: 88 },
 ]
 
 // ── Component ──────────────────────────────────────────────────────────────────
@@ -173,7 +173,7 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
           <thead>
             <tr>
               {COLUMNS.map(col => (
-                <th key={col.key} title={col.title} aria-label={col.key === 'actions' ? 'Acciones' : undefined} style={{ ...S.th, width: col.width }}>
+                <th key={col.key} title={col.title} style={{ ...S.th, width: col.width }}>
                   {col.label}
                 </th>
               ))}

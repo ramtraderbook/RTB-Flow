@@ -213,3 +213,7 @@
 @media (min-width:900px) { .gen-theme.gen-theme :is(.gen-live-kpis,.gen-auto-kpis,.gen-results-kpis) { grid-template-columns:repeat(4,minmax(0,1fr)); } }
 @media (min-width:1200px) { .gen-theme.gen-theme .gen-quality-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
 @media (min-width:1680px) { .gen-theme.gen-theme .gen-quality-grid { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+/* Trade drawer section headings: axe 4.13, 10px #475569 on #0d1117 is 2.49:1. Scoped to the drawer; finance colors stay inline. */
+.gen-theme aside.bg-panel.border-l .bg-panel-alt.border.border-border > .text-fg-muted { color:var(--muted) !important; font-size:12px !important; }
+.gen-theme .gen-exit-residual { color:#c084fc !important; background:#c084fc18 !important; border-color:#c084fc44 !important; }
+.gen-theme .gen-trade-id { color:var(--muted) !important; font-size:12px !important; }

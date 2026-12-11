@@ -20,6 +20,8 @@ const C = {
   purple: '#a855f7',
   cyan: '#22d3ee',
 }
+// Nearby lighter violet. #a855f7 on its 0x18 tint (#1c172c) is 4.39:1.
+const EXIT_RESIDUAL = '#c084fc'
 
 const pnlColor = (v) => v == null ? C.muted : v > 0 ? C.green : v < 0 ? C.red : C.muted
 const directionColor = (d) => d === 'LONG' ? C.green : d === 'SHORT' ? C.red : C.muted
@@ -35,7 +37,7 @@ const exitReasonColor = (r = '') => {
   if (r.includes('trail')) return C.cyan
   if (r.includes('context') || r.includes('exhaustion') || r.includes('max_hold')) return C.yellow
   if (r.includes('breakeven')) return C.muted
-  return C.purple
+  return EXIT_RESIDUAL
 }
 
 function money(value, { sign = false, negative = false } = {}) {
@@ -45,9 +47,9 @@ function money(value, { sign = false, negative = false } = {}) {
   return `${prefix}$${formatNumber(n, 2)}`
 }
 
-function Badge({ children, color }) {
+function Badge({ children, color, residual = false }) {
   return (
-    <span style={{
+    <span className={residual ? 'gen-exit-residual' : undefined} style={{
       color,
       background: `${color}18`,
       border: `1px solid ${color}44`,
@@ -147,7 +149,7 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
         <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div>
             <div className="text-fg" style={{ fontSize: 14, fontWeight: 800 }}>Trade #{trade.trade_idx}</div>
-            <div className="text-fg-muted" style={{ fontSize: 10 }}>ID {trade.trade_id ?? trade.id}</div>
+            <div className="text-fg-muted gen-trade-id" style={{ fontSize: 12, color: '#A7B3D0' }}>ID {trade.trade_id ?? trade.id}</div>
           </div>
           <button onClick={onClose} className="border border-border text-fg-dim" style={{ background: 'transparent', borderRadius: 4, padding: '4px 8px', cursor: 'pointer' }}>✕</button>
         </header>
@@ -156,7 +158,7 @@ export default function TradeDetailDrawer({ trade, strategyId, onClose }) {
           <Section title="Resumen">
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <Badge color={directionColor(trade.direction)}>{trade.direction || '—'}</Badge>
-              <Badge color={exitReasonColor(trade.exit_reason)}>{trade.exit_reason || '—'}</Badge>
+              <Badge color={exitReasonColor(trade.exit_reason)} residual={exitReasonColor(trade.exit_reason) === EXIT_RESIDUAL}>{trade.exit_reason || '—'}</Badge>
               <Badge color={marketModeColor(trade.market_mode)}>{trade.market_mode || '—'}</Badge>
               {trade.is_partial && <Badge color={C.yellow}>Parcial</Badge>}
               <Badge color={C.cyan}>Conv {conv}</Badge>
