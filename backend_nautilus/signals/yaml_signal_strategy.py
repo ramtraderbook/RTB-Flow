@@ -721,8 +721,29 @@ class YAMLSignalStrategy(Strategy):
         self._suppress_native_eod_close = True
         return censor_l2_segment_boundary(self)
 
+    def _stamp_eod_exit_decision(self, trade: dict) -> None:
+        """Guardar el cierre final de vela sin tocar el ledger económico."""
+        final_bar = getattr(self, '_last_bar_close_ms', None)
+        if final_bar is not None and final_bar > 0:
+            trade['eod_exit_decision_ms'] = int(final_bar)
+
+    def _mark_native_replay_eod_close(self) -> None:
+        """Identificar el cierre explícito del runner, sin cambiar órdenes."""
+        trade = getattr(self, '_native_open_trade', None)
+        if (self._sim is None and not self._config.live_mode and trade is not None
+                and trade.get('status') == 'OPEN' and self._pending_native_exit is None):
+            trade['_replay_eod_close_requested'] = True
+            self._stamp_eod_exit_decision(trade)
+
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
+        # Preserve the final bar-close decision on rows that are still open
+        # while the native backtest stops. Do not infer this for closed rows.
+        if self._sim is None and not self._config.live_mode:
+            for trade in (getattr(self, '_native_open_trade', None),
+                          getattr(self, '_native_ledger_trade_pending_close', None)):
+                if trade is not None and trade.get('status') == 'OPEN':
+                    self._stamp_eod_exit_decision(trade)
         if self._sim is not None and self._sim.position_open:
             close_price = self._sim.current_price
             if not close_price or close_price <= 0:
@@ -788,7 +809,7 @@ class YAMLSignalStrategy(Strategy):
                     "reason": "end_of_data_force_close",
                     "intended_price": intended_price,
                     "exit_price": None,
-                    "intended_time": self._last_eval_ms,
+                    "intended_time": self._last_bar_close_ms if self._last_bar_close_ms > 0 else self._last_eval_ms,
                     "close_pct": 100.0,
                     "source": "on_stop",
                 }
@@ -1082,11 +1103,22 @@ class YAMLSignalStrategy(Strategy):
                     "direction": self._native_direction_from_side(trade.get("entry_side")),
                     "entry_time": entry_time,
                     "entry_price": trade.get("entry_price"),
+                    "entry_quantity": trade.get("opening_quantity", trade.get("entry_quantity")),
+                    "opening_quantity": trade.get("opening_quantity"),
+                    "closed_quantity": trade.get("entry_quantity") if trade.get("is_partial") else None,
+                    **({"funding_quantity_before_exit": trade["funding_quantity_before_exit"],
+                        "funding_quantity_after_exit": trade["funding_quantity_after_exit"]}
+                       if "funding_quantity_before_exit" in trade else {}),
                     "entry_intended_price": trade.get("entry_intended_price"),
                     "entry_fill_delta": self._native_price_delta(
                         trade.get("entry_price"), trade.get("entry_intended_price")
                     ),
                     "exit_time": exit_time,
+                    "exit_fill_time_ms": (int(trade["exit_fill_time"]) // 1_000_000
+                                          if trade.get("exit_fill_time") is not None else None),
+                    "exit_decision_ms": (int(trade.get("exit_intended_time") if trade.get("exit_intended_time") is not None else trade["eod_exit_decision_ms"])
+                                         if trade.get("exit_reason") in ("max_hold_time", "exit_condition", "context_invalidation", "tape_exhaustion", "end_of_data_force_close", "END_OF_DATA")
+                                         and (trade.get("exit_intended_time") is not None or trade.get("eod_exit_decision_ms") is not None) else None),
                     "exit_price": trade.get("exit_price"),
                     "exit_intended_price": trade.get("exit_intended_price"),
                     "exit_fill_delta": self._native_price_delta(
@@ -1131,6 +1163,7 @@ class YAMLSignalStrategy(Strategy):
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
                     "accrued_funding": self._native_float(trade.get("accrued_funding")),
+                    "funding_windows": list(trade.get("funding_windows", [])),
                     "eod_funding_booked_to_equity": bool(
                         trade.get("eod_funding_booked_to_equity", False)
                     ),
@@ -3286,6 +3319,7 @@ class YAMLSignalStrategy(Strategy):
                 "entry_intended_price": (self._pending_native_entry or {}).get("intended_price"),
                 "entry_intended_time": (self._pending_native_entry or {}).get("intended_time"),
                 "entry_quantity": fill.get("quantity"),
+                "opening_quantity": fill.get("quantity"),
                 "entry_fee": fill.get("commission"),
                 "entry_side": fill.get("order_side"),
                 "convergence_score": (self._pending_native_entry or {}).get("convergence_score", 0),
@@ -3953,6 +3987,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
             "entry_quantity": remaining_qty,
+            "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
@@ -3977,6 +4012,7 @@ class YAMLSignalStrategy(Strategy):
             # listed explicitly or it silently vanishes. The closed leg is
             # zeroed below (open_trade.update).
             "accrued_funding": self._native_float(open_trade.get("accrued_funding")),
+            "funding_windows": list(open_trade.get("funding_windows", [])),
         }
 
         # FIX (multislice-pnl-inflation-bug): book the DELTA since this leg's own
@@ -4003,9 +4039,11 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_position_changed",
-                # Funding-settlement carry: the closed partial leg books ZERO
-                # funding — it was already copied onto the remainder leg above.
+                "funding_quantity_before_exit": original_entry_qty,
+                "funding_quantity_after_exit": remaining_qty,
+                # Funding follows the remainder, including its settlement records.
                 "accrued_funding": 0.0,
+                "funding_windows": [],
             }
         )
         self._record_native_equity_snapshot(position)
@@ -4164,6 +4202,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_intended_price": open_trade.get("entry_intended_price"),
             "entry_intended_time": open_trade.get("entry_intended_time"),
             "entry_quantity": remaining_qty,
+            "opening_quantity": open_trade.get("opening_quantity"),
             "entry_fee": remaining_entry_fee,
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
@@ -4187,6 +4226,7 @@ class YAMLSignalStrategy(Strategy):
             # sibling split site above: copy off the original row, zero the
             # closed leg below.
             "accrued_funding": self._native_float(open_trade.get("accrued_funding")),
+            "funding_windows": list(open_trade.get("funding_windows", [])),
         }
 
         # Transform the existing row into the CLOSED partial leg (own filled qty +
@@ -4202,8 +4242,11 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_deferred_partial_before_full_close",
+                "funding_quantity_before_exit": original_entry_qty,
+                "funding_quantity_after_exit": remaining_qty,
                 # Funding-settlement carry: closed leg books ZERO funding.
                 "accrued_funding": 0.0,
+                "funding_windows": [],
             }
         )
 
@@ -4283,7 +4326,10 @@ class YAMLSignalStrategy(Strategy):
                     "exit_price": position.get("price") or position.get("avg_px_close"),
                     "position_id": closing_pid or trade_to_close.get("position_id"),
                     "realized_pnl": self._net_imputed_pnl(_cum_pnl - _baseline, trade_to_close),
-                    "exit_reason": self._pending_native_exit_reason or "nautilus_position_closed",
+                    "exit_reason": ("end_of_data_force_close"
+                                    if trade_to_close.get('_replay_eod_close_requested')
+                                    and self._pending_native_exit is None
+                                    else self._pending_native_exit_reason or "nautilus_position_closed"),
                     "status": "CLOSED",
                     "exit_source": "nautilus_position_closed",
                 }
@@ -5000,6 +5046,7 @@ class YAMLSignalStrategy(Strategy):
         self._native_open_trade["entry_quantity"] = self._sum_native_values(
             self._native_open_trade.get("entry_quantity"), fill.get("quantity")
         )
+        self._native_open_trade["opening_quantity"] = self._native_open_trade["entry_quantity"]
         self._native_open_trade["entry_fee"] = self._sum_native_values(
             self._native_open_trade.get("entry_fee"), fill.get("commission")
         )
@@ -5764,6 +5811,13 @@ class YAMLSignalStrategy(Strategy):
             # negative (a debit) when rate > 0; SHORT (side_sign=-1) flips it
             # to a credit. A negative rate reverses both directions.
             cf = -side_sign * qty * float(bar.close) * rate
+            holder.setdefault("funding_windows", []).append({
+                "timestamp_ms": boundary_ms, "side": side_sign,
+                "quantity": qty, "mark_price": float(bar.close),
+                "notional": qty * float(bar.close), "rate": rate, "cash_flow": cf,
+                **({'exit_timing': 'ambiguous_bracket'} if ambiguous_bracket and holder is open_trade
+                   else {'exit_timing': 'bar_close_stash'} if holder is stash else {}),
+            })
             holder["accrued_funding"] = self._native_float(holder.get("accrued_funding")) + cf
             self.funding_windows_charged += 1
             self.funding_total += cf

@@ -9,7 +9,8 @@ import json
 import math
 from pathlib import Path
 
-from backend_nautilus.analysis.stats.mc_engine import evaluate_policy, simulate
+from backend_nautilus.analysis.stats.mc_engine import _exposure_error, evaluate_policy, funding_cash_flow_total, simulate
+from backend_nautilus.backtest import funding_rates
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
@@ -42,9 +43,10 @@ def _adapt(trades, metrics, brief):
     if any(not isinstance(t, dict) for t in trades):
         return None, 'invalid trade'
     start = _epoch_ms(str(metrics.get('date_from')) + 'T00:00:00Z')
-    end = _epoch_ms(str(metrics.get('date_to')) + 'T23:59:59.999Z')
-    if start is None or end is None or start > end:
+    last_ms = _epoch_ms(str(metrics.get('date_to')) + 'T23:59:59.999Z')
+    if start is None or last_ms is None or start > last_ms:
         return None, 'invalid replay window'
+    end = last_ms + 1  # --to is inclusive; closes can land at the next midnight
     ordered = []
     residuals = []
     for index, t in enumerate(trades):
@@ -53,7 +55,7 @@ def _adapt(trades, metrics, brief):
         if t.get('direction') not in ('LONG', 'SHORT'):
             return None, 'invalid trade direction'
         entry, exit_ = _epoch_ms(t.get('entry_time')), _epoch_ms(t.get('exit_time'))
-        if entry is None or exit_ is None or not start <= entry < exit_ <= end:
+        if entry is None or exit_ is None or not start <= entry < end or not entry < exit_ <= end:
             return None, 'invalid trade time or outside replay window'
         price_move = (t['exit_price'] - t['entry_price']) * (1 if t['direction'] == 'LONG' else -1)
         if price_move * t['pnl_gross'] < 0:
@@ -92,6 +94,8 @@ def _adapt(trades, metrics, brief):
         matches = [name for name, value in (('maker', maker / 100), ('taker', taker / 100)) if math.isclose(rate, value, rel_tol=1e-6, abs_tol=1e-10)]
         return matches[0] if len(matches) == 1 else None
 
+    ambiguous_records = sum(1 for trade in trades for window in (trade.get('funding_windows') if isinstance(trade.get('funding_windows'), list) else [])
+                            if isinstance(window, dict) and window.get('exit_timing') == 'ambiguous_bracket')
     converted = []
     for group in groups:
         if len(group) > 1 and sum(t.get('is_partial') is not True for t, _ in group) != 1:
@@ -109,7 +113,161 @@ def _adapt(trades, metrics, brief):
             if exit_side is None:
                 return None, 'ambiguous liquidity side'
             legs.append({'role': 'exit', 'liquidity': exit_side, 'notional': exit_notional})
-        converted.append({'pnl': math.fsum(t['pnl_net'] - cost['cost_usdt'] for t, cost in group), 'legs': legs})
+        item = {'pnl': math.fsum(t['pnl_net'] - cost['cost_usdt'] for t, cost in group), 'legs': legs}
+        windows = []
+        error = None
+        for trade, _ in group:
+            records = trade.get('funding_windows')
+            if not isinstance(records, list) or not _number(trade.get('accrued_funding')):
+                error = 'verified funding exposure missing'
+                break
+            try:
+                if funding_rates.table_meta() is None:
+                    error = 'funding rate table unavailable or invalid'
+                    break
+            except funding_rates.FundingTableError:
+                error = 'funding rate table unavailable or invalid'
+                break
+            for record in records:
+                if (not isinstance(record, dict)
+                        or type(record.get('timestamp_ms')) is not int
+                        or any(not _number(record.get(k)) for k in ('side', 'quantity', 'mark_price', 'notional', 'rate', 'cash_flow'))
+                        or record['side'] != (1.0 if trade['direction'] == 'LONG' else -1.0)
+                        or record['quantity'] <= 0 or record['mark_price'] <= 0
+                        or record['notional'] != record['quantity'] * record['mark_price']
+                        or record['cash_flow'] != -record['side'] * record['quantity'] * record['mark_price'] * record['rate']):
+                    error = 'invalid funding settlement record'
+                    break
+                try:
+                    reference_rate = funding_rates.get_rate(record['timestamp_ms'])
+                except funding_rates.FundingTableError:
+                    error = 'funding rate table unavailable or invalid'
+                    break
+                if reference_rate is None:
+                    error = 'funding rate unavailable for settlement'
+                    break
+                if record['rate'] != reference_rate:
+                    error = 'funding rate does not match reference table'
+                    break
+                if reference_rate == 0:
+                    error = 'zero funding rate cannot verify mark proxy'
+                    break
+            if error:
+                break
+            if funding_cash_flow_total(records) != trade['accrued_funding']:
+                error = 'funding cash flow does not match accrued funding'
+                break
+            windows.extend(records)
+        if not error:
+            terminal_trade = next(t for t, _ in group if t.get('is_partial') is not True)
+            terminal = _epoch_ms(terminal_trade['exit_time'])
+            fill = terminal_trade.get('exit_fill_time_ms')
+            decision = terminal_trade.get('exit_decision_ms')
+            condition_reasons = ('max_hold_time', 'exit_condition', 'context_invalidation', 'tape_exhaustion', 'end_of_data_force_close')
+            bracket_reasons = ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')
+            reason = terminal_trade.get('exit_reason')
+            coverage_end = terminal
+            replay_end = metrics.get('replay_end_decision_ms')
+            if ((type(fill) is int and fill > end) or
+                    (type(decision) is int and decision > end)):
+                error = 'exit decision or fill outside replay window'
+            if replay_end is not None and not error:
+                if type(replay_end) is not int or not start < replay_end <= end or replay_end % 300_000:
+                    error = 'invalid replay final bar'
+                elif ((type(fill) is int and fill > replay_end) or
+                      (type(decision) is int and decision > replay_end)):
+                    error = 'exit decision or fill after replay final bar'
+            if reason == 'end_of_data_force_close' and not error:
+                if (type(replay_end) is not int or type(fill) is not int
+                        or not start < replay_end <= end
+                        or replay_end % 300_000 or decision != replay_end):
+                    error = 'end-of-data decision does not match replay final bar'
+                elif any(t is not terminal_trade and
+                         (t.get('exit_fill_time_ms') if type(t.get('exit_fill_time_ms')) is int
+                          else _epoch_ms(t['exit_time'])) >= fill for t in trades):
+                    error = 'end-of-data close is not the final trade'
+            if error:
+                pass
+            elif decision is not None:
+                if (reason not in condition_reasons or type(decision) is not int or type(fill) is not int
+                        or decision % 300_000 or not 0 <= decision - fill <= 300_000):
+                    error = 'invalid exit decision or fill timing'
+                else:
+                    coverage_end = decision
+            elif reason in condition_reasons:
+                error = 'bar-close decision timing missing'
+            elif reason in bracket_reasons:
+                if type(fill) is not int:
+                    error = 'verified bracket fill timing missing'
+                else:
+                    coverage_end = fill
+            elif windows:
+                error = 'unverifiable exit reason for funding exposure'
+            partials = sorted((t for t, _ in group if t.get('is_partial') is True),
+                              key=lambda t: _epoch_ms(t['exit_time']))
+            initial_qty = (partials[0].get('opening_quantity') if partials
+                           else terminal_trade.get('entry_quantity'))
+            if not _number(initial_qty) or initial_qty <= 0:
+                error = 'exact position quantity unavailable'
+            if not error and partials:
+                if any(t.get('opening_quantity') != initial_qty or t.get('entry_quantity') != initial_qty
+                       for t, _ in group):
+                    error = 'opening quantity mismatch across trade legs'
+                else:
+                    remaining = initial_qty
+                    for partial in partials:
+                        before = partial.get('funding_quantity_before_exit')
+                        after = partial.get('funding_quantity_after_exit')
+                        closed = partial.get('closed_quantity')
+                        if (not all(_number(v) for v in (before, after, closed))
+                                or before != remaining or closed <= 0 or after <= 0
+                                or after != before - closed):
+                            error = 'partial quantity chain mismatch'
+                            break
+                        remaining = after
+            for record in windows:
+                if error:
+                    break
+                ts = record['timestamp_ms']
+                if record.get('exit_timing') == 'ambiguous_bracket':
+                    count = metrics.get('funding_ambiguous_charged')
+                    terminal_trade = next(t for t, _ in group if t.get('is_partial') is not True)
+                    if (type(count) is not int or count < ambiguous_records
+                            or terminal_trade.get('exit_reason') not in ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')):
+                        error = 'ambiguous bracket marker inconsistent with replay evidence'
+                        break
+                if ts > end:
+                    error = 'settlement outside replay window'
+                    break
+                if ts > coverage_end:
+                    error = 'settlement after verified exit eligibility time'
+                    break
+                available = initial_qty
+                for partial in partials:
+                    before = partial.get('funding_quantity_before_exit')
+                    after = partial.get('funding_quantity_after_exit')
+                    if (not _number(before) or not _number(after) or before != available
+                            or not 0 < after <= before):
+                        error = 'exact partial position quantity unavailable'
+                        break
+                    if _epoch_ms(partial['exit_time']) >= ts:
+                        break
+                    available = after
+                if not error and record['quantity'] != available:
+                    error = 'funding quantity does not match open position'
+                    break
+        if not error:
+            item.update(funding_windows=sorted(windows, key=lambda w: w.get('timestamp_ms', -1)),
+                        entry_time_ms=min(_epoch_ms(t['entry_time']) for t, _ in group),
+                        exit_time_ms=coverage_end)
+            error = _exposure_error(item)
+            if error:
+                item.pop('funding_windows')
+                item.pop('entry_time_ms')
+                item.pop('exit_time_ms')
+        if error:
+            item['funding_exposure_error'] = error
+        converted.append(item)
     return converted, math.fsum(residuals)
 
 
@@ -141,13 +299,16 @@ def evaluate(models, declaration, brief):
             pair_capital = capital
             adapted, detail = _adapt(trades, metrics, brief)
             label = 'not_applied (no verified exposure)'
-            if adapted is None or 'funding' in config['cost_ranges']:
-                stats = {'status': 'insufficient', 'reason': detail if adapted is None else 'verified funding exposure missing', 'trade_count': len(trades) if isinstance(trades, list) else 0}
+            funding_error = next((t['funding_exposure_error'] for t in (adapted or []) if 'funding_exposure_error' in t), None)
+            if adapted is None or ('funding' in config['cost_ranges'] and funding_error):
+                stats = {'status': 'insufficient', 'reason': detail if adapted is None else funding_error, 'trade_count': len(trades) if isinstance(trades, list) else 0}
                 iid = dict(stats)
             else:
                 args = dict(capital=capital, seed=config['seed'], n_sims=config['n_sims'], block_length=config['block_length'], dropout=config['dropout'], cost_ranges=config['cost_ranges'], source_sha256=item['companion_artifacts']['trades']['sha256'])
                 stats = simulate(adapted, method=config['method'], **args)
                 iid = simulate(adapted, method='iid', **args)
+                if 'funding' in config['cost_ranges'] and stats.get('status') == 'ok':
+                    label = 'applied'
             entries[name] = {'verdict': evaluate_policy(stats, config['policy'], capital), 'stats': stats, 'iid_comparison': iid, 'funding_stress': label,
                              'unexplained_pnl_residual': detail if adapted is not None else None, 'pnl_tolerance_usdt': 1e-6,
                              'input_hashes': {'metrics': item['artifact_sha256'], 'trades': item['companion_artifacts']['trades']['sha256']}}

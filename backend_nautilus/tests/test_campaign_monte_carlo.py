@@ -508,6 +508,309 @@ def test_partial_position_and_replay_fee_defaults():
     assert _adapt(trades, metrics, {'execution': {'fees_pct': 0.07}})[0] is None
 
 
+@pytest.mark.parametrize("forgery", [
+    {"quantity": 0.5, "notional": 50.0, "rate": 0.002},
+    {"mark_price": 200.0, "notional": 200.0, "rate": 0.0005},
+])
+def test_rejects_self_consistent_forged_funding_window(forgery):
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    window = dict(timestamp_ms=_epoch_ms("2026-09-01T08:00:00Z"), side=1.0, quantity=1.0, mark_price=100.0, notional=100.0, rate=0.001, cash_flow=-0.1)
+    trade = dict(direction="LONG", entry_time="2026-09-01T07:00:00Z", exit_time="2026-09-01T09:00:00Z", entry_price=100, exit_price=110, position_size_usdt=100, entry_fee=0.02, exit_fee=0.055, pnl_gross=10, pnl_net=9.825, accrued_funding=-0.1, funding_windows=[{**window, **forgery}])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0, total_trades=1, date_from="2026-09-01", date_to="2026-09-02")
+    adapted, _ = _adapt([trade], metrics, {})
+    assert "funding_windows" not in adapted[0]
+    assert adapted[0]["funding_exposure_error"]
+
+
+def test_self_consistent_forgeries_against_known_rate(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    test_rejects_self_consistent_forged_funding_window({'quantity': 0.5, 'notional': 50.0, 'rate': 0.002})
+    test_rejects_self_consistent_forged_funding_window({'mark_price': 200.0, 'notional': 200.0, 'rate': 0.0005})
+
+
+def test_funding_adaptation_uses_verified_windows_and_rejects_mismatch(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 1, 'date_from': '2026-01-01', 'date_to': '2026-01-30'}
+    window = {'timestamp_ms': _epoch_ms('2026-01-02T08:00:00Z'), 'side': 1.0,
+              'quantity': 1.0, 'mark_price': 100.0, 'notional': 100.0,
+              'rate': 0.001, 'cash_flow': -0.1}
+    trade = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
+             'exit_time': '2026-01-02T09:00:00Z', 'entry_price': 100,
+             'exit_price': 110, 'entry_quantity': 1.0, 'position_size_usdt': 100, 'entry_fee': 0.02,
+             'exit_reason': 'max_hold_time', 'exit_decision_ms': _epoch_ms('2026-01-02T09:00:00Z'),
+             'exit_fill_time_ms': _epoch_ms('2026-01-02T09:00:00Z'),
+             'exit_fee': 0.055, 'pnl_gross': 10, 'pnl_net': 9.825,
+             'accrued_funding': -0.1, 'funding_windows': [window]}
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    bad = {**trade, 'funding_windows': [{**window, 'cash_flow': -0.2}]}
+    adapted, _ = _adapt([bad], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    assert adapted[0]['funding_exposure_error'] == 'invalid funding settlement record'
+    missing, _ = _adapt([{k: v for k, v in trade.items() if k != 'funding_windows'}], metrics, {})
+    assert missing[0]['funding_exposure_error'] == 'verified funding exposure missing'
+    malformed, _ = _adapt([{**trade, 'funding_windows': [{**window, 'timestamp_ms': 'bad'}]}], metrics, {})
+    assert malformed[0]['funding_exposure_error'] == 'invalid funding settlement record'
+    oversized = {**window, 'quantity': 2.0, 'notional': 200.0, 'cash_flow': -0.2}
+    oversized_trade = {**trade, 'funding_windows': [oversized], 'accrued_funding': -0.2, 'pnl_net': 9.725}
+    adapted, _ = _adapt([oversized_trade], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'funding quantity does not match open position'
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0)
+    zero = {**window, 'rate': 0.0, 'cash_flow': 0.0}
+    zero_trade = {**trade, 'funding_windows': [zero], 'accrued_funding': 0.0, 'pnl_net': 9.925}
+    adapted, _ = _adapt([zero_trade], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'zero funding rate cannot verify mark proxy'
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.002)
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'funding rate does not match reference table'
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: None)
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'funding rate table unavailable or invalid'
+
+
+def test_funding_rejects_unverified_ambiguous_bar_close_after_exit(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    window = dict(timestamp_ms=_epoch_ms('2026-09-01T08:00:00Z'), side=1.0,
+                  quantity=1.0, mark_price=100.0, notional=100.0, rate=0.001,
+                  cash_flow=-0.1, exit_timing='ambiguous_bracket')
+    trade = dict(direction='LONG', entry_time='2026-09-01T07:00:00Z',
+                 exit_time='2026-09-01T07:59:59.556Z', entry_price=100, exit_price=110,
+                 position_size_usdt=100, entry_fee=0.02, exit_fee=0.055,
+                 pnl_gross=10, pnl_net=9.825, accrued_funding=-0.1, funding_windows=[window])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
+                   total_trades=1, date_from='2026-09-01', date_to='2026-09-02')
+    adapted, _ = _adapt([trade], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    unmarked = {**trade, 'funding_windows': [{k: v for k, v in window.items() if k != 'exit_timing'}]}
+    adapted, _ = _adapt([unmarked], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+
+
+def test_funding_rejects_forged_marker_and_accepts_exact_exported_quantity(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    price = 100.0
+    qty = 0.007
+    assert qty * price / price != qty
+    window = dict(timestamp_ms=_epoch_ms('2026-09-01T08:00:00Z'), side=1.0,
+                  quantity=qty, mark_price=100.0, notional=qty * 100.0,
+                  rate=0.001, cash_flow=-qty * 100.0 * 0.001)
+    trade = dict(direction='LONG', entry_time='2026-09-01T07:00:00Z',
+                 exit_time='2026-09-01T09:00:00Z', entry_price=price, exit_price=110,
+                 entry_quantity=qty, position_size_usdt=qty * price,
+                 exit_reason='max_hold_time', exit_decision_ms=_epoch_ms('2026-09-01T09:00:00Z'),
+                 exit_fill_time_ms=_epoch_ms('2026-09-01T09:00:00Z'),
+                 entry_fee=qty * price * 0.0002, exit_fee=qty * 110 * 0.0005,
+                 pnl_gross=0.0693, accrued_funding=window['cash_flow'],
+                 pnl_net=0.0693-qty*price*0.0002-qty*110*0.0005+window['cash_flow'],
+                 funding_windows=[window])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
+                   total_trades=1, date_from='2026-09-01', date_to='2026-09-02',
+                   funding_ambiguous_charged=0)
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    late = {**trade, 'exit_time': '2026-09-01T07:59:59.556Z', 'exit_reason': 'max_hold_time',
+            'exit_decision_ms': _epoch_ms('2026-09-01T08:00:00Z'),
+            'exit_fill_time_ms': _epoch_ms('2026-09-01T07:59:59.556Z'),
+            'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
+    adapted, _ = _adapt([late], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    assert adapted[0]['funding_exposure_error']
+    marked = {**trade, 'exit_reason': 'stop_loss', 'exit_decision_ms': None,
+              'exit_fill_time_ms': _epoch_ms('2026-09-01T09:00:00Z'),
+              'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
+    adapted, _ = _adapt([marked], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'ambiguous bracket marker inconsistent with replay evidence'
+    metrics['funding_ambiguous_charged'] = 1
+    adapted, _ = _adapt([marked], metrics, {})
+    assert adapted[0]['funding_windows'] == marked['funding_windows']
+
+
+def test_funding_uses_exact_quantities_across_partial_exits(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 2})
+    def win(hour, qty):
+        return {'timestamp_ms': _epoch_ms(f'2026-01-02T{hour}:00:00Z'), 'side': 1.0,
+                'quantity': qty, 'mark_price': 100.0, 'notional': qty * 100.0,
+                'rate': 0.001, 'cash_flow': -qty * 100.0 * 0.001}
+    base = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
+            'entry_price': 100, 'position_size_usdt': 50, 'entry_quantity': 1.0,
+            'opening_quantity': 1.0}
+    trades = [
+        {**base, 'exit_time': '2026-01-02T09:00:00Z', 'exit_price': 110,
+         'pnl_gross': 5, 'entry_fee': 0.02, 'exit_fee': 0.011, 'pnl_net': 4.969,
+         'is_partial': True, 'accrued_funding': 0.0, 'funding_windows': [],
+         'funding_quantity_before_exit': 1.0, 'funding_quantity_after_exit': 0.5,
+         'closed_quantity': 0.5},
+        {**base, 'exit_time': '2026-01-02T17:00:00Z', 'exit_price': 120,
+         'pnl_gross': 10, 'entry_fee': 0, 'exit_fee': 0.03,
+         'pnl_net': 9.82, 'is_partial': False, 'accrued_funding': -0.15000000000000002,
+         'exit_reason': 'max_hold_time', 'exit_decision_ms': _epoch_ms('2026-01-02T17:00:00Z'),
+         'exit_fill_time_ms': _epoch_ms('2026-01-02T17:00:00Z'),
+         'funding_windows': [win('08', 1.0), win('16', 0.5)]},
+    ]
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 2, 'date_from': '2026-01-01', 'date_to': '2026-01-30'}
+    adapted, _ = _adapt(trades, metrics, {})
+    assert adapted[0]['funding_windows'] == trades[1]['funding_windows']
+    for index, field, value in [(0, 'funding_quantity_before_exit', 0.9),
+                                (0, 'entry_quantity', 0.9), (1, 'entry_quantity', 0.9),
+                                (0, 'closed_quantity', 0.4)]:
+        forged = [dict(t) for t in trades]
+        forged[index][field] = value
+        result, _ = _adapt(forged, metrics, {})
+        assert 'funding_windows' not in result[0], field
+        assert result[0]['funding_exposure_error']
+
+
+def test_bar_close_decision_controls_funding_eligibility(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    boundary = _epoch_ms('2026-09-01T08:00:00Z')
+    window = dict(timestamp_ms=boundary, side=1.0, quantity=1.0, mark_price=100.0,
+                  notional=100.0, rate=0.001, cash_flow=-0.1, exit_timing='bar_close_stash')
+    trade = dict(direction='LONG', entry_time='2026-09-01T07:00:00Z',
+                 exit_time='2026-09-01T07:59:59.556Z', exit_fill_time_ms=boundary-443,
+                 exit_decision_ms=boundary, exit_reason='max_hold_time', entry_price=100,
+                 exit_price=110, entry_quantity=1.0, position_size_usdt=100, entry_fee=0.02,
+                 exit_fee=0.055, pnl_gross=10, pnl_net=9.825, accrued_funding=-0.1,
+                 funding_windows=[window])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
+                   total_trades=1, date_from='2026-09-01', date_to='2026-09-02',
+                   funding_ambiguous_charged=0)
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    for changes in ({'exit_decision_ms': boundary-1}, {'exit_decision_ms': boundary+300000},
+                    {'exit_decision_ms': boundary-300000}, {'exit_reason': 'stop_loss'},
+                    {'exit_fill_time_ms': boundary+1}, {'exit_decision_ms': None}):
+        adapted, _ = _adapt([{**trade, **changes}], metrics, {})
+        assert 'funding_windows' not in adapted[0], changes
+        assert adapted[0]['funding_exposure_error']
+    eod = {**trade, 'exit_reason': 'end_of_data_force_close'}
+    adapted, _ = _adapt([eod], metrics, {})
+    assert 'funding_windows' not in adapted[0]  # missing sealed final-bar fact
+    metrics['replay_end_decision_ms'] = boundary + 300000
+    adapted, _ = _adapt([eod], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    metrics['replay_end_decision_ms'] = boundary
+    adapted, _ = _adapt([eod], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    forged = {**eod, 'exit_decision_ms': boundary + 300000, 'exit_fill_time_ms': boundary + 299999}
+    adapted, _ = _adapt([forged], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    after_fill = {**eod, 'exit_fill_time_ms': boundary + 1}
+    adapted, _ = _adapt([after_fill], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    later = {**trade, 'entry_time': '2026-09-01T08:01:00Z', 'exit_time': '2026-09-01T08:05:00Z',
+             'exit_fill_time_ms': boundary + 300000, 'exit_decision_ms': boundary + 300000,
+             'funding_windows': [], 'accrued_funding': 0.0, 'pnl_net': 9.925}
+    two_metrics = {**metrics, 'total_trades': 2}
+    adapted, _ = _adapt([eod, later], two_metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    bracket = {**trade, 'exit_reason': 'stop_loss', 'exit_decision_ms': None,
+               'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
+    metrics['funding_ambiguous_charged'] = 1
+    adapted, _ = _adapt([bracket], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    assert adapted[0]['funding_exposure_error'] == 'settlement after verified exit eligibility time'
+
+
+def test_end_of_replay_boundary_funding_is_eligible(monkeypatch):
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    boundary = _epoch_ms('2026-09-02T00:00:00Z')
+    window = dict(timestamp_ms=boundary, side=1.0, quantity=1.0, mark_price=100.0,
+                  notional=100.0, rate=0.001, cash_flow=-0.1)
+    trade = dict(direction='LONG', entry_time='2026-09-01T23:00:00Z',
+                 exit_time='2026-09-01T23:59:59.962Z', exit_fill_time_ms=boundary-38,
+                 exit_decision_ms=boundary, exit_reason='max_hold_time', entry_price=100,
+                 exit_price=110, entry_quantity=1.0, position_size_usdt=100, entry_fee=0.02,
+                 exit_fee=0.055, pnl_gross=10, pnl_net=9.825, accrued_funding=-0.1,
+                 funding_windows=[window])
+    metrics = dict(maker_fees_pct=0.02, fees_pct=0.05, slippage_pct=0,
+                   total_trades=1, date_from='2026-09-01', date_to='2026-09-01')
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    exact = {**trade, 'exit_time': '2026-09-02T00:00:00Z', 'exit_fill_time_ms': boundary}
+    adapted, _ = _adapt([exact], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    late = {**exact, 'exit_time': '2026-09-02T00:00:00.001Z', 'exit_fill_time_ms': boundary + 1}
+    adapted, detail = _adapt([late], metrics, {})
+    assert adapted is None and detail == 'invalid trade time or outside replay window'
+    late_decision = {**trade, 'exit_decision_ms': boundary + 300000}
+    adapted, _ = _adapt([late_decision], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    invalid_entry = {**exact, 'entry_time': '2026-09-02T00:00:00Z'}
+    adapted, detail = _adapt([invalid_entry], metrics, {})
+    assert adapted is None and detail == 'invalid trade time or outside replay window'
+
+
+def test_funding_stress_evaluation_uses_verified_replay_windows(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import monte_carlo
+    from backend_nautilus.backtest import funding_rates
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.001)
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(monte_carlo, 'verify_dual_pair', lambda *args: None)
+    window = {'timestamp_ms': _epoch_ms('2026-01-02T08:00:00Z'), 'side': 1.0,
+              'quantity': 1.0, 'mark_price': 100.0, 'notional': 100.0,
+              'rate': 0.001, 'cash_flow': -0.1}
+    trade = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
+             'exit_time': '2026-01-02T09:00:00Z', 'entry_price': 100,
+             'exit_price': 110, 'position_size_usdt': 100, 'entry_fee': 0.02,
+             'exit_fee': 0.055, 'pnl_gross': 10, 'pnl_net': 9.825,
+             'entry_quantity': 1.0, 'accrued_funding': -0.1, 'funding_windows': [window],
+             'exit_reason': 'max_hold_time', 'exit_decision_ms': _epoch_ms('2026-01-02T09:00:00Z'),
+             'exit_fill_time_ms': _epoch_ms('2026-01-02T09:00:00Z')}
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 30, 'date_from': '2026-01-01', 'date_to': '2026-01-30',
+               'execution_mode': 'nautilus_trade_fill', 'capital': 1000, 'initial_capital': 1000}
+    def ref(name, obj):
+        raw = json.dumps(obj).encode()
+        path = tmp_path / name
+        path.write_bytes(raw)
+        return {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest()}
+    m, t = ref('metrics.json', metrics), ref('trades.json', [trade] * 30)
+    item = {'verdict': 'PASS', 'artifact_path': m['path'], 'artifact_sha256': m['sha256'],
+            'companion_artifacts': {'trades': t}}
+    declaration = {'seed': 7, 'n_sims': 2, 'dropout': 0,
+                   'cost_ranges': {'source': 'operator', 'maker_fee': [0, 0],
+                                   'taker_fee': [0, 0], 'slippage': [0, 0], 'funding': [0.001, 0.001]}}
+    result = monte_carlo.evaluate({'native': item, 'legacy': item}, declaration, {})
+    assert result['models']['native']['funding_stress'] == 'applied'
+    assert result['models']['native']['stats']['status'] == 'ok'
+    trade['funding_windows'] = []
+    t = ref('trades.json', [trade] * 30)
+    item['companion_artifacts']['trades'] = t
+    result = monte_carlo.evaluate({'native': item, 'legacy': item}, declaration, {})
+    assert result['models']['native']['funding_stress'] == 'not_applied (no verified exposure)'
+    assert result['models']['native']['stats']['reason'] == 'funding cash flow does not match accrued funding'
+
+
 def test_undeclared_funding_stress_needs_no_settlement_exposure():
     trade = {'pnl': 1, 'legs': [
         {'role': 'entry', 'notional': 100, 'liquidity': 'maker'},
