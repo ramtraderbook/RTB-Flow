@@ -43,7 +43,8 @@ def test_true_wfo_ledger_counts_selection_and_validation(tmp_path):
     store.close()
 
 
-def test_true_wfo_retries_ignore_exit_model_and_provenance_without_changing_dsr(tmp_path):
+def test_true_wfo_unverified_history_counts_separately_from_verified_retries(tmp_path):
+    """Owner changed the rule: unverified historical bindings count individually."""
     from backend_nautilus.campaign.search_cost import projection, dispatch_trial_identity
     from backend_nautilus.campaign.true_wfo import stage_dsr
     db, store = _make_store(tmp_path)
@@ -75,12 +76,12 @@ def test_true_wfo_retries_ignore_exit_model_and_provenance_without_changing_dsr(
         store.record_dispatch_outcome(did, 'PASS', 5 + i)
         store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(value), 'validation', 7 + i)
     after = projection(store._conn, 'camp1')
-    assert before['selection_trials'] == after['selection_trials'] == 1
+    assert before['selection_trials'] == 1 and after['selection_trials'] == 2
     assert after['validation_runs'] == 2
-    assert stage_dsr(returns, after['selection_trials']) == dsr_before
+    assert dsr_before[2]['n_trials'] == 1 and stage_dsr(returns, after['selection_trials'])[2]['n_trials'] == 2
     distinct = {**base, 'execution_config': {**base['execution_config'], 'capital': 999}}
     store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay', json.dumps(distinct), 'selection', 9)
-    assert projection(store._conn, 'camp1')['selection_trials'] == 2
+    assert projection(store._conn, 'camp1')['selection_trials'] == 3
     store.close()
 
 
@@ -116,6 +117,35 @@ def test_true_wfo_projection_never_undercounts_unbound_replay_contexts(tmp_path)
                         store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay',
                             json.dumps({**value, 'exit_model': role}), 'selection', 1)
     assert projection(store._conn, 'camp1')['selection_trials'] >= len(distinct)
+    store.close()
+
+
+def test_forged_binding_cannot_borrow_verified_plan_from_another_row(tmp_path):
+    from backend_nautilus.campaign.search_cost import projection
+    from backend_nautilus.campaign.authoring import compute_params_sha256
+    from backend_nautilus.approval.optimization_checkpoint import plan_digest
+    db, store = _make_store(tmp_path)
+    _seed_campaign(db, 'camp1')
+    params = {'optimization': {'parameters': {'cooldown_seconds': {'step': 1, 'n_steps': 1}},
+                               'max_points': 3, 'shortlist_k': 2},
+              'true_wfo': {'holding_bound_days': 1, 'purge_days': 1, 'embargo_days': 1, 'budget_margin': 0.1}}
+    raw = json.dumps(params)
+    approved = compute_params_sha256(raw)
+    _seed_candidate_at(db, 'camp1', 'cand1', 'WFO_PASSED', owner_approval_ts_ms=1,
+                       approved_params_sha256=approved)
+    store._conn.execute('UPDATE campaign_candidates SET params_json=? WHERE candidate_id=?', (raw, 'cand1'))
+    store._conn.commit()
+    plan = plan_digest('a' * 64, ('2026-01-01', '2026-04-30'), 'engine-a', approved)
+    common = {'yaml_sha256': 'x', 'point_id': 'p0000', 'dispatch_type': 'replay',
+              'window_from': '2026-02-01', 'window_to': '2026-02-10',
+              'execution_config': {'capital': 1000}, 'exit_model': 'native',
+              'plan_bound': True, 'plan_digest': plan}
+    for payload in ({**common, 'grid_plan_sha256': 'a' * 64, 'replay_identity': 'engine-a'},
+                    {**common, 'grid_plan_sha256': 'b' * 64, 'replay_identity': 'engine-b'}):
+        did = store.record_dispatch_started('camp1', 'cand1', 'true_wfo', 'replay',
+                                            json.dumps(payload), 'selection', 1)
+        store.record_dispatch_output_hashes(did, {'metrics': 'e' * 64, 'trades': 'f' * 64})
+    assert projection(store._conn, 'camp1')['selection_trials'] >= 2
     store.close()
 
 

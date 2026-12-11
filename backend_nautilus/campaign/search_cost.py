@@ -173,7 +173,7 @@ def _verified_cost_plans(conn, campaigns):
     plans = {}
     for campaign in campaigns:
         cid = campaign['campaign_id']
-        rows = conn.execute('''SELECT d.trial_identity, c.params_json, c.approved_params_sha256,
+        rows = conn.execute('''SELECT d.dispatch_id, d.trial_identity, c.params_json, c.approved_params_sha256,
                               p.is_from, p.is_to FROM campaign_dispatch_ledger d
                               JOIN campaign_candidates c ON c.candidate_id=d.candidate_id AND c.campaign_id=d.campaign_id
                               JOIN campaigns p ON p.campaign_id=d.campaign_id
@@ -195,7 +195,7 @@ def _verified_cost_plans(conn, campaigns):
                 params = json.loads(row['params_json'])
                 params['true_wfo']['budget_margin'] = 0.0
                 neutral = compute_params_sha256(json.dumps(params))
-                plans[(cid, actual)] = plan_digest(grid, window, replay, neutral)
+                plans[(cid, row['dispatch_id'])] = plan_digest(grid, window, replay, neutral)
             except (KeyError, TypeError, ValueError, AttributeError):
                 continue
     return plans
@@ -241,10 +241,14 @@ def projection(conn, campaign_id):
                         bound = payload.pop('plan_bound', None) is True
                         payload.pop('grid_plan_sha256', None)
                         payload.pop('selection_plan_digest', None)
-                        budget_free = cost_plans.get((cid, payload.get('plan_digest'))) if bound else None
+                        budget_free = cost_plans.get((cid, row['dispatch_id'])) if bound else None
                         if budget_free is not None:
                             payload['plan_digest'] = budget_free
                             payload.pop('replay_identity', None)
+                        elif bound:
+                            # Never borrow another row's verification: an
+                            # unverified claimed binding counts on its own.
+                            payload = {'unverified_true_wfo_dispatch': [cid, row['dispatch_id']]}
                         for key in ('exit_model', 'output_hashes', 'output_hashes_json'):
                             payload.pop(key, None)
                 identity = _digest(payload)

@@ -578,6 +578,84 @@ def test_fallback_grid_digest_preserves_distinct_replay_trials(env, monkeypatch)
     assert (counts['selection_trials'], counts['validation_runs']) == (30, 18)
 
 
+@pytest.mark.parametrize('gate,bad', [('replay', False), ('replay', 0.0), ('replay', -0.0),
+                                     ('replay', float('nan')), ('wfo', False), ('wfo', 0),
+                                     ('wfo', -0.0), ('wfo', float('inf'))])
+def test_dual_model_report_numeric_evidence_is_type_strict(monkeypatch, gate, bad):
+    from backend_nautilus.campaign import reporting
+    from backend_nautilus.campaign.contracts import Verdict
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    payload = ({'value': 0} if gate == 'replay' else
+               {'verdict': 'PASS', 'folds': [{'oos_metrics': {'total_pnl': 0.0}}]})
+    monkeypatch.setattr(reporting, '_verify_artifact_hash', lambda **kwargs: json.dumps(payload).encode())
+    if gate == 'replay':
+        monkeypatch.setattr(reporting, '_replay_evidence', lambda data: {'value': data['value']})
+        monkeypatch.setattr(reporting, '_replay_verdict', lambda data: (Verdict.PASS, ''))
+        model = {'verdict': 'PASS', 'value': 0}
+    else:
+        monkeypatch.setattr(reporting, '_wfo_concentration', lambda *args, **kwargs: 0.5)
+        monkeypatch.setattr(reporting, '_recompute_verdict', lambda *args, **kwargs: Verdict.PASS)
+        model = {'verdict': 'PASS', 'wfo_verdict': 'PASS', 'max_fold_profit_share': 0.9,
+                 'folds': [{'oos_metrics': {'total_pnl': 0.0}}], 'max_profitable_fold_share': 0.5}
+    models = {'native': model, 'legacy': model}
+    reporting._verify_versioned_model_verdicts(gate, models, candidate_id='d')
+    if gate == 'replay':
+        model['value'] = bad
+    else:
+        model['folds'][0]['oos_metrics']['total_pnl'] = bad
+    with pytest.raises(ReportIntegrityError):
+        reporting._verify_versioned_model_verdicts(gate, models, candidate_id='d')
+
+
+@pytest.mark.parametrize('which', ['full_float', 'full_signed_zero', 'partial_boolean', 'nonfinite'])
+def test_reports_reject_type_equal_evidence_disagreement(env, monkeypatch, which):
+    import hashlib
+    from backend_nautilus.campaign.errors import ReportIntegrityError
+    from backend_nautilus.campaign.reporting import build_candidate_status_report, build_run_report
+    store = env[2]
+    prior = store.record_gate_evidence_only(campaign_id='c', candidate_id='d', gate_id='prior_wfo',
+        verdict='PASS', artifact_path=None, artifact_sha256=None, details_json='{}', produced_at_ms=1)
+    store._conn.execute('INSERT INTO campaign_transitions (campaign_id,candidate_id,from_state,to_state,ts_ms,actor,gate_result_id) VALUES (?,?,?,?,?,?,?)',
+                        ('c', 'd', 'REPLAY_PASSED', 'WFO_PASSED', 1, 'test', prior))
+    store._conn.commit()
+    if which == 'full_signed_zero':
+        wrapper = sys.modules[WrapperRunner.__module__].wrapper
+        execute = wrapper.execute
+        def modified(args, backtest):
+            def child(command):
+                result = backtest(command)
+                if '--use-nautilus-cache' not in command:
+                    path = Path(command[command.index('--output') + 1], 'metrics.json')
+                    metrics = json.loads(path.read_bytes())
+                    metrics['total_pnl_pct_haircut'] = 0.0
+                    path.write_text(json.dumps(metrics))
+                return result
+            return execute(args, child)
+        monkeypatch.setattr(wrapper, 'execute', modified)
+    run(env, WrapperRunner(incomplete_cribado=which == 'partial_boolean'), [])
+    row = store.list_gate_results('d')[-1]
+    artifact = Path(row['artifact_path'])
+    journal = artifact.with_name('progress.json')
+    evidence = json.loads(artifact.read_bytes())
+    if which == 'partial_boolean':
+        evidence['folds'][0]['holding_bound_days'] = True
+    elif which == 'full_float':
+        evidence['dsr']['n_trials'] = float(evidence['dsr']['n_trials'])
+    elif which == 'nonfinite':
+        evidence['dsr']['dsr'] = float('nan')
+    else:
+        evidence['folds'][1]['forward_native']['sample']['forward_pct'] = -0.0
+    artifact.write_text(json.dumps(evidence))
+    store._conn.execute('UPDATE campaign_gate_results SET artifact_sha256=? WHERE id=?',
+                        (hashlib.sha256(artifact.read_bytes()).hexdigest(), row['id']))
+    store._conn.commit()
+    before = artifact.read_bytes(), journal.read_bytes()
+    for report in (build_candidate_status_report, build_run_report):
+        with pytest.raises(ReportIntegrityError, match='invalid true WFO stage artifact'):
+            report(store, campaign_id='c', candidate_id='d')
+    assert (artifact.read_bytes(), journal.read_bytes()) == before
+
+
 def test_complete_inconclusive_report_refuses_negative_dispatch_id(env):
     import hashlib
     from backend_nautilus.campaign.errors import ReportIntegrityError

@@ -672,6 +672,9 @@ def _recompute_verdict(
 
 def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *, candidate_id: str) -> None:
     """Bind each non-error model verdict to its hashed producer output."""
+    def same_json(left, right):
+        return json.dumps(_plain(left), sort_keys=True, allow_nan=False) == json.dumps(_plain(right), sort_keys=True, allow_nan=False)
+
     for name in ('native', 'legacy'):
         model = models[name]
         if model.get('verdict') == Verdict.ENGINE_ERROR.value:
@@ -683,7 +686,7 @@ def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *,
                 raise ValueError('artifact is not an object')
             if gate_id == 'replay':
                 evidence = _replay_evidence(payload)
-                if any(model.get(key) != value or key not in model for key, value in evidence.items()):
+                if any(key not in model or not same_json(model[key], value) for key, value in evidence.items()):
                     raise ValueError('replay classifier evidence differs')
                 verdict, _ = _replay_verdict(evidence)
                 minimum = model.get('min_trades_check')
@@ -707,7 +710,8 @@ def _verify_versioned_model_verdicts(gate_id: str, models: Mapping[str, Any], *,
                     derived['max_profitable_fold_share'] = _wfo_concentration(
                         payload.get('folds'), concentration.get('max_profitable_fold_share') if isinstance(concentration, dict) else None,
                         has_reported=isinstance(concentration, dict) and 'max_profitable_fold_share' in concentration)
-                    if model.get('folds') != derived['folds'] or model.get('max_profitable_fold_share') != derived['max_profitable_fold_share']:
+                    if (not same_json(model.get('folds'), derived['folds'])
+                            or not same_json(model.get('max_profitable_fold_share'), derived['max_profitable_fold_share'])):
                         raise ValueError('WFO concentration evidence differs')
                 verdict = _recompute_verdict('wfo', derived, candidate_id=candidate_id)
             if model.get('verdict') != verdict.value:
@@ -1191,7 +1195,7 @@ def _verified_true_wfo_panel(store, campaign_id, candidate_id, candidate, detail
                     'fold_windows': [{'train_window': [s.is_from, s.is_to],
                                       'forward_window': [s.oos_from, s.oos_to]} for s in specs]}
         evidence = details['true_wfo_evidence']
-        if any(fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
+        if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
             raise ValueError('holding bound mismatch')
         verified_bytes = {}
         def read_bytes(path):
@@ -1386,7 +1390,8 @@ def build_candidate_status_report(
             if row['artifact_path'] is not None or row['artifact_sha256'] is not None:
                 try:
                     artifact = json.loads(_verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row))
-                    if artifact != details.get('true_wfo_evidence'):
+                    if (json.dumps(artifact, sort_keys=True, allow_nan=False) !=
+                            json.dumps(details.get('true_wfo_evidence'), sort_keys=True, allow_nan=False)):
                         raise ValueError('stage artifact differs from recorded evidence')
                 except (ValueError, TypeError, UnicodeError) as exc:
                     raise ReportIntegrityError('invalid true WFO stage artifact') from exc
