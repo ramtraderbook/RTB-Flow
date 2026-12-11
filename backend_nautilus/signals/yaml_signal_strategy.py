@@ -721,17 +721,29 @@ class YAMLSignalStrategy(Strategy):
         self._suppress_native_eod_close = True
         return censor_l2_segment_boundary(self)
 
+    def _stamp_eod_exit_decision(self, trade: dict) -> None:
+        """Guardar el cierre final de vela sin tocar el ledger económico."""
+        final_bar = getattr(self, '_last_bar_close_ms', None)
+        if final_bar is not None and final_bar > 0:
+            trade['eod_exit_decision_ms'] = int(final_bar)
+
+    def _mark_native_replay_eod_close(self) -> None:
+        """Identificar el cierre explícito del runner, sin cambiar órdenes."""
+        trade = getattr(self, '_native_open_trade', None)
+        if (self._sim is None and not self._config.live_mode and trade is not None
+                and trade.get('status') == 'OPEN' and self._pending_native_exit is None):
+            trade['_replay_eod_close_requested'] = True
+            self._stamp_eod_exit_decision(trade)
+
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
         # Preserve the final bar-close decision on rows that are still open
         # while the native backtest stops. Do not infer this for closed rows.
         if self._sim is None and not self._config.live_mode:
-            final_bar = getattr(self, '_last_bar_close_ms', None)
-            if final_bar is not None and final_bar > 0:
-                for trade in (getattr(self, '_native_open_trade', None),
-                              getattr(self, '_native_ledger_trade_pending_close', None)):
-                    if trade is not None and trade.get('status') == 'OPEN':
-                        trade['eod_exit_decision_ms'] = int(final_bar)
+            for trade in (getattr(self, '_native_open_trade', None),
+                          getattr(self, '_native_ledger_trade_pending_close', None)):
+                if trade is not None and trade.get('status') == 'OPEN':
+                    self._stamp_eod_exit_decision(trade)
         if self._sim is not None and self._sim.position_open:
             close_price = self._sim.current_price
             if not close_price or close_price <= 0:
@@ -4314,7 +4326,10 @@ class YAMLSignalStrategy(Strategy):
                     "exit_price": position.get("price") or position.get("avg_px_close"),
                     "position_id": closing_pid or trade_to_close.get("position_id"),
                     "realized_pnl": self._net_imputed_pnl(_cum_pnl - _baseline, trade_to_close),
-                    "exit_reason": self._pending_native_exit_reason or "nautilus_position_closed",
+                    "exit_reason": ("end_of_data_force_close"
+                                    if trade_to_close.get('_replay_eod_close_requested')
+                                    and self._pending_native_exit is None
+                                    else self._pending_native_exit_reason or "nautilus_position_closed"),
                     "status": "CLOSED",
                     "exit_source": "nautilus_position_closed",
                 }

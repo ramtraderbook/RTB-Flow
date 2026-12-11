@@ -3525,6 +3525,7 @@ def main() -> None:
         from nautilus_trader.model.identifiers import TradeId
 
         if last_tick_price is not None and last_tick_ts_ns is not None:
+            strat._mark_native_replay_eod_close()
             strat.close_all_positions(INSTRUMENT_ID)
             close_ts_ns = last_tick_ts_ns + 1_000_000
             close_aggressor = _synthetic_close_aggressor_side(open_native_trade, AggressorSide)

@@ -1,4 +1,6 @@
 """Funding settlement exposure is recorded without changing the ledger."""
+import pytest
+
 from backend_nautilus.backtest import funding_rates
 from backend_nautilus.analysis.stats.mc_engine import funding_cash_flow_total
 from backend_nautilus.tests.test_funding_settlement_seam import (
@@ -57,7 +59,7 @@ def test_real_replay_condition_exit_exports_boundary_decision(tmp_path, monkeypa
     monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
     engine, strat, registry, instrument = fixture._build(tmp_path, 'passive_absorption_active', 'PassiveAbsorptionActor')
     path = tmp_path / 'depth_e2e.yaml'
-    yaml = path.read_text(encoding='utf-8').replace('context_invalidation: true', 'context_invalidation: false, max_hold_seconds: 300')
+    yaml = path.read_text(encoding='utf-8').replace('context_invalidation: true', 'context_invalidation: false, max_hold_seconds: 600')
     path.write_text(yaml, encoding='utf-8')
     try:
         entry = _GRID_MS - 600000
@@ -105,6 +107,104 @@ def test_real_replay_open_at_boundary_preserves_eod_decision(tmp_path, monkeypat
         assert rows[0]['funding_windows'][-1]['timestamp_ms'] == fixture.BASE_MS + _GRID_MS
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize('native_brackets', [False, True])
+def test_real_replay_eod_close_after_prior_max_hold(tmp_path, monkeypatch, native_brackets):
+    from backend_nautilus.tests import test_depth_strategy_replay_e2e as fixture
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    engine, strat, _, instrument = fixture._build(tmp_path, 'passive_absorption_active', 'PassiveAbsorptionActor')
+    strat._config.backtest_config.native_bracket_exits = native_brackets
+    path = tmp_path / 'depth_e2e.yaml'
+    yaml = (path.read_text(encoding='utf-8')
+            .replace('context_invalidation: true', 'context_invalidation: false, max_hold_seconds: 86400')
+            .replace('cooldown_seconds: 3600', 'cooldown_seconds: 0')
+            .replace('max_daily_trades: 1', 'max_daily_trades: 10'))
+    path.write_text(yaml, encoding='utf-8')
+    try:
+        first = 300000
+        books, trades = fixture._qualified(instrument, 'passive_absorption_active', first)
+        fixture._feed(engine, instrument, books=books, trades=trades)
+        fixture._feed(engine, instrument, bars=[fixture._bar(instrument, first)],
+                      trades=[fixture._tick(instrument, first + 1000)])
+        expiry = first + 86400000
+        books, trades = fixture._qualified(instrument, 'passive_absorption_active', expiry)
+        fixture._feed(engine, instrument, books=books, trades=trades)
+        fixture._feed(engine, instrument, bars=[fixture._bar(instrument, expiry)],
+                      trades=[fixture._tick(instrument, expiry + 1000)])
+        end = 4 * _GRID_MS
+        fixture._feed(engine, instrument, trades=[fixture._tick(instrument, end - 38),
+                                                  fixture._tick(instrument, end + 1)],
+                      bars=[fixture._bar(instrument, end)])
+        engine.end()
+        rows = strat.native_trades_for_metrics()
+        assert len(rows) == 2, rows
+        assert rows[0]['exit_reason'] == 'max_hold_time'
+        # This minimal engine produces no filled stop-time order: the row is
+        # the distinct unscored synthetic EOD marker, not a venue-filled exit.
+        assert rows[1]['exit_reason'] == 'END_OF_DATA'
+        assert rows[1]['pnl_net'] is None
+        assert rows[1]['exit_decision_ms'] == fixture.BASE_MS + end
+    finally:
+        engine.dispose()
+
+
+def test_runner_forced_close_does_not_inherit_same_bar_exit_reason(monkeypatch):
+    from types import SimpleNamespace
+    from backend.signals.exit_manager import ExitSignal
+    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+    strat = YAMLSignalStrategy(YAMLSignalStrategyConfig(strategies_dir='backend/signals/strategies',
+        registry=RegistryAdapter(), backtest_config=BacktestConfig(strategy_file=''),
+        execution_mode='nautilus_trade_fill'))
+    def fill(cid, side, ts, price):
+        strat.on_order_filled(SimpleNamespace(ts_event=ts, client_order_id=cid,
+            order_id=cid, position_id='pos', order_side=side, last_px=price,
+            last_qty=0.007, commission=0.0))
+    strat._native_submitted_client_ids.add('entry1')
+    fill('entry1', 'BUY', 1_000_000_000, 60000.0)
+    strat._current_position = SimpleNamespace(entry_time_ms=1000)
+    strat._pending_native_exit_reason = 'max_hold_time'
+    strat._pending_native_exit = {'reason': 'max_hold_time', 'intended_time': _GRID_MS,
+                                  'intended_price': 60000.0, 'exit_price': 60000.0}
+    strat._process_exit_inline(ExitSignal(reason='max_hold_time', exit_price=60000, close_pct=100.0))
+    strat._current_position = SimpleNamespace(entry_time_ms=_GRID_MS)
+    strat._open_native_position_id = strat._TENTATIVE_POSITION_ID
+    fill('exit1', 'SELL', (_GRID_MS - 1) * 1_000_000, 60000.0)
+    strat.on_position_closed({'position_id': 'pos', 'realized_pnl': 0.0,
+                              'price': 60000.0, 'ts_event': (_GRID_MS - 1) * 1_000_000})
+    assert strat.native_trades_for_metrics()[0]['exit_reason'] == 'max_hold_time'
+    assert strat._pending_native_exit_reason == 'max_hold_time'
+    strat._native_submitted_client_ids.add('entry2')
+    fill('entry2', 'BUY', _GRID_MS * 1_000_000, 60000.0)
+    strat._last_bar_close_ms = 2 * _GRID_MS
+    strat._mark_native_replay_eod_close()
+    fill('exit2', 'SELL', (2 * _GRID_MS - 38) * 1_000_000, 60001.0)
+    strat.on_position_closed({'position_id': 'pos', 'realized_pnl': 0.007,
+                              'price': 60001.0, 'ts_event': (2 * _GRID_MS - 38) * 1_000_000})
+    row = strat.native_trades_for_metrics()[1]
+    assert row['exit_reason'] == 'end_of_data_force_close'
+    assert row['exit_decision_ms'] == 2 * _GRID_MS
+    assert row['exit_fill_time_ms'] == 2 * _GRID_MS - 38
+    assert row['pnl_net'] == 0.007
+
+
+def test_runner_eod_marker_does_not_override_pending_bracket_exit():
+    from backend_nautilus.tests.test_funding_settlement_reconcile import _bare_funding_close_strategy
+    strat = _bare_funding_close_strategy()
+    strat._last_bar_close_ms = _GRID_MS
+    row = {'entry_time': 0, 'entry_side': 'BUY', 'entry_quantity': 1.0,
+           'status': 'OPEN', 'accrued_funding': 0.0}
+    strat._native_open_trade = row
+    strat._pending_native_exit = {'source': 'bracket_fill', 'reason': 'stop_loss'}
+    strat._pending_native_exit_reason = 'stop_loss'
+    strat._mark_native_replay_eod_close()
+    strat.on_position_closed({'position_id': None, 'realized_pnl': -5.0,
+                              'price': 50000.0, 'ts_event': _GRID_MS * 1_000_000})
+    assert row['exit_reason'] == 'stop_loss'
+    assert row['realized_pnl'] == -5.0
 
 
 def test_end_of_data_native_close_exports_boundary_decision(monkeypatch):
