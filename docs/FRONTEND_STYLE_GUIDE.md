@@ -164,6 +164,8 @@ esmeralda   cyan/teal    azul      púrpura    naranja
 
 ## 8. UI Chrome (Backgrounds, Borders, Textos)
 
+La página Generator usa la paleta de referencia aprobada por el owner, acotada a `.gen-theme` en `frontend/src/styles/generator-theme.css`. Es un piloto para futuras secciones; no cambia el tema global.
+
 Estos colores son para estructura visual, NO para datos.
 
 | Elemento | Color | Hex |
