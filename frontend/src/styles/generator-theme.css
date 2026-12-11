@@ -175,3 +175,41 @@
 .gen-theme .gen-quality-card { background:var(--deep); border:1px solid var(--raised); border-radius:var(--r3); padding:var(--s5); margin:var(--s3) 0; min-width:0; }
 .gen-theme .gen-quality-card h4 { margin:0 0 var(--s3); font-size:var(--t16); }
 @media (max-width:800px) { .gen-theme .gen-quality-grid { grid-template-columns:1fr; } }
+/* Compact terminal density. Higher specificity than the loose rules above; inner launch sections stay with the other layout stylesheet. */
+.gen-theme.gen-theme { font-size:13px; line-height:1.35; padding:8px 12px 12px; }
+.gen-theme.gen-theme .gen-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin:0 0 8px; min-width:0; }
+.gen-theme.gen-theme .gen-toolbar h1 { margin:0; font-size:14px; line-height:1.2; font-weight:700; }
+.gen-theme.gen-theme .gen-toolbar .gen-segmented { padding:2px; gap:2px; flex:0 0 auto; }
+.gen-theme.gen-theme .gen-toolbar .gen-tabs { flex:1 1 16rem; min-width:0; margin:0; border-bottom:0; gap:2px; }
+.gen-theme.gen-theme .gen-toolbar :is(.gen-segmented,.gen-tabs) button { min-height:28px; min-width:24px; padding:4px 8px; font-size:13px; line-height:1.2; white-space:normal; }
+.gen-theme.gen-theme .gen-launch-layout { gap:8px; }
+.gen-theme.gen-theme :is(.gen-launch-form,.gen-launch-review) { padding:8px 10px; }
+.gen-theme.gen-theme .gen-launch-review { top:8px; }
+.gen-theme.gen-theme .gen-launch-review h2 { font-size:14px; line-height:1.3; margin:0 0 6px; }
+.gen-theme.gen-theme :is(.gen-live-card,.gen-results-card,.gen-results-summary,.gen-detail-card,.gen-trades-detail,.gen-quality-card) { padding:8px 10px !important; }
+.gen-theme.gen-theme :is(.gen-live-card h3,.gen-detail-card h3,.gen-quality-card h4,.gen-results-card h2,.gen-results-summary h2,.gen-detail-header h2,.gen-history-heading,.gen-history-header h2,.gen-quality-intro h2,.gen-quality summary) { font-size:14px; line-height:1.3; }
+.gen-theme.gen-theme :is(.gen-live-card h3,.gen-detail-card h3,.gen-quality-card h4,.gen-results-summary h2) { margin:0 0 4px; }
+.gen-theme.gen-theme :is(.gen-live-stack,.gen-live-grid,.gen-results-layout,.gen-quality-grid,.gen-detail) { gap:8px; }
+.gen-theme.gen-theme .gen-detail { margin-top:8px; }
+.gen-theme.gen-theme .gen-live-stepper { margin:6px 0; gap:6px; }
+.gen-theme.gen-theme :is(.gen-live-header-meta,.gen-live-controls,.gen-results-filters,.gen-results-meta,.gen-detail-header) { gap:8px; }
+.gen-theme.gen-theme :is(.gen-live-header-meta,.gen-live-controls) { margin-bottom:4px; }
+.gen-theme.gen-theme .gen-results-meta { margin-top:6px; }
+.gen-theme.gen-theme .gen-results-scroll { margin-top:6px; }
+.gen-theme.gen-theme .gen-results-empty { padding:8px; }
+.gen-theme.gen-theme .gen-quality-intro { margin:6px 0; }
+.gen-theme.gen-theme .gen-quality { margin-bottom:8px; }
+.gen-theme.gen-theme .gen-quality-grid { margin:6px 0; }
+.gen-theme.gen-theme .gen-quality-card { margin:6px 0; }
+.gen-theme.gen-theme .gen-history-controls { margin:6px 0; gap:6px; }
+.gen-theme.gen-theme :is(.gen-live-kpis,.gen-results-kpis)>div, .gen-theme.gen-theme .gen-auto-kpis>div { padding:6px 8px !important; }
+.gen-theme.gen-theme :is(.gen-live-kpis,.gen-auto-kpis,.gen-results-kpis) { gap:6px !important; }
+.gen-theme.gen-theme :is(.gen-live-kpis,.gen-results-kpis) strong { font-size:14px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.gen-theme.gen-theme :is(.gen-results-table,.gen-history,.gen-trades-detail) :is(th,td), .gen-theme.gen-theme .gen-auto-results-table :is(th,td) { padding:4px 8px !important; }
+.gen-theme.gen-theme .gen-auto-results-table>div, .gen-theme.gen-theme :is(.gen-llm-progress,.gen-llm-summary) { padding:8px 10px !important; }
+.gen-theme.gen-theme :is(.gen-live-controls button,.gen-history-action,.gen-results-detail,.gen-results-card select,.gen-history :is(button:not(.gen-history-heading):not(.gen-history-link),select),.gen-quality :is(button,input:not([type=checkbox]):not([type=radio]))) { min-height:28px; padding:4px 8px; font-size:13px; }
+@media (max-width:800px) { .gen-theme.gen-theme { padding:8px; } }
+@media (min-width:640px) and (max-width:899px) { .gen-theme.gen-theme :is(.gen-live-kpis,.gen-results-kpis,.gen-live-grid,.gen-quality-grid) { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (min-width:900px) { .gen-theme.gen-theme :is(.gen-live-kpis,.gen-auto-kpis,.gen-results-kpis) { grid-template-columns:repeat(4,minmax(0,1fr)); } }
+@media (min-width:1200px) { .gen-theme.gen-theme .gen-quality-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media (min-width:1680px) { .gen-theme.gen-theme .gen-quality-grid { grid-template-columns:repeat(4,minmax(0,1fr)); } }
