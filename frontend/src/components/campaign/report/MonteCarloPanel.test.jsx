@@ -8,7 +8,7 @@ it('shows per-model verified percentiles, configuration and funding status witho
     legacy: { verdict: 'INCONCLUSIVE', funding_stress: 'not_applied (no verified exposure)', stats: { reason: 'funding cash flow does not match accrued funding' } },
   } }} />)
   const native = within(screen.getByRole('region', { name: 'native' }))
-  expect(native.getByText('1.234,50')).toBeInTheDocument()
+  expect(native.getByText('1.234,50')).toHaveStyle({ textAlign: 'right' })
   expect(native.getByText('12,50')).toBeInTheDocument()
   expect(native.getByText('applied')).toBeInTheDocument()
   const legacy = within(screen.getByRole('region', { name: 'legacy' }))
