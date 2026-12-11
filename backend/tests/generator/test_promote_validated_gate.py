@@ -10,6 +10,7 @@ unlock production for a SCREENING strategy result.
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -127,6 +128,39 @@ def _patched_accessor(return_value):
     )
 
 
+def _synthetic_snapshot(state, strat_id, run_id):
+    """Consumer-boundary input, not a real receipt or proof of artifact verification.
+
+    Deliberately inconsistent fields exercise defense in depth even where the
+    upstream evidence producer would refuse to return such a snapshot.
+    """
+    start, end = date(2026, 1, 1), date(2026, 3, 10)
+    return {
+        "run_id": run_id, "strategy": "strat_test", "artifact_key": "strat_test",
+        "status": state["status"], "result_class": state["result_class"],
+        "context": {**state, "strategy_id": strat_id, "generator_run_id": "run_test_001"},
+        "metrics": {
+            "total_trades": 40, "profit_factor": 1.6, "max_drawdown_pct": 8.0,
+            "win_rate": 55.0, "max_consecutive_losses": 4, "avg_trade": 1.2,
+            "avg_win": 4.0, "avg_loss": -2.0, "total_pnl": 48.0,
+            "result_class": "VALIDATED", "date_from": start.isoformat(), "date_to": end.isoformat(),
+            "processed_aggtrade_days_utc": [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)],
+        },
+        "equity_curve": [{"timestamp": i, "equity": 500.0 + i} for i in range(20)],
+        "trades": [],
+    }
+
+
+def _patched_snapshot(state, strat_id, run_id):
+    return patch("backend_nautilus.api.backtest_routes.get_run_replay_evidence",
+                 return_value=_synthetic_snapshot(state, strat_id, run_id))
+
+
+async def _assert_no_promotion(storage, strat_id):
+    row = await storage.get_strategy_by_id(strat_id)
+    assert not row["fitness_json"]
+
+
 # ── Tests: rejection cases ───────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -138,11 +172,12 @@ async def test_promote_rejects_wrong_or_missing_economics(field, missing):
         del state[field]
     else:
         state[field] = 0.5
-    with _patched_accessor(state), TestClient(_make_app(storage)) as client:
+    with _patched_snapshot(state, strat_id, 'run_abc'), TestClient(_make_app(storage)) as client:
         response = client.post(f'/api/generator/strategies/{strat_id}/promote', json={'nautilus_run_id': 'run_abc'})
     assert response.status_code == 422
     assert response.json()['detail']['error'] == 'PROMOTION_ECONOMICS_MISMATCH'
     assert field in response.json()['detail']['reason']
+    await _assert_no_promotion(storage, strat_id)
     await conn.close()
 
 
@@ -174,7 +209,7 @@ async def test_promote_rejected_when_cache_mode_not_none():
     client = TestClient(app)
 
     state = dict(_VALID_STATE, cache_mode="nautilus_native")
-    with _patched_accessor(state):
+    with _patched_snapshot(state, strat_id, "run_abc"):
         resp = client.post(
             f"/api/generator/strategies/{strat_id}/promote",
             json={"nautilus_run_id": "run_abc"},
@@ -185,6 +220,7 @@ async def test_promote_rejected_when_cache_mode_not_none():
     assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
     assert "cache_mode" in detail["failed_condition"]
 
+    await _assert_no_promotion(storage, strat_id)
     await conn.close()
 
 
@@ -195,7 +231,7 @@ async def test_promote_rejected_when_execution_mode_not_canonical():
     client = TestClient(app)
 
     state = dict(_VALID_STATE, execution_mode="compat_fixed_slippage")
-    with _patched_accessor(state):
+    with _patched_snapshot(state, strat_id, "run_abc"):
         resp = client.post(
             f"/api/generator/strategies/{strat_id}/promote",
             json={"nautilus_run_id": "run_abc"},
@@ -206,6 +242,7 @@ async def test_promote_rejected_when_execution_mode_not_canonical():
     assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
     assert "execution_mode" in detail["failed_condition"]
 
+    await _assert_no_promotion(storage, strat_id)
     await conn.close()
 
 
@@ -217,7 +254,7 @@ async def test_promote_rejected_when_result_class_not_validated():
 
     for bad_result_class in ("SCREENING", "EXPERIMENTAL", "BLOCKED", None):
         state = dict(_VALID_STATE, result_class=bad_result_class)
-        with _patched_accessor(state):
+        with _patched_snapshot(state, strat_id, "run_abc"):
             resp = client.post(
                 f"/api/generator/strategies/{strat_id}/promote",
                 json={"nautilus_run_id": "run_abc"},
@@ -227,6 +264,7 @@ async def test_promote_rejected_when_result_class_not_validated():
         detail = resp.json()["detail"]
         assert detail["error"] == "PROMOTION_RUN_NOT_VALIDATED"
         assert "result_class" in detail["failed_condition"]
+        await _assert_no_promotion(storage, strat_id)
 
     await conn.close()
 
@@ -287,11 +325,17 @@ async def test_promote_allowed_when_all_conditions_hold():
     app = _make_app(storage)
     client = TestClient(app)
 
+    start, end = date(2026, 1, 1), date(2026, 3, 10)
     evidence = {
+        "run_id": "run_validated_001", "strategy": "strat_test", "artifact_key": "strat_test",
+        "status": "done", "result_class": "VALIDATED",
+        "context": {**_VALID_STATE, "strategy_id": strat_id, "generator_run_id": "run_test_001"},
         "metrics": {
             "total_trades": 40, "profit_factor": 1.6, "max_drawdown_pct": 8.0,
             "win_rate": 55.0, "max_consecutive_losses": 4, "avg_trade": 1.2,
-            "avg_win": 4.0, "avg_loss": -2.0,
+            "avg_win": 4.0, "avg_loss": -2.0, "total_pnl": 48.0,
+            "result_class": "VALIDATED", "date_from": start.isoformat(), "date_to": end.isoformat(),
+            "processed_aggtrade_days_utc": [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)],
         },
         "equity_curve": [{"timestamp": i, "equity": 500.0 + i} for i in range(20)],
         "trades": [],
@@ -335,7 +379,7 @@ async def test_promote_rejected_when_yaml_identity_mismatches():
 
     # Run is fully VALIDATED but ran a different YAML → fingerprint mismatch.
     state = dict(_VALID_STATE, yaml_fingerprint=_fp("name: a_DIFFERENT_strategy\n"))
-    with _patched_accessor(state):
+    with _patched_snapshot(state, strat_id, "run_for_other_strategy"):
         resp = client.post(
             f"/api/generator/strategies/{strat_id}/promote",
             json={"nautilus_run_id": "run_for_other_strategy"},
@@ -364,7 +408,7 @@ async def test_promote_rejected_when_window_mismatches():
 
     # Identity matches, but the run validated a different period than the screening.
     state = dict(_VALID_STATE, date_from="2026-04-01", date_to="2026-04-30")
-    with _patched_accessor(state):
+    with _patched_snapshot(state, strat_id, "run_wrong_window"):
         resp = client.post(
             f"/api/generator/strategies/{strat_id}/promote",
             json={"nautilus_run_id": "run_wrong_window"},
@@ -393,7 +437,7 @@ async def test_promote_rejected_when_run_yaml_unavailable():
     client = TestClient(app)
 
     state = dict(_VALID_STATE, yaml_fingerprint=None)
-    with _patched_accessor(state):
+    with _patched_snapshot(state, strat_id, "run_no_yaml"):
         resp = client.post(
             f"/api/generator/strategies/{strat_id}/promote",
             json={"nautilus_run_id": "run_no_yaml"},
@@ -404,4 +448,5 @@ async def test_promote_rejected_when_run_yaml_unavailable():
     assert detail["error"] == "PROMOTION_IDENTITY_MISMATCH"
     assert detail["reason"] == "run_yaml_unavailable"
 
+    await _assert_no_promotion(storage, strat_id)
     await conn.close()

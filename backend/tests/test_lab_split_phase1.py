@@ -8,6 +8,8 @@ import sys
 
 from fastapi.testclient import TestClient
 
+from backend.tests.route_signature import ROUTE_TABLE_PROGRAM, route_signature
+
 
 FIXTURE = Path(__file__).parent / "fixtures" / "lab_split_route_baseline.json"
 LAB_PREFIXES = (
@@ -18,8 +20,7 @@ LAB_PREFIXES = (
 
 
 def signature(app):
-    return [[type(route).__name__, route.path, sorted(getattr(route, "methods", None) or [])]
-            for route in app.routes]
+    return route_signature(app)
 
 
 def is_lab(route):
@@ -38,8 +39,7 @@ def subprocess_result(code, **env):
 def test_default_route_signature_matches_baseline(monkeypatch):
     monkeypatch.delenv("RTB_LAB_EXTERNAL", raising=False)
     actual = subprocess_result(
-        "import json; from backend.main import app; "
-        "print(json.dumps([[type(r).__name__, r.path, sorted(getattr(r, 'methods', None) or [])] for r in app.routes]))",
+        ROUTE_TABLE_PROGRAM,
         RTB_LAB_EXTERNAL="0",
     )
     assert actual == json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -47,8 +47,7 @@ def test_default_route_signature_matches_baseline(monkeypatch):
 
 def test_external_lab_removes_only_lab_routes_in_same_order():
     actual = subprocess_result(
-        "import json; from backend.main import app; "
-        "print(json.dumps([[type(r).__name__, r.path, sorted(getattr(r, 'methods', None) or [])] for r in app.routes]))",
+        ROUTE_TABLE_PROGRAM,
         RTB_LAB_EXTERNAL="1",
     )
     baseline = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -58,6 +57,64 @@ def test_external_lab_removes_only_lab_routes_in_same_order():
         ['APIRoute', '/api/analysis/snapshot', ['GET']],
     ]
     assert actual == [route for route in baseline if not is_lab(route) and not route[1].startswith('/api/generator') and (not route[1].startswith('/api/analysis') or route[1] == '/api/analysis/snapshot') and route[1] not in ('/api/research/books/build', '/api/research/jobs', '/api/research/jobs/{job_id}', '/api/research/jobs/{job_id}/cancel')]
+
+
+def test_route_publisher_keeps_included_routes_hidden_from_openapi():
+    class Hidden:
+        pass
+
+    class Socket:
+        pass
+
+    class Late:
+        pass
+
+    class Included:
+        def effective_route_contexts(self):
+            return [
+                type("Ctx", (), {
+                    "original_route": Hidden(),
+                    "path": "/api/hidden",
+                    "methods": {"POST"},
+                    "starlette_route": None,
+                })(),
+                type("Ctx", (), {
+                    "original_route": Socket(),
+                    "path": "",
+                    "methods": set(),
+                    "starlette_route": type("SocketRoute", (), {"path": "/ws/hidden"})(),
+                })(),
+            ]
+
+        def effective_low_priority_routes(self):
+            return [
+                type("Ctx", (), {
+                    "original_route": Late(),
+                    "path": "/api/late",
+                    "methods": {"GET"},
+                    "starlette_route": None,
+                })()
+            ]
+
+        def openapi(self):
+            raise AssertionError("route publication must not consult OpenAPI")
+
+    class Top:
+        path = "/api/top"
+        methods = {"GET"}
+
+    class App:
+        routes = [Included(), Top()]
+
+        def openapi(self):
+            raise AssertionError("route publication must not consult OpenAPI")
+
+    assert route_signature(App()) == [
+        ["Hidden", "/api/hidden", ["POST"]],
+        ["Socket", "/ws/hidden", []],
+        ["Late", "/api/late", ["GET"]],
+        ["Top", "/api/top", ["GET"]],
+    ]
 
 
 def test_lab_routes_and_health(monkeypatch):

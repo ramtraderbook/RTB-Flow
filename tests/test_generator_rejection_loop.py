@@ -26,6 +26,19 @@ def _response():
                        finish_reason='stop', raw_response={})
 
 
+def _distinct_responses(count, *, tp1_rr=None):
+    responses = []
+    for index in range(count):
+        response = _response()
+        draft = yaml.safe_load(response.content)
+        draft['required_conditions'][0]['indicator'] = f'synthetic_thesis_{index}'
+        if tp1_rr is not None:
+            draft['exit_config']['tp1_rr'] = tp1_rr
+        response.content = yaml.safe_dump(draft)
+        responses.append(response)
+    return responses
+
+
 def _prepare(iterator, storage, max_iterations, exploration):
     iterator._storage = storage
     iterator._run.source = 'cli'
@@ -77,6 +90,28 @@ async def test_resume_first_design_includes_all_persisted_rejections(tmp_path, e
 
 
 @pytest.mark.asyncio
+async def test_resumed_run_uses_stored_exit_constraints(tmp_path):
+    db = Database(str(tmp_path / 'exit-resume.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        iterator = _make_iterator(use_nautilus=True)
+        _prepare(iterator, storage, 1, False)
+        stored = {'sl_range': [0.3, 0.8], 'tp1_close_range': [100.0, 100.0]}
+        iterator._run.exit_constraints = stored
+        await storage.save_llm_run(iterator._run)
+        iterator._run = await storage.get_llm_run_config(iterator._run.run_id)
+        assert iterator._run.exit_constraints == stored
+        await _run(iterator)
+        request = iterator._provider.generate.await_args_list[0].args[0]
+        assert '0.3' in request.messages[-1].content
+        assert iterator._run.exit_constraints == stored
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_classic_retry_counts_persisted_cost_before_provider_call(tmp_path):
     db = Database(str(tmp_path / 'retry-budget.db'))
     await db.connect()
@@ -100,6 +135,30 @@ async def test_classic_retry_counts_persisted_cost_before_provider_call(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_repeated_exit_warns_on_next_call_without_rejecting(tmp_path):
+    db = Database(str(tmp_path / 'exit-loop.db'))
+    await db.connect()
+    try:
+        storage = GeneratorStorage(db)
+        await storage.initialize()
+        iterator = _make_iterator(use_nautilus=True)
+        _prepare(iterator, storage, 4, False)
+        iterator._provider.generate = AsyncMock(side_effect=_distinct_responses(4, tp1_rr=2.0))
+        await storage.save_llm_run(iterator._run)
+        row = {'total_trades': 0, 'profit_factor': 0, 'passes_filters': 0,
+               'filter_failures': '["Trades 0 < 10"]'}
+        iterator._eval_via_nautilus_subprocess = AsyncMock(return_value=({}, [], None, row))
+        summary = await _run(iterator)
+        assert iterator._provider.generate.await_count == 4
+        assert iterator._eval_via_nautilus_subprocess.await_count == 4
+        prompt = iterator._provider.generate.await_args_list[3].args[0].messages[-1].content
+        assert 'Warning: repeated exit style' in prompt
+        assert len(summary.iterations) == 4
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
 async def test_third_design_call_receives_both_previous_rejections(tmp_path):
     db = Database(str(tmp_path / 'loop.db'))
     await db.connect()
@@ -108,6 +167,7 @@ async def test_third_design_call_receives_both_previous_rejections(tmp_path):
         await storage.initialize()
         iterator = _make_iterator(use_nautilus=True)
         _prepare(iterator, storage, 3, False)
+        iterator._provider.generate = AsyncMock(side_effect=_distinct_responses(3))
         await storage.save_llm_run(iterator._run)
         rows = [
             {'total_trades': 0, 'profit_factor': 0, 'passes_filters': 0, 'filter_failures': '["Trades 0 < 10"]'},

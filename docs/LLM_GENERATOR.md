@@ -87,7 +87,7 @@ Se compararon prompt, carril y modelo con `scripts/generator_ab.py` sobre los mi
 - **Carril:** milestone genera más candidatas y más diversidad que classic+V3, a menos de la mitad del costo.
 - **Prompt:** v2 iguala a v1 y copia menos el ejemplo de exits.
 - **Modelo:** DeepSeek V4.1 Flash es el más eficiente por candidata; Claude Opus 5.5 y GLM 5.3 (con `max_tokens` 32768) son los que más candidatas generan; Claude Haiku 5.5 es el más flojo.
-- **Validación milestone:** hasta `b6786619` ninguna candidata milestone podía llegar al Replay (el recibo de señales no traía `ledger_sha256`). Ahora el recibo se liga al YAML canónico de la candidata, y un rechazo determinístico del preflight descarta esa candidata y pasa a la siguiente. `VALIDATED` en milestone significa "pasó el Replay Nautilus fresco acotado y el chequeo de fidelidad", **no rentable**: uno de los dos validados del experimento cerró con PnL negativo.
+- **Validación milestone:** hasta `b6786619` ninguna candidata milestone podía llegar al Replay (el recibo de señales no traía `ledger_sha256`). El recibo se liga al YAML canónico; un rechazo descarta esa candidata y pasa a la siguiente. `VALIDATED` en milestone exige pasar el Replay Nautilus fresco acotado y fidelidad **y** los mínimos efectivos de PF y actividad descritos abajo. No implica robustez ni aprobación para operar.
 
 Compatibilidad de proveedores confirmada en vivo: Claude 5.5 directo no acepta `temperature` (el catálogo la omite con `supports_temperature: false`) y devuelve bloques de razonamiento antes del texto (el adaptador toma solo los bloques `text`, y si no hay texto conserva el costo facturado). GLM 5.3 en Zen necesita `max_tokens` grande porque razona más de 8192 tokens.
 
@@ -151,14 +151,50 @@ polling cada 4s. Los eventos `llm_activity` llegan por WebSocket para actualizac
 
 ## Pipeline v2 — Semántico con Arquetipos
 
-La diferencia principal respecto a v1 es que el LLM ya no recibe el catálogo completo (~743 indicadores)
-para elegir libremente. En cambio:
-
 1. **Se selecciona un arquetipo** (round-robin o fijo por config): define la tesis operativa.
-2. **El catálogo se filtra** al subset de indicadores compatibles con ese arquetipo.
-3. **El LLM genera dentro de ese espacio reducido**, con reglas explícitas de compatibilidad.
-4. **El validador semántico rechaza** lo que queda fuera: mezclas de horizonte, redundancias,
-   triggers usados como filtros, etc.
+2. Para runs nuevos los módulos por defecto son `general`, `orderflow` y `technical`;
+   una selección explícita del operador prevalece. El gate de Cribado y las exclusiones
+   por cobertura de datos siguen siendo autoritativos: depth SCREENING-only y familias
+   OI/liquidaciones sin cobertura no se ofrecen.
+3. Cada iteración muestra hasta 250 claves elegibles por módulo, priorizando las menos
+   expuestas y conservando los ejemplos requeridos y candidatos para las familias requeridas
+   del arquetipo. Los empates son determinísticos por run. La línea de cobertura informa
+   claves, familias semánticas y porcentaje acumulado; no es evidencia financiera.
+   Las claves mostradas se registran en `llm_audit_json.catalog_exposure_v1` para
+   reconstruir los conteos al reanudar; filas históricas sin ese registro son desconocidas.
+4. El prompt apunta a un nicho viable de familia y horizonte del arquetipo, tesis
+   direccional y estilo de salida (parcial o total, sujeto a las restricciones del
+   operador). Se elige el menos usado con desempate determinístico por run y se guarda
+   en `llm_audit_json.niche_v1` para reanudar; no usa resultados de validación.
+5. El YAML final tiene un presupuesto de hasta 4 condiciones requeridas, 4 familias
+   distintas y 6 opcionales. Familias sin clasificación semántica se cuentan por
+   indicador base conservadoramente. La novedad compara los nombres base requeridos
+   mediante Jaccard, con solapamiento de familia/horizonte: coincidencia exacta se
+   rechaza con capa `novelty`, similitud ≥ 0,8 avisa en el siguiente feedback.
+6. El validador semántico mantiene sus reglas: mezclas de horizonte, redundancias,
+   triggers usados como filtros, etc. La rotación no modifica la identidad de una
+   solicitud explícita ni utiliza resultados de validación fuera de muestra. Cuando
+   falta cobertura OI o liquidaciones, el mensaje de usuario v2 advierte que se ignoren
+   los ejemplos de esas familias sin modificar la identidad del prompt de sistema.
+
+### Mapa de nichos
+
+`GET /api/generator/llm/runs/{run_id}/archive` reconstruye el mapa desde las filas
+persistidas, sin una tabla ni migración nueva. Cada celda cuenta intentos y elegibles;
+la representante es la **primera** candidata `SCREENING` cuyo gate de actividad y
+prefiltro financiero registraron `candidate`, con evidencia limpia y elegible. No se
+ordena por PF, PnL ni ninguna métrica financiera. Los resultados Fresh Replay se
+presentan únicamente como outcomes separados y nunca influyen en la selección.
+El porcentaje es celdas visitadas sobre el universo viable persistido; si el universo
+falta o difiere entre filas históricas se muestra como desconocido. Las iteraciones
+exponen `niche`, `catalog_coverage` (porcentaje de claves antes/después),
+`niche_coverage` (porcentaje de celdas antes/después) y `novelty` cuando hay auditoría. El panel Lab «Mapa de nichos» es informativo, no aprobación.
+
+La selección de nuevos nichos también cuenta intentos de runs finalizados antes del
+inicio del run actual, sólo si la identidad SHA-256 del catálogo efectivo y su
+metadata semántica coincide. Usa exclusivamente conteos, nunca PF ni Replay; si la
+identidad o la auditoría histórica faltan, se omiten. El porcentaje de Cribado y sus
+métricas son aproximados y no validan ni promueven una estrategia.
 
 ### Arquetipos implementados (`backend/generator/llm_designer/archetypes.py`)
 
@@ -904,11 +940,29 @@ Defaults actuales recomendados para runs cortos de validación:
 | `leverage` | `1` |
 | `sizing_mode` | `fixed_usd` |
 | `fixed_usd_amount` | `100` |
-| `tp1_range` | `[2.0, 3.5]` |
-| `max_hold_range` | `[7200, 28800]` |
-| `tp1_close_range` | `[100, 100]` |
+| `sl_range` | `[1.0, 1.5]` |
+| `tp1_range` | `[1.5, 3.0]` |
+| `tp2_range` | `[2.5, 5.0]` |
+| `trailing_types` | `[breakeven, structure]` |
+| `max_hold_range` | `[7200, 43200]` |
+| `tp1_close_range` | `[50, 100]` |
 | `context_invalidation` | `deny` |
 | `exit_on_exhaustion` | `deny` |
+
+La web envía explícitamente estos defaults de salida. Las solicitudes API/CLI que
+omiten `exit_constraints` conservan los defaults anteriores: SL `[0.3, 1.5]`, TP1
+`[2.0, 3.5]`, TP2 `[3.0, 5.0]`, trailing `breakeven`, hold `[7200, 28800]` y
+cierre TP1 `[100, 100]`. Los valores explícitos y las restricciones guardadas no se
+reemplazan; así se conserva la identidad de admisión de solicitudes anteriores.
+
+El prompt v2 resume hasta las últimas ocho iteraciones con salidas reconocibles:
+stop porcentual, TP1 en R, cierre parcial, trailing y hold en segundos; muestra
+los valores reales, no intervalos que puedan exceder las restricciones. Pide variar respecto de las últimas dos iteraciones,
+siempre dentro de `exit_constraints`; si la anterior pasó los filtros de actividad y
+prefiltro financiero de Cribado en la ventana de diseño, permite refinar esa salida.
+No usa resultados de Replay fresco ni del holdout. Si las últimas tres salidas tienen
+el mismo estilo, agrega un aviso al feedback, sin rechazar la estrategia. Iteraciones
+sin YAML de salida reconocible no se inventan ni se comparan.
 
 ### `useGenerator.js` (store Zustand)
 
@@ -1059,10 +1113,17 @@ fitness en el Replay fresco. En la evidencia de
   aproximadas)*, y aclara que solo un fresh Replay Nautilus confirma PnL. Una que
   falla se reporta como *descartada por el prefiltro financiero aproximado*. Las
   métricas y el fitness score del prompt se etiquetan como aproximados del Cribado.
-- **El Replay acotado del milestone no es una aprobación de rendimiento:** valida con
-  una ventana de 7 días (`BOUNDED_EXECUTABILITY_FIDELITY`: comprueba ejecución con
-  fills fieles). La aprobación por filtros se hace sobre un Replay de ventana
-  completa (siguiente sección).
+- **Separación temporal de nuevos milestones:** los últimos 7 días inclusivos del rango solicitado se reservan para Replay; el diseño y Cribado terminan el día anterior y deben conservar al menos 14 días. `POST /api/generator/llm/preflight` comprueba la cobertura y actividad del diseño y devuelve `design_window` y `holdout_window`; un rango demasiado corto produce un error de configuración y no queda listo. Para classic, el frontend usa `?lane=classic` (sin separación). El status del run expone ambas ventanas solo cuando están persistidas. El request y su identidad siguen vinculados al rango solicitado; la configuración persistida del worker contiene la ventana de diseño y ambas ventanas derivadas. El prompt recibe únicamente la ventana de diseño. Runs almacenados sin `holdout_window` conservan el selector histórico de 7 días que termina en la última señal de Cribado; no se reinterpretan. El carril classic no cambia: queda pendiente decidir si su aprobación Replay también debe exigir holdout.
+- **Replay acotado del milestone:** `VALIDATED` exige un Replay fresco de 7 días
+  (`BOUNDED_EXECUTABILITY_FIDELITY`) con fidelidad aprobada, PF ≥ `fitness_targets.min_pf`
+  efectivo (default 1,0) y suficientes trades. El mínimo automático es el mismo de
+  Cribado para 7 días: `max(min_trades_floor, ceil(min_trades_per_day × 7))`
+  (defaults 5 y 0,15). Si `min_trades` efectivo es positivo, el mínimo es el máximo
+  entre ese automático y `ceil(min_trades × 7 / días_inclusivos_de_Cribado)`; con 0
+  se usa solo el automático. Ejemplo: 10 trades en 41 días → `max(piso automático,
+  ceil(10 × 7 / 41)=2)` = 5 con defaults. Si no alcanza, se registra el motivo y se
+  prueba el siguiente rank; si se agota la lista, termina sin candidata validada.
+  Esto no sustituye la aprobación por filtros sobre Replay de ventana completa.
 
 ### Aprobación por Replay de ventana completa
 

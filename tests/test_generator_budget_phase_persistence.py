@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from conftest import configure_prompt_builder_stub
 
 from backend.generator.features import GeneratorFeatures
 from backend.generator.llm_designer import iterator as it
@@ -66,9 +67,9 @@ def test_planner_refusal_persists_reported_planner_cost(monkeypatch):
     provider = PricedProvider('{}', 1000)
     billed = calculate_cost(provider.default_model, 2, 1000)
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
-                              _get_allowed_catalog=lambda: {},
+                              _get_allowed_catalog=lambda: {}, _semantic_lookup=None,
                               prepare_iteration=lambda *args: 'momentum_continuation')
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     config = DesignerConfig(provider='openai', model=provider.default_model,
                             max_budget_usd=100.0,
                             planner_mode='separate', features=GeneratorFeatures(hypothesis_planner_v1=True))
@@ -91,8 +92,9 @@ def test_critic_refusal_persists_reported_designer_cost(monkeypatch):
     designer_request = LLMRequest(messages=[LLMMessage(LLMRole.USER, 'abcd')], model=provider.default_model, max_tokens=100)
     billed = calculate_cost(provider.default_model, 1, 10)
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
-                              build_request=lambda **kwargs: designer_request, _get_allowed_catalog=lambda: {})
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+                              build_request=lambda **kwargs: designer_request, _get_allowed_catalog=lambda: {},
+                              _semantic_lookup=None)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     config = DesignerConfig(provider='openai', model=provider.default_model, max_tokens=100,
                             max_budget_usd=100.0, critic_mode='llm',
                             features=GeneratorFeatures(hypothesis_critic_v1=True))

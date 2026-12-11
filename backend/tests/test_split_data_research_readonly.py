@@ -9,6 +9,8 @@ import sys
 
 import pytest
 
+from backend.tests.route_signature import ROUTE_TABLE_PROGRAM
+
 
 BASELINE = Path(__file__).parent / "fixtures" / "lab_split_route_baseline.json"
 READ_ONLY = {
@@ -23,8 +25,7 @@ READ_ONLY = {
 
 
 def routes_for_mode(mode):
-    code = ("import json; from backend.main import app; "
-            "print(json.dumps([[type(r).__name__, r.path, sorted(getattr(r, 'methods', None) or [])] for r in app.routes]))")
+    code = ROUTE_TABLE_PROGRAM
     env = {**os.environ, "RTB_LAB_EXTERNAL": mode, "RTB_DATA_RESEARCH_INPUTS": "0", "RTB_DATA_AI_INPUTS": "0"}
     result = subprocess.run([sys.executable, "-B", "-c", code], env=env,
                             capture_output=True, text=True, check=True)

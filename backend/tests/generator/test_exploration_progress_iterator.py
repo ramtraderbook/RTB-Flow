@@ -14,7 +14,7 @@ from backend.generator.storage import GeneratorStorage
 from backend.storage.database import Database
 
 
-async def run_loop(tmp_path, *, enabled=False, repeated=False, actions=(), budget=10, max_failures=20):
+async def run_loop(tmp_path, *, enabled=False, repeated=False, actions=(), budget=10, max_failures=20, captured_rows=None):
     db = Database(str(tmp_path / 'generator.db'))
     await db.connect()
     try:
@@ -42,11 +42,22 @@ async def run_loop(tmp_path, *, enabled=False, repeated=False, actions=(), budge
             if action == 'parse':
                 return SimpleNamespace(content='bad: [', reasoning='', latency_ms=1, finish_reason='',
                                        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, estimated_cost_usd=0))
-            thesis = 1 if repeated else count
+            # Unknown-coverage attempts must reach screening: exact repeats are now
+            # rejected by the novelty gate before screening evidence exists.
+            thesis = 1 if repeated and action != 'unknown' else count
             strategy = {'name': f'strategy_{count}', 'direction': 'LONG',
                         'required_conditions': [{'module': 'general', 'indicator': f'indicator_{thesis}',
                                                  'operator': '>', 'value': 1}],
                         'exit_config': {'tp1_close_pct': 100, 'max_hold_seconds': 14400, 'context_invalidation': False, 'stop_loss': {'type': 'pct_from_entry', 'value': 0.4}}}
+            if action in ('complex', 'similar'):
+                count_required = 5 if action == 'complex' else 4
+                strategy['required_conditions'] = [
+                    {'module': 'general', 'indicator': f'indicator_{i}', 'operator': '>', 'value': 1}
+                    for i in range(count_required)]
+                if action == 'complex':
+                    strategy['optional_conditions'] = {'conditions': [
+                        {'module': 'general', 'indicator': 'indicator_0', 'operator': '>', 'value': 1}
+                        for _ in range(7)]}
             return SimpleNamespace(content=yaml.safe_dump(strategy), reasoning='', latency_ms=1, finish_reason='',
                                    usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1,
                                                          estimated_cost_usd=1 if action == 'cost' else 0))
@@ -71,6 +82,8 @@ async def run_loop(tmp_path, *, enabled=False, repeated=False, actions=(), budge
              patch('backend.signals.strategy_validator.autocorrect_modules_from_catalog', return_value=([], [])), \
              patch('backend.generator.llm_designer.iterator.find_unsupported_nautilus_indicators', return_value=[]):
             summary = await iterator.run(data_dir=str(tmp_path), output_dir=str(tmp_path))
+        if captured_rows is not None:
+            captured_rows.extend(await storage.get_run_iterations(run.run_id))
         return summary, temperatures
     finally:
         await db.close()
@@ -99,6 +112,10 @@ async def test_on_repeated_thesis_consumes_patience(tmp_path):
     summary, _ = await run_loop(tmp_path, enabled=True, repeated=True)
     assert summary.stop_reason == StopReason.PATIENCE_REACHED
     assert summary.total_iterations == 4
+    assert all(result.outcome.value == 'fail_validate' for result in summary.iterations[1:])
+    assert all(result.rejection_layer == 'novelty' for result in summary.iterations[1:])
+    assert all(result.error_msg == 'idea repetida de la iteración 1: proponé una tesis distinta'
+               for result in summary.iterations[1:])
 
 
 @pytest.mark.asyncio
@@ -115,6 +132,27 @@ async def test_on_unknown_neither_resets_nor_consumes_patience(tmp_path):
                                 actions=['ok', 'ok', 'unknown'])
     assert summary.stop_reason == StopReason.PATIENCE_REACHED
     assert summary.total_iterations == 5
+
+
+@pytest.mark.asyncio
+async def test_complexity_rejects_and_similar_idea_warns_next_prompt(tmp_path):
+    summary, _ = await run_loop(tmp_path, enabled=True, actions=['complex', 'similar', 'parse'])
+    first, second, third = summary.iterations[:3]
+    assert first.outcome.value == 'fail_validate'
+    assert first.rejection_layer == 'complexity'
+    assert all(term in first.error_msg for term in ('required_conditions', 'familias', 'optional_conditions'))
+    assert second.outcome.value != 'fail_validate'
+    assert 'idea similar a la iteración 1 (similitud 0.80)' in third.feedback_sent
+
+
+@pytest.mark.asyncio
+async def test_loop_persists_coverage_and_novelty_audit(tmp_path):
+    rows = []
+    await run_loop(tmp_path, enabled=True, actions=['complex', 'similar', 'parse'], captured_rows=rows)
+    audit = json.loads(rows[1]['llm_audit_json'])
+    assert audit['catalog_coverage_v1'] == {'before': 0, 'after': 0}
+    assert audit['niche_coverage_v1'] == {'before': None, 'after': None}
+    assert audit['novelty_v1'] == {'score': 0.8, 'reason': 'similar', 'previous_iteration': 1}
 
 
 @pytest.mark.asyncio

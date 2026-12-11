@@ -138,6 +138,18 @@ def test_prompt_builder_tier_modes_use_isolated_memory(tmp_path, monkeypatch, mo
         assert 'Candidatas de Replay' in text and 'PF=2.00' in text
 
 
+@pytest.mark.parametrize('mode', ['winners', 'lessons', 'both'])
+def test_holdout_run_never_injects_unbounded_memory(mode):
+    from backend.generator.llm_designer.models import DesignerConfig
+    from backend.generator.llm_designer.prompt_builder import PromptBuilder
+    from backend.generator.models import LLMRunConfig
+
+    run = LLMRunConfig(run_id='run', strategy_brief='test', memory_mode=mode,
+                       holdout_window={'date_from': '2026-10-06', 'date_to': '2026-10-12'},
+                       catalog_snapshot={'allowed_catalog': {'general': []}})
+    assert PromptBuilder(run, DesignerConfig())._build_memory_section() == ''
+
+
 def test_tiered_nearmiss_writer_records_authority(tmp_path):
     from backend.generator.memory.writer import NearMissEntry, NearMissWriter
     path = tmp_path / 'near.yaml'

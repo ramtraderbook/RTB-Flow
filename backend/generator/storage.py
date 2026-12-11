@@ -1372,6 +1372,13 @@ class GeneratorStorage:
         config_dict.update(runtime_config)
         config_dict["request_id"] = intent.request_id
         stable_config = dict(config_dict)
+        if create_milestone and run_config.holdout_window is not None:
+            # Admission identity remains expressed in the operator's requested
+            # range; the split is a derived execution policy, not a new request.
+            stable_config["date_from"] = intent.date_window.date_from.isoformat()
+            stable_config["date_to"] = intent.date_window.date_to.isoformat()
+            stable_config.pop("design_window", None)
+            stable_config.pop("holdout_window", None)
         for field in (
             "run_id", "request_id", "status", "created_at", "updated_at",
             "best_fitness", "passed_count", "failed_count",
@@ -3020,6 +3027,31 @@ class GeneratorStorage:
         )
         return cur.rowcount > 0
 
+    async def get_prior_niche_counts(self, run_id: str, catalog_version: str) -> dict:
+        """Count only completed-before-start runs with an identical catalog identity."""
+        from collections import Counter
+        from backend.generator.llm_designer.diversity import _audit
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT li.llm_audit_json FROM llm_iterations li
+               JOIN generator_runs r ON r.run_id = li.run_id
+               JOIN generator_runs current ON current.run_id = ?
+               WHERE r.run_id != current.run_id AND r.completed_at IS NOT NULL
+                 AND r.completed_at <= current.created_at
+                 AND li.outcome NOT IN ('backtesting','in_progress','prompting','validating')""",
+            (run_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        counts = Counter()
+        for (raw,) in rows:
+            audit = _audit({'llm_audit_json': raw})
+            niche = audit.get('niche_v1')
+            if (audit.get('catalog_version_v1') == catalog_version and isinstance(niche, list)
+                    and len(niche) in (4, 5) and all(isinstance(value, str) and value for value in niche)):
+                counts[tuple(niche)] += 1
+        return dict(counts)
+
     async def get_run_iterations(
         self, run_id: str, only_passed: bool = False
     ) -> list[dict]:
@@ -3044,7 +3076,8 @@ class GeneratorStorage:
                    li.fitness_breakdown_json, li.created_at, li.outcome,
                    li.cost_usd, li.latency_ms, li.tokens_in, li.tokens_out,
                    li.rejection_layer, li.rejection_details, li.llm_audit_json,
-                   gs.id AS strategy_id, gs.direction, gs.equity_curve_json, gs.fitness_json
+                   gs.id AS strategy_id, gs.direction, gs.equity_curve_json, gs.fitness_json,
+                   gs.result_class AS strategy_result_class, gs.yaml_content AS strategy_yaml_content
             FROM llm_iterations li
             LEFT JOIN generator_strategies gs
               ON gs.run_id = li.run_id AND gs.iteration_number = li.iteration

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from conftest import configure_prompt_builder_stub
 
 from backend.generator.llm_designer.iterator import _request_attempt_cost
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, LLMResponse, LLMUsage
@@ -40,7 +41,7 @@ def test_run_refuses_designer_attempt_before_crossing_budget(monkeypatch):
     provider = Provider()
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='budget-run', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=_request_attempt_cost(provider, request) + 1.5 * cost, provider='openai', model=model),
@@ -70,7 +71,7 @@ def test_run_timeout_charged_once_before_retry_refusal(monkeypatch):
     provider = Provider()
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='budget-retry', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=1.5 * _request_attempt_cost(provider, request), provider='openai', model=model),
@@ -103,7 +104,7 @@ def test_billed_retry_failure_is_accounted_before_next_reservation(monkeypatch):
     provider = Provider()
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='billed-retry', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=_request_attempt_cost(provider, request) + billed / 2, provider='openai', model=model),
@@ -141,7 +142,7 @@ def test_billed_retry_then_success_is_counted_once_each(monkeypatch):
                                usage=LLMUsage.from_counts(1, 20, success))
     provider = Provider()
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation', build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='billed-success', max_iterations=1, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=2 * _request_attempt_cost(provider, request), provider='openai', model=model), AsyncMock(), provider,
@@ -176,7 +177,7 @@ def test_billed_credit_failure_is_accounted_before_fallback_reservation(monkeypa
             return LLMResponse(content='invalid', model=model, provider='openai', usage=LLMUsage.from_counts(1, 100, worst))
     primary, fallback = Provider(True), Provider(False)
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation', build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='billed-fallback', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=_request_attempt_cost(primary, request) + billed / 2, provider='openai', model=model), AsyncMock(), primary,
@@ -212,7 +213,7 @@ def test_unbilled_credit_failure_allows_fallback(monkeypatch):
                                usage=LLMUsage.from_counts(1, 100, cost))
     primary, fallback = Provider(True), Provider(False)
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation', build_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='unbilled-fallback', max_iterations=1, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=1.5 * _request_attempt_cost(primary, request), provider='opencode_zen', model=model), AsyncMock(), primary,
@@ -250,7 +251,7 @@ def test_repair_timeout_is_charged_once_before_retry_refusal(monkeypatch, tmp_pa
     builder = SimpleNamespace(strategy_brief_context='', current_archetype='momentum_continuation',
                               build_request=lambda **kwargs: request,
                               build_semantic_retry_request=lambda **kwargs: request)
-    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: builder)
+    monkeypatch.setattr(it, 'PromptBuilder', lambda *args, **kwargs: configure_prompt_builder_stub(builder))
     loop = it.StrategyIterator(
         LLMRunConfig(run_id='budget-repair', max_iterations=5, date_from='2025-02-01', date_to='2025-02-03'),
         DesignerConfig(max_budget_usd=reported + 2.5 * _request_attempt_cost(provider, request), provider='openai', model=model),

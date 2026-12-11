@@ -89,7 +89,7 @@ def launch_context(root: Path, run_id: str) -> dict:
     return context
 
 
-def load(root: Path, run_id: str, expected: dict | None = None) -> dict | None:
+def load(root: Path, run_id: str, expected: dict | None = None, *, materialize: bool = False) -> dict | None:
     directory = _run_dir(root, run_id)
     if not directory.exists():
         return None
@@ -111,6 +111,7 @@ def load(root: Path, run_id: str, expected: dict | None = None) -> dict | None:
     if output.is_symlink() or not output.is_dir():
         raise TrackingError("invalid output directory")
     receipt_path = directory / "terminal.json"
+    artifact_bytes = {}
     status = "interrupted"
     if receipt_path.exists():
         receipt = _read(receipt_path)
@@ -127,11 +128,16 @@ def load(root: Path, run_id: str, expected: dict | None = None) -> dict | None:
             for filename in expected_files:
                 path = output / filename
                 try:
-                    if path.is_symlink() or _digest(path.read_bytes()) != hashes[filename]:
+                    if path.is_symlink():
                         raise TrackingError("artifact mismatch")
+                    data = path.read_bytes()
+                    if _digest(data) != hashes[filename]:
+                        raise TrackingError("artifact mismatch")
+                    if materialize:
+                        artifact_bytes[filename] = data
                 except OSError as exc:
                     raise TrackingError("artifact unavailable") from exc
-    return {**record, "status": status, "output_path": output}
+    return {**record, "status": status, "output_path": output, "artifact_bytes": artifact_bytes}
 
 
 def finish(root: Path, run_id: str, status: str) -> None:
@@ -142,6 +148,7 @@ def finish(root: Path, run_id: str, status: str) -> None:
         raise TrackingError("tracking run missing")
     output = record.pop("output_path")
     record.pop("status")
+    record.pop("artifact_bytes")
     hashes = {}
     if status == "done":
         for name in ("metrics.json", "equity.json", "trades.json", f"{record.get('artifact_key', record['strategy'])}.yaml"):

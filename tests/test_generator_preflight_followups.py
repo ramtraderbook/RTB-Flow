@@ -52,9 +52,19 @@ def test_realistic_quote_prices_configured_calls_once_without_retries():
     catalog = {'orderflow': [{'name': 'delta_1h', 'module': 'orderflow', 'type': 'float', 'description': 'delta'}]}
     with patch.object(routes, '_engine', engine), \
          patch.object(routes, 'build_allowed_catalog_from_registry', return_value=catalog), \
-         patch.object(routes, '_feed_exclusions', return_value={}):
-        prompt_tokens = routes._preflight_prompt_tokens(routes.LLMRunBody.model_validate(body))
+         patch.object(routes, '_feed_exclusions', return_value={}), \
+         patch('backend.generator.llm_designer.prompt_builder.random.choice', return_value='LONG'), \
+         patch.object(routes, '_preflight_prompt_tokens', wraps=routes._preflight_prompt_tokens) as measure:
+        requested = routes.LLMRunBody.model_validate(body)
+        prompt_tokens = routes._preflight_prompt_tokens(requested)
+        with patch('backend.generator.llm_designer.prompt_builder.random.choice', return_value='SHORT'):
+            short_tokens = routes._preflight_prompt_tokens(requested)
         cost = check(body)['cost']
+        effective = measure.call_args.args[0]
+        assert routes._preflight_prompt_tokens(effective) == prompt_tokens
+    # BOTH randomly resolves LONG/SHORT; T4 changed prompt length enough for the
+    # one-character difference to cross a len(text)//4 token boundary. Pin it.
+    assert short_tokens == prompt_tokens + 1
     designer = sum((prompt_tokens + 5000 * i + 500 * 5) / 1e6 for i in range(3))
     planner = (8056 + 2054 * 5) / 1e6
     critic = (4000 + 500 * 5) / 1e6
