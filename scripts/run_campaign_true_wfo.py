@@ -86,7 +86,20 @@ def execute(args, runner=None):
             with CampaignStore(context[0], read_only=True) as store:
                 grid_source = pre_mint_base_yaml(store, context[1], context[2], source, candidate['yaml_sha256'])
         plan, files = build_grid_plan(grid_source, optimization['parameters'], optimization['max_points'], load_strategy=parse_strategy_dict)
+        from backend_nautilus.campaign.true_wfo import budget_admitted, estimate_budget
+        if not budget_admitted(len(plan['points']), declaration['budget_margin'], args.run_timeout_s):
+            raise ValueError(f"true WFO budget exceeded: projected {estimate_budget(len(plan['points']), declaration['budget_margin']):.1f}s exceeds --run-timeout-s {args.run_timeout_s}s")
         identity = replay_identity(args.is_from, args.is_to)
+        selection_plan_digest = None
+        if candidate is not None and getattr(args, 'plan_digest', None):
+            from backend_nautilus.approval.optimization_checkpoint import plan_digest
+            supplied = args.plan_digest
+            window = (args.is_from, args.is_to)
+            if supplied == plan_digest(plan['plan_sha256'], window, identity, candidate['approved_params_sha256']):
+                normalized = json.loads(candidate['params_json'])
+                normalized['true_wfo']['budget_margin'] = 0.0
+                budget_free_approval = compute_params_sha256(json.dumps(normalized))
+                selection_plan_digest = plan_digest(plan['plan_sha256'], window, identity, budget_free_approval)
         from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
         economics = brief_trial_economics(brief if brief is not None else {'execution': {
             k: v for k, v in {'capital': args.capital, 'leverage': args.leverage}.items() if v is not None}})
@@ -99,7 +112,7 @@ def execute(args, runner=None):
             previous = json.loads(artifact.read_bytes())
             if not isinstance(previous, dict):
                 raise ValueError('invalid existing true WFO artifact')
-            if previous.get('rule') == 'true-wfo-v1' and previous.get('verdict') in ('PASS', 'FAIL'):
+            if previous.get('rule') == 'true-wfo-v1' and previous.get('verdict') in ('PASS', 'FAIL', 'INCONCLUSIVE'):
                 raise ValueError('existing terminal true WFO evidence')
         out.mkdir(parents=True, exist_ok=True)
         progress_path = out / 'progress.json'
@@ -114,12 +127,22 @@ def execute(args, runner=None):
         if runner is None:
             runner = ChildBinding().run
         active = {}
-        def record_dispatch(*, stage, dispatch_type, trial_class, identity_json):
-            dispatch_id = None
+        local_dispatch = [min([0] + [step.get('metrics', {}).get('dispatch_id', 0)
+                                     for step in progress.get('steps', {}).values()
+                                     if type(step.get('metrics', {}).get('dispatch_id', 0)) is int])]
+        def record_dispatch(*, stage, dispatch_type, trial_class, identity_json, exit_model):
+            local_dispatch[0] -= 1
+            dispatch_id = local_dispatch[0] if context[0] is None else None
             if context[0] is not None:
                 trial = json.loads(identity_json)
                 trial['plan_digest'] = getattr(args, 'plan_digest', None) or plan['plan_sha256']
+                if selection_plan_digest is not None:
+                    trial['plan_bound'] = True
+                    trial['grid_plan_sha256'] = plan['plan_sha256']
+                    trial['selection_plan_digest'] = selection_plan_digest
                 trial['replay_identity'] = identity
+                trial['exit_model'] = {None: None, 'native_bracket': 'native',
+                                       'bar_close_heuristic': 'legacy_bar_exits'}[exit_model]
                 point = next(p for p in plan['points'] if p['yaml_sha256'] == trial['yaml_sha256'])
                 trial['point_id'] = point['point_id']
                 with CampaignStore(context[0], create=False) as store:
@@ -128,11 +151,11 @@ def execute(args, runner=None):
             active['id'] = dispatch_id
             active['not_started'] = False
             def finish(outcome):
-                if dispatch_id is not None and active['not_started']:
+                if context[0] is not None and dispatch_id is not None and active['not_started']:
                     with CampaignStore(context[0], create=False) as store:
                         store.record_dispatch_outcome(dispatch_id, 'not_started', context[3])
             def seal_outputs(hashes):
-                if dispatch_id is not None:
+                if context[0] is not None and dispatch_id is not None:
                     with CampaignStore(context[0], create=False) as store:
                         store.record_dispatch_output_hashes(dispatch_id, hashes)
             finish.dispatch_id = dispatch_id

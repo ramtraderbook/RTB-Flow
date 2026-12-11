@@ -41,11 +41,15 @@ def harness(tmp_path):
         if model is None:
             metrics.update(result_class='SCREENING', execution_mode='compat_fixed_slippage',
                            days_requested=10, days_covered=10, days_missing=[])
+            if state.get('missing_coverage') and point['point_id'] == 'p0001':
+                metrics.update(days_covered=9, days_missing=[window[0]])
             metrics.pop('exit_model')
             metrics.pop('native_open_trades')
         from backend_nautilus.campaign.gates.live_gates import _date_str_to_epoch_ms
         timestamp = _date_str_to_epoch_ms(window[0])
         trades = [{'entry_time': timestamp, 'exit_time': timestamp + 1000, 'pnl_net': 1.0}] * 10
+        if state.get('invalid_ledger') and model == 'native_bracket':
+            trades[0] = {'entry_time': 0, 'exit_time': 1, 'pnl_net': 1.0}
         tp, th = seal(suffix + 't', trades)
         metrics['companion_sha256'] = {'trades': th}
         mp, mh = seal(suffix + 'm', metrics)
@@ -71,9 +75,12 @@ def harness(tmp_path):
         def finish(outcome):
             assert 'outcome' not in entry
             entry['outcome'] = outcome
+        finish.dispatch_id = len(dispatches)
+        finish.seal_outputs = lambda hashes: entry.update(output_hashes=hashes)
         return finish
 
-    def invoke(limit=20000):
+    def invoke(limit=50000):
+        bindings['shortlist_policy'] = state.get('policy', 'cribado-rank-v2')
         return asyncio.run(run_true_wfo(plan_points=points, declaration=declaration,
             is_window=['2026-01-01', '2026-04-30'], bindings=bindings, spawn_cribado=cribado,
             spawn_replay=replay, record_dispatch=record, progress=progress, budget_limit_s=limit,
@@ -229,9 +236,23 @@ def test_native_invalid_point_is_not_selected_and_is_rederived(harness):
 
 @pytest.mark.parametrize('model', ['native_bracket', 'bar_close_heuristic'])
 def test_train_open_position_makes_run_inconclusive(harness, model):
-    invoke, _, _, _, _, state = harness
+    invoke, verify, _, _, _, state = harness
     state['open_train'] = model
-    assert invoke()['verdict'] == 'INCONCLUSIVE'
+    evidence = invoke()
+    assert evidence['verdict'] == 'INCONCLUSIVE'
+    assert evidence['rule'] == 'true-wfo-v1'
+    assert verify(evidence) == (True, 'INCONCLUSIVE', '')
+    assert evidence['reason']
+    assert 'forward_native' not in evidence['folds'][-1]
+    assert 'forward_legacy' not in evidence['folds'][-1]
+
+
+def test_untrusted_train_ledger_is_engine_error(harness):
+    invoke, _, _, _, _, state = harness
+    state['invalid_ledger'] = True
+    result = invoke()
+    assert result['verdict'] == 'ENGINE_ERROR'
+    assert result['reason'] == 'trade outside window'
 
 
 @pytest.mark.parametrize('kind', ['native', 'legacy'])
@@ -268,6 +289,28 @@ def test_train_open_position_cannot_verify(harness, kind):
     path.write_bytes(raw)
     run['metrics']['sha256'] = hashlib.sha256(raw).hexdigest()
     assert not verify(result)[0]
+
+
+def test_budget_estimate_includes_fixed_wfo_overheads():
+    # Three folds, two grid screenings, two native train replays, one legacy
+    # train replay and two five-day forward replays per fold.
+    assert true_wfo.estimate_budget(2, 0.1) == pytest.approx(
+        3 * (2 * 20 + 40 * 161 + 5 * 600) * 1.1)
+
+
+def test_plateau_refuses_incomplete_grid_coverage_before_ranking(harness):
+    invoke, verify, calls, dispatches, _, state = harness
+    state.update(policy='cribado-plateau-v1', missing_coverage=True)
+    result = invoke()
+    assert result['verdict'] == 'INCONCLUSIVE'
+    assert result['reason'] == 'incomplete cribado coverage'
+    assert result['rule'] == 'true-wfo-v1'
+    assert verify(result) == (True, 'INCONCLUSIVE', '')
+    assert len(result['folds']) == 1 and len(result['folds'][0]['cribado']) == 2
+    assert 'forward_native' not in result['folds'][0]
+    assert 'forward_legacy' not in result['folds'][0]
+    assert [call[0] for call in calls] == ['cribado', 'cribado']
+    assert len(dispatches) == 2
 
 
 def test_budget_refusal_has_no_side_effects(harness):

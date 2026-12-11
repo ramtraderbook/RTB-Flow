@@ -15,19 +15,20 @@ def folds(start, end, *, purge_days, embargo_days):
                           oos_days=5, purge_days=purge_days, embargo_days=embargo_days)
 
 
-def estimate_budget(points, margin, *, replay_seconds_per_day=100, cribado_seconds_per_point=20):
+def estimate_budget(points, margin, *, replay_seconds_per_day=161, cribado_seconds_per_point=20, fixed_overhead_s=600):
     if type(points) is not int or not 1 <= points <= 50:
         raise ValueError('points must be between 1 and 50')
-    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (margin, replay_seconds_per_day, cribado_seconds_per_point)) or not replay_seconds_per_day or not cribado_seconds_per_point:
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (margin, replay_seconds_per_day, cribado_seconds_per_point, fixed_overhead_s)) or not replay_seconds_per_day or not cribado_seconds_per_point:
         raise ValueError('invalid budget inputs')
-    return 3 * (points * cribado_seconds_per_point + 40 * replay_seconds_per_day) * (1 + margin)
+    # K=2 native train replays, one legacy train, and two forward replays.
+    return round(3 * (points * cribado_seconds_per_point + 40 * replay_seconds_per_day + 5 * fixed_overhead_s) * (1 + margin), 9)
 
 
-def budget_admitted(points, margin, limit, *, replay_seconds_per_day=100, cribado_seconds_per_point=20):
+def budget_admitted(points, margin, limit, *, replay_seconds_per_day=161, cribado_seconds_per_point=20, fixed_overhead_s=600):
     if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
         raise ValueError('invalid budget limit')
     return estimate_budget(points, margin, replay_seconds_per_day=replay_seconds_per_day,
-                           cribado_seconds_per_point=cribado_seconds_per_point) <= limit
+                           cribado_seconds_per_point=cribado_seconds_per_point, fixed_overhead_s=fixed_overhead_s) <= limit
 
 
 def complete_cribado_coverage(metrics, window):
@@ -334,6 +335,9 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
     def reject(reason):
         return False, None, reason
 
+    def same_json(left, right):
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
     try:
         if not isinstance(evidence, dict) or not isinstance(expected, dict) or evidence.get('rule') != 'true-wfo-v1':
             return reject('invalid evidence')
@@ -362,9 +366,26 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 or len({p['point_id'] for p in grid}) != len(grid)):
             return reject('invalid approved grid')
         approved = {p['point_id']: p['yaml_sha256'] for p in grid}
+        approved_points = {p['point_id']: p for p in grid}
         folds = evidence['folds']
-        if not isinstance(folds, list) or len(folds) != 3 or len(expected['fold_windows']) != 3:
+        def valid_nested_booleans(value):
+            if isinstance(value, dict):
+                return all((key not in ('partial', 'open_beyond_bound') or type(item) is bool)
+                           and valid_nested_booleans(item) for key, item in value.items())
+            if isinstance(value, list):
+                return all(valid_nested_booleans(item) for item in value)
+            return True
+        if not valid_nested_booleans(evidence):
+            return reject('invalid partial flag')
+        partial = evidence.get('partial') is True
+        if (not isinstance(folds, list) or len(expected['fold_windows']) != 3
+                or (not partial and len(folds) != 3) or (partial and not 1 <= len(folds) <= 3)):
             return reject('invalid folds')
+        if partial and (evidence.get('verdict') != 'INCONCLUSIVE'
+                or type(evidence.get('stopped_at', {}).get('fold')) is not int
+                or evidence.get('stopped_at') != {'fold': len(folds) - 1, 'stage': evidence.get('stopped_at', {}).get('stage')}
+                or evidence['stopped_at']['stage'] not in ('cribado', 'train', 'legacy_train')):
+            return reject('invalid partial stop')
 
         verified_bytes = {}
         def load(ref):
@@ -379,16 +400,47 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                 raise ValueError('artifact hash mismatch')
             return raw
 
+        def verified_partial():
+            if (not isinstance(evidence.get('dsr'), dict)
+                    or any(type(evidence['dsr'].get(k)) is not int for k in ('n_trials', 'n_returns'))):
+                return reject('invalid partial counts')
+            identities = [item for record in folds for item in record['selection_identities']]
+            returns = forward_returns([load(record['forward_native']['trades']) for record in folds[:-1]
+                                       if record['selection']['verdict'] == 'PASS'], initial_capital)
+            _, _, dsr = stage_dsr(returns, len(set(identities)))
+            if (not same_json(evidence.get('dsr'), dsr)
+                    or evidence.get('aggregates') != {'native': 'INCONCLUSIVE', 'legacy': 'INCONCLUSIVE'}):
+                return reject('partial aggregate mismatch')
+            return True, 'INCONCLUSIVE', ''
+
         reconstructed_folds = []
         economics = expected['economics']
         if not isinstance(economics, dict):
             return reject('invalid trusted economics')
-        for fold, windows in zip(folds, expected['fold_windows']):
+        for index, (fold, windows) in enumerate(zip(folds, expected['fold_windows'])):
+            if type(fold.get('holding_bound_days')) is not int or fold['holding_bound_days'] < 1:
+                return reject('invalid holding bound')
+            stopped = partial and index == len(folds) - 1
+            stage = evidence['stopped_at']['stage'] if stopped else None
+            if not stopped and 'started_dispatches' in fold:
+                return reject('invalid partial dispatches')
+            if stopped:
+                refs = fold['started_dispatches']
+                if (not isinstance(refs, list) or not refs
+                        or any(not isinstance(ref, dict) or type(ref.get('dispatch_id')) is not int
+                               or not isinstance(ref.get('output_hashes'), dict) for ref in refs)
+                        or len({ref['dispatch_id'] for ref in refs}) != len(refs)
+                        or 'forward_native' in fold or 'forward_legacy' in fold):
+                    return reject('invalid partial dispatches')
             if any(fold.get(key) != windows[key] for key in ('train_window', 'forward_window')):
                 return reject('window mismatch')
             points = fold['points']
             if (not isinstance(points, list) or len({p['point_id'] for p in points}) != len(points)
                     or any(approved.get(p['point_id']) != p['yaml_sha256'] for p in points)
+                    or any('offsets' in approved_points[p['point_id']] and
+                           (not isinstance(p.get('offsets'), list)
+                            or any(type(offset) is not int for offset in p['offsets'])
+                            or p['offsets'] != approved_points[p['point_id']]['offsets']) for p in points)
                     or set(fold['train']) != {p['point_id'] for p in points}
                     or set(fold['cribado']) != set(approved)):
                 return reject('approved grid mismatch')
@@ -407,8 +459,18 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             cribado = {point_id: json.loads(load(ref)) for point_id, ref in fold['cribado'].items()}
             for point_id, metrics in cribado.items():
                 check_metrics(metrics, approved[point_id], fold['train_window'], None)
-                if not complete_cribado_coverage(metrics, fold['train_window']):
-                    return reject('incomplete cribado coverage')
+            coverage_ok = all(complete_cribado_coverage(metrics, fold['train_window']) for metrics in cribado.values())
+            if stage == 'cribado':
+                identities = [selection_identity(p, fold['train_window'], economics, 'cribado') for p in grid]
+                if (coverage_ok or points or fold['train'] or fold['selection'] is not None
+                        or fold['selection_identities'] != identities or len(refs) != len(grid)
+                        or evidence.get('reason') != 'incomplete cribado coverage'
+                        or any({'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} not in refs
+                               for ref in fold['cribado'].values())):
+                    return reject('invalid partial cribado')
+                return verified_partial()
+            if not coverage_ok:
+                return reject('incomplete cribado coverage')
             chosen = order_train(grid, cribado, policy=expected['shortlist_policy'],
                                  min_trades=expected['min_trades'])
             if [p['point_id'] for p in points] != chosen:
@@ -441,7 +503,16 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                     return reject('train integrity failure')
                 train[point['point_id']] = {'metrics_bytes': raw, 'metrics_sha256': run['metrics']['sha256']}
             selection = select_train(eligible, train, min_trades=expected['min_trades'])
-            if selection != fold['selection'] or selection['verdict'] not in ('PASS', 'FAIL'):
+            if stage == 'train':
+                if (eligible or not same_json(selection, fold['selection']) or selection['verdict'] != 'INCONCLUSIVE'
+                        or evidence.get('reason') != selection['reason'] or len(refs) != len(grid) + len(points)):
+                    return reject('invalid partial selection')
+                expected_refs = ([{'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} for ref in fold['cribado'].values()]
+                                 + [{'dispatch_id': run['metrics'].get('dispatch_id'), 'output_hashes': {'metrics': run['metrics']['sha256'], 'trades': run['trades']['sha256']}} for run in fold['train'].values()])
+                if any(ref not in refs for ref in expected_refs):
+                    return reject('partial selection dispatch mismatch')
+                return verified_partial()
+            if not same_json(selection, fold['selection']) or selection['verdict'] not in ('PASS', 'FAIL'):
                 return reject('selection mismatch or incomplete')
             if selection['verdict'] == 'FAIL':
                 continue
@@ -453,9 +524,19 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
             legacy_train = json.loads(legacy_raw)
             check_metrics(legacy_train, winner['yaml_sha256'], fold['train_window'], 'bar_close_heuristic')
             legacy_trades = load(legacy_run['trades'])
-            if not forward_trade_integrity(legacy_raw, legacy_run['metrics']['sha256'], legacy_trades,
+            legacy_integrity = forward_trade_integrity(legacy_raw, legacy_run['metrics']['sha256'], legacy_trades,
                                            legacy_run['trades']['sha256'], holding_bound_days=fold['holding_bound_days'],
-                                           window=fold['train_window'])['ok']:
+                                           window=fold['train_window'])
+            if stage == 'legacy_train':
+                expected_refs = ([{'dispatch_id': ref.get('dispatch_id'), 'output_hashes': {'metrics': ref['sha256']}} for ref in fold['cribado'].values()]
+                                 + [{'dispatch_id': run['metrics'].get('dispatch_id'), 'output_hashes': {'metrics': run['metrics']['sha256'], 'trades': run['trades']['sha256']}} for run in fold['train'].values()]
+                                 + [{'dispatch_id': legacy_run['metrics'].get('dispatch_id'), 'output_hashes': {'metrics': legacy_run['metrics']['sha256'], 'trades': legacy_run['trades']['sha256']}}])
+                if (legacy_integrity['ok'] or legacy_integrity['reason'] not in ('forward trade exceeds holding bound', 'open position at forward window end (entry time not exported)')
+                        or evidence.get('reason') != legacy_integrity['reason'] or len(refs) != len(expected_refs) + 2
+                        or any(ref not in refs for ref in expected_refs)):
+                    return reject('invalid partial legacy train')
+                return verified_partial()
+            if not legacy_integrity['ok']:
                 return reject('train integrity failure')
             for model, training, exit_model in (('native', native_train, 'native_bracket'),
                                                 ('legacy', legacy_train, 'bar_close_heuristic')):
@@ -480,11 +561,15 @@ def verify_stage_evidence(evidence, *, expected, read_bytes, initial_capital):
                     return reject('forward integrity failure')
                 sample = {'trades': metrics['total_trades'], 'train_pct': training['total_pnl_pct_haircut'],
                           'forward_pct': metrics['total_pnl_pct_haircut'], 'open_beyond_bound': False}
-                if sample != run['sample']:
+                if (not isinstance(run.get('sample'), dict)
+                        or type(run['sample'].get('trades')) is not int or not same_json(sample, run['sample'])):
                     return reject('sample mismatch')
+        if (not isinstance(evidence.get('dsr'), dict)
+                or any(type(evidence['dsr'].get(k)) is not int for k in ('n_trials', 'n_returns'))):
+            return reject('invalid counts')
         derived = build_stage_evidence(**{key: evidence[key] for key in bindings}, folds=reconstructed_folds,
                                        initial_capital=initial_capital, read_bytes=verified_bytes.__getitem__)
-        if (evidence.get('dsr') != derived['dsr'] or evidence.get('aggregates') != derived['aggregates']
+        if (not same_json(evidence.get('dsr'), derived['dsr']) or evidence.get('aggregates') != derived['aggregates']
                 or evidence.get('verdict') != derived['verdict']):
             return reject('verdict mismatch')
         return True, derived['verdict'], ''

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -209,6 +210,21 @@ class CampaignStore:
             raise ValueError('dispatch identity fields must be nonempty strings')
         if not isinstance(ts_ms, int) or isinstance(ts_ms, bool):
             raise ValueError('invalid dispatch timestamp')
+        try:
+            payload = json.loads(trial_identity)
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            capital = payload.get('reference_capital')
+            if type(capital) is float and not math.isfinite(capital):
+                raise ValueError('dispatch economics must be finite')
+            for key in ('execution_config', 'execution'):
+                economics = payload.get(key)
+                if isinstance(economics, dict):
+                    try:
+                        json.dumps(economics, allow_nan=False)
+                    except (ValueError, OverflowError) as exc:
+                        raise ValueError('dispatch economics must be finite') from exc
         cursor = self._conn.execute(
             'INSERT INTO campaign_dispatch_ledger '
             '(campaign_id, candidate_id, stage, dispatch_type, trial_identity, trial_class, started_at_ms) '
