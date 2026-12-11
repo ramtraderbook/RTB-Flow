@@ -294,6 +294,63 @@ async def test_semantic_repair_names_niche_and_blocks_opposite_side(tmp_path):
     iterator._eval_via_nautilus_subprocess.assert_not_awaited()
 
 
+def _repair_then_pass():
+    calls = {'n': 0}
+
+    def semantic(**kwargs):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return SemanticValidationResult(is_valid=False, issues=[
+                SemanticIssue(rule_id='R03', message='need a fast horizon', offending_indicators=['delta_5m'],
+                              severity=Severity.ERROR),
+            ])
+        return SemanticValidationResult(is_valid=True, issues=[])
+
+    return semantic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lane', ['fixed', 'no_niche'])
+@pytest.mark.parametrize('dry_run', [True, False])
+async def test_non_planned_repair_keeps_former_card_contract(tmp_path, lane, dry_run):
+    """Semantic repair may flip a non-planned side. Dry-run still skips; Cribado still rejects."""
+    iterator, provider, planner, storage = setup_iterator(True, 'separate', PlannerResult())
+    if lane == 'fixed':
+        iterator._run.direction = 'LONG'
+    else:
+        iterator._run.direction = 'BOTH'
+        iterator._prompt_builder._semantic_lookup = {}
+    iterator._use_nautilus = False
+    iterator._prompt_builder._use_nautilus = False
+    iterator._cfg.dry_run = dry_run
+    iterator._cfg.semantic_repair_attempts = 1
+    _silence_local_gates(iterator)
+    planner.plan_brief = AsyncMock(return_value=PlannerResult(
+        card=_sided_card('LONG'), prompt_tokens=2, completion_tokens=3, cost_usd=.1))
+    provider.generate = AsyncMock(side_effect=[
+        _response(_yaml('LONG'), cost=.2),
+        _response(_yaml('SHORT'), cost=.3),
+    ])
+    with _reach_dry_run(_repair_then_pass()):
+        result = await iterator._run_iteration(1, None, str(tmp_path), str(tmp_path))
+    assert provider.generate.await_count == 2
+    assert result.cost_usd == pytest.approx(.6)
+    assert yaml.safe_load(result.yaml_content)['direction'] == 'SHORT'
+    iterator._eval_via_nautilus_subprocess.assert_not_awaited()
+    if dry_run:
+        assert result.outcome == IterationOutcome.SKIPPED
+        assert result.error_msg != 'hypothesis_direction_mismatch'
+        assert not any(call.kwargs.get('rejection_layer') == 'hypothesis_direction_mismatch'
+                       for call in storage.save_rejected_strategy.await_args_list)
+    else:
+        assert result.outcome == IterationOutcome.FAIL_VALIDATE
+        assert result.error_msg == 'hypothesis_direction_mismatch'
+        outcomes = [call.kwargs.get('outcome') for call in storage.save_rejected_strategy.await_args_list]
+        assert 'backtesting' in outcomes
+        assert any(call.kwargs.get('rejection_layer') == 'hypothesis_direction_mismatch'
+                   for call in storage.save_rejected_strategy.await_args_list)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('direction', ['LONG', 'SHORT'])
 async def test_fixed_direction_yaml_is_not_rejected_by_niche_check(tmp_path, direction):

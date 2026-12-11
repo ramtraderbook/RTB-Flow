@@ -50,7 +50,7 @@ from backend.generator.llm_designer.models import (
 )
 from backend.generator.llm_designer.hypothesis import Issue, card_sha256, fingerprint_card
 from backend.generator.llm_designer.hypothesis_planner import HypothesisPlanner
-from backend.generator.llm_designer.prompt_builder import PromptBuilder
+from backend.generator.llm_designer.prompt_builder import PromptBuilder, planned_niche_direction
 from backend.generator.llm_designer.response_parser import ResponseParser
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
@@ -3640,7 +3640,7 @@ class StrategyIterator:
         """Dirección de un nicho nuevo de 5 celdas en un run BOTH; None si no aplica."""
         if str(getattr(self._run, 'direction', '') or '').upper().strip() != 'BOTH':
             return None
-        return self._prompt_builder._planned_niche_direction()
+        return planned_niche_direction(getattr(self._prompt_builder, 'current_niche', None))
 
     async def _reject_planned_niche_direction(self, result: IterationResult, iteration: int,
                                               yaml_dict: dict) -> bool:
@@ -3657,10 +3657,16 @@ class StrategyIterator:
 
     async def _reject_card_or_niche_direction(self, result: IterationResult, iteration: int,
                                               yaml_dict: dict) -> bool:
-        """Chequeo final de ficha y nicho, antes del éxito de dry-run y del Cribado."""
+        """Antes de dry-run, sólo un BOTH con nicho de 5 celdas bloquea otro lado.
+
+        LONG/SHORT fijos y BOTH sin nicho conservan el chequeo de ficha posterior
+        al dry-run: un dry-run no rechaza un desajuste introducido por la reparación.
+        """
+        if self._both_planned_direction() is None:
+            return False
         hypothesis = getattr(result, '_hypothesis_card', None)
-        if hypothesis is not None:
-            if str(yaml_dict.get('direction', '')).strip().upper() != hypothesis['card']['direction']:
+        if isinstance(hypothesis, dict) and isinstance(hypothesis.get('card'), dict):
+            if str(yaml_dict.get('direction', '')).strip().upper() != hypothesis['card'].get('direction'):
                 result.outcome = IterationOutcome.FAIL_VALIDATE
                 result.error_msg = 'hypothesis_direction_mismatch'
                 await self._persist_rejected(result, iteration, 'hypothesis_direction_mismatch', result.error_msg)

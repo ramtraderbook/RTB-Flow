@@ -170,12 +170,15 @@ polling cada 4s. Los eventos `llm_activity` llegan por WebSocket para actualizac
    antes del planner. Esa dirección se mantiene en el planner, la ficha, el prompt
    renderizado, el YAML, la reparación semántica y el `niche_v1` persistido, también
    al rotar arquetipo o catálogo y al reanudar. No se realinea el nicho a una ficha
-   del lado opuesto. Una ficha o un YAML de otro lado se rechaza como fallo de
-   validación antes del Cribado y antes de un dry-run exitoso; no se reescribe la
-   dirección ni se tocan los gates financieros. El sorteo y el mandato que alterna la
-   última dirección emitida siguen sólo si no hay nicho viable (semántica legacy,
-   LONG/SHORT al azar). LONG y SHORT fijos no cambian. Sin nicho viable, una
-   dirección de ficha de hipótesis sigue mandando el prompt de esa solicitud.
+   del lado opuesto. Sólo en ese nicho, una ficha o un YAML de otro lado se rechaza
+   como fallo de validación antes del Cribado y antes de un dry-run exitoso; no se
+   reescribe la dirección ni se tocan los gates financieros. LONG y SHORT fijos, y
+   un BOTH sin nicho viable, no usan ese rechazo previo: un dry-run sigue pudiendo
+   persistir SKIPPED aunque la reparación semántica cambie el lado, y el desajuste
+   ficha/YAML se sigue rechazando después, en el camino de Cribado, para todos los
+   carriles. El sorteo y el mandato que alterna la última dirección emitida siguen
+   sólo si no hay nicho viable (semántica legacy, LONG/SHORT al azar). Sin nicho
+   viable, una dirección de ficha de hipótesis sigue mandando el prompt de esa solicitud.
 5. El YAML final tiene un presupuesto de hasta 4 condiciones requeridas, 4 familias
    distintas y 6 opcionales. Familias sin clasificación semántica se cuentan por
    indicador base conservadoramente. La novedad compara los nombres base requeridos

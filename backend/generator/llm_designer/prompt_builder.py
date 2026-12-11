@@ -48,6 +48,17 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def planned_niche_direction(niche) -> str | None:
+    """Side of an explicit 5-cell niche. Any other shape is not a planned side."""
+    if not isinstance(niche, (list, tuple)) or len(niche) != 5:
+        return None
+    if not all(isinstance(part, str) and part for part in niche):
+        return None
+    if niche[3] not in ('LONG', 'SHORT'):
+        return None
+    return niche[3]
+
+
 # ─── Directorio de templates ──────────────────────────────────────────────────
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -485,10 +496,7 @@ class PromptBuilder:
 
     def _planned_niche_direction(self) -> str | None:
         """Direction component of a planned 5-cell niche, if one was selected."""
-        niche = getattr(self, 'current_niche', None)
-        if isinstance(niche, (list, tuple)) and len(niche) == 5 and niche[3] in ('LONG', 'SHORT'):
-            return niche[3]
-        return None
+        return planned_niche_direction(getattr(self, 'current_niche', None))
 
     def select_niche(self, previous_results: list | None = None, directions: tuple[str, ...] | None = None) -> str:
         """Select the same niche before planning and strategy generation."""
