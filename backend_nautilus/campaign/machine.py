@@ -195,6 +195,7 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
         raise ValueError('invalid partial stop')
     approved = {point['point_id']: point for point in grid}
     seen = set()
+    forward_seals = {}
     def check(ref, point, window, kind, trial_class, trades=None, exit_model=None):
         dispatch_id = ref.get('dispatch_id')
         if type(dispatch_id) is not int or dispatch_id in seen:
@@ -283,8 +284,10 @@ def _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, grid, econom
             expected = json.loads(dispatch_trial_identity(winner['yaml_sha256'], *forward_window, {'execution': economics}))
             if json.dumps(payload, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
                 raise ValueError('partial forward identity mismatch')
+            forward_seals[(index, model)] = ref['output_hashes']['metrics']
             seen.add(dispatch_id)
             fold_seen.add(dispatch_id)
+    return forward_seals
 
 
 def verify_true_wfo_gate(store, gate_result):
@@ -351,7 +354,7 @@ def verify_true_wfo_gate(store, gate_result):
             or any(not same_json(progress_bindings.get(k), expected[k]) for k in ('campaign_id', 'candidate_id', 'yaml_sha256', 'plan_sha256', 'base_yaml_sha256', 'shortlist_policy', 'min_trades', 'economics', 'engine_provenance'))
             or not same_json(progress_bindings.get('initial_capital'), brief_initial_capital(json.loads(campaign['brief_json'])))):
         raise ValueError('progress identity mismatch')
-    _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
+    forward_seals = _verify_true_wfo_dispatch_anchors(store, gate_result, evidence, plan['points'], expected['economics'], current_replay)
     if any(type(fold['holding_bound_days']) is not int or fold['holding_bound_days'] != declaration['holding_bound_days'] for fold in evidence['folds']):
         raise ValueError('holding bound mismatch')
     ok, derived, reason = verify_stage_evidence(evidence, expected=expected,
@@ -361,7 +364,7 @@ def verify_true_wfo_gate(store, gate_result):
         raise ValueError(reason or 'recorded verdict mismatch')
     from backend_nautilus.approval.true_wfo_checkpoint import _check_economics
     out = Path(gate_result.artifact_path).parent if gate_result.artifact_path is not None else None
-    _check_economics(out, evidence, json.loads(campaign['brief_json']))
+    _check_economics(out, evidence, json.loads(campaign['brief_json']), forward_seals)
 
 
 def apply_gate_result(

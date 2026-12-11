@@ -59,7 +59,7 @@ def _strict_economic_equal(actual, expected):
             and actual == expected)
 
 
-def _check_economics(out, evidence, brief):
+def _check_economics(out, evidence, brief, forward_seals):
     """Check every persisted child receipt, including steps reused on a retry."""
     brief_execution_argv(brief, stage='replay')
     from backend_nautilus.campaign.true_wfo import brief_initial_capital, brief_trial_economics
@@ -80,12 +80,9 @@ def _check_economics(out, evidence, brief):
         fold = evidence['folds'][-1]
         point = fold['selection']['winner']['point_id']
         window = '_'.join(fold['forward_window'])
-        seals = {entry['output_hashes']['metrics'] for entry in fold['started_dispatches']}
-        for model in ('native_bracket', 'bar_close_heuristic'):
-            path = out / model / window / point / 'metrics.json'
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest not in seals:
-                raise ValueError('partial forward metrics seal mismatch')
+        for directory, role in (('native_bracket', 'native'), ('bar_close_heuristic', 'legacy_bar_exits')):
+            path = out / directory / window / point / 'metrics.json'
+            digest = forward_seals[(len(evidence['folds']) - 1, role)]
             refs.append({'path': str(path), 'sha256': digest})
     if not refs:
         raise ValueError('missing child metrics')
