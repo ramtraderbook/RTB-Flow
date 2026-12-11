@@ -286,12 +286,13 @@ export default function VirtualizedTradesTable({
               if (!col.sortable) {
                 return <div key={col.key} style={headerStyle}>{label}</div>
               }
+              const direction = !isActive ? 'sin ordenar' : sort.order === 'asc' ? 'orden ascendente' : 'orden descendente'
               return (
                 <button
                   key={col.key}
                   type="button"
                   style={headerStyle}
-                  aria-sort={isActive ? (sort.order === 'asc' ? 'ascending' : 'descending') : 'none'}
+                  aria-label={`${col.label}, ${direction}`}
                   onClick={() => setSort(col.key)}
                 >
                   {label}

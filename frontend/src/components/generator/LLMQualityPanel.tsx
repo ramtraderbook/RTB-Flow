@@ -22,6 +22,8 @@ const formatCount = (value: unknown) => (isNumber(value) ? formatNumber(value, 0
 const formatStage = (value: unknown) => (value === 'not_applicable' ? 'No aplica' : formatCount(value))
 const formatStat = (value: unknown, decimals: number) => (value === null || isNumber(value) ? formatNumber(value as number | null, decimals) : NO_DATA)
 const USD_DECIMALS = 3
+// Mismo compacto que .gen-quality-card h4: el nivel correcto es h3 bajo el h2 de la pestaña.
+const compactCardHeading = { margin: '0 0 4px', fontSize: 14, lineHeight: 1.3 }
 const REJECTION_STAGES: Record<string, string> = {
   llm_response: 'Respuesta LLM', parse: 'Parseo', validation: 'Validación',
   duplicate: 'Duplicado', backtest: 'Backtest', screening: 'Cribado',
@@ -100,7 +102,7 @@ function CompareRuns({ runId, url }: { runId: string; url: string }) {
   const fields = comparison?.generation?.fields ?? {}
   return (
     <form onSubmit={submit}>
-      <h4>Comparar con otro run</h4>
+      <h3 style={compactCardHeading}>Comparar con otro run</h3>
       <label>Run a comparar <input value={other} onChange={event => onChange(event.target.value)} /></label>
       <button type="submit" disabled={Boolean(current?.pending)}>Comparar</button>
       {current?.pending && <p role="status">Comparando…</p>}
@@ -212,11 +214,11 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
       {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
       <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
       {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
-      <div className="gen-quality-grid"><section className="gen-quality-card"><h4>Embudo de calidad</h4>
+      <div className="gen-quality-grid"><section className="gen-quality-card"><h3 style={compactCardHeading}>Embudo de calidad</h3>
       <p>Conteos de etapas de calidad alcanzadas. No es el embudo de rechazos ni una fracción del total planificado.</p>
       {stages.map(([stage, label]) => <div key={stage} data-stage={stage}>{label} → {formatStage(funnel[stage])}</div>)}
       <div>Crítico no disponible: {formatStage(funnel.critic_unavailable)}</div>
-      </section><section className="gen-quality-card"><h4>Rechazos por capa</h4>
+      </section><section className="gen-quality-card"><h3 style={compactCardHeading}>Rechazos por capa</h3>
       <p>Embudo de rechazo, distinto del embudo de calidad. El denominador, cuando el archivo lo trae, es cuántas iteraciones entraron a esa etapa, no el total planificado.</p>
       {Array.isArray((report.rejections as { stages?: unknown } | undefined)?.stages) && (report.rejections as { stages: unknown[] }).stages.map((stage, index) => {
         const row = stage && typeof stage === 'object' ? stage as { stage?: unknown; entered?: unknown; rejected?: unknown } : {}
@@ -227,15 +229,15 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
         return <div key={key}>{isNumber(entered) && isNumber(rejected) ? `${name}: ${formatCount(rejected)} rechazadas de ${formatCount(entered)} que entraron` : `${name}: ${NO_DATA}`}</div>
       })}
       {layers ? Object.entries(layers).map(([layer, count]) => <div key={layer}>{layer}: {formatCount(count)}</div>) : <div>{NO_DATA}</div>}
-      </section><section className="gen-quality-card"><h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
+      </section><section className="gen-quality-card"><h3 style={compactCardHeading}>Costo y latencia por candidato parseado (schema válido si aplica)</h3>
       <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={USD_DECIMALS} />
       <StatsLine label="Latencia (ms)" stats={perCandidate.latency_ms} decimals={0} />
       {allAttempts && (
         <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, USD_DECIMALS) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
       )}
-      </section><section className="gen-quality-card"><h4>Diversidad de tesis</h4>
+      </section><section className="gen-quality-card"><h3 style={compactCardHeading}>Diversidad de tesis</h3>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
-      </section><section className="gen-quality-card"><h4>Autoridad</h4>
+      </section><section className="gen-quality-card"><h3 style={compactCardHeading}>Autoridad</h3>
       <div>SCREENING: {formatCount(authority.SCREENING)} · UNKNOWN: {formatCount(authority.UNKNOWN)}</div>
       <div>Replay ejecutado (VALIDATED): {formatCount(authority.VALIDATED)}</div>
       <div>Aprobado por filtros con binding verificado: {formatCount(authority.APPROVED)}</div>

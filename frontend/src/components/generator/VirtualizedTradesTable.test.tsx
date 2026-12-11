@@ -90,7 +90,7 @@ describe('VirtualizedTradesTable keyboard and density', () => {
   it('activates sort and rows with Enter, Space, and focus', async () => {
     const user = userEvent.setup()
     const props = renderTable()
-    const entrada = screen.getByRole('button', { name: 'ENTRADA' })
+    const entrada = screen.getByRole('button', { name: 'ENTRADA, orden descendente' })
     entrada.focus()
     expect(entrada).toHaveFocus()
     await user.keyboard('{Enter}')
@@ -105,6 +105,16 @@ describe('VirtualizedTradesTable keyboard and density', () => {
     fireEvent.keyDown(row, { key: ' ' })
     expect(props.onSelectTrade).toHaveBeenCalledTimes(2)
     expect(props.onSelectTrade).toHaveBeenCalledWith(win)
+  })
+
+  it('announces sort direction in Spanish without aria-sort on buttons', () => {
+    renderTable()
+    expect(screen.getByRole('button', { name: 'ENTRADA, orden descendente' })).toHaveAttribute('type', 'button')
+    expect(screen.getByRole('button', { name: 'SALIDA, sin ordenar' })).toBeInTheDocument()
+    expect(document.querySelectorAll('[aria-sort]')).toHaveLength(0)
+    expect(document.querySelectorAll('button[aria-sort]')).toHaveLength(0)
+    renderTable({ sort: { field: 'pnl_net', order: 'asc' } })
+    expect(screen.getByRole('button', { name: 'PnL NETO, orden ascendente' })).toBeInTheDocument()
   })
 
   it('keeps header and index chrome at least 4.5:1 on navy', () => {

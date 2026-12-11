@@ -70,4 +70,15 @@ describe('LLMIterationsTable', () => {
     render(<LLMIterationsTable iterations={[]} emptyMessage="Este carril no lista filas de iteraciones clásicas." />)
     expect(screen.getByText(/no lista filas/)).toHaveStyle({ color: '#A7B3D0', fontSize: '12px' })
   })
+
+  it('names the empty actions column without adding a visible header', () => {
+    render(<LLMIterationsTable iterations={[{ id: 1, run_id: 'classic-1', iteration: 1, outcome: 'pass', net_profit: 12.5 }]} />)
+    const headers = screen.getAllByRole('columnheader')
+    const actions = screen.getByRole('columnheader', { name: 'Acciones' })
+    expect(headers).toHaveLength(14)
+    expect(headers[13]).toBe(actions)
+    expect(actions).toHaveTextContent('')
+    expect(screen.getByRole('columnheader', { name: 'P&L aprox.' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Ver conversación' })).toBeInTheDocument()
+  })
 })

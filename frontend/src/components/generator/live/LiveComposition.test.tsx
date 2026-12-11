@@ -111,6 +111,19 @@ it('renders each live block in the En vivo tab', async () => {
   }
 })
 
+it.each(['llm', 'milestone'])('keeps Estado y guardas at heading level 2 on the %s lane', async (runType) => {
+  setup(runType, 'completed')
+  render(<LLMResultsPanel section="live" milestoneFunnel />)
+  const heading = await screen.findByRole('heading', { name: 'Estado y guardas' })
+  expect(heading.tagName).toBe('H2')
+  expect(heading).toHaveStyle({ fontSize: '14px', lineHeight: '1.3', margin: '0px 0px 4px' })
+  expect(screen.getByRole('region', { name: 'Estado y guardas' })).toContainElement(heading)
+  expect(screen.getByRole('heading', { name: 'Razonamiento' }).tagName).toBe('H3')
+  expect(screen.getByRole('region', { name: 'Razonamiento' })).toBeInTheDocument()
+  if (runType === 'milestone') expect(screen.getByText('Las guardas clásicas no están disponibles para este carril.')).toBeInTheDocument()
+  else expect(screen.queryByText('Las guardas clásicas no están disponibles para este carril.')).not.toBeInTheDocument()
+})
+
 it('composes the live blocks and puts the rejection reason with the stepper', async () => {
   setup('milestone', 'completed')
   render(<LLMResultsPanel section="live" milestoneFunnel />)

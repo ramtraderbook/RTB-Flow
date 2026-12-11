@@ -173,7 +173,7 @@ export default function LLMIterationsTable({ iterations, emptyMessage }: { itera
           <thead>
             <tr>
               {COLUMNS.map(col => (
-                <th key={col.key} title={col.title} style={{ ...S.th, width: col.width }}>
+                <th key={col.key} title={col.title} aria-label={col.key === 'actions' ? 'Acciones' : undefined} style={{ ...S.th, width: col.width }}>
                   {col.label}
                 </th>
               ))}

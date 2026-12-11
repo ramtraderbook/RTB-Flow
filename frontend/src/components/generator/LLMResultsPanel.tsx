@@ -587,7 +587,7 @@ export default function LLMResultsPanel({ section, milestoneFunnel = false }: { 
 
       <div className="gen-live-grid">
         <div className="gen-live-card">{runType === 'milestone' ? (milestoneFunnel && <MilestoneFunnel />) : <LLMFunnel funnel={funnel} />}</div>
-        <section className="gen-live-card" aria-label="Estado y guardas"><h3>Estado y guardas</h3>{runType === 'milestone' ? <p>Las guardas clásicas no están disponibles para este carril.</p> : <LLMSummaryBar runStatus={runStatus} iterations={currentIterations} />}</section>
+        <section className="gen-live-card" aria-label="Estado y guardas"><h2 style={{ margin: '0 0 4px', fontSize: 14, lineHeight: 1.3 }}>Estado y guardas</h2>{runType === 'milestone' ? <p>Las guardas clásicas no están disponibles para este carril.</p> : <LLMSummaryBar runStatus={runStatus} iterations={currentIterations} />}</section>
       </div>
       <section className="gen-live-card" aria-label="Iteraciones"><div style={S.filterRow}>
         <label style={S.checkboxLabel}>

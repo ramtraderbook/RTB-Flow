@@ -78,6 +78,23 @@ describe('LLMQualityPanel', () => {
     expect(screen.getByText(/no es el embudo de rechazos/i)).toBeInTheDocument()
   })
 
+  it('places expanded quality-card headings at level 3 so they do not skip the page h2', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => report(2) }))
+    render(<LLMQualityPanel runId="run-1" />)
+    const names = ['Embudo de calidad', 'Rechazos por capa', 'Costo y latencia por candidato parseado (schema válido si aplica)', 'Diversidad de tesis', 'Autoridad', 'Comparar con otro run']
+    const first = await screen.findByRole('heading', { name: names[0] })
+    expect(first.tagName).toBe('H3')
+    expect(first.closest('.gen-quality-card')).not.toBeNull()
+    expect(first).toHaveStyle({ fontSize: '14px', lineHeight: '1.3', margin: '0px 0px 4px' })
+    for (const name of names.slice(1)) {
+      const heading = screen.getByRole('heading', { name })
+      expect(heading.tagName).toBe('H3')
+      expect(heading).toHaveStyle({ fontSize: '14px', lineHeight: '1.3', margin: '0px 0px 4px' })
+    }
+    expect(screen.queryByRole('heading', { level: 4 })).not.toBeInTheDocument()
+    expect(screen.getByText(/no es el embudo de rechazos/i)).toBeInTheDocument()
+  })
+
   it('keeps the last report and announces it when a later refresh fails', async () => {
     vi.useFakeTimers()
     const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => report(2) })
