@@ -33,6 +33,10 @@ class FreshReplayInterrupted(ArtifactVerificationError):
     pass
 
 
+class FreshFidelityAuthorityUnavailable(ArtifactVerificationError):
+    """Completed replay cannot validate under stale or untested gate authority."""
+
+
 class FreshDispatchOrphaned(ArtifactVerificationError):
     pass
 
@@ -560,20 +564,15 @@ def verify_fresh_artifacts(
         raise ArtifactVerificationError("fresh run did not complete")
     if metrics.get("result_class") != "VALIDATED":
         warning = str((metrics.get("gate_metadata") or {}).get("warning") or "")
+        if (metrics.get("gate_status") == "untested"
+            or (metrics.get("gate_metadata") or {}).get("gate_status") == "untested"
+            or warning.startswith("gate_summary_stale:")):
+            raise FreshFidelityAuthorityUnavailable(
+                "fresh fidelity authority stale or untested; refresh gates and start a new milestone"
+            )
         if (metrics.get("parity_report") or {}).get("classification") == "infrastructure_blocked":
             raise FreshReplayInterrupted(
                 "fresh parity baseline infrastructure is unavailable; replay is required"
-            )
-        if (
-            expected_binding.get("purpose") == "BOUNDED_EXECUTABILITY_FIDELITY"
-            and metrics.get("gate_status") == "untested"
-        ):
-            raise FreshReplayInterrupted(
-                "fresh fidelity authority unavailable; a new full generation is required"
-            )
-        if warning.startswith("gate_summary_stale:"):
-            raise FreshReplayInterrupted(
-                "fresh fidelity authority expired; a new full generation is required"
             )
         raise ArtifactVerificationError("fresh result is not VALIDATED")
     if fidelity.get("status") != "passed" or fidelity.get("sha256") != expected_binding.get(

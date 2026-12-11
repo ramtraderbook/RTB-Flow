@@ -43,6 +43,7 @@ class MilestoneCoordinator:
         launcher: Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]] | None,
         verifier: Callable[[str, dict[str, Any]], Any] | None,
         fidelity_gate_sha256: str = "0" * 64,
+        fidelity_gate_sha256_provider: Callable[[], str] | None = None,
         planner_mode: str = "strict",
         bounded_profile: bool = False,
         bounded_preflight: Callable[[dict[str, Any], Any], Any] | None = None,
@@ -54,6 +55,7 @@ class MilestoneCoordinator:
         self._launcher = launcher
         self._verifier = verifier
         self._fidelity_gate_sha256 = fidelity_gate_sha256
+        self._fidelity_gate_sha256_provider = fidelity_gate_sha256_provider
         self._planner_mode = planner_mode
         self._bounded_profile = bounded_profile
         self._bounded_preflight = bounded_preflight
@@ -78,6 +80,11 @@ class MilestoneCoordinator:
                 self._launcher(attempt["expected_binding"], yaml_content)
             )
         except Exception as exc:  # noqa: BLE001 - external launch must fail closed durably
+            if type(exc).__name__ in {"FreshReplayInterrupted", "FreshDispatchOrphaned"}:
+                await self._storage.interrupt_validation_attempt(
+                    attempt, {"interrupted": True, "message": str(exc)}
+                )
+                return (await self._storage.get_milestone(run_id)) or {}
             await self._storage.reject_validation_attempt(
                 attempt,
                 {"accepted": False, "error": type(exc).__name__, "message": str(exc)},
@@ -139,7 +146,9 @@ class MilestoneCoordinator:
                 "cache_mode": "none",
                 "execution_mode": "nautilus_trade_fill",
                 "planner_mode": self._planner_mode,
-                "fidelity_gate_sha256": self._fidelity_gate_sha256,
+                "fidelity_gate_sha256": (self._fidelity_gate_sha256_provider()
+                                         if self._fidelity_gate_sha256_provider
+                                         else self._fidelity_gate_sha256),
             }
             if self._bounded_profile:
                 if self._bounded_preflight is None:
@@ -242,6 +251,11 @@ class MilestoneCoordinator:
             except (FileNotFoundError, NotADirectoryError):
                 return response
             except Exception as exc:  # noqa: BLE001 - verifier ports fail closed by class
+                if type(exc).__name__ == "FreshFidelityAuthorityUnavailable":
+                    await self._storage.interrupt_validation_attempt(
+                        attempt, {"interrupted": True, "terminal_reason": "fidelity_gates_stale", "message": str(exc)}
+                    )
+                    return (await self._storage.get_milestone(run_id)) or {}
                 if type(exc).__name__ in {"FreshReplayInterrupted", "FreshDispatchOrphaned"}:
                     await self._storage.interrupt_validation_attempt(
                         attempt, {"interrupted": True, "message": str(exc)}

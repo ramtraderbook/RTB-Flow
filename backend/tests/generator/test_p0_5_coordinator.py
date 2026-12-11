@@ -904,6 +904,139 @@ async def test_late_terminal_fresh_artifacts_are_reconciled_without_relaunch(
     assert (await storage.get_active_validation_attempt("milestone_run")) is None
 
 
+def test_stale_fidelity_preflight_reports_config_error(monkeypatch):
+    from backend.api import generator_routes as routes
+    from backend.generator.models import LLMRunConfig
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(routes, "_get_nautilus_venv_python", lambda: "python")
+    monkeypatch.setattr(routes, "_fidelity_gate_ready", lambda: False, raising=False)
+    monkeypatch.setattr(routes, "_milestone_coordinator", MagicMock())
+    monkeypatch.setattr(LLMRunConfig, "validate", lambda self: [])
+    body = routes.LLMRunBody(strategy_brief="Order-flow scalping", run_config={"date_from": "2026-03-01", "date_to": "2026-03-10"})
+    result = routes._preflight_launch_checks(body)
+    assert "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py" in result["config_errors"]
+
+
+@pytest.mark.asyncio
+async def test_stale_fidelity_public_preflight_is_not_ready(monkeypatch):
+    from backend.api import generator_routes as routes
+    from backend.generator.models import LLMRunConfig
+    from backend.llm import factory
+    monkeypatch.setattr(routes, "_get_nautilus_venv_python", lambda: "python")
+    monkeypatch.setattr(routes, "_fidelity_gate_ready", lambda: False)
+    monkeypatch.setattr(routes, "_ensure_nautilus_cache_coverage_or_400", lambda *a, **k: None)
+    monkeypatch.setattr(routes, "_milestone_coordinator", object())
+    monkeypatch.setattr(routes, "_engine", None)
+    monkeypatch.setattr(LLMRunConfig, "validate", lambda self: [])
+    monkeypatch.setattr(factory, "list_available_providers", lambda: [{"provider": "opencode_zen", "configured": True}])
+    body = routes.LLMRunBody(strategy_brief="Order-flow scalping", run_config={"date_from": "2026-03-01", "date_to": "2026-03-10"}, designer={"provider": "opencode_zen", "model": "gpt-6.1-sol"})
+    result = await routes._llm_launch_preflight_route(body)
+    assert result["ready"] is False
+    assert "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py" in result["launch"]["config_errors"]
+
+
+@pytest.mark.asyncio
+async def test_retry_validated_after_restart_commits_once(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": f"naut_{launches}", "artifact_dir": str(tmp_path / str(launches))}
+    def interrupted(_attempt):
+        raise FreshDispatchOrphaned("process died")
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, recovery=interrupted)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    receipt = {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "a" * 64}
+    restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await restarted.tick("milestone_run")
+    state = await restarted.tick("milestone_run")
+    candidate = await storage.get_validated_candidate("milestone_run")
+    assert state["state"] == "VALIDATED" and candidate is not None
+    assert (await restarted.tick("milestone_run"))["validated_candidate_id"] == candidate["candidate_id"]
+    assert launches == 2
+    assert len([a for a in await storage.get_validation_attempts("milestone_run") if a["status"] == "ACCEPTED"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_fidelity_launch_rejected_before_admission(monkeypatch):
+    from backend.api import generator_routes as routes
+    from fastapi import HTTPException
+    monkeypatch.setattr(routes, "_milestone_coordinator", object())
+    monkeypatch.setattr(routes, "_fidelity_gate_ready", lambda: False)
+    with pytest.raises(HTTPException) as exc:
+        await routes.start_screening_milestone(routes.MilestoneRunBody(strategy_brief="Order-flow scalping"))
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warning", ["gate_summary_stale: expired", ""])
+async def test_stale_fidelity_completion_stops_without_relaunch(prepared_storage, warning):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": "naut_stale", "artifact_dir": str(tmp_path / "fresh" / "naut_stale")}
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=verify_fresh_artifacts)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    attempt = await storage.get_active_validation_attempt("milestone_run")
+    run_dir = prepare_fresh_artifacts(
+        result_root=tmp_path / "fresh", nautilus_run_id=attempt["nautilus_run_id"],
+        expected_binding=attempt["expected_binding"],
+        yaml_content=(await storage.get_shortlist("milestone_run"))[0]["yaml_content"],
+        argv=["nautilus", "fresh"], process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+    bind_fresh_process_identity(run_dir, pid=8123, started_at_ns=4567)
+    finalize_fresh_artifacts(
+        run_dir, status="done", metrics={"result_class": "EXPERIMENTAL", "gate_status": "untested",
+            "gate_metadata": {"gate_status": "untested", "warning": warning}},
+        fidelity_gate={"sha256": attempt["expected_binding"]["fidelity_gate_sha256"], "status": "passed"},
+        process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+    state = await coordinator.tick("milestone_run")
+    assert state["state"] in {"FAILED", "BLOCKED"}
+    assert state["terminal_reason"] == "fidelity_gates_stale"
+    assert state["next_rank"] == 1
+    assert await storage.get_validated_candidate("milestone_run") is None
+    await coordinator.tick("milestone_run")
+    assert launches == 1
+
+
+@pytest.mark.asyncio
+async def test_orphan_retries_are_bounded_across_coordinator_restart(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": f"naut_{launches}", "artifact_dir": str(tmp_path / str(launches))}
+
+    def orphaned(_attempt):
+        raise FreshDispatchOrphaned("process died")
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, recovery=orphaned)
+    await coordinator.tick("milestone_run")
+    for _ in range(3):
+        await coordinator.tick("milestone_run")
+        coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=None, recovery=orphaned)
+        state = await coordinator.tick("milestone_run")
+    assert state["state"] in {"FAILED", "BLOCKED"}
+    assert state["terminal_reason"] == "validation_retries_exhausted"
+    assert state["next_rank"] == 1
+    assert await storage.get_validated_candidate("milestone_run") is None
+    await coordinator.tick("milestone_run")
+    assert launches == 3
+
+
 @pytest.mark.asyncio
 async def test_orphaned_fresh_recovery_replays_the_same_bound_candidate(prepared_storage):
     storage, _, tmp_path = prepared_storage

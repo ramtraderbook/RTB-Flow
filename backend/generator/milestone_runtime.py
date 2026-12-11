@@ -191,6 +191,7 @@ def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneC
         launcher=launch_fresh,
         verifier=verify_fresh_artifacts,
         fidelity_gate_sha256=fidelity_summary_sha256(project_root),
+        fidelity_gate_sha256_provider=lambda: fidelity_summary_sha256(project_root),
         planner_mode="strict",
         bounded_profile=True,
         bounded_preflight=bounded_preflight,
