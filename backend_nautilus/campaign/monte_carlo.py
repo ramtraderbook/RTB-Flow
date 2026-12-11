@@ -43,9 +43,10 @@ def _adapt(trades, metrics, brief):
     if any(not isinstance(t, dict) for t in trades):
         return None, 'invalid trade'
     start = _epoch_ms(str(metrics.get('date_from')) + 'T00:00:00Z')
-    end = _epoch_ms(str(metrics.get('date_to')) + 'T23:59:59.999Z')
-    if start is None or end is None or start > end:
+    last_ms = _epoch_ms(str(metrics.get('date_to')) + 'T23:59:59.999Z')
+    if start is None or last_ms is None or start > last_ms:
         return None, 'invalid replay window'
+    end = last_ms + 1  # --to is inclusive; closes can land at the next midnight
     ordered = []
     residuals = []
     for index, t in enumerate(trades):
@@ -54,7 +55,7 @@ def _adapt(trades, metrics, brief):
         if t.get('direction') not in ('LONG', 'SHORT'):
             return None, 'invalid trade direction'
         entry, exit_ = _epoch_ms(t.get('entry_time')), _epoch_ms(t.get('exit_time'))
-        if entry is None or exit_ is None or not start <= entry < exit_ <= end:
+        if entry is None or exit_ is None or not start <= entry < end or not entry < exit_ <= end:
             return None, 'invalid trade time or outside replay window'
         price_move = (t['exit_price'] - t['entry_price']) * (1 if t['direction'] == 'LONG' else -1)
         if price_move * t['pnl_gross'] < 0:
@@ -166,7 +167,28 @@ def _adapt(trades, metrics, brief):
             bracket_reasons = ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')
             reason = terminal_trade.get('exit_reason')
             coverage_end = terminal
-            if decision is not None:
+            replay_end = metrics.get('replay_end_decision_ms')
+            if ((type(fill) is int and fill > end) or
+                    (type(decision) is int and decision > end)):
+                error = 'exit decision or fill outside replay window'
+            if replay_end is not None and not error:
+                if type(replay_end) is not int or not start < replay_end <= end or replay_end % 300_000:
+                    error = 'invalid replay final bar'
+                elif ((type(fill) is int and fill > replay_end) or
+                      (type(decision) is int and decision > replay_end)):
+                    error = 'exit decision or fill after replay final bar'
+            if reason == 'end_of_data_force_close' and not error:
+                if (type(replay_end) is not int or type(fill) is not int
+                        or not start < replay_end <= end
+                        or replay_end % 300_000 or decision != replay_end):
+                    error = 'end-of-data decision does not match replay final bar'
+                elif any(t is not terminal_trade and
+                         (t.get('exit_fill_time_ms') if type(t.get('exit_fill_time_ms')) is int
+                          else _epoch_ms(t['exit_time'])) >= fill for t in trades):
+                    error = 'end-of-data close is not the final trade'
+            if error:
+                pass
+            elif decision is not None:
                 if (reason not in condition_reasons or type(decision) is not int or type(fill) is not int
                         or decision % 300_000 or not 0 <= decision - fill <= 300_000):
                     error = 'invalid exit decision or fill timing'
@@ -214,6 +236,9 @@ def _adapt(trades, metrics, brief):
                             or terminal_trade.get('exit_reason') not in ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')):
                         error = 'ambiguous bracket marker inconsistent with replay evidence'
                         break
+                if ts > end:
+                    error = 'settlement outside replay window'
+                    break
                 if ts > coverage_end:
                     error = 'settlement after verified exit eligibility time'
                     break

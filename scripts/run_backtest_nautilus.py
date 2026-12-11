@@ -1346,6 +1346,11 @@ def _save_outputs(
     metrics["leverage"] = leverage
     metrics["date_from"] = date_from
     metrics["date_to"] = date_to
+    # Snapshot the strategy's actual final bar, not the requested calendar end.
+    final_bar = getattr(signal_strategy, '_last_bar_close_ms', None)
+    if (execution_mode == 'nautilus_trade_fill' and type(final_bar) in (int, float)
+            and math.isfinite(final_bar) and final_bar > 0 and final_bar == int(final_bar)):
+        metrics['replay_end_decision_ms'] = int(final_bar)
     # Task 4.0 (campaign-governance-layer): content-bind hash for the
     # CRIBADO/REPLAY/OOS gates (campaign/gates/backtest_gates.py), same field
     # name/mechanism `scenarios.json`'s `meta.strategy_yaml_sha256` already

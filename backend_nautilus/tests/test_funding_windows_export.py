@@ -278,6 +278,18 @@ def test_end_of_data_stashed_max_hold_keeps_boundary_decision(monkeypatch):
     assert exported['funding_windows'][0]['timestamp_ms'] == _GRID_MS
 
 
+def test_replay_metrics_export_final_bar_decision(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from scripts import run_backtest_nautilus as runner
+    monkeypatch.setattr(runner, '_build_report_text', lambda **kwargs: 'report')
+    strategy = SimpleNamespace(_last_bar_close_ms=1788393600000.0)
+    runner._save_outputs(str(tmp_path), 'test', '2026-09-01', '2026-09-01', 1000, 1,
+                         0, 0, 'nautilus_trade_fill', [], {}, [], signal_strategy=strategy)
+    metrics = json.loads((tmp_path / 'metrics.json').read_text(encoding='utf-8'))
+    assert metrics['replay_end_decision_ms'] == 1788393600000
+
+
 def test_three_window_export_sum_is_exact(monkeypatch):
     rates = iter((0.0001, 0.000083, 0.000083))
     monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 3})

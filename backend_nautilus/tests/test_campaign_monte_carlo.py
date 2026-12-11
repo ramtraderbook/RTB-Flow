@@ -709,7 +709,25 @@ def test_bar_close_decision_controls_funding_eligibility(monkeypatch):
         assert adapted[0]['funding_exposure_error']
     eod = {**trade, 'exit_reason': 'end_of_data_force_close'}
     adapted, _ = _adapt([eod], metrics, {})
+    assert 'funding_windows' not in adapted[0]  # missing sealed final-bar fact
+    metrics['replay_end_decision_ms'] = boundary + 300000
+    adapted, _ = _adapt([eod], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    metrics['replay_end_decision_ms'] = boundary
+    adapted, _ = _adapt([eod], metrics, {})
     assert adapted[0]['funding_windows'] == [window]
+    forged = {**eod, 'exit_decision_ms': boundary + 300000, 'exit_fill_time_ms': boundary + 299999}
+    adapted, _ = _adapt([forged], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    after_fill = {**eod, 'exit_fill_time_ms': boundary + 1}
+    adapted, _ = _adapt([after_fill], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    later = {**trade, 'entry_time': '2026-09-01T08:01:00Z', 'exit_time': '2026-09-01T08:05:00Z',
+             'exit_fill_time_ms': boundary + 300000, 'exit_decision_ms': boundary + 300000,
+             'funding_windows': [], 'accrued_funding': 0.0, 'pnl_net': 9.925}
+    two_metrics = {**metrics, 'total_trades': 2}
+    adapted, _ = _adapt([eod, later], two_metrics, {})
+    assert 'funding_windows' not in adapted[0]
     bracket = {**trade, 'exit_reason': 'stop_loss', 'exit_decision_ms': None,
                'funding_windows': [{**window, 'exit_timing': 'ambiguous_bracket'}]}
     metrics['funding_ambiguous_charged'] = 1
@@ -737,6 +755,18 @@ def test_end_of_replay_boundary_funding_is_eligible(monkeypatch):
                    total_trades=1, date_from='2026-09-01', date_to='2026-09-01')
     adapted, _ = _adapt([trade], metrics, {})
     assert adapted[0]['funding_windows'] == [window]
+    exact = {**trade, 'exit_time': '2026-09-02T00:00:00Z', 'exit_fill_time_ms': boundary}
+    adapted, _ = _adapt([exact], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    late = {**exact, 'exit_time': '2026-09-02T00:00:00.001Z', 'exit_fill_time_ms': boundary + 1}
+    adapted, detail = _adapt([late], metrics, {})
+    assert adapted is None and detail == 'invalid trade time or outside replay window'
+    late_decision = {**trade, 'exit_decision_ms': boundary + 300000}
+    adapted, _ = _adapt([late_decision], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    invalid_entry = {**exact, 'entry_time': '2026-09-02T00:00:00Z'}
+    adapted, detail = _adapt([invalid_entry], metrics, {})
+    assert adapted is None and detail == 'invalid trade time or outside replay window'
 
 
 def test_funding_stress_evaluation_uses_verified_replay_windows(tmp_path, monkeypatch):
