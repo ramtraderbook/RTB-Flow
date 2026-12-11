@@ -39,6 +39,8 @@ def test_bar_close_condition_exit_fill_timestamp_and_funding(monkeypatch):
     exported = strat.native_trades_for_metrics()[0]
     assert row['exit_fill_time'] == fill_ns
     assert exported['exit_time'] == fill_ns
+    assert exported['exit_fill_time_ms'] == _GRID_MS - 444
+    assert exported['exit_decision_ms'] == _GRID_MS
     assert row['accrued_funding'] == -0.042
     assert row['funding_windows'][0]['timestamp_ms'] == _GRID_MS
 

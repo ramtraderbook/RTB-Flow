@@ -1091,6 +1091,11 @@ class YAMLSignalStrategy(Strategy):
                         trade.get("entry_price"), trade.get("entry_intended_price")
                     ),
                     "exit_time": exit_time,
+                    "exit_fill_time_ms": (int(trade["exit_fill_time"]) // 1_000_000
+                                          if trade.get("exit_fill_time") is not None else None),
+                    "exit_decision_ms": (int(trade["exit_intended_time"])
+                                         if trade.get("exit_reason") in ("max_hold_time", "exit_condition", "context_invalidation", "tape_exhaustion")
+                                         and trade.get("exit_intended_time") is not None else None),
                     "exit_price": trade.get("exit_price"),
                     "exit_intended_price": trade.get("exit_intended_price"),
                     "exit_fill_delta": self._native_price_delta(

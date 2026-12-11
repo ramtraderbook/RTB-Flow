@@ -158,8 +158,29 @@ def _adapt(trades, metrics, brief):
                 break
             windows.extend(records)
         if not error:
-            terminal = max(_epoch_ms(t['exit_time']) for t, _ in group)
+            terminal_trade = next(t for t, _ in group if t.get('is_partial') is not True)
+            terminal = _epoch_ms(terminal_trade['exit_time'])
+            fill = terminal_trade.get('exit_fill_time_ms')
+            decision = terminal_trade.get('exit_decision_ms')
+            condition_reasons = ('max_hold_time', 'exit_condition', 'context_invalidation', 'tape_exhaustion')
+            bracket_reasons = ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')
+            reason = terminal_trade.get('exit_reason')
             coverage_end = terminal
+            if decision is not None:
+                if (reason not in condition_reasons or type(decision) is not int or type(fill) is not int
+                        or decision % 300_000 or fill > terminal or not 0 <= decision - fill <= 300_000):
+                    error = 'invalid exit decision or fill timing'
+                else:
+                    coverage_end = decision
+            elif reason in condition_reasons:
+                error = 'bar-close decision timing missing'
+            elif reason in bracket_reasons:
+                if type(fill) is not int or fill > terminal:
+                    error = 'verified bracket fill timing missing'
+                else:
+                    coverage_end = fill
+            elif windows:
+                error = 'unverifiable exit reason for funding exposure'
             partials = sorted((t for t, _ in group if t.get('is_partial') is True),
                               key=lambda t: _epoch_ms(t['exit_time']))
             initial_qty = (partials[0].get('funding_quantity_before_exit') if partials
@@ -177,8 +198,8 @@ def _adapt(trades, metrics, brief):
                             or terminal_trade.get('exit_reason') not in ('stop_loss', 'take_profit_1', 'take_profit_2', 'trailing_stop')):
                         error = 'ambiguous bracket marker inconsistent with replay evidence'
                         break
-                if ts > terminal:
-                    error = 'settlement after terminal exit lacks verified fill timing'
+                if ts > coverage_end:
+                    error = 'settlement after verified exit eligibility time'
                     break
                 available = initial_qty
                 for partial in partials:
