@@ -429,6 +429,13 @@ def finalize_fresh_artifacts(
     path = Path(run_dir)
     _reject_symlink(path)
     manifest = json.loads((path / "run-manifest.json").read_text(encoding="utf-8"))
+    # Encode only known unbounded ratios; all other nonfinite values remain
+    # subject to strict JSON rejection. Never modify the caller's metrics.
+    metrics = dict(metrics)
+    for key in ("profit_factor", "profit_factor_haircut", "sortino_ratio", "sortino",
+                "sortino_ratio_compound", "calmar_ratio"):
+        if metrics.get(key) == float("inf"):
+            metrics[key] = "Infinity"
     _write_json(path / "metrics.json", metrics)
     _write_json(path / "fidelity-gate.json", fidelity_gate)
     artifacts = list(_ARTIFACTS)
@@ -530,11 +537,50 @@ def verify_fresh_artifacts(
         _reject_symlink(path)
     except ValueError as exc:
         raise ArtifactVerificationError(str(exc)) from exc
-    request = _read_json(path / "request.json", "request")
-    manifest = _read_json(path / "run-manifest.json", "manifest")
-    completion = _read_json(path / "completion.json", "completion")
-    metrics = _read_json(path / "metrics.json", "metrics")
-    fidelity = _read_json(path / "fidelity-gate.json", "fidelity gate")
+    def decode_json(content: bytes, label: str, expected_type: type) -> Any:
+        def reject_constant(value: str) -> None:
+            raise ValueError(f"non-standard JSON constant: {value}")
+
+        try:
+            value = json.loads(content.decode("utf-8"), parse_constant=reject_constant)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ArtifactVerificationError(f"missing or corrupt {label}") from exc
+        if not isinstance(value, expected_type):
+            raise ArtifactVerificationError(f"invalid {label}")
+        return value
+
+    def read_content(name: str) -> bytes:
+        artifact = path / name
+        try:
+            if not artifact.is_file():
+                raise OSError("not a file")
+            return artifact.read_bytes()
+        except OSError as exc:
+            raise ArtifactVerificationError(f"missing or corrupt {name}") from exc
+
+    completion = decode_json(read_content("completion.json"), "completion", dict)
+    hashes = completion.get("artifact_hashes") or {}
+    if not isinstance(hashes, dict):
+        raise ArtifactVerificationError("invalid artifact hashes")
+    artifacts = list(_ARTIFACTS)
+    if "daily-checkpoints.json" in hashes:
+        artifacts.append("daily-checkpoints.json")
+    if "interruption-request.json" in hashes:
+        artifacts.append("interruption-request.json")
+    snapshot = {}
+    for name in artifacts:
+        try:
+            content = read_content(name)
+        except ArtifactVerificationError as exc:
+            raise ArtifactVerificationError(f"artifact hash mismatch: {name}") from exc
+        if hashes.get(name) != _sha_bytes(content):
+            raise ArtifactVerificationError(f"artifact hash mismatch: {name}")
+        snapshot[name] = content
+
+    request = decode_json(snapshot["request.json"], "request", dict)
+    manifest = decode_json(snapshot["run-manifest.json"], "manifest", dict)
+    metrics = decode_json(snapshot["metrics.json"], "metrics", dict)
+    fidelity = decode_json(snapshot["fidelity-gate.json"], "fidelity gate", dict)
 
     if request.get("expected_binding") != expected_binding:
         raise ArtifactVerificationError("expected binding mismatch")
@@ -544,16 +590,6 @@ def verify_fresh_artifacts(
         raise ArtifactVerificationError("manifest binding mismatch")
     if manifest.get("process_identity") != completion.get("process_identity"):
         raise ArtifactVerificationError("process identity mismatch")
-    hashes = completion.get("artifact_hashes") or {}
-    artifacts = list(_ARTIFACTS)
-    if "daily-checkpoints.json" in hashes:
-        artifacts.append("daily-checkpoints.json")
-    if "interruption-request.json" in hashes:
-        artifacts.append("interruption-request.json")
-    for name in artifacts:
-        artifact = path / name
-        if not artifact.is_file() or hashes.get(name) != _sha_bytes(artifact.read_bytes()):
-            raise ArtifactVerificationError(f"artifact hash mismatch: {name}")
     if completion.get("status") in {"cancelled", "interrupted"}:
         raise FreshReplayInterrupted("fresh replay generation was interrupted")
     if completion.get("status") == "running":
@@ -579,14 +615,30 @@ def verify_fresh_artifacts(
         "fidelity_gate_sha256"
     ):
         raise ArtifactVerificationError("fidelity gate mismatch")
-    if canonical_yaml_sha256((path / "strategy.yaml").read_text(encoding="utf-8")) != expected_binding.get(
+    if canonical_yaml_sha256(snapshot["strategy.yaml"].decode("utf-8")) != expected_binding.get(
         "yaml_sha256"
     ):
         raise ArtifactVerificationError("YAML identity mismatch")
 
     purpose = expected_binding.get("purpose")
     if purpose == "BOUNDED_EXECUTABILITY_FIDELITY":
-        if expected_binding.get("selector") != "screening-signal-trailing-7d/v1":
+        selector = expected_binding.get("selector")
+        if selector == "admission-holdout-7d/v1":
+            holdout = expected_binding.get("holdout_window")
+            sealed = expected_binding.get("sealed_window") or {}
+            try:
+                end = (date.fromisoformat(holdout["date_to"]) + timedelta(days=1)).isoformat()
+                valid = (holdout["date_from"] == expected_binding.get("date_from") == sealed.get("date_from")
+                         and end == expected_binding.get("date_to") == sealed.get("date_to")
+                         and date.fromisoformat(end) - date.fromisoformat(holdout["date_from"]) == timedelta(days=7)
+                         and sealed.get("selector") == selector
+                         and sealed.get("sealed_window_sha256") == expected_binding.get("sealed_binding_sha256")
+                         and _json_hash({k: v for k, v in sealed.items() if k != "sealed_window_sha256"}) == sealed.get("sealed_window_sha256"))
+            except (TypeError, KeyError, ValueError):
+                valid = False
+            if not valid:
+                raise ArtifactVerificationError("bounded Fresh holdout binding mismatch")
+        elif selector != "screening-signal-trailing-7d/v1":
             raise ArtifactVerificationError("bounded Fresh selector mismatch")
         expected_metrics_to = str(expected_binding.get("date_to") or "")
         if expected_binding.get("window_semantics") == "exclusive_end":
@@ -598,7 +650,11 @@ def verify_fresh_artifacts(
             or metrics.get("date_to") != expected_metrics_to
         ):
             raise ArtifactVerificationError("metrics date window mismatch")
-        checkpoints = _read_json_list(path / "daily-checkpoints.json", "daily checkpoints")
+        if "daily-checkpoints.json" not in snapshot:
+            raise ArtifactVerificationError("artifact hash mismatch: daily-checkpoints.json")
+        checkpoints = decode_json(snapshot["daily-checkpoints.json"], "daily checkpoints", list)
+        if any(not isinstance(item, dict) for item in checkpoints):
+            raise ArtifactVerificationError("invalid daily checkpoints")
         expected_start = expected_binding.get("date_from")
         previous = None
         for index, checkpoint in enumerate(checkpoints):
@@ -628,6 +684,7 @@ def verify_fresh_artifacts(
         "expected_binding_sha256": request["expected_binding_sha256"],
         "artifact_hashes": hashes,
         "process_identity": manifest["process_identity"],
+        "metrics": {key: metrics[key] for key in ("profit_factor", "profit_factor_haircut", "total_trades") if key in metrics},
     }
     if purpose:
         receipt["purpose"] = purpose

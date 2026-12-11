@@ -23,6 +23,7 @@ from backend_nautilus.api.backtest_routes import (
 from backend_nautilus.api.fresh_run_artifacts import (
     ArtifactVerificationError,
     FreshDispatchOrphaned,
+    FreshFidelityAuthorityUnavailable,
     FreshReplayInterrupted,
     append_fresh_daily_checkpoint,
     bind_fresh_process_identity,
@@ -918,5 +919,5 @@ def test_expired_fidelity_authority_requires_new_generation_not_candidate_reject
         process_identity={"pid": 31, "started_at_ns": 32},
     )
 
-    with pytest.raises(FreshReplayInterrupted, match="authority unavailable"):
+    with pytest.raises(FreshFidelityAuthorityUnavailable, match="fresh fidelity authority stale or untested; refresh gates and start a new milestone"):
         verify_fresh_artifacts(run_dir, stored)
