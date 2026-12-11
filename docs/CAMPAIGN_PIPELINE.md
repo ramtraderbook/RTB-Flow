@@ -6,6 +6,8 @@ Después de sensibilidad y antes de escenarios, `monte_carlo` reutiliza los trad
 
 El evaluador ejecuta también bootstrap IID con la misma semilla y streams derivados, como comparación diagnóstica etiquetada; solo el bloque declarado decide el veredicto. IID pierde dependencia temporal y no es una garantía conservadora. El reporte reejecuta ambos métodos determinísticos desde evidencia y configuración ligadas por hash y rechaza discrepancias. Publica percentiles DD y profit, probabilidad de ruina, rachas y expectancy; son distribuciones condicionales, no garantía de edge. El block bootstrap conserva orden dentro de bloques; longitud fija declarada es heurística no calibrada. Los costos adicionales declarados no reemplazan fees ni haircut base. Si se declara stress de funding, sin exposición por settlement verificable el resultado es INCONCLUSIVE; sin declaración el stress no se aplica, nunca se presume exposición cero.
 
+Los Replay nuevos exportan `funding_windows` por trade. Al declarar stress de funding, Monte Carlo valida los settlements y su suma contra `accrued_funding`, además de cobertura temporal por posición (incluidos parciales); solo entonces aplica el costo incremental al notional de cada settlement. Registros ausentes, inconsistentes o incompletos mantienen `not_applied` y explican el motivo; archivos históricos sin el campo no fabrican exposición.
+
 ## Optimización pre-mint
 
 En el JSON de `approve-parameters`, declare por ejemplo `{"optimization":{"parameters":{"required_conditions.0.value":{"step":3,"n_steps":1}},"max_points":100,"shortlist_k":3,"min_trades":10}}`. Los ejes nunca pueden tocar el mapping `parameters` de nivel superior. Si el YAML contiene ese mapping, el JSON aprobado debe coincidir con él.

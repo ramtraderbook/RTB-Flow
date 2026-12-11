@@ -9,7 +9,7 @@ import json
 import math
 from pathlib import Path
 
-from backend_nautilus.analysis.stats.mc_engine import evaluate_policy, simulate
+from backend_nautilus.analysis.stats.mc_engine import _exposure_error, evaluate_policy, simulate
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.optimization_policy import validate_monte_carlo
@@ -109,7 +109,53 @@ def _adapt(trades, metrics, brief):
             if exit_side is None:
                 return None, 'ambiguous liquidity side'
             legs.append({'role': 'exit', 'liquidity': exit_side, 'notional': exit_notional})
-        converted.append({'pnl': math.fsum(t['pnl_net'] - cost['cost_usdt'] for t, cost in group), 'legs': legs})
+        item = {'pnl': math.fsum(t['pnl_net'] - cost['cost_usdt'] for t, cost in group), 'legs': legs}
+        windows = []
+        error = None
+        for trade, _ in group:
+            records = trade.get('funding_windows')
+            if not isinstance(records, list) or not _number(trade.get('accrued_funding')):
+                error = 'verified funding exposure missing'
+                break
+            total = 0.0
+            for record in records:
+                if (not isinstance(record, dict)
+                        or type(record.get('timestamp_ms')) is not int
+                        or any(not _number(record.get(k)) for k in ('side', 'quantity', 'mark_price', 'notional', 'rate', 'cash_flow'))
+                        or record['side'] != (1.0 if trade['direction'] == 'LONG' else -1.0)
+                        or record['quantity'] <= 0 or record['mark_price'] <= 0
+                        or record['notional'] != record['quantity'] * record['mark_price']
+                        or record['cash_flow'] != -record['side'] * record['quantity'] * record['mark_price'] * record['rate']):
+                    error = 'invalid funding settlement record'
+                    break
+                total += record['cash_flow']
+            if error:
+                break
+            if total != trade['accrued_funding']:
+                error = 'funding cash flow does not match accrued funding'
+                break
+            windows.extend(records)
+        if not error:
+            initial_qty = math.fsum(t['position_size_usdt'] / t['entry_price'] for t, _ in group)
+            for record in windows:
+                exited = math.fsum(t['position_size_usdt'] / t['entry_price'] for t, _ in group
+                                   if _epoch_ms(t['exit_time']) < record['timestamp_ms'])
+                available = initial_qty - exited
+                if record['quantity'] > available and not math.isclose(record['quantity'], available, rel_tol=1e-9, abs_tol=1e-12):
+                    error = 'funding quantity exceeds open position'
+                    break
+        if not error:
+            item.update(funding_windows=sorted(windows, key=lambda w: w.get('timestamp_ms', -1)),
+                        entry_time_ms=min(_epoch_ms(t['entry_time']) for t, _ in group),
+                        exit_time_ms=max(_epoch_ms(t['exit_time']) for t, _ in group))
+            error = _exposure_error(item)
+            if error:
+                item.pop('funding_windows')
+                item.pop('entry_time_ms')
+                item.pop('exit_time_ms')
+        if error:
+            item['funding_exposure_error'] = error
+        converted.append(item)
     return converted, math.fsum(residuals)
 
 
@@ -141,13 +187,16 @@ def evaluate(models, declaration, brief):
             pair_capital = capital
             adapted, detail = _adapt(trades, metrics, brief)
             label = 'not_applied (no verified exposure)'
-            if adapted is None or 'funding' in config['cost_ranges']:
-                stats = {'status': 'insufficient', 'reason': detail if adapted is None else 'verified funding exposure missing', 'trade_count': len(trades) if isinstance(trades, list) else 0}
+            funding_error = next((t['funding_exposure_error'] for t in (adapted or []) if 'funding_exposure_error' in t), None)
+            if adapted is None or ('funding' in config['cost_ranges'] and funding_error):
+                stats = {'status': 'insufficient', 'reason': detail if adapted is None else funding_error, 'trade_count': len(trades) if isinstance(trades, list) else 0}
                 iid = dict(stats)
             else:
                 args = dict(capital=capital, seed=config['seed'], n_sims=config['n_sims'], block_length=config['block_length'], dropout=config['dropout'], cost_ranges=config['cost_ranges'], source_sha256=item['companion_artifacts']['trades']['sha256'])
                 stats = simulate(adapted, method=config['method'], **args)
                 iid = simulate(adapted, method='iid', **args)
+                if 'funding' in config['cost_ranges'] and stats.get('status') == 'ok':
+                    label = 'applied'
             entries[name] = {'verdict': evaluate_policy(stats, config['policy'], capital), 'stats': stats, 'iid_comparison': iid, 'funding_stress': label,
                              'unexplained_pnl_residual': detail if adapted is not None else None, 'pnl_tolerance_usdt': 1e-6,
                              'input_hashes': {'metrics': item['artifact_sha256'], 'trades': item['companion_artifacts']['trades']['sha256']}}

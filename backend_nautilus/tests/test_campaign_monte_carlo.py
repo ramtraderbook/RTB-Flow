@@ -508,6 +508,72 @@ def test_partial_position_and_replay_fee_defaults():
     assert _adapt(trades, metrics, {'execution': {'fees_pct': 0.07}})[0] is None
 
 
+def test_funding_adaptation_uses_verified_windows_and_rejects_mismatch():
+    from backend_nautilus.campaign.monte_carlo import _adapt
+    from backend_nautilus.campaign.performance import _epoch_ms
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 1, 'date_from': '2026-01-01', 'date_to': '2026-01-30'}
+    window = {'timestamp_ms': _epoch_ms('2026-01-02T08:00:00Z'), 'side': 1.0,
+              'quantity': 1.0, 'mark_price': 100.0, 'notional': 100.0,
+              'rate': 0.001, 'cash_flow': -0.1}
+    trade = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
+             'exit_time': '2026-01-02T09:00:00Z', 'entry_price': 100,
+             'exit_price': 110, 'position_size_usdt': 100, 'entry_fee': 0.02,
+             'exit_fee': 0.055, 'pnl_gross': 10, 'pnl_net': 9.825,
+             'accrued_funding': -0.1, 'funding_windows': [window]}
+    adapted, _ = _adapt([trade], metrics, {})
+    assert adapted[0]['funding_windows'] == [window]
+    bad = {**trade, 'funding_windows': [{**window, 'cash_flow': -0.2}]}
+    adapted, _ = _adapt([bad], metrics, {})
+    assert 'funding_windows' not in adapted[0]
+    assert adapted[0]['funding_exposure_error'] == 'invalid funding settlement record'
+    missing, _ = _adapt([{k: v for k, v in trade.items() if k != 'funding_windows'}], metrics, {})
+    assert missing[0]['funding_exposure_error'] == 'verified funding exposure missing'
+    malformed, _ = _adapt([{**trade, 'funding_windows': [{**window, 'timestamp_ms': 'bad'}]}], metrics, {})
+    assert malformed[0]['funding_exposure_error'] == 'invalid funding settlement record'
+    oversized = {**window, 'quantity': 2.0, 'notional': 200.0, 'cash_flow': -0.2}
+    oversized_trade = {**trade, 'funding_windows': [oversized], 'accrued_funding': -0.2, 'pnl_net': 9.725}
+    adapted, _ = _adapt([oversized_trade], metrics, {})
+    assert adapted[0]['funding_exposure_error'] == 'funding quantity exceeds open position'
+
+
+def test_funding_stress_evaluation_uses_verified_replay_windows(tmp_path, monkeypatch):
+    from backend_nautilus.campaign import monte_carlo
+    from backend_nautilus.campaign.performance import _epoch_ms
+    monkeypatch.setattr(monte_carlo, 'verify_dual_pair', lambda *args: None)
+    window = {'timestamp_ms': _epoch_ms('2026-01-02T08:00:00Z'), 'side': 1.0,
+              'quantity': 1.0, 'mark_price': 100.0, 'notional': 100.0,
+              'rate': 0.001, 'cash_flow': -0.1}
+    trade = {'direction': 'LONG', 'entry_time': '2026-01-02T07:00:00Z',
+             'exit_time': '2026-01-02T09:00:00Z', 'entry_price': 100,
+             'exit_price': 110, 'position_size_usdt': 100, 'entry_fee': 0.02,
+             'exit_fee': 0.055, 'pnl_gross': 10, 'pnl_net': 9.825,
+             'accrued_funding': -0.1, 'funding_windows': [window]}
+    metrics = {'maker_fees_pct': 0.02, 'fees_pct': 0.05, 'slippage_pct': 0,
+               'total_trades': 30, 'date_from': '2026-01-01', 'date_to': '2026-01-30',
+               'execution_mode': 'nautilus_trade_fill', 'capital': 1000, 'initial_capital': 1000}
+    def ref(name, obj):
+        raw = json.dumps(obj).encode()
+        path = tmp_path / name
+        path.write_bytes(raw)
+        return {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest()}
+    m, t = ref('metrics.json', metrics), ref('trades.json', [trade] * 30)
+    item = {'verdict': 'PASS', 'artifact_path': m['path'], 'artifact_sha256': m['sha256'],
+            'companion_artifacts': {'trades': t}}
+    declaration = {'seed': 7, 'n_sims': 2, 'dropout': 0,
+                   'cost_ranges': {'source': 'operator', 'maker_fee': [0, 0],
+                                   'taker_fee': [0, 0], 'slippage': [0, 0], 'funding': [0.001, 0.001]}}
+    result = monte_carlo.evaluate({'native': item, 'legacy': item}, declaration, {})
+    assert result['models']['native']['funding_stress'] == 'applied'
+    assert result['models']['native']['stats']['status'] == 'ok'
+    trade['funding_windows'] = []
+    t = ref('trades.json', [trade] * 30)
+    item['companion_artifacts']['trades'] = t
+    result = monte_carlo.evaluate({'native': item, 'legacy': item}, declaration, {})
+    assert result['models']['native']['funding_stress'] == 'not_applied (no verified exposure)'
+    assert result['models']['native']['stats']['reason'] == 'funding cash flow does not match accrued funding'
+
+
 def test_undeclared_funding_stress_needs_no_settlement_exposure():
     trade = {'pnl': 1, 'legs': [
         {'role': 'entry', 'notional': 100, 'liquidity': 'maker'},

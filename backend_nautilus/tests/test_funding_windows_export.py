@@ -1,0 +1,108 @@
+"""Funding settlement exposure is recorded without changing the ledger."""
+from backend_nautilus.backtest import funding_rates
+from backend_nautilus.tests.test_funding_settlement_seam import (
+    _bar, _bare_funding_strategy, _open_trade, _GRID_MS,
+)
+
+
+def test_funding_windows_record_exact_accrual(monkeypatch):
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    strat = _bare_funding_strategy()
+    strat._native_open_trade = _open_trade(entry_time_ms=0, remaining_quantity=0.5)
+    strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
+    strat._accrue_funding(_bar(_GRID_MS, 60000))
+    trade = strat._native_open_trade
+    assert trade['funding_windows'] == [{'timestamp_ms': _GRID_MS, 'side': 1.0,
+        'quantity': 0.5, 'mark_price': 60000.0, 'notional': 30000.0,
+        'rate': 0.0001, 'cash_flow': -3.0}]
+    assert sum(w['cash_flow'] for w in trade['funding_windows']) == trade['accrued_funding'] == -3.0
+
+
+def test_funding_recording_preserves_preexisting_trade_and_equity_bytes(monkeypatch):
+    import json
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 2})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+
+    class DiscardRecords(list):
+        def append(self, value):
+            pass
+
+    def run(record):
+        strat = _bare_funding_strategy()
+        strat._native_current_equity = 1234.5
+        strat._native_open_trade = _open_trade(entry_time_ms=0, remaining_quantity=0.5)
+        if not record:
+            strat._native_open_trade['funding_windows'] = DiscardRecords()
+        for timestamp in (_GRID_MS - 1, _GRID_MS, 2 * _GRID_MS):
+            strat._accrue_funding(_bar(timestamp, 60000))
+        trade = dict(strat._native_open_trade)
+        windows = trade.pop('funding_windows')
+        return json.dumps([trade, strat._native_current_equity, strat.funding_total], sort_keys=True).encode(), windows
+
+    before, _ = run(False)
+    after, windows = run(True)
+    assert before == after
+    assert len(windows) == 2
+
+
+def test_funding_windows_follow_remainder_on_partial_close(monkeypatch):
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from backend_nautilus.tests.test_funding_settlement_reconcile import _drive_partial_close_carry
+    original = YAMLSignalStrategy._record_native_partial_close
+    window = {'cash_flow': -4.0}
+
+    def with_record(self, *args, **kwargs):
+        self._native_open_trade['funding_windows'] = [window]
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(YAMLSignalStrategy, '_record_native_partial_close', with_record)
+    _, closed, remainder = _drive_partial_close_carry(accrued_funding=-4.0)
+    assert closed['funding_windows'] == []
+    assert remainder['funding_windows'] == [window]
+    for trade in (closed, remainder):
+        assert sum(w['cash_flow'] for w in trade['funding_windows']) == trade['accrued_funding']
+
+
+def test_funding_windows_survive_liquidation_and_eod(monkeypatch):
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    from backend_nautilus.tests.test_funding_settlement_reconcile import (
+        _bare_funding_close_strategy, _fire_liquidation_halt_with_funding,
+    )
+    original = YAMLSignalStrategy._fire_liquidation_halt
+    window = {'cash_flow': -4.0}
+
+    def with_record(self, *args, **kwargs):
+        self._native_open_trade['funding_windows'] = [window]
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(YAMLSignalStrategy, '_fire_liquidation_halt', with_record)
+    _, liquidated, _ = _fire_liquidation_halt_with_funding(equity=100.0, accrued_funding=-4.0)
+    assert sum(w['cash_flow'] for w in liquidated['funding_windows']) == liquidated['accrued_funding']
+    strat = _bare_funding_close_strategy(equity=1000.0)
+    trade = {'entry_time': 0, 'entry_side': 'BUY', 'entry_quantity': 1.0,
+             'entry_fee': 0.0, 'status': 'OPEN', 'accrued_funding': -4.0,
+             'funding_windows': [window]}
+    strat._native_open_trade = trade
+    strat._native_position_snapshot_fired = True
+    strat._last_bar_close_price = 50000.0
+    strat._last_bar_close_ms = strat._last_eval_ms = 5000
+    assert strat._force_close_native_end_of_data_if_backtest()
+    assert sum(w['cash_flow'] for w in trade['funding_windows']) == trade['accrued_funding']
+
+
+def test_funding_windows_survive_public_trade_export_and_writer(monkeypatch):
+    from scripts.run_backtest_nautilus import _persistable_trades
+    monkeypatch.setattr(funding_rates, 'table_meta', lambda: {'rows': 1})
+    monkeypatch.setattr(funding_rates, 'get_rate', lambda _: 0.0001)
+    strat = _bare_funding_strategy()
+    strat._native_open_trade = _open_trade(entry_time_ms=0)
+    strat._accrue_funding(_bar(_GRID_MS - 1, 60000))
+    strat._accrue_funding(_bar(_GRID_MS, 60000))
+    trade = strat._native_open_trade
+    trade.update(exit_time=(_GRID_MS + 1) * 1000000, entry_price=60000,
+                 exit_price=60001, realized_pnl=1, status='CLOSED')
+    strat.native_trade_history = [trade]
+    exported = strat.native_trades_for_metrics()
+    assert exported[0]['funding_windows'] == trade['funding_windows']
+    assert _persistable_trades(exported)[0]['funding_windows'] == trade['funding_windows']

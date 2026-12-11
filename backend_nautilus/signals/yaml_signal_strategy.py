@@ -1131,6 +1131,7 @@ class YAMLSignalStrategy(Strategy):
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
                     "accrued_funding": self._native_float(trade.get("accrued_funding")),
+                    "funding_windows": list(trade.get("funding_windows", [])),
                     "eod_funding_booked_to_equity": bool(
                         trade.get("eod_funding_booked_to_equity", False)
                     ),
@@ -3977,6 +3978,7 @@ class YAMLSignalStrategy(Strategy):
             # listed explicitly or it silently vanishes. The closed leg is
             # zeroed below (open_trade.update).
             "accrued_funding": self._native_float(open_trade.get("accrued_funding")),
+            "funding_windows": list(open_trade.get("funding_windows", [])),
         }
 
         # FIX (multislice-pnl-inflation-bug): book the DELTA since this leg's own
@@ -4003,9 +4005,9 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_position_changed",
-                # Funding-settlement carry: the closed partial leg books ZERO
-                # funding — it was already copied onto the remainder leg above.
+                # Funding follows the remainder, including its settlement records.
                 "accrued_funding": 0.0,
+                "funding_windows": [],
             }
         )
         self._record_native_equity_snapshot(position)
@@ -4187,6 +4189,7 @@ class YAMLSignalStrategy(Strategy):
             # sibling split site above: copy off the original row, zero the
             # closed leg below.
             "accrued_funding": self._native_float(open_trade.get("accrued_funding")),
+            "funding_windows": list(open_trade.get("funding_windows", [])),
         }
 
         # Transform the existing row into the CLOSED partial leg (own filled qty +
@@ -4204,6 +4207,7 @@ class YAMLSignalStrategy(Strategy):
                 "exit_source": "nautilus_deferred_partial_before_full_close",
                 # Funding-settlement carry: closed leg books ZERO funding.
                 "accrued_funding": 0.0,
+                "funding_windows": [],
             }
         )
 
@@ -5764,6 +5768,11 @@ class YAMLSignalStrategy(Strategy):
             # negative (a debit) when rate > 0; SHORT (side_sign=-1) flips it
             # to a credit. A negative rate reverses both directions.
             cf = -side_sign * qty * float(bar.close) * rate
+            holder.setdefault("funding_windows", []).append({
+                "timestamp_ms": boundary_ms, "side": side_sign,
+                "quantity": qty, "mark_price": float(bar.close),
+                "notional": qty * float(bar.close), "rate": rate, "cash_flow": cf,
+            })
             holder["accrued_funding"] = self._native_float(holder.get("accrued_funding")) + cf
             self.funding_windows_charged += 1
             self.funding_total += cf
