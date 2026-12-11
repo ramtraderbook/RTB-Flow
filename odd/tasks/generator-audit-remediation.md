@@ -13,8 +13,8 @@ Branch `fix/generator-audit-remediation`. Deployed baseline `b7597214`. No deplo
 
 - [x] T1 — S1 — live state — route: done — commit: b7e9ac30
 - [x] T2 — S1, S3 — history/results/evidence — route: done — commit: 2ec988df
-- [ ] T3 — S2 — visual controls and tables — route: in progress — commit: pending
-- [ ] T4 — S3 — detail/quality — route: pending — commit: pending
+- [ ] T3 — S2 — visual controls and tables — route: pending (reopened) — commit: 74c0f4d3 (slice)
+- [ ] T4 — S3 — detail/quality — route: in progress — commit: pending
 - [ ] T5 — S4 — diversity — route: pending — commit: pending
 - [ ] T6 — S5 — regression/audit — route: pending — commit: pending
 
@@ -26,3 +26,4 @@ Branch `fix/generator-audit-remediation`. Deployed baseline `b7597214`. No deplo
 - L4 (parent-reported): T2 route in progress, commit pending. T5 preliminary 18 focused green; no full verdict. T3, T4, and T6 remain pending. No deployment, no paid searches, no commit.
 - L5 (parent-reported, T2 done): commit `2ec988df` (`fix(generator): distinguish saved rows, screening passes and replay evidence`), local review slice boundary. Preview compare classic vs milestone: 10 saved each, 0 vs 1 passes, 0,286 and 0,118 USD, 25m9s/14m44s, missing historical proof plus full action, partial 4. 89 focused passed before the later T4 heading change. 77 combined, including two request regressions resolved by T4 NicheArchive. T3 route in progress (mobile overlap fix), commit pending.
 - L6 (parent-reported, T5 still pending): preliminary `1331` tests passed, `1` skipped. Independent review found missing iterator enforcement for BOTH; follow-up underway. No full verdict. T4 and T6 remain pending. No deployment, no paid searches, no commit.
+- L7 (parent-reported): T3 first local slice `74c0f4d3` (`fix(generator): improve launch readability and keep result actions reachable`): 97 focused; mobile overlap corrected (390px scroll reaches action, 1366/1440 sticky, presets 44px keyboard focus); reopened pending for En vivo muted text and Lighthouse LLM two radio targets. T4 in progress: 77 tests including quality and race; 3 of 1570 consumer tests failed in the broader suite after translations and missing RunHistory mock exports; fixing. AUTO Lighthouse low contrast 25→14, remaining only header/footer. T5 and T6 remain pending. No deployment, no paid searches, no commit.

@@ -53,7 +53,7 @@ describe('LLMQualityPanel', () => {
     const { container } = render(<LLMQualityPanel runId="run-1" />)
     expect(await screen.findByText(/No aplica/)).toBeInTheDocument()
     expect(screen.getAllByText(/—/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/1\.234,5000/)).toBeInTheDocument()
+    expect(screen.getByText(/1\.234,500(?!\d)/)).toBeInTheDocument()
     expect(screen.getByText('Replay observado (no es aprobación) → 2')).toBeInTheDocument()
     expect(screen.getByText('Replay ejecutado (VALIDATED): 2')).toBeInTheDocument()
     expect(screen.getByText('Aprobado por filtros con binding verificado: 1')).toBeInTheDocument()
@@ -74,7 +74,8 @@ describe('LLMQualityPanel', () => {
     for (const label of ['Plan creado → 1', 'Schema válido → 1', 'Validador semántico → 1', 'Crítico sin errores → 1', 'Elegible Cribado → 1']) {
       expect(screen.getByText(label)).toBeInTheDocument()
     }
-    expect(screen.getByRole('heading', { name: 'Embudo' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Embudo de calidad' })).toBeInTheDocument()
+    expect(screen.getByText(/no es el embudo de rechazos/i)).toBeInTheDocument()
   })
 
   it('keeps the last report and announces it when a later refresh fails', async () => {
@@ -112,7 +113,7 @@ describe('LLMQualityPanel', () => {
       cost_latency: { ...report(1).cost_latency, all_attempts: { attempts: 5, total_cost_usd: 0.75, cost_usd: { mean: 0.375, p50: 0.25, p90: 0.5 }, latency_ms: { mean: 20, p50: 10, p90: 30 } } },
     }) }))
     render(<LLMQualityPanel runId="run-1" />)
-    expect(await screen.findByText('Gasto total (todos los intentos, incluidos fallidos): 0,7500 USD en 5 intentos')).toBeInTheDocument()
+    expect(await screen.findByText('Gasto total (todos los intentos, incluidos fallidos): 0,750 USD en 5 intentos')).toBeInTheDocument()
   })
 
   it('renders null or non-object sections as missing data instead of crashing', async () => {
@@ -145,7 +146,7 @@ describe('LLMQualityPanel', () => {
       cost_latency: { ...report(1).cost_latency, all_attempts: { attempts: 5, cost_unknown_attempts: 3, total_cost_usd: 0.75, cost_usd: { mean: 0.375, p50: 0.25, p90: 0.5 }, latency_ms: { mean: 20, p50: 10, p90: 30 } } },
     }) }))
     render(<LLMQualityPanel runId="run-1" />)
-    expect(await screen.findByText(/al menos 0,7500 USD en 5 intentos \(3 sin costo registrado\)/)).toBeInTheDocument()
+    expect(await screen.findByText(/al menos 0,750 USD en 5 intentos \(3 sin costo registrado\)/)).toBeInTheDocument()
   })
 
   // Text queries can see content inside a closed <details>; open it before interacting.
@@ -254,6 +255,38 @@ describe('LLMQualityPanel', () => {
     await act(async () => {})
     await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('labels rejection-funnel denominators separately from quality-stage counts', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      ...report(4),
+      rejections: {
+        by_rejection_layer: { parse: 2 },
+        stages: [{ stage: 'parse', entered: 4, rejected: 2 }, { stage: 'validation', entered: 2, rejected: 1 }],
+        attempts: 4,
+      },
+    }) }))
+    render(<LLMQualityPanel runId="run-1" />)
+    expect(await screen.findByRole('heading', { name: 'Embudo de calidad' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Rechazos por capa' })).toBeInTheDocument()
+    expect(screen.getByText(/distinto del embudo de calidad/i)).toBeInTheDocument()
+    expect(screen.getByText(/Parseo: 2 rechazadas de 4 que entraron/)).toBeInTheDocument()
+    expect(screen.getByText(/no el total planificado/i)).toBeInTheDocument()
+    expect(screen.queryByText(/4 de 10/)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    [false, 'Carril clásico: sin cobertura de calidad registrada. No es un cero.'],
+    [true, 'Carril milestone: sin cobertura de calidad registrada. No es un cero.'],
+  ])('explains a disabled quality archive without showing zero (%s)', async (milestone, copy) => {
+    const fetchMock = vi.fn(async (url: string) => ({
+      ok: true, status: 200, json: async () => ({ milestone, quality_dashboard: false }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<QualityPanelGate runId="hist" />)
+    expect(await screen.findByText(copy)).toBeInTheDocument()
+    expect(screen.queryByText(/^0$/)).not.toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/quality'))).toBe(false)
   })
 
   it.each([

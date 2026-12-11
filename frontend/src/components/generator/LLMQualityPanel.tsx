@@ -21,6 +21,11 @@ const isNumber = (value: unknown): value is number => typeof value === 'number' 
 const formatCount = (value: unknown) => (isNumber(value) ? formatNumber(value, 0) : NO_DATA)
 const formatStage = (value: unknown) => (value === 'not_applicable' ? 'No aplica' : formatCount(value))
 const formatStat = (value: unknown, decimals: number) => (value === null || isNumber(value) ? formatNumber(value as number | null, decimals) : NO_DATA)
+const USD_DECIMALS = 3
+const REJECTION_STAGES: Record<string, string> = {
+  llm_response: 'Respuesta LLM', parse: 'Parseo', validation: 'Validación',
+  duplicate: 'Duplicado', backtest: 'Backtest', screening: 'Cribado',
+}
 // Orden y nombres del embudo del plan (5.7.2): plan → parseo → validador → crítico → Cribado → Replay.
 const stages = [
   ['planned', 'Plan creado'], ['parsed', 'YAML parseado'], ['schema_ok', 'Schema válido'],
@@ -133,18 +138,26 @@ function StatsLine({ label, stats, decimals }: { label: string; stats: Stats | u
 
 /** Monta el panel sólo si el run lo tiene activado, sin pedir un /quality que daría 404. */
 export function QualityPanelGate({ runId }: { runId: string }) {
-  const [state, setState] = useState<{ runId: string; show: boolean } | null>(null)
+  const [state, setState] = useState<{ runId: string; show: boolean; milestone: boolean | null } | null>(null)
   useEffect(() => {
     let active = true
     setState(null)
     fetchCapabilities(runId).then(caps => {
       // Sin capabilities (backend viejo) se conserva el comportamiento anterior.
-      if (active) setState({ runId, show: caps === null ? true : caps.quality_dashboard })
+      if (active) setState({ runId, show: caps === null ? true : caps.quality_dashboard, milestone: caps ? caps.milestone : null })
     })
     return () => { active = false }
   }, [runId])
-  if (!state || state.runId !== runId || !state.show) return null
-  return <LLMQualityPanel runId={runId} />
+  if (!state || state.runId !== runId) return null
+  if (!state.show) {
+    const lane = state.milestone === true ? 'milestone' : state.milestone === false ? 'clásico' : null
+    return <section aria-label="Calidad del generador" className="gen-quality-card"><p>{lane ? `Carril ${lane}: ` : ''}sin cobertura de calidad registrada. No es un cero.</p></section>
+  }
+  return <>
+    {state.milestone === true && <p>Carril milestone.</p>}
+    {state.milestone === false && <p>Carril clásico.</p>}
+    <LLMQualityPanel runId={runId} />
+  </>
 }
 
 export default function LLMQualityPanel({ runId }: { runId: string }) {
@@ -199,16 +212,26 @@ export default function LLMQualityPanel({ runId }: { runId: string }) {
       {/* El aviso también va en el summary: un details cerrado no expone su contenido. */}
       <summary>Calidad del generador{result.stale ? ' (datos desactualizados)' : ''}</summary>
       {result.stale && <p role="status">No se pudo actualizar; se muestran los datos anteriores.</p>}
-      <div className="gen-quality-grid"><section className="gen-quality-card"><h4>Embudo</h4>
+      <div className="gen-quality-grid"><section className="gen-quality-card"><h4>Embudo de calidad</h4>
+      <p>Conteos de etapas de calidad alcanzadas. No es el embudo de rechazos ni una fracción del total planificado.</p>
       {stages.map(([stage, label]) => <div key={stage} data-stage={stage}>{label} → {formatStage(funnel[stage])}</div>)}
       <div>Crítico no disponible: {formatStage(funnel.critic_unavailable)}</div>
       </section><section className="gen-quality-card"><h4>Rechazos por capa</h4>
+      <p>Embudo de rechazo, distinto del embudo de calidad. El denominador, cuando el archivo lo trae, es cuántas iteraciones entraron a esa etapa, no el total planificado.</p>
+      {Array.isArray((report.rejections as { stages?: unknown } | undefined)?.stages) && (report.rejections as { stages: unknown[] }).stages.map((stage, index) => {
+        const row = stage && typeof stage === 'object' ? stage as { stage?: unknown; entered?: unknown; rejected?: unknown } : {}
+        const name = typeof row.stage === 'string' ? (REJECTION_STAGES[row.stage] ?? row.stage) : NO_DATA
+        const entered = row.entered
+        const rejected = row.rejected
+        const key = typeof row.stage === 'string' ? row.stage : `stage-${index}`
+        return <div key={key}>{isNumber(entered) && isNumber(rejected) ? `${name}: ${formatCount(rejected)} rechazadas de ${formatCount(entered)} que entraron` : `${name}: ${NO_DATA}`}</div>
+      })}
       {layers ? Object.entries(layers).map(([layer, count]) => <div key={layer}>{layer}: {formatCount(count)}</div>) : <div>{NO_DATA}</div>}
       </section><section className="gen-quality-card"><h4>Costo y latencia por candidato parseado (schema válido si aplica)</h4>
-      <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={4} />
+      <StatsLine label="Costo (USD)" stats={perCandidate.cost_usd} decimals={USD_DECIMALS} />
       <StatsLine label="Latencia (ms)" stats={perCandidate.latency_ms} decimals={0} />
       {allAttempts && (
-        <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, 4) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
+        <div>Gasto total (todos los intentos, incluidos fallidos): {unknownCost ? 'al menos ' : ''}{isNumber(allAttempts.total_cost_usd) ? formatNumber(allAttempts.total_cost_usd, USD_DECIMALS) : NO_DATA} USD en {formatCount(allAttempts.attempts)} intentos{unknownCost ? ` (${formatCount(unknownCost)} sin costo registrado)` : ''}</div>
       )}
       </section><section className="gen-quality-card"><h4>Diversidad de tesis</h4>
       <div>Fingerprints distintos: {formatCount(diversity.distinct_thesis_fingerprints)} · Duplicados exactos: {formatCount(diversity.exact_duplicates)}</div>
