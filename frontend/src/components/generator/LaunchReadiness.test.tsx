@@ -92,6 +92,16 @@ it('shows excluded feed families and missing days without starting a run', async
   expect(fetch.mock.calls.some(([url]) => url.endsWith('/llm/milestones'))).toBe(false)
 })
 
+it('shows stale fidelity authority as a launch config error', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
+    ? { ready: false, cache: { ready: true }, provider: { configured: true, model_available: true },
+      cost: { max_budget_usd: 5 }, launch: { config_errors: ['Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py'] } } : {} })))
+  render(<ConfigPanel />)
+  fireEvent.click(screen.getByText('LLM'))
+  fireEvent.click(screen.getByRole('button', { name: 'Comprobar requisitos' }))
+  expect(await screen.findByText('Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py')).toBeInTheDocument()
+})
+
 it('shows missing cache days and does not call the milestone launcher when checking requirements', async () => {
   const fetch = vi.fn(async (url: string) => ({ ok: true, json: async () => url.endsWith('/llm/preflight')
     ? { ready: false, cache: { ready: false, missing_dates: ['2026-03-04'] },

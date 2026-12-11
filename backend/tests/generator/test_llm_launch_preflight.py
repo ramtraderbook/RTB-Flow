@@ -26,6 +26,7 @@ def call_preflight(*, configured=True, cache_error=None, model='gpt-6.1-sol', co
     with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400', side_effect=cache_error) as coverage, \
             patch.object(routes, '_milestone_coordinator', MagicMock() if coordinator else None), \
             patch.object(routes, '_get_nautilus_venv_python', side_effect=venv_error, return_value='python'), \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
             patch.object(LLMRunConfig, 'validate', return_value=list(config_errors or [])), \
             patch('backend.llm.factory.list_available_providers', return_value=[
                 dict(provider='opencode_zen', configured=configured)]), \
@@ -130,6 +131,7 @@ def _preflight_payload(payload):
     with patch.object(routes, '_ensure_nautilus_cache_coverage_or_400'), \
             patch.object(routes, '_milestone_coordinator', MagicMock()), \
             patch.object(routes, '_get_nautilus_venv_python', return_value='python'), \
+            patch.object(routes, '_fidelity_gate_ready', return_value=True), \
             patch.object(LLMRunConfig, 'validate', return_value=[]), \
             patch('backend.llm.factory.list_available_providers', return_value=[dict(provider='openai', configured=True)]), \
             TestClient(app) as client:

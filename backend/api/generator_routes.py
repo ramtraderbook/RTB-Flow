@@ -3208,6 +3208,23 @@ def llm_launch_preflight(body: LLMRunBody) -> dict:
                if body.run_config.screening_gates.prefilter_min_pf is not None else {})}
 
 
+_FIDELITY_NOT_READY = "Fidelity gates summary stale/untested; run scripts/run_fidelity_gates.py"
+
+
+def _fidelity_gate_ready() -> bool:
+    """Use the Replay environment and its canonical read-only authority checker."""
+    try:
+        python = _get_nautilus_venv_python()
+        summary = os.environ.get("RTB_FIDELITY_GATES_SUMMARY", str(_PROJECT_ROOT / "fidelity_gates_summary.json"))
+        result = subprocess.run(
+            [str(python), "-B", "-c", "import json,sys; from pathlib import Path; from backend.generator.fidelity_refresh import check_evidence; print(json.dumps(check_evidence(Path(sys.argv[1]))))", summary],
+            cwd=str(_PROJECT_ROOT), capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode == 0 and json.loads(result.stdout).get("gate_status") == "passed"
+    except (OSError, ValueError, subprocess.SubprocessError, HTTPException):
+        return False
+
+
 def _preflight_launch_checks(body: LLMRunBody) -> dict:
     """Same launch requirements as POST /llm/milestones, read-only (JD-B-106).
 
@@ -3232,6 +3249,8 @@ def _preflight_launch_checks(body: LLMRunBody) -> dict:
         config_errors = list(_build_llm_run_config(body, "llm_preflight").validate())
     except Exception as exc:  # same failure the launch reports as 400
         config_errors = [f"Configuración inválida: {exc}"]
+    if not _fidelity_gate_ready():
+        config_errors.append(_FIDELITY_NOT_READY)
     return {
         "milestone_configured": _milestone_coordinator is not None,
         "engine_available": engine_message is None,
@@ -3325,6 +3344,8 @@ async def start_screening_milestone(body: MilestoneRunBody) -> dict:
             ),
         )
     async with _llm_start_lock:
+        if not await asyncio.to_thread(_fidelity_gate_ready):
+            raise HTTPException(status_code=400, detail=_FIDELITY_NOT_READY)
         return await _start_llm_run_locked(body, screening_milestone=True)
 
 

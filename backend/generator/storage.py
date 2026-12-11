@@ -2222,15 +2222,25 @@ class GeneratorStorage:
         conn = self._db._conn
         assert conn is not None
         now = datetime.now(timezone.utc).isoformat()
-        await conn.execute(
+        cursor = await conn.execute(
             """UPDATE fresh_validation_attempts SET status='INTERRUPTED',receipt_json=?,completed_at=?
                  WHERE attempt_id=? AND status IN ('DISPATCHING','RUNNING')""",
             (json.dumps(receipt, sort_keys=True), now, attempt["attempt_id"]),
         )
+        if cursor.rowcount != 1:
+            return
+        async with conn.execute(
+            "SELECT COUNT(*) FROM fresh_validation_attempts WHERE run_id=? AND rank=? AND status='INTERRUPTED'",
+            (attempt["run_id"], attempt["rank"]),
+        ) as cursor:
+            interrupted_count = (await cursor.fetchone())[0]
+        reason = receipt.get("terminal_reason")
+        if not reason and interrupted_count >= 3:
+            reason = "validation_retries_exhausted"
         await conn.execute(
-            """UPDATE generator_milestones SET state='SHORTLISTED',state_version=state_version+1,
-                      updated_at=? WHERE run_id=? AND state='VALIDATING'""",
-            (now, attempt["run_id"]),
+            """UPDATE generator_milestones SET state=?,terminal_reason=?,state_version=state_version+1,
+                      updated_at=? WHERE run_id=? AND state IN ('DISPATCHING','VALIDATING')""",
+            ("FAILED" if reason else "SHORTLISTED", reason, now, attempt["run_id"]),
         )
 
     async def commit_validated_candidate(

@@ -31,6 +31,7 @@ async def context(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, '_current_process', None)
     monkeypatch.setattr(routes, '_current_task', None)
     monkeypatch.setattr(routes, '_get_nautilus_venv_python', lambda: 'python')
+    monkeypatch.setattr(routes, '_fidelity_gate_ready', lambda: True)
     monkeypatch.setattr(routes, '_ensure_nautilus_cache_coverage_or_400', lambda *a, **k: None)
     monkeypatch.setattr(routes, '_validate_manual_yaml_or_raise', lambda *a: None)
     monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))

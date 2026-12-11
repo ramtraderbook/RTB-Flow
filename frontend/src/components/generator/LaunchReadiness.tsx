@@ -79,6 +79,8 @@ export function LLMLaunchPreflight() {
         Modelo: {report.provider?.model_available ? report.provider.model : 'no disponible en catálogo'}.</p>
       {report.cache?.missing_dates?.length > 0 && <p>Fechas sin cache: {report.cache.missing_dates.join(', ')}</p>}
       {report.cache?.message && <p>{report.cache.message}</p>}
+      {Array.isArray(report.launch?.config_errors) && report.launch.config_errors.map((error: string, index: number) =>
+        <p key={index} role="alert">{error}</p>)}
       {(['oi', 'liquidations'] as const).map((family) => {
         const summary = report.excluded_families?.[family]
         if (!summary?.missing_count) return null

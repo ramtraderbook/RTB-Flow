@@ -28,6 +28,7 @@ def test_configuration_parity(payload):
     app.include_router(routes.router)
     with patch.object(routes, "_ensure_nautilus_cache_coverage_or_400"), \
          patch.object(routes, "_get_nautilus_venv_python", return_value="python"), \
+         patch.object(routes, "_fidelity_gate_ready", return_value=True), \
          patch("backend.llm.factory.list_available_providers", return_value=[]), \
          TestClient(app) as client:
         response = client.post("/api/generator/llm/preflight", json=payload)
@@ -71,6 +72,7 @@ def test_milestone_http_admission_parity(payload):
     app = FastAPI()
     app.include_router(routes.router)
     with patch.object(routes, "_milestone_coordinator", object()), \
+         patch.object(routes, "_fidelity_gate_ready", return_value=True), \
          patch.object(routes, "_start_llm_run_locked", admission), TestClient(app) as client:
         response = client.post("/api/generator/llm/milestones", json=payload)
     _, errors = normalize_launch_payload(payload)

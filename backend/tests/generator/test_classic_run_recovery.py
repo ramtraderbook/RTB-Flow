@@ -517,6 +517,7 @@ def mock_launch_dependencies(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, 'build_allowed_catalog_from_registry', lambda **kw: {})
     monkeypatch.setattr(routes, '_resolve_llm_logs_root', lambda: str(tmp_path))
     monkeypatch.setattr(routes, '_milestone_coordinator', MagicMock())
+    monkeypatch.setattr(routes, '_fidelity_gate_ready', lambda: True)
     monkeypatch.setattr(routes, 'run_milestone_recovery_pass', AsyncMock(return_value=[]))
     proc = MagicMock(pid=1234)
     proc.wait.return_value = 0
