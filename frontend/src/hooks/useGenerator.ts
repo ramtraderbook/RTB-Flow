@@ -124,12 +124,12 @@ export const DEFAULT_CONFIG = {
     // (0.001 BTC queda por debajo del minimo de 100 USDT de Binance).
     sizing_params: { fixed_usd_amount: 250 },
     exit_constraints: {
-      sl_range: [0.3, 1.5],
-      tp1_range: [2.0, 3.5],
-      tp2_range: [3.0, 5.0],
-      trailing_types: ['breakeven'],
-      max_hold_range: [7200, 28800],
-      tp1_close_range: [100.0, 100.0],
+      sl_range: [1.0, 1.5],
+      tp1_range: [1.5, 3.0],
+      tp2_range: [2.5, 5.0],
+      trailing_types: ['breakeven', 'structure'],
+      max_hold_range: [7200, 43200],
+      tp1_close_range: [50.0, 100.0],
       exit_on_exhaustion: 'deny',
       context_invalidation: 'deny',
     },
@@ -139,7 +139,7 @@ export const DEFAULT_CONFIG = {
     // max_stagnation 100 = off: equity observations include partial closes,
     // so any lower value can be stricter than it looks.
     fitness_targets: { min_pf: 1.0, max_dd: 25.0, min_trades: 10, min_win_rate: 0, max_consec_loss: 15, min_avg_pnl: 0, min_avg_pnl_enabled: false, max_stagnation: 100.0, min_payout: 0 },
-    indicator_filters: { modules: ['orderflow'], families: null as string[] | null, exclude: [] as string[] },
+    indicator_filters: { modules: ['general', 'orderflow', 'technical'], families: null as string[] | null, exclude: [] as string[] },
     // Default del owner (2026-11-18): DeepSeek V4.1 Flash vía OpenCode Zen.
     provider: 'opencode_zen',
     model: 'deepseek-v4.1-flash',
@@ -231,7 +231,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
 }
 
 async function requestLLMPreflight(config: GeneratorConfig) {
-  const response = await fetch(`${API}/llm/preflight`, {
+  const response = await fetch(`${API}/llm/preflight${config.llm.launch_lane === 'classic' ? '?lane=classic' : ''}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(buildLLMRunBody(config)),
   })
@@ -663,6 +663,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
         results: [],
         allResults: [],
         llmTopResults: [],
+        llmIterations: [],
         activeRunStartTs: backendActive ? Date.now() : null,
       })
       return

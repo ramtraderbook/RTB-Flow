@@ -6,6 +6,9 @@ import {
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isInfMetric, isLiquidated } from '../../utils/metricFormat'
 import { useGeneratorStore } from '../../hooks/useGenerator'
+import { tfColor } from '../../utils/colors'
+import { ReplayApprovalTable } from './ReplayApprovalPanel'
+import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Utilidades ────────────────────────────────────────────────────────────────
 // Infinite-metric handling (fmtRatio / pfColor / isInfMetric) and the LIQUIDATED
@@ -367,40 +370,29 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
   // for cache (Cribado) runs (5m bar-close exits, not tick-by-tick). Mirror the
   // badge/warning shown in ResultsTable so this detail view can't be read as a
   // promotable result. result_class may live on the row or inside fitness_json.
-  const isScreening = (strategy?.result_class || fit?.result_class) === 'SCREENING'
+  const resultClass = strategy?.result_class || fit?.result_class
+  const isScreening = resultClass === 'SCREENING' || strategy?.used_cache === true || strategy?.used_cache === 1
+  const approval = fit?.replay_approval ?? strategy?.replay_approval
+  const hasApproval = approval?.verdict === 'APPROVED' || approval?.verdict === 'REJECTED'
+  const replayRunId = fit?.promoted_to_nautilus_run_id
+  const timeframe = strategy?.timeframe
+  const [showTrades, setShowTrades] = useState(false)
   // FIX B3: wipeout (B4) honesty flag — surface a distinct banner when the account
   // was liquidated during the backtest. Shared reader handles the top-level flag, a
   // parsed fitness_json dict, and the raw-string fitness_json shape (FIX 1c).
   const liquidated = isLiquidated(strategy)
 
   return (
-    <div style={{
-      background: '#0a0f1a',
-      border: '1px solid #1e3a5f',
-      borderRadius: 6,
-      padding: '14px 16px',
-      fontFamily: 'monospace',
-      fontSize: 12,
-      color: '#e5e7eb',
-    }}>
-      {/* Cabecera */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-        <div>
-          <span style={{ color: '#93c5fd', fontWeight: 'bold', fontSize: 13 }}>
-            {strategy?.strategy_name || '—'}
-          </span>
-          <span className="text-fg-muted" style={{ fontSize: 10, marginLeft: 10 }}>
-            ID #{strategy?.id} | {strategy?.direction} | {fit?.backtest_mode?.toUpperCase()}
-          </span>
-        </div>
-        <button
-          style={{ background: 'none', border: 'none', color: '#4b5563', cursor: 'pointer', fontSize: 14 }}
-          onClick={onClose}
-          title="Cerrar"
-        >
-          ✕
-        </button>
-      </div>
+    <div className="gen-detail gen-auto-detail">
+      <header className="gen-detail-header">
+        <button type="button" className="gen-results-detail" onClick={onClose}>← Volver a resultados</button>
+        <h2>{strategy?.strategy_name || '—'}</h2>
+        <span className="gen-results-badge">{isScreening ? 'Cribado aprox.' : resultClass || 'Estado no informado'}</span>
+        <span>{strategy?.direction || '—'}</span>
+        {timeframe && <span style={{ color: tfColor(timeframe) }}>{timeframe}</span>}
+        <span>ID #{strategy?.id} | {fit?.backtest_mode?.toUpperCase()}</span>
+        <button type="button" className="gen-results-detail" onClick={onClose} title="Cerrar" aria-label="Cerrar detalle">✕</button>
+      </header>
 
       {/* SCREENING warning — PnL/WR are approximate on the cache path */}
       {isScreening && (
@@ -472,26 +464,34 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
         </div>
       )}
 
-      {/* 1. Métricas */}
-      <div style={{ marginBottom: 14 }}>
-        <SectionHeader title="Métricas" />
+      <section className="gen-detail-card gen-auto-metrics" aria-label={isScreening ? 'Cribado (aproximado)' : 'Métricas'}>
+        <SectionHeader title={isScreening ? 'Cribado (aproximado) · aprox. (Cribado)' : 'Métricas'} />
+        {isScreening && <p>Las métricas del Cribado son aproximadas y no constituyen aprobación financiera.</p>}
         <MetricsGrid s={strategy} fit={fit} />
-      </div>
+      </section>
 
-      {/* 2. Equity Curve */}
-      <div style={{ marginBottom: 14 }}>
-        <SectionHeader title="Equity Curve" />
+      {(hasApproval || replayRunId) && <section className="gen-detail-card" aria-label="Replay Nautilus (fresco)">
+        <SectionHeader title="Replay Nautilus (fresco)" />
+        {hasApproval ? <ReplayApprovalTable approval={approval} /> : <p>Replay vinculado: {replayRunId} · veredicto no disponible.</p>}
+      </section>}
+
+      <section className="gen-detail-card" aria-label="Equity Curve">
+        <SectionHeader title={isScreening ? 'Equity Curve · aprox. (Cribado)' : 'Equity Curve'} />
         <EquityCurveChart equityCurve={equityCurve} initialCapital={initialCapital} />
-      </div>
+      </section>
 
-      {/* 3. Exit Reasons */}
-      <div style={{ marginBottom: 14 }}>
-        <SectionHeader title="Exit Reasons" />
+      <section className="gen-detail-card" aria-label="Exit Reasons">
+        <SectionHeader title={isScreening ? 'Exit Reasons · aprox. (Cribado)' : 'Exit Reasons'} />
         <ExitReasonsPanel exitReasons={exitReasons} />
-      </div>
+      </section>
 
-      {/* 4. YAML */}
-      <div>
+      <section className="gen-detail-card" aria-label="Operaciones">
+        <SectionHeader title={isScreening ? 'Operaciones · aprox. (Cribado)' : 'Operaciones'} />
+        <button type="button" className="gen-results-detail" onClick={() => setShowTrades(!showTrades)}>{showTrades ? 'Ocultar operaciones' : 'Ver operaciones'}</button>
+        {showTrades && <StrategyTradesPanel strategyId={strategy?.id} strategyName={strategy?.strategy_name} onClose={() => setShowTrades(false)} />}
+      </section>
+
+      <section className="gen-detail-card" aria-label="Estrategia YAML">
         <SectionHeader title="Estrategia YAML" />
         <YamlPanel
           yaml={strategy?.yaml_content}
@@ -499,7 +499,7 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
           strategyName={strategy?.strategy_name}
           onClose={onClose}
         />
-      </div>
+      </section>
     </div>
   )
 }

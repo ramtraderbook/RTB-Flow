@@ -19,7 +19,7 @@ afterEach(() => { vi.unstubAllGlobals(); useGeneratorStore.setState(initial, tru
 it('explains a web-launched milestone run with the funnel, without classic run endpoints', async () => {
   useGeneratorStore.setState({ ...initial, runId: 'llm_m1', runType: 'milestone', status: 'completed',
     results: [], allResults: [], llmTopResults: [] }, true)
-  render(<MemoryRouter><GeneratorPage /></MemoryRouter>)
+  render(<MemoryRouter initialEntries={['/?tab=live']}><GeneratorPage /></MemoryRouter>)
   const section = await screen.findByRole('region', { name: 'Embudo de iteraciones' })
   expect(section).toHaveTextContent('Mínimo de trades: 3')
   const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
